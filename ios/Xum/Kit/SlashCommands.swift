@@ -94,8 +94,6 @@ nonisolated enum SlashCommands {
         Builtin(key: "compact", description: "Compact conversation history using AI summarization. Use -t <tokens> to set max output tokens, -m <model> to set compaction model. Add continue message on lines after the command.", supported: true),
         Builtin(key: "dream", description: "Consolidate this workspace's agent memory now (merge duplicates, prune stale facts)", supported: true,
                 experiments: ["memory-consolidation", "memory"]),
-        Builtin(key: "refine", description: "Distill durable lessons from this workspace's trajectory into staged memory/skill edits; approve them with '/refine apply'",
-                supported: true, experiments: ["rlm-mode", "programmatic-tool-calling"]),
         Builtin(key: "model", description: "Select AI model", supported: true),
         Builtin(key: "plan", description: "Show or edit the current plan", appendSpace: false, supported: true),
         Builtin(key: "fork", description: "Fork workspace. Optionally include a start message.", supported: true),
@@ -221,8 +219,6 @@ nonisolated enum SlashCommands {
         case workflow(scriptPath: String, args: JSONValue)
         case debugLlmRequest
         case dream
-        /// `apply` approves the staged proposal the chat shows.
-        case refine(apply: Bool)
         case goal(Goal)
     }
 
@@ -237,7 +233,7 @@ nonisolated enum SlashCommands {
 
     /// SIDE_CHAT_DISALLOWED_COMMAND_KEYS: a side chat shares its main chat's workspace, so it
     /// cannot start work there or change its settings.
-    static let sideChatRefusedKeys: Set<String> = ["clear", "compact", "dream", "refine", "fork", "new", "side", "btw", "plan",
+    static let sideChatRefusedKeys: Set<String> = ["clear", "compact", "dream", "fork", "new", "side", "btw", "plan",
                                                    "heartbeat", "idle", "fast", "ultrafast", "workflow", "goal"]
     static let sideChatRefusal = "Command not available in side chats. Close the side chat to return to the main chat."
 
@@ -332,12 +328,6 @@ nonisolated enum SlashCommands {
             return parseCompact(raw)
         case "dream":
             return .dream
-        case "refine":
-            // Only the exact word approves: a mistyped approval must not start a fresh run that
-            // replaces the staged proposal.
-            let arg = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if arg.isEmpty { return .refine(apply: false) }
-            return arg == "apply" ? .refine(apply: true) : unknown("refine", arg)
         case "model":
             guard let token = args.first else { return .invalid(modelHelp) }
             if args.count > 1 { return unknown("model", args[1]) }
