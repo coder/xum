@@ -434,7 +434,7 @@ describe("WorkspaceTurnManager", () => {
     const internal = taskService as unknown as {
       activeWorkspaceTurnHandleByWorkspaceId: Map<
         string,
-        { handleId: string; ownerWorkspaceId: string; accepted: boolean }
+        { handleId: string; ownerWorkspaceId: string; accepted: boolean; createdAt: string }
       >;
     };
     internal.activeWorkspaceTurnHandleByWorkspaceId.clear();
