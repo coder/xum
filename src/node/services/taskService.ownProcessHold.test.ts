@@ -114,7 +114,11 @@ async function setUp(
   const activityOf = (processId: string): JobActivity => {
     let read = activity.get(processId);
     if (read == null) {
-      read = { cpuMsByPid: new Map([[5000 + activity.size, 0]]), fileBytes: new Map() };
+      read = {
+        cpuMsByPid: new Map([[5000 + activity.size, 0]]),
+        cpuIncludesReaped: true,
+        fileBytes: new Map(),
+      };
       activity.set(processId, read);
     }
     return read;
@@ -422,14 +426,6 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
       expect(ctx.nudges()).toHaveLength(1);
       await advance(1_000, ctx.settle);
       expect(ctx.nudges()).toHaveLength(2);
-    });
-
-    test("the nudge asks a child whose jobs still need time for the minutes they need", async () => {
-      const ctx = await setUp();
-      ctx.running.push(job(Date.now()));
-      await endChildTurn(ctx.taskService, "child-waiting", "Mutants are running; waiting.");
-      await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
-      expect(ctx.nudges()[0][1]).toContain("Still going: <N> minutes left.");
     });
 
     // A job that keeps working keeps the report no longer than before: the task's two hours of

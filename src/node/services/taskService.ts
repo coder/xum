@@ -4132,7 +4132,11 @@ type OwnProcessHoldStep =
       readonly reads: HeldJobReads;
     };
 
-const NO_ACTIVITY: JobActivity = { cpuMsByPid: new Map(), fileBytes: new Map() };
+const NO_ACTIVITY: JobActivity = {
+  cpuMsByPid: new Map(),
+  cpuIncludesReaped: false,
+  fileBytes: new Map(),
+};
 
 function jobKey(job: RunningExitWakeProcess): string {
   return `${job.processId}@${job.startTimeMs}`;

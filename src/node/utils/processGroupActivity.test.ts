@@ -98,6 +98,83 @@ describe.skipIf(process.platform === "win32")("background job activity", () => {
   });
 });
 
+describe("CPU time between two reads", () => {
+  const read = (cpuMsByPid: Array<[number, number]>, cpuIncludesReaped = true) => ({
+    cpuMsByPid: new Map(cpuMsByPid),
+    cpuIncludesReaped,
+    fileBytes: new Map<string, number>(),
+  });
+
+  // A shell (100) reaped its busy child (101): the child's 1240 ms move into the shell's count.
+  it("a child's time that moves to its parent when it exits is not new work", () => {
+    expect(
+      showsWork(
+        read([
+          [100, 0],
+          [101, 1240],
+        ]),
+        read([[100, 1250]]),
+        4_004
+      )
+    ).toBe(false);
+  });
+
+  it("a child that used CPU and exited since counts as work", () => {
+    expect(
+      showsWork(
+        read([
+          [100, 0],
+          [101, 1240],
+        ]),
+        read([[100, 1440]]),
+        4_004
+      )
+    ).toBe(true);
+  });
+
+  it("a process that started since counts its whole time", () => {
+    expect(
+      showsWork(
+        read([[100, 0]]),
+        read([
+          [100, 0],
+          [102, 500],
+        ]),
+        4_004
+      )
+    ).toBe(true);
+  });
+
+  // Without /proc a child's time leaves with it (ps), so nothing is taken off.
+  it("where exited children's time is lost, the others' time still counts", () => {
+    const before = read(
+      [
+        [100, 0],
+        [101, 1240],
+        [103, 0],
+      ],
+      false
+    );
+    expect(
+      showsWork(
+        before,
+        read(
+          [
+            [100, 0],
+            [103, 500],
+          ],
+          false
+        ),
+        4_004
+      )
+    ).toBe(true);
+  });
+
+  it("an earlier read that saw none of the group counts no CPU time", () => {
+    expect(showsWork(read([]), read([[100, 60_000]]), 4_004)).toBe(false);
+  });
+});
+
 describe("ps CPU time", () => {
   it.each([
     ["0:00.03", 30],

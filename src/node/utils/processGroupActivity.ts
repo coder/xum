@@ -18,6 +18,11 @@ import { SCAN_READS_AT_ONCE, statFields } from "./processGroup";
 export interface JobActivity {
   /** CPU time (user and system) each live process of the job's group used so far, in ms by PID. */
   readonly cpuMsByPid: ReadonlyMap<number, number>;
+  /**
+   * Whether each process's CPU time includes its reaped children's (Linux). A child that exits
+   * then hands its whole time to its parent, so a later read counts it there, not as new work.
+   */
+  readonly cpuIncludesReaped: boolean;
   /** The size of each file the job writes, in bytes by path. */
   readonly fileBytes: ReadonlyMap<string, number>;
 }
@@ -167,6 +172,7 @@ export async function readJobActivity(jobs: readonly ActivityTarget[]): Promise<
       }
       return {
         cpuMsByPid: new Map(own.map((member) => [member.pid, member.cpuMs])),
+        cpuIncludesReaped: process.platform === "linux",
         fileBytes,
       };
     })
@@ -180,18 +186,28 @@ export async function readJobActivity(jobs: readonly ActivityTarget[]): Promise<
 export const BUSY_CPU_SHARE = 0.01;
 
 /**
- * Whether a job worked between two reads `elapsedMs` apart: its processes used more CPU time
- * than BUSY_CPU_SHARE of it, or a file it writes grew. Only a process or file both reads saw
- * counts, so a read that failed shows no work. A short-lived step's time still counts on Linux:
- * the process that reaped it adds it to its own.
+ * The CPU time a job's group used between two reads: what its processes added, a process that
+ * started since counted whole. Where a reaped child's time moves to its parent (Linux), the
+ * time a process that has exited since showed is taken off again, since its parent counts it
+ * now; a process reaped outside the group then counts less, never more. An earlier read that
+ * saw no process of the group (it failed) counts none.
+ */
+function cpuMsBetween(before: JobActivity, now: JobActivity): number {
+  if (before.cpuMsByPid.size === 0) return 0;
+  let cpuMs = 0;
+  for (const [pid, ms] of now.cpuMsByPid) cpuMs += ms - (before.cpuMsByPid.get(pid) ?? 0);
+  if (!now.cpuIncludesReaped) return cpuMs;
+  for (const [pid, ms] of before.cpuMsByPid) if (!now.cpuMsByPid.has(pid)) cpuMs -= ms;
+  return cpuMs;
+}
+
+/**
+ * Whether a job worked between two reads `elapsedMs` apart: its group used more CPU time than
+ * BUSY_CPU_SHARE of it (cpuMsBetween), or a file it writes grew. Only a file both reads saw
+ * counts, so a read that failed shows no growth.
  */
 export function showsWork(before: JobActivity, now: JobActivity, elapsedMs: number): boolean {
-  let cpuMs = 0;
-  for (const [pid, ms] of now.cpuMsByPid) {
-    const was = before.cpuMsByPid.get(pid);
-    if (was != null) cpuMs += Math.max(0, ms - was);
-  }
-  if (cpuMs > elapsedMs * BUSY_CPU_SHARE) return true;
+  if (cpuMsBetween(before, now) > elapsedMs * BUSY_CPU_SHARE) return true;
   for (const [path, bytes] of now.fileBytes) {
     const was = before.fileBytes.get(path);
     if (was != null && bytes > was) return true;
