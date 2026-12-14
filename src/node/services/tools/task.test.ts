@@ -1292,8 +1292,9 @@ describe("task tool", () => {
       schema: { type: "object", properties: { a: { $ref: "#/definitions/a" } } },
       path: "$.properties.a",
     },
-    // A model picks this schema, and the backend runs its regexes on the child's output in the
-    // event loop: a catastrophic one (Codex security review) would stall every workspace.
+    // A model picks this schema, and the host checks the child's result against it in the event
+    // loop: a catastrophic regex or a quadratic keyword (Codex security review) would stall
+    // every workspace, so only keywords linear in the result pass.
     {
       kind: "a regex pattern",
       schema: { type: "object", properties: { a: { type: "string", pattern: "^(a+)+$" } } },
@@ -1308,17 +1309,30 @@ describe("task tool", () => {
       path: "$.properties.m.patternProperties",
     },
     {
-      kind: "a regex under anyOf items",
+      kind: "composition under items",
       schema: {
         type: "object",
         properties: {
           a: {
             type: "array",
-            items: { anyOf: [{ type: "string", pattern: "x" }, { type: "number" }] },
+            items: { anyOf: [{ type: "string" }, { type: "number" }] },
           },
         },
       },
-      path: "$.properties.a.items.anyOf[0].pattern",
+      path: "$.properties.a.items.anyOf",
+    },
+    {
+      kind: "uniqueItems",
+      schema: {
+        type: "object",
+        properties: { list: { type: "array", items: { type: "array" }, uniqueItems: true } },
+      },
+      path: "$.properties.list.uniqueItems",
+    },
+    {
+      kind: "a format",
+      schema: { type: "object", properties: { when: { type: "string", format: "date-time" } } },
+      path: "$.properties.when.format",
     },
   ])("refuses an output_schema with $kind before spawning", async (row) => {
     using tempDir = new TestTempDir("test-task-tool-invalid-output-schema");
