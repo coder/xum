@@ -545,6 +545,7 @@ export class RefusalFallback {
       toolPolicy: streamInfo.request.toolPolicy,
       hasQueuedMessages: streamInfo.request.hasQueuedMessages,
       getQueuedInputStopCause: streamInfo.request.getQueuedInputStopCause,
+      queueSettledStepInput: streamInfo.request.queueSettledStepInput,
       headers: prepared.headers,
       onChunk: streamInfo.request.onChunk,
       onStepMessages: streamInfo.request.onStepMessages,

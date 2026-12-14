@@ -240,6 +240,7 @@ export interface AgentSessionHarnessOptions extends Pick<
   | "onTurnSettled"
   | "onTurnSuperseded"
   | "onBeforeTurnCompletion"
+  | "onSettledStep"
   | "planSnapshotCaptureTimeoutMs"
   | "onPostCompactionStateChange"
   | "sessionUsageService"
@@ -371,6 +372,7 @@ export async function createAgentSessionHarness(
     onTurnSettled: options.onTurnSettled,
     onTurnSuperseded: options.onTurnSuperseded,
     onBeforeTurnCompletion: options.onBeforeTurnCompletion,
+    onSettledStep: options.onSettledStep,
     planSnapshotCaptureTimeoutMs: options.planSnapshotCaptureTimeoutMs,
     onPostCompactionStateChange: options.onPostCompactionStateChange,
     sessionUsageService: options.sessionUsageService,

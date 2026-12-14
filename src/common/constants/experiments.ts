@@ -26,6 +26,7 @@ export const EXPERIMENT_IDS = {
   AUTO_MODEL_ROUTING: "auto-model-routing",
   SESSION_TAPES: "sessionTapes",
   PERF_FLIGHT_RECORDER: "perfFlightRecorder",
+  RELAXED_SESSION_DURABILITY: "relaxedSessionDurability",
   BASH_ONLY: "bash-only",
 } as const;
 
@@ -222,6 +223,14 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     enabledByDefault: false,
     showInSettings: true,
   },
+  [EXPERIMENT_IDS.RELAXED_SESSION_DURABILITY]: {
+    id: EXPERIMENT_IDS.RELAXED_SESSION_DURABILITY,
+    name: "Relaxed session durability",
+    description:
+      "Stop forcing chat history and other session files to disk (fsync) after each write, and leave flushing to the operating system. On a file system with slow fsync (ZFS, network or busy disks) this keeps the backend from pausing on every message you send. If the machine running the Xum backend crashes or loses power, the last few seconds of chat may be lost; quitting Xum normally loses nothing. Applies at once",
+    enabledByDefault: false,
+    showInSettings: true,
+  },
   // Windows has no `xum tool` bridge: its bash needs PATH translation the shim does not do.
   [EXPERIMENT_IDS.BASH_ONLY]: {
     id: EXPERIMENT_IDS.BASH_ONLY,
@@ -289,6 +298,7 @@ export const EXPERIMENT_WINDOW_POLICY: Record<ExperimentId, "frozen" | "revocabl
   [EXPERIMENT_IDS.AUTO_MODEL_ROUTING]: "revocable",
   [EXPERIMENT_IDS.SESSION_TAPES]: "frozen",
   [EXPERIMENT_IDS.PERF_FLIGHT_RECORDER]: "frozen",
+  [EXPERIMENT_IDS.RELAXED_SESSION_DURABILITY]: "live",
   [EXPERIMENT_IDS.BASH_ONLY]: "live",
 };
 

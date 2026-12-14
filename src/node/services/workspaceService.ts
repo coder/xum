@@ -2683,6 +2683,42 @@ function finalizeAskUserQuestionMessage(
   });
 }
 
+/**
+ * How a wake's send meets its owner. "idle": the wake starts its own turn and never queues, so
+ * later manual tool-end input cannot be held behind it. "successor": the owner's turn waits at a
+ * settled step, where every tool of the step has ended and the queue holds no input, so the wake
+ * queues as the turn's successor and the queued-input stop ends the step there.
+ */
+const BASH_MONITOR_WAKE_SENDS = {
+  idle: { requireIdle: true, options: {}, outcome: "in-flight" },
+  successor: { requireIdle: false, options: { queueDispatchMode: "tool-end" }, outcome: "queued" },
+} as const satisfies Record<
+  string,
+  {
+    requireIdle: boolean;
+    options: Pick<SendMessageOptions, "queueDispatchMode">;
+    outcome: BashMonitorWakeDispatchOutcome;
+  }
+>;
+
+type BashMonitorWakeSend = keyof typeof BASH_MONITOR_WAKE_SENDS;
+
+/**
+ * Where a wake goes given its owner's turn: a send (BASH_MONITOR_WAKE_SENDS), a wait for idle, or a
+ * wait for a stream the session does not own. Cancelable attention must not cut a turn that can
+ * consume it in its current tool call, so a busy turn takes it only at a settled step.
+ */
+function bashMonitorWakeAdmission(owner: {
+  pendingTurn: boolean;
+  turnBusy: boolean;
+  streaming: boolean;
+  atSettledStep: boolean;
+}): BashMonitorWakeSend | "after-idle" | "wait" {
+  if (owner.atSettledStep && owner.streaming && !owner.pendingTurn) return "successor";
+  if (owner.pendingTurn || owner.turnBusy) return "after-idle";
+  return owner.streaming ? "wait" : "idle";
+}
+
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
 export class WorkspaceService
   extends EventEmitter
@@ -2740,6 +2776,10 @@ export class WorkspaceService
   private readonly bashMonitorWakeReconciler: BashMonitorWakeReconciler;
   private readonly constructedAtMs = Date.now();
   private readonly pendingBashMonitorWakeIdleWaitsByOwner = new Map<string, Promise<void>>();
+  /** Owners whose wake waits for a busy turn: the turn's next settled step can take it. */
+  private readonly bashMonitorWakesAwaitingSettledStep = new Set<string>();
+  /** Owners whose stream waits at a settled step for their wake to queue (see gateBashMonitorWake). */
+  private readonly bashMonitorOwnersAtSettledStep = new Set<string>();
   /** The wake send in flight per owner (at most one: dispatch runs under the history lock). */
   private readonly inFlightBashMonitorWakeSendsByOwner = new Map<string, Promise<unknown>>();
   /**
@@ -3187,6 +3227,7 @@ export class WorkspaceService
   }
 
   private scheduleBashMonitorWakeReconcileAfterIdle(ownerWorkspaceId: string): void {
+    this.bashMonitorWakesAwaitingSettledStep.add(ownerWorkspaceId);
     if (this.pendingBashMonitorWakeIdleWaitsByOwner.has(ownerWorkspaceId)) return;
     const promise = this.waitForIdleAndNoQueuedMessages(ownerWorkspaceId)
       .catch((error: unknown) => {
@@ -3201,9 +3242,34 @@ export class WorkspaceService
         if (this.pendingBashMonitorWakeIdleWaitsByOwner.get(ownerWorkspaceId) === promise) {
           this.pendingBashMonitorWakeIdleWaitsByOwner.delete(ownerWorkspaceId);
         }
+        this.bashMonitorWakesAwaitingSettledStep.delete(ownerWorkspaceId);
         this.scheduleBashMonitorWakeReconcile(ownerWorkspaceId);
       });
     this.pendingBashMonitorWakeIdleWaitsByOwner.set(ownerWorkspaceId, promise);
+  }
+
+  /**
+   * A settled step of the owner's turn (AgentSession's onSettledStep: createSession, and
+   * `xum run` for its own session). A wake that waited for that turn queues now as the turn's
+   * successor, so the model reads it right after this step's tool results instead of after the
+   * turn. The reconcile runs after the step's tools ended, so attention they consumed is
+   * withdrawn first: what queues is still owed, and the queued-input stop that follows always
+   * has its successor (#4114).
+   */
+  async queueBashMonitorWakeAtSettledStep(ownerWorkspaceId: string): Promise<void> {
+    if (!this.bashMonitorWakesAwaitingSettledStep.delete(ownerWorkspaceId)) return;
+    this.bashMonitorOwnersAtSettledStep.add(ownerWorkspaceId);
+    try {
+      await this.bashMonitorWakeReconciler.reconcile(ownerWorkspaceId);
+    } catch (error: unknown) {
+      // The reconciler's retry backoff and the idle wait still deliver the wake.
+      log.debug("Bash monitor wake reconcile at a settled step failed", {
+        ownerWorkspaceId,
+        error,
+      });
+    } finally {
+      this.bashMonitorOwnersAtSettledStep.delete(ownerWorkspaceId);
+    }
   }
 
   /**
@@ -3374,6 +3440,7 @@ export class WorkspaceService
                         ? { ...dispatch.muxMetadata, workspaceTurn: correlation }
                         : dispatch.muxMetadata,
                   },
+                  "idle",
                   internal
                 )
               );
@@ -3412,10 +3479,12 @@ export class WorkspaceService
       // Withdrawal during send-option resolution must not enter preflight or persist settings.
       if (dispatch.cancelSignal.aborted) return "deferred";
       const wake = this.plainWake(dispatch);
-      const sent = await this.sendBashMonitorWake(dispatch, wake.prompt, {
-        ...gate.sendOptions,
-        muxMetadata: wake.muxMetadata,
-      });
+      const sent = await this.sendBashMonitorWake(
+        dispatch,
+        wake.prompt,
+        { ...gate.sendOptions, muxMetadata: wake.muxMetadata },
+        gate.send
+      );
       return sent.outcome;
     });
   }
@@ -3442,7 +3511,9 @@ export class WorkspaceService
   /** Idle/eligibility checks for a wake dispatch; runs under the owner's history lock. */
   private async gateBashMonitorWake(
     dispatch: BashMonitorWakeDispatch
-  ): Promise<BashMonitorWakeDispatchOutcome | { sendOptions: SendMessageOptions }> {
+  ): Promise<
+    BashMonitorWakeDispatchOutcome | { sendOptions: SendMessageOptions; send: BashMonitorWakeSend }
+  > {
     const ownerWorkspaceId = dispatch.ownerWorkspaceId;
     const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), ownerWorkspaceId);
     if (entry == null) {
@@ -3458,21 +3529,22 @@ export class WorkspaceService
     ) {
       return "deferred";
     }
-    const hasPendingTurn = this.hasPendingQueuedOrPreparingTurn(ownerWorkspaceId);
-    // Pending mid-stream compaction counts as turn work: the session reads idle between the
-    // stopped stream and its compaction request, which the session sends directly.
-    const hasSessionBackedBusyState =
-      this.sessions.get(ownerWorkspaceId)?.hasActiveOrPendingTurnWork() === true;
-    const hasAiServiceStream = this.aiService.isStreaming(ownerWorkspaceId);
-    // Cancelable attention must not cut a turn that can consume it in its current tool call.
-    // Keep it outside the queue so later manual tool-end input cannot be held behind it.
-    if (hasPendingTurn || hasSessionBackedBusyState) {
+    const admission = bashMonitorWakeAdmission({
+      pendingTurn: this.hasPendingQueuedOrPreparingTurn(ownerWorkspaceId),
+      // Pending mid-stream compaction counts as turn work: the session reads idle between the
+      // stopped stream and its compaction request, which the session sends directly.
+      turnBusy: this.sessions.get(ownerWorkspaceId)?.hasActiveOrPendingTurnWork() === true,
+      streaming: this.aiService.isStreaming(ownerWorkspaceId),
+      // A durable watcher's wake waits for idle: its delivery must accept at once (see
+      // deliverBashMonitorWake), and its context modes run only on an idle owner.
+      atSettledStep:
+        dispatch.context == null && this.bashMonitorOwnersAtSettledStep.has(ownerWorkspaceId),
+    });
+    if (admission === "after-idle") {
       this.scheduleBashMonitorWakeReconcileAfterIdle(ownerWorkspaceId);
       return "deferred";
     }
-    if (hasAiServiceStream) {
-      return "deferred";
-    }
+    if (admission === "wait") return "deferred";
     // Retained Stop waits for manual replacement; an already-idle retry would spin.
     if (await this.sessions.get(ownerWorkspaceId)?.isAutomaticSendBlocked()) return "deferred";
     const sendOptions =
@@ -3484,7 +3556,7 @@ export class WorkspaceService
     }
     // Withdrawal during send-option resolution must not enter preflight or persist settings.
     if (dispatch.cancelSignal.aborted) return "deferred";
-    return { sendOptions };
+    return { sendOptions, send: admission };
   }
 
   /**
@@ -3496,6 +3568,7 @@ export class WorkspaceService
     dispatch: BashMonitorWakeDispatch,
     message: string,
     options: SendMessageOptions,
+    mode: BashMonitorWakeSend,
     internal?: SendMessageInternalOptions
   ): Promise<{
     outcome: BashMonitorWakeDispatchOutcome;
@@ -3503,35 +3576,41 @@ export class WorkspaceService
   }> {
     const ownerWorkspaceId = dispatch.ownerWorkspaceId;
     let accepted = false;
-    const send = this.sendMessage(ownerWorkspaceId, message, options, {
-      acceptanceOrigin: "automatic",
-      agentInitiated: true,
-      ...internal,
-      // A wake never queues (see gateBashMonitorWake), even when the continuation found the
-      // workspace busy after the gate: the failed send defers the wake and retries after idle.
-      requireIdle: true,
-      skipAutoResumeReset: true,
-      synthetic: true,
-      cancelSignal: dispatch.cancelSignal,
-      withdrawAcceptedOnCancel: true,
-      onAccepted: async () => {
-        await internal?.onAccepted?.();
-        accepted = true;
-        await dispatch.onAccepted();
-        this.notifyBashMonitorWakeStateChanged(ownerWorkspaceId);
-      },
-      onAcceptedPreStreamFailure: async (error) => {
-        await internal?.onAcceptedPreStreamFailure?.(error);
-        if (accepted) await dispatch.onAccepted();
-      },
-      onCanceled: async (reason) => {
-        await internal?.onCanceled?.(reason);
-        if (!accepted) {
-          await dispatch.onDeferred();
-          this.scheduleBashMonitorWakeReconcile(ownerWorkspaceId);
-        }
-      },
-    });
+    const how = BASH_MONITOR_WAKE_SENDS[mode];
+    const send = this.sendMessage(
+      ownerWorkspaceId,
+      message,
+      { ...options, ...how.options },
+      {
+        acceptanceOrigin: "automatic",
+        agentInitiated: true,
+        ...internal,
+        // An idle send never queues, even when the continuation found the workspace busy after
+        // the gate: the failed send defers the wake and retries after idle.
+        requireIdle: how.requireIdle,
+        skipAutoResumeReset: true,
+        synthetic: true,
+        cancelSignal: dispatch.cancelSignal,
+        withdrawAcceptedOnCancel: true,
+        onAccepted: async () => {
+          await internal?.onAccepted?.();
+          accepted = true;
+          await dispatch.onAccepted();
+          this.notifyBashMonitorWakeStateChanged(ownerWorkspaceId);
+        },
+        onAcceptedPreStreamFailure: async (error) => {
+          await internal?.onAcceptedPreStreamFailure?.(error);
+          if (accepted) await dispatch.onAccepted();
+        },
+        onCanceled: async (reason) => {
+          await internal?.onCanceled?.(reason);
+          if (!accepted) {
+            await dispatch.onDeferred();
+            this.scheduleBashMonitorWakeReconcile(ownerWorkspaceId);
+          }
+        },
+      }
+    );
     // Published so a hard Stop that withdraws this wake can join it (see interruptStream).
     this.inFlightBashMonitorWakeSendsByOwner.set(ownerWorkspaceId, send);
     let result: Awaited<typeof send>;
@@ -3548,7 +3627,7 @@ export class WorkspaceService
       }
       return { outcome: "deferred", result };
     }
-    return { outcome: "in-flight", result };
+    return { outcome: how.outcome, result };
   }
 
   private readonly telemetryService?: TelemetryService;
@@ -5591,6 +5670,7 @@ export class WorkspaceService
       onBeforeTurnCompletion: async () => {
         await this.agentTaskIntegration?.acknowledgeAgentReports(workspaceId);
       },
+      onSettledStep: () => this.queueBashMonitorWakeAtSettledStep(workspaceId),
       onTurnSettled: (turnGeneration) =>
         this.emit("workspace-turn-settled", { workspaceId, turnGeneration }),
       onTurnSuperseded: (previous, next) =>
