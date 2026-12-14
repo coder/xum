@@ -83,9 +83,9 @@ const DECISION =
 const BACKTEST =
   "scripts/todo-nudge-audit.ts rule R8: on a held-out host it dropped 16 of 88 nudges and lost no nudge that closed an item";
 const GATES =
-  'todoTurnEndNudge.ts: the nudge needs "a todo_write call succeeded" in the ending stream, directly, nested in code_execution, or bridged through `xum tool` in a bash-only turn';
+  '#6720 (191a5cfe447): the nudge needs a successful todo_write in the ending stream, also nested in code_execution: "A refused or failed call does not count." #8554 (bd85a3b51b9): a bash-only turn runs todo_write through `xum tool` in a bash call, and Xum\'s nudges read those calls from the side log';
 const USER_TURNS =
-  "#7503 (send the turn-end TODO nudge only after user turns): only a message the user sent starts a user turn; machine wakes, goal continuations and compaction requests do not";
+  "#7503 (adb10f53e33, send the turn-end TODO nudge only after user turns): only a message the user sent starts a user turn; machine wakes, goal continuations and compaction requests do not";
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures: the phrasings and values the model labels.
@@ -1151,7 +1151,7 @@ oracleProperty({
   law: {
     statement:
       "For every ending stream and saved list, dropping the stream's refused, failed and interrupted todo_write calls leaves needsTodoTurnEndNudge's answer unchanged: only a todo_write whose result reports success is a write.",
-    authority: `${GATES}; todoTurnEndNudge.ts isSuccessfulTodoWrite: "a refused or failed call is not a list write".`,
+    authority: `${GATES}. An interrupted call has no result, so it reports no success.`,
     limits:
       "A relation between two calls: a production that never nudges keeps it, and the nudge rule judges that. Refusals and failures take the shapes the transcript and the side log store.",
   },
@@ -1221,7 +1221,7 @@ oracleProperty({
   law: {
     statement:
       "For every stream start, the nudge's user-turn gate admits it exactly when a message the user sent started its turn: a send that is manual and not synthetic, or a resume that is not an automatic non-retry (a machine wake) of a turn the gate admitted.",
-    authority: `${USER_TURNS}. todoTurnEndNudge.ts: "An automatic retry and a manual resume (Retry, an answered question) continue the current turn."`,
+    authority: `${USER_TURNS}. #7503 on resumes: an automatic resume that is not a retry "is a machine turn"; "Auto-retries and manual resumes (Retry, an answered question) keep the current turn's origin."`,
     limits:
       "Judged on the gate's two functions; which flags AgentSession passes for a compaction, a goal continuation or a wake is AgentSession's (agentSession.turnStopHooks tests).",
   },
