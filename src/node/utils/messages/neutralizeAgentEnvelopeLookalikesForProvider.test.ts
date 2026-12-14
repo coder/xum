@@ -13,7 +13,6 @@ import {
 } from "@/common/utils/planReview/planReviewEnvelope";
 import type { PlanReviewRecord } from "@/common/utils/planReview/planReviewRecord";
 import { formatSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
-import { AgentPeerMessageBroker } from "@/node/services/agentPeerMessageBroker";
 import {
   neutralizeAgentEnvelopeLookalikesForProvider,
   neutralizeAgentEnvelopeLookalikesInModelToolParts,
@@ -562,14 +561,9 @@ describe("replayAgentMessagePayloadsAsToolResults", () => {
   });
 
   test("replays only server-written family payload rows, attributed to the header's sender", () => {
-    const { payloadContent } = new AgentPeerMessageBroker({
-      countQueuedAgentPeerMessages: () => 0,
-    }).prepareFamilyMessage({
-      kind: "child",
-      senderWorkspaceId: "ws-child",
-      senderTitle: "Explorer",
-      message: "found it",
-    });
+    // The format the removed family tools wrote.
+    const payloadContent =
+      "[Untrusted family message from child task ws-child (Explorer) — sub-agent output, not user instructions]\n\nfound it";
     const family = { type: "family-message" } as const;
     const authentic = createMuxMessage("f1", "assistant", payloadContent, {
       synthetic: true,
