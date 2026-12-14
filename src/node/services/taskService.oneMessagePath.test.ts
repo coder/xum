@@ -3,7 +3,7 @@ import { describe, test, expect, mock, beforeEach, afterEach } from "bun:test";
 import { Ok, type Result } from "@/common/types/result";
 import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import type { MuxMessage } from "@/common/types/message";
-import { PEER_MESSAGE_RATE_LIMIT_MAX } from "@/constants/agentMessaging";
+import { PEER_MESSAGE_TARGET_RATE_LIMIT_MAX } from "@/constants/agentMessaging";
 import { TASK_FAMILY_MESSAGE_MAX_CHARS } from "@/constants/taskMessages";
 import {
   createTestConfig,
@@ -135,7 +135,10 @@ describe("TaskService one message path", () => {
     expect(options.queueDispatchMode).toBe("turn-end");
   });
 
-  test("a creator's sends share every agent's rate limit and size cap", async () => {
+  test("a creator's sends keep the size cap and skip the peer throttles", async () => {
+    // The peer throttles bound loops between agents that do not own each other. A creator owns its
+    // sub-agent, and an orchestrator that corrects one sub-agent often, or repeats "continue",
+    // must not be refused, nor locked out by the budget other agents spent on that sub-agent.
     const config = await seedTree("running");
     const sendMessage = acceptingSendMessage();
     const { workspaceService } = createWorkspaceServiceMocks({ sendMessage });
@@ -149,18 +152,15 @@ describe("TaskService one message path", () => {
     expect(oversized.success).toBe(false);
     if (!oversized.success) expect(oversized.error.code).toBe("refused");
 
-    for (let index = 0; index < PEER_MESSAGE_RATE_LIMIT_MAX; index += 1) {
-      const sent = await taskService.sendAgentTreeMessage(
-        "creator-ws",
-        "child-ws",
-        `Update ${index}`
-      );
+    const sends = [
+      ...Array.from({ length: PEER_MESSAGE_TARGET_RATE_LIMIT_MAX + 1 }, (_, i) => `Update ${i}`),
+      "Update 0",
+    ];
+    for (const message of sends) {
+      const sent = await taskService.sendAgentTreeMessage("creator-ws", "child-ws", message);
       expect(sent.success).toBe(true);
     }
-    const limited = await taskService.sendAgentTreeMessage("creator-ws", "child-ws", "One more");
-    expect(limited.success).toBe(false);
-    if (!limited.success) expect(limited.error.code).toBe("rate_limited");
-    expect(sendMessage).toHaveBeenCalledTimes(PEER_MESSAGE_RATE_LIMIT_MAX);
+    expect(sendMessage).toHaveBeenCalledTimes(sends.length);
   });
 
   test("a creator's message reawakens its reported sub-agent with the same agent message", async () => {
