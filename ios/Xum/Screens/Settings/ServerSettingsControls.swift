@@ -10,18 +10,21 @@ struct ServerSettingsPage<Content: View>: View {
     @ViewBuilder let content: (ServerSettingsStore) -> Content
     /// Try Again restarts the page's load task, so a server switch also cancels it.
     @State private var attempt = 0
+    /// Bumped once after the page's first loads land: a landing offered at appear may name a row
+    /// (e.g. a provider card) that was not in the List yet, so the offer is repeated data-ready.
+    @State private var loadsLanded = 0
+    @State private var offeredInitialLanding = false
 
     var body: some View {
         let store = model.serverSettings
         Group {
             if store.config != nil, store.loadedServerID == model.servers.currentID {
-                List {
-                    content(store)
-                }
-                .listStyle(.insetGrouped)
-                .scrollContentBackground(.hidden)
-                .refreshable { await reload() }
-                .saveErrorAlert(store)
+                List { content(store) }
+                    .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
+                    .refreshable { await reload() }
+                    .saveErrorAlert(store)
+                    .settingsLanding(readiness: loadsLanded)
             } else if let error = store.loadError {
                 ContentUnavailableView {
                     Label("Couldn't load \(title)", systemImage: "exclamationmark.triangle")
@@ -45,6 +48,13 @@ struct ServerSettingsPage<Content: View>: View {
     private func reload() async {
         await model.serverSettings.load(serverID: model.servers.currentID)
         await load?()
+        // A page that opens with a search-result focus re-offers once its loads landed: the row
+        // (e.g. a provider card) may not have been in the List when the offer was first made.
+        // Pull-to-refresh goes through here too and must not re-offer: no yanking back.
+        if !offeredInitialLanding {
+            offeredInitialLanding = true
+            loadsLanded += 1
+        }
     }
 }
 

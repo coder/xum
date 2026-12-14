@@ -768,7 +768,8 @@ export const SETTING_DEFINITIONS = {
   "mcp-tool-search": {
     section: "mcp",
     label: "Tool search",
-    description: "Defer MCP tool definitions until the model discovers them.",
+    description:
+      "Defer MCP and rarely used built-in tool definitions until the model discovers them.",
     keywords: ["tool_catalog_search", "deferred loading"],
   },
   "mcp-servers": {

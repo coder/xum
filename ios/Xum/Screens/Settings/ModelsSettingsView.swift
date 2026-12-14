@@ -33,6 +33,7 @@ struct ModelsSettingsView: View {
                         .onChange(of: filter) { customPage = 0 }
                 }
                 .surfaceListRow()
+                .settingsAnchor(.modelsFilter)
             }
             if let error = providers.actionError {
                 Section { SettingsFooter(error).foregroundStyle(XumColor.destructive) }
@@ -40,6 +41,7 @@ struct ModelsSettingsView: View {
             Section {
                 NavigationLink { AddModelView(providers: providers) } label: { Label("Add a model", systemImage: "plus") }
                     .surfaceListRow()
+                    .settingsAnchor(.addCustomModel)
                 if !ModelSettings.customRows(config).isEmpty, custom.isEmpty {
                     SettingsFooter("No custom models match the filter.")
                 }
@@ -62,13 +64,14 @@ struct ModelsSettingsView: View {
                     SettingsFooter("No built-in models match the filter.")
                 }
                 ForEach(builtIn) { row in modelLink(row, s) }
-            } header: { SettingsHeader("Built-in Models") }
+            } header: { SettingsHeader("Built-in Models").settingsAnchor(.builtInModels) }
             Section {
                 NavigationLink { ModelFallbacksView(providers: providers) } label: {
                     let count = ModelFallbackSettings.map(s.config).count
                     SettingTitle(title: "Model Fallbacks", detail: count == 0 ? "None" : "\(count) \(count == 1 ? "chain" : "chains")")
                 }
                 .surfaceListRow(minHeight: 60)
+                .settingsAnchor(.modelFallbacks)
             }
             Section {
                 SettingsFooter("Agent-specific model defaults and thinking levels (Compact and others) are configured in Settings > Agents.")
@@ -95,6 +98,7 @@ struct ModelsSettingsView: View {
                         SettingTitle(title: "Auto routing", detail: "Evaluation model and difficulty tiers")
                     }
                     .surfaceListRow(minHeight: 60)
+                    .settingsAnchor(.autoRoutingTiers)
                 } header: { SettingsHeader("Auto routing") }
             }
         }

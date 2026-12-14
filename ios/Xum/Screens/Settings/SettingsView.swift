@@ -10,8 +10,25 @@ struct SettingsView: View {
     @AppStorage(AlertKind.finished.settingKey) private var alertFinished = true
     @AppStorage(AlertKind.needsYou.settingKey) private var alertNeedsYou = true
     @AppStorage(AlertKind.failed.settingKey) private var alertFailed = true
+    @State private var query = ""
+
+    private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
+        Group {
+            if searching { searchResults } else { settingsList }
+        }
+        // The web's settings search (SettingsSearchResults.tsx): results replace the nav rows
+        // while the query is non-empty.
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: Text("Settings"))
+        .navigationTitle("Settings")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar { ListToolbar(newChat: sidebar) }
+        // Agent discovery needs a project, which a just-switched server lists a moment later.
+        .task(id: "\(model.servers.currentID ?? "")|\(model.list?.projects.isEmpty ?? true)") { await loadStats() }
+    }
+
+    private var settingsList: some View {
         List {
             serverSection
             deviceSection
@@ -21,11 +38,92 @@ struct SettingsView: View {
         .listSectionSpacing(sidebar ? 12 : 20)
         .scrollContentBackground(.hidden)
         .background(XumColor.surfacePrimary.ignoresSafeArea())
-        .navigationTitle("Settings")
-        .navigationBarTitleDisplayMode(.large)
-        .toolbar { ListToolbar(newChat: sidebar) }
-        // Agent discovery needs a project, which a just-switched server lists a moment later.
-        .task(id: "\(model.servers.currentID ?? "")|\(model.list?.projects.isEmpty ?? true)") { await loadStats() }
+    }
+
+    // MARK: Search results
+
+    private var searchContext: SettingsSearchContext {
+        let experiments = model.serverSettings.config?["experiments"]?.object ?? [:]
+        return SettingsSearchContext(
+            experiments: Set(experiments.filter { $0.value.bool == true }.map(\.key)),
+            providers: SettingsSearchContext.providers(model.providersConfig),
+            customProviderIds: SettingsSearchContext.customProviderIds(model.providersConfig),
+            inDemo: model.inDemo)
+    }
+
+    private var searchGroups: [(section: SettingsSearchSection, results: [SettingsSearchResult])] {
+        groupSettingsSearchResults(searchSettings(buildSettingsSearchIndex(searchContext), query))
+    }
+
+    @ViewBuilder
+    private var searchResults: some View {
+        let groups = searchGroups
+        if groups.isEmpty {
+            ContentUnavailableView.search(text: query)
+                .background(XumColor.surfacePrimary.ignoresSafeArea())
+        } else {
+            List {
+                ForEach(groups, id: \.section) { group in
+                    Section {
+                        ForEach(group.results) { result in resultRow(result) }
+                    } header: {
+                        // The web's group › section caption, uppercased by the List like the web's.
+                        Text("\(group.section.group.label) › \(group.section.label)")
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(sidebar ? 12 : 20)
+            .scrollContentBackground(.hidden)
+            .background(XumColor.surfacePrimary.ignoresSafeArea())
+        }
+    }
+
+    /// A result row (SearchResultRow.tsx): the marked label, the kind tag or experiment note and
+    /// the marked description. Opening it clears the query and opens the entry's page.
+    private func resultRow(_ result: SettingsSearchResult) -> some View {
+        let entry = result.entry
+        return Button {
+            open(entry)
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(highlightedText(entry.label, query: query))
+                        .textStyle(.rowTitle)
+                        .foregroundStyle(XumColor.contentPrimary)
+                    if entry.kind == .section || entry.kind == .provider {
+                        Text(entry.kind == .section ? "Section" : "Provider")
+                            .textStyle(.caption)
+                            .foregroundStyle(XumColor.contentSecondary)
+                    }
+                    if entry.kind == .experiment {
+                        Label("Experiment", systemImage: "flask")
+                            .textStyle(.caption)
+                            .foregroundStyle(XumColor.warning)
+                    }
+                }
+                if let description = entry.description {
+                    Text(highlightedText(description, query: query))
+                        .textStyle(.caption)
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .lineLimit(2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .surfaceListRow(minHeight: 44)
+    }
+
+    private func open(_ entry: SettingsSearchEntry) {
+        query = ""
+        model.settingsRowFocus = SettingsRowFocus(page: entry.section.page, anchor: entry.anchor)
+        if sidebar {
+            model.settingsPage = entry.section.page
+        } else {
+            model.settingsPath.append(entry.section.page)
+        }
     }
 
     static var appVersion: String {
@@ -302,25 +400,25 @@ enum SettingsPage: Hashable {
 
     @ViewBuilder private var content: some View {
         switch self {
-        case .serverAppearance: ServerAppearanceSettingsView()
-        case .terminal: TerminalEditorSettingsView()
-        case .behavior: BehaviorSettingsView()
-        case .heartbeat: HeartbeatSettingsView()
-        case .instructions: InstructionsSettingsView()
-        case .memory: MemorySettingsView()
-        case .agents: AgentsSettingsView()
-        case .runtimes: RuntimesSettingsView()
-        case .sandbox: SandboxSettingsView()
-        case .projectTrust: ProjectTrustSettingsView()
-        case .secrets: SecretsSettingsView()
-        case .experiments: ExperimentsSettingsView()
-        case .backup: BackupSettingsView()
-        case .plugins: PluginsSettingsView()
-        case .providers: ProvidersSettingsView()
-        case .models: ModelsSettingsView()
-        case .mcp: MCPSettingsView()
-        case .serverAccess: CurrentServerAccessView()
-        case .notifications: NotificationSettingsView()
+        case .serverAppearance: ServerAppearanceSettingsView().settingsAnchorScope(.serverAppearance)
+        case .terminal: TerminalEditorSettingsView().settingsAnchorScope(.terminal)
+        case .behavior: BehaviorSettingsView().settingsAnchorScope(.behavior)
+        case .heartbeat: HeartbeatSettingsView().settingsAnchorScope(.heartbeat)
+        case .instructions: InstructionsSettingsView().settingsAnchorScope(.instructions)
+        case .memory: MemorySettingsView().settingsAnchorScope(.memory)
+        case .agents: AgentsSettingsView().settingsAnchorScope(.agents)
+        case .runtimes: RuntimesSettingsView().settingsAnchorScope(.runtimes)
+        case .sandbox: SandboxSettingsView().settingsAnchorScope(.sandbox)
+        case .projectTrust: ProjectTrustSettingsView().settingsAnchorScope(.projectTrust)
+        case .secrets: SecretsSettingsView().settingsAnchorScope(.secrets)
+        case .experiments: ExperimentsSettingsView().settingsAnchorScope(.experiments)
+        case .backup: BackupSettingsView().settingsAnchorScope(.backup)
+        case .plugins: PluginsSettingsView().settingsAnchorScope(.plugins)
+        case .providers: ProvidersSettingsView().settingsAnchorScope(.providers)
+        case .models: ModelsSettingsView().settingsAnchorScope(.models)
+        case .mcp: MCPSettingsView().settingsAnchorScope(.mcp)
+        case .serverAccess: CurrentServerAccessView().settingsAnchorScope(.serverAccess)
+        case .notifications: NotificationSettingsView().settingsAnchorScope(.notifications)
         }
     }
 }

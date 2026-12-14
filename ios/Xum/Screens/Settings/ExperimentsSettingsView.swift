@@ -38,6 +38,7 @@ struct ExperimentsSettingsView: View {
             // No optimistic state, as on the web: the switch shows the config read after the write.
             await s.send(ExperimentSettings.calls(toggling: exp.id, v))
         }
+        .settingsAnchor(.experimentRow(exp.id))
         if on, let config = ExperimentSettings.configPages[exp.id] {
             NavigationLink { config.page.view } label: {
                 Label("Configure in \(config.label)", systemImage: "gearshape").textStyle(.callout).foregroundStyle(XumColor.contentLink)

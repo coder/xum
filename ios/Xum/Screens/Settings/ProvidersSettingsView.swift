@@ -84,6 +84,7 @@ struct ProvidersSettingsView: View {
                                     .map(ProviderSettings.routeDisplayName).joined(separator: ", "))
                             }
                             .surfaceListRow(minHeight: 60)
+                            .settingsAnchor(.routePriority)
                         }
                         ForEach(group.ids, id: \.self) { id in
                             NavigationLink {
@@ -92,12 +93,14 @@ struct ProvidersSettingsView: View {
                                 SettingTitle(title: providers.displayName(id), detail: providers.status(id))
                             }
                             .surfaceListRow(minHeight: 60)
+                            .settingsAnchor(.providerCard(id))
                         }
                         if group.kind == "custom" {
                             NavigationLink {
                                 CustomProviderForm(providers: providers)
                             } label: { Label("Add a custom provider", systemImage: "plus") }
                                 .surfaceListRow()
+                                .settingsAnchor(.addCustomProvider)
                         }
                     } header: { SettingsHeader(group.title) }
                 }
@@ -107,12 +110,14 @@ struct ProvidersSettingsView: View {
                 Section {
                     NavigationLink { TypeSafeKeyView(providers: providers) } label: { SettingTitle(title: "TypeSafe") }
                         .surfaceListRow()
+                        .settingsAnchor(.evaluationCredential)
                 } header: { SettingsHeader("Evaluation") }
             }
             Section {
                 SettingSwitch(title: "Count AI calls from bash commands", isOn: s.config?["bashAiProxyEnabled"]?.bool == true) { on in
                     await s.send(ProviderCalls.bashAiProxy(on)) { c in c = c.mergePatched(with: ["bashAiProxyEnabled": .bool(on)]) }
                 }
+                .settingsAnchor(.bashAiCalls)
             } header: { SettingsHeader("Bash commands") } footer: {
                 SettingsFooter("Bash commands get ANTHROPIC_BASE_URL, OPENAI_BASE_URL and a workspace key that point at Xum (on SSH and Coder hosts through a reverse SSH forward). Xum forwards their calls with the API keys above and adds the tokens and cost to the workspace's Cost tab and to Analytics. Agent CLIs that you start in bash, such as Claude Code, then bill these API keys instead of your subscription. When off, new commands get no proxy variables, and Xum refuses calls from commands that still hold a workspace key. Xum skips a provider when secrets set its variables or Xum has no key for it, and skips all providers in untrusted projects, with XUM_DISABLE_PROJECT_AUTOMATION=1, and in Docker and devcontainer workspaces. Xum logs each skip.")
             }

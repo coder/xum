@@ -26,6 +26,7 @@ struct LanAccessSection: View {
                     : "Where xum listens for HTTP + WS connections")
             }
             .pickerStyle(.menu).tint(XumColor.contentSecondary).surfaceListRow(minHeight: 64)
+            .settingsAnchor(.lanBind)
             if form.hostMode == "custom" {
                 field("Custom host", "Example: 192.168.1.10 or 100.x.y.z", "e.g. 192.168.1.10", $form.customHost, .URL)
             }
