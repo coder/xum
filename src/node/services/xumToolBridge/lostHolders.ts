@@ -6,6 +6,7 @@
  * so the next start finds it open. Its children are stopped, and the workspace is told once how to
  * re-attach each, so that its output goes where it went before.
  */
+import * as path from "node:path";
 import type { BridgeCallRecord } from "@/common/types/stream";
 import { judgeHolder, type HolderEvidence } from "@/node/utils/concurrency/processLiveness";
 import type { BridgeCallForRecovery } from "./bridgeCallLog";
@@ -188,4 +189,12 @@ export function lostHoldersNotice(children: readonly LostHolderChild[]): string 
     "Xum restarted, and the `xum tool` calls that held these sub-agents' output ended with it, so Xum stopped them: nothing prints what they say until you re-attach them. Re-attach each before you message it, with a bash call with async_after_ms 0, so its answer goes where its output went before:",
     ...children.map(reattachLine),
   ].join("\n");
+}
+
+/**
+ * The claim a backend holds while it recovers the calls a restart cut
+ * (TaskService.claimLostHolderRecovery), so backends sharing the root tell each workspace once.
+ */
+export function lostHolderRecoveryLockPath(rootDir: string): string {
+  return path.join(rootDir, "locks", "lost-holder-recovery.lock");
 }

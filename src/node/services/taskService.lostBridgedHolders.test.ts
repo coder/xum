@@ -317,7 +317,26 @@ async function restartOver(
     (await readBridgeCalls(path.join(config.sessionsDir, holder))).find(
       (record) => record.callId === `xumtool-${holder}-${tag}`
     );
-  return { config, taskService, historyService, sendsTo, callOf, promptsAtSends, resetContext };
+  return {
+    config,
+    taskService,
+    historyService,
+    sendsTo,
+    callOf,
+    promptsAtSends,
+    resetContext,
+    workspaceService,
+  };
+}
+
+/** The end rows a holder's side log has for its call. */
+async function endRowsOf(sessionsDir: string, holder: string, tag = "1") {
+  const file = path.join(sessionsDir, holder, BRIDGE_CALL_LOG_FILE);
+  return (await fs.readFile(file, "utf8"))
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((row) => row.callId === `xumtool-${holder}-${tag}` && row.kind === "end");
 }
 
 describe("the next start after a restart cut a bash-only child's holder", () => {
@@ -347,6 +366,52 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
       expect(sendsTo(PARENT)).toHaveLength(1);
     }
   );
+
+  // Two backends can share one root (the desktop app beside a `xum server`), and both start over
+  // the same cut call: one of them tells the parent, once.
+  test("two backends that start over the same cut call tell the parent once", async () => {
+    const { config, taskService, workspaceService, sendsTo } = await restartOver(
+      [child(CHILD, PARENT, { taskStatus: "running" })],
+      [{ holder: PARENT, taskId: CHILD }]
+    );
+    const otherBackend = createTaskServiceHarness(config, { workspaceService }).taskService;
+
+    await Promise.all([
+      taskService.recoverInterruptedTasks(),
+      otherBackend.recoverInterruptedTasks(),
+    ]);
+
+    expect(sendsTo(PARENT)).toHaveLength(1);
+    expect(await endRowsOf(config.sessionsDir, PARENT)).toHaveLength(1);
+    expect(sendsTo(CHILD)).toHaveLength(0);
+  });
+
+  // One claim covers the root: a backend that told the child without knowing its own holder was
+  // cut would wake it, and its answer would pass every file.
+  test("two backends that start over a nested cut keep the child's notice for its re-attach", async () => {
+    const { config, taskService, workspaceService, sendsTo } = await restartOver(
+      [
+        child(CHILD, PARENT, { taskStatus: "running" }),
+        child(GRANDCHILD, CHILD, { taskStatus: "running" }),
+      ],
+      [
+        { holder: PARENT, taskId: CHILD },
+        { holder: CHILD, taskId: GRANDCHILD },
+      ]
+    );
+    const otherBackend = createTaskServiceHarness(config, { workspaceService }).taskService;
+
+    await Promise.all([
+      taskService.recoverInterruptedTasks(),
+      otherBackend.recoverInterruptedTasks(),
+    ]);
+
+    expect(sendsTo(PARENT)).toHaveLength(1);
+    expect(sendsTo(CHILD)).toHaveLength(0);
+    expect(sendsTo(GRANDCHILD)).toHaveLength(0);
+    const kept = findWorkspaceInConfig(config, CHILD)?.taskPrompt ?? "";
+    expect(kept.split(`--task_id ${GRANDCHILD} --wait`)).toHaveLength(2);
+  });
 
   test("a notice the parent does not take leaves the call open, and the next start sends it", async () => {
     const { taskService, sendsTo, callOf } = await restartOver(

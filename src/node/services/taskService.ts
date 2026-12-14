@@ -150,6 +150,10 @@ import { MultiProjectRuntime } from "@/node/runtime/multiProjectRuntime";
 import { runBackgroundInit } from "@/node/runtime/runtimeFactory";
 import type { LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
 import {
+  acquireCrossProcessLock,
+  CrossProcessLockTimeoutError,
+} from "@/node/utils/main/crossProcessLock";
+import {
   WorkspaceMutationInProgressError,
   workspaceUseLeasesFor,
   type WorkspaceUseLease,
@@ -371,6 +375,7 @@ import {
 import {
   holderCommandOf,
   LOST_HOLDER_OUTPUT,
+  lostHolderRecoveryLockPath,
   lostHoldersNotice,
   lostHoldersOf,
   type LostHolder,
@@ -468,6 +473,63 @@ interface LostHolderNotice {
   readonly workspaceId: string;
   readonly lost: readonly LostHolder[];
   readonly children: readonly CutChild[];
+  /** This backend's claim on the recovery, held until the notice is told or given up. */
+  readonly releaseClaim: () => Promise<void>;
+}
+
+/**
+ * Renewal cadence of the lost-holder recovery claim, for the lock kit only: no build reclaims it
+ * by age.
+ */
+const LOST_HOLDER_RECOVERY_LOCK_STALE_MS = 5 * 60 * 1000;
+
+/** What startup recovery of the cut calls hands on: the notices, or the children it left alone. */
+interface LostHolderRecovery {
+  readonly notices: readonly LostHolderNotice[];
+  /**
+   * This backend did not claim the recovery: the claimer stops these children, or the next start
+   * does, so no re-drive here runs them.
+   */
+  readonly leftToOtherBackend: readonly string[];
+}
+
+/**
+ * Gives each notice its share of the one recovery claim: each lets go once, and the last one
+ * out releases the claim.
+ */
+function shareLostHolderClaim(
+  notices: ReadonlyArray<Omit<LostHolderNotice, "releaseClaim">>,
+  releaseClaim: () => Promise<void>
+): LostHolderNotice[] {
+  let holders = notices.length;
+  return notices.map((notice) => {
+    let released = false;
+    return {
+      ...notice,
+      releaseClaim: async () => {
+        if (released) return;
+        released = true;
+        holders--;
+        if (holders === 0) await releaseClaim();
+      },
+    };
+  });
+}
+
+/**
+ * Releases the recovery claims of notices that startup never handed to delivery: a shutdown can
+ * end recovery before they go out, and a claim held by this live process blocks the next start.
+ */
+function unsentLostHolderClaims(notices: readonly LostHolderNotice[]) {
+  let handedOff = false;
+  return {
+    handOff: () => {
+      handedOff = true;
+    },
+    [Symbol.asyncDispose]: async () => {
+      if (!handedOff) await Promise.all(notices.map(({ releaseClaim }) => releaseClaim()));
+    },
+  };
 }
 
 /** A child a notice names, and the cut call whose command the notice shows for it. */
@@ -6601,10 +6663,13 @@ export class TaskService implements AgentTaskIntegration {
     // fencing treats the other backend's execution as superseded.
     const inUseElsewhere = await this.findTasksInUseByOtherBackends(startupConfig);
     // Before the re-drives and the queue drain below, which would run these children again.
-    const lostHolderNotices = await this.stopChildrenOfLostBridgedHolders(
+    const lostHolderRecovery = await this.stopChildrenOfLostBridgedHolders(
       startupStartedAt,
       inUseElsewhere
     );
+    for (const taskId of lostHolderRecovery.leftToOtherBackend) inUseElsewhere.add(taskId);
+    const lostHolderNotices = lostHolderRecovery.notices;
+    await using unsentClaims = unsentLostHolderClaims(lostHolderNotices);
 
     await this.recoverStaleStartingTasks(startupConfig, inUseElsewhere);
     await this.interruptStartupTasksOfInactiveWorkflows(inUseElsewhere);
@@ -6655,6 +6720,7 @@ export class TaskService implements AgentTaskIntegration {
       if (startupRecoveryCancelled(options, "running")) return;
       await this.resumeRunningTask(task.id, task, snapshot, tally);
     }
+    unsentClaims.handOff();
     await this.sendLostHolderNotices(lostHolderNotices);
 
     log.info("[startup] TaskService.recoverInterruptedTasks completed", {
@@ -7406,22 +7472,38 @@ export class TaskService implements AgentTaskIntegration {
    * whose output nothing prints any more. Stops those children, as a call stops what it started
    * when its CLI dies, and returns what each workspace is told (sendLostHolderNotices).
    * Never throws: startup goes on without it.
+   *
+   * Backends sharing this root (the desktop app beside a `xum server`) can start over the same
+   * open calls at once. Only the one that claims the recovery stops their children and tells the
+   * workspaces; the others leave those children to it (leftToOtherBackend).
    */
   private async stopChildrenOfLostBridgedHolders(
     startedAt: number,
     inUseElsewhere: ReadonlySet<string>
-  ): Promise<LostHolderNotice[]> {
-    const notices: LostHolderNotice[] = [];
-    for (const workspaceId of this.parentsOfHoldableTasks(inUseElsewhere)) {
-      // One workspace's unreadable side log must not leave the others' held children to the
-      // re-drives; its calls stay open for the next start.
+  ): Promise<LostHolderRecovery> {
+    const seen = await this.lostHoldersByWorkspace(
+      [...this.parentsOfHoldableTasks(inUseElsewhere)],
+      startedAt,
+      inUseElsewhere
+    );
+    if (seen.size === 0) return { notices: [], leftToOtherBackend: [] };
+    const releaseClaim = await this.claimLostHolderRecovery();
+    if (releaseClaim == null) {
+      const held = [...seen.values()].flatMap((lost) => lost.flatMap(({ taskIds }) => taskIds));
+      return { notices: [], leftToOtherBackend: held };
+    }
+    // Read again under the claim: a backend that held it first has told and ended these calls.
+    const again = await this.lostHoldersByWorkspace([...seen.keys()], startedAt, inUseElsewhere);
+    const notices: Array<Omit<LostHolderNotice, "releaseClaim">> = [];
+    for (const [workspaceId, lost] of again) {
+      // One workspace's failure must not leave the others' held children to the re-drives; its
+      // calls stay open for the next start.
       try {
-        const notice = await this.stopChildrenOfLostHoldersIn(
+        notices.push({
           workspaceId,
-          startedAt,
-          inUseElsewhere
-        );
-        if (notice != null) notices.push(notice);
+          lost,
+          children: await this.stopLostHolderChildren(workspaceId, lost),
+        });
       } catch (error) {
         log.warn("[startup] could not settle the bridged calls a restart cut", {
           workspaceId,
@@ -7429,24 +7511,81 @@ export class TaskService implements AgentTaskIntegration {
         });
       }
     }
-    return notices;
+    if (notices.length === 0) await releaseClaim();
+    return { notices: shareLostHolderClaim(notices, releaseClaim), leftToOtherBackend: [] };
   }
 
-  /** stopChildrenOfLostBridgedHolders for one workspace; null when none of its calls was cut. */
-  private async stopChildrenOfLostHoldersIn(
+  /** Each listed workspace's calls the restart cut that this backend may settle, if it has any. */
+  private async lostHoldersByWorkspace(
+    workspaceIds: readonly string[],
+    startedAt: number,
+    inUseElsewhere: ReadonlySet<string>
+  ): Promise<Map<string, LostHolder[]>> {
+    const byWorkspace = new Map<string, LostHolder[]>();
+    for (const workspaceId of workspaceIds) {
+      // One workspace's unreadable side log must not hide the others' cut calls.
+      try {
+        const lost = await this.lostHoldersIn(workspaceId, startedAt, inUseElsewhere);
+        if (lost.length > 0) byWorkspace.set(workspaceId, lost);
+      } catch (error) {
+        log.warn("[startup] could not read the bridged calls a restart cut", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+      }
+    }
+    return byWorkspace;
+  }
+
+  /** The workspace's calls the restart cut that this backend may settle. */
+  private async lostHoldersIn(
     workspaceId: string,
     startedAt: number,
     inUseElsewhere: ReadonlySet<string>
-  ): Promise<LostHolderNotice | null> {
+  ): Promise<LostHolder[]> {
     const calls = await readBridgeCallsForRecovery(path.join(this.config.sessionsDir, workspaceId));
     // A call whose children another live backend runs may still be open there, and a stop would
     // end that backend's work: leave it be.
-    const lost = lostHoldersOf(calls, startedAt).filter(
+    return lostHoldersOf(calls, startedAt).filter(
       ({ taskIds }) => !this.reachesForeignWork(taskIds, inUseElsewhere)
     );
-    if (lost.length === 0) return null;
-    const children = await this.stopLostHolderChildren(workspaceId, lost);
-    return { workspaceId, lost, children };
+  }
+
+  /**
+   * Claims the recovery of this root's cut calls across the backends sharing it. One claim for
+   * the whole root: a nested holder's notice goes into its kept prompt only when the backend
+   * that tells it also knows its own holder was cut. The claim dies with its process, and its
+   * release never throws. Null while another live backend holds it, or when the claim can't be
+   * taken: then no backend here settles the calls, and they stay open for the next start.
+   */
+  private async claimLostHolderRecovery(): Promise<(() => Promise<void>) | null> {
+    try {
+      const release = await acquireCrossProcessLock({
+        lockPath: lostHolderRecoveryLockPath(this.config.rootDir),
+        acquireTimeoutMs: 0,
+        staleMs: LOST_HOLDER_RECOVERY_LOCK_STALE_MS,
+        timeoutMessage: "Another Xum backend recovers the xum tool calls a restart cut",
+      });
+      return async () => {
+        try {
+          await release();
+        } catch (error) {
+          // A claim left behind dies with this process.
+          log.warn("[startup] could not release the lost-holder recovery claim", {
+            error: getErrorMessage(error),
+          });
+        }
+      };
+    } catch (error) {
+      if (error instanceof CrossProcessLockTimeoutError) {
+        log.info("[startup] another Xum backend recovers the bridged calls a restart cut");
+      } else {
+        log.warn("[startup] could not claim the recovery of the bridged calls a restart cut", {
+          error: getErrorMessage(error),
+        });
+      }
+      return null;
+    }
   }
 
   /** Whether a stop of these tasks would reach one another live backend runs: one or a descendant. */
@@ -7573,9 +7712,31 @@ export class TaskService implements AgentTaskIntegration {
       ...notices.filter(({ workspaceId }) => !cut.has(workspaceId)),
     ];
     for (const notice of ordered) {
-      const told = await this.tellLostHolders(notice, cut.has(notice.workspaceId));
+      await this.deliverLostHolderNotice(notice, cut.has(notice.workspaceId));
+    }
+  }
+
+  /**
+   * Tells one workspace, then releases the recovery claim, unless a busy workspace's notice
+   * waits for idle and keeps it. One workspace's failure leaves the next workspaces' notices.
+   */
+  private async deliverLostHolderNotice(
+    notice: LostHolderNotice,
+    itselfCut: boolean
+  ): Promise<void> {
+    let waitsForIdle = false;
+    try {
+      const told = await this.tellLostHolders(notice, itselfCut);
       if (told === "sent") await this.endLostHolderCalls(notice);
-      else if (told === "busy") this.tellLostHoldersOnceIdle(notice);
+      waitsForIdle = told === "busy";
+      if (waitsForIdle) this.tellLostHoldersOnceIdle(notice);
+    } catch (error) {
+      log.warn("[startup] could not tell a workspace its sub-agents lost their holder", {
+        workspaceId: notice.workspaceId,
+        error: getErrorMessage(error),
+      });
+    } finally {
+      if (!waitsForIdle) await notice.releaseClaim();
     }
   }
 
@@ -7643,7 +7804,10 @@ export class TaskService implements AgentTaskIntegration {
           error: getErrorMessage(error),
         });
       })
-      .finally(() => this.terminalAttention.untrackDrain(promise));
+      .finally(async () => {
+        await lostNotice.releaseClaim();
+        this.terminalAttention.untrackDrain(promise);
+      });
     this.terminalAttention.trackDrain(promise);
   }
 
