@@ -133,6 +133,22 @@ describe("the sidebar tree follows the creator", () => {
     expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["root", "target"]);
   });
 
+  it("keeps a workspace created by an idle sub-agent in its root's section", () => {
+    const section = `${PROJECT}/frontend`;
+    const rows = [
+      workspace("root", { subProjectPath: section }),
+      subAgent("finished", "root", { taskStatus: "reported", reportedAt: "2026-12-01T00:00:00Z" }),
+      created("target", "finished"),
+    ];
+
+    // The sidebar sections the rows it shows; the idle sub-agent is not one of them.
+    const shown = filterVisibleAgentRows(rows);
+    expect(shown.map((row) => row.id)).toEqual(["root", "target"]);
+    const { unsectioned, bySectionId } = partitionWorkspacesBySection(shown, [{ id: section }], rows);
+    expect(unsectioned).toEqual([]);
+    expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["root", "target"]);
+  });
+
   it("drops an orphaned sub-agent but keeps a created workspace without a listed creator", () => {
     const rows = [
       workspace("creator"),
