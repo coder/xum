@@ -2,6 +2,7 @@ import { lazyFileToolSandboxGate } from "@/node/services/agentSandbox/fileToolSa
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import { buildAgentTaskIndex, isMessagingIsolatedUsingIndex } from "@/node/services/agentTaskIndex";
 import { withExecutionScope } from "./tools/withExecutionScope";
+import { resolveTaskOutputSchema } from "@/node/services/taskStructuredOutput";
 import { getArtifactShelfRoot } from "@/node/services/artifactShelf";
 import { usesInstallationScopedPlans } from "@/common/utils/planStorage";
 import { resolvePlanFileLocation, withInstallationId } from "@/node/utils/runtime/planLocation";
@@ -1094,7 +1095,7 @@ function expectedCommonXumTools(
  * validation now rejects gets none: its final report needs no structured output.
  */
 function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boolean): unknown {
-  return legacyInvalid ? undefined : metadata.workflowTask?.outputSchema;
+  return legacyInvalid ? undefined : resolveTaskOutputSchema(metadata);
 }
 
 /**

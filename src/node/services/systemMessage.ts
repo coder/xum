@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 
 import type { WorkspaceMetadata } from "@/common/types/workspace";
+import { resolveTaskOutputSchema } from "@/node/services/taskStructuredOutput";
 import type { MCPServerMap } from "@/common/types/mcp";
 import type { RuntimeMode } from "@/common/types/runtime";
 import { RUNTIME_MODE, isSshSharedProjectDirRuntime } from "@/common/types/runtime";
@@ -525,7 +526,7 @@ export function extractToolInstructionsFromSources(
     ...getToolAvailabilityOptions({
       workspaceId: metadata.id,
       parentWorkspaceId: metadata.parentWorkspaceId,
-      hasOutputSchema: metadata.workflowTask?.outputSchema != null,
+      hasOutputSchema: resolveTaskOutputSchema(metadata) !== undefined,
     }),
     agentInstructions,
   });

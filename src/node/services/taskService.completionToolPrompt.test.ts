@@ -9,6 +9,7 @@ import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import { Err, Ok } from "@/common/types/result";
 import { taskRecoveryPromptDedupeKey } from "@/constants/agentMessaging";
 import type { TaskService } from "@/node/services/taskService";
+import { buildTaskCompletionRecoveryMessage } from "@/node/services/taskStructuredOutput";
 import type { TurnAdmissionToken, WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { makeWorkspaceHostFake } from "@/node/services/taskWorkspaceSeam.testUtils";
 import {
@@ -60,7 +61,6 @@ interface PromptOptions {
 }
 interface Internals {
   promptTaskForRequiredCompletionTool(id: string, options: PromptOptions): Promise<boolean>;
-  buildTaskCompletionRecoveryMessage(kind: string, structured: boolean, o: PromptOptions): string;
   attemptLedger: { admittedSendsByTaskId: Map<string, Set<{ token: TurnAdmissionToken }>> };
 }
 const internals = (taskService: TaskService) => taskService as unknown as Internals;
@@ -442,8 +442,8 @@ describe("TaskService.promptTaskForRequiredCompletionTool before the split", () 
     // The budget is charged before the send.
     expect(sent.chargedAtSend).toBe(1);
     const kind = agentId === "plan" ? "propose_plan" : "final_response";
+    expect(sent.message).toBe(buildTaskCompletionRecoveryMessage(kind, false, options));
     const internal = internals(t.taskService);
-    expect(sent.message).toBe(internal.buildTaskCompletionRecoveryMessage(kind, false, options));
     expect(sent.options).toStrictEqual({
       model: MODEL,
       agentId,

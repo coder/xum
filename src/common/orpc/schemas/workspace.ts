@@ -129,6 +129,13 @@ export const WorkflowTaskMetadataSchema = z.object({
   }),
 });
 
+// Shared by persisted config entries and workspace metadata, like WorkflowTaskMetadataSchema.
+// Loose (unknown) for the same self-healing reason: resolveTaskOutputSchema checks it at use.
+export const TaskOutputSchemaFieldSchema = z.unknown().optional().meta({
+  description:
+    "JSON Schema subset of the structured result this task's creator asked for (the task tool's output_schema): agent_report submits it and the final report carries it. A workflow step's schema lives in workflowTask.outputSchema instead. Builds before this field ignore it.",
+});
+
 /**
  * Shared description for the recipient-consent field on persisted config and published metadata.
  * The value is an opaque revocation GENERATION, not a bearer credential: the sender never supplies
@@ -306,6 +313,7 @@ export const WorkspaceMetadataSchema = z.object({
   workflowTask: WorkflowTaskMetadataSchema.optional().meta({
     description: "Workflow run/step metadata for workflow-spawned child tasks.",
   }),
+  taskOutputSchema: TaskOutputSchemaFieldSchema,
   bestOf: BestOfGroupSchema.optional().meta({
     description: "Grouping metadata for child tasks spawned from the same parent tool call.",
   }),

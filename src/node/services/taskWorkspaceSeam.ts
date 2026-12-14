@@ -129,6 +129,12 @@ export interface TaskCreateArgs {
     outputSchema?: unknown;
   };
   /**
+   * The structured result the creator asked for (the task tool's output_schema, already
+   * validated): the child gets agent_report with this input schema and its final report must
+   * carry a conforming structuredOutput. A workflow step's lives in workflowTask.outputSchema.
+   */
+  taskOutputSchema?: Record<string, unknown>;
+  /**
    * How the owner's stream-end treats this task while it is active. Derived from
    * launch intent: `run_in_background: true` -> "notify_on_terminal" (non-blocking
    * with terminal wake-up); foreground/default -> "blocking_until_terminal".

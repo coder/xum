@@ -95,7 +95,6 @@ import {
   INSTANCE_DISCOVERY_MAX_LIMIT,
   taskRecoveryPromptDedupeKey,
   taskRecoveryPromptDedupePrefix,
-  TASK_RECOVERY_DIAGNOSTIC_MAX_CHARS,
   SEND_ADMISSION_STALE_MESSAGE,
   TASK_REAWAKEN_LOST_SEND_BLOCKED_MESSAGE,
   WORKSPACE_STOP_IN_PROGRESS_SEND_BLOCKED_MESSAGE,
@@ -398,12 +397,14 @@ import {
 } from "@/node/services/terminalAttentionNotifier";
 import { readAgentWorkflowRunReferences } from "@/node/services/agentWorkflowRunReferences";
 import type { AgentWorkflowRunStrictPin } from "@/node/services/agentWorkflowRunReferences";
-import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
+import { validateJsonSchemaSubsetSchema } from "@/common/utils/jsonSchemaSubset";
 import {
-  formatJsonSchemaValidationErrors,
-  validateJsonSchemaSubset,
-  validateJsonSchemaSubsetSchema,
-} from "@/common/utils/jsonSchemaSubset";
+  buildTaskCompletionRecoveryMessage,
+  getTaskCompletionInstruction,
+  normalizeReportStructuredOutput,
+  resolveTaskOutputSchema,
+  structuredOutputDiagnostic,
+} from "@/node/services/taskStructuredOutput";
 
 export class AgentReportWaitTimeoutError extends Error {
   constructor() {
@@ -1088,20 +1089,6 @@ function lateTurnMessage(
   };
 }
 
-function getTaskCompletionInstruction(params: {
-  completionKind: "final_response" | "propose_plan";
-  requiresStructuredOutput?: boolean;
-}): string {
-  if (params.completionKind === "propose_plan") {
-    return "Call propose_plan exactly once now. Base it only on the planning work already completed in this workspace.";
-  }
-
-  const structuredInstruction = params.requiresStructuredOutput
-    ? "First call agent_report with the final structured output required by this workflow step. Then "
-    : "";
-  return `${structuredInstruction}respond with your final assistant message now. Base it only on the work already completed in this workspace.`;
-}
-
 type AgentReportFinalizationResult =
   | { finalized: true }
   | {
@@ -1176,17 +1163,6 @@ function agentMessageTriggerMuxMetadata(
     : { type: "agent-peer-message", ...trigger };
 }
 
-function formatStructuredOutputValidationMessage(params: {
-  workflowTask: NonNullable<WorkspaceConfigEntry["workflowTask"]>;
-  errors: Array<{ path: string; message: string }>;
-}): string {
-  const stepLabel = params.workflowTask.stepId
-    ? ` for workflow step ${params.workflowTask.stepId}`
-    : "";
-  const errorSummary = formatJsonSchemaValidationErrors(params.errors, { maxErrors: 5 });
-  return `agent_report structuredOutput failed schema validation${stepLabel}: ${errorSummary}`;
-}
-
 /** Entry selected to continue a host-cut turn; undefined for genuine or blocked stops. */
 function continuationEntryIdOfStopCause(
   stopCause: StreamStopCause | undefined
@@ -1196,66 +1172,6 @@ function continuationEntryIdOfStopCause(
     return stopCause.continuationEntryId;
   }
   return undefined;
-}
-
-function normalizeWorkflowAgentReportArgsForWorkflowTask(
-  workflowTask: WorkspaceConfigEntry["workflowTask"] | undefined,
-  reportArgs: {
-    reportMarkdown: string;
-    title?: string;
-    structuredOutput?: unknown;
-    planFilePath?: string;
-  }
-): { reportMarkdown: string; title?: string; structuredOutput?: unknown; planFilePath?: string } {
-  if (workflowTask?.outputSchema === undefined || reportArgs.structuredOutput === undefined) {
-    return reportArgs;
-  }
-  return {
-    ...reportArgs,
-    structuredOutput: normalizeWorkflowAgentReportPayloadForHostSchema(
-      workflowTask.outputSchema,
-      reportArgs.structuredOutput
-    ),
-  };
-}
-
-function validateWorkflowAgentReportStructuredOutput(params: {
-  workflowTask?: WorkspaceConfigEntry["workflowTask"];
-  reportArgs: { structuredOutput?: unknown };
-  allowLegacyInvalidOutputSchema: boolean;
-}): string | null {
-  const workflowTask = params.workflowTask;
-  if (workflowTask?.outputSchema === undefined) {
-    return null;
-  }
-
-  if (params.allowLegacyInvalidOutputSchema) {
-    return null;
-  }
-
-  if (
-    !Object.hasOwn(params.reportArgs, "structuredOutput") ||
-    params.reportArgs.structuredOutput === undefined
-  ) {
-    return formatStructuredOutputValidationMessage({
-      workflowTask,
-      errors: [{ path: "$.structuredOutput", message: "Required property is missing" }],
-    });
-  }
-
-  const structuredOutput = normalizeWorkflowAgentReportPayloadForHostSchema(
-    workflowTask.outputSchema,
-    params.reportArgs.structuredOutput
-  );
-  const validation = validateJsonSchemaSubset(workflowTask.outputSchema, structuredOutput);
-  if (validation.success) {
-    return null;
-  }
-
-  return formatStructuredOutputValidationMessage({
-    workflowTask,
-    errors: validation.errors,
-  });
 }
 
 function isAgentRunnableAsChild(
@@ -1654,6 +1570,8 @@ interface TaskLaunchPlan {
   skipInitHook: boolean;
   preferredTrunkBranch?: string;
   workflowTask?: TaskCreateArgs["workflowTask"];
+  /** The task output schema for the row (a new reservation's) to persist. */
+  taskOutputSchema?: unknown;
   bestOf?: TaskCreateArgs["bestOf"];
   onRefusal?: TaskCreateArgs["onRefusal"];
   attentionPolicy?: TaskCreateArgs["attentionPolicy"];
@@ -3247,7 +3165,7 @@ function buildTaskTurnSendOptions(
 interface CompletionPromptOptions {
   reason?: "startup" | "stream_end" | "error";
   error?: Pick<ErrorEvent, "error" | "errorType">;
-  /** formatStructuredOutputValidationMessage output for an invalid agent_report. */
+  /** structuredOutputDiagnostic's finding for an invalid agent_report. */
   structuredOutputDiagnostic?: string;
   /**
    * A caller that decided this prompt for exactly one attempt (the startup re-drive's rotated
@@ -3457,11 +3375,6 @@ function toAgentTaskReport(source: AgentTaskReport): AgentTaskReport {
     model: source.model,
     thinkingLevel: source.thinkingLevel,
   };
-}
-
-function truncateSingleLine(text: string, maxChars: number): string {
-  const singleLine = text.split(/[\r\n\u2028\u2029]/u, 1)[0].trim();
-  return singleLine.length <= maxChars ? singleLine : `${singleLine.slice(0, maxChars - 1)}…`;
 }
 
 /**
@@ -8354,6 +8267,7 @@ export class TaskService implements AgentTaskIntegration {
       taskAiPins: plan.taskAiPins,
       skipInitHook: plan.skipInitHook,
       workflowTask: plan.args.workflowTask,
+      taskOutputSchema: plan.args.taskOutputSchema,
       bestOf: plan.normalizedBestOf,
       onRefusal: plan.args.onRefusal,
       attentionPolicy: plan.args.attentionPolicy,
@@ -8685,6 +8599,7 @@ export class TaskService implements AgentTaskIntegration {
           agentId: plan.agentId,
           agentType: plan.agentType,
           workflowTask: plan.workflowTask,
+          taskOutputSchema: plan.taskOutputSchema,
           bestOf: plan.bestOf,
           taskStatus: canceledInsideCommit ? "interrupted" : plan.status,
           taskLaunchError: canceledInsideCommit ? TASK_RESERVATION_CANCELED_MESSAGE : undefined,
@@ -10736,6 +10651,7 @@ export class TaskService implements AgentTaskIntegration {
       parentWorkspaceId,
       agentType: plan.agentType,
       workflowTask: plan.args.workflowTask,
+      taskOutputSchema: plan.args.taskOutputSchema,
       bestOf: plan.normalizedBestOf,
       taskStatus: "running",
       // Direct (unqueued) launch: this write is the admission, so it stamps the attempt id the
@@ -11324,6 +11240,7 @@ export class TaskService implements AgentTaskIntegration {
       agentId: plan.agentId,
       agentType: plan.agentType,
       workflowTask: plan.args.workflowTask,
+      taskOutputSchema: plan.args.taskOutputSchema,
       bestOf: plan.normalizedBestOf,
       taskStatus: "queued",
       // Never admitted: the queue drain's launch CAS rotates it and takes ownership.
@@ -16863,7 +16780,7 @@ export class TaskService implements AgentTaskIntegration {
       ? "propose_plan"
       : "final_response";
     const requiresStructuredOutput =
-      freshEntry.workspace.workflowTask?.outputSchema !== undefined &&
+      resolveTaskOutputSchema(freshEntry.workspace) !== undefined &&
       !(await this.shouldAllowLegacyInvalidWorkflowOutputSchema(taskId, freshEntry));
     const model = freshEntry.workspace.taskModelString ?? defaultModel;
     const agentId = resolveTaskAgentIdForResume(freshEntry.workspace);
@@ -19949,6 +19866,7 @@ export class TaskService implements AgentTaskIntegration {
       skipInitHook: request.skipInitHook,
       preferredTrunkBranch: task.taskTrunkBranch,
       workflowTask: task.workflowTask,
+      taskOutputSchema: task.taskOutputSchema,
       bestOf: this.getEffectiveTaskGroup(taskId, task),
       attemptId,
       launchLease,
@@ -20458,49 +20376,6 @@ export class TaskService implements AgentTaskIntegration {
     await this.emitWorkspaceMetadata(workspaceId);
   }
 
-  private buildTaskCompletionRecoveryMessage(
-    completionKind: "final_response" | "propose_plan",
-    requiresStructuredOutput: boolean,
-    options?: {
-      reason?: "startup" | "stream_end" | "error";
-      error?: Pick<ErrorEvent, "error" | "errorType">;
-      structuredOutputDiagnostic?: string;
-    }
-  ): string {
-    const completionLabel =
-      completionKind === "propose_plan" ? "propose_plan" : "final assistant response";
-    const completionInstruction = getTaskCompletionInstruction({
-      completionKind,
-      requiresStructuredOutput,
-    });
-    const noExtraWorkInstruction =
-      completionKind === "propose_plan"
-        ? "Do not continue planning or call other tools."
-        : requiresStructuredOutput
-          ? "Do not continue investigating or call tools other than agent_report."
-          : "Do not continue investigating or call other tools.";
-
-    switch (options?.reason) {
-      case "startup":
-        return `This task is awaiting its ${completionLabel}. ${noExtraWorkInstruction} ${completionInstruction}`;
-      case "error": {
-        const errorType = options.error?.errorType
-          ? ` (last error: ${options.error.errorType})`
-          : "";
-        // Only the schema validator's own diagnostic is echoed to the model, bounded to one
-        // line; arbitrary provider error text never enters the prompt.
-        const diagnostic =
-          options.structuredOutputDiagnostic != null
-            ? ` ${truncateSingleLine(options.structuredOutputDiagnostic, TASK_RECOVERY_DIAGNOSTIC_MAX_CHARS)}`
-            : "";
-        return `The previous ${completionLabel} attempt failed${errorType}.${diagnostic} ${noExtraWorkInstruction} ${completionInstruction}`;
-      }
-      case "stream_end":
-      default:
-        return `Your stream ended without a ${completionLabel}. ${noExtraWorkInstruction} ${completionInstruction}`;
-    }
-  }
-
   private async promptTaskForRequiredCompletionTool(
     workspaceId: string,
     options: CompletionPromptOptions
@@ -20569,7 +20444,7 @@ export class TaskService implements AgentTaskIntegration {
     const isPlanLike = await this.isPlanLikeTaskWorkspace(entry);
     const completionKind = isPlanLike ? "propose_plan" : "final_response";
     const requiresStructuredOutput =
-      entry.workspace.workflowTask?.outputSchema !== undefined &&
+      resolveTaskOutputSchema(entry.workspace) !== undefined &&
       !(await this.shouldAllowLegacyInvalidWorkflowOutputSchema(workspaceId, entry));
     const plan: CompletionPromptPlan = { ...request, completionKind, requiresStructuredOutput };
 
@@ -20663,7 +20538,7 @@ export class TaskService implements AgentTaskIntegration {
 
     const taskTurnSendOptions = buildTaskTurnSendOptions(plan.entry.workspace);
     const startedAt = Date.now();
-    const recoveryMessage = this.buildTaskCompletionRecoveryMessage(
+    const recoveryMessage = buildTaskCompletionRecoveryMessage(
       plan.completionKind,
       plan.requiresStructuredOutput,
       options
@@ -21333,10 +21208,10 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<"deferred" | undefined> {
     const { event, workspaceId, entry } = ctx;
     const status = entry.workspace.taskStatus;
-    const workflowOutputSchema = entry.workspace.workflowTask?.outputSchema;
+    const outputSchema = resolveTaskOutputSchema(entry.workspace);
     const acceptsSchemaShapedWorkflowReport =
-      workflowOutputSchema !== undefined &&
-      validateJsonSchemaSubsetSchema(workflowOutputSchema, { requireObjectSchema: true }).success;
+      outputSchema !== undefined &&
+      validateJsonSchemaSubsetSchema(outputSchema, { requireObjectSchema: true }).success;
     // Missing finish reasons are not proof of a clean stop: providers may omit them and metadata
     // collection may time out. Only explicit `stop` can promote the final assistant response to the
     // terminal report; otherwise recovery asks the child to finish instead of finalizing an update.
@@ -24382,17 +24257,21 @@ export class TaskService implements AgentTaskIntegration {
       childWorkspaceId,
       latestEntryBeforeReport
     );
-    const reportArgs = normalizeWorkflowAgentReportArgsForWorkflowTask(
-      latestEntryBeforeReport?.workspace.workflowTask,
-      rawReportArgs
-    );
-    const validationMessage = validateWorkflowAgentReportStructuredOutput({
-      workflowTask: latestEntryBeforeReport?.workspace.workflowTask,
-      reportArgs,
-      allowLegacyInvalidOutputSchema,
-    });
+    const outputSchema =
+      latestEntryBeforeReport != null
+        ? resolveTaskOutputSchema(latestEntryBeforeReport.workspace)
+        : undefined;
+    const reportArgs = normalizeReportStructuredOutput(outputSchema, rawReportArgs);
+    const validationMessage =
+      outputSchema === undefined || allowLegacyInvalidOutputSchema
+        ? null
+        : structuredOutputDiagnostic(
+            outputSchema,
+            reportArgs,
+            latestEntryBeforeReport?.workspace.workflowTask?.stepId
+          );
     if (validationMessage != null) {
-      log.warn("Rejecting invalid workflow agent_report structured output", {
+      log.warn("Rejecting invalid agent_report structured output", {
         childWorkspaceId,
         workflowTask: latestEntryBeforeReport?.workspace.workflowTask,
         message: validationMessage,
