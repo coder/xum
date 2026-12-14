@@ -1077,8 +1077,7 @@ Custom planning instructions.
       "custom-plan",
       { runtimeFactory }
     );
-    expect(customPlanFrontmatter.subagent?.runnable).toBe(false);
-    expect(customPlanFrontmatter.subagent?.workflow_runnable).toBe(true);
+    expect(customPlanFrontmatter.subagent?.runnable).toBe(true);
     expect(customPlanFrontmatter.tools?.require).toEqual(["propose_plan"]);
   });
 

@@ -541,16 +541,6 @@ export interface WorkspaceTurnHost {
   ): Result<void>;
   /** Cancel the session's scheduled or starting auto-retry, as a user Stop does. Never throws. */
   abandonAutoRetry(workspaceId: string, reason: string): void;
-  replaceHistory(
-    workspaceId: string,
-    summaryMessage: MuxMessage,
-    options?: {
-      mode?: "destructive" | "append-compaction-boundary" | null;
-      deletePlanFile?: boolean;
-      /** See WorkspaceService.replaceHistory. */
-      admitsAppend?: () => boolean;
-    }
-  ): Promise<Result<void>>;
   waitForIdleAndNoQueuedMessages(workspaceId: string): Promise<void>;
   /** See WorkspaceService.refuseUnavailableGoalTurnAgent (#5402). */
   refuseUnavailableGoalTurnAgent(

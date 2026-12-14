@@ -3,7 +3,7 @@ import * as fsPromises from "fs/promises";
 
 import type { Config } from "@/node/config";
 import { type Workspace as WorkspaceConfigEntry } from "@/node/config";
-import { Err, Ok, type Result } from "@/common/types/result";
+import { Ok, type Result } from "@/common/types/result";
 import type { TaskService } from "@/node/services/taskService";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
 import {
@@ -203,35 +203,15 @@ describe("stale attempt effects after another backend admits a successor (#4414)
   );
 
   // ---------------------------------------------------------------------------------------------
-  // Plan-handoff history (#4308 thread ld5yy): B rotates while A awaits workspace metadata (getInfo).
+  // Proposed plan (#4308 thread ld5yy): B rotates while A awaits workspace metadata (getInfo).
   // ---------------------------------------------------------------------------------------------
-  /** A's plan turn ends with a successful propose_plan: the plan→exec auto-handoff runs. */
-  async function endPlanStream(taskService: TaskService, taskId: string) {
-    await streamEnd(taskService, {
-      type: "stream-end",
-      workspaceId: taskId,
-      messageId: "assistant-plan-output",
-      metadata: { model: "openai:gpt-5.2" },
-      parts: [
-        {
-          type: "dynamic-tool",
-          toolCallId: "propose-plan-call-1",
-          toolName: "propose_plan",
-          state: "output-available",
-          output: { success: true, planPath: "/tmp/test-plan.md" },
-          input: { plan: "test plan" },
-        },
-      ],
-    });
-  }
-
   test.each(["rotated", "untouched"] as const)(
-    "plan-handoff history: A's plan handoff never appends its compaction boundary to B's history (row %s during getInfo)",
+    "proposed plan: A's propose_plan outcome never lands on B's attempt (row %s during getInfo)",
     async (row) => {
-      const taskId = row === "rotated" ? "handoffrotated1" : "handoffcontrol1";
+      const taskId = row === "rotated" ? "planrotated1" : "plancontrol1";
       const config = await setupChild(taskId, { agentId: "plan", agentType: "plan" });
       let rotated = false;
-      const replaceHistory = mock((): Promise<Result<void>> => Promise.resolve(Ok(undefined)));
+      // No metadata, so no plan file: A asks for propose_plan again, fenced on its attempt.
       const getInfo = mock(async () => {
         if (row === "rotated" && !rotated) {
           rotated = true;
@@ -239,130 +219,41 @@ describe("stale attempt effects after another backend admits a successor (#4414)
         }
         return null;
       });
-      const { taskService, sendMessage, bound } = createHarness(config, {
-        getInfo: getInfo,
-        replaceHistory,
+      const { taskService, bound } = createHarness(config, { getInfo });
+      await streamEnd(taskService, {
+        type: "stream-end",
+        workspaceId: taskId,
+        messageId: "assistant-plan-output",
+        metadata: { model: "openai:gpt-5.2" },
+        parts: [
+          {
+            type: "dynamic-tool",
+            toolCallId: "propose-plan-call-1",
+            toolName: "propose_plan",
+            state: "output-available",
+            output: { success: true, planPath: "/tmp/test-plan.md" },
+            input: { plan: "test plan" },
+          },
+        ],
       });
-      await endPlanStream(taskService, taskId);
       expect(getInfo).toHaveBeenCalledTimes(1);
       if (row === "untouched") {
-        expect(replaceHistory).toHaveBeenCalledTimes(1);
         expect(findWorkspaceInConfig(config, taskId)).toMatchObject({
-          agentId: "exec",
+          agentId: "plan",
+          taskStatus: "awaiting_report",
           taskAttemptId: A,
         });
-        expect(sendMessage).toHaveBeenCalledTimes(1);
         expect(bound).toEqual([A]);
         return;
       }
       expect(rotated).toBe(true);
-      // The config handoff and kickoff already abort for B (#4308's rowSupersedes CAS) ...
+      // SAFE outcome: B's row keeps its status, and A's reminder is not admitted under B.
       expect(findWorkspaceInConfig(config, taskId)).toMatchObject({
         agentId: "plan",
         taskStatus: "running",
         taskAttemptId: B,
       });
-      expect(sendMessage).not.toHaveBeenCalled();
-      // ... SAFE outcome: B's history gets no plan compaction boundary from A either.
-      expect(replaceHistory).not.toHaveBeenCalled();
-    }
-  );
-
-  // #4414 case 5: the pre-write check is not atomic with the history write, so the handoff also
-  // hands replaceHistory a guard that the real one evaluates under the history write lock, right
-  // before the append (see HistoryService.appendToHistoryIf).
-  test("plan-handoff history: a re-admission during replaceHistory's own read gets no boundary from A", async () => {
-    const taskId = "handoffinwrite1";
-    const config = await setupChild(taskId, { agentId: "plan", agentType: "plan" });
-    const boundaries: string[] = [];
-    // Mirrors WorkspaceService.replaceHistory(append-compaction-boundary): read the current
-    // epoch's history, then append the boundary only if the guard admits it. B's admission
-    // lands during the read.
-    const replaceHistory = mock(
-      async (
-        _workspaceId: string,
-        summary: { id: string },
-        options?: { admitsAppend?: () => boolean }
-      ): Promise<Result<void>> => {
-        await rotateOnOtherBackend(taskId, "running");
-        if (options?.admitsAppend?.() === false) return Err("history append refused");
-        boundaries.push(summary.id);
-        return Ok(undefined);
-      }
-    );
-    const { taskService, sendMessage } = createHarness(config, {
-      getInfo: mock(() => Promise.resolve(null)),
-      replaceHistory,
-    });
-    await endPlanStream(taskService, taskId);
-    expect(replaceHistory).toHaveBeenCalledTimes(1);
-    // The rest of the handoff is fenced: B's row keeps its agent and gets no kickoff.
-    expect(findWorkspaceInConfig(config, taskId)).toMatchObject({
-      agentId: "plan",
-      taskAttemptId: B,
-    });
-    expect(sendMessage).not.toHaveBeenCalled();
-    // Safe outcome: B's history gets no boundary from A.
-    expect(boundaries).toEqual([]);
-  });
-
-  // ---------------------------------------------------------------------------------------------
-  // Plan-handoff kickoff (#4308 thread lhXRF): B takes the row after the handoff's config edit.
-  // ---------------------------------------------------------------------------------------------
-  test.each([
-    ["lost status write", "handoffkickst1"],
-    ["status written, then B admitted before the kickoff", "handoffkickad1"],
-    ["kickoff sent, then B admitted before it is dequeued", "handoffkickdq1"],
-  ] as const)(
-    'plan-handoff kickoff: A\'s "Implement the plan." never runs bound to B (%s)',
-    async (when, taskId) => {
-      const config = await setupChild(taskId, { agentId: "plan", agentType: "plan" });
-      let rotated = false;
-      const rotate = async () => {
-        if (rotated) return;
-        rotated = true;
-        await rotateOnOtherBackend(taskId, "running");
-      };
-      const { taskService, sendMessage, bound } = createHarness(
-        config,
-        {
-          getInfo: mock(() => Promise.resolve(null)),
-          replaceHistory: mock(() => Promise.resolve(Ok(undefined))),
-        },
-        when.startsWith("kickoff sent") ? rotate : undefined
-      );
-      const editOriginal = taskService.editWorkspaceEntry.bind(taskService);
-      spyOn(taskService, "editWorkspaceEntry").mockImplementation(async (...args) => {
-        const result = await editOriginal(...args);
-        // The handoff's agent switch just committed for A (the row is exec, still A's).
-        const ws = findWorkspaceInConfig(config, taskId);
-        if (when === "lost status write" && ws?.agentId === "exec" && ws.taskAttemptId === A) {
-          await rotate();
-        }
-        return result;
-      });
-      const emitOriginal = taskService.emitWorkspaceMetadata.bind(taskService);
-      spyOn(taskService, "emitWorkspaceMetadata").mockImplementation(async (...args) => {
-        // setTaskStatus(running) wrote for A and now publishes it: B lands before the kickoff.
-        const ws = findWorkspaceInConfig(config, taskId);
-        if (when.startsWith("status written") && ws?.agentId === "exec") await rotate();
-        return await emitOriginal(...args);
-      });
-      await endPlanStream(taskService, taskId);
-      expect(rotated).toBe(true);
-      // A's handoff edit landed before B took over; B's admission then owns the row.
-      expect(findWorkspaceInConfig(config, taskId)).toMatchObject({
-        agentId: "exec",
-        taskStatus: "running",
-        taskAttemptId: B,
-      });
       expect(bound).not.toContain(B);
-      if (when.startsWith("kickoff sent")) {
-        // Bound to A before the handoff; the host refuses the stale token at dequeue.
-        expect(bound).toEqual(["stale-token-refused"]);
-      } else {
-        expect(sendMessage).not.toHaveBeenCalled();
-      }
     }
   );
 

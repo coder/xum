@@ -15,7 +15,6 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     resumeStream: () => Promise.resolve(Ok({ started: true })),
     clearQueue: () => Ok(undefined),
     abandonAutoRetry: () => undefined,
-    replaceHistory: () => Promise.resolve(Ok(undefined)),
     waitForIdleAndNoQueuedMessages: () => Promise.resolve(),
     refuseUnavailableGoalTurnAgent: () => Promise.resolve(null),
     // No session behind the fake, so no compaction decision (WorkspaceService without a session).

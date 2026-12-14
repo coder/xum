@@ -14,13 +14,10 @@ import {
   upsertSubagentFailureArtifact,
 } from "@/node/services/subagentFailureArtifacts";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
-import { log } from "@/node/services/log";
 import { recordAgentWorkflowRunReference } from "@/node/services/agentWorkflowRunReferences";
 import { createRuntime } from "@/node/runtime/runtimeFactory";
 import { Ok, Err, type Result } from "@/common/types/result";
 import { formatSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
-import type { AgentAiDefaults, AgentAiSubagentProfile } from "@/common/types/agentAiDefaults";
-import type { ThinkingLevel } from "@/common/types/thinking";
 import type { StreamEndEvent } from "@/common/types/stream";
 import { createMuxMessage } from "@/common/types/message";
 import { isDynamicToolPart, type DynamicToolPart } from "@/common/types/toolParts";
@@ -31,7 +28,6 @@ import {
   createTestProject,
   createWorkspaceServiceMocks,
   findWorkspaceInConfig,
-  mergeTestAgentAiDefaults,
   projectWorkspace,
   saveWorkspaces,
   streamEnd,
@@ -1502,15 +1498,8 @@ describe("TaskService", () => {
   async function setupPlanModeStreamEndHarness(options?: {
     childAgentId?: string;
     childTaskStatus?: WorkspaceConfigEntry["taskStatus"];
-    childAiSettingsByAgent?: WorkspaceConfigEntry["aiSettingsByAgent"];
     workflowTask?: WorkspaceConfigEntry["workflowTask"];
     projectName?: string;
-    maxTaskNestingDepth?: number;
-    parentAiSettingsByAgent?: Record<string, { model: string; thinkingLevel: ThinkingLevel }>;
-    agentAiDefaults?: AgentAiDefaults;
-    subagentAiDefaults?: Record<string, AgentAiSubagentProfile>;
-    sendMessageOverride?: ReturnType<typeof mock>;
-    aiServiceOverrides?: Parameters<typeof createAIServiceMocks>[1];
   }) {
     const config = await createTestConfig(rootDir);
 
@@ -1522,7 +1511,8 @@ describe("TaskService", () => {
     const parentWorkspacePath = path.join(projectPath, "parent");
     const childWorkspacePath = path.join(projectPath, "child-plan");
 
-    if (childAgentId !== "plan") {
+    // Any other agent ID is a custom plan-like agent.
+    if (childAgentId !== "plan" && childAgentId !== "exec") {
       const customAgentDir = path.join(parentWorkspacePath, ".mux", "agents");
       await fsPromises.mkdir(customAgentDir, { recursive: true });
       await fsPromises.writeFile(
@@ -1540,11 +1530,6 @@ describe("TaskService", () => {
       );
     }
 
-    const agentAiDefaults = mergeTestAgentAiDefaults(
-      options?.agentAiDefaults,
-      options?.subagentAiDefaults
-    );
-
     await saveWorkspaces(
       config,
       projectPath,
@@ -1554,7 +1539,6 @@ describe("TaskService", () => {
           id: parentId,
           name: "parent",
           runtimeConfig,
-          aiSettingsByAgent: options?.parentAiSettingsByAgent,
         },
         {
           path: childWorkspacePath,
@@ -1566,18 +1550,11 @@ describe("TaskService", () => {
           taskStatus: options?.childTaskStatus ?? "running",
           workflowTask: options?.workflowTask,
           aiSettings: { model: "anthropic:claude-opus-4-6", thinkingLevel: "max" },
-          aiSettingsByAgent: options?.childAiSettingsByAgent,
           taskModelString: "openai:gpt-4o-mini",
           runtimeConfig,
         },
       ],
-      {
-        taskSettings: {
-          maxParallelAgentTasks: 3,
-          maxTaskNestingDepth: options?.maxTaskNestingDepth ?? 3,
-        },
-        agentAiDefaults,
-      }
+      { taskSettings: { maxParallelAgentTasks: 3, maxTaskNestingDepth: 3 } }
     );
 
     const getInfo = mock(() => ({
@@ -1588,25 +1565,15 @@ describe("TaskService", () => {
       runtimeConfig,
       namedWorkspacePath: childWorkspacePath,
     }));
-    const replaceHistory = mock((): Promise<Result<void>> => Promise.resolve(Ok(undefined)));
-    const { workspaceService, sendMessage } = createWorkspaceServiceMocks({
-      getInfo,
-      replaceHistory,
-      sendMessage: options?.sendMessageOverride,
+    const { workspaceService, sendMessage } = createWorkspaceServiceMocks({ getInfo });
+
+    const { aiService } = createAIServiceMocks(config);
+    const { taskService, historyService } = createTaskServiceHarness(config, {
+      workspaceService,
+      aiService,
     });
 
-    const { aiService, createModel } = createAIServiceMocks(config, options?.aiServiceOverrides);
-    const { taskService } = createTaskServiceHarness(config, { workspaceService, aiService });
-
-    return {
-      config,
-      projectPath,
-      childId,
-      sendMessage,
-      replaceHistory,
-      createModel,
-      taskService,
-    };
+    return { config, projectPath, childId, sendMessage, taskService, historyService };
   }
 
   function makeSuccessfulProposePlanStreamEndEvent(workspaceId: string): StreamEndEvent {
@@ -1628,332 +1595,89 @@ describe("TaskService", () => {
     };
   }
 
-  test("stream-end with propose_plan success triggers handoff instead of awaiting_report reminder", async () => {
-    const { config, childId, sendMessage, replaceHistory, taskService } =
-      await setupPlanModeStreamEndHarness();
-
-    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
-
-    expect(replaceHistory).toHaveBeenCalledWith(
-      childId,
-      expect.anything(),
-      expect.objectContaining({ mode: "append-compaction-boundary" })
-    );
-
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage).toHaveBeenCalledWith(
-      childId,
-      expect.stringContaining("Implement the plan"),
-      expect.objectContaining({
-        agentId: "exec",
-        model: "openai:gpt-4o-mini",
-        // Thinking inherits field-wise from the plan workspace's persisted
-        // settings ("max"), clamped by the resolved kickoff model's policy.
-        thinkingLevel: "high",
-      }),
-      expect.objectContaining({ synthetic: true })
-    );
-
-    const kickoffMessage = (sendMessage as unknown as { mock: { calls: Array<[string, string]> } })
-      .mock.calls[0]?.[1];
-    expect(kickoffMessage).not.toContain("agent_report");
-
-    const postCfg = config.loadConfigOrDefault();
-    const updatedTask = Array.from(postCfg.projects.values())
-      .flatMap((project) => project.workspaces)
-      .find((workspace) => workspace.id === childId);
-
-    expect(updatedTask?.agentId).toBe("exec");
-    expect(updatedTask?.taskStatus).toBe("running");
-  });
-
-  test("plan handoff uses the transitioning workspace Exec choice, not its parent", async () => {
-    const { config, childId, sendMessage, taskService } = await setupPlanModeStreamEndHarness({
-      childAiSettingsByAgent: { exec: { model: "openai:gpt-5.2", thinkingLevel: "high" } },
-      parentAiSettingsByAgent: { exec: { model: "openai:gpt-5.3-codex", thinkingLevel: "medium" } },
-      agentAiDefaults: { exec: { modelString: "anthropic:claude-opus-4-6" } },
-    });
-    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
-    expect(sendMessage).toHaveBeenCalledWith(
-      childId,
-      expect.any(String),
-      expect.objectContaining({ agentId: "exec", model: "openai:gpt-5.2", thinkingLevel: "high" }),
-      expect.objectContaining({ synthetic: true })
-    );
-    expect(findWorkspaceInConfig(config, childId)?.taskModelString).toBe("openai:gpt-5.2");
-  });
-
-  test("plan handoff preserves a pro mode persisted under the plan agent bucket", async () => {
-    // A PRO toggle during the plan phase lands in aiSettingsByAgent.plan;
-    // legacy workspace.aiSettings still holds the original standard setting.
-    const { config, childId, sendMessage, taskService } = await setupPlanModeStreamEndHarness({
-      childAiSettingsByAgent: {
-        plan: { model: "openai:gpt-5.6-sol", thinkingLevel: "high", reasoningMode: "pro" },
-      },
-    });
-
-    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
-
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage).toHaveBeenCalledWith(
-      childId,
-      expect.stringContaining("Implement the plan"),
-      expect.objectContaining({ agentId: "exec", reasoningMode: "pro" }),
-      expect.objectContaining({ synthetic: true })
-    );
-
-    // The rewritten exec-phase settings persist it too.
-    const postCfg = config.loadConfigOrDefault();
-    const updatedTask = Array.from(postCfg.projects.values())
-      .flatMap((project) => project.workspaces)
-      .find((workspace) => workspace.id === childId);
-    expect(updatedTask?.aiSettings?.reasoningMode).toBe("pro");
-  });
-
-  test("plan handoff applies a configured exec reasoning default when the plan phase ran standard", async () => {
-    const { childId, sendMessage, taskService } = await setupPlanModeStreamEndHarness({
-      subagentAiDefaults: {
-        exec: { reasoningMode: "pro" },
-      },
-    });
-
-    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
-
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage).toHaveBeenCalledWith(
-      childId,
-      expect.stringContaining("Implement the plan"),
-      expect.objectContaining({ agentId: "exec", reasoningMode: "pro" }),
-      expect.objectContaining({ synthetic: true })
-    );
-  });
-
-  test("stream-end with propose_plan success uses global exec defaults for handoff", async () => {
-    const { config, childId, sendMessage, taskService } = await setupPlanModeStreamEndHarness({
-      parentAiSettingsByAgent: {
-        exec: {
-          model: "anthropic:claude-sonnet-4-5",
-          thinkingLevel: "low",
-        },
-      },
-      agentAiDefaults: {
-        exec: {
-          modelString: "openai:gpt-6.1-sol",
-          thinkingLevel: "xhigh",
-        },
-      },
-    });
-
-    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
-
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage).toHaveBeenCalledWith(
-      childId,
-      expect.stringContaining("Implement the plan"),
-      expect.objectContaining({
-        agentId: "exec",
-        model: "openai:gpt-6.1-sol",
-        thinkingLevel: "xhigh",
-      }),
-      expect.objectContaining({ synthetic: true })
-    );
-
-    const postCfg = config.loadConfigOrDefault();
-    const updatedTask = Array.from(postCfg.projects.values())
-      .flatMap((project) => project.workspaces)
-      .find((workspace) => workspace.id === childId);
-
-    expect(updatedTask?.agentId).toBe("exec");
-    expect(updatedTask?.taskModelString).toBe("openai:gpt-6.1-sol");
-    expect(updatedTask?.taskThinkingLevel).toBe("xhigh");
-  });
-
-  test("stream-end with propose_plan success uses subagent exec defaults before global exec defaults", async () => {
-    const { config, childId, sendMessage, taskService } = await setupPlanModeStreamEndHarness({
-      agentAiDefaults: {
-        exec: {
-          modelString: "openai:gpt-6-luna",
-          thinkingLevel: "medium",
-        },
-      },
-      subagentAiDefaults: {
-        exec: {
-          modelString: "openai:gpt-6.1-sol",
-          thinkingLevel: "xhigh",
-        },
-      },
-    });
-
-    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
-
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage).toHaveBeenCalledWith(
-      childId,
-      expect.stringContaining("Implement the plan"),
-      expect.objectContaining({
-        agentId: "exec",
-        model: "openai:gpt-6.1-sol",
-        thinkingLevel: "xhigh",
-      }),
-      expect.objectContaining({ synthetic: true })
-    );
-
-    const postCfg = config.loadConfigOrDefault();
-    const updatedTask = Array.from(postCfg.projects.values())
-      .flatMap((project) => project.workspaces)
-      .find((workspace) => workspace.id === childId);
-
-    expect(updatedTask?.agentId).toBe("exec");
-    expect(updatedTask?.taskModelString).toBe("openai:gpt-6.1-sol");
-    expect(updatedTask?.taskThinkingLevel).toBe("xhigh");
-  });
-
-  test("stream-end handoff ignores a whitespace inherited task model", async () => {
-    const { config, childId, sendMessage, taskService } = await setupPlanModeStreamEndHarness();
-
-    const preCfg = config.loadConfigOrDefault();
-    const childEntry = Array.from(preCfg.projects.values())
-      .flatMap((project) => project.workspaces)
-      .find((workspace) => workspace.id === childId);
-    expect(childEntry).toBeTruthy();
-    if (!childEntry) return;
-
-    childEntry.taskModelString = "   ";
-    await config.editConfig(() => preCfg);
-
-    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
-
-    // The whitespace frozen model must not be used verbatim; resolution falls
-    // through to the plan workspace's own persisted settings.
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage).toHaveBeenCalledWith(
-      childId,
-      expect.stringContaining("Implement the plan"),
-      expect.objectContaining({
-        agentId: "exec",
-        model: "anthropic:claude-opus-4-6",
-      }),
-      expect.objectContaining({ synthetic: true })
-    );
-
-    const postCfg = config.loadConfigOrDefault();
-    const updatedTask = Array.from(postCfg.projects.values())
-      .flatMap((project) => project.workspaces)
-      .find((workspace) => workspace.id === childId);
-
-    expect(updatedTask?.taskModelString).toBe("anthropic:claude-opus-4-6");
-  });
-
-  test("stream-end with propose_plan success triggers handoff for custom plan-like agents", async () => {
-    const { config, childId, sendMessage, replaceHistory, taskService } =
-      await setupPlanModeStreamEndHarness({
-        childAgentId: "custom_plan_runner",
-      });
-
-    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
-
-    expect(replaceHistory).toHaveBeenCalledWith(
-      childId,
-      expect.anything(),
-      expect.objectContaining({ mode: "append-compaction-boundary" })
-    );
-
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage).toHaveBeenCalledWith(
-      childId,
-      expect.stringContaining("Implement the plan"),
-      expect.objectContaining({ agentId: "exec" }),
-      expect.objectContaining({ synthetic: true })
-    );
-
-    const postCfg = config.loadConfigOrDefault();
-    const updatedTask = Array.from(postCfg.projects.values())
-      .flatMap((project) => project.workspaces)
-      .find((workspace) => workspace.id === childId);
-
-    expect(updatedTask?.agentId).toBe("exec");
-    expect(updatedTask?.taskStatus).toBe("running");
-  });
-
-  test("workflow-owned plan propose_plan finalizes with plan markdown instead of exec handoff", async () => {
-    const projectName = `repo-${path.basename(rootDir)}`;
+  /** Writes the canonical plan file of the harness child, removed again by the returned dispose. */
+  async function writeChildPlan(projectName: string, content: string) {
     const planPath = path.join(os.homedir(), ".xum", "plans", projectName, "agent_plan_child.md");
     await fsPromises.mkdir(path.dirname(planPath), { recursive: true });
-    await fsPromises.writeFile(
+    await fsPromises.writeFile(planPath, content, "utf-8");
+    return {
       planPath,
-      "# Proposed workflow plan\n\nDo the tiny safe change.\n",
-      "utf-8"
+      [Symbol.asyncDispose]: () => fsPromises.rm(planPath, { force: true }),
+    };
+  }
+
+  // A plan turn ends at propose_plan, and the plan is its report: for the built-in Plan agent, a
+  // custom agent based on it, and a workflow step alike. No exec turn follows.
+  test.each([
+    { name: "plan", childAgentId: "plan", workflowTask: undefined },
+    { name: "custom plan-like", childAgentId: "custom_plan_runner", workflowTask: undefined },
+    {
+      name: "workflow-owned plan",
+      childAgentId: "plan",
+      workflowTask: { runId: "wfr_plan_step", stepId: "plan" },
+    },
+  ])("a $name child's propose_plan reports its plan and starts no exec turn", async (row) => {
+    const projectName = `repo-${row.childAgentId}-${path.basename(rootDir)}`;
+    await using plan = await writeChildPlan(
+      projectName,
+      "# Proposed plan\n\nDo the tiny safe change.\n"
     );
+    const { config, childId, sendMessage, taskService } = await setupPlanModeStreamEndHarness({
+      projectName,
+      childAgentId: row.childAgentId,
+      workflowTask: row.workflowTask,
+    });
 
-    const debugSpy = spyOn(log, "debug").mockImplementation(() => undefined);
-    try {
-      const { config, childId, sendMessage, replaceHistory, taskService } =
-        await setupPlanModeStreamEndHarness({
-          projectName,
-          workflowTask: { runId: "wfr_plan_step", stepId: "plan" },
-        });
+    const waiter = taskService.waitForAgentReport(childId, { timeoutMs: 5_000 });
+    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
 
-      const waiter = taskService.waitForAgentReport(childId, { timeoutMs: 5_000 });
-
-      await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
-
-      const report = await waiter;
-      expect(report).toEqual({
-        reportMarkdown: "# Proposed workflow plan\n\nDo the tiny safe change.\n",
-        title: "Proposed plan",
-        planFilePath: planPath,
-        model: "openai:gpt-4o-mini",
-      });
-      expect(debugSpy).toHaveBeenCalledWith(
-        "Workflow plan completion using canonical plan file path",
-        expect.objectContaining({
-          canonicalPlanPath: planPath,
-          proposedPlanPath: "/tmp/test-plan.md",
-        })
-      );
-      expect(replaceHistory).not.toHaveBeenCalled();
-      expect(sendMessage).not.toHaveBeenCalled();
-
-      const updatedTask = findWorkspaceInConfig(config, childId);
-      expect(updatedTask?.agentId).toBe("plan");
-      expect(updatedTask?.taskStatus).toBe("reported");
-    } finally {
-      debugSpy.mockRestore();
-      await fsPromises.rm(planPath, { force: true });
-    }
+    expect(await waiter).toEqual({
+      reportMarkdown: "# Proposed plan\n\nDo the tiny safe change.\n",
+      title: "Proposed plan",
+      planFilePath: plan.planPath,
+      model: "openai:gpt-4o-mini",
+    });
+    expect(sendMessage).not.toHaveBeenCalled();
+    const updatedTask = findWorkspaceInConfig(config, childId);
+    expect(updatedTask?.agentId).toBe(row.childAgentId);
+    expect(updatedTask?.taskStatus).toBe("reported");
   });
 
-  test("workflow-owned plan propose_plan with missing plan file keeps requiring propose_plan", async () => {
+  test.each([
+    { name: "plan", workflowTask: undefined },
+    { name: "workflow-owned plan", workflowTask: { runId: "wfr_plan_missing", stepId: "plan" } },
+  ])("a $name child's propose_plan with no plan file keeps requiring propose_plan", async (row) => {
     const projectName = `repo-missing-${path.basename(rootDir)}`;
     const planPath = path.join(os.homedir(), ".xum", "plans", projectName, "agent_plan_child.md");
     await fsPromises.rm(planPath, { force: true });
 
-    const workflowRunId = "wfr_plan_missing";
-    const { config, childId, sendMessage, replaceHistory, taskService } =
-      await setupPlanModeStreamEndHarness({
-        projectName,
-        workflowTask: { runId: workflowRunId, stepId: "plan" },
-      });
-    const parentId = findWorkspaceInConfig(config, childId)?.parentWorkspaceId;
-    assert(parentId, "workflow-owned plan test requires a parent workspace id");
-    const runStore = new WorkflowRunStore({ sessionDir: path.join(config.sessionsDir, parentId) });
-    await runStore.createRun({
-      id: workflowRunId,
-      workspaceId: parentId,
-      workflow: {
-        name: "plan-missing",
-        description: "Plan missing",
-        scope: "built-in",
-        executable: true,
-      },
-      source: "export default function workflow() { return {}; }\n",
-      args: {},
-      now: "2026-05-29T00:00:00.000Z",
+    const { config, childId, sendMessage, taskService } = await setupPlanModeStreamEndHarness({
+      projectName,
+      workflowTask: row.workflowTask,
     });
+    if (row.workflowTask != null) {
+      const parentId = findWorkspaceInConfig(config, childId)?.parentWorkspaceId;
+      assert(parentId, "workflow-owned plan test requires a parent workspace id");
+      const runStore = new WorkflowRunStore({
+        sessionDir: path.join(config.sessionsDir, parentId),
+      });
+      await runStore.createRun({
+        id: row.workflowTask.runId,
+        workspaceId: parentId,
+        workflow: {
+          name: "plan-missing",
+          description: "Plan missing",
+          scope: "built-in",
+          executable: true,
+        },
+        source: "export default function workflow() { return {}; }\n",
+        args: {},
+        now: "2026-05-29T00:00:00.000Z",
+      });
+    }
 
     await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
 
-    expect(replaceHistory).not.toHaveBeenCalled();
     expect(sendMessage).toHaveBeenCalledTimes(1);
     const reminderMessage = (sendMessage as unknown as { mock: { calls: Array<[string, string]> } })
       .mock.calls[0]?.[1];
@@ -1965,50 +1689,120 @@ describe("TaskService", () => {
     expect(updatedTask?.taskStatus).toBe("awaiting_report");
   });
 
-  test("interrupted workflow-owned plan with successful propose_plan resolves as plan output", async () => {
+  test.each([
+    { name: "plan", workflowTask: undefined },
+    {
+      name: "workflow-owned plan",
+      workflowTask: { runId: "wfr_plan_interrupted", stepId: "plan" },
+    },
+  ])("an interrupted $name child with a successful propose_plan reports its plan", async (row) => {
     const projectName = `repo-interrupted-${path.basename(rootDir)}`;
-    const planPath = path.join(os.homedir(), ".xum", "plans", projectName, "agent_plan_child.md");
-    await fsPromises.mkdir(path.dirname(planPath), { recursive: true });
-    await fsPromises.writeFile(
-      planPath,
-      "# Interrupted workflow plan\n\nStill complete.\n",
-      "utf-8"
+    await using plan = await writeChildPlan(
+      projectName,
+      "# Interrupted workflow plan\n\nStill complete.\n"
     );
+    const { config, childId, sendMessage, taskService } = await setupPlanModeStreamEndHarness({
+      projectName,
+      childTaskStatus: "interrupted",
+      workflowTask: row.workflowTask,
+    });
 
-    try {
-      const { config, childId, replaceHistory, sendMessage, taskService } =
-        await setupPlanModeStreamEndHarness({
-          projectName,
-          childTaskStatus: "interrupted",
-          workflowTask: { runId: "wfr_plan_interrupted", stepId: "plan" },
-        });
+    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
 
-      await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
+    const report = await taskService.waitForAgentReport(childId, { timeoutMs: 5_000 });
+    expect(report).toEqual({
+      reportMarkdown: "# Interrupted workflow plan\n\nStill complete.\n",
+      title: "Proposed plan",
+      planFilePath: plan.planPath,
+      model: "openai:gpt-4o-mini",
+    });
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(findWorkspaceInConfig(config, childId)?.taskStatus).toBe("reported");
+  });
 
-      const report = await taskService.waitForAgentReport(childId, { timeoutMs: 5_000 });
-      expect(report).toEqual({
-        reportMarkdown: "# Interrupted workflow plan\n\nStill complete.\n",
+  // An older build handed a plan child off to exec after propose_plan: it appended the plan as a
+  // compaction boundary, switched the row to exec, then sent "Implement the plan." Nothing of the
+  // hand-off lives in memory past a restart, so the persisted row decides. A row already on exec
+  // continues: the restart re-drives its exec turn, whose final response is the report. A row
+  // still on plan settles: the restart asks for propose_plan, whose plan is the report.
+  test.each([
+    {
+      name: "switched to exec, exec turn queued or running",
+      agentId: "exec",
+      restartAsks: "final assistant message",
+      end: (workspaceId: string): StreamEndEvent => ({
+        type: "stream-end",
+        workspaceId,
+        messageId: "assistant-exec-output",
+        metadata: { model: "openai:gpt-4o-mini", finishReason: "stop" },
+        parts: [{ type: "text", text: "Implemented the plan." }],
+      }),
+      report: (_planPath: string) => ({ reportMarkdown: "Implemented the plan." }),
+    },
+    {
+      name: "boundary written, still on plan",
+      agentId: "plan",
+      restartAsks: "propose_plan",
+      end: makeSuccessfulProposePlanStreamEndEvent,
+      report: (planPath: string) => ({
+        reportMarkdown: "# Legacy plan\n\nDo it.\n",
         title: "Proposed plan",
         planFilePath: planPath,
-        model: "openai:gpt-4o-mini",
-      });
-      expect(replaceHistory).not.toHaveBeenCalled();
-      expect(sendMessage).not.toHaveBeenCalled();
-      expect(findWorkspaceInConfig(config, childId)?.taskStatus).toBe("reported");
-    } finally {
-      await fsPromises.rm(planPath, { force: true });
+      }),
+    },
+  ])("a child an older build left mid plan hand-off reaches a report ($name)", async (row) => {
+    const projectName = `repo-legacy-${row.agentId}-${path.basename(rootDir)}`;
+    await using plan = await writeChildPlan(projectName, "# Legacy plan\n\nDo it.\n");
+    const { config, childId, sendMessage, taskService, historyService } =
+      await setupPlanModeStreamEndHarness({ projectName, childAgentId: row.agentId });
+    const rows = [
+      createMuxMessage("plan-user", "user", "Plan the change", { timestamp: 1 }),
+      createMuxMessage("plan-boundary", "assistant", "# Plan\n\n# Legacy plan\n\nDo it.\n", {
+        timestamp: 2,
+        compacted: "user",
+        agentId: "plan",
+      }),
+      ...(row.agentId === "exec"
+        ? [
+            createMuxMessage("kickoff", "user", "Implement the plan.", {
+              timestamp: 3,
+              synthetic: true,
+            }),
+          ]
+        : []),
+    ];
+    for (const message of rows) {
+      expect((await historyService.appendToHistory(childId, message)).success).toBe(true);
     }
+
+    await taskService.initialize();
+
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledWith(
+      childId,
+      expect.stringContaining(row.restartAsks),
+      expect.objectContaining({ agentId: row.agentId }),
+      expect.objectContaining({ taskTurnKind: "recovery" })
+    );
+
+    const waiter = taskService.waitForAgentReport(childId, { timeoutMs: 5_000 });
+    await streamEnd(taskService, row.end(childId));
+    expect(await waiter).toMatchObject(row.report(plan.planPath));
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(findWorkspaceInConfig(config, childId)).toMatchObject({
+      agentId: row.agentId,
+      taskStatus: "reported",
+    });
   });
 
   test("workflow-owned plan with output schema fails instead of retrying propose_plan", async () => {
-    const { config, childId, replaceHistory, sendMessage, taskService } =
-      await setupPlanModeStreamEndHarness({
-        workflowTask: {
-          runId: "wfr_plan_schema_fallback",
-          stepId: "plan",
-          outputSchema: { type: "object" },
-        },
-      });
+    const { config, childId, sendMessage, taskService } = await setupPlanModeStreamEndHarness({
+      workflowTask: {
+        runId: "wfr_plan_schema_fallback",
+        stepId: "plan",
+        outputSchema: { type: "object" },
+      },
+    });
 
     const waiter = taskService
       .waitForAgentReport(childId, { timeoutMs: 5_000 })
@@ -2021,7 +1815,6 @@ describe("TaskService", () => {
     expect((waiterError as Error).message).toContain(
       "Workflow plan agents return { reportMarkdown, planFilePath }"
     );
-    expect(replaceHistory).not.toHaveBeenCalled();
     expect(sendMessage).not.toHaveBeenCalled();
 
     const updatedTask = findWorkspaceInConfig(config, childId);
@@ -2029,56 +1822,6 @@ describe("TaskService", () => {
     expect(updatedTask?.taskLaunchError).toContain(
       "Workflow plan agents return { reportMarkdown, planFilePath }"
     );
-  });
-
-  test("plan-to-exec auto-handoff resets the persisted recovery budget", async () => {
-    const { config, childId, taskService } = await setupPlanModeStreamEndHarness();
-
-    // Budget consumed by propose_plan recovery prompts during the plan phase.
-    await config.editConfig((cfg) => {
-      for (const project of cfg.projects.values()) {
-        const workspace = project.workspaces.find((ws) => ws.id === childId);
-        if (workspace) {
-          workspace.taskRecoveryAttempts = 4;
-        }
-      }
-      return cfg;
-    });
-
-    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
-
-    // A successful propose_plan is a successful completion-tool outcome: the
-    // exec phase starts with a fresh budget instead of inheriting the plan's.
-    const updatedTask = Array.from(config.loadConfigOrDefault().projects.values())
-      .flatMap((project) => project.workspaces)
-      .find((workspace) => workspace.id === childId);
-    expect(updatedTask?.agentId).toBe("exec");
-    expect(updatedTask?.taskRecoveryAttempts).toBeUndefined();
-  });
-
-  test.each([
-    { name: "new-style", pins: { model: "openai:gpt-5.2", thinkingLevel: "high" as const } },
-    { name: "legacy", pins: undefined },
-  ])("plan-to-exec auto-handoff clears plan-phase pins ($name)", async (row) => {
-    const { config, childId, taskService } = await setupPlanModeStreamEndHarness();
-    await config.editConfig((cfg) => {
-      for (const project of cfg.projects.values()) {
-        const workspace = project.workspaces.find((ws) => ws.id === childId);
-        if (workspace) {
-          workspace.taskAiPins = row.pins;
-        }
-      }
-      return cfg;
-    });
-
-    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
-
-    const updatedTask = Array.from(config.loadConfigOrDefault().projects.values())
-      .flatMap((project) => project.workspaces)
-      .find((workspace) => workspace.id === childId);
-    expect(updatedTask?.agentId).toBe("exec");
-    // The Exec phase starts unpinned but stays refreshable; legacy tasks stay legacy.
-    expect(updatedTask?.taskAiPins).toEqual(row.pins == null ? undefined : {});
   });
 
   test("plan task stream-end with final assistant text still requires propose_plan", async () => {
@@ -2097,12 +1840,7 @@ describe("TaskService", () => {
       .mock.calls[0]?.[1];
     expect(reminderMessage).toContain("propose_plan");
     expect(reminderMessage).not.toContain("agent_report");
-
-    const postCfg = config.loadConfigOrDefault();
-    const updatedTask = Array.from(postCfg.projects.values())
-      .flatMap((project) => project.workspaces)
-      .find((workspace) => workspace.id === childId);
-    expect(updatedTask?.taskStatus).toBe("awaiting_report");
+    expect(findWorkspaceInConfig(config, childId)?.taskStatus).toBe("awaiting_report");
   });
 
   test("plan task stream-end without propose_plan sends propose_plan reminder (not agent_report)", async () => {
@@ -2122,12 +1860,7 @@ describe("TaskService", () => {
       .mock.calls[0]?.[1];
     expect(reminderMessage).toContain("propose_plan");
     expect(reminderMessage).not.toContain("agent_report");
-
-    const postCfg = config.loadConfigOrDefault();
-    const updatedTask = Array.from(postCfg.projects.values())
-      .flatMap((project) => project.workspaces)
-      .find((workspace) => workspace.id === childId);
-    expect(updatedTask?.taskStatus).toBe("awaiting_report");
+    expect(findWorkspaceInConfig(config, childId)?.taskStatus).toBe("awaiting_report");
   });
 
   test("awaiting_report tasks keep retrying agent_report after recovery errors instead of fabricating fallback reports", async () => {
@@ -3139,28 +2872,6 @@ describe("TaskService", () => {
       requestingWorkspaceId: parentId,
     });
     expect(report).toEqual({ reportMarkdown: "real report", title: "done" });
-  });
-
-  test("handoff kickoff sendMessage failure keeps task status as running for restart recovery", async () => {
-    const sendMessageFailure = mock(
-      (): Promise<Result<void>> => Promise.resolve(Err("kickoff failed"))
-    );
-    const { config, childId, taskService } = await setupPlanModeStreamEndHarness({
-      sendMessageOverride: sendMessageFailure,
-    });
-
-    await streamEnd(taskService, makeSuccessfulProposePlanStreamEndEvent(childId));
-
-    expect(sendMessageFailure).toHaveBeenCalledTimes(1);
-
-    const postCfg = config.loadConfigOrDefault();
-    const updatedTask = Array.from(postCfg.projects.values())
-      .flatMap((project) => project.workspaces)
-      .find((workspace) => workspace.id === childId);
-
-    // Task stays "running" so initialize() can retry the kickoff on next startup,
-    // rather than "awaiting_report" which could finalize it prematurely.
-    expect(updatedTask?.taskStatus).toBe("running");
   });
 
   test("falls back to default trunk when parent branch does not exist locally", async () => {

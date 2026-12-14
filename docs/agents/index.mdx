@@ -494,11 +494,7 @@ description: Create a plan before coding
 ui:
   color: var(--color-plan-mode)
 subagent:
-  # Plan must not run as a normal sub-agent. Workflow-owned plan steps are allowed
-  # to consume the proposed plan file as explicit step output; normal task callers
-  # still need an execution-capable agent that can report implementation results.
-  runnable: false
-  workflow_runnable: true
+  runnable: true
 tools:
   add:
     # Allow all tools by default (includes MCP tools which have dynamic names)

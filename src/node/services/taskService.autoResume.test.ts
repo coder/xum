@@ -2239,7 +2239,7 @@ describe("TaskService", () => {
     const childTaskId = "task-report-settings";
 
     // The persisted settings at report time differ from any launch-time snapshot a
-    // caller may hold (e.g. after a plan-to-exec handoff rewrote them).
+    // caller may hold (e.g. after the user changed the child's model).
     await saveWorkspaces(
       config,
       projectPath,

@@ -60,16 +60,6 @@ describe("built-in agent definitions", () => {
     expect(desktop?.frontmatter.tools?.remove ?? []).toContain("task");
   });
 
-  test("plan is workflow-runnable but not a general subagent", () => {
-    const pkgs = getBuiltInAgentDefinitions();
-    const byId = new Map(pkgs.map((pkg) => [pkg.id, pkg] as const));
-
-    const plan = byId.get("plan");
-    expect(plan).toBeTruthy();
-    expect(plan?.frontmatter.subagent?.runnable).toBe(false);
-    expect(plan?.frontmatter.subagent?.workflow_runnable).toBe(true);
-  });
-
   test("explore agent allows skill tools", () => {
     const pkgs = getBuiltInAgentDefinitions();
     const byId = new Map(pkgs.map((pkg) => [pkg.id, pkg] as const));
