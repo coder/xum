@@ -22,6 +22,7 @@ import * as RuntimeBadgeModule from "@/browser/components/RuntimeBadge/RuntimeBa
 import * as SkeletonModule from "@/browser/components/Skeleton/Skeleton";
 import * as OptimisticBatchLRUModule from "@/browser/hooks/useOptimisticBatchLRU";
 import type { FrontendWorkspaceMetadata, WorkspaceRemoveResult } from "@/common/types/workspace";
+import type { WorkspaceStorageInfo } from "@/common/orpc/schemas/workspace";
 
 import * as AgentContextModule from "@/browser/contexts/AgentContext";
 import * as ThinkingContextModule from "@/browser/contexts/ThinkingContext";
@@ -125,6 +126,13 @@ describe("ArchivedWorkspaces", () => {
   let modalProps: ComponentProps<typeof ForceDeleteModalModule.ForceDeleteModal> | undefined;
   const setSelectedWorkspaceMock = mock(() => undefined);
   const onWorkspacesChangedMock = mock(() => undefined);
+  const getStorageStatusesMock = mock(
+    (): Promise<Record<string, WorkspaceStorageInfo>> => Promise.resolve({})
+  );
+  const runCleanupMock = mock(
+    (): Promise<Result<{ ran: boolean; skipped?: boolean }>> =>
+      Promise.resolve({ success: true, data: { ran: true } })
+  );
 
   beforeEach(() => {
     modalProps = undefined;
@@ -140,6 +148,8 @@ describe("ArchivedWorkspaces", () => {
     removeWorkspaceMock.mockClear();
     setSelectedWorkspaceMock.mockClear();
     onWorkspacesChangedMock.mockClear();
+    getStorageStatusesMock.mockClear();
+    runCleanupMock.mockClear();
     localStorage.clear();
 
     spyOn(APIModule, "useAPI").mockImplementation(() => ({
@@ -873,6 +883,156 @@ describe("ArchivedWorkspaces", () => {
           `Remove local checkout for workspace ${sharedCheckoutWorkspace.name}`
         ) === null
       ).toBe(true);
+    });
+  });
+  describe("storage measurement and cleanup", () => {
+    /** Restores the real batch hook so the storage LRU actually fetches through the live API. */
+    function stubLiveApiWithStorage() {
+      spyOn(OptimisticBatchLRUModule, "useOptimisticBatchLRU").mockRestore();
+      const api = createTestApiClient({
+        workspace: {
+          deleteWorktree: deleteWorktreeMock,
+          getSessionUsageBatch: getSessionUsageBatchMock,
+          getStorageStatuses: getStorageStatusesMock,
+          runCleanup: runCleanupMock,
+        },
+      });
+      spyOn(APIModule, "useAPI").mockImplementation(() => ({
+        api,
+        status: "connected",
+        error: null,
+        authenticate: () => undefined,
+        retry: () => undefined,
+      }));
+      spyOn(APIModule, "useLiveAPI").mockImplementation(() => api);
+      return api;
+    }
+
+    test("shows the measured on-disk size of the kept checkout on a row", async () => {
+      stubLiveApiWithStorage();
+      getStorageStatusesMock.mockImplementation(() =>
+        Promise.resolve({
+          "ws-storage": {
+            status: "ok",
+            allocatedBytes: 1258291,
+            cloneDetection: "apfs",
+          } satisfies WorkspaceStorageInfo,
+        })
+      );
+      const workspace = createWorkspace({
+        id: "ws-storage",
+        name: "storage-ws",
+        transcriptOnly: false,
+      });
+
+      const view = render(
+        <ArchivedWorkspaces
+          projectPath={workspace.projectPath}
+          projectName={workspace.projectName}
+          workspaces={[workspace]}
+        />
+      );
+      fireEvent.click(view.getByLabelText("Expand archived workspaces"));
+
+      await waitFor(() => expect(getStorageStatusesMock).toHaveBeenCalledTimes(1));
+      expect(getStorageStatusesMock).toHaveBeenCalledWith({ workspaceIds: [workspace.id] });
+      const region = view.getByRole("region", { name: "Archived workspaces" });
+      await waitFor(() => expect(region.textContent).toContain("1.2MB"));
+      expect(region.textContent).toContain("(APFS-shared)");
+    });
+
+    test("cleans generated outputs through the live API and refetches the measurement", async () => {
+      stubLiveApiWithStorage();
+      getStorageStatusesMock.mockImplementation(() =>
+        Promise.resolve({
+          "ws-clean": { status: "ok", allocatedBytes: 1048576 } satisfies WorkspaceStorageInfo,
+        })
+      );
+      const workspace = createWorkspace({
+        id: "ws-clean",
+        name: "clean-ws",
+        transcriptOnly: false,
+      });
+
+      const view = render(
+        <ArchivedWorkspaces
+          projectPath={workspace.projectPath}
+          projectName={workspace.projectName}
+          workspaces={[workspace]}
+        />
+      );
+      fireEvent.click(view.getByLabelText("Expand archived workspaces"));
+      const cleanButton = await waitFor(() =>
+        view.getByLabelText(`Clean generated outputs for workspace ${workspace.name}`)
+      );
+      fireEvent.click(cleanButton);
+
+      await waitFor(() => {
+        expect(runCleanupMock).toHaveBeenCalledWith({ workspaceId: workspace.id });
+      });
+      // The cached measurement was dropped, so the row fetched the freed space again.
+      await waitFor(() => expect(getStorageStatusesMock).toHaveBeenCalledTimes(2));
+    });
+
+    test("reports when a cleanup finds no hooks to run", async () => {
+      stubLiveApiWithStorage();
+      runCleanupMock.mockResolvedValueOnce({ success: true, data: { ran: false } });
+      const workspace = createWorkspace({
+        id: "ws-skip",
+        name: "skip-ws",
+        transcriptOnly: false,
+      });
+
+      const view = render(
+        <ArchivedWorkspaces
+          projectPath={workspace.projectPath}
+          projectName={workspace.projectName}
+          workspaces={[workspace]}
+        />
+      );
+      fireEvent.click(view.getByLabelText("Expand archived workspaces"));
+      fireEvent.click(
+        await waitFor(() =>
+          view.getByLabelText(`Clean generated outputs for workspace ${workspace.name}`)
+        )
+      );
+
+      await waitFor(() => {
+        expect(runCleanupMock).toHaveBeenCalledWith({ workspaceId: workspace.id });
+      });
+      const alert = await waitFor(() => view.getByRole("alert"));
+      expect(alert.textContent).toContain("No .xum/cleanup hooks ran for this workspace");
+    });
+
+    test("shows an error when a cleanup fails", async () => {
+      stubLiveApiWithStorage();
+      runCleanupMock.mockResolvedValueOnce({ success: false, error: "gate refused" });
+      const workspace = createWorkspace({
+        id: "ws-fail",
+        name: "fail-ws",
+        transcriptOnly: false,
+      });
+
+      const view = render(
+        <ArchivedWorkspaces
+          projectPath={workspace.projectPath}
+          projectName={workspace.projectName}
+          workspaces={[workspace]}
+        />
+      );
+      fireEvent.click(view.getByLabelText("Expand archived workspaces"));
+      fireEvent.click(
+        await waitFor(() =>
+          view.getByLabelText(`Clean generated outputs for workspace ${workspace.name}`)
+        )
+      );
+
+      await waitFor(() => {
+        expect(runCleanupMock).toHaveBeenCalledWith({ workspaceId: workspace.id });
+      });
+      const alert = await waitFor(() => view.getByRole("alert"));
+      expect(alert.textContent).toContain("Failed to clean workspace");
+      expect(alert.textContent).toContain("gate refused");
     });
   });
 });

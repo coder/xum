@@ -688,6 +688,9 @@ export const PR_STATUS_CACHE_MAX_ENTRIES = 50;
 export const BRANCH_CACHE_ENTRY_PREFIX = "branch:";
 export const BRANCH_CACHE_INDEX_KEY = "branchIndex";
 export const BRANCH_CACHE_MAX_ENTRIES = 100;
+export const WORKSPACE_STORAGE_CACHE_ENTRY_PREFIX = "workspace-storage:";
+export const WORKSPACE_STORAGE_CACHE_INDEX_KEY = "workspace-storage-index";
+export const WORKSPACE_STORAGE_CACHE_MAX_ENTRIES = 100;
 
 /**
  * Per-workspace diff base override for code review (see STORAGE_KEYS.reviewDiffBase).
@@ -965,6 +968,16 @@ export const PERSISTED_KEY_REGISTRY: readonly PersistedKeyRegistration[] = [
   // { data: branchName, cachedAt } per workspace.
   globalPrefix(BRANCH_CACHE_ENTRY_PREFIX, "cache", 512, BRANCH_CACHE_MAX_ENTRIES),
   globalKey(BRANCH_CACHE_INDEX_KEY, "cache", 4096),
+  globalPrefix(BRANCH_CACHE_ENTRY_PREFIX, "cache", 512, BRANCH_CACHE_MAX_ENTRIES),
+  globalKey(BRANCH_CACHE_INDEX_KEY, "cache", 4096),
+  // { data: WorkspaceStorageInfo, cachedAt } per workspace.
+  globalPrefix(
+    WORKSPACE_STORAGE_CACHE_ENTRY_PREFIX,
+    "cache",
+    1024,
+    WORKSPACE_STORAGE_CACHE_MAX_ENTRIES
+  ),
+  globalKey(WORKSPACE_STORAGE_CACHE_INDEX_KEY, "cache", 4096),
 
   // Backend data cached only to avoid a flash on mount; the owners refetch or re-test it. A value
   // over budget is simply not cached.
