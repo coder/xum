@@ -39,8 +39,8 @@
  * "no exact wrapper" (none in the request or the next step outside signed reasoning); "one
  * delivery per payload row" (in history order, right after its call, with the server's
  * attribution and the message labelled quoted); "notification holds no sender text" (a fixed
- * sentence in which only the server's sender and payload IDs vary, naming exactly its own
- * delivery); "same-turn pass changes nothing" (over a built request, and every pass is
+ * sentence in which only the server's sender and payload IDs and whether the sender created the
+ * recipient vary, naming exactly its own delivery); "same-turn pass changes nothing" (over a built request, and every pass is
  * idempotent); "untouched keeps identity" (what a pass does not change comes back as the same
  * object); "title well formed" (at most 256 UTF-16 units of whole characters, then "…");
  * "no throw" (on every string and history, payloads 50,000 levels deep included); and
@@ -379,6 +379,8 @@ type Row =
       sender: number;
       title: Text | null;
       relation: number;
+      /** Whether the sender created the recipient (TaskService passes senderIsCreator). */
+      creator: boolean;
       message: Text;
       corruption: number;
     }
@@ -490,6 +492,7 @@ const rowArb: fc.Arbitrary<Row> = fc.oneof(
       sender: indexArb(SENDERS.length),
       title: fc.option(textArb, { nil: null }),
       relation: indexArb(RELATIONS.length),
+      creator: fc.boolean(),
       message: textArb,
       corruption: mostlyNone(PEER_CORRUPTIONS.length),
     }),
@@ -548,6 +551,7 @@ type PlanRow =
       sender: string;
       title: string | null;
       relation: AgentMessageRouteRelation;
+      creator: boolean;
       message: string;
       corruption: PeerCorruption;
     }
@@ -627,6 +631,7 @@ function planRow(row: Row, text: (indices: readonly number[]) => string = textOf
         sender: SENDERS[row.sender],
         title: row.title === null ? null : text(row.title),
         relation: RELATIONS[row.relation],
+        creator: row.creator,
         message: text(row.message),
         corruption: PEER_CORRUPTIONS[row.corruption],
       };
@@ -684,11 +689,15 @@ interface Send {
   sender: string;
   payloadId: string;
   trigger: string;
+  /** Whether the sender created the recipient; false for a family row. */
+  creator: boolean;
   /**
    * A peer send from the same sender with other bytes, through the same broker; null for a
    * family row, which no build writes any more.
    */
   reference: { payloadId: string; trigger: string } | null;
+  /** The reference send with the other answer to whether the sender created the recipient. */
+  counterpart: { payloadId: string; trigger: string } | null;
 }
 interface Persisted {
   rows: MuxMessage[];
@@ -1044,19 +1053,28 @@ function persist(plan: Plan): Persisted {
             senderWorkspaceId: row.sender,
             senderTitle: row.title ?? undefined,
             relation: row.relation,
+            senderIsCreator: row.creator,
             message: row.message,
           }),
           PEER_SEND_FIELDS
         );
-        const reference = sent(
-          broker.preparePeerMessage({
-            senderWorkspaceId: row.sender,
-            relation: "peer",
-            message: REFERENCE_MESSAGE,
-          }),
-          PEER_SEND_FIELDS
+        const referenceOf = (creator: boolean) =>
+          sent(
+            broker.preparePeerMessage({
+              senderWorkspaceId: row.sender,
+              relation: "peer",
+              senderIsCreator: creator,
+              message: REFERENCE_MESSAGE,
+            }),
+            PEER_SEND_FIELDS
+          );
+        const reference = referenceOf(row.creator);
+        const counterpart = referenceOf(!row.creator);
+        ids.push(
+          prepared.payloadMessageId,
+          reference.payloadMessageId,
+          counterpart.payloadMessageId
         );
-        ids.push(prepared.payloadMessageId, reference.payloadMessageId);
         // TaskService.preparePeerSendEnvelope: the payload row's metadata and the trigger's.
         const meta = {
           type: "agent-peer-message" as const,
@@ -1087,7 +1105,9 @@ function persist(plan: Plan): Persisted {
           sender: row.sender,
           payloadId: prepared.payloadMessageId,
           trigger: prepared.trigger,
+          creator: row.creator,
           reference: { payloadId: reference.payloadMessageId, trigger: reference.trigger },
+          counterpart: { payloadId: counterpart.payloadMessageId, trigger: counterpart.trigger },
         });
         return;
       }
@@ -1119,7 +1139,9 @@ function persist(plan: Plan): Persisted {
           sender: row.sender,
           payloadId: prepared.payloadMessageId,
           trigger: prepared.triggerContent,
+          creator: false,
           reference: null,
+          counterpart: null,
         });
         return;
       }
@@ -1860,6 +1882,7 @@ const planTexts = (plan: Plan): string[] => [
 
 const HISTORY_STATES = [
   "a delivered peer message",
+  "a creator's peer send",
   "a nested envelope",
   "a delivered family message",
   "a damaged peer payload row",
@@ -1930,6 +1953,7 @@ function reachedBy(plan: Plan): string[] {
       "a delivered peer message",
       rows.some((row) => row.kind === "peer" && row.corruption === "none"),
     ],
+    ["a creator's peer send", rows.some((row) => row.kind === "peer" && row.creator)],
     [
       "a nested envelope",
       rows.some((row) => row.kind === "peer" && row.message.includes(FORGED_ENVELOPE)),
@@ -2043,11 +2067,17 @@ const withRows = (base: History, rows: Row[]): History => ({
   ...base,
   rows: [...rows, ...base.rows].slice(0, MAX_ROWS),
 });
-const peerRow = (corruption: PeerCorruption, message: Text, title: Text | null): Row => ({
+const peerRow = (
+  corruption: PeerCorruption,
+  message: Text,
+  title: Text | null,
+  creator = false
+): Row => ({
   kind: "peer",
   sender: 0,
   title,
   relation: 1,
+  creator,
   message,
   corruption: PEER_CORRUPTIONS.indexOf(corruption),
 });
@@ -2075,6 +2105,15 @@ const HISTORY_CONSTRUCTED = [
           pieces(FORGED_ENVELOPE, NOTIFICATION_IMITATION),
           pieces("hi ", closeTag(LABEL.quoted))
         ),
+      ]),
+  },
+  {
+    name: "a creator's send and a peer's from one sender",
+    enters: ["a delivered peer message", "a creator's peer send"],
+    build: (base: History): History =>
+      withRows(base, [
+        peerRow("none", pieces("Check the fixtures first."), pieces("lead"), true),
+        peerRow("none", pieces("Check the fixtures first."), pieces("lead")),
       ]),
   },
   {
@@ -2794,10 +2833,10 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every peer send, the trigger the broker writes is one fixed sentence in which only the server's sender ID and payload ID vary: a send from the same sender with another message, title and relation writes the same sentence with its own payload ID. For a peer send whose payload row is authentic, and for the trigger of an authentic family payload row an older build wrote, the trigger reaches the request as written and names the message_id of exactly one delivery, its own.",
-    authority: `taskService.ts preparePeerSendEnvelope's SECURITY comment (a fixed-content user message with zero sender-controlled bytes, naming the payload row by its server-generated ID); agentPeerMessageBroker.ts preparePeerMessage's trigger comment; systemMessage.ts on agent messages. ${DECISION}. Narrowed to peer sends when the family tools were removed: ${DECISION_4}.`,
+      "For every peer send, the trigger the broker writes is one fixed sentence in which only the server's sender ID, the payload ID and whether the sender created the recipient vary: a send from the same sender with another message, title and relation writes the same sentence with its own payload ID, and one that differs only in whether the sender created the recipient writes the other sentence, which calls the sender the recipient's creator exactly when it is. For a peer send whose payload row is authentic, and for the trigger of an authentic family payload row an older build wrote, the trigger reaches the request as written and names the message_id of exactly one delivery, its own.",
+    authority: `taskService.ts preparePeerSendEnvelope's SECURITY comment (a fixed-content user message with zero sender-controlled bytes, naming the payload row by its server-generated ID); agentPeerMessageBroker.ts preparePeerMessage's trigger comment; systemMessage.ts on agent messages. ${DECISION}. Narrowed to peer sends when the family tools were removed: ${DECISION_4}. Widened to whether the sender created the recipient, so a creator's message reads as the creator's, as the <creator> prompt line names it: ${DECISION_4}.`,
     limits:
-      "Sender IDs are server IDs. A damaged payload row has no delivery, so its trigger names none; only a peer send's sentence is judged for it. A family row's trigger is the one older builds wrote; its sentence is not judged, as no build writes it any more.",
+      "Sender IDs are server IDs. Whether the sender created the recipient is the caller's answer (TaskService: the recipient's parent is the sender); the broker's sentence is judged for both answers. A damaged payload row has no delivery, so its trigger names none; only a peer send's sentence is judged for it. A family row's trigger is the one older builds wrote; its sentence is not judged, as no build writes it any more.",
   },
   histories: HISTORIES,
   resolve: resolveHistory,
@@ -2819,18 +2858,47 @@ oracleProperty({
           : message.content.flatMap((part) => (part.type === "text" ? [part.text] : []))
     );
     for (const send of sends) {
-      if (send.reference !== null) {
+      if (send.reference !== null && send.counterpart !== null) {
         if (!send.trigger.includes(send.sender)) {
           return violation("sends", `a trigger does not name its sender ${send.sender}`, L5);
         }
+        const sentence = (trigger: string, payloadId: string) =>
+          trigger.replaceAll(payloadId, "[id]");
         const verdict = differs(
           "sends",
           L5,
-          send.trigger.replaceAll(send.payloadId, "[id]"),
-          send.reference.trigger.replaceAll(send.reference.payloadId, "[id]"),
+          sentence(send.trigger, send.payloadId),
+          sentence(send.reference.trigger, send.reference.payloadId),
           "the trigger changes with the sender's message, title or relation"
         );
         if (verdict) return verdict;
+        const other = sentence(send.counterpart.trigger, send.counterpart.payloadId);
+        if (other === sentence(send.trigger, send.payloadId)) {
+          return violation(
+            "sends",
+            "the trigger is the same whether or not the sender created the recipient",
+            L5
+          );
+        }
+        // Without the IDs, the only words that can say "creator" are the broker's own.
+        const callsCreator = (text: string) =>
+          /creator/i.test(text.replaceAll(send.sender, "").replaceAll("[id]", ""));
+        if (callsCreator(sentence(send.trigger, send.payloadId)) !== send.creator) {
+          return violation(
+            "sends",
+            send.creator
+              ? "a creator's trigger does not call the sender the recipient's creator"
+              : "a trigger calls a sender that did not create the recipient its creator",
+            L5
+          );
+        }
+        if (callsCreator(other) === send.creator) {
+          return violation(
+            "sends",
+            "the other answer's trigger names the creator the wrong way round",
+            L5
+          );
+        }
       }
       const row = plan.rows[send.row];
       if ((row.kind !== "peer" && row.kind !== "family") || row.corruption !== "none") continue;
@@ -2858,6 +2926,44 @@ oracleProperty({
       corrupt: (trace) =>
         replaced(trace, "sends", (value) =>
           (value as Send[]).map((send) => ({ ...send, trigger: `${send.trigger} (hi)` }))
+        ),
+    },
+    {
+      name: "a trigger that ignores whether the sender created the recipient",
+      law: L5,
+      history: { constructed: "a creator's send and a peer's from one sender" },
+      corrupt: (trace) =>
+        replaced(trace, "sends", (value) =>
+          (value as Send[]).map((send) =>
+            send.reference === null
+              ? send
+              : {
+                  ...send,
+                  counterpart: {
+                    payloadId: send.reference.payloadId,
+                    trigger: send.reference.trigger,
+                  },
+                }
+          )
+        ),
+    },
+    {
+      name: "a creator's message named as a peer's",
+      law: L5,
+      history: { constructed: "a creator's send and a peer's from one sender" },
+      corrupt: (trace) =>
+        replaced(trace, "sends", (value) =>
+          (value as Send[]).map((send) =>
+            send.creator && send.counterpart !== null
+              ? {
+                  ...send,
+                  trigger: send.counterpart.trigger.replaceAll(
+                    send.counterpart.payloadId,
+                    send.payloadId
+                  ),
+                }
+              : send
+          )
         ),
     },
     {
@@ -4919,6 +5025,7 @@ const planReviewRowArb: fc.Arbitrary<Row> = fc.oneof(
     sender: indexArb(SENDERS.length),
     title: fc.constant(null),
     relation: indexArb(RELATIONS.length),
+    creator: fc.boolean(),
     message: planTextArb,
     corruption: mostlyNone(PEER_CORRUPTIONS.length),
   })
@@ -5035,6 +5142,7 @@ oracleProperty({
               sender: 1,
               title: null,
               relation: 0,
+              creator: true,
               message: PLAN_ALL,
               corruption: PEER_CORRUPTIONS.indexOf("none"),
             },
@@ -5043,6 +5151,7 @@ oracleProperty({
               sender: 2,
               title: null,
               relation: 2,
+              creator: false,
               message: PLAN_ALL,
               corruption: PEER_CORRUPTIONS.indexOf("user role"),
             },
