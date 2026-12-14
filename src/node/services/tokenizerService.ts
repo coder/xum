@@ -17,6 +17,7 @@ import {
 import { sliceMessagesForProviderFromLatestContextBoundary } from "@/common/utils/messages/compactionBoundary";
 import { isPlanReviewRecordMessage } from "@/common/utils/planReview/planReviewEnvelope";
 import { renderPluginHookContextForProvider } from "@/node/utils/messages/renderPluginHookContextForProvider";
+import { resolveTaskOutputSchema } from "@/node/services/taskStructuredOutput";
 import type { SessionUsageService, SessionUsageTokenStatsCacheV1 } from "./sessionUsageService";
 import { log } from "./log";
 import type { AIService } from "./aiService";
@@ -35,7 +36,7 @@ function toolAvailabilityWorkspace(
     return { hasOutputSchema: false, scratchWorkspace: false };
   }
   return {
-    hasOutputSchema: metadata.data.workflowTask?.outputSchema != null,
+    hasOutputSchema: resolveTaskOutputSchema(metadata.data) !== undefined,
     scratchWorkspace: metadata.data.kind === "scratch",
   };
 }

@@ -4638,10 +4638,15 @@ export class AgentSession {
      * container is named after them). Without it, the workspace is a host directory.
      */
     runtimeIdentity?: CliWorkspaceIdentity | null;
+    /**
+     * `xum run --output-schema`: the run's workspace owes this structured result, so it gets
+     * agent_report the way a workflow step does, and its sub-agents do not.
+     */
+    taskOutputSchema?: Record<string, unknown>;
   }): Promise<void> {
     this.assertNotDisposed("ensureMetadata");
     assert(args, "ensureMetadata requires arguments");
-    const { workspacePath, projectName, runtimeConfig, runtimeIdentity } = args;
+    const { workspacePath, projectName, runtimeConfig, runtimeIdentity, taskOutputSchema } = args;
 
     assert(typeof workspacePath === "string", "workspacePath must be a string");
     const trimmedWorkspacePath = workspacePath.trim();
@@ -4681,6 +4686,8 @@ export class AgentSession {
       projectPath: derivedProjectPath,
       namedWorkspacePath: normalizedWorkspacePath,
       runtimeConfig: runtimeConfig ?? DEFAULT_RUNTIME_CONFIG,
+      // Undefined without --output-schema: the config entry then has no such field.
+      taskOutputSchema,
     };
 
     // Write metadata directly to config.json (single source of truth)
