@@ -4,6 +4,7 @@
 // what it started when its CLI dies) and tells the parent once how to re-attach it.
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import assert from "node:assert";
+import * as fs from "node:fs/promises";
 import * as path from "path";
 import { createMuxMessage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
@@ -27,7 +28,11 @@ import {
 } from "@/node/services/taskService.testHarness";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { workspaceUseLeasesFor } from "@/node/services/workspaceUseLeases";
-import { BridgeCallLog, readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
+import {
+  BRIDGE_CALL_LOG_FILE,
+  BridgeCallLog,
+  readBridgeCalls,
+} from "@/node/services/xumToolBridge/bridgeCallLog";
 
 const PARENT = "parent-bash-only";
 const CHILD = "child-held";
@@ -53,7 +58,12 @@ function child(id: string, parent: string, row: Partial<Workspace>) {
  * `holder` ran `xum tool task … > OUT &` in a bash call, and Xum stopped while that call held
  * `taskId`: the call's side log has its start and its child, and no end.
  */
-async function cutHolderCall(historyService: HistoryService, sessionsDir: string, cut: CutCall) {
+async function cutHolderCall(
+  historyService: HistoryService,
+  sessionsDir: string,
+  cut: CutCall,
+  reportNow: (taskId: string) => Promise<void>
+) {
   const { holder, taskId } = cut;
   const tag = `${holder}-${cut.tag ?? "1"}`;
   const out = cut.out ?? OUT;
@@ -84,7 +94,21 @@ async function cutHolderCall(historyService: HistoryService, sessionsDir: string
   };
   const sideLog = new BridgeCallLog({ sessionsDir });
   await sideLog.start(key, { prompt: "compare a > b" }, "bash:Start the probe");
+  if (cut.reportsBeforeWork === true) await reportNow(taskId);
   await sideLog.spawned(key, { kind: "tasks", taskIds: [taskId, ...(cut.alsoHeld ?? [])] });
+  if (cut.olderBuild === true) await asOlderBuildRows(sessionsDir, holder, key.callId);
+}
+
+/** The call's start row as a build before this one wrote it: without holdsAcrossRestart. */
+async function asOlderBuildRows(sessionsDir: string, holder: string, callId: string) {
+  const file = path.join(sessionsDir, holder, BRIDGE_CALL_LOG_FILE);
+  const rows = (await fs.readFile(file, "utf8")).split("\n").filter((line) => line.length > 0);
+  const rewritten = rows.map((line) => {
+    const row = JSON.parse(line) as Record<string, unknown>;
+    if (row.callId === callId) delete row.holdsAcrossRestart;
+    return JSON.stringify(row);
+  });
+  await fs.writeFile(file, `${rewritten.join("\n")}\n`);
 }
 
 /** A call the restart cut: `holder` held `taskIds`, its bash command wrote stdout to `out`. */
@@ -95,6 +119,10 @@ interface CutCall {
   alsoHeld?: readonly string[];
   tag?: string;
   out?: string;
+  /** Written by a build before this one, whose start rows carry no holdsAcrossRestart. */
+  olderBuild?: boolean;
+  /** The child reports after the call started and before the call recorded it. */
+  reportsBeforeWork?: boolean;
 }
 
 /** The previous process's state, and a TaskService that starts over it. */
@@ -107,6 +135,8 @@ async function restartOver(
     reportsBetweenCalls?: string;
     /** Records this workspace's kept prompt at each send. */
     watchPromptOf?: string;
+    /** More top-level workspaces besides PARENT. */
+    moreParents?: readonly string[];
     /**
      * This workspace runs a turn until its first idle wait: an idle-only send to it is refused
      * as busy, and any other is queued behind that turn. `onIdleWait` runs as that turn ends.
@@ -126,7 +156,9 @@ async function restartOver(
     config,
     projectPath,
     [
-      projectWorkspace(projectPath, "parent", PARENT, { runtimeConfig: { type: "local" } }),
+      ...[PARENT, ...(options.moreParents ?? [])].map((id) =>
+        projectWorkspace(projectPath, id, id, { runtimeConfig: { type: "local" } })
+      ),
       ...children.map(({ id, parent, row }) =>
         projectWorkspace(projectPath, id, id, {
           runtimeConfig: { type: "local" },
@@ -204,26 +236,31 @@ async function restartOver(
   late.historyService = historyService;
   const onIdleWait = options.onIdleWait;
   if (onIdleWait != null) idle.wait = () => onIdleWait(historyService);
+  const reportNow = async (taskId: string) => {
+    await Bun.sleep(5);
+    const reportedAt = new Date().toISOString();
+    await config.editConfig((cfg) => {
+      for (const project of cfg.projects.values()) {
+        for (const workspace of project.workspaces) {
+          if (workspace.id === taskId) workspace.reportedAt = reportedAt;
+        }
+      }
+      return cfg;
+    });
+    await Bun.sleep(5);
+  };
   for (const [index, call] of cut.entries()) {
     if (index === 1 && options.reportsBetweenCalls != null) {
-      await Bun.sleep(5);
-      const reportedAt = new Date().toISOString();
-      await config.editConfig((cfg) => {
-        for (const project of cfg.projects.values()) {
-          for (const workspace of project.workspaces) {
-            if (workspace.id === options.reportsBetweenCalls) workspace.reportedAt = reportedAt;
-          }
-        }
-        return cfg;
-      });
-      await Bun.sleep(5);
+      await reportNow(options.reportsBetweenCalls);
     }
-    await cutHolderCall(historyService, config.sessionsDir, call);
+    await cutHolderCall(historyService, config.sessionsDir, call, reportNow);
   }
   await Bun.sleep(5);
   const sendsTo = (id: string) => sendMessage.mock.calls.filter(([to]) => to === id);
-  const callOf = async (holder: string) =>
-    (await readBridgeCalls(path.join(config.sessionsDir, holder)))[0];
+  const callOf = async (holder: string, tag = "1") =>
+    (await readBridgeCalls(path.join(config.sessionsDir, holder))).find(
+      (record) => record.callId === `xumtool-${holder}-${tag}`
+    );
   return { config, taskService, historyService, sendsTo, callOf, promptsAtSends };
 }
 
@@ -270,15 +307,15 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     expect((await callOf(PARENT))?.result?.ok).toBe(false);
   });
 
-  // A call prints what its children said only when it ends. A send that waits on a reported child
-  // holds its follow-up turn (the child stays reported), and the child's first report can land
-  // after that send began; a grouped call keeps a report it got until its last child reports.
+  // A send that waits on a reported child holds its follow-up turn (the child stays reported). A
+  // report after the call recorded the child went to the call, or on an older build to the
+  // parent as a wake: running the child again for it would repeat what it did.
   test.each([
-    { reportedAt: "2000-01-01T00:00:00.000Z", order: "before" },
-    { reportedAt: "2999-01-01T00:00:00.000Z", order: "after" },
+    { reportedAt: "2000-01-01T00:00:00.000Z", order: "before", told: 1 },
+    { reportedAt: "2999-01-01T00:00:00.000Z", order: "after", told: 0 },
   ])(
-    "a reported child is named, though it reported $order its call began",
-    async ({ reportedAt }) => {
+    "a reported child that reported $order its call is named $told time(s)",
+    async ({ reportedAt, told }) => {
       const { taskService, sendsTo, callOf } = await restartOver(
         [child(CHILD, PARENT, { taskStatus: "reported", reportedAt })],
         [{ holder: PARENT, taskId: CHILD }]
@@ -287,13 +324,29 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
       await taskService.recoverInterruptedTasks();
 
       const notices = sendsTo(PARENT);
-      expect(notices).toHaveLength(1);
-      expect(notices[0]?.[1]).toContain(`--task_id ${CHILD} --wait`);
+      expect(notices).toHaveLength(told);
+      for (const notice of notices) expect(notice[1]).toContain(`--task_id ${CHILD} --wait`);
+      expect(sendsTo(CHILD)).toHaveLength(0);
       expect((await callOf(PARENT))?.result?.ok).toBe(false);
     }
   );
 
-  test("a grouped call's child that reported is named with its sibling that still ran", async () => {
+  // A waiting send records its child once the message is delivered; the child's earlier task
+  // can report between the send's start and that delivery, and the send then waits on the
+  // follow-up the delivery starts.
+  test("a child whose report landed before the waiting send delivered its message is named", async () => {
+    const { taskService, sendsTo } = await restartOver(
+      [child(CHILD, PARENT, { taskStatus: "reported" })],
+      [{ holder: PARENT, taskId: CHILD, reportsBeforeWork: true }]
+    );
+
+    await taskService.recoverInterruptedTasks();
+
+    expect(sendsTo(PARENT)).toHaveLength(1);
+    expect(sendsTo(PARENT)[0]?.[1]).toContain(`--task_id ${CHILD} --wait`);
+  });
+
+  test("a grouped call's child that reported is not run again; its sibling that still ran is named", async () => {
     const sibling = "child-sibling";
     const { taskService, sendsTo } = await restartOver(
       [
@@ -306,8 +359,66 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     await taskService.recoverInterruptedTasks();
 
     const notice = sendsTo(PARENT)[0]?.[1];
-    expect(notice).toContain(`--task_id ${CHILD} --wait`);
     expect(notice).toContain(`--task_id ${sibling} --wait`);
+    expect(notice).not.toContain(`--task_id ${CHILD} `);
+  });
+
+  // An upgrade's first start: a build before this one left its crash-cut calls open for good,
+  // and their children ran on and reported to the parent as wakes.
+  test("an open call a build before this one left gives no notice; this build's open call does", async () => {
+    const oldReported = "child-old-reported";
+    const oldStopped = "child-old-stopped";
+    const { taskService, sendsTo, callOf } = await restartOver(
+      [
+        child(oldReported, PARENT, {
+          taskStatus: "reported",
+          reportedAt: "2999-01-01T00:00:00.000Z",
+        }),
+        child(oldStopped, PARENT, { taskStatus: "interrupted" }),
+        child(CHILD, PARENT, { taskStatus: "interrupted" }),
+      ],
+      [
+        {
+          holder: PARENT,
+          taskId: oldReported,
+          alsoHeld: [oldStopped],
+          tag: "old",
+          olderBuild: true,
+        },
+        { holder: PARENT, taskId: CHILD, tag: "new" },
+      ]
+    );
+
+    await taskService.recoverInterruptedTasks();
+
+    const notices = sendsTo(PARENT);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.[1]).toContain(`--task_id ${CHILD} --wait`);
+    expect(notices[0]?.[1]).not.toContain(oldReported);
+    expect(notices[0]?.[1]).not.toContain(oldStopped);
+    expect(sendsTo(oldReported)).toHaveLength(0);
+    expect((await callOf(PARENT, "old"))?.result).toBeNull();
+    expect((await callOf(PARENT, "new"))?.result?.ok).toBe(false);
+  });
+
+  test("a workspace whose side log can't be read leaves the next workspace's notice", async () => {
+    const otherParent = "parent-unreadable";
+    const { config, taskService, sendsTo } = await restartOver(
+      [
+        child("child-of-unreadable", otherParent, { taskStatus: "interrupted" }),
+        child(CHILD, PARENT, { taskStatus: "interrupted" }),
+      ],
+      [{ holder: PARENT, taskId: CHILD }],
+      { moreParents: [otherParent] }
+    );
+    // A directory where the file should be: reading it throws.
+    await fs.mkdir(path.join(config.sessionsDir, otherParent, BRIDGE_CALL_LOG_FILE), {
+      recursive: true,
+    });
+
+    await taskService.recoverInterruptedTasks();
+
+    expect(sendsTo(PARENT)).toHaveLength(1);
   });
 
   // A grouped call had A's report and waited on another child; a later waiting send held A's

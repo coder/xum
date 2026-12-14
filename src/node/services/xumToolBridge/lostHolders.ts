@@ -7,24 +7,32 @@
  * re-attach each, so that its output goes where it went before.
  */
 import type { BridgeCallRecord } from "@/common/types/stream";
+import type { BridgeCallForRecovery } from "./bridgeCallLog";
 
 /** An open call of a previous process that held children. */
 export interface LostHolder {
   readonly record: BridgeCallRecord;
   readonly taskIds: readonly string[];
+  /** When the call first recorded its children: a report before that answered an earlier call. */
+  readonly workTs: number;
 }
 
 /**
- * The calls in one workspace's side log that a previous process left open while they held
- * children. Age proves nothing: a call's wait does not run out while Xum is down.
+ * The calls in one workspace's side log that a previous process of a build like this one left
+ * open while they held children. Age proves nothing: a call's wait does not run out while Xum is
+ * down. An older build's open call is not one: its crash left the call open for good, and its
+ * children ran on and reported to the parent as wakes.
  */
 export function lostHoldersOf(
-  records: readonly BridgeCallRecord[],
+  calls: readonly BridgeCallForRecovery[],
   startedAt: number
 ): LostHolder[] {
-  return records.flatMap((record) =>
-    record.result == null && record.work?.kind === "tasks" && record.ts < startedAt
-      ? [{ record, taskIds: record.work.taskIds }]
+  return calls.flatMap(({ record, facts }) =>
+    record.result == null &&
+    record.work?.kind === "tasks" &&
+    record.ts < startedAt &&
+    facts.holdsAcrossRestart
+      ? [{ record, taskIds: record.work.taskIds, workTs: facts.workTs ?? record.ts }]
       : []
   );
 }

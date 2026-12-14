@@ -366,7 +366,11 @@ import {
   isSuccessfulToolResult,
   reportPartsOf,
 } from "@/node/services/agentReportParts";
-import { BridgeCallLog, readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
+import {
+  BridgeCallLog,
+  readBridgeCalls,
+  readBridgeCallsForRecovery,
+} from "@/node/services/xumToolBridge/bridgeCallLog";
 import {
   holderCommandOf,
   LOST_HOLDER_OUTPUT,
@@ -438,12 +442,16 @@ function holdableAtCut(task: WorkspaceConfigEntry, inUseElsewhere: ReadonlySet<s
 }
 
 /**
- * Whether a held child still owed its call an answer when the call was cut: it stopped, or it
- * reported. A call prints what its children said only when it ends, so a report it got, or a
- * follow-up it waited on, never reached the call's file.
+ * Whether a held child still owed its call an answer when the call was cut: it stopped, or it had
+ * reported before the call recorded it, so the call waited on a follow-up. A report after that
+ * went to the call (or, on an older build, to the parent as a wake), and the child is not run
+ * again for it: a grouped call that had it but was cut before it printed never put it in its
+ * file, and the report stays in the child's workspace.
  */
-function owedAnswerAtCut(workspace: WorkspaceConfigEntry): boolean {
-  return workspace.taskStatus === "interrupted" || workspace.taskStatus === "reported";
+function owedAnswerAtCut(workspace: WorkspaceConfigEntry, workTs: number): boolean {
+  if (workspace.taskStatus === "interrupted") return true;
+  if (workspace.taskStatus !== "reported" || workspace.reportedAt == null) return false;
+  return Date.parse(workspace.reportedAt) < workTs;
 }
 
 /**
@@ -7318,24 +7326,41 @@ export class TaskService implements AgentTaskIntegration {
     inUseElsewhere: ReadonlySet<string>
   ): Promise<LostHolderNotice[]> {
     const notices: LostHolderNotice[] = [];
-    try {
-      for (const workspaceId of this.parentsOfHoldableTasks(inUseElsewhere)) {
-        const records = await readBridgeCalls(path.join(this.config.sessionsDir, workspaceId));
-        // A call whose children another live backend runs may still be open there, and a stop
-        // would end that backend's work: leave it be.
-        const lost = lostHoldersOf(records, startedAt).filter(
-          ({ taskIds }) => !this.reachesForeignWork(taskIds, inUseElsewhere)
+    for (const workspaceId of this.parentsOfHoldableTasks(inUseElsewhere)) {
+      // One workspace's unreadable side log must not leave the others' held children to the
+      // re-drives; its calls stay open for the next start.
+      try {
+        const notice = await this.stopChildrenOfLostHoldersIn(
+          workspaceId,
+          startedAt,
+          inUseElsewhere
         );
-        if (lost.length === 0) continue;
-        const children = await this.stopLostHolderChildren(workspaceId, lost);
-        notices.push({ workspaceId, lost, children });
+        if (notice != null) notices.push(notice);
+      } catch (error) {
+        log.warn("[startup] could not settle the bridged calls a restart cut", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
       }
-    } catch (error) {
-      log.warn("[startup] could not settle the bridged calls a restart cut", {
-        error: getErrorMessage(error),
-      });
     }
     return notices;
+  }
+
+  /** stopChildrenOfLostBridgedHolders for one workspace; null when none of its calls was cut. */
+  private async stopChildrenOfLostHoldersIn(
+    workspaceId: string,
+    startedAt: number,
+    inUseElsewhere: ReadonlySet<string>
+  ): Promise<LostHolderNotice | null> {
+    const calls = await readBridgeCallsForRecovery(path.join(this.config.sessionsDir, workspaceId));
+    // A call whose children another live backend runs may still be open there, and a stop would
+    // end that backend's work: leave it be.
+    const lost = lostHoldersOf(calls, startedAt).filter(
+      ({ taskIds }) => !this.reachesForeignWork(taskIds, inUseElsewhere)
+    );
+    if (lost.length === 0) return null;
+    const children = await this.stopLostHolderChildren(workspaceId, lost);
+    return { workspaceId, lost, children };
   }
 
   /** Whether a stop of these tasks would reach one another live backend runs: one or a descendant. */
@@ -7372,14 +7397,14 @@ export class TaskService implements AgentTaskIntegration {
     workspaceId: string,
     lost: readonly LostHolder[]
   ): Promise<LostHolderChild[]> {
-    const latestCall = new Map<string, BridgeCallRecord>();
-    for (const { record, taskIds } of lost) {
-      for (const taskId of taskIds) latestCall.set(taskId, record);
+    const latestCall = new Map<string, LostHolder>();
+    for (const call of lost) {
+      for (const taskId of call.taskIds) latestCall.set(taskId, call);
     }
     const commands = new Map<string, LostHolderChild["command"]>();
     const children: LostHolderChild[] = [];
-    for (const [taskId, record] of latestCall) {
-      const child = await this.stopLostHolderChild(workspaceId, taskId);
+    for (const [taskId, { record, workTs }] of latestCall) {
+      const child = await this.stopLostHolderChild(workspaceId, taskId, workTs);
       if (child == null) continue;
       if (!commands.has(record.callId)) {
         commands.set(record.callId, await this.bridgedCallCommand(workspaceId, record));
@@ -7392,7 +7417,8 @@ export class TaskService implements AgentTaskIntegration {
   /** Stops a held child that still runs; returns it when it still owed its call an answer. */
   private async stopLostHolderChild(
     workspaceId: string,
-    taskId: string
+    taskId: string,
+    workTs: number
   ): Promise<Omit<LostHolderChild, "command"> | null> {
     const status = this.taskRowOf(taskId)?.taskStatus;
     if (status != null && ACTIVE_AGENT_TASK_STATUSES.has(status)) {
@@ -7404,7 +7430,9 @@ export class TaskService implements AgentTaskIntegration {
       if (!stopped.success) log.warn("[startup] could not stop a task", { taskId });
     }
     const after = this.taskRowOf(taskId);
-    return after != null && owedAnswerAtCut(after) ? { taskId, title: taskTitleOf(after) } : null;
+    return after != null && owedAnswerAtCut(after, workTs)
+      ? { taskId, title: taskTitleOf(after) }
+      : null;
   }
 
   private taskRowOf(taskId: string): WorkspaceConfigEntry | undefined {

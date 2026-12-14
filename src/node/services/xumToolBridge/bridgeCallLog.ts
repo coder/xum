@@ -46,6 +46,12 @@ const BridgeCallRowSchema = z.discriminatedUnion("kind", [
     input: z.unknown(),
     /** The background process the bash call runs as, when it runs as one. */
     processId: z.string().nullable(),
+    /**
+     * Written by a build whose stop leaves a cut call open and whose next start settles it
+     * (lostHolders.ts). An older build's open call is no such cut: there a crash left it open for
+     * good, and its children ran on and reported as wakes.
+     */
+    holdsAcrossRestart: z.literal(true).optional(),
   }),
   z.object({ ...RowBase, kind: z.literal("spawned"), work: StartedWorkSchema }),
   z.object({
@@ -83,7 +89,7 @@ function journalOf(sessionDir: string): Journal<BridgeCallRow> {
 }
 
 type RowBody =
-  | { kind: "start"; input: unknown; processId: string | null }
+  | { kind: "start"; input: unknown; processId: string | null; holdsAcrossRestart?: true }
   | { kind: "spawned"; work: StartedWork }
   | { kind: "end"; input: unknown; output: unknown; ui_only: unknown; ok: boolean };
 
@@ -145,7 +151,7 @@ export class BridgeCallLog {
   }
 
   async start(key: BridgeCallKey, input: unknown, processId: string | null): Promise<void> {
-    await this.append(key, { kind: "start", input, processId });
+    await this.append(key, { kind: "start", input, processId, holdsAcrossRestart: true });
   }
 
   async spawned(key: BridgeCallKey, work: StartedWork): Promise<void> {
@@ -191,36 +197,67 @@ export class BridgeCallLog {
   }
 }
 
+/** What startup recovery reads of a call besides its record (lostHolders.ts). */
+export interface BridgeCallRecoveryFacts {
+  /** Its start row says a restart that cut it leaves it open for the next start (start row). */
+  holdsAcrossRestart: boolean;
+  /** When the call first recorded its work (its first spawned row); null before that. */
+  workTs: number | null;
+}
+
+/** A call's record and its recovery facts. */
+export interface BridgeCallForRecovery {
+  record: BridgeCallRecord;
+  facts: BridgeCallRecoveryFacts;
+}
+
 /** The bridged calls of one workspace, in the order they started. Malformed rows are skipped. */
 export async function readBridgeCalls(sessionDir: string): Promise<BridgeCallRecord[]> {
-  const records = new Map<string, BridgeCallRecord>();
+  return (await readBridgeCallsForRecovery(sessionDir)).map((call) => call.record);
+}
+
+/** readBridgeCalls, with what startup recovery reads of each call. */
+export async function readBridgeCallsForRecovery(
+  sessionDir: string
+): Promise<BridgeCallForRecovery[]> {
+  const calls = new Map<string, BridgeCallForRecovery>();
   for (const row of await journalOf(sessionDir).read()) {
-    let record = records.get(row.callId);
-    if (record === undefined) {
-      record = {
-        callId: row.callId,
-        messageId: row.messageId,
-        parentToolCallId: row.parentToolCallId,
-        toolName: row.toolName,
-        input: undefined,
-        ts: row.ts,
-        processId: null,
-        work: null,
-        result: null,
-      };
-      records.set(row.callId, record);
+    let call = calls.get(row.callId);
+    if (call === undefined) {
+      call = { record: newRecord(row), facts: { holdsAcrossRestart: false, workTs: null } };
+      calls.set(row.callId, call);
     }
-    if (row.kind === "start") {
-      record.input = row.input;
-      record.processId = row.processId;
-    } else if (row.kind === "spawned") {
-      record.work = row.work;
-    } else {
-      record.input = row.input;
-      record.result = { output: row.output, ui_only: row.ui_only, ok: row.ok, ts: row.ts };
-    }
+    applyRow(call, row);
   }
-  return [...records.values()];
+  return [...calls.values()];
+}
+
+function newRecord(row: BridgeCallRow): BridgeCallRecord {
+  return {
+    callId: row.callId,
+    messageId: row.messageId,
+    parentToolCallId: row.parentToolCallId,
+    toolName: row.toolName,
+    input: undefined,
+    ts: row.ts,
+    processId: null,
+    work: null,
+    result: null,
+  };
+}
+
+function applyRow({ record, facts }: BridgeCallForRecovery, row: BridgeCallRow): void {
+  if (row.kind === "start") {
+    record.input = row.input;
+    record.processId = row.processId;
+    facts.holdsAcrossRestart = row.holdsAcrossRestart === true;
+  } else if (row.kind === "spawned") {
+    record.work = row.work;
+    facts.workTs ??= row.ts;
+  } else {
+    record.input = row.input;
+    record.result = { output: row.output, ui_only: row.ui_only, ok: row.ok, ts: row.ts };
+  }
 }
 
 /**

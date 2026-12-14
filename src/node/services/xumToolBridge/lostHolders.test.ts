@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { BridgeCallRecord } from "@/common/types/stream";
+import type { BridgeCallForRecovery } from "./bridgeCallLog";
 import { holderCommandOf, lostHoldersNotice, lostHoldersOf } from "./lostHolders";
 
 describe("holderCommandOf", () => {
@@ -56,28 +56,37 @@ describe("holderCommandOf", () => {
 });
 
 describe("lostHoldersOf", () => {
-  const call = (ts: number, ended: boolean): BridgeCallRecord => ({
-    callId: `call-${ts}`,
-    messageId: "m",
-    parentToolCallId: "b",
-    toolName: "task",
-    input: {},
-    ts,
-    processId: null,
-    work: { kind: "tasks", taskIds: [`child-${ts}`] },
-    result: ended ? { output: {}, ui_only: null, ok: true, ts } : null,
+  const call = (
+    ts: number,
+    options: { ended?: boolean; holdsAcrossRestart?: boolean } = {}
+  ): BridgeCallForRecovery => ({
+    record: {
+      callId: `call-${ts}`,
+      messageId: "m",
+      parentToolCallId: "b",
+      toolName: "task",
+      input: {},
+      ts,
+      processId: null,
+      work: { kind: "tasks", taskIds: [`child-${ts}`] },
+      result: options.ended === true ? { output: {}, ui_only: null, ok: true, ts } : null,
+    },
+    facts: { holdsAcrossRestart: options.holdsAcrossRestart ?? true, workTs: ts },
   });
 
-  // A wait does not run out while Xum is down, so an old open call still held its child.
-  test("keeps the calls a previous process left open, however old", () => {
+  // A wait does not run out while Xum is down, so an old open call still held its child. An
+  // older build's open call does not count: its crash left it open for good, and its children
+  // ran on and reported as wakes.
+  test("keeps the calls a previous process of this build left open, however old", () => {
     const startedAt = 1_000_000_000;
-    const records = [
-      call(startedAt - 1_000, false),
-      call(startedAt - 2_000, true),
-      call(1, false),
-      call(startedAt + 1, false),
+    const calls = [
+      call(startedAt - 1_000),
+      call(startedAt - 2_000, { ended: true }),
+      call(1),
+      call(startedAt - 3_000, { holdsAcrossRestart: false }),
+      call(startedAt + 1),
     ];
-    expect(lostHoldersOf(records, startedAt).flatMap((lost) => lost.taskIds)).toEqual([
+    expect(lostHoldersOf(calls, startedAt).flatMap((lost) => lost.taskIds)).toEqual([
       `child-${startedAt - 1_000}`,
       "child-1",
     ]);
