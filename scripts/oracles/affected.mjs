@@ -65,6 +65,11 @@ const PLANNED_OPTIONS = ["--package", "--source", "--config", "--only", "--diff-
 const CODE_FILE = /\.(?:[cm]?[jt]sx?)$/;
 
 const log = (line) => console.log(`oracle-affected: ${line}`);
+/**
+ * Writes `text` to stdout and resolves once the pipe has taken all of it: process.exit drops what
+ * it has not (a plan past 146 KB).
+ */
+const flushed = (text) => new Promise((resolve) => process.stdout.write(text, resolve));
 const base = (file) => path.posix.basename(file);
 
 /**
@@ -572,8 +577,7 @@ async function computePlan(args, commit, sources, oracles, changedFiles) {
   return "full" in plan ? plan : { ...plan, rewritten: [...plan.rewritten], overridden: reasons };
 }
 
-async function main() {
-  const args = parseCli(process.argv.slice(2));
+async function run(args) {
   const commit = git(["rev-parse", "--verify", `${args.base}^{commit}`]).trim();
   const sources = args.sources.split(",").filter(Boolean);
   const oracles = fs
@@ -583,10 +587,7 @@ async function main() {
     .sort();
   const changedFiles = changedFilesSince(commit);
   if (args.planJson) {
-    const plan = JSON.stringify(await computePlan(args, commit, sources, oracles, changedFiles));
-    // process.exit drops what the pipe to the parent has not taken yet (146 KB of a plan), so
-    // the planner returns once the write is done.
-    await new Promise((resolve) => process.stdout.write(plan, resolve));
+    await flushed(JSON.stringify(await computePlan(args, commit, sources, oracles, changedFiles)));
     return 0;
   }
   log(`base ${commit.slice(0, 12)} (${args.base}), ${changedFiles.length} changed files`);
@@ -640,12 +641,21 @@ async function main() {
   return status;
 }
 
+async function main() {
+  let args = { dryRun: false, planJson: false };
+  let status = 2;
+  try {
+    args = parseCli(process.argv.slice(2));
+    status = await run(args);
+  } catch (error) {
+    console.error(`oracle-affected: error: ${error.message}`);
+  }
+  // The last line of a run, after the gap check and the laws: oracle-gaps' own `done` line comes
+  // before the laws. A dry run prints none, and the planner child's stdout is its plan.
+  if (!args.dryRun && !args.planJson) await flushed(`oracle-affected: done ${status}\n`);
+  return status;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().then(
-    (status) => process.exit(status),
-    (error) => {
-      console.error(`oracle-affected: error: ${error.message}`);
-      process.exit(2);
-    }
-  );
+  main().then((status) => process.exit(status));
 }

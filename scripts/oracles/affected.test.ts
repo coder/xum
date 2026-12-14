@@ -1,5 +1,7 @@
 // Cases for scripts/oracles/affected.mjs, which picks the oracle gap checks a diff needs.
 import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import * as path from "node:path";
 import {
   loadAnalysis,
   makefileOracleParts,
@@ -139,10 +141,7 @@ test("one run judges exactly the rewritten oracle's mutants and the changed line
 test("--only values hold at most 120,000 bytes each, and every id once", () => {
   // "é" is 2 bytes: 60,000 bytes, a comma and 59,999 bytes fill one value exactly.
   const wide = "é".repeat(30_000);
-  expect(onlyArgs([wide, "y".repeat(59_999)])).toEqual([
-    "--only",
-    `${wide},${"y".repeat(59_999)}`,
-  ]);
+  expect(onlyArgs([wide, "y".repeat(59_999)])).toEqual(["--only", `${wide},${"y".repeat(59_999)}`]);
   // One byte more starts a second value.
   expect(onlyArgs([wide, "y".repeat(60_000), "z"])).toEqual([
     "--only",
@@ -260,4 +259,27 @@ test("an oracle-gaps option that sets the planned scope is refused", () => {
   expect(() => parseCli([...caller, "--only", "x.ts:M1"])).toThrow("--only");
   expect(() => parseCli([...caller, "--diff-base=HEAD"])).toThrow("--diff-base");
   expect(() => parseCli([...caller, "--contexts", "8"])).not.toThrow();
+});
+
+test("a run ends with its done line even when it fails, and a dry run prints none", () => {
+  // A base that does not resolve fails before any planning, so this spawns no planner.
+  const cli = (...extra: string[]) =>
+    spawnSync(
+      "node",
+      [
+        path.join(import.meta.dir, "affected.mjs"),
+        "--base",
+        "no-such-rev",
+        "--sources",
+        X,
+        ...extra,
+      ],
+      { encoding: "utf8" }
+    );
+  const run = cli();
+  expect(run.status).toBe(2);
+  expect(run.stdout.trimEnd().split("\n").at(-1)).toBe("oracle-affected: done 2");
+  const dry = cli("--dry-run");
+  expect(dry.status).toBe(2);
+  expect(dry.stdout).not.toContain("oracle-affected: done");
 });
