@@ -69,7 +69,10 @@ import type { HeartbeatService } from "@/node/services/heartbeatService";
 import type { AgentStatusService } from "@/node/services/agentStatusService";
 import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
 import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
-import type { IdleCompactionService } from "@/node/services/idleCompactionService";
+import type {
+  IdleCompactionService,
+  IdleCleanupService,
+} from "@/node/services/idleCompactionService";
 import type { IdleDispatcher } from "@/node/services/idleDispatcher";
 import type { CoderService } from "@/node/services/coderService";
 import type { SshPromptService } from "@/node/services/sshPromptService";
@@ -133,6 +136,7 @@ import {
   Heartbeat,
   History,
   IdleCompaction,
+  IdleCleanup,
   IdleDispatcherTag,
   InitStateManagerTag,
   Instructions,
@@ -300,6 +304,7 @@ export class ServiceContainer {
   public readonly desktopBridgeServer: DesktopBridgeServer;
   public readonly sshPromptService: SshPromptService;
   public readonly idleCompactionService: IdleCompactionService;
+  public readonly idleCleanupService: IdleCleanupService;
   public readonly idleDispatcher: IdleDispatcher;
   public readonly heartbeatService: HeartbeatService;
   public readonly agentStatusService: AgentStatusService;
@@ -420,6 +425,7 @@ export class ServiceContainer {
     this.desktopBridgeServer = get(DesktopBridgeServerTag);
     this.sshPromptService = get(SshPrompt);
     this.idleCompactionService = get(IdleCompaction);
+    this.idleCleanupService = get(IdleCleanup);
     this.idleDispatcher = get(IdleDispatcherTag);
     this.heartbeatService = get(Heartbeat);
     this.agentStatusService = get(AgentStatus);
@@ -688,6 +694,11 @@ export class ServiceContainer {
     this.startupStepDurationsMs["idleCompactionService.start"] =
       Date.now() - idleCompactionStartedAt;
 
+    const idleCleanupStartedAt = Date.now();
+    // Start idle cleanup checker (archived kept worktrees, per-project opt-in)
+    this.idleCleanupService.startIdleCleanup();
+    this.startupStepDurationsMs["idleCleanupService.start"] = Date.now() - idleCleanupStartedAt;
+
     const heartbeatStartedAt = Date.now();
     this.heartbeatService.start();
     this.startupStepDurationsMs["heartbeatService.start"] = Date.now() - heartbeatStartedAt;
@@ -862,6 +873,7 @@ export class ServiceContainer {
     // Not the agent sandbox: the desktop runs this alongside dispose(), which stops srt only once
     // the supervised fibers (sandboxed tool calls among them) have ended.
     this.idleCompactionService.stop();
+    this.idleCleanupService.stopIdleCleanup();
     await this.browserBridgeServer.stop();
     await this.bashAiProxy.stop();
     await this.xumToolBridge.stop();

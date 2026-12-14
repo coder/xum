@@ -205,6 +205,7 @@ export const AGENT_MESSAGE_DISPATCH_MODE_DESCRIPTION =
 
 export const AgentMessageDispatchModeSchema = z.enum(["tool-end", "turn-end"]);
 export type AgentMessageDispatchMode = z.infer<typeof AgentMessageDispatchModeSchema>;
+export type WorkspaceStorageInfo = z.infer<typeof WorkspaceStorageInfoSchema>;
 
 /**
  * Lenient reader for the persisted delivery preference. Config entries are loaded without
@@ -388,6 +389,10 @@ export const WorkspaceMetadataSchema = z.object({
     description:
       "ISO 8601 timestamp when workspace was last unarchived. Used for recency calculation to bump restored workspaces to top.",
   }),
+  cleanupStatus: z.enum(["clean", "pending-reinit"]).optional().meta({
+    description:
+      'Kept-worktree cleanup marker. "pending-reinit" means a cleanup pass may have removed cached/generated outputs and the workspace must run a normal initialization once before dependent work.',
+  }),
   pinnedAt: z.string().optional().meta({
     description:
       "ISO 8601 pin ordering key (not a reliable 'when pinned' record: reorderPinned re-deals existing values). Pinned workspaces sort to the top of their project in pinnedAt order (ascending). Cleared on archive.",
@@ -425,6 +430,39 @@ export const FrontendWorkspaceMetadataSchema = WorkspaceMetadataSchema.extend({
   transcriptOnly: z.boolean().optional().meta({
     description:
       "True if this workspace's checkout directory is missing (worktree deleted). Chat history is available but the workspace cannot run commands.",
+  }),
+});
+
+export const WorkspaceStorageInfoSchema = z.object({
+  status: z.enum(["ok", "missing", "unsupported", "unknown"]).meta({
+    description:
+      '"ok" = measured; "missing" = checkout directory absent; "unsupported" = filesystem not measured; "unknown" = measurement failed.',
+  }),
+  apparentBytes: z.number().nullable().optional().meta({
+    description: "Sum of logical file sizes seen in the walk (symlink targets not followed).",
+  }),
+  allocatedBytes: z.number().nullable().optional().meta({
+    description: "Sum of blocks*bsize counted once per unique file (dev+ino) in the measured set.",
+  }),
+  privateBytes: z.number().nullable().optional().meta({
+    description: "Allocated bytes owned solely by this checkout's measured file set.",
+  }),
+  sharedBytes: z.number().nullable().optional().meta({
+    description: "Allocated bytes shared with files outside the measured set (hard links/clones).",
+  }),
+  reclaimableEstimateBytes: z.number().nullable().optional().meta({
+    description:
+      "Conservative estimate scoped to the measured set (allocated minus shared); not exact free space.",
+  }),
+  sharedFileCount: z.number().nullable().optional().meta({
+    description: "Number of files sharing storage with files outside the measured set.",
+  }),
+  cloneDetection: z.enum(["apfs", "unavailable", "unsupported"]).optional().meta({
+    description:
+      '"apfs" = APFS clone data was read by the native probe; "unavailable" = probe missing/failed; "unsupported" = filesystem is not APFS.',
+  }),
+  error: z.string().nullable().optional().meta({
+    description: 'Failure detail when status is not "ok".',
   }),
 });
 

@@ -28,7 +28,11 @@ import {
 } from "@/node/runtime/runtimeHelpers";
 import { setSshPromptService as setSSH2SshPromptService } from "@/node/runtime/SSH2ConnectionPool";
 import { setSshPromptService } from "@/node/runtime/sshConnectionPool";
-import { createWorktreeArchiveHook } from "@/node/runtime/worktreeLifecycleHooks";
+import {
+  createKeptWorktreeArchiveCleanupHook,
+  createKeptWorktreeUnarchiveHook,
+  createWorktreeArchiveHook,
+} from "@/node/runtime/worktreeLifecycleHooks";
 import { AgentPluginInstallService } from "@/node/services/agentPlugins/installService";
 import { AgentStatusService } from "@/node/services/agentStatusService";
 import {
@@ -100,6 +104,7 @@ import {
   HistoryIndex,
   History,
   IdleCompaction,
+  IdleCleanup,
   IdleDispatcherTag,
   Instructions,
   MCPConfig,
@@ -154,7 +159,7 @@ import {
 } from "@/node/services/goalStatusBoard";
 import { HeartbeatService } from "@/node/services/heartbeatService";
 import { wirePromptCacheKeepWarm } from "@/node/services/promptCacheKeepWarm/createPromptCacheKeepWarm";
-import { IdleCompactionService } from "@/node/services/idleCompactionService";
+import { IdleCleanupService, IdleCompactionService } from "@/node/services/idleCompactionService";
 import { InstructionsService } from "@/node/services/instructionsService";
 import { McpOauthService } from "@/node/services/mcpOauthService";
 import { MenuEventService } from "@/node/services/menuEventService";
@@ -531,6 +536,13 @@ export const WorkersLive: Layer.Layer<
       (workspaceId) => workspaceService.executeIdleCompaction(workspaceId),
       effectRunner
     );
+    // Idle cleanup service - runs archived kept worktrees' .xum/cleanup hooks on an idle timer
+    const idleCleanupService = new IdleCleanupService(
+      config,
+      workspaceService,
+      extensionMetadata,
+      effectRunner
+    );
     // IdleDispatcher + goal continuation bridge are owned by the core graph
     // so the wiring works for `xum run` too. Share the same dispatcher with
     // HeartbeatService — its priority ordering ensures an active goal
@@ -637,6 +649,7 @@ export const WorkersLive: Layer.Layer<
     return Context.empty().pipe(
       Context.add(BashAiProxy, bashAiProxy),
       Context.add(IdleCompaction, idleCompactionService),
+      Context.add(IdleCleanup, idleCleanupService),
       Context.add(Heartbeat, heartbeatService),
       Context.add(Timeline, timelineService),
       Context.add(Refine, refineService),
@@ -822,6 +835,21 @@ export const DesktopWiringLive: Layer.Layer<
       config.loadConfigOrDefault().worktreeArchiveBehavior ?? DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR;
     workspaceLifecycleHooks.registerAfterArchive(
       createWorktreeArchiveHook({ getWorktreeArchiveBehavior })
+    );
+    // Kept archived worktrees run their project's .xum/cleanup hook; on unarchive a cleaned
+    // workspace (cleanupStatus "pending-reinit") re-runs normal initialization once.
+    workspaceLifecycleHooks.registerAfterArchive(
+      createKeptWorktreeArchiveCleanupHook({
+        getWorktreeArchiveBehavior,
+        cleanupForArchivedWorkspace: (workspaceId, metadata) =>
+          workspaceService.cleanupForArchivedWorkspace(workspaceId, metadata),
+      })
+    );
+    workspaceLifecycleHooks.registerAfterUnarchive(
+      createKeptWorktreeUnarchiveHook({
+        reinitKeptWorkspaceAfterUnarchive: (workspaceId, metadata) =>
+          workspaceService.reinitKeptWorkspaceAfterUnarchive(workspaceId, metadata),
+      })
     );
     workspaceService.setWorkspaceLifecycleHooks(workspaceLifecycleHooks);
 

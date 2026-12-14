@@ -157,6 +157,7 @@ import {
   WorkspaceActivitySnapshotSchema,
   WorkspaceGoalDefaultsOverrideSchema,
   WorkspaceHeartbeatSettingsSchema,
+  WorkspaceStorageInfoSchema,
 } from "./workspace";
 import { WorkspaceAgentAISettingsSchema, WorkspaceAISettingsSchema } from "./workspaceAiSettings";
 import {
@@ -1172,6 +1173,19 @@ export const projects = {
       output: ResultSchema(z.void(), z.string()),
     },
   },
+  idleCleanup: {
+    get: {
+      input: z.object({ projectPath: z.string() }),
+      output: z.object({ hours: z.number().nullable() }),
+    },
+    set: {
+      input: z.object({
+        projectPath: z.string(),
+        hours: z.number().min(1).nullable(),
+      }),
+      output: ResultSchema(z.void(), z.string()),
+    },
+  },
   subProjects: {
     assignWorkspace: {
       input: z.object({
@@ -2101,6 +2115,17 @@ export const workspace = {
   deleteWorktree: {
     input: z.object({ workspaceId: z.string() }),
     output: ResultSchema(z.void(), z.string()),
+  },
+  runCleanup: {
+    input: z.object({ workspaceId: z.string() }),
+    output: ResultSchema(
+      z.object({ ran: z.boolean(), skipped: z.boolean().optional() }),
+      z.string()
+    ),
+  },
+  getStorageStatuses: {
+    input: z.object({ workspaceIds: z.array(z.string()) }),
+    output: z.record(z.string(), WorkspaceStorageInfoSchema),
   },
   stopRuntime: {
     input: z.object({ workspaceId: z.string() }),

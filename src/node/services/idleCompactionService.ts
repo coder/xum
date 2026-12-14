@@ -1,8 +1,9 @@
 import { Duration, Effect, Exit, Schedule, Scope } from "effect";
 import assert from "@/common/utils/assert";
 import { isWorkspaceArchived } from "@/common/utils/archive";
+import { isWorktreeRuntime } from "@/common/types/runtime";
 import { findWorkspaceEntry } from "./taskUtils";
-import type { Config } from "@/node/config";
+import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import { defaultEffectRunner, type EffectRunner } from "./di/effectRunner";
 import type { HistoryService } from "./historyService";
 import type { ExtensionMetadataService } from "./ExtensionMetadataService";
@@ -384,5 +385,170 @@ export class IdleCompactionService {
         failures,
       });
     }
+  }
+}
+
+/**
+ * IdleCleanupService monitors ARCHIVED kept worktrees for idle time and runs their project's
+ * `.xum/cleanup` hook through WorkspaceService. Defaults off: a project enables it per-project
+ * with idleCleanupHours. Cleanup only ever touches generated outputs the hook declares, so the
+ * service's job is scheduling honesty: never repeat within the same idle period (a persisted
+ * per-workspace mark), never run while the workspace is live or busy (the structural mutation
+ * gate refuses), and skip cleanly when eligibility is uncertain.
+ */
+export class IdleCleanupService {
+  private readonly config: Config;
+  private readonly workspaceService: {
+    runKeptWorktreeCleanup: (
+      workspaceId: string
+    ) => Promise<
+      | { success: true; data: { ran: boolean; skipped?: boolean } }
+      | { success: false; error: string }
+    >;
+  };
+  private readonly extensionMetadata: ExtensionMetadataService;
+  private readonly runner: EffectRunner;
+  private lifecycleScope: Scope.Closeable | null = null;
+  private stopped = false;
+  // The single check loop is the global serializer: one sweep awaits each workspace's cleanup.
+  private isChecking = false;
+
+  constructor(
+    config: Config,
+    workspaceService: {
+      runKeptWorktreeCleanup: (
+        workspaceId: string
+      ) => Promise<
+        | { success: true; data: { ran: boolean; skipped?: boolean } }
+        | { success: false; error: string }
+      >;
+    },
+    extensionMetadata: ExtensionMetadataService,
+    runner: EffectRunner = defaultEffectRunner
+  ) {
+    this.config = config;
+    this.workspaceService = workspaceService;
+    this.extensionMetadata = extensionMetadata;
+    this.runner = runner;
+  }
+
+  /** Start the idle cleanup checker. First check after the startup-settle delay, then hourly. */
+  startIdleCleanup(): void {
+    this.stopped = false;
+
+    // eslint-disable-next-line @typescript-eslint/no-this-alias -- Effect.gen generator bodies do not inherit `this`
+    const self = this;
+    const scope = Scope.makeUnsafe();
+    this.lifecycleScope = scope;
+
+    const checker = Effect.gen(function* () {
+      yield* Effect.sleep(Duration.millis(INITIAL_CHECK_DELAY_MS));
+      yield* Effect.sync(() => {
+        void self.checkAllWorkspaces();
+      }).pipe(Effect.repeat(Schedule.fixed(Duration.millis(CHECK_INTERVAL_MS))));
+    });
+    this.runner.runSync(Effect.forkIn(checker, scope));
+
+    log.info("IdleCleanupService started", {
+      initialDelayMs: INITIAL_CHECK_DELAY_MS,
+      intervalMs: CHECK_INTERVAL_MS,
+    });
+  }
+
+  stopIdleCleanup(): void {
+    this.stopped = true;
+
+    if (this.lifecycleScope) {
+      const scope = this.lifecycleScope;
+      this.lifecycleScope = null;
+      this.runner.runSync(Scope.close(scope, Exit.void));
+    }
+
+    log.info("IdleCleanupService stopped");
+  }
+
+  /** Check all projects' archived kept worktrees for idle cleanup eligibility. */
+  async checkAllWorkspaces(): Promise<void> {
+    if (this.isChecking || this.stopped) return;
+    this.isChecking = true;
+    try {
+      const projectsConfig = this.config.loadConfigOrDefault();
+      const now = Date.now();
+
+      for (const [, projectConfig] of projectsConfig.projects) {
+        const idleHours = projectConfig.idleCleanupHours;
+        if (idleHours == null || idleHours < 1) continue;
+        const thresholdMs = idleHours * HOURS_TO_MS;
+
+        for (const workspace of projectConfig.workspaces) {
+          const workspaceId = workspace.id ?? workspace.name;
+          if (!workspaceId) continue;
+          try {
+            await this.checkWorkspace(workspaceId, workspace, thresholdMs, now);
+          } catch (error) {
+            log.error("Idle cleanup check failed", { workspaceId, error });
+          }
+        }
+      }
+    } finally {
+      this.isChecking = false;
+    }
+  }
+
+  private async checkWorkspace(
+    workspaceId: string,
+    workspace: WorkspaceConfigEntry,
+    thresholdMs: number,
+    now: number
+  ): Promise<void> {
+    if (workspace.sideChatParentWorkspaceId != null) return;
+    // Only archived kept worktrees are cleaned: a live workspace's outputs are in use, and
+    // cleanup-on-archive covers fresh archives.
+    if (!isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)) return;
+    if (workspace.kind === "scratch") return;
+    if (workspace.taskIsolation === "none") return;
+    if (!isWorktreeRuntime(workspace.runtimeConfig)) return;
+
+    const snapshot = await this.extensionMetadata.getSnapshot(workspaceId);
+    if (snapshot?.streaming) return;
+    const recency = snapshot?.recency;
+    if (recency == null || now - recency < thresholdMs) return;
+
+    // Exactly-once per idle period: the last mark must predate the current idle stretch. A
+    // later user interaction resets recency past the mark, re-arming the timer.
+    const markedAtRaw = workspace.workspaceIdleCleanupMarkedAt;
+    if (markedAtRaw != null) {
+      const markedAt = Date.parse(markedAtRaw);
+      if (Number.isFinite(markedAt) && markedAt >= recency) return;
+    }
+
+    // Mark BEFORE the hooks can run, so a partial or crashed cleanup still counts as done for
+    // this idle period; the next user interaction re-arms it.
+    const previousMark = workspace.workspaceIdleCleanupMarkedAt;
+    await this.editIdleCleanupMark(workspaceId, new Date(now).toISOString());
+    const result = await this.workspaceService.runKeptWorktreeCleanup(workspaceId);
+    if (!result.success) {
+      // The mutation gate refused or the workspace turned out ineligible: restore the previous
+      // mark so the next sweep can retry instead of silently skipping this idle period forever.
+      await this.editIdleCleanupMark(workspaceId, previousMark);
+      log.debug("Idle cleanup skipped", { workspaceId, reason: result.error });
+    }
+  }
+
+  private async editIdleCleanupMark(workspaceId: string, value: string | undefined): Promise<void> {
+    await this.config.editConfig((config) => {
+      for (const project of config.projects.values()) {
+        const entry = project.workspaces.find((candidate) => candidate.id === workspaceId);
+        if (entry) {
+          if (value === undefined) {
+            delete entry.workspaceIdleCleanupMarkedAt;
+          } else {
+            entry.workspaceIdleCleanupMarkedAt = value;
+          }
+          break;
+        }
+      }
+      return config;
+    });
   }
 }

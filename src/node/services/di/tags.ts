@@ -54,7 +54,10 @@ import type { ExperimentsService } from "@/node/services/experimentsService";
 import type { ExtensionMetadataService } from "@/node/services/ExtensionMetadataService";
 import type { HeartbeatService } from "@/node/services/heartbeatService";
 import type { HistoryService } from "@/node/services/historyService";
-import type { IdleCompactionService } from "@/node/services/idleCompactionService";
+import type {
+  IdleCleanupService,
+  IdleCompactionService,
+} from "@/node/services/idleCompactionService";
 import type { IdleDispatcher } from "@/node/services/idleDispatcher";
 import type { InitStateManager } from "@/node/services/initStateManager";
 import type { InstructionsService } from "@/node/services/instructionsService";
@@ -371,6 +374,9 @@ export class ContextManagement extends Context.Service<
 export class IdleCompaction extends Context.Service<IdleCompaction, IdleCompactionService>()(
   "xum/IdleCompaction"
 ) {}
+export class IdleCleanup extends Context.Service<IdleCleanup, IdleCleanupService>()(
+  "xum/IdleCleanup"
+) {}
 export class Heartbeat extends Context.Service<Heartbeat, HeartbeatService>()("xum/Heartbeat") {}
 export class Timeline extends Context.Service<Timeline, TimelineService>()("xum/Timeline") {}
 export class Refine extends Context.Service<Refine, RefineService>()("xum/Refine") {}
@@ -495,7 +501,14 @@ export type MiscDesktopTags =
   | WorkspaceLifecycleHooksTag
   | WorktreeArchiveSnapshot;
 export type OauthTags = McpOauth | CodexOauth | CoderOauth | CopilotOauth;
-export type WorkerTags = IdleCompaction | Heartbeat | Timeline | Refine | AgentStatus | BashAiProxy;
+export type WorkerTags =
+  | IdleCompaction
+  | IdleCleanup
+  | Heartbeat
+  | Timeline
+  | Refine
+  | AgentStatus
+  | BashAiProxy;
 export type DesktopTags =
   | BrowserTags
   | DesktopBridgeTags

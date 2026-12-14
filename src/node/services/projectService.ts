@@ -2135,6 +2135,43 @@ export class ProjectService {
       const message = getErrorMessage(error);
       return Err(`Failed to set idle compaction hours: ${message}`);
     }
+  } /**
+   * Get idle cleanup hours setting for a project.
+   * Returns null if disabled or project not found.
+   */
+  getIdleCleanupHours(projectPath: string): number | null {
+    try {
+      const config = this.config.loadConfigOrDefault();
+      const project = config.projects.get(projectPath);
+      return project?.idleCleanupHours ?? null;
+    } catch (error) {
+      log.error("Failed to get idle cleanup hours:", error);
+      return null;
+    }
+  }
+
+  /**
+   * Set idle cleanup hours for a project.
+   * Pass null to disable idle cleanup.
+   */
+  async setIdleCleanupHours(projectPath: string, hours: number | null): Promise<Result<void>> {
+    try {
+      // Mutate inside the serialized editConfig transform, re-finding the project from
+      // FRESH config: persisting a pre-read snapshot loses concurrent config edits.
+      let result: Result<void> = Err(`Project not found: ${projectPath}`);
+      await this.config.editConfig((freshConfig) => {
+        const project = freshConfig.projects.get(projectPath);
+        if (project) {
+          project.idleCleanupHours = hours;
+          result = Ok(undefined);
+        }
+        return freshConfig;
+      });
+      return result;
+    } catch (error) {
+      const message = getErrorMessage(error);
+      return Err(`Failed to set idle cleanup hours: ${message}`);
+    }
   }
 
   async setTrust(projectPath: string, trusted: boolean): Promise<void> {
