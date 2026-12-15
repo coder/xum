@@ -176,6 +176,74 @@ describe("TaskService discovery in the creator tree", () => {
     ]);
   });
 
+  // A reaches a sub-agent of a workspace it created on the peer path: only a task's parent chain
+  // has the lifecycle path that restores or reawakens it (sendAgentTreeMessage), so that row
+  // follows the peer rules a sibling's does, though it is A's descendant.
+  test("a sub-agent below a created workspace lists by the peer rules its creator's sends meet", async () => {
+    const config = await createTestConfig(rootDir);
+    const projectPath = path.join(rootDir, "repo");
+    const local = { runtimeConfig: { type: "local" as const } };
+    const childOf = (parent: string) => ({
+      ...local,
+      parentWorkspaceId: parent,
+      creatorWorkspaceId: parent,
+    });
+    const archived = { archivedAt: "2026-12-14T00:00:00.000Z" };
+    // A persisted "running" execution that no live turn backs (a crash left it behind).
+    const staleRun = {
+      taskStatus: "reported" as const,
+      taskExecutionId: "exec-stale",
+      taskExecutionStatus: "running" as const,
+    };
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        projectWorkspace(projectPath, "creator", "creator", local),
+        projectWorkspace(projectPath, "created", "created", {
+          ...local,
+          creatorWorkspaceId: "creator",
+        }),
+        projectWorkspace(projectPath, "made-archived", "made-archived", {
+          ...childOf("created"),
+          taskStatus: "reported",
+          ...archived,
+        }),
+        projectWorkspace(projectPath, "made-stale", "made-stale", {
+          ...childOf("created"),
+          ...staleRun,
+        }),
+        projectWorkspace(projectPath, "own-archived", "own-archived", {
+          ...childOf("creator"),
+          taskStatus: "reported",
+          ...archived,
+        }),
+        projectWorkspace(projectPath, "own-stale", "own-stale", {
+          ...childOf("creator"),
+          ...staleRun,
+        }),
+      ],
+      testTaskSettings()
+    );
+    const { workspaceService } = createWorkspaceServiceMocks();
+    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+
+    const rows = Object.fromEntries(
+      taskService
+        .listTaskTreeAgents("creator")
+        .tasks.map((task) => [task.taskId, task.executionStatus ?? null])
+    );
+
+    // Its own sub-agents keep the lifecycle view: archived ones list, and the full overlay stays.
+    expect(rows).toEqual({ "own-archived": null, "own-stale": "running", "made-stale": null });
+    expect(
+      await taskService.sendAgentTreeMessage("creator", "made-archived", "archived")
+    ).toMatchObject({ success: false });
+    expect(await taskService.sendAgentTreeMessage("creator", "made-stale", "stale")).toMatchObject({
+      success: false,
+    });
+  });
+
   test("instance discovery takes the caller's line from the creator tree", async () => {
     const { taskService } = await setUp();
 
