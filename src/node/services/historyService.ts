@@ -71,6 +71,7 @@ import {
   type ContinuousCompactionPublication,
 } from "./continuousCompactionJournal";
 import { CONTINUOUS_COMPACTION_JOURNAL_FILE } from "@/constants/continuousCompaction";
+import { HISTORY_WRITE_LOCK_TIMEOUT_MS } from "@/constants/historyWriteLock";
 import {
   FileCompactionCancellationStorage,
   type CompactionCancellationReplacementWitness,
@@ -147,14 +148,6 @@ import {
   isWorkspaceRemovalTombstoned,
 } from "@/node/services/workspaceRemoval";
 
-/**
- * Generous bound on waiting for a foreign backend's write: legitimate holds
- * are one append or one read+replace of the active file (ms). A timeout
- * fails the mutation visibly instead of corrupting history. The lockfile
- * itself lives OUTSIDE the session directory (r63, historyWriteLockPath) so
- * workspace removal can hold it across its tombstone+delete critical section.
- */
-const HISTORY_WRITE_LOCK_TIMEOUT_MS = 10_000;
 /** `{ "next": N }` is a few dozen bytes; anything larger is not a floor this build wrote. */
 const HISTORY_SEQUENCE_FLOOR_MAX_BYTES = 256;
 
@@ -192,6 +185,24 @@ const PINNED_SCAN_RELEASES_HISTORY_LOCK = process.platform !== "win32";
 interface PinnedHistoryFile {
   handle: fs.FileHandle;
   size: number;
+}
+
+/**
+ * A history file lent to another thread of this process by its descriptor: the bytes from 0 to
+ * `size` are the file's at the pin. `dev` and `ino` name the file, so a reader can tell that the
+ * descriptor still refers to it.
+ */
+export interface HistoryFileDescriptor {
+  fd: number;
+  size: number;
+  dev: number;
+  ino: number;
+}
+
+/** chat-archive.jsonl and chat.jsonl pinned as one pair (withHistoryPair); a missing file is null. */
+export interface HistoryPairDescriptors {
+  archive: HistoryFileDescriptor | null;
+  chat: HistoryFileDescriptor | null;
 }
 
 export type CompactionFollowUpCleanupOutcome = "applied" | "skipped";
@@ -786,6 +797,8 @@ export interface HistoryServiceParts {
   appendReceipts: (sessionDir: string, files: SessionFiles) => HistoryAppendReceipts;
   truncateRecovery: HistoryTruncateRecovery;
   contextResetFence: HistoryContextResetFence;
+  /** PINNED_SCAN_RELEASES_HISTORY_LOCK unless set: false is the Windows rule on any platform. */
+  pinnedReadsReleaseLock: boolean;
 }
 
 export class HistoryService {
@@ -982,7 +995,7 @@ export class HistoryService {
         })
       );
     const locked = <T>(operation: () => Promise<T>) =>
-      PINNED_SCAN_RELEASES_HISTORY_LOCK ? underLocks(operation) : operation();
+      this.pinnedReadsReleaseLock ? underLocks(operation) : operation();
     const attempt = async () => {
       const opened = await locked(async () => ({
         receiptKey: await this.captureTokenStatsReceiptKey(workspaceId, true),
@@ -997,7 +1010,7 @@ export class HistoryService {
         await opened.snapshot.close();
       }
     };
-    const run = () => (PINNED_SCAN_RELEASES_HISTORY_LOCK ? attempt() : underLocks(attempt));
+    const run = () => (this.pinnedReadsReleaseLock ? attempt() : underLocks(attempt));
     try {
       try {
         return Ok(await run());
@@ -1033,6 +1046,11 @@ export class HistoryService {
   private readonly appendReceipts: HistoryServiceParts["appendReceipts"];
   private readonly truncateRecovery: HistoryTruncateRecovery;
   private readonly contextResetFence: HistoryContextResetFence;
+  /**
+   * Whether a pinned read releases the history write lock once its files are open. When false
+   * (Windows), every write of the workspace, from this backend or another, waits for the read.
+   */
+  readonly pinnedReadsReleaseLock: boolean;
 
   constructor(
     config: HistorySessionLocation,
@@ -1056,6 +1074,7 @@ export class HistoryService {
         underWriteLock: (workspaceId, recover) =>
           this.recoverTruncateUnderWriteLock(workspaceId, recover),
       });
+    this.pinnedReadsReleaseLock = parts.pinnedReadsReleaseLock ?? PINNED_SCAN_RELEASES_HISTORY_LOCK;
     this.contextResetFence =
       parts.contextResetFence ??
       new JournalContextResetFence((workspaceId) =>
@@ -1068,17 +1087,26 @@ export class HistoryService {
     workspaceId: string,
     recover: (assertStillOwned: () => Promise<void>) => Promise<void>
   ): Promise<void> {
-    await this.withHistoryWriteFileLock(workspaceId, async (assertStillOwned) => {
-      // Recovery must never resurrect files inside a session directory removal is deleting;
-      // the read proceeds against whatever remains.
-      if (await isWorkspaceRemovalTombstoned(this.config.rootDir, workspaceId, this.files)) {
-        return;
-      }
-      await this.getAppendProvenance(workspaceId).runMutation(
-        () => recover(assertStillOwned),
-        assertStillOwned
-      );
-    });
+    await this.withHistoryWriteFileLock(workspaceId, (assertStillOwned) =>
+      this.recoverTruncateHoldingWriteLock(workspaceId, recover, assertStillOwned)
+    );
+  }
+
+  /** recoverTruncateUnderWriteLock for a read path that holds the history write lock. */
+  private async recoverTruncateHoldingWriteLock(
+    workspaceId: string,
+    recover: (assertStillOwned: () => Promise<void>) => Promise<unknown>,
+    assertStillOwned: () => Promise<void>
+  ): Promise<void> {
+    // Recovery must never resurrect files inside a session directory removal is deleting;
+    // the read proceeds against whatever remains.
+    if (await isWorkspaceRemovalTombstoned(this.config.rootDir, workspaceId, this.files)) {
+      return;
+    }
+    await this.getAppendProvenance(workspaceId).runMutation(
+      () => recover(assertStillOwned),
+      assertStillOwned
+    );
   }
 
   private readonly emptyErroredReplyDeletedListeners = new Set<
@@ -1950,7 +1978,7 @@ export class HistoryService {
 
   /**
    * Read and parse messages from a byte offset to the end of a history file.
-   * Self-healing: skips malformed JSON lines the same way readChatHistory does.
+   * Self-healing: skips malformed JSON lines (parseHistoryRow).
    */
   private async readHistoryFromOffset(
     file: PinnedHistoryFile,
@@ -1999,41 +2027,6 @@ export class HistoryService {
     } finally {
       if (pinned !== file) await fh.close();
     }
-  }
-
-  /**
-   * Read raw messages from a history JSONL file.
-   * Returns empty array if the file doesn't exist.
-   * Skips malformed JSON lines to prevent data loss from corruption.
-   */
-  private async readMessagesFromFile(filePath: string, logLabel: string): Promise<MuxMessage[]> {
-    const data = await this.readExistingFile(filePath);
-    return data === null
-      ? []
-      : this.parseMessages(data, logLabel, (value) =>
-          isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null
-        );
-  }
-
-  /**
-   * Read raw messages from the active chat.jsonl (does not include partial.json
-   * or the sealed archive).
-   */
-  private async readChatHistory(workspaceId: string): Promise<MuxMessage[]> {
-    return this.readMessagesFromFile(
-      this.getChatHistoryPath(workspaceId),
-      `${workspaceId}/${this.CHAT_FILE}`
-    );
-  }
-
-  /**
-   * Read raw messages from the sealed chat-archive.jsonl (pre-boundary history).
-   */
-  private async readArchivedHistory(workspaceId: string): Promise<MuxMessage[]> {
-    return this.readMessagesFromFile(
-      this.getChatArchivePath(workspaceId),
-      `${workspaceId}/${this.CHAT_ARCHIVE_FILE}`
-    );
   }
 
   // ── Forward/backward iteration infrastructure ────────────────────────────
@@ -2169,7 +2162,8 @@ export class HistoryService {
    * chat.jsonl is only replaced (see getStatusHistorySuffix), so reads that stop at the sizes
    * captured at open keep seeing that pair after the lock is released, and other backends'
    * writes wait only for the open. Windows holds the lock for the read
-   * (PINNED_SCAN_RELEASES_HISTORY_LOCK). `lock: "held"` is for a caller that holds it already.
+   * (PINNED_SCAN_RELEASES_HISTORY_LOCK). `lock: "held"` is for a caller that holds it already,
+   * and so has run the writers' truncate recovery under it.
    */
   private async withHistoryPair<T>(
     workspaceId: string,
@@ -2192,10 +2186,54 @@ export class HistoryService {
       }
     };
     if (lock === "held") return readPair(await open());
-    if (PINNED_SCAN_RELEASES_HISTORY_LOCK) {
-      return readPair(await this.withHistoryWriteFileLock(workspaceId, open));
+    const openRecovered = (assertStillOwned: () => Promise<void>) =>
+      this.openHistoryPairRecovered(workspaceId, open, assertStillOwned);
+    if (this.pinnedReadsReleaseLock) {
+      return readPair(await this.withHistoryWriteFileLock(workspaceId, openRecovered));
     }
-    return this.withHistoryWriteFileLock(workspaceId, async () => readPair(await open()));
+    return this.withHistoryWriteFileLock(workspaceId, async (assertStillOwned) =>
+      readPair(await openRecovered(assertStillOwned))
+    );
+  }
+
+  /**
+   * `read` on the pinned pair (withHistoryPair) as descriptors, for a reader on another thread of
+   * this process: the analytics worker reads each file by its descriptor, up to its size. The
+   * descriptors close, and on Windows the lock is released, once `read` settles.
+   */
+  async withHistoryPairDescriptors<T>(
+    workspaceId: string,
+    read: (pair: HistoryPairDescriptors) => Promise<T>
+  ): Promise<T> {
+    return this.withHistoryPair(workspaceId, "take", async (files) => {
+      const describe = async (artifact: "archive" | "chat") => {
+        const file = files.get(artifact);
+        if (file === undefined) return null;
+        const { dev, ino } = await file.handle.stat();
+        return { fd: file.handle.fd, size: file.size, dev, ino };
+      };
+      return read({ archive: await describe("archive"), chat: await describe("chat") });
+    });
+  }
+
+  /**
+   * `open` under the history write lock, after the truncate recovery a crash left behind. The
+   * caller's recoverBeforeRead probed without the lock, so a backend that crashed inside a
+   * truncation after that probe left an archive and a chat.jsonl of two different histories.
+   */
+  private async openHistoryPairRecovered(
+    workspaceId: string,
+    open: () => Promise<OpenHistorySnapshot>,
+    assertStillOwned: () => Promise<void>
+  ): Promise<OpenHistorySnapshot> {
+    if (await this.truncateRecovery.pending(workspaceId)) {
+      await this.recoverTruncateHoldingWriteLock(
+        workspaceId,
+        (owned) => this.truncateRecovery.recoverBeforeWrite(workspaceId, owned),
+        assertStillOwned
+      );
+    }
+    return open();
   }
 
   /**
@@ -2801,15 +2839,15 @@ export class HistoryService {
         async () => {
           await this.ensureSealedHistoryRotatedUnlocked(workspaceId);
           // The two-pass reader: its clamp-to-oldest fallback needs the full boundary location.
+          // A skip past chat.jsonl's boundaries reads the archive too, so it reads a pinned pair.
           return Ok(
-            await readProviderHistoryFromLatestBoundary(
-              {
-                chat: this.getChatHistoryPath(workspaceId),
-                archive: this.getChatArchivePath(workspaceId),
-              },
-              skip,
-              { onBytesRead: observer?.onBytesRead },
-              this.files
+            await this.withHistoryPair(workspaceId, "take", (files) =>
+              readProviderHistoryFromLatestBoundary(
+                files,
+                skip,
+                { onBytesRead: observer?.onBytesRead },
+                this.files
+              )
             )
           );
         },
@@ -6184,9 +6222,11 @@ export class HistoryService {
     if (percentage <= 0) {
       return "none";
     }
-    const archivedMessages = await this.readArchivedHistory(workspaceId);
-    const chatMessages = await this.readChatHistory(workspaceId);
-    const messages = [...archivedMessages, ...chatMessages];
+    const messages: MuxMessage[] = [];
+    const read = await this.iterateFullHistory(workspaceId, "forward", (chunk) => {
+      messages.push(...chunk);
+    });
+    if (!read.success) throw new Error(read.error);
     if (messages.length === 0) {
       return "none";
     }

@@ -723,7 +723,10 @@ describe("WorkspaceTurnManager settlement authorization", () => {
       stopFinished.resolve();
       await interrupted;
     }
-    expect(await interrupted).toEqual(Ok({ workspaceId: h.workspaceId }));
+    // This call ended the turn, which a foreground waiter of its owner awaited.
+    expect(await interrupted).toEqual(
+      Ok({ workspaceId: h.workspaceId, stopped: { ownerWaited: true } })
+    );
     expect(order.slice(-2)).toEqual(["cleanup", "release"]);
     expect(stopLatched).toBe(false);
     expect(h.aiMocks.stopStream).toHaveBeenCalledWith(h.workspaceId, { abandonPartial: false });
