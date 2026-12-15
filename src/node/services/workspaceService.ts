@@ -1151,6 +1151,22 @@ function isDedicatedCoderRuntime(runtimeConfig: RuntimeConfig | undefined): bool
   );
 }
 
+/**
+ * The runtime of a workspace that borrows another's checkout. A dedicated Coder workspace stays
+ * its owner's: the borrower marks it existing, as a Coder fork does, so archiving or removing the
+ * borrower never stops or deletes it.
+ */
+function borrowedCheckoutRuntimeConfig(runtimeConfig: RuntimeConfig): RuntimeConfig {
+  if (
+    !isDedicatedCoderRuntime(runtimeConfig) ||
+    !isSSHRuntime(runtimeConfig) ||
+    runtimeConfig.coder == null
+  ) {
+    return runtimeConfig;
+  }
+  return { ...runtimeConfig, coder: { ...runtimeConfig.coder, existingWorkspace: true } };
+}
+
 /** What archiving does to the dedicated Coder workspace Xum created for this workspace. */
 function remoteBoxArchiveBehavior(
   metadata: WorkspaceMetadata | undefined,
@@ -14841,6 +14857,79 @@ export class WorkspaceService
         await this.clearPendingDefaultUnrelatedConsent(forkWorkspaceId);
       }
     }
+  }
+
+  /**
+   * A workspace turn's new workspace with isolation "none" (WorkspaceHost.createSharedCheckout).
+   * Like a side chat, the row persists the owner's checkout path with taskIsolation "none", which
+   * every removal path treats as "never delete this directory", and skips init, which the owner's
+   * checkout already ran. Unlike a side chat it is a persistent workspace with its own history.
+   */
+  async createSharedCheckout(
+    ownerWorkspaceId: string,
+    options: Parameters<WorkspaceHost["createSharedCheckout"]>[1]
+  ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>> {
+    const ownerMetadataResult = await this.aiService.getWorkspaceMetadata(ownerWorkspaceId);
+    if (!ownerMetadataResult.success) {
+      return Err(`Failed to get workspace metadata: ${ownerMetadataResult.error}`);
+    }
+    const ownerMetadata = ownerMetadataResult.data;
+    const owner = this.config.findWorkspace(ownerWorkspaceId);
+    if (owner == null) {
+      return Err(`Workspace not found: ${ownerWorkspaceId}`);
+    }
+
+    const workspaceId = this.config.generateStableId();
+    const projectPath = ownerMetadata.projectPath;
+    this.getOrCreateSession(workspaceId);
+    this.initStateManager.startInit(workspaceId, projectPath);
+    const initLogger = this.createInitLogger(workspaceId);
+    const initAbortController = new AbortController();
+    this.initAbortControllers.set(workspaceId, initAbortController);
+    initLogger.logStep("Sharing the creator's checkout (isolation: none) — skipping init");
+    initLogger.logComplete(0);
+
+    const metadata: FrontendWorkspaceMetadata = {
+      id: workspaceId,
+      // Unique, so the plan path and runtime identity never collide with the owner's.
+      name: `shared-${workspaceId}`,
+      title: options.title,
+      projectName: ownerMetadata.projectName,
+      projectPath,
+      projects: ownerMetadata.projects,
+      createdAt: new Date().toISOString(),
+      runtimeConfig: borrowedCheckoutRuntimeConfig(ownerMetadata.runtimeConfig),
+      namedWorkspacePath: owner.workspacePath,
+      subProjectPath: ownerMetadata.subProjectPath,
+      tags: options.tags,
+      taskIsolation: "none",
+      // The checkout stays on the owner's branch; children of this workspace branch from it.
+      taskTrunkBranch: options.trunkBranch,
+    };
+    try {
+      await this.config.addWorkspace(projectPath, metadata, {
+        refuseTakenName: true,
+        requireActiveParent: { workspaceId: ownerWorkspaceId, workspacePath: owner.workspacePath },
+        delegation: {
+          delegatedCreation: { ...options.delegatedCreation },
+          creatorWorkspaceId: options.delegatedCreation.ownerWorkspaceId,
+        },
+        ...(options.defaultUnrelatedConsent === "caller-finalizes"
+          ? { unrelatedWorkspaceConsentPending: true as const }
+          : {}),
+      });
+    } catch (error) {
+      await this.discardCreationStateAfterRollback(workspaceId, initAbortController, true);
+      return Err(`Failed to create a workspace in the shared checkout: ${getErrorMessage(error)}`);
+    }
+
+    const registered = (await this.config.getAllWorkspaceMetadata()).find(
+      (candidate) => candidate.id === workspaceId
+    );
+    const enrichedMetadata = this.enrichFrontendMetadata(registered ?? metadata);
+    this.getOrCreateSession(workspaceId).emitMetadata(enrichedMetadata);
+    eventSpine.emit("workspace.created", { workspaceId });
+    return Ok({ metadata: enrichedMetadata });
   }
 
   /**

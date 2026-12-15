@@ -309,9 +309,10 @@ export const WorkspaceConfigSchema = z.object({
     .optional()
     .meta({
       description:
-        'Workspace isolation for an agent task. "none" means the task shares its parent workspace\'s ' +
-        "checkout (no fork): its `path` points at the parent's checkout, init is skipped, and removal " +
-        'must not delete that shared directory. Absent/"fork" is the isolated default.',
+        'Workspace isolation for an agent task or a task(kind: "workspace") target. "none" means it ' +
+        "shares its parent's (or, without a parent, its creator's) checkout (no fork): its `path` " +
+        "points at that checkout, init is skipped, and removal must not delete that shared directory. " +
+        'Absent/"fork" is the isolated default.',
     }),
   taskSticky: z
     .boolean()

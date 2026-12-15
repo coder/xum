@@ -92,7 +92,13 @@ import {
 } from "@/node/services/utils/messageIds";
 import { defaultModel } from "@/common/utils/ai/models";
 import { SCRATCH_PROJECT_CONFIG_KEY } from "@/common/constants/scratch";
-import { RUNTIME_MODE, type RuntimeConfig } from "@/common/types/runtime";
+import {
+  RUNTIME_MODE,
+  runtimeModeSupportsSharedTaskWorkspace,
+  type RuntimeConfig,
+} from "@/common/types/runtime";
+import type { TaskIsolation } from "@/common/utils/tools/toolDefinitions";
+import { getRuntimeType } from "@/node/runtime/initHook";
 import type { FrontendWorkspaceMetadata, WorkspaceMetadata } from "@/common/types/workspace";
 import type { ProjectsConfig } from "@/common/types/project";
 import { AgentIdSchema } from "@/common/orpc/schemas";
@@ -403,6 +409,18 @@ export interface WorkspaceTurnCreateArgs {
   /** Explicit speed override; like model and thinking it outranks the target's saved choice. */
   serviceTier?: ServiceTier;
   parentRuntimeAiSettings?: { modelString?: string; thinkingLevel?: ThinkingLevel };
+  /**
+   * Checkout of a new workspace. "none" shares the owner's checkout (worktree and SSH owners with
+   * one project; elsewhere the default applies), "fork" and omitted create a new checkout. The
+   * task schema refuses it with mode "existing" and, for "none", with a branch.
+   */
+  isolation?: TaskIsolation | null;
+  /**
+   * What a turn over maxParallelAgentTasks does. "queue" persists the handle as queued and starts
+   * the turn when a slot frees (the task tool). "refuse", the default, fails the call: internal
+   * reawakenings treat an accepted send as the start of the turn.
+   */
+  overParallelLimit?: "queue" | "refuse";
   workspace?: {
     mode?: "new" | "fork" | "existing";
     workspaceId?: string;
@@ -560,6 +578,24 @@ const WORKSPACE_TURN_RECOVERABLE_STREAM_ERRORS: ReadonlySet<StreamErrorType> = n
   "aborted",
   "context_exceeded",
 ]);
+
+/** Whether a stream end of the turn was deferred while background work ran. */
+function hasDeferredStreamEnds(record: WorkspaceTurnTaskHandleRecord): boolean {
+  return (record.deferredMessageIds?.length ?? 0) > 0;
+}
+
+/**
+ * Whether a turn may start now, wait for a slot, or is refused, under maxParallelAgentTasks.
+ * Only a caller that queues ever waits (WorkspaceTurnCreateArgs.overParallelLimit).
+ */
+function parallelSlotOutcome(
+  activeCount: number,
+  maxParallel: number,
+  overParallelLimit: WorkspaceTurnCreateArgs["overParallelLimit"]
+): "free" | "wait" | "refused" {
+  if (activeCount < maxParallel) return "free";
+  return overParallelLimit === "queue" ? "wait" : "refused";
+}
 
 /** Marker persisted by settleStaleWorkspaceTurn when restart recovery interrupts a handle. */
 const WORKSPACE_TURN_STALE_RESTART_ERROR = "Workspace turn interrupted after restart";
@@ -984,6 +1020,12 @@ export class WorkspaceTurnManager {
   private readonly silentLateHandleIds = new Set<string>();
   private readonly workspaceLifecycleLocks = new MutexMap<string>();
   private readonly pendingWorkspaceTurnWaitersByHandleId = new Map<string, WorkspaceTurnWaiter[]>();
+  /**
+   * Turns over maxParallelAgentTasks, in creation order. Each handle is persisted as queued and
+   * holds no slot until startSlotWaitingTurns starts it. Memory only: a restart settles such a
+   * handle like any other turn this process ran (WORKSPACE_TURN_STALE_RESTART_ERROR).
+   */
+  private readonly slotWaitingTurns = new Map<string, () => Promise<boolean>>();
   private readonly activeWorkspaceTurnHandleByWorkspaceId = new LiveWorkspaceTurnRegistrations(
     (workspaceId) => this.taskHost.onWorkspaceTurnRegistered(workspaceId),
     (workspaceId) => this.taskHost.onWorkspaceTurnRegistrationReleased(workspaceId)
@@ -1801,17 +1843,24 @@ export class WorkspaceTurnManager {
       statuses: COUNTED_WORKSPACE_TURN_STATUSES,
     });
     const activeAgentCount = this.taskHost.countActiveAgentTasks(cfg);
-    const ensureParallelSlot = async (): Promise<Result<void, string>> => {
+    // Set when no slot is free and the caller queues: the turn starts in startSlotWaitingTurns.
+    let waitsForSlot = false;
+    const claimParallelSlot = async (): Promise<Result<void, string>> => {
       const activeWorkspaceTurnCount = await this.countActiveWorkspaceTurns(
         statusActiveWorkspaceTurns
       );
       const activeCount = activeAgentCount + activeWorkspaceTurnCount;
-      if (activeCount >= taskSettings.maxParallelAgentTasks) {
-        return Err(
-          `Task.createWorkspaceTurn: maxParallelAgentTasks exceeded (active=${activeCount}, max=${taskSettings.maxParallelAgentTasks})`
-        );
-      }
-      return Ok(undefined);
+      const slot = parallelSlotOutcome(
+        activeCount,
+        taskSettings.maxParallelAgentTasks,
+        args.overParallelLimit
+      );
+      waitsForSlot = slot === "wait";
+      return slot === "refused"
+        ? Err(
+            `Task.createWorkspaceTurn: maxParallelAgentTasks exceeded (active=${activeCount}, max=${taskSettings.maxParallelAgentTasks})`
+          )
+        : Ok(undefined);
     };
 
     const handleId = `${WORKSPACE_TURN_TASK_ID_PREFIX}${this.config.generateStableId()}`;
@@ -1984,7 +2033,7 @@ export class WorkspaceTurnManager {
         existingWorkspaceId
       );
       if (!queuedForExistingWorkspace || activeWorkspaceTurn == null) {
-        const slot = await ensureParallelSlot();
+        const slot = await claimParallelSlot();
         if (!slot.success) return Err(slot.error);
       }
       // Announce the probable quiet supersession in the creation result: with
@@ -2104,7 +2153,7 @@ export class WorkspaceTurnManager {
           };
         }
       }
-      const slot = await ensureParallelSlot();
+      const slot = await claimParallelSlot();
       if (!slot.success) return Err(slot.error);
       // Held from before the row exists, so no other backend can settle this handle while its
       // target carries the pending mark. The id is fresh: only an unreadable lock state refuses.
@@ -2119,34 +2168,18 @@ export class WorkspaceTurnManager {
       const delegatedCreation = { handleId, ownerWorkspaceId };
       const defaultUnrelatedConsent =
         args.workspace?.disposable === true ? ("none" as const) : ("caller-finalizes" as const);
-      const createResult: Result<
-        { metadata: FrontendWorkspaceMetadata; createdBranch?: boolean },
-        string
-      > = ownerIsScratch
-        ? // A scratch chat is materialized once createScratch resolves (plain directory, no init).
-          await this.workspaceService.createScratch(title, tags, {
-            defaultUnrelatedConsent,
-            delegatedCreation,
-          })
-        : await this.workspaceService.create(
-            parentMeta.projectPath,
-            args.workspace?.branchName,
-            trunkBranch,
-            title,
-            parentMeta.runtimeConfig,
-            parentMeta.subProjectPath,
-            false,
-            tags,
-            // The agentId validation below reads the target checkout under the task mutex, so
-            // a local worktree must be populated before create() resolves. The default consent is
-            // granted when this turn settles (afterHandleWrite); disposable targets never get it.
-            {
-              awaitMaterialization: true,
-              defaultUnrelatedConsent,
-              // Binds the row to this handle and owner until the record below persists (#4983).
-              delegatedCreation,
-            }
-          );
+      const createResult = await this.createWorkspaceTurnTarget({
+        ownerWorkspaceId,
+        owner: parentMeta,
+        ownerIsScratch,
+        isolation: args.isolation,
+        branchName: args.workspace?.branchName,
+        trunkBranch,
+        title,
+        tags,
+        defaultUnrelatedConsent,
+        delegatedCreation,
+      });
       if (!createResult.success) {
         return Err(`Task.createWorkspaceTurn: workspace create failed (${createResult.error})`);
       }
@@ -2308,7 +2341,7 @@ export class WorkspaceTurnManager {
       ownerWorkspaceId,
       workspaceId: targetWorkspaceId,
       turnId,
-      status: queuedForExistingWorkspace ? "queued" : "running",
+      status: queuedForExistingWorkspace || waitsForSlot ? "queued" : "running",
       createdAt,
       updatedAt: createdAt,
       createdWorkspace,
@@ -2358,6 +2391,10 @@ export class WorkspaceTurnManager {
           }
           await this.taskHandleStore.upsertWorkspaceTurn(record);
           persistedHandle = true;
+          // Same tick as the write, so no count or liveness check sees the record unclaimed. The
+          // drain cannot call this placeholder: it needs the creation lock, which this call holds
+          // until queueForParallelSlot armed the real start.
+          if (waitsForSlot) this.slotWaitingTurns.set(handleId, () => Promise.resolve(false));
           if (record.status !== "queued") {
             // Finding F2: the busy check above ran before several awaits, so two concurrent calls
             // can both take the reserve path, and the other turn may be running by now. Recheck
@@ -2562,121 +2599,127 @@ export class WorkspaceTurnManager {
 
     const sendMessage =
       args.sendMessage ?? this.workspaceService.sendMessage.bind(this.workspaceService);
-    const sendResult = await sendMessage(
-      targetWorkspaceId,
-      prompt,
-      {
-        model,
-        agentId: workspaceTurnAgentId,
-        ...(thinkingLevel != null ? { thinkingLevel } : {}),
-        ...(reasoningMode != null ? { reasoningMode } : {}),
-        ...(serviceTier != null ? { serviceTier } : {}),
-        muxMetadata: {
-          ...this.buildWorkspaceTurnMuxMetadata(record),
-          ...(args.agentPeerMessageTrigger != null
-            ? { agentPeerMessageTrigger: args.agentPeerMessageTrigger }
+    // `queueBehindBusyTarget`: the target is busy, so the session queues the prompt behind its
+    // current turn. A new workspace's queued prompt waits for the end of that turn.
+    const dispatchTurn = async (queueBehindBusyTarget: boolean): Promise<Result<void, string>> => {
+      const sendResult = await sendMessage(
+        targetWorkspaceId,
+        prompt,
+        {
+          model,
+          agentId: workspaceTurnAgentId,
+          ...(thinkingLevel != null ? { thinkingLevel } : {}),
+          ...(reasoningMode != null ? { reasoningMode } : {}),
+          ...(serviceTier != null ? { serviceTier } : {}),
+          muxMetadata: {
+            ...this.buildWorkspaceTurnMuxMetadata(record),
+            ...(args.agentPeerMessageTrigger != null
+              ? { agentPeerMessageTrigger: args.agentPeerMessageTrigger }
+              : {}),
+          },
+          ...(mode === "existing"
+            ? { queueDispatchMode }
+            : queueBehindBusyTarget
+              ? { queueDispatchMode: "turn-end" as const }
+              : {}),
+          // A per-turn agent override on an existing workspace must not overwrite the target's
+          // saved agent/settings (maybePersistAISettingsFromOptions persists them on every
+          // ordinary send). New workspaces still persist: the requested agent IS their default.
+          // A reawakening snapshot persists only at acceptance, with the execution claim.
+          ...((mode === "existing" && requestedAgentId != null) || agentTaskAi != null
+            ? { skipAiSettingsPersistence: true }
+            : {}),
+          // Explicit overrides were validated pre-dispatch, but that validation races init
+          // hooks and later edits; stream-time resolution runs after initialization and must
+          // fail loudly rather than silently swap in exec — and, when the validated scope is
+          // known, must not run a different-provenance definition for the same id (see
+          // strictAgentResolution docs).
+          ...(requestedAgentId != null
+            ? {
+                strictAgentResolution:
+                  validatedAgentProvenance != null
+                    ? {
+                        expectedScope: validatedAgentProvenance.scope,
+                        ...(validatedAgentProvenance.source != null
+                          ? { expectedSource: validatedAgentProvenance.source }
+                          : {}),
+                        expectedChain: validatedAgentProvenance.chain,
+                      }
+                    : true,
+              }
             : {}),
         },
-        ...(mode === "existing" ? { queueDispatchMode } : {}),
-        // A per-turn agent override on an existing workspace must not overwrite the target's
-        // saved agent/settings (maybePersistAISettingsFromOptions persists them on every
-        // ordinary send). New workspaces still persist: the requested agent IS their default.
-        // A reawakening snapshot persists only at acceptance, with the execution claim.
-        ...((mode === "existing" && requestedAgentId != null) || agentTaskAi != null
-          ? { skipAiSettingsPersistence: true }
-          : {}),
-        // Explicit overrides were validated pre-dispatch, but that validation races init
-        // hooks and later edits; stream-time resolution runs after initialization and must
-        // fail loudly rather than silently swap in exec — and, when the validated scope is
-        // known, must not run a different-provenance definition for the same id (see
-        // strictAgentResolution docs).
-        ...(requestedAgentId != null
-          ? {
-              strictAgentResolution:
-                validatedAgentProvenance != null
-                  ? {
-                      expectedScope: validatedAgentProvenance.scope,
-                      ...(validatedAgentProvenance.source != null
-                        ? { expectedSource: validatedAgentProvenance.source }
-                        : {}),
-                      expectedChain: validatedAgentProvenance.chain,
-                    }
-                  : true,
-            }
-          : {}),
-      },
-      {
-        acceptanceOrigin: "automatic",
-        startStreamInBackground: true,
-        requireIdle: !queuedForExistingWorkspace,
-        ...workspaceTurnSendFields(args),
-        onCanceled: async (reason) => {
-          const current = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
-          if (
-            current == null ||
-            (current.status !== "queued" &&
-              current.status !== "starting" &&
-              current.status !== "running")
-          ) {
-            return;
-          }
-          const next: WorkspaceTurnTaskHandleRecord = {
-            ...current,
-            status: "interrupted",
-            updatedAt: getIsoNow(),
-            error: reason,
-          };
-          await this.settleWorkspaceTurn({
-            cause: { kind: "launch-canceled" },
-            record: current,
-            next,
-            waiterSettlement: { status: "error", error: new Error(reason) },
-          });
-        },
-        onAccepted: markWorkspaceTurnAccepted,
-        onAcceptedPreStreamFailure: async (sendError) => {
-          const error = formatSendMessageError(sendError).message;
-          const current = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
-          if (
-            current == null ||
-            (current.status !== "queued" &&
-              current.status !== "starting" &&
-              current.status !== "running")
-          ) {
-            return;
-          }
-          const next: WorkspaceTurnTaskHandleRecord = {
-            ...current,
-            status: "error",
-            updatedAt: getIsoNow(),
-            error,
-          };
-          await this.settleWorkspaceTurn({
-            cause: { kind: "send-failure" },
-            record: current,
-            next,
-            waiterSettlement: { status: "error", error: new Error(error) },
-          });
-        },
-        agentInitiated: true,
-      }
-    );
+        {
+          acceptanceOrigin: "automatic",
+          startStreamInBackground: true,
+          requireIdle: !queueBehindBusyTarget,
+          ...workspaceTurnSendFields(args),
+          onCanceled: async (reason) => {
+            const current = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
+            if (current == null || !isActiveWorkspaceTurnTaskStatus(current.status)) return;
+            const next: WorkspaceTurnTaskHandleRecord = {
+              ...current,
+              status: "interrupted",
+              updatedAt: getIsoNow(),
+              error: reason,
+            };
+            await this.settleWorkspaceTurn({
+              cause: { kind: "launch-canceled" },
+              record: current,
+              next,
+              waiterSettlement: { status: "error", error: new Error(reason) },
+            });
+          },
+          onAccepted: markWorkspaceTurnAccepted,
+          onAcceptedPreStreamFailure: async (sendError) => {
+            const error = formatSendMessageError(sendError).message;
+            const current = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
+            if (current == null || !isActiveWorkspaceTurnTaskStatus(current.status)) return;
+            const next: WorkspaceTurnTaskHandleRecord = {
+              ...current,
+              status: "error",
+              updatedAt: getIsoNow(),
+              error,
+            };
+            await this.settleWorkspaceTurn({
+              cause: { kind: "send-failure" },
+              record: current,
+              next,
+              waiterSettlement: { status: "error", error: new Error(error) },
+            });
+          },
+          agentInitiated: true,
+        }
+      );
 
-    if (!sendResult.success) {
-      const error = formatSendMessageError(sendResult.error).message;
-      const next: WorkspaceTurnTaskHandleRecord = {
-        ...record,
-        status: "error",
-        updatedAt: getIsoNow(),
-        error,
-      };
-      await this.settleWorkspaceTurn({
-        cause: { kind: "send-failure" },
-        record,
-        next,
-        waiterSettlement: { status: "error", error: new Error(error) },
-      });
-      return Err(`Task.createWorkspaceTurn: send failed (${error})`);
+      if (!sendResult.success) {
+        const error = formatSendMessageError(sendResult.error).message;
+        const next: WorkspaceTurnTaskHandleRecord = {
+          ...record,
+          status: "error",
+          updatedAt: getIsoNow(),
+          error,
+        };
+        await this.settleWorkspaceTurn({
+          cause: { kind: "send-failure" },
+          record,
+          next,
+          waiterSettlement: { status: "error", error: new Error(error) },
+        });
+        return Err(error);
+      }
+      return Ok(undefined);
+    };
+
+    if (waitsForSlot) {
+      return this.queueForParallelSlot(handleId, targetWorkspaceId, () =>
+        this.startSlotWaitingTurn({ record, lifecycleLockKeys, isArchivedInConfig, dispatchTurn })
+      );
+    }
+
+    const dispatched = await dispatchTurn(queuedForExistingWorkspace);
+    if (!dispatched.success) {
+      return Err(`Task.createWorkspaceTurn: send failed (${dispatched.error})`);
     }
 
     const acceptedRecord = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
@@ -3357,6 +3400,7 @@ export class WorkspaceTurnManager {
       params.next.workspaceId === params.record.workspaceId,
       "settleWorkspaceTurn requires stable workspaceId"
     );
+    this.slotWaitingTurns.delete(params.record.handleId);
 
     // The settlement lock persists the handle and its stable-child status mirror, then resolves
     // waiters. The terminal wake-up is enqueued AFTER release (no sendMessage/notifier work here).
@@ -3687,6 +3731,9 @@ export class WorkspaceTurnManager {
       let stopBlockingRequester: (() => void) | null = this.taskHost.startForegroundAwait(
         options.requestingWorkspaceId
       );
+      // A requester waiting in the foreground holds no slot, which can be the one this turn
+      // (or another queued task) waits for.
+      this.taskHost.scheduleMaybeStartQueuedTasks();
       const shouldBackgroundOnQueuedMessage = options.backgroundOnMessageQueued ?? true;
 
       const cleanup = () => {
@@ -3813,7 +3860,7 @@ export class WorkspaceTurnManager {
     if (
       record.status === "interrupted" &&
       record.error === WORKSPACE_TURN_STALE_RESTART_ERROR &&
-      (record.deferredMessageIds?.length ?? 0) > 0
+      hasDeferredStreamEnds(record)
     ) {
       const recovered = await this.recoverTerminalWorkspaceTurnFromHistory(record);
       if (recovered != null) {
@@ -4322,6 +4369,7 @@ export class WorkspaceTurnManager {
             retireSettledOutcomeFields(next);
             await lock.assertStillOwned();
             await this.taskHandleStore.upsertWorkspaceTurn(next);
+            this.slotWaitingTurns.delete(handleId);
             // A turn admitted before the latch fails its start fence after this bump.
             this.taskHost.bumpWorkspaceStopEpoch(record.workspaceId);
             await this.deleteReplacedRestartWakes(record);
@@ -5244,6 +5292,7 @@ export class WorkspaceTurnManager {
   }
 
   private async isLiveWorkspaceTurn(record: WorkspaceTurnTaskHandleRecord): Promise<boolean> {
+    if (this.slotWaitingTurns.has(record.handleId)) return true;
     const active = this.activeWorkspaceTurnHandleByWorkspaceId.get(record.workspaceId);
     const hasRuntimeActivity =
       this.aiService.isStreaming(record.workspaceId) ||
@@ -5270,7 +5319,7 @@ export class WorkspaceTurnManager {
       return false;
     }
 
-    if ((record.deferredMessageIds?.length ?? 0) === 0) {
+    if (!hasDeferredStreamEnds(record)) {
       return true;
     }
 
@@ -5385,7 +5434,7 @@ export class WorkspaceTurnManager {
       return record?.workspaceId === workspaceId &&
         record.turnId === muxMetadata.turnId &&
         isActiveWorkspaceTurnTaskStatus(record.status) &&
-        (record.deferredMessageIds?.length ?? 0) > 0
+        hasDeferredStreamEnds(record)
         ? record
         : undefined;
     };
@@ -5411,6 +5460,159 @@ export class WorkspaceTurnManager {
     return { count: await this.countActiveWorkspaceTurns(scan.records), complete: scan.complete };
   }
 
+  /** A new turn's workspace: a scratch chat, the owner's checkout (isolation "none") or a new one. */
+  private async createWorkspaceTurnTarget(params: {
+    ownerWorkspaceId: string;
+    owner: WorkspaceMetadata;
+    ownerIsScratch: boolean;
+    isolation: TaskIsolation | null | undefined;
+    branchName: string | null | undefined;
+    trunkBranch: string;
+    title: string;
+    tags: Record<string, string>;
+    defaultUnrelatedConsent: "caller-finalizes" | "none";
+    delegatedCreation: { handleId: string; ownerWorkspaceId: string };
+  }): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }, string>> {
+    const { owner, title, tags, trunkBranch, defaultUnrelatedConsent, delegatedCreation } = params;
+    if (params.ownerIsScratch) {
+      // A scratch chat is materialized once createScratch resolves (plain directory, no init).
+      return await this.workspaceService.createScratch(title, tags, {
+        defaultUnrelatedConsent,
+        delegatedCreation,
+      });
+    }
+    // Shared where a sub-agent's isolation "none" is: worktree and SSH owners (multi-project
+    // owners were refused). Elsewhere the default applies, as for a sub-agent.
+    if (
+      params.isolation === "none" &&
+      runtimeModeSupportsSharedTaskWorkspace(getRuntimeType(owner.runtimeConfig))
+    ) {
+      return await this.workspaceService.createSharedCheckout(params.ownerWorkspaceId, {
+        title,
+        tags,
+        trunkBranch,
+        defaultUnrelatedConsent,
+        delegatedCreation,
+      });
+    }
+    return await this.workspaceService.create(
+      owner.projectPath,
+      params.branchName ?? undefined,
+      trunkBranch,
+      title,
+      owner.runtimeConfig,
+      owner.subProjectPath,
+      false,
+      tags,
+      // The agentId validation below reads the target checkout under the task mutex, so
+      // a local worktree must be populated before create() resolves. The default consent is
+      // granted when this turn settles (afterHandleWrite); disposable targets never get it.
+      {
+        awaitMaterialization: true,
+        defaultUnrelatedConsent,
+        // Binds the row to this handle and owner until the record below persists (#4983).
+        delegatedCreation,
+      }
+    );
+  }
+
+  /** Arms a turn whose record waits for a parallel slot; its start runs in startSlotWaitingTurns. */
+  private queueForParallelSlot(
+    handleId: string,
+    workspaceId: string,
+    start: () => Promise<boolean>
+  ): Result<WorkspaceTurnCreateResult, string> {
+    // Absent once the handle settled meanwhile (an interrupt): nothing is left to start.
+    if (this.slotWaitingTurns.has(handleId)) this.slotWaitingTurns.set(handleId, start);
+    // A slot can free before any other drain runs.
+    this.taskHost.scheduleMaybeStartQueuedTasks();
+    return Ok({ taskId: handleId, kind: "workspace_turn", status: "queued", workspaceId });
+  }
+
+  /**
+   * Starts turns that wait for a parallel slot, oldest first, while slots are free. TaskService's
+   * queue drain calls it after queued sub-agents took their slots.
+   */
+  async startSlotWaitingTurns(): Promise<void> {
+    if (this.slotWaitingTurns.size === 0) return;
+    await using _lock = await this.taskHost.acquireTaskCreationLock();
+    const cfg = this.config.loadConfigOrDefault();
+    let freeSlots =
+      (cfg.taskSettings ?? DEFAULT_TASK_SETTINGS).maxParallelAgentTasks -
+      this.taskHost.countActiveAgentTasks(cfg) -
+      (await this.countActiveWorkspaceTurns());
+    for (const [handleId, start] of this.slotWaitingTurns) {
+      if (freeSlots <= 0 || this.workspaceService.isShuttingDown()) return;
+      this.slotWaitingTurns.delete(handleId);
+      // A throw leaves the handle queued without a waiter, so the next count settles it as stale.
+      const started = await start().catch((error: unknown) => {
+        log.error("Failed to start a workspace turn that waited for a parallel slot", {
+          handleId,
+          error: getErrorMessage(error),
+        });
+        return false;
+      });
+      if (started) freeSlots -= 1;
+    }
+  }
+
+  /**
+   * One turn that waited for a parallel slot, started under the task-creation lock as
+   * createWorkspaceTurn starts its own. True when the turn now holds a slot.
+   */
+  private async startSlotWaitingTurn(params: {
+    record: WorkspaceTurnTaskHandleRecord;
+    lifecycleLockKeys: string[];
+    isArchivedInConfig: (workspaceId: string) => boolean;
+    dispatchTurn: (queueBehindBusyTarget: boolean) => Promise<Result<void, string>>;
+  }): Promise<boolean> {
+    const { record } = params;
+    const admission = await this.withWorkspaceLifecycleLockKeys(
+      params.lifecycleLockKeys,
+      async (): Promise<"settled" | "archived" | "busy" | "idle"> => {
+        const current = await this.taskHandleStore.getWorkspaceTurn(
+          record.ownerWorkspaceId,
+          record.handleId
+        );
+        // An interrupt (task_stop, an archive of the target) settled it while it waited.
+        if (current?.status !== "queued") return "settled";
+        if (
+          params.isArchivedInConfig(record.workspaceId) ||
+          params.isArchivedInConfig(record.ownerWorkspaceId)
+        ) {
+          return "archived";
+        }
+        return await this.desktopInputCoordinator.withAdmission(record.workspaceId, () => {
+          // A turn the user started in the target meanwhile keeps running: queue behind it.
+          if (this.workspaceService.isBusyForMessage(record.workspaceId)) {
+            return Promise.resolve("busy" as const);
+          }
+          // Reservation only, as in createWorkspaceTurn: acceptance makes it live.
+          this.activeWorkspaceTurnHandleByWorkspaceId.set(record.workspaceId, {
+            handleId: record.handleId,
+            ownerWorkspaceId: record.ownerWorkspaceId,
+            createdAt: record.createdAt,
+            accepted: false,
+          });
+          return Promise.resolve("idle" as const);
+        });
+      }
+    );
+    if (admission === "settled") return false;
+    if (admission === "archived") {
+      const error =
+        "Workspace turn was not started: a workspace was archived while it waited for a parallel slot";
+      await this.settleWorkspaceTurn({
+        cause: { kind: "launch-canceled" },
+        record,
+        next: { ...record, status: "interrupted", updatedAt: getIsoNow(), error },
+        waiterSettlement: { status: "error", error: new Error(error) },
+      });
+      return false;
+    }
+    return (await params.dispatchTurn(admission === "busy")).success;
+  }
+
   async countActiveWorkspaceTurns(
     records?: readonly WorkspaceTurnTaskHandleRecord[]
   ): Promise<number> {
@@ -5423,7 +5625,8 @@ export class WorkspaceTurnManager {
     const countedWorkspaceIds = new Set<string>();
     const queuedRecords: WorkspaceTurnTaskHandleRecord[] = [];
     for (const record of candidateWorkspaceTurns) {
-      if (!this.isActiveWorkspaceTurn(record)) {
+      // A turn that waits for a slot holds none until it starts.
+      if (!this.isActiveWorkspaceTurn(record) || this.slotWaitingTurns.has(record.handleId)) {
         continue;
       }
       if (

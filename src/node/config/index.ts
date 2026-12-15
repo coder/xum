@@ -5718,6 +5718,11 @@ export class Config {
         workspaceId: string;
         runtimeConfig: WorkspaceMetadata["runtimeConfig"];
       };
+      /**
+       * A delegated creation's mark and creator link (#4983), written only on a new row in its
+       * registration write, as create() writes them.
+       */
+      delegation?: Required<Pick<Workspace, "delegatedCreation" | "creatorWorkspaceId">>;
     } = {}
   ): Promise<void> {
     await this.editConfig((config) => {
@@ -5876,6 +5881,7 @@ export class Config {
           ...(options.unrelatedWorkspaceConsentPending === true
             ? { unrelatedWorkspaceConsentPending: true as const }
             : {}),
+          ...options.delegation,
         });
       }
 

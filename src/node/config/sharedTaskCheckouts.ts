@@ -2,7 +2,8 @@ import type { ProjectConfig, Workspace } from "@/common/types/project";
 
 /**
  * Shared tasks borrow their nearest non-shared ancestor's checkout, so their path follows the
- * owner's current path. taskTrunkBranch keeps its spawn-time value because a workspace rename does
+ * owner's current path. A task(kind: "workspace") target with isolation "none" has no parent and
+ * borrows from its creator. taskTrunkBranch keeps its spawn-time value because a workspace rename does
  * not always rename the branch (SSH moves only the directory). Returns whether any path changed so
  * load can persist the repair for older builds.
  */
@@ -19,7 +20,7 @@ export function deriveSharedTaskCheckouts(projects: Map<string, ProjectConfig>):
   let changed = false;
   for (const projectConfig of projects.values()) {
     for (const workspace of projectConfig.workspaces) {
-      if (workspace.taskIsolation !== "none" || !workspace.parentWorkspaceId) {
+      if (workspace.taskIsolation !== "none" || checkoutLenderId(workspace) == null) {
         continue;
       }
       const ownerPath = findCheckoutOwner(workspace, workspacesById)?.path;
@@ -41,7 +42,7 @@ function findCheckoutOwner(
   const visited = new Set<Workspace>([workspace]);
   let current = workspace;
   while (current.taskIsolation === "none") {
-    const parentId = current.parentWorkspaceId;
+    const parentId = checkoutLenderId(current);
     const parent = parentId ? workspacesById.get(parentId) : undefined;
     if (!parent || visited.has(parent)) {
       return undefined;
@@ -50,4 +51,8 @@ function findCheckoutOwner(
     current = parent;
   }
   return current;
+}
+
+function checkoutLenderId(workspace: Workspace): string | undefined {
+  return workspace.parentWorkspaceId ?? workspace.creatorWorkspaceId;
 }

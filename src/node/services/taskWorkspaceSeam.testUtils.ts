@@ -80,6 +80,8 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     removeWhileTaskTreeLocked: () => Promise.resolve(Ok(undefined)),
     create: () => Promise.resolve(Err("workspaceHost.create not mocked")),
     createScratch: () => Promise.resolve(Err("workspaceHost.createScratch not mocked")),
+    createSharedCheckout: () =>
+      Promise.resolve(Err("workspaceHost.createSharedCheckout not mocked")),
     // Task-create tests exercise launch flow, not plugin-override sanitization.
     sanitizeMaterializedTaskWorkspace: () => Promise.resolve(undefined),
     discardExtensionMetadataEntry: () => Promise.resolve(),

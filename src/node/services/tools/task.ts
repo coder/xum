@@ -946,6 +946,9 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
             : {}),
           serviceTier: aiOverrides.serviceTier,
           ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
+          isolation,
+          // A turn over maxParallelAgentTasks waits for a slot, as a sub-agent does.
+          overParallelLimit: "queue",
           attentionPolicy,
           workspace: {
             mode: workspace?.mode ?? "new",

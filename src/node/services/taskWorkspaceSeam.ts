@@ -853,6 +853,21 @@ export interface WorkspaceProvisioningHost {
       delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
     }
   ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>>;
+  /**
+   * A new workspace that shares the owner's checkout (isolation "none"): no checkout, no init,
+   * and no removal path deletes that directory. Same consent/crash-binding options as create().
+   */
+  createSharedCheckout(
+    ownerWorkspaceId: string,
+    options: {
+      title: string;
+      tags: Record<string, string>;
+      /** The owner's branch, which the shared checkout stays on. */
+      trunkBranch: string;
+      defaultUnrelatedConsent: "caller-finalizes" | "none";
+      delegatedCreation: { handleId: string; ownerWorkspaceId: string };
+    }
+  ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>>;
   /** Grant or clear a "caller-finalizes" creation's pending default (#4453). Never throw. */
   grantPendingDefaultUnrelatedWorkspaceConsent(workspaceId: string): Promise<void>;
   clearPendingDefaultUnrelatedConsent(workspaceId: string): Promise<void>;
