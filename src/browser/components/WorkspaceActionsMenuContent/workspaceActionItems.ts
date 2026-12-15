@@ -25,12 +25,6 @@ interface CommonActionsState {
   workspace:
     | Pick<FrontendWorkspaceMetadata, "kind" | "parentWorkspaceId" | "archivedAt" | "unarchivedAt">
     | undefined;
-  /**
-   * The menu's row or header shows the workspace as a sub-agent. The sidebar nests a sub-agent
-   * only under a visible parent, so a sub-agent whose parent is hidden shows as a root row and
-   * keeps Archive there.
-   */
-  showsSubAgent: boolean;
   /** A devcontainer runtime that is running now. */
   isRuntimeRunning: boolean;
 }
@@ -86,7 +80,7 @@ export function getWorkspaceActionGroups(state: WorkspaceActionsState): Workspac
   const lifecycle: ActionSlot[] = [
     hasRepository && "fork",
     state.isRuntimeRunning && "stopRuntime",
-    !state.showsSubAgent && "archive",
+    "archive",
   ];
   const groups: ActionSlot[][] =
     state.surface === "topbar"

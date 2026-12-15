@@ -30,7 +30,8 @@ import {
   parseProcessIdentity,
 } from "@/node/utils/concurrency/processLiveness";
 import { isErrnoWithCode } from "@/node/utils/fs";
-import { buildAgentTaskIndex } from "@/node/services/agentTaskIndex";
+import { listCreatorDescendants, type CreatorDescendant } from "@/common/utils/creatorTree";
+import { buildConfigCreatorTree } from "@/node/services/taskUtils";
 import type { TokenConsumer } from "@/common/types/chatStats";
 import { HEADLESS_USAGE_FILE_NAME } from "@/common/constants/paths";
 import type { MuxMessage } from "@/common/types/message";
@@ -203,43 +204,17 @@ async function readInFlightUsageFile(
   }
 }
 
-interface DescendantTask {
-  id: string;
-  parentId: string;
-  /** The direct child of the root whose subtree holds this task. */
-  subtreeId: string;
-}
-
-function listDescendantTasks(
-  childrenByParent: ReadonlyMap<string, readonly string[]>,
-  rootId: string
-): DescendantTask[] {
-  const descendants: DescendantTask[] = [];
-  const seen = new Set<string>([rootId]);
-  const queue: Array<{ id: string; subtreeId?: string }> = [{ id: rootId }];
-  for (let parent = queue.shift(); parent !== undefined; parent = queue.shift()) {
-    for (const childId of childrenByParent.get(parent.id) ?? []) {
-      if (seen.has(childId)) continue;
-      seen.add(childId);
-      const subtreeId = parent.subtreeId ?? childId;
-      descendants.push({ id: childId, parentId: parent.id, subtreeId });
-      queue.push({ id: childId, subtreeId });
-    }
-  }
-  return descendants;
-}
-
 function getOpenDescendantModelUsage(
-  descendant: DescendantTask,
+  descendant: CreatorDescendant,
   views: ReadonlyMap<string, SessionUsageFile | undefined>
 ): Array<[string, ChatUsageDisplay]> {
-  // Mid-removal: the parent's ledger already holds this descendant's roll-up.
-  if (views.get(descendant.parentId)?.rolledUpFrom?.[descendant.id]) return [];
+  // Mid-removal: the creator's ledger already holds this descendant's roll-up.
+  if (views.get(descendant.creatorId)?.rolledUpFrom?.[descendant.id]) return [];
   return Object.entries(views.get(descendant.id)?.byModel ?? {});
 }
 
 function sumOpenDescendantUsage(
-  descendants: readonly DescendantTask[],
+  descendants: readonly CreatorDescendant[],
   views: ReadonlyMap<string, SessionUsageFile | undefined>
 ): OpenSubagentUsage {
   const children: Record<string, SubagentSubtreeUsage> = {};
@@ -1288,7 +1263,8 @@ export class SessionUsageService {
   }
 
   /**
-   * Usage of a workspace's sub-agents (and their sub-agents) that still exist.
+   * Usage of a workspace's creator descendants that still exist: its sub-agents and the workspaces
+   * task(kind: "workspace") created, with theirs.
    *
    * A sub-agent's spend reaches its parent's ledger only when the sub-agent workspace is
    * removed (rollUpUsageIntoParent), so sub-agents that report and stay around hid most
@@ -1300,8 +1276,10 @@ export class SessionUsageService {
    */
   async getOpenSubagentUsage(workspaceId: string): Promise<OpenSubagentUsage> {
     assert(workspaceId.trim().length > 0, "getOpenSubagentUsage requires workspaceId");
-    const index = buildAgentTaskIndex(this.config.loadConfigOrDefault());
-    const descendants = listDescendantTasks(index.childrenByParent, workspaceId);
+    const descendants = listCreatorDescendants(
+      buildConfigCreatorTree(this.config.loadConfigOrDefault()),
+      workspaceId
+    );
     if (descendants.length === 0) {
       return { children: {} };
     }

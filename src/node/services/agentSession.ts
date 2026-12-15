@@ -11287,6 +11287,9 @@ export class AgentSession {
       this.markActiveStreamHadAnyOutput();
       this.emitChatEvent(payload);
     });
+    forward("stream-rewind", (payload) => {
+      this.emitChatEvent(payload);
+    });
     forward("tool-call-start", (payload) => {
       this.markActiveStreamHadAnyOutput();
       this.emitChatEvent(payload);
@@ -12861,10 +12864,7 @@ export class AgentSession {
     if (!this.workspaceGoalService) {
       return;
     }
-    const action = silentContinuationGoalAction(
-      payload,
-      hasNoInteractiveUser(false, callerToolPolicy)
-    );
+    const action = silentContinuationGoalAction(payload, hasNoInteractiveUser(callerToolPolicy));
     if (action === "none") {
       return;
     }

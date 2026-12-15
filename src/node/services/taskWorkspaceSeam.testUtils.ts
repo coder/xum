@@ -15,7 +15,6 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     resumeStream: () => Promise.resolve(Ok({ started: true })),
     clearQueue: () => Ok(undefined),
     abandonAutoRetry: () => undefined,
-    replaceHistory: () => Promise.resolve(Ok(undefined)),
     waitForIdleAndNoQueuedMessages: () => Promise.resolve(),
     refuseUnavailableGoalTurnAgent: () => Promise.resolve(null),
     // No session behind the fake, so no compaction decision (WorkspaceService without a session).
@@ -109,6 +108,7 @@ export function makeAgentTaskIntegrationFake(
       operation(),
     hasDescendantAgentTasks: () => false,
     listWorkspaceRemovalDescendants: () => [],
+    listArchiveCascadeDescendants: () => [],
     removeAcknowledgedDescendantsWhileTaskTreeLocked: () => Promise.resolve(Ok(undefined)),
     hasActiveDescendantAgentTasksForWorkspace: () => false,
     hasActiveTopLevelWorkflowRunsForWorkspace: () => Promise.resolve(false),
@@ -128,10 +128,12 @@ export function makeAgentTaskIntegrationFake(
     noteExitWakeEndedWithoutWake: () => undefined,
     heldWorkspaceTurnCorrelation: () => undefined,
     settleOwedChildGoalPause: () => Promise.resolve(),
+    stopAgentTaskForArchiveWhileTaskTreeLocked: () => Promise.resolve(),
     isWorkspaceStopInProgress: () => false,
     isWorkspaceTurnStopped: () => Promise.resolve(false),
     getWorkspaceStopEpoch: () => 0,
     reactivateInactiveAgentTaskFromBashMonitorWake: () => Promise.resolve(null),
+    reactivateReportedAgentTaskForQuestionAnswer: () => Promise.resolve(null),
     // Derived from the (possibly overridden) boolean rescue, so suites that script only
     // markInterruptedTaskRunning keep driving the outcome WorkspaceService consumes.
     reawakenInterruptedTask: async (workspaceId) =>

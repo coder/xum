@@ -125,7 +125,7 @@ import {
 const WATCHER_MAX_EXPIRY_HOURS = 8760;
 
 // -----------------------------------------------------------------------------
-// ask_user_question (interactive questions for top-level agents)
+// ask_user_question (interactive questions)
 // -----------------------------------------------------------------------------
 
 export { AskUserQuestionQuestionSchema, AskUserQuestionToolArgsSchema };
@@ -844,8 +844,9 @@ export const TaskAwaitToolCompletedResultSchema = z
     taskId: z.string(),
     reportMarkdown: z.string(),
     /**
-     * Set when this report came from a turn the sub-agent's own background monitor started after
-     * its final report (that report's ISO time). The parent never asked for it.
+     * Set when this report came from a turn the sub-agent's own background monitor, or the user's
+     * answer to its question, started after its final report (that report's ISO time). The parent
+     * never asked for it.
      */
     lateAfter: z.string().optional(),
     handleKind: TaskHandleKindSchema.optional(),

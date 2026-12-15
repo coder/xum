@@ -689,21 +689,22 @@ describe("StreamManager - Anthropic preserved thinking replay", () => {
       const streamManager = createStreamManagerForTests(historyService, {
         streamText: scriptedStreamText([
           {
-            // The Anthropic attempt runs a server tool, then refuses: the parts stay.
+            // The Anthropic attempt runs a web fetch, then refuses. A fetch is stored as a client
+            // tool call, so the swap keeps it (a native web search would be discarded).
             chunks: [
               { type: "start-step" },
               {
                 type: "tool-call",
                 toolCallId: "srvtoolu_1",
-                toolName: "web_search",
-                input: { query: "xum" },
+                toolName: "web_fetch",
+                input: { url: "https://example.com/xum" },
                 providerExecuted: true,
               },
               {
                 type: "tool-result",
                 toolCallId: "srvtoolu_1",
-                toolName: "web_search",
-                output: [],
+                toolName: "web_fetch",
+                output: { type: "web_fetch_result", url: "https://example.com/xum" },
                 providerExecuted: true,
               },
               REFUSAL_FINISH,

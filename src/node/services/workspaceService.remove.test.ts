@@ -1535,3 +1535,64 @@ describe("WorkspaceService.remove usage-rollup ordering", () => {
     }
   });
 });
+
+describe("WorkspaceService.remove of a workspace that a task created", () => {
+  test("rolls its usage and timing into its creator, and its own workspaces move up to that creator", async () => {
+    const projectDir = await fsPromises.mkdtemp(path.join(tmpdir(), "mux-created-rollup-"));
+    const creatorId = "created-rollup-creator";
+    const createdId = "created-rollup-target";
+    const grandchildId = "created-rollup-grandchild";
+    try {
+      const usageRollups: Array<{ parent: string; child: string }> = [];
+      const sessionUsageService = {
+        onUsageChanged: () => undefined,
+        getSessionUsage: () =>
+          Promise.resolve({
+            byModel: { "anthropic:claude-opus-5-5": { input: { tokens: 3, cost_usd: 0.01 } } },
+          }),
+        rollUpUsageIntoParent: (parent: string, child: string) => {
+          usageRollups.push({ parent, child });
+          return Promise.resolve({ didRollUp: true });
+        },
+      } as unknown as SessionUsageService;
+      const timingRollups: Array<{ parent: string; child: string }> = [];
+      const sessionTimingService = {
+        waitForIdle: () => Promise.resolve(),
+        rollUpTimingIntoParent: (parent: string, child: string) => {
+          timingRollups.push({ parent, child });
+          return Promise.resolve();
+        },
+      } as unknown as SessionTimingService;
+
+      await using harness = await createWorkspaceServiceHarness({
+        sessionUsageService,
+        sessionTimingService,
+      });
+      const { config, service } = harness;
+      // task(kind: "workspace") targets name their creator without a parent.
+      await saveWorkspaces(config, projectDir, [
+        { path: projectDir, id: creatorId, name: creatorId },
+        { path: projectDir, id: createdId, name: createdId, creatorWorkspaceId: creatorId },
+        { path: projectDir, id: grandchildId, name: grandchildId, creatorWorkspaceId: createdId },
+      ]);
+      const emitted: string[] = [];
+      service.on("metadata", (event: { workspaceId: string }) => emitted.push(event.workspaceId));
+
+      const result = await service.remove(createdId);
+
+      expect(result.success).toBe(true);
+      expect(usageRollups).toEqual([{ parent: creatorId, child: createdId }]);
+      expect(timingRollups).toEqual([{ parent: creatorId, child: createdId }]);
+      expect(config.findWorkspace(grandchildId)).not.toBeNull();
+      expect(
+        [...config.loadConfigOrDefault().projects.values()]
+          .flatMap((project) => project.workspaces)
+          .find((row) => row.id === grandchildId)?.creatorWorkspaceId
+      ).toBe(creatorId);
+      // The moved workspace's new nesting reaches the sidebar.
+      expect(emitted).toContain(grandchildId);
+    } finally {
+      await fsPromises.rm(projectDir, { recursive: true, force: true });
+    }
+  });
+});

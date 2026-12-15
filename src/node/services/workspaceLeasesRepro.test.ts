@@ -713,6 +713,72 @@ describe("#4928: sub-agent creation under a parent another backend is archiving"
     expect(findWorkspaceInConfig(a.config, rootId)?.pendingArchive).toBeUndefined();
   });
 
+  // A workspace that task(kind: "workspace") creates is in its creator's archive cascade (#8700),
+  // so its registration is fenced like a sub-agent's creation: B registers one for root after A's
+  // last check, and either B's write sees A's marker or A's cascade sees B's row.
+  function liveCreatedOf(config: Config, creatorId: string): WorkspaceConfigEntry[] {
+    return [...config.loadConfigOrDefault().projects.values()].flatMap((project) =>
+      project.workspaces.filter(
+        (row) =>
+          row.creatorWorkspaceId === creatorId &&
+          row.parentWorkspaceId == null &&
+          !(
+            row.archivedAt != null &&
+            (row.unarchivedAt == null || row.unarchivedAt < row.archivedAt)
+          )
+      )
+    );
+  }
+
+  const registerCreated = (kind: "scratch" | "project", ownerWorkspaceId = rootId) => {
+    const delegatedCreation = { handleId: `wst_made_${kind}`, ownerWorkspaceId };
+    if (kind === "scratch") {
+      return b.workspaceService.createScratch("made", undefined, {
+        defaultUnrelatedConsent: "none",
+        delegatedCreation,
+      });
+    }
+    const projectPath = findWorkspaceInConfig(b.config, ownerWorkspaceId)?.path ?? "";
+    return b.workspaceService.create(
+      path.dirname(projectPath),
+      "made-project",
+      undefined,
+      "made",
+      { type: "local" },
+      undefined,
+      undefined,
+      undefined,
+      { defaultUnrelatedConsent: "none", delegatedCreation }
+    );
+  };
+
+  test.each(["scratch", "project"] as const)(
+    "no unarchived %s workspace that the creator made remains once its cascade archive committed",
+    async (kind) => {
+      const paused = pauseArchiveAfterRecheck(rootId);
+      const archiving = a.workspaceService.archive(rootId);
+      await paused.reached;
+      // B's registration reaches its write after A's last descendant check, before A's commit.
+      const registered = await registerCreated(kind);
+      paused.release();
+      expect((await archiving).success).toBe(true);
+      expect(findWorkspaceInConfig(a.config, rootId)?.archivedAt).toBeDefined();
+      // Target assertion: the cascade left no live created workspace under the archived creator.
+      expect(liveCreatedOf(a.config, rootId)).toEqual([]);
+      expect(registered.success ? "registered" : registered.error).toContain("being archived");
+    }
+  );
+
+  test.each(["scratch", "project"] as const)(
+    "control: a %s registration after the creator's archive committed is refused",
+    async (kind) => {
+      expect((await a.workspaceService.archive(rootId)).success).toBe(true);
+      const registered = await registerCreated(kind);
+      expect(registered.success ? "registered" : registered.error).toContain("archived");
+      expect(liveCreatedOf(b.config, rootId)).toEqual([]);
+    }
+  );
+
   test("control: archiving a workspace that was never registered refuses as not found", async () => {
     const archived = await a.workspaceService.archive("never-registered");
     expect(archived.success ? "archived" : archived.error).toContain("Workspace not found");

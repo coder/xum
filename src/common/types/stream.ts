@@ -15,6 +15,7 @@ import type {
   StreamLifecycleSnapshotSchema,
   StreamDeltaEventSchema,
   StreamEndEventSchema,
+  StreamRewindEventSchema,
   StreamStartEventSchema,
   ToolCallDeltaEventSchema,
   ToolCallEndEventSchema,
@@ -62,6 +63,7 @@ export interface StreamAbortReasonSnapshot {
   at: number;
 }
 export type StreamAbortEvent = z.infer<typeof StreamAbortEventSchema>;
+export type StreamRewindEvent = z.infer<typeof StreamRewindEventSchema>;
 
 export type ErrorEvent = z.infer<typeof ErrorEventSchema>;
 

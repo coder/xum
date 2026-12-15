@@ -541,16 +541,6 @@ export interface WorkspaceTurnHost {
   ): Result<void>;
   /** Cancel the session's scheduled or starting auto-retry, as a user Stop does. Never throws. */
   abandonAutoRetry(workspaceId: string, reason: string): void;
-  replaceHistory(
-    workspaceId: string,
-    summaryMessage: MuxMessage,
-    options?: {
-      mode?: "destructive" | "append-compaction-boundary" | null;
-      deletePlanFile?: boolean;
-      /** See WorkspaceService.replaceHistory. */
-      admitsAppend?: () => boolean;
-    }
-  ): Promise<Result<void>>;
   waitForIdleAndNoQueuedMessages(workspaceId: string): Promise<void>;
   /** See WorkspaceService.refuseUnavailableGoalTurnAgent (#5402). */
   refuseUnavailableGoalTurnAgent(
@@ -920,6 +910,11 @@ export interface AgentTaskIntegration {
   withTaskTreeLifecycleLock<T>(workspaceId: string, operation: () => Promise<T>): Promise<T>;
   hasDescendantAgentTasks(workspaceId: string): boolean;
   listWorkspaceRemovalDescendants(workspaceId: string): WorkspaceRemovalDescendant[];
+  /**
+   * Every creator descendant an archive cascades over, deepest first: sub-agents and the
+   * workspaces task(kind: "workspace") created, with theirs.
+   */
+  listArchiveCascadeDescendants(workspaceId: string): WorkspaceRemovalDescendant[];
   /** gatedIds: workspaces whose mutation gate the caller holds (#4477). */
   removeAcknowledgedDescendantsWhileTaskTreeLocked(
     workspaceId: string,
@@ -1007,6 +1002,11 @@ export interface AgentTaskIntegration {
    */
   settleOwedChildGoalPause(workspaceId: string): Promise<void>;
   /**
+   * The archive of an active sub-agent stops it as task_stop does: interrupted, its waiters
+   * answered. A no-op for any other workspace. The caller holds the workspace's task-tree lock.
+   */
+  stopAgentTaskForArchiveWhileTaskTreeLocked(workspaceId: string): Promise<void>;
+  /**
    * Admission barrier: true while a stop cascade holds this workspace's latch (from its epoch
    * bump until the stopped execution has authoritatively settled and cleanup finished). Every
    * path that could start or feed an execution refuses with
@@ -1034,6 +1034,18 @@ export interface AgentTaskIntegration {
    * workspace is not such a child, so the caller dispatches the plain wake instead.
    */
   reactivateInactiveAgentTaskFromBashMonitorWake(
+    workspaceId: string,
+    prompt: string,
+    send: WorkspaceTurnHost["sendMessage"]
+  ): Promise<Result<void, string> | null>;
+  /**
+   * Run a user's answer to the question of a REPORTED sub-agent (no live continuation) as a
+   * late parent-owned continuation, as a bash-monitor wake runs: the turn's reply reaches the
+   * parent as a late report from the same child. `send` performs the answer's own send and is
+   * invoked at most once. Resolves null when the workspace is not such a child, so the caller
+   * sends the answer the plain way.
+   */
+  reactivateReportedAgentTaskForQuestionAnswer(
     workspaceId: string,
     prompt: string,
     send: WorkspaceTurnHost["sendMessage"]

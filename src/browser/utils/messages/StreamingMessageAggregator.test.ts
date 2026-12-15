@@ -2924,6 +2924,103 @@ describe("StreamingMessageAggregator", () => {
     });
   });
 
+  describe("stream-rewind", () => {
+    const delta = (text: string, timestamp: number, replay?: boolean) => ({
+      workspaceId: TEST_WORKSPACE_ID,
+      messageId: "msg-1",
+      delta: text,
+      tokens: 1,
+      timestamp,
+      replay,
+    });
+    const rewind = { workspaceId: TEST_WORKSPACE_ID, messageId: "msg-1" } as const;
+    const displayedRows = (aggregator: StreamingMessageAggregator) =>
+      aggregator
+        .getDisplayedMessages()
+        .flatMap((row) =>
+          row.type === "tool"
+            ? [row.toolName]
+            : row.type === "assistant" || row.type === "reasoning"
+              ? [row.content]
+              : []
+        );
+
+    test("takes back the parts in its window, and only them", () => {
+      const aggregator = createTestAggregator();
+      startTestStream(aggregator, { messageId: "msg-1" });
+      aggregator.handleStreamDelta({ type: "stream-delta", ...delta("kept text", 1_000) });
+      startToolCall(aggregator, {
+        toolCallId: "kept",
+        toolName: "bash",
+        args: {},
+        timestamp: 1_100,
+      });
+      endToolCall(aggregator, {
+        toolCallId: "kept",
+        toolName: "bash",
+        result: {},
+        timestamp: 1_200,
+      });
+      aggregator.handleReasoningDelta({
+        type: "reasoning-delta",
+        ...delta("refused thought", 1_300),
+      });
+      aggregator.handleStreamDelta({ type: "stream-delta", ...delta("refused text", 1_400) });
+
+      aggregator.handleStreamRewind({
+        type: "stream-rewind",
+        ...rewind,
+        fromTimestamp: 1_300,
+        timestamp: 1_500,
+      });
+      expect(displayedRows(aggregator)).toEqual(["kept text", "bash"]);
+
+      // A reconnect replays the rewind after the fallback's output arrived: it names nothing.
+      aggregator.handleStreamDelta({ type: "stream-delta", ...delta("fallback answer", 1_600) });
+      aggregator.handleStreamRewind({
+        type: "stream-rewind",
+        ...rewind,
+        replay: true,
+        fromTimestamp: 1_300,
+        timestamp: 1_500,
+      });
+      expect(displayedRows(aggregator)).toEqual(["kept text", "bash", "fallback answer"]);
+    });
+
+    test("a tool call it took back no longer counts as running", () => {
+      const aggregator = createTestAggregator();
+      startTestStream(aggregator, { messageId: "msg-1" });
+      startToolCall(aggregator, {
+        toolCallId: "kept",
+        toolName: "bash",
+        args: {},
+        timestamp: 1_000,
+      });
+      endToolCall(aggregator, {
+        toolCallId: "kept",
+        toolName: "bash",
+        result: {},
+        timestamp: 1_050,
+      });
+      // A provider-run search the refused response left open: its result never comes.
+      startToolCall(aggregator, {
+        toolCallId: "open-search",
+        toolName: "web_search",
+        args: {},
+        timestamp: 1_100,
+      });
+
+      aggregator.handleStreamRewind({
+        type: "stream-rewind",
+        ...rewind,
+        fromTimestamp: 1_100,
+        timestamp: 1_500,
+      });
+
+      expect(aggregator.getActiveStreamTimingStats()?.toolExecutionMs).toBe(50);
+    });
+  });
+
   test("tool-call-execution-start stamps executionStartedAt onto the displayed tool row", () => {
     const aggregator = new StreamingMessageAggregator(TEST_CREATED_AT);
 

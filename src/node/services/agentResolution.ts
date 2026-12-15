@@ -120,8 +120,8 @@ export interface AgentResolutionResult {
    * #5253: the policy of every agent the user can switch this workspace to, the
    * active one included. Tool assembly advertises their union and refuses calls
    * the active policy denies, so a mode switch keeps the tools block, and with
-   * it the prompt cache, byte-identical. Sub-agents (their agent is fixed,
-   * except one plan-to-exec handoff) and hidden agents such as compaction get
+   * it the prompt cache, byte-identical. Sub-agents (their agent is fixed) and
+   * hidden agents such as compaction get
    * their own policy only. These policies carry only the caller's `require`
    * rules: its enable/disable rules stay on `effectiveToolPolicy`, so they
    * refuse calls instead of changing the tools block. Undefined only when no
