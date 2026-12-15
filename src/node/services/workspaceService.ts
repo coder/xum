@@ -13290,21 +13290,34 @@ export class WorkspaceService
   }
 
   /**
-   * Why deleting this workspace's checkout would delete another workspace's: a living
-   * task(kind: "workspace") target with isolation "none" lives in it. Removal and every archive
-   * that deletes the checkout refuse until that target is removed or archived, so no forced or
-   * cascading removal, and no startup cleanup, deletes a checkout a workspace still runs in.
+   * Why deleting this workspace's checkout would delete another workspace's: a
+   * task(kind: "workspace") target with isolation "none" lives in it. Removal refuses while any
+   * such target exists, archived or not, since the target would keep a creator link to a removed
+   * row and unarchive into a deleted checkout. An archive or worktree deletion keeps this row, and
+   * an archived target unarchives only after it (unavailableCheckoutLender), so those refuse only
+   * while a target lives. The checks sit at the sinks, so no forced or cascading removal, and no
+   * startup cleanup, gets past them.
    */
-  private lentCheckoutRefusal(workspaceId: string, action: string): string | undefined {
+  private lentCheckoutRefusal(
+    workspaceId: string,
+    deletion: "remove" | { deleteCheckout: string }
+  ): string | undefined {
     const borrowers = listCheckoutBorrowers(
       this.config.loadConfigOrDefault().projects,
       workspaceId
+    ).filter(
+      (row) => deletion === "remove" || !isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
     );
     if (borrowers.length === 0) return undefined;
     const names = borrowers
-      .map((row) => `"${row.title ?? row.name ?? "workspace"}" (${row.id ?? "no id"})`)
+      .map((row) => {
+        const archived = isWorkspaceArchived(row.archivedAt, row.unarchivedAt) ? ", archived" : "";
+        return `"${row.title ?? row.name ?? "workspace"}" (${row.id ?? "no id"}${archived})`;
+      })
       .join(", ");
-    return `Cannot ${action}: ${names} works in its checkout (isolation "none") and would lose it. Remove or archive that workspace first.`;
+    return deletion === "remove"
+      ? `Cannot remove this workspace: ${names} works in its checkout (isolation "none") and would lose it. Remove that workspace first; archiving it is not enough.`
+      : `Cannot ${deletion.deleteCheckout}: ${names} works in its checkout (isolation "none") and would lose it. Remove or archive that workspace first.`;
   }
 
   /** A removal's refusals that depend on the workspaces around it, after its pendingRemoval claim. */
@@ -13312,7 +13325,7 @@ export class WorkspaceService
     if (this.agentTaskIntegration?.hasDescendantAgentTasks(workspaceId) === true) {
       return DESCENDANT_WORKSPACE_REMOVE_ERROR;
     }
-    return this.lentCheckoutRefusal(workspaceId, "remove this workspace");
+    return this.lentCheckoutRefusal(workspaceId, "remove");
   }
 
   /** An archive that would delete what it must not: a lent checkout, or a forbidden Coder box. */
@@ -13332,10 +13345,9 @@ export class WorkspaceService
       (archiveDeletesManagedWorktree(archive.metadata, archive.worktreeArchiveBehavior) ||
         archive.remoteBoxBehavior === "delete");
     return deletesCheckout
-      ? this.lentCheckoutRefusal(
-          archive.workspaceId,
-          "archive this workspace and delete its checkout"
-        )
+      ? this.lentCheckoutRefusal(archive.workspaceId, {
+          deleteCheckout: "archive this workspace and delete its checkout",
+        })
       : undefined;
   }
 
@@ -13344,7 +13356,9 @@ export class WorkspaceService
     if (metadata.taskIsolation === "none") {
       return "Shared-checkout sub-agents do not own a managed worktree";
     }
-    return this.lentCheckoutRefusal(metadata.id, "delete this workspace's checkout");
+    return this.lentCheckoutRefusal(metadata.id, {
+      deleteCheckout: "delete this workspace's checkout",
+    });
   }
 
   async deleteWorktree(workspaceId: string): Promise<Result<void>> {

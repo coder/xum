@@ -60,12 +60,13 @@ function checkoutLenderId(workspace: Workspace): string | undefined {
 
 /**
  * The task(kind: "workspace") targets that work in this workspace's checkout (isolation "none"
- * without a parent), archived ones excluded. A target borrows from every workspace on its creator
- * chain up to the checkout's owner, never by path: workspaces on two SSH hosts can share a remote
- * path. A shared creator on that chain lends too, since removing it would cut the target's link to
- * the owner (deriveSharedTaskCheckouts could no longer follow the owner's renames). Sub-agents and
- * side chats are left out, since their parent's removal and archive cover them (the descendant
- * refusal and cascade, and the side-chat discard).
+ * without a parent), archived ones included: an archived target unarchives into that checkout. A
+ * target borrows from every workspace on its creator chain up to the checkout's owner, never by
+ * path: workspaces on two SSH hosts can share a remote path. A shared creator on that chain lends
+ * too, since removing it would cut the target's link to the owner (deriveSharedTaskCheckouts could
+ * no longer follow the owner's renames). Sub-agents and side chats are left out, since their
+ * parent's removal and archive cover them (the descendant refusal and cascade, and the side-chat
+ * discard).
  */
 export function listCheckoutBorrowers(
   projects: Map<string, ProjectConfig>,
@@ -77,8 +78,7 @@ export function listCheckoutBorrowers(
   );
   return workspaces.filter(
     (workspace) =>
-      isLivingSharedTarget(workspace) &&
-      checkoutLenderIds(workspace, workspacesById).has(workspaceId)
+      isSharedTarget(workspace) && checkoutLenderIds(workspace, workspacesById).has(workspaceId)
   );
 }
 
@@ -88,12 +88,6 @@ function isSharedTarget(workspace: Workspace): boolean {
     workspace.taskIsolation === "none" &&
     workspace.parentWorkspaceId == null &&
     workspace.sideChatParentWorkspaceId == null
-  );
-}
-
-function isLivingSharedTarget(workspace: Workspace): boolean {
-  return (
-    isSharedTarget(workspace) && !isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)
   );
 }
 
