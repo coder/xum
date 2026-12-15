@@ -6532,7 +6532,9 @@ export class WorkspaceService
        */
       skipInitHook?: boolean;
     }
-  ): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }>> {
+  ): Promise<
+    Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean; branchName?: string }>
+  > {
     const defaultConsent = options?.defaultUnrelatedConsent ?? "after-setup";
     const delegatedCreation = options?.delegatedCreation;
     const nameGeneration = options?.nameGeneration;
@@ -7096,6 +7098,9 @@ export class WorkspaceService
         metadata: this.enrichFrontendMetadata(completeMetadata),
         // Lets a caller that undoes this creation keep a branch it merely reused (#4819).
         createdBranch,
+        // The branch it checked out, which the directory name may only sanitize; a nameGeneration
+        // rename changes it later.
+        branchName: finalBranchName,
       });
     } catch (error) {
       initLogger.logComplete(-1);
