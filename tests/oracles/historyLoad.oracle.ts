@@ -4,15 +4,15 @@
  * they owe, an append comes back from every read as one new line, every new row gets a sequence no
  * row held, rotation moves each sealed row into the archive once, and no call waits on a lock its
  * caller holds or leaves a file handle open. It owns those reads, `appendToHistory`, sequence
- * allocation, the removals that move it (`deleteMessage`, `deleteMessages`,
- * `truncateAfterMessage`, `truncateHistory`) and sealed-history rotation in
- * `src/node/services/historyService.ts`, the provider
- * scanner in `historyScanner.ts`, `lineAppendBytes`' torn-tail newline in
- * `historyAppendProvenance.ts`, and the two boundary predicates in `compactionBoundary.ts`. Out of
- * scope, each for a later oracle (Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06,
- * HL-S A): the scanner's reset-evidence probes and plain-row fast path, the append receipts and
- * their certification, truncate-transaction recovery and context-reset fencing (the last three
- * are the HistoryServiceParts a test may replace), and the page, since and status reads.
+ * allocation, `appendToHistoryIfTailMatches`, the removals that move it (`deleteMessage`,
+ * `deleteMessages`, `truncateAfterMessage`, `truncateHistory`) and sealed-history rotation in
+ * `src/node/services/historyService.ts`, the provider scanner in `historyScanner.ts`,
+ * `lineAppendBytes`' torn-tail newline in `historyAppendProvenance.ts`, and the two boundary
+ * predicates in `compactionBoundary.ts`. Out of scope, each for a later oracle (Decision by Thomas
+ * Kosiewski (GitHub ThomasK33), 2026-12-06, HL-S A): the scanner's reset-evidence probes and
+ * plain-row fast path, the append receipts and their certification, truncate-transaction recovery
+ * and context-reset fencing (the last three are the HistoryServiceParts a test may replace), and
+ * the page, since and status reads.
  *
  * ```ts
  * getHistoryFromLatestBoundary(ws) // → the rows from the latest boundary on, archive first
@@ -64,10 +64,13 @@
  * chat.jsonl, after a newline that ends a torn last line ("one line"). A live service never issues
  * a sequence it issued before, even after an older build removed its newest rows without raising
  * the floor ("live counter"). No call acquires a lock its caller holds ("no lock re-entry"), and
- * every read and append closes every file handle it opens ("handles close"). A row reads back as
- * written, but for the documented normalizations: `cmuxMetadata` becomes `muxMetadata`,
- * `idleCompacted` becomes `compacted: "idle"`, and a tool payload nested deeper than the bound
- * becomes the rejection text.
+ * every read and append closes every file handle it opens ("handles close"). When one of a read's
+ * or an append's file system calls fails, the call returns Err or the result it returns when no
+ * call fails, and closes every handle it opened; a provider or window read whose chat.jsonl or
+ * archive is replaced or resized while it runs returns Err naming "History changed during provider
+ * read" and no rows ("fail closed"). A row reads back as written, but for the documented
+ * normalizations: `cmuxMetadata` becomes `muxMetadata`, `idleCompacted` becomes `compacted:
+ * "idle"`, and a tool payload nested deeper than the bound becomes the rejection text.
  *
  * The model is the plan's list of lines, each tagged by the grammar with what a reader must see
  * (row, boundary, reset floor, garbage floor or no row) and, for a row, the value it reads back
@@ -81,10 +84,13 @@
  * oversized file in its place); then appends (with and without an explicit sequence), appends on
  * a second live backend over the same files, and restarts. The rotation law adds crash-replay
  * copies of the archive's last lines before the seal, a repaired row that keeps the archive's
- * newest sequence in other bytes, and an archive whose last line has no newline; the sequences
- * law adds this build's removals (deleteMessages and truncateAfterMessage of chat.jsonl's newest
- * row, truncateHistory at 1.0); the live-counter law adds an older build that removes chat.jsonl's
- * newest row.
+ * newest sequence in other bytes, and an archive whose last line has no newline; the sequences law
+ * adds this build's removals (deleteMessages and truncateAfterMessage of chat.jsonl's newest row,
+ * truncateHistory at 1.0); the live-counter law adds an older build that removes chat.jsonl's
+ * newest row; the fail-closed law fails one call of a read or an append (a plain row, a boundary or
+ * appendToHistoryIfTailMatches on the newest row) with EIO, at a SessionFiles member or a method of
+ * a handle it opened but its close, or right after one of a provider or window read's handle reads
+ * renames a new chat.jsonl into place or appends a row to it.
  * Constructed histories put the rotated BOM boundary, every non-message JSON value, sequences at
  * 2^53 - 2, 2^53 and 1e300 in a row, the floor file and the input, a floor that leaves just the
  * room the appends need, one at Number.MAX_SAFE_INTEGER and one of exactly 2^53, each removal of
@@ -112,7 +118,8 @@
  * without raising the floor. No history calls deleteMessage, truncateAfterMessage of an archived
  * row or truncateHistory below 1.0, so the sequences law owns their own branches without judging
  * them. The driver runs one call at a time, so a call that acquires a held lock re-enters it. No
- * file is replaced while a read runs, no lock is contended and no file system call fails.
+ * lock is contended, and outside the fail-closed law no file is replaced while a read runs and no
+ * file system call fails.
  */
 
 import fc from "fast-check";
@@ -1273,7 +1280,11 @@ function heldLocks(locks: SessionLocks, reentered: string[]): SessionLocks {
   };
 }
 
-async function openRoot(plan: FilePlan): Promise<Root> {
+/** `wrap`, when given, is a layer under the counting one (the reclaim law's successor). */
+async function openRoot(
+  plan: FilePlan,
+  wrap?: (files: SessionFiles) => SessionFiles
+): Promise<Root> {
   const created = await createTestHistoryService();
   const dir = path.join(created.config.sessionsDir, WS);
   // A workspace with no history files has no session directory yet; the first append makes it.
@@ -1298,7 +1309,7 @@ async function openRoot(plan: FilePlan): Promise<Root> {
     await fs.symlink("floor-target.json", floorPath);
   } else if (plan.floor !== null) await fs.writeFile(floorPath, plan.floor);
   const reentered: string[] = [];
-  const counted = countedFiles(created.files);
+  const counted = countedFiles(wrap ? wrap(created.files) : created.files);
   const locks = heldLocks(buildSessionLocks(SessionLocksNode), reentered);
   const audits: Audits = { reentries: [], leaks: [] };
   let charged = 0;
@@ -1353,6 +1364,21 @@ async function observeReads(
   observe: (checkpoint: string, value: unknown) => void,
   reads: readonly Read[] = READS
 ): Promise<void> {
+  const calls = readCalls(root, service, plan);
+  for (const read of reads) {
+    const checkpoint = `${label}: ${read}`;
+    const outcome = await calls[read](checkpoint);
+    observe(checkpoint, outcome);
+    endIfHung(outcome);
+  }
+}
+
+/** Each read as a call that records its outcome, viewed as the model writes it. */
+function readCalls(
+  root: Root,
+  service: HistoryService,
+  plan: FilePlan & { ops?: readonly unknown[] }
+): Record<Read, (checkpoint: string) => Promise<Outcome<unknown>>> {
   // No read owes more rows than the files have lines plus the appends; a read that goes on past
   // that (a loop that never ends) is stopped there, so its trace stays small and still differs.
   const bound =
@@ -1365,7 +1391,7 @@ async function observeReads(
     });
     return result.success ? { success: true as const, data: seen } : result;
   };
-  const calls: Record<Read, (checkpoint: string) => Promise<Outcome<unknown>>> = {
+  return {
     provider: (checkpoint) =>
       attempt(
         root,
@@ -1404,12 +1430,6 @@ async function observeReads(
         (data) => data.map(fingerprint)
       ),
   };
-  for (const read of reads) {
-    const checkpoint = `${label}: ${read}`;
-    const outcome = await calls[read](checkpoint);
-    observe(checkpoint, outcome);
-    endIfHung(outcome);
-  }
 }
 
 const expectedFor = (expected: ExpectedReads, read: Read): unknown =>
@@ -4445,6 +4465,470 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "open handles"
             ? { ...observation, value: ["load: full: 1 left open"] }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "fail closed": a failing file call, or a file swapped under a provider read, never passes for
+// a different result.
+// ---------------------------------------------------------------------------------------------
+
+const DECISION_FAIL_CLOSED =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (P5, Option A and its swap limit): a read or append whose file system call fails returns Err or the result it returns when no call fails, and closes every handle it opened; a provider or window read whose chat.jsonl or archive is replaced or resized while it runs returns Err; a swap during a load's rotation, before the provider read opens its files, is a limit.";
+
+/** The calls the law faults: every read, and the appends (a plain row, a boundary, a tail-match append). */
+const FAULT_CALLS = [...READS, "append", "boundary append", "tail-match append"] as const;
+type FaultCall = (typeof FAULT_CALLS)[number];
+/** The reads that verify their files stay put (the only calls a swap applies to). */
+const SWAPPED_READS: readonly FaultCall[] = ["provider", "window", "tight window"];
+const FAULT_MODES = ["fail", "replace", "resize"] as const;
+type FaultMode = (typeof FAULT_MODES)[number];
+/** The call's file system call (fail) or file read (a swap) where the fault lands, at most. */
+const MAX_FAULT_AT = 40;
+
+interface FaultHistory extends FileHistory {
+  call: number;
+  mode: number;
+  at: number;
+}
+type FaultPlan = FilePlan & { call: FaultCall; mode: FaultMode; at: number };
+
+const faultHistory: fc.Arbitrary<FaultHistory> = fc.record({
+  ...fileFields,
+  call: fc.nat({ max: FAULT_CALLS.length - 1 }),
+  mode: fc.constantFrom(0, 0, 0, 1, 2),
+  at: fc.integer({ min: 1, max: MAX_FAULT_AT }),
+});
+
+function resolveFault(history: FaultHistory): FaultPlan {
+  const call = FAULT_CALLS[history.call];
+  const mode = FAULT_MODES[history.mode];
+  // Only the reads that verify their files have a swap to see; any other call is failed.
+  return {
+    ...resolveFile(history, 1),
+    call,
+    mode: SWAPPED_READS.includes(call) ? mode : "fail",
+    at: history.at,
+  };
+}
+
+/** Where the fault landed, at `fault`. */
+interface FaultRecord {
+  /** The call that failed (`promises.stat chat.jsonl`), or the swap; null when it never came. */
+  landed: string | null;
+}
+
+/** A file's name without the random id of a temporary file, so two runs name it alike. */
+const stableName = (file: string): string =>
+  path.basename(file).replace(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, "<id>");
+
+const EIO = (call: string): Error =>
+  Object.assign(new Error(`EIO: injected at ${call}`), { code: "EIO" });
+
+/**
+ * The faults of one call: in "fail" mode the `at`-th call of a SessionFiles member, or of a handle
+ * it opened (but its close), throws EIO; in a swap mode, right after the `at`-th read of a handle
+ * on chat.jsonl or the archive, chat.jsonl is replaced by rename (a new file of one row) or
+ * resized (a row appended).
+ */
+class FileFault {
+  private armed = false;
+  private count = 0;
+  private landed: string | null = null;
+  private dir = "";
+
+  constructor(
+    private readonly mode: FaultMode,
+    private readonly at: number
+  ) {}
+
+  arm(root: Root): void {
+    this.dir = root.dir;
+    this.armed = true;
+  }
+
+  settle(): FaultRecord {
+    this.armed = false;
+    return { landed: this.landed };
+  }
+
+  /** True when this call is the faulted one; it is the last the fault counts. */
+  private hits(): boolean {
+    if (!this.armed || this.landed !== null) return false;
+    return ++this.count === this.at;
+  }
+
+  private failing<A extends unknown[], R>(label: (args: A) => string, call: (...args: A) => R) {
+    return (...args: A): R => {
+      if (this.mode === "fail" && this.hits()) {
+        this.landed = label(args);
+        throw EIO(this.landed);
+      }
+      return call(...args);
+    };
+  }
+
+  private failingAsync<A extends unknown[], R>(
+    label: (args: A) => string,
+    call: (...args: A) => Promise<R>
+  ) {
+    return async (...args: A): Promise<R> => {
+      if (this.mode === "fail" && this.hits()) {
+        this.landed = label(args);
+        throw EIO(this.landed);
+      }
+      return call(...args);
+    };
+  }
+
+  private async swap(): Promise<void> {
+    const chatPath = path.join(this.dir, CHAT_FILE_NAME);
+    const row = JSON.stringify({
+      id: "swapped",
+      role: "user",
+      parts: [{ type: "text", text: "a row of another file" }],
+      metadata: {},
+    });
+    if (this.mode === "replace") {
+      await fs.writeFile(`${chatPath}.swap`, `${row}\n`);
+      await fs.rename(`${chatPath}.swap`, chatPath);
+    } else await fs.appendFile(chatPath, `\n${row}\n`);
+  }
+
+  private handle(handle: FileHandle, target: string): FileHandle {
+    const name = stableName(target);
+    const swapped = name === CHAT_FILE_NAME || name === CHAT_ARCHIVE_FILE_NAME;
+    const read = handle.read.bind(handle) as (...args: unknown[]) => Promise<unknown>;
+    (handle as { read: unknown }).read = async (...args: unknown[]) => {
+      if (this.mode === "fail" && this.hits()) {
+        this.landed = `handle.read ${name}`;
+        throw EIO(this.landed);
+      }
+      const result = await read(...args);
+      if (this.mode !== "fail" && swapped && this.hits()) {
+        this.landed = `${this.mode} after read ${this.count} of ${name}`;
+        await this.swap();
+      }
+      return result;
+    };
+    for (const method of ["stat", "sync", "writeFile", "write", "truncate"] as const) {
+      const call = (handle as unknown as Record<string, unknown>)[method];
+      if (typeof call !== "function") continue;
+      (handle as unknown as Record<string, unknown>)[method] = this.failingAsync(
+        () => `handle.${method} ${name}`,
+        (call as (...args: unknown[]) => Promise<unknown>).bind(handle)
+      );
+    }
+    return handle;
+  }
+
+  readonly wrap = (files: SessionFiles): SessionFiles => {
+    const target = (args: unknown[]) =>
+      typeof args[0] === "string" ? stableName(args[0]) : String(args[0]);
+    const promises = { ...files.promises } as Record<string, unknown>;
+    for (const [name, call] of Object.entries(files.promises)) {
+      if (typeof call !== "function") continue;
+      const bound = (call as (...args: unknown[]) => Promise<unknown>).bind(files.promises);
+      promises[name] =
+        name === "open"
+          ? this.failingAsync(
+              (args: unknown[]) => `promises.open ${target(args)}`,
+              async (...args: unknown[]) =>
+                this.handle((await bound(...args)) as FileHandle, String(args[0]))
+            )
+          : this.failingAsync((args: unknown[]) => `promises.${name} ${target(args)}`, bound);
+    }
+    const wrapped = { ...files, promises } as Record<string, unknown>;
+    for (const [name, call] of Object.entries(files)) {
+      if (name === "promises" || typeof call !== "function") continue;
+      const bound = (call as (...args: unknown[]) => unknown).bind(files);
+      wrapped[name] = name.endsWith("Sync")
+        ? this.failing((args: unknown[]) => `${name} ${target(args)}`, bound)
+        : this.failingAsync(
+            (args: unknown[]) => `${name} ${target(args)}`,
+            bound as (...args: unknown[]) => Promise<unknown>
+          );
+    }
+    return wrapped as unknown as SessionFiles;
+  };
+}
+type FileHandle = Awaited<ReturnType<SessionFiles["promises"]["open"]>>;
+
+/** The faulted call, recorded as the model writes its result. */
+async function runFaultCall(
+  root: Root,
+  service: HistoryService,
+  plan: FaultPlan,
+  checkpoint: string
+): Promise<Outcome<unknown>> {
+  if ((READS as readonly string[]).includes(plan.call))
+    return readCalls(root, service, plan)[plan.call as Read](checkpoint);
+  const form =
+    APPEND_FORMS[
+      appendNamed(plan.call === "boundary append" ? "compaction boundary" : "user text")
+    ];
+  const message = form.build("new").message as unknown as Parameters<
+    HistoryService["appendToHistory"]
+  >[1];
+  if (plan.call === "tail-match append") {
+    const tail = await newestId(root);
+    return attempt(
+      root,
+      checkpoint,
+      () => service.appendToHistoryIfTailMatches(WS, message, tail),
+      (data) => data
+    );
+  }
+  return attempt(
+    root,
+    checkpoint,
+    () => service.appendToHistory(WS, message),
+    () => null
+  );
+}
+
+/**
+ * The call on a root that no fault touches (`reference`), then on a root of the same files with
+ * the fault (`faulted`, `fault`, `open handles`). A swap applies to a service's second read, so no
+ * rotation at load runs in the swapped one.
+ */
+async function driveFault(
+  plan: FaultPlan,
+  observe: (checkpoint: string, value: unknown) => void
+): Promise<void> {
+  const warm = plan.mode !== "fail";
+  const reference = await openRoot(plan);
+  try {
+    if (warm) await reference.service.getHistoryFromLatestBoundary(WS);
+    const outcome = await runFaultCall(reference, reference.service, plan, "reference");
+    observe("reference", outcome);
+    endIfHung(outcome);
+  } finally {
+    await reference.cleanup();
+  }
+  const fault = new FileFault(plan.mode, plan.at);
+  const root = await openRoot(plan, fault.wrap);
+  try {
+    if (warm) await root.service.getHistoryFromLatestBoundary(WS);
+    root.audit("warm");
+    fault.arm(root);
+    const outcome = await runFaultCall(root, root.service, plan, "faulted");
+    observe("fault", fault.settle());
+    observe("faulted", outcome);
+    root.audit("faulted");
+    observe("open handles", root.audits.leaks);
+    endIfHung(outcome);
+  } finally {
+    await root.cleanup();
+  }
+}
+
+const isAppendCall = (call: FaultCall) => !(READS as readonly string[]).includes(call);
+
+function faultStates(plan: FaultPlan, trace: readonly Observation[]): string[] {
+  const record = observed(trace, "fault") as FaultRecord | undefined;
+  const outcome = observed(trace, "faulted") as Outcome<unknown> | undefined;
+  if (!record?.landed || !outcome) return ["fault never reached"];
+  if (plan.mode !== "fail")
+    return [`a ${plan.call === "provider" ? "provider" : "window"} read's file swapped`];
+  const kind =
+    plan.call === "tail-match append"
+      ? "tail-match append"
+      : isAppendCall(plan.call)
+        ? "append"
+        : "read";
+  return [`a failed ${kind} returned ${"ok" in outcome ? "its result" : "Err"}`];
+}
+
+const FAULT_STATES = [
+  "a failed read returned Err",
+  "a failed read returned its result",
+  "a failed append returned Err",
+  "a failed append returned its result",
+  "a failed tail-match append returned Err",
+  "a provider read's file swapped",
+  "a window read's file swapped",
+];
+const FAULT_MEASURED = ["fault never reached", "a failed tail-match append returned its result"];
+
+function checkFault(plan: FaultPlan, observations: readonly Observation[]): Verdict {
+  const record = observed(observations, "fault") as FaultRecord | undefined;
+  const outcome = observed(observations, "faulted") as Outcome<unknown> | undefined;
+  const reference = observed(observations, "reference") as Outcome<unknown> | undefined;
+  if (!record || !outcome || !reference)
+    return violation("faulted", "the driver recorded no faulted call", "fail closed");
+  if ("threw" in reference)
+    return violation("reference", `with no fault the call threw ${reference.threw}`, "fail closed");
+  if ("threw" in outcome)
+    return violation(
+      "faulted",
+      `with ${record.landed} the call threw ${outcome.threw}`,
+      "fail closed"
+    );
+  if ("hung" in outcome) return violation("faulted", outcome.hung, "fail closed");
+  const leaks = observed(observations, "open handles") as string[];
+  if (leaks.length > 0)
+    return violation(
+      "open handles",
+      `with ${record.landed} the call left ${leaks.join(", ")}`,
+      "fail closed"
+    );
+  if (record.landed === null) return pass;
+  if (plan.mode !== "fail") {
+    if ("err" in outcome && outcome.err.includes("History changed during provider read"))
+      return pass;
+    return violation(
+      "faulted",
+      `after a ${record.landed} the read returned ${"ok" in outcome ? "rows" : outcome.err}`,
+      "fail closed",
+      { actual: outcome, expected: 'Err "History changed during provider read"' }
+    );
+  }
+  if (!("ok" in outcome)) return pass;
+  return (
+    differs(
+      "faulted",
+      "fail closed",
+      outcome,
+      reference,
+      `with ${record.landed} failing, the call returned another result than without it`
+    ) ?? pass
+  );
+}
+
+/** Two rows in chat.jsonl and no archive; the fault lands as the history names it. */
+const faultAt = (
+  generated: FaultHistory,
+  call: FaultCall,
+  mode: FaultMode,
+  at: number
+): FaultHistory => ({
+  ...generated,
+  archive: [],
+  noChat: false,
+  chat: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT })],
+  tornEnd: false,
+  floor: floorNamed("absent"),
+  base: 0,
+  call: FAULT_CALLS.indexOf(call),
+  mode: FAULT_MODES.indexOf(mode),
+  at,
+});
+
+oracleProperty({
+  id: "history-load-fail-closed",
+  owns: [
+    "src/node/services/historyService.ts#HistoryService.getHistoryFromLatestBoundary",
+    "src/node/services/historyService.ts#HistoryService.getHistoryWindowFromLatestBoundary",
+    "src/node/services/historyService.ts#HistoryService.iterateFullHistory",
+    "src/node/services/historyService.ts#HistoryService.getLastMessages",
+    "src/node/services/historyService.ts#HistoryService.readLastMessagesFromFile",
+    "src/node/services/historyService.ts#HistoryService.openHistoryFile",
+    "src/node/services/historyService.ts#HistoryService.appendToHistory",
+    "src/node/services/historyService.ts#HistoryService.appendToHistoryIfTailMatches",
+    "src/node/services/historyScanner.ts#openHistorySnapshot",
+    "src/node/services/historyScanner.ts#withVerifiedHistorySnapshot",
+  ],
+  law: {
+    statement:
+      'For every read and append, and every file system call in it that fails, the call returns Err or the result it returns when no call fails, and closes every handle it opened. For every provider or window read whose chat.jsonl or archive is replaced or resized while it runs, the read returns Err naming "History changed during provider read" and no rows.',
+    authority: `${DECISION_FAIL_CLOSED} ${AGENTS} historyScanner.ts withVerifiedHistorySnapshot ("History changed during provider read"); historyService.providerOnePass.test.ts.`,
+    limits:
+      "iterateFullHistory and getLastMessages do not check that their files stay put; no file is replaced while they run. A swap comes after the read opened its files: during a load's rotation, before the provider read opens them, a swap returns the new file's rows, so the driver swaps only during a service's second read.",
+  },
+  histories: {
+    arbitrary: faultHistory,
+    runs: 10,
+    fixedSeeds: [1],
+    bases: 1,
+    states: FAULT_STATES,
+    measured: FAULT_MEASURED,
+    constructed: [
+      {
+        name: "a tail-match append whose stat of chat.jsonl fails",
+        enters: ["a failed tail-match append returned Err"],
+        build: (generated: FaultHistory) => faultAt(generated, "tail-match append", "fail", 20),
+      },
+      {
+        name: "a provider read whose rotation at load fails",
+        enters: ["a failed read returned its result"],
+        build: (generated: FaultHistory) => ({
+          ...faultAt(generated, "provider", "fail", 34),
+          chat: [line(MESSAGE), line(COMPACTION_BOUNDARY), line(MESSAGE, { role: ASSISTANT })],
+        }),
+      },
+      {
+        name: "a last-messages read whose chat.jsonl stat fails",
+        enters: ["a failed read returned Err"],
+        build: (generated: FaultHistory) => faultAt(generated, "last", "fail", 4),
+      },
+      {
+        name: "an append whose chat.jsonl write fails",
+        enters: ["a failed append returned Err"],
+        build: (generated: FaultHistory) => faultAt(generated, "append", "fail", 24),
+      },
+      {
+        name: "an append whose floor read fails under a full floor",
+        enters: ["a failed append returned Err"],
+        build: (generated: FaultHistory) => ({
+          ...faultAt(generated, "append", "fail", 19),
+          floor: floorNamed("2^53"),
+        }),
+      },
+      {
+        name: "an append whose receipt write fails",
+        enters: ["a failed append returned its result"],
+        build: (generated: FaultHistory) => faultAt(generated, "append", "fail", 7),
+      },
+      {
+        name: "chat.jsonl replaced during a provider read",
+        enters: ["a provider read's file swapped"],
+        build: (generated: FaultHistory) => faultAt(generated, "provider", "replace", 1),
+      },
+      {
+        name: "chat.jsonl resized during a window read",
+        enters: ["a window read's file swapped"],
+        build: (generated: FaultHistory) => faultAt(generated, "window", "resize", 1),
+      },
+    ],
+  },
+  resolve: resolveFault,
+  reached: (plan, trace) => faultStates(plan, trace),
+  model: () => null,
+  driver: (plan, observe) => driveFault(plan, observe),
+  check: (plan, observations) => checkFault(plan, observations),
+  calibrations: [
+    {
+      name: "a failed read returns fewer rows as Ok",
+      law: "fail closed",
+      history: { constructed: "a last-messages read whose chat.jsonl stat fails" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "faulted" ? { ...observation, value: { ok: [] } } : observation
+        ),
+    },
+    {
+      name: "a swapped provider read returns rows",
+      law: "fail closed",
+      history: { constructed: "chat.jsonl replaced during a provider read" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "faulted"
+            ? { ...observation, value: observed(trace, "reference") }
+            : observation
+        ),
+    },
+    {
+      name: "a failed append leaves a handle open",
+      law: "fail closed",
+      history: { constructed: "an append whose chat.jsonl write fails" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "open handles"
+            ? { ...observation, value: ["faulted: 1 left open"] }
             : observation
         ),
     },
