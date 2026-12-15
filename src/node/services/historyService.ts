@@ -2047,8 +2047,8 @@ export class HistoryService {
    * multi-byte UTF-8 safely at chunk boundaries.
    *
    * A visitor that returns false ends the read of this file. The visitor's false is the only stop
-   * signal: iterateFullHistoryUnlocked reads it to leave the other file unread, so no return value
-   * has to repeat it.
+   * signal: iterateHistoryPair reads it to leave the other file unread, so no return value has to
+   * repeat it.
    */
   private async iterateForward(
     file: string | PinnedHistoryFile | undefined,
