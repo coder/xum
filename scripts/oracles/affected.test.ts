@@ -266,10 +266,12 @@ const baseLock = bunLock(ORACLE_DEPS, ORACLE_PACKAGES);
 
 test("a package that lists vitest as a peer leaves the gap check's packages alone", () => {
   const deps = { "@anomaly/tear": "0.3.1", ...ORACLE_DEPS };
-  expect(gapCheckPackageChanges(packageJson(ORACLE_DEPS), packageJson(deps))).toEqual([]);
-  expect(gapCheckPackageChanges(baseLock, bunLock(deps, { ...TEAR, ...ORACLE_PACKAGES }))).toEqual(
-    []
-  );
+  expect(
+    gapCheckPackageChanges("package.json", packageJson(ORACLE_DEPS), packageJson(deps))
+  ).toEqual([]);
+  expect(
+    gapCheckPackageChanges("bun.lock", baseLock, bunLock(deps, { ...TEAR, ...ORACLE_PACKAGES }))
+  ).toEqual([]);
 });
 
 test("a new version or spec of vitest changes vitest", () => {
@@ -279,19 +281,27 @@ test("a new version or spec of vitest changes vitest", () => {
     "vitest/@vitest/expect": ["@vitest/expect@4.1.13", "", {}, "sha512-x"],
   };
   const spec = { ...ORACLE_DEPS, vitest: "^4.1.12" };
-  expect(gapCheckPackageChanges(baseLock, bunLock(ORACLE_DEPS, bumped))).toEqual(["vitest"]);
-  expect(gapCheckPackageChanges(packageJson(ORACLE_DEPS), packageJson(spec))).toEqual(["vitest"]);
-  expect(gapCheckPackageChanges(baseLock, bunLock(spec, ORACLE_PACKAGES))).toEqual(["vitest"]);
+  expect(gapCheckPackageChanges("bun.lock", baseLock, bunLock(ORACLE_DEPS, bumped))).toEqual([
+    "vitest",
+  ]);
+  expect(
+    gapCheckPackageChanges("package.json", packageJson(ORACLE_DEPS), packageJson(spec))
+  ).toEqual(["vitest"]);
+  expect(gapCheckPackageChanges("bun.lock", baseLock, bunLock(spec, ORACLE_PACKAGES))).toEqual([
+    "vitest",
+  ]);
   // What vitest runs moves with the copies nested under it and with a patch of it.
   const nested: Packages = {
     ...ORACLE_PACKAGES,
     "vitest/@vitest/expect": ["@vitest/expect@4.1.11", "", {}, "sha512-y"],
   };
-  expect(gapCheckPackageChanges(baseLock, bunLock(ORACLE_DEPS, nested))).toEqual(["vitest"]);
-  const patch = { "vitest@4.1.12": "patches/vitest@4.1.12.patch" };
-  expect(gapCheckPackageChanges(baseLock, bunLock(ORACLE_DEPS, ORACLE_PACKAGES, patch))).toEqual([
+  expect(gapCheckPackageChanges("bun.lock", baseLock, bunLock(ORACLE_DEPS, nested))).toEqual([
     "vitest",
   ]);
+  const patch = { "vitest@4.1.12": "patches/vitest@4.1.12.patch" };
+  expect(
+    gapCheckPackageChanges("bun.lock", baseLock, bunLock(ORACLE_DEPS, ORACLE_PACKAGES, patch))
+  ).toEqual(["vitest"]);
 });
 
 test("a change to @tanstack/oracles' own entry changes only @tanstack/oracles", () => {
@@ -305,9 +315,30 @@ test("a change to @tanstack/oracles' own entry changes only @tanstack/oracles", 
       "sha512-p",
     ],
   };
-  expect(gapCheckPackageChanges(baseLock, bunLock(ORACLE_DEPS, peers))).toEqual([
+  expect(gapCheckPackageChanges("bun.lock", baseLock, bunLock(ORACLE_DEPS, peers))).toEqual([
     "@tanstack/oracles",
   ]);
+});
+
+// A package file that does not parse stops the run (exit 2), naming the file and its copy.
+const vitestLine = baseLock.split("\n").find((line) => line.startsWith('    "vitest": ['))!;
+
+test("a bun.lock cut off at the base commit does not parse", () => {
+  const cut = baseLock.slice(0, baseLock.indexOf(vitestLine));
+  expect(() => gapCheckPackageChanges("bun.lock", cut, baseLock)).toThrow(
+    /^bun\.lock at the base commit does not parse/
+  );
+});
+
+test("a bun.lock with merge-conflict markers in the working tree does not parse", () => {
+  const theirs = vitestLine.replaceAll("4.1.12", "4.1.13");
+  const conflicted = baseLock.replace(
+    vitestLine,
+    ["<<<<<<< HEAD", vitestLine, "=======", theirs, ">>>>>>> main"].join("\n")
+  );
+  expect(() => gapCheckPackageChanges("bun.lock", baseLock, conflicted)).toThrow(
+    /^bun\.lock in the working tree does not parse/
+  );
 });
 
 test("runtime imports leave out type-only imports and re-exports", async () => {

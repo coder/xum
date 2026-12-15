@@ -217,11 +217,10 @@ export function makefileOracleParts(text) {
  * nested under it (`vitest/@vitest/expect`). An entry of another package that lists it
  * as a dependency or a peer belongs to that package.
  */
-function gapCheckEntries(text) {
+function gapCheckEntries(text, where) {
   const errors = [];
   const json = text === "" ? {} : parseJsonc(text, errors, { allowTrailingComma: true });
-  if (errors.length > 0)
-    throw new Error(`package.json or bun.lock does not parse (offset ${errors[0].offset})`);
+  if (errors.length > 0) throw new Error(`${where} does not parse (offset ${errors[0].offset})`);
   const entries = new Map(GAP_CHECK_PACKAGES.map((name) => [name, []]));
   // bun.lock repeats package.json's dependency maps under each workspace.
   for (const scope of [json, ...Object.values(json.workspaces ?? {})])
@@ -235,10 +234,10 @@ function gapCheckEntries(text) {
   return entries;
 }
 
-/** The gap-check packages whose own entries differ between two versions of package.json or bun.lock. */
-export function gapCheckPackageChanges(before, now) {
-  const was = gapCheckEntries(before);
-  const is = gapCheckEntries(now);
+/** The gap-check packages whose own entries in `file` differ between the base commit and the working tree. */
+export function gapCheckPackageChanges(file, before, now) {
+  const was = gapCheckEntries(before, `${file} at the base commit`);
+  const is = gapCheckEntries(now, `${file} in the working tree`);
   return GAP_CHECK_PACKAGES.filter(
     (name) => JSON.stringify(was.get(name)) !== JSON.stringify(is.get(name))
   );
@@ -279,6 +278,7 @@ function globalReasons(commit, changedFiles) {
   for (const file of ["package.json", "bun.lock"]) {
     if (!changed.has(file)) continue;
     const touched = gapCheckPackageChanges(
+      file,
       git(["show", `${commit}:${file}`], { allowFail: true }) ?? "",
       fs.readFileSync(path.join(ROOT, file), "utf8")
     );
