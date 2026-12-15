@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import * as path from "node:path";
@@ -11,9 +11,10 @@ import {
 import { Err, Ok } from "@/common/types/result";
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import { createWorktreeArchiveHook } from "@/node/runtime/worktreeLifecycleHooks";
-import type { TaskService } from "@/node/services/taskService";
+import { HistoryService } from "@/node/services/historyService";
 import {
   createTaskServiceStack,
+  createTestConfig,
   createTestProject,
   findWorkspaceInConfig,
   saveWorkspaces,
@@ -27,6 +28,7 @@ import {
   createMockAIService,
   createWorkspaceServiceForTest,
 } from "@/node/services/workspaceService.testHarness";
+import { workspaceUseLeasesFor } from "@/node/services/workspaceUseLeases";
 
 /**
  * A task(kind: "workspace") target with isolation "none" lives in its owner's checkout. Removing
@@ -40,11 +42,37 @@ const LENDER_ID = "lender";
 const ROOT_ID = "root";
 const CHILD_ID = "child";
 
+/** One backend on a config: its WorkspaceService, the TaskService cascades, the archive hook. */
+function createBackend(config: Config, historyService: HistoryService): WorkspaceService {
+  const aiService = createMockAIService({
+    getWorkspaceMetadata: mock(async (workspaceId: string) => {
+      const metadata = await config.getWorkspaceMetadataById(workspaceId);
+      return metadata ? Ok(metadata) : Err(`Workspace metadata not found for ${workspaceId}`);
+    }),
+  });
+  const workspaceService = createWorkspaceServiceForTest({ config, historyService, aiService });
+  const { taskService } = createTaskServiceStack(config, {
+    historyService,
+    workspaceService: workspaceService as unknown as WorkspaceHost,
+  });
+  workspaceService.setAgentTaskIntegration(
+    taskService as unknown as Parameters<WorkspaceService["setAgentTaskIntegration"]>[0]
+  );
+  const hooks = new WorkspaceLifecycleHooks();
+  hooks.registerAfterArchive(
+    createWorktreeArchiveHook({
+      getWorktreeArchiveBehavior: () =>
+        config.loadConfigOrDefault().worktreeArchiveBehavior ?? DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR,
+    })
+  );
+  workspaceService.setWorkspaceLifecycleHooks(hooks);
+  return workspaceService;
+}
+
 describe("the owner of a living shared workspace", () => {
   let cleanupFixture: () => Promise<void>;
   let config: Config;
   let workspaceService: WorkspaceService;
-  let taskService: TaskService;
   const checkouts = new Map<string, string>();
 
   beforeEach(async () => {
@@ -83,32 +111,7 @@ describe("the owner of a living shared workspace", () => {
       ],
       testTaskSettings()
     );
-    const aiService = createMockAIService({
-      getWorkspaceMetadata: mock(async (workspaceId: string) => {
-        const metadata = await config.getWorkspaceMetadataById(workspaceId);
-        return metadata ? Ok(metadata) : Err(`Workspace metadata not found for ${workspaceId}`);
-      }),
-    });
-    workspaceService = createWorkspaceServiceForTest({
-      config,
-      historyService: fixture.historyService,
-      aiService,
-    });
-    ({ taskService } = createTaskServiceStack(config, {
-      historyService: fixture.historyService,
-      workspaceService: workspaceService as unknown as WorkspaceHost,
-    }));
-    workspaceService.setAgentTaskIntegration(
-      taskService as unknown as Parameters<WorkspaceService["setAgentTaskIntegration"]>[0]
-    );
-    const hooks = new WorkspaceLifecycleHooks();
-    hooks.registerAfterArchive(
-      createWorktreeArchiveHook({
-        getWorktreeArchiveBehavior: () =>
-          config.loadConfigOrDefault().worktreeArchiveBehavior ?? DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR,
-      })
-    );
-    workspaceService.setWorkspaceLifecycleHooks(hooks);
+    workspaceService = createBackend(config, fixture.historyService);
   });
 
   afterEach(async () => {
@@ -256,6 +259,34 @@ describe("the owner of a living shared workspace", () => {
     expect(unarchived.success ? "" : unarchived.error).toContain(LENDER_ID);
     const borrower = findWorkspaceInConfig(config, borrowerId);
     expect(isWorkspaceArchived(borrower?.archivedAt, borrower?.unarchivedAt)).toBe(true);
+  });
+
+  test("an unarchive that another backend's delete archive of the owner overtakes before its lease stays archived", async () => {
+    await setArchiveBehavior("delete");
+    const borrowerId = await lendCheckout(LENDER_ID);
+    expect((await workspaceService.archive(borrowerId)).success).toBe(true);
+    const otherConfig = await createTestConfig(config.rootDir);
+    const otherBackend = createBackend(otherConfig, new HistoryService(otherConfig));
+    // The other backend archives the owner after this unarchive checked it and before its lease.
+    const leases = workspaceUseLeasesFor(config);
+    const hold = leases.hold.bind(leases);
+    let otherArchive: Awaited<ReturnType<WorkspaceService["archive"]>> | undefined;
+    spyOn(leases, "hold").mockImplementation(async (workspaceId, kind) => {
+      if (workspaceId === borrowerId && kind === "unarchive" && otherArchive == null) {
+        otherArchive = await otherBackend.archive(LENDER_ID);
+      }
+      return hold(workspaceId, kind);
+    });
+
+    const unarchived = await workspaceService.unarchive(borrowerId);
+
+    expect(otherArchive?.success).toBe(true);
+    expect(existsSync(checkouts.get(LENDER_ID) ?? "")).toBe(false);
+    expect(unarchived.success).toBe(false);
+    expect(unarchived.success ? "" : unarchived.error).toContain(LENDER_ID);
+    const borrower = findWorkspaceInConfig(config, borrowerId);
+    expect(isWorkspaceArchived(borrower?.archivedAt, borrower?.unarchivedAt)).toBe(true);
+    expect(leases.heldCount(borrowerId)).toBe(0);
   });
 
   test("once the shared workspace is removed, its owner and checkout can be removed", async () => {
