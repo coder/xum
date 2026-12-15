@@ -32,11 +32,9 @@ export function getCreatorWorkspaceId(
 function placeInCreatorTree(
   workspaces: readonly FrontendWorkspaceMetadata[]
 ): Map<string, string | undefined> {
-  // First row wins for a repeated id, as in the tree.
-  const byId = new Map<string, FrontendWorkspaceMetadata>();
-  for (const workspace of workspaces) {
-    if (!byId.has(workspace.id)) byId.set(workspace.id, workspace);
-  }
+  // A repeated id in config (#4550) lists one metadata object twice (buildSortedWorkspacesByProject
+  // looks each row's metadata up by id), so either entry names the same creator.
+  const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
   // The listed rows' creator tree, the one that depth, the archive cascade and cost rollup read.
   const listedCreatorIds = buildCreatorTree(workspaces).creatorById;
   const creatorById = new Map<string, string | undefined>();
