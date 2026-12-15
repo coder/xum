@@ -530,6 +530,27 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     expect(sentPrompts()).toEqual(["Outer"]);
   });
 
+  test("an owner whose own turn holds a slot takes a free slot that a waiting call is in line for", async () => {
+    const { config, parentId, startTurn, sentPrompts, settle } = await setUp(2);
+    const outer = await startTurn("Outer");
+    if (!outer.success) throw new Error(outer.error);
+    await setForeignTaskStatus(config, parentId, "running");
+    const stopWaiting = new AbortController();
+    const waiter = track(startTurn("Waiter", { abortSignal: stopWaiting.signal }));
+    await settle();
+    // The foreign sub-agent frees a slot, which signals nothing, so the waiting call still waits.
+    // Refusing the owner, which cannot wait, would fail a call while a slot is free.
+    await setForeignTaskStatus(config, parentId, "reported");
+
+    const inner = await startTurn("Inner", { ownerWorkspaceId: outer.data.workspaceId });
+
+    expect(inner).toMatchObject({ success: true, data: { status: "running" } });
+    expect(sentPrompts()).toEqual(["Outer", "Inner"]);
+    expect(waiter.returned).toBe(false);
+    stopWaiting.abort();
+    expect(await waiter.promise).toMatchObject({ success: false });
+  });
+
   test("a sub-agent that holds a slot is refused over the limit instead of waiting", async () => {
     const { config, parentId, startTurn, createdTitles } = await setUp(1);
     await config.editConfig((cfg) => {
