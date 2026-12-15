@@ -153,6 +153,7 @@ import {
 import { isSSHRuntime, isWorktreeRuntime } from "@/common/types/runtime";
 import {
   TaskHandleStore,
+  WORKSPACE_TURN_DEFAULT_ERROR,
   WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN,
   WORKSPACE_TURN_TASK_ID_PREFIX,
   WORKSPACE_TURN_WAIT_TIMEOUT_ERROR,
@@ -577,6 +578,11 @@ export interface WorkspaceTurnWaitResult {
   lateAfter?: string;
 }
 
+/** How a turn's settlement resolves the callers waiting for it (waitForWorkspaceTurn). */
+type WorkspaceTurnWaiterSettlement =
+  | { status: "completed"; result: WorkspaceTurnWaitResult }
+  | { status: "error"; error: Error };
+
 type WorkspaceTurnMuxMetadata = Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
 
 /** How a target's stream end settles its delegated turn (see finalizeWorkspaceTurnFromStreamEnd). */
@@ -921,6 +927,30 @@ type QueueCutSupersedeEvidence =
   | { kind: "other_input" }
   | { kind: "preserved"; error: string }
   | null;
+
+/**
+ * A completed turn settled as failed: no worker could check its output (`message` says why). Like
+ * any failed turn it stays self-heal eligible: while its target's history is there, a read that
+ * repairs it from that history checks the output again (persistRepairedSettledWorkspaceTurn).
+ */
+function failTurnWithUncheckedOutput(record: WorkspaceTurnTaskHandleRecord, message: string): void {
+  record.status = "error";
+  record.error = message;
+  delete record.reportMarkdown;
+}
+
+/**
+ * The waiters' settlement of `record`: a completed one that recordCompletedTurnResults failed
+ * rejects them with its error, as a turn that settled failed does.
+ */
+function waiterSettlementForRecord(
+  record: WorkspaceTurnTaskHandleRecord,
+  settlement: WorkspaceTurnWaiterSettlement
+): WorkspaceTurnWaiterSettlement {
+  return settlement.status === "completed" && record.status === "error"
+    ? { status: "error", error: new Error(record.error ?? WORKSPACE_TURN_DEFAULT_ERROR) }
+    : settlement;
+}
 
 /**
  * Settled workspace-turn records eligible for self-heal correction (resettle from a
@@ -3635,11 +3665,17 @@ export class WorkspaceTurnManager {
   /**
    * What a completed turn hands back besides its report, recorded before its terminal record is
    * written, so a reader that sees the turn completed also sees them: its structured output, when
-   * its target owes one, and its target's running patch (startOwnerPatchGeneration).
+   * its target owes one, and its target's running patch (startOwnerPatchGeneration). A turn whose
+   * output no schema-check worker could check fails instead, with the worker's cause (#8698): it
+   * did not complete with no output, so a workflow step on it fails rather than retries.
    */
   private async recordCompletedTurnResults(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
     if (record.status !== "completed") return;
-    await this.taskHost.recordWorkspaceTurnStructuredOutput(record);
+    const output = await this.taskHost.recordWorkspaceTurnStructuredOutput(record);
+    if (output.kind === "unchecked") {
+      failTurnWithUncheckedOutput(record, output.message);
+      return;
+    }
     await this.startOwnerPatchGeneration(record);
   }
 
@@ -3877,8 +3913,10 @@ export class WorkspaceTurnManager {
           // in memory, so for it this marker is what keeps startup recovery quiet.
           nextRecord.terminalAttentionNotifiedAt ??= getIsoNow();
         }
-        await this.markDirectParentDeliveryOwed(nextRecord, current, resettleStaleTerminal);
+        // First: a completed turn whose output no worker could check settles as an error, and the
+        // direct-parent mark and patch below must see that status.
         await this.recordCompletedTurnResults(nextRecord);
+        await this.markDirectParentDeliveryOwed(nextRecord, current, resettleStaleTerminal);
         await using _publishing = this.deferTurnOwnerLockRelease(nextRecord.handleId);
         await this.taskHandleStore.upsertWorkspaceTurn(nextRecord);
         await this.updateAgentTaskExecutionState(
@@ -3896,7 +3934,7 @@ export class WorkspaceTurnManager {
         await params.releaseRecoveryLock?.();
         const foregroundWaiterWorkspaceIds = this.settleWorkspaceTurnWaiters(
           params.record.handleId,
-          params.waiterSettlement
+          waiterSettlementForRecord(nextRecord, params.waiterSettlement)
         );
         const ownerHadForegroundWaiter = foregroundWaiterWorkspaceIds.has(
           params.record.ownerWorkspaceId
@@ -4424,6 +4462,8 @@ export class WorkspaceTurnManager {
           options.consumingWorkspaceId
         );
       }
+      // First, as in settleWorkspaceTurn: the patch refresh below must see a failed check's error.
+      await this.recordCompletedTurnResults(recovered);
       if (this.owesDirectParentDelivery(recovered)) {
         await this.deletePersistentChildWorkspaceTurnAttention(current);
         recovered.directParentResultDeliveryRequiredAt = getIsoNow();
@@ -4449,7 +4489,6 @@ export class WorkspaceTurnManager {
           refreshForContinuation: true,
         });
       }
-      await this.recordCompletedTurnResults(recovered);
       log.debug("Workspace turn repaired from self-healed child history", {
         handleId: record.handleId,
         workspaceId: record.workspaceId,

@@ -57,6 +57,7 @@ import {
   type WorkspaceHost,
   type WorkspaceLifecycleResult,
   type WorkspaceTurnHost,
+  type WorkspaceTurnStructuredOutputCapture,
 } from "@/node/services/taskWorkspaceSeam";
 export type { TaskKind } from "@/node/services/taskWorkspaceSeam";
 export {
@@ -446,6 +447,8 @@ import {
   getTaskCompletionInstruction,
   resolveTaskOutputSchema,
 } from "@/node/services/taskStructuredOutput";
+
+const NO_WORKSPACE_TURN_OUTPUT: WorkspaceTurnStructuredOutputCapture = { kind: "none" };
 
 /**
  * Whether a task's agent_report input is its structured output: it has a schema in the subset. A
@@ -24530,40 +24533,47 @@ export class TaskService implements AgentTaskIntegration {
    * handle ID, with no attempt ID, so no attempt reader settles an attempt from it. A missing or
    * failing one stores nothing, and the workflow runner's own check refuses the step's result.
    */
-  async recordWorkspaceTurnStructuredOutput(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+  async recordWorkspaceTurnStructuredOutput(
+    record: WorkspaceTurnTaskHandleRecord
+  ): Promise<WorkspaceTurnStructuredOutputCapture> {
     try {
       const cfg = this.config.loadConfigOrDefault();
       const target = findWorkspaceEntry(cfg, record.workspaceId);
-      if (target == null) return;
+      if (target == null) return NO_WORKSPACE_TURN_OUTPUT;
       const schema = resolveTaskOutputSchema(target.workspace);
-      if (schema === undefined) return;
+      if (schema === undefined) return NO_WORKSPACE_TURN_OUTPUT;
       const report = await this.findWorkspaceTurnAgentReport(record, schema);
-      if (report?.structuredOutput === undefined) return;
-      const { reportArgs, validationMessage } = await checkReportStructuredOutput(
+      if (report?.structuredOutput === undefined) return NO_WORKSPACE_TURN_OUTPUT;
+      const checked = await checkReportStructuredOutput(
         target.workspace,
         report,
         false,
         jsonSchemaChecker()
       );
-      if (validationMessage != null) {
+      if (checked.validationMessage != null) {
         log.warn("Workspace turn structured output failed its schema", {
           handleId: record.handleId,
           workspaceId: record.workspaceId,
-          message: validationMessage,
+          message: checked.validationMessage,
         });
-        return;
+        // A check that never ran is no verdict: the turn fails with its cause (#8698).
+        return checked.unchecked
+          ? { kind: "unchecked", message: checked.validationMessage }
+          : NO_WORKSPACE_TURN_OUTPUT;
       }
       await this.upsertWorkspaceTurnReportEntry(
         record,
         target.workspace,
-        reportArgs.structuredOutput,
+        checked.reportArgs.structuredOutput,
         cfg
       );
+      return { kind: "recorded" };
     } catch (error: unknown) {
       log.error("Failed to record a workspace turn's structured output", {
         handleId: record.handleId,
         error: getErrorMessage(error),
       });
+      return NO_WORKSPACE_TURN_OUTPUT;
     }
   }
 

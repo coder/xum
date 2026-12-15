@@ -162,7 +162,7 @@ function createWorkspaceTurnManagerHost(
     markTaskForegroundRelevant: () => undefined,
     maybeStartPatchGenerationForReportedTask: () => Promise.resolve(),
     waitForPatchGeneration: () => Promise.resolve(),
-    recordWorkspaceTurnStructuredOutput: () => Promise.resolve(),
+    recordWorkspaceTurnStructuredOutput: () => Promise.resolve({ kind: "none" as const }),
     registerBackgroundableForegroundWaiter: (workspaceId, waiter) => {
       const waiters = foregroundWaiters.get(workspaceId) ?? new Set();
       waiters.add(waiter);
