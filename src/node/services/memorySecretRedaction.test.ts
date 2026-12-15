@@ -450,6 +450,26 @@ describe("redactSecretLike", () => {
     });
   });
 
+  // A key's value that punctuation starts and a double-quoted run continues (`password=_"<value>"`)
+  // is one shell word. In a JSON-escaped note the run's quotes are escaped ones, and the value
+  // stopped at the first of them, so the run stayed readable.
+  describe("an escaped double-quoted run glued behind a key's punctuation", () => {
+    const SECRET = "SYNTHETICxSECRETx0123456789";
+    const asToolResult = (note: string): string => JSON.stringify({ output: note });
+    it.each([
+      `password=_"${SECRET}"`,
+      `api_key=:"${SECRET}"`,
+      `api_key: _"${SECRET}"`,
+      `auth_token=_"${SECRET}" and more`,
+    ])("redacts %s escaped once and twice as it redacts it raw", (note) => {
+      expect(redactSecretLike(asToolResult(note))).toBe(asToolResult(redactSecretLike(note)));
+      expect(redactSecretLike(asToolResult(asToolResult(note)))).toBe(
+        asToolResult(asToolResult(redactSecretLike(note)))
+      );
+      expect(runsShown(redactSecretLike(asToolResult(asToolResult(note))), SECRET)).toEqual([]);
+    });
+  });
+
   // A cookie header's value runs to the end of its line. U+2028 and U+2029 end a line as `\n` does
   // (#8684): read on over one, the value took the name of the next line's key or header, and that
   // line's value stayed readable.

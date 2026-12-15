@@ -251,13 +251,10 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `{"password": ", ${s}"}`,
   },
   // A shell word that markup starts and a quoted run continues (`_"<value>"` is `_<value>`) is a
-  // value. JSON.stringify leaves single quotes alone; double quotes it escapes.
+  // value. JSON.stringify leaves single quotes alone and escapes double quotes, so in a JSON-escaped
+  // note the run behind the markup is an escaped quoted segment (`_\\"<value>\\"`).
   { name: "shell value glued behind markup", render: (s) => `password=_'${s}'` },
-  {
-    name: "shell value glued behind markup in double quotes",
-    render: (s) => `password=_"${s}"`,
-    escaped: (s) => `password=_'${s}'`,
-  },
+  { name: "shell value glued behind markup in double quotes", render: (s) => `password=_"${s}"` },
   // A JSON key whose text ends in a separator (`"password="`) has its value after its own `:`.
   { name: "json key that ends in a separator", render: (s) => `{"password=": "${s}"}` },
   // A key that ends its line takes the next line's first word as its value (memorySecretRedaction.ts,
@@ -1305,6 +1302,17 @@ oracleProperty({
           ]),
           layers,
         }),
+      })),
+      // A quoted run glued behind markup, in single and double quotes: escaped, the double quotes
+      // are escaped ones, which no glued run of the raw key pattern reads.
+      ...[1, 2].map((layers) => ({
+        name: `shell values glued behind markup in a note escaped ${layers} times`,
+        enters: ["JSON-escaped note"],
+        build: (): NoteHistory =>
+          linesOfShapes(
+            ["shell value glued behind markup", "shell value glued behind markup in double quotes"],
+            layers
+          ),
       })),
       // The escape of the line break between them must not glue the second key to the first value.
       {
