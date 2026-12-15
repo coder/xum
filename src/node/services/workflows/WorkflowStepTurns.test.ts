@@ -31,6 +31,11 @@ import { createWorkspaceTurnManagerHarness } from "@/node/services/workspaceTurn
 import { createRuntime } from "@/node/runtime/runtimeFactory";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import { WorkflowTaskServiceAdapter } from "./WorkflowTaskServiceAdapter";
+import { WorkflowRunner } from "./WorkflowRunner";
+import { WorkflowRunStore } from "./WorkflowRunStore";
+import { QuickJSRuntimeFactory } from "@/node/services/ptc/quickjsRuntime";
+import { DisposableTempDir } from "@/node/services/tempDir";
+import { getErrorMessage } from "@/common/utils/errors";
 import {
   createWorkflowStepTurnHost,
   replacementHandleId,
@@ -529,16 +534,43 @@ describe("workflow steps on a real turn manager", () => {
     await fsPromises.rm(rootDir, { recursive: true, force: true });
   });
 
-  async function setUp() {
+  async function setUp(options: { sendMessage?: WorkspaceHost["sendMessage"] } = {}) {
     const config = await createTestConfig(rootDir);
     const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
     const createTarget = makeWorkspaceTurnCreateMock(config, projectPath);
     const create = mock(async (...args: Parameters<WorkspaceHost["create"]>) => {
       return await createTarget(...args);
     });
+    // Removing a workspace disposes its session, and disposal joins the session's send in flight
+    // (#5029): a removal from inside that send's own callbacks never returns.
+    const sendsInFlight = new Map<string, Promise<unknown>>();
+    const send = options.sendMessage;
+    const sendMessage =
+      send != null
+        ? mock((...args: Parameters<WorkspaceHost["sendMessage"]>) => {
+            const sent = send(...args);
+            sendsInFlight.set(args[0], sent);
+            return sent.finally(() => sendsInFlight.delete(args[0]));
+          })
+        : undefined;
+    const remove = mock(
+      async (
+        workspaceId: string,
+        _force?: boolean,
+        removeOptions?: { beforeRemove?: () => Promise<boolean> }
+      ) => {
+        await sendsInFlight.get(workspaceId);
+        await removeOptions?.beforeRemove?.();
+        return Ok(undefined);
+      }
+    );
     const { taskService: manager, taskHost } = createWorkspaceTurnManagerHarness(config, {
       aiService: createAIServiceMocks(config).aiService,
-      workspaceService: createWorkspaceServiceMocks({ create }).workspaceService,
+      workspaceService: createWorkspaceServiceMocks({
+        create,
+        remove,
+        ...(sendMessage != null ? { sendMessage } : {}),
+      }).workspaceService,
     });
     const host = createWorkflowStepTurnHost({
       turns: manager,
@@ -559,6 +591,69 @@ describe("workflow steps on a real turn manager", () => {
     };
     return { config, parentId, projectPath, manager, taskHost, create, adapterFor, taskServices };
   }
+
+  // A step's turn can end before its step's wait is attached, or while it waits: its send is
+  // refused, or accepted and then fails before its stream starts (live run case3, an agent the
+  // stream refused). The run must hear it either way: the step fails with the send's error and
+  // the journal records the failure, as a sub-agent step's failed launch does.
+  const SEND_ERROR = "Agent 'explore' is not selectable for explicit agent requests.";
+  const sendError = { type: "unknown" as const, raw: SEND_ERROR };
+  test.each<{ label: string; sendMessage: WorkspaceHost["sendMessage"] }>([
+    { label: "is refused", sendMessage: () => Promise.resolve(Err(sendError)) },
+    {
+      label: "fails after acceptance, before the send returns",
+      sendMessage: async (_workspaceId, _message, _options, internal) => {
+        await internal?.onAccepted?.();
+        await internal?.onAcceptedPreStreamFailure?.(sendError);
+        return Ok(undefined);
+      },
+    },
+    {
+      label: "is canceled from inside it",
+      sendMessage: async (_workspaceId, _message, _options, internal) => {
+        await internal?.onCanceled?.(SEND_ERROR);
+        return Err(sendError);
+      },
+    },
+    {
+      label: "fails after acceptance, once its stream starts in the background",
+      sendMessage: async (_workspaceId, _message, _options, internal) => {
+        await internal?.onAccepted?.();
+        setTimeout(() => void internal?.onAcceptedPreStreamFailure?.(sendError), 20);
+        return Ok(undefined);
+      },
+    },
+  ])("a run whose step's send $label fails the step", async ({ sendMessage }) => {
+    const { parentId, adapterFor } = await setUp({ sendMessage });
+    using tmp = new DisposableTempDir("workflow-step-turn-send-failure");
+    const store = new WorkflowRunStore({ sessionDir: tmp.path, staleLeaseMs: 100 });
+    await store.createRun({
+      id: RUN_ID,
+      workspaceId: parentId,
+      workflow: { name: "one", description: "One step", scope: "built-in", executable: true },
+      source: `export default function workflow({ agent }) {
+  return { reportMarkdown: agent("Explore", { id: "step", agentId: "explore" }) };
+}
+`,
+      args: {},
+      agentOutputSchemaRequired: false,
+      now: "2026-12-15T00:00:00.000Z",
+    });
+    const runner = new WorkflowRunner({
+      runStore: store,
+      runtimeFactory: new QuickJSRuntimeFactory(),
+      taskAdapter: adapterFor(),
+      runnerId: "runner-a",
+    });
+
+    const ended = await runner.run(RUN_ID).then(
+      () => "resolved",
+      (error: unknown) => getErrorMessage(error)
+    );
+    expect(ended).toContain(SEND_ERROR);
+    const steps = (await store.getRun(RUN_ID)).steps;
+    expect(steps.map((step) => [step.stepId, step.status])).toEqual([["step", "failed"]]);
+  });
 
   test("two runners that replace one turn make one replacement turn", async () => {
     const { config, parentId, create, adapterFor } = await setUp();
