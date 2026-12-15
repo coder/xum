@@ -106,7 +106,8 @@
  * a file it made before the reclaim, and an append or removal reclaimed before it changed
  * chat.jsonl or the archive returns Err ("reclaimed lock"). The successor marks the holder dead, as
  * a lock is lost in-process, takes the lock after one of the call's file system calls returns, and
- * appends a row to chat.jsonl.
+ * appends a row to chat.jsonl. The last append runs as appendToHistory, or as appendManyToHistory
+ * of one row, which replaces chat.jsonl whole (appendChat's atomic branch).
  *
  * Limits: reset floors come only from the two shapes above, so no other line holds reset evidence
  * and no reset row is over the line limit. An oversized message right after a garbage floor stays
@@ -2510,9 +2511,10 @@ interface Drive {
   /**
    * A successor reclaims the history write lock during the last op (LockReclaim), recorded at
    * `op <i>: reclaim`; a last op that restarts runs the new service's first provider read, which
-   * rotates at load, at `op <i>: load`.
+   * rotates at load, at `op <i>: load`. With `batch`, a last op that appends on this backend runs
+   * as appendManyToHistory of its one row, which takes appendChat's atomic branch.
    */
-  reclaim?: { at: number };
+  reclaim?: { at: number; batch: boolean };
 }
 
 /** Each op at `op <i>`, and what `drive` asks for at `load` and after each op. */
@@ -2579,10 +2581,14 @@ async function driveOps(
           root,
           checkpoint,
           () =>
-            (op.second ? (second ??= root.restart()) : service).appendToHistory(
-              WS,
-              message as unknown as Parameters<HistoryService["appendToHistory"]>[1]
-            ),
+            reclaimed && drive.reclaim?.batch
+              ? service.appendManyToHistory(WS, [
+                  message as unknown as Parameters<HistoryService["appendToHistory"]>[1],
+                ])
+              : (op.second ? (second ??= root.restart()) : service).appendToHistory(
+                  WS,
+                  message as unknown as Parameters<HistoryService["appendToHistory"]>[1]
+                ),
           () => null
         );
         const now = await readFiles(root);
@@ -4663,22 +4669,39 @@ const DECISION_RECLAIMED_LOCK =
 
 /** The last op's file system call after which the successor reclaims the lock, at most. */
 const MAX_RECLAIM_AT = 48;
+/** A batch append's read of chat.jsonl before it replaces it (appendChat's atomic branch). */
+const BATCH_AT = 19;
 
 interface ReclaimHistory extends OpsHistory {
   /** The successor reclaims after the last op's `at`-th file system call (LockReclaim). */
   at: number;
+  /** A last op that appends on this backend runs as appendManyToHistory (Drive.reclaim). */
+  batch: boolean;
 }
-type ReclaimPlan = OpsPlan & { at: number };
+type ReclaimPlan = OpsPlan & { at: number; batch: boolean };
 
 const reclaimHistory: fc.Arbitrary<ReclaimHistory> = fc.record({
   ...fileFields,
   ops: freshOps,
   at: fc.integer({ min: 1, max: MAX_RECLAIM_AT }),
+  batch: fc.boolean(),
 });
+
+function resolveReclaim(history: ReclaimHistory): ReclaimPlan {
+  const plan = resolveOps(history);
+  const last = plan.ops[plan.ops.length - 1];
+  return {
+    ...plan,
+    at: history.at,
+    batch: history.batch && last.kind === "append" && !last.second,
+  };
+}
 
 const RECLAIM_STATES = [
   "append reclaimed before it changed the files",
   "append reclaimed after it changed the files",
+  "batch append reclaimed before it changed the files",
+  "batch append reclaimed after it changed the files",
   "boundary append reclaimed after it changed the files",
   "removal reclaimed before it changed the files",
   "rotation at load reclaimed",
@@ -4698,8 +4721,10 @@ function reclaimStates(plan: ReclaimPlan, trace: readonly Observation[]): string
   const when = record.changedBefore ? "after" : "before";
   if (op.kind === "restart") return ["rotation at load reclaimed"];
   if (op.kind === "removal") return [`removal reclaimed ${when} it changed the files`];
-  if (op.kind === "append")
-    return [`${op.boundary ? "boundary append" : "append"} reclaimed ${when} it changed the files`];
+  if (op.kind === "append") {
+    const kind = plan.batch ? "batch append" : op.boundary ? "boundary append" : "append";
+    return [`${kind} reclaimed ${when} it changed the files`];
+  }
   return [];
 }
 
@@ -4771,6 +4796,7 @@ const reclaimAt = (generated: OpsHistory, at: number, ...ops: OpHistory[]): Recl
   floor: floorNamed("absent"),
   base: 0,
   at,
+  batch: false,
 });
 
 oracleProperty({
@@ -4821,6 +4847,22 @@ oracleProperty({
         build: (generated: ReclaimHistory) => reclaimAt(generated, 21, op("append")),
       },
       {
+        name: "a batch append reclaimed before it replaces chat.jsonl",
+        enters: ["batch append reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, BATCH_AT, op("append")),
+          batch: true,
+        }),
+      },
+      {
+        name: "a batch append reclaimed after it replaced chat.jsonl",
+        enters: ["batch append reclaimed after it changed the files"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, BATCH_AT + 2, op("append")),
+          batch: true,
+        }),
+      },
+      {
         name: "deleteMessages reclaimed before it writes",
         enters: ["removal reclaimed before it changed the files"],
         build: (generated: ReclaimHistory) => reclaimAt(generated, 12, op("deleteMessages")),
@@ -4861,10 +4903,11 @@ oracleProperty({
       },
     ],
   },
-  resolve: (history): ReclaimPlan => ({ ...resolveOps(history), at: history.at }),
+  resolve: resolveReclaim,
   reached: (plan, trace) => [...opsReached(plan), ...reclaimStates(plan, trace)],
   model: () => null,
-  driver: (plan, observe) => driveOps(plan, observe, { reads: [], reclaim: { at: plan.at } }),
+  driver: (plan, observe) =>
+    driveOps(plan, observe, { reads: [], reclaim: { at: plan.at, batch: plan.batch } }),
   check: (plan, observations) => checkReclaim(plan, observations),
   calibrations: [
     {
