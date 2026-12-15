@@ -22,6 +22,7 @@ import { ForegroundWaitBackgroundedError } from "@/node/services/taskService";
 import { TerminalAttentionStore } from "@/node/services/terminalAttentionStore";
 import { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
+import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import type {
   BackgroundableForegroundWaiter,
@@ -69,6 +70,7 @@ function createWorkspaceTurnManagerHost(
       ancestorWorkspaceId,
       taskId
     );
+  const taskCreationLock = new AsyncMutex();
   const backgroundForegroundWaitsForWorkspace = (workspaceId: string) => {
     let signaled = 0;
     for (const waiter of foregroundWaiters.get(workspaceId) ?? []) {
@@ -79,10 +81,9 @@ function createWorkspaceTurnManagerHost(
     return signaled;
   };
   return {
-    acquireTaskCreationLock: () =>
-      Promise.resolve({
-        [Symbol.asyncDispose]: () => Promise.resolve(),
-      }),
+    // TaskService's creation lock: turn creations in one process exclude each other through it
+    // alone, since a manager's own live-owner lock is reentrant.
+    acquireTaskCreationLock: () => taskCreationLock.acquire(),
     backgroundForegroundWaitIfQueued: (enabled, workspaceId) => {
       if (
         !enabled ||
