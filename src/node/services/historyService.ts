@@ -3067,7 +3067,8 @@ export class HistoryService {
       // Append + fsync BEFORE rewriting chat.jsonl: a crash must never lose
       // sealed rows, only (at worst) duplicate them, which the dedupe above heals.
       if (assertStillOwned) await assertStillOwned();
-      const fh = await this.files.promises.open(archivePath, "a+");
+      // 0o600 when this rotation creates the archive: history files stay private (Q2).
+      const fh = await this.files.promises.open(archivePath, "a+", 0o600);
       try {
         // A failed archive write can leave a torn tail while chat still contains
         // the complete rows. Delimit that evidence before replaying those rows.

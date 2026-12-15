@@ -393,7 +393,8 @@ export class HistoryAppendProvenance implements HistoryAppendReceipts {
         if (line.length !== bytes.length) transaction.certified = false;
         bytes = line;
         if (publishAppend) await publishAppend(this.chatPath, bytes, before.chat == null);
-        else await this.files.promises.appendFile(this.chatPath, bytes);
+        // 0o600 when this append creates chat.jsonl: history files stay private (Q2).
+        else await this.files.promises.appendFile(this.chatPath, bytes, { mode: 0o600 });
         published = true;
         const handle = await this.files.promises.open(this.chatPath, "r");
         try {
