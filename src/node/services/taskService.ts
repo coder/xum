@@ -290,29 +290,26 @@ import { getTotalCost, sumUsageHistory } from "@/common/utils/tokens/usageAggreg
 import {
   coerceOpenAIReasoningMode,
   type OpenAIReasoningMode,
-  type ParsedThinkingInput,
   type ThinkingLevel,
 } from "@/common/types/thinking";
 import {
   targetWorkspaceBucketToLayer,
-  delegatedServiceTier,
   type AgentAiSettingsLayerValues,
-  type ResolvedAgentAiSettings,
   type TaskAiPins,
 } from "@/common/types/agentAiSettings";
 import {
   buildParentAiSettingsFallbacks,
   buildReawakenContextKey,
   planReawakenAi,
-  resolveParentWorkspaceExecSettings,
+  resolveDelegatedTaskAiSettings,
   type AgentTaskTurnAi,
   type PreparedReawakenAi,
+  type TaskChildAiSettings,
 } from "@/node/services/agentTaskReawakenAi";
 import { InvalidExplicitAiSettingError } from "@/common/utils/ai/resolveAgentAiSettings";
 import {
   loadAgentDefinitionAiLayers,
   resolveNodeAgentAiSettings,
-  type NodeAgentDefinitionContext,
 } from "@/node/services/agentDefinitions/resolveNodeAgentAiSettings";
 import type { ErrorEvent, StreamAbortEvent, StreamEndEvent } from "@/common/types/stream";
 import type { StreamStopCause } from "@/common/types/streamStopCause";
@@ -1729,27 +1726,6 @@ export interface StreamEndDecision {
    * settled). Rebound on supersession like a stop record's captured turns.
    */
   turn: symbol | undefined;
-}
-
-/**
- * A new child's persisted aiSettings (canonical model, effective thinking level, selected
- * reasoning mode and speed), built once by resolveTaskAISettings. Every creation site persists
- * this object and the child's first send reads its thinking, reasoning and speed from it.
- */
-type TaskChildAiSettings = NonNullable<WorkspaceConfigEntry["aiSettings"]>;
-
-/** The fields explicit task arguments set: pinned, so an ancestor's later reawakening keeps them. */
-function explicitTaskAiPins(resolved: ResolvedAgentAiSettings): TaskAiPins {
-  const { selected, sources } = resolved;
-  // The resolver reports a source only for a field it resolved, so an explicit source has a value.
-  return {
-    ...(sources.model.tier === "explicit" ? { model: selected.model } : {}),
-    ...(sources.thinkingLevel.tier === "explicit" ? { thinkingLevel: selected.thinkingLevel } : {}),
-    ...(sources.reasoningMode?.tier === "explicit"
-      ? { reasoningMode: selected.reasoningMode }
-      : {}),
-    ...(sources.serviceTier?.tier === "explicit" ? { serviceTier: selected.serviceTier } : {}),
-  };
 }
 
 interface TaskLaunchPlan {
@@ -6278,70 +6254,14 @@ export class TaskService implements AgentTaskIntegration {
     return buildParentAiSettingsFallbacks(parentMeta, targetAgentId);
   }
 
-  /**
-   * Delegated-run AI settings for a spawned task via the unified resolver
-   * (profile "subagent"). Persistence and send options use selected values so
-   * a pro preference survives temporarily non-pro models (the send path
-   * re-gates per model/route); thinking uses the effective clamped level.
-   * Model normalization stays gateway-preserving (see resolveAgentAiSettings):
-   * the value is persisted into child workspace aiSettings and drives queued
-   * follow-ups and plan->exec continuations.
-   *
-   * Throws InvalidExplicitAiSettingError for an invalid explicit model; call
-   * sites convert it to their Err surface instead of silently running a
-   * fallback model.
-   */
-  private async resolveTaskAISettings(params: {
-    cfg: ReturnType<Config["loadConfigOrDefault"]>;
-    parentWorkspaceId: string;
-    parentMeta: TaskParentAiMeta;
-    agentId: string;
-    modelString?: string;
-    thinkingLevel?: ParsedThinkingInput;
-    serviceTier?: ServiceTier;
-    parentRuntimeAiSettings?: { modelString?: string; thinkingLevel?: ThinkingLevel };
-    /** Checkout for definition/base-chain tiers; omit to use the implicit fallback chain. */
-    definitionContext?: NodeAgentDefinitionContext;
-  }): Promise<{
-    taskModelString: string;
-    childAiSettings: TaskChildAiSettings;
-    /** Fields set by explicit arguments; persisted as taskAiPins (always an object). */
-    pins: TaskAiPins;
-  }> {
-    const parent = findWorkspaceEntry(params.cfg, params.parentWorkspaceId)?.workspace;
-    const resolved = await resolveNodeAgentAiSettings({
-      agentId: params.agentId,
-      profile: "subagent",
-      cfg: params.cfg,
+  /** A new child's AI settings (resolveDelegatedTaskAiSettings, with this backend's providers). */
+  private async resolveTaskAISettings(
+    params: Omit<Parameters<typeof resolveDelegatedTaskAiSettings>[0], "providersConfig">
+  ): ReturnType<typeof resolveDelegatedTaskAiSettings> {
+    return await resolveDelegatedTaskAiSettings({
+      ...params,
       providersConfig: this.aiService.getProvidersConfig(),
-      explicit: {
-        model: coerceNonEmptyString(params.modelString) ?? undefined,
-        thinkingLevel: params.thinkingLevel ?? undefined,
-        serviceTier: params.serviceTier,
-      },
-      parentWorkspaceExecSettings: resolveParentWorkspaceExecSettings(parent),
-      parentRuntime: params.parentRuntimeAiSettings
-        ? {
-            model: coerceNonEmptyString(params.parentRuntimeAiSettings.modelString) ?? undefined,
-            thinkingLevel: params.parentRuntimeAiSettings.thinkingLevel,
-          }
-        : undefined,
-      fallbacks: this.buildParentAiSettingsFallbacks(params.parentMeta, params.agentId),
-      definitionContext: params.definitionContext,
     });
-
-    return {
-      taskModelString: resolved.selected.model,
-      // Saved on the child, so a Fast choice inherited from the parent or Settings survives
-      // queueing, restarts and resumes, which rebuild send options from the row.
-      childAiSettings: {
-        model: resolved.effective.model,
-        thinkingLevel: resolved.effective.thinkingLevel,
-        reasoningMode: resolved.selected.reasoningMode,
-        serviceTier: delegatedServiceTier(resolved),
-      },
-      pins: explicitTaskAiPins(resolved),
-    };
   }
 
   /**

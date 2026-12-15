@@ -43,9 +43,18 @@ describe("workspace turns for workflow steps", () => {
   });
 
   /** A manager whose target creations and prompt sends append to `events`. */
-  async function setUp(options: { sendMessage?: () => Promise<Result<void>> } = {}) {
+  async function setUp(
+    options: {
+      sendMessage?: () => Promise<Result<void>>;
+      parent?: Parameters<typeof saveLocalParentWorkspace>[2];
+    } = {}
+  ) {
     const config = await createTestConfig(rootDir);
-    const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+    const { parentId, projectPath } = await saveLocalParentWorkspace(
+      config,
+      rootDir,
+      options.parent
+    );
     const events: string[] = [];
     const createTarget = makeWorkspaceTurnCreateMock(config, projectPath);
     const create = mock(async (...args: Parameters<WorkspaceHost["create"]>) => {
@@ -133,6 +142,29 @@ describe("workspace turns for workflow steps", () => {
       true
     );
   });
+
+  // A step's turn replaces a sub-agent step, so it runs with the AI settings that sub-agent would.
+  test.each([
+    { label: "a step's turn takes", workflowTask: WORKFLOW_TASK, takesSubagentDefaults: true },
+    { label: "a plain turn ignores", workflowTask: undefined, takesSubagentDefaults: false },
+  ])(
+    "$label its agent's sub-agent AI defaults",
+    async ({ workflowTask, takesSubagentDefaults }) => {
+      const subagent = { modelString: "anthropic:claude-haiku-4-5", thinkingLevel: "off" as const };
+      const { parentId, manager, startTurn } = await setUp({
+        parent: { subagentAiDefaults: { exec: subagent } },
+      });
+
+      const started = await startTurn({ handleId: "wst_ai", agentId: "exec", workflowTask });
+      expect(started.success).toBe(true);
+      const record = await manager.getWorkspaceTurnSnapshot(parentId, "wst_ai");
+      const ai = { model: record?.modelString, thinkingLevel: record?.thinkingLevel };
+      const subagentAi = { model: subagent.modelString, thinkingLevel: subagent.thinkingLevel };
+      expect(ai.model === subagentAi.model && ai.thinkingLevel === subagentAi.thinkingLevel).toBe(
+        takesSubagentDefaults
+      );
+    }
+  );
 
   test("a plain workspace turn keeps the selectable rule: a hidden agent is refused", async () => {
     const { startTurn } = await setUp();

@@ -132,6 +132,7 @@ import {
   applyAgentTaskTurnAiSnapshot,
   buildReawakenContextKey,
   computeReawakenInputsKey,
+  resolveDelegatedTaskAiSettings,
   type AgentTaskTurnAi,
 } from "@/node/services/agentTaskReawakenAi";
 import { formatReawakenChangedMessage } from "@/constants/taskMessages";
@@ -517,6 +518,27 @@ export interface WorkspaceTurnCreateArgs {
    * workflow step carries as its sub-agent does: "fail" fails the turn instead of switching models.
    */
   onRefusal?: WorkspaceConfigEntry["taskOnRefusal"];
+}
+
+/** What a turn's AI settings are resolved from (WorkspaceTurnManager.resolveWorkspaceTurnAi). */
+interface WorkspaceTurnAiInput {
+  args: WorkspaceTurnCreateArgs;
+  cfg: ReturnType<Config["loadConfigOrDefault"]>;
+  ownerWorkspaceId: string;
+  parentMeta: WorkspaceMetadata;
+  agentId: string;
+  /** The target's own settings (mode "existing"), for the interactive profile. */
+  targetLayer: AgentAiSettingsLayerValues | undefined;
+  /** The checkout the explicit agent was validated against. */
+  definitionContext: NodeAgentDefinitionContext | undefined;
+}
+
+/** The AI settings a turn's send runs with. */
+interface WorkspaceTurnAi {
+  model: string;
+  thinkingLevel: ThinkingLevel;
+  reasoningMode: OpenAIReasoningMode | undefined;
+  serviceTier: ServiceTier | undefined;
 }
 
 /** createWorkspaceTurn's refusal of a caller-chosen handle ID that is already taken. */
@@ -2625,11 +2647,7 @@ export class WorkspaceTurnManager {
       }
     }
 
-    // Unified per-field precedence (see resolveAgentAiSettings): explicit
-    // per-launch override → target workspace's own persisted settings
-    // (mode="existing" follow-ups, plus task-frozen settings for resumed agent
-    // workspaces) → configured agent defaults → owner's live runtime settings
-    // → owner's persisted settings → app default.
+    // The target's own settings, a tier of the interactive profile (interactiveWorkspaceTurnAi).
     const targetLayer: AgentAiSettingsLayerValues | undefined =
       targetAiSettings != null
         ? {
@@ -2641,66 +2659,17 @@ export class WorkspaceTurnManager {
         : targetTaskModelString != null || targetTaskThinkingLevel != null
           ? { model: targetTaskModelString, thinkingLevel: targetTaskThinkingLevel }
           : undefined;
-    let model: string;
-    let thinkingLevel: ThinkingLevel;
-    let reasoningMode: OpenAIReasoningMode | undefined;
-    let serviceTier: ServiceTier | undefined;
-    try {
-      if (agentTaskAi != null) {
-        // Reawakening: TaskService resolved current defaults + pins; do not re-freeze here.
-        model = agentTaskAi.snapshot.taskModelString;
-        thinkingLevel = agentTaskAi.snapshot.thinkingLevel;
-        reasoningMode = agentTaskAi.snapshot.reasoningMode;
-        serviceTier = agentTaskAi.snapshot.serviceTier;
-      } else {
-        const resolved = await resolveNodeAgentAiSettings({
-          agentId: workspaceTurnAgentId,
-          profile: "interactive",
-          cfg,
-          providersConfig: this.aiService.getProvidersConfig(),
-          explicit: {
-            model: coerceNonEmptyString(args.modelString) ?? undefined,
-            thinkingLevel: args.thinkingLevel ?? undefined,
-            serviceTier: args.serviceTier,
-          },
-          targetWorkspaceSettings: targetLayer,
-          parentRuntime: args.parentRuntimeAiSettings
-            ? {
-                model: coerceNonEmptyString(args.parentRuntimeAiSettings.modelString) ?? undefined,
-                thinkingLevel: args.parentRuntimeAiSettings.thinkingLevel,
-              }
-            : undefined,
-          fallbacks: this.taskHost.buildParentAiSettingsFallbacks(parentMeta, workspaceTurnAgentId),
-          // Explicit agent overrides resolve the agent's own frontmatter `ai` defaults from the
-          // checkout they were validated against (mirrors resolveTaskAISettings' definitionContext).
-          // Known tradeoff: these launch AI defaults are a snapshot — an init hook that later
-          // rewrites the agent's `ai` frontmatter does not retroactively change the model/thinking
-          // already selected here (waiting for init is not an option under the service-wide mutex).
-          // This is bounded to convenience defaults: callers wanting determinism pass explicit
-          // model/thinking, the send path re-clamps thinking and re-gates reasoning per model at
-          // request time, and the authoritative prompt/tool policy is always resolved at stream
-          // time (after init) with strictAgentResolution guarding agent identity.
-          ...(agentDefinitionContext != null ? { definitionContext: agentDefinitionContext } : {}),
-        });
-        // Selected (not effective) values: sendMessage persists what it
-        // receives, and the send path re-clamps thinking and re-gates reasoning
-        // per model/route at request time.
-        model = resolved.selected.model;
-        thinkingLevel = resolved.selected.thinkingLevel;
-        reasoningMode = resolved.selected.reasoningMode;
-        serviceTier = resolved.selected.serviceTier;
-      }
-    } catch (error) {
-      if (error instanceof InvalidExplicitAiSettingError) {
-        return Err(`Task.createWorkspaceTurn: ${error.message}`);
-      }
-      // The agent's definition defaults could not be read (#4829): fail retryably
-      // instead of dispatching with default AI settings.
-      if (isRuntimeTransportError(error)) {
-        return Err(formatRuntimeUnreachableError("Task.createWorkspaceTurn", error));
-      }
-      throw error;
-    }
+    const ai = await this.resolveWorkspaceTurnAi({
+      args,
+      cfg,
+      ownerWorkspaceId,
+      parentMeta,
+      agentId: workspaceTurnAgentId,
+      targetLayer,
+      definitionContext: agentDefinitionContext,
+    });
+    if (!ai.success) return ai;
+    const { model, thinkingLevel, reasoningMode, serviceTier } = ai.data;
 
     const record: WorkspaceTurnTaskHandleRecord = {
       kind: "workspace_turn",
@@ -5917,6 +5886,116 @@ export class WorkspaceTurnManager {
       statuses: COUNTED_WORKSPACE_TURN_STATUSES,
     });
     return { count: await this.countActiveWorkspaceTurns(scan.records), complete: scan.complete };
+  }
+
+  /**
+   * The AI settings a turn runs with, or a retryable refusal: an invalid explicit model, or an
+   * agent definition whose defaults could not be read (#4829) instead of dispatching with
+   * default settings.
+   */
+  private async resolveWorkspaceTurnAi(
+    input: WorkspaceTurnAiInput
+  ): Promise<Result<WorkspaceTurnAi, string>> {
+    try {
+      return Ok(await this.workspaceTurnAi(input));
+    } catch (error) {
+      if (error instanceof InvalidExplicitAiSettingError) {
+        return Err(`Task.createWorkspaceTurn: ${error.message}`);
+      }
+      if (isRuntimeTransportError(error)) {
+        return Err(formatRuntimeUnreachableError("Task.createWorkspaceTurn", error));
+      }
+      throw error;
+    }
+  }
+
+  private async workspaceTurnAi(input: WorkspaceTurnAiInput): Promise<WorkspaceTurnAi> {
+    const snapshot = input.args.agentTaskAi?.snapshot;
+    if (snapshot != null) {
+      // Reawakening: TaskService resolved current defaults + pins; do not re-freeze here.
+      return {
+        model: snapshot.taskModelString,
+        thinkingLevel: snapshot.thinkingLevel,
+        reasoningMode: snapshot.reasoningMode,
+        serviceTier: snapshot.serviceTier,
+      };
+    }
+    // A workflow step's turn replaces a sub-agent step, so it runs with the settings that
+    // sub-agent would: the delegated profile and the owner's Exec settings, resolved as
+    // TaskService resolves a child's. Other turns keep the interactive profile.
+    return input.args.workflowTask != null
+      ? await this.delegatedWorkspaceTurnAi(input)
+      : await this.interactiveWorkspaceTurnAi(input);
+  }
+
+  /** A workflow step's turn: what its first send reads, as a sub-agent's reads its child row. */
+  private async delegatedWorkspaceTurnAi(input: WorkspaceTurnAiInput): Promise<WorkspaceTurnAi> {
+    const { args } = input;
+    const { taskModelString, childAiSettings } = await resolveDelegatedTaskAiSettings({
+      cfg: input.cfg,
+      providersConfig: this.aiService.getProvidersConfig(),
+      parentWorkspaceId: input.ownerWorkspaceId,
+      parentMeta: input.parentMeta,
+      agentId: input.agentId,
+      modelString: args.modelString,
+      thinkingLevel: args.thinkingLevel,
+      serviceTier: args.serviceTier,
+      parentRuntimeAiSettings: args.parentRuntimeAiSettings,
+      definitionContext: input.definitionContext,
+    });
+    return {
+      model: taskModelString,
+      thinkingLevel: childAiSettings.thinkingLevel,
+      reasoningMode: childAiSettings.reasoningMode,
+      serviceTier: childAiSettings.serviceTier,
+    };
+  }
+
+  /**
+   * Unified per-field precedence (see resolveAgentAiSettings): explicit per-launch override →
+   * target workspace's own persisted settings (mode="existing" follow-ups, plus task-frozen
+   * settings for resumed agent workspaces) → configured agent defaults → owner's live runtime
+   * settings → owner's persisted settings → app default.
+   */
+  private async interactiveWorkspaceTurnAi(input: WorkspaceTurnAiInput): Promise<WorkspaceTurnAi> {
+    const { args } = input;
+    const resolved = await resolveNodeAgentAiSettings({
+      agentId: input.agentId,
+      profile: "interactive",
+      cfg: input.cfg,
+      providersConfig: this.aiService.getProvidersConfig(),
+      explicit: {
+        model: coerceNonEmptyString(args.modelString) ?? undefined,
+        thinkingLevel: args.thinkingLevel ?? undefined,
+        serviceTier: args.serviceTier,
+      },
+      targetWorkspaceSettings: input.targetLayer,
+      parentRuntime: args.parentRuntimeAiSettings
+        ? {
+            model: coerceNonEmptyString(args.parentRuntimeAiSettings.modelString) ?? undefined,
+            thinkingLevel: args.parentRuntimeAiSettings.thinkingLevel,
+          }
+        : undefined,
+      fallbacks: this.taskHost.buildParentAiSettingsFallbacks(input.parentMeta, input.agentId),
+      // Explicit agent overrides resolve the agent's own frontmatter `ai` defaults from the
+      // checkout they were validated against (mirrors resolveTaskAISettings' definitionContext).
+      // Known tradeoff: these launch AI defaults are a snapshot — an init hook that later
+      // rewrites the agent's `ai` frontmatter does not retroactively change the model/thinking
+      // already selected here (waiting for init is not an option under the service-wide mutex).
+      // This is bounded to convenience defaults: callers wanting determinism pass explicit
+      // model/thinking, the send path re-clamps thinking and re-gates reasoning per model at
+      // request time, and the authoritative prompt/tool policy is always resolved at stream
+      // time (after init) with strictAgentResolution guarding agent identity.
+      ...(input.definitionContext != null ? { definitionContext: input.definitionContext } : {}),
+    });
+    // Selected (not effective) values: sendMessage persists what it receives, and the send path
+    // re-clamps thinking and re-gates reasoning per model/route at request time.
+    return {
+      model: resolved.selected.model,
+      thinkingLevel: resolved.selected.thinkingLevel,
+      reasoningMode: resolved.selected.reasoningMode,
+      serviceTier: resolved.selected.serviceTier,
+    };
   }
 
   /** A new turn's workspace: a scratch chat, the owner's checkout (isolation "none") or a new one. */
