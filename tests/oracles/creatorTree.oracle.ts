@@ -69,6 +69,8 @@ import {
   buildSortedWorkspacesFlat,
   computeWorkspaceDepthMap,
 } from "@/browser/utils/ui/workspaceFiltering";
+import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
+import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import { Config } from "@/node/config";
 import { HistoryService } from "@/node/services/historyService";
 import { SessionUsageService } from "@/node/services/sessionUsageService";
@@ -83,6 +85,8 @@ const DECISION =
 const TREE_RULES =
   'CREATOR_WORKSPACE_ID_DESCRIPTION (src/common/orpc/schemas/workspace.ts) and the design\'s section 4: "a missing or cyclic creator reads as top level"; #8687 (merged): the sidebar hides a sub-agent without a listed creator and shows any other such row at top level';
 const ONE_TREE = "one tree";
+const ONE_TREE_STATEMENT =
+  "For every config, nesting, depth, the archive cascade and cost rollup read the same acyclic creator tree: a row's creator is its creatorWorkspaceId when a non-empty string, else its parentWorkspaceId, and that link counts when it names another listed row on no claim cycle. The sidebar shows the tree restricted to its shown rows (a sub-agent without a shown creator is hidden, any other such row sits at top level); getTaskDepthFromConfig is the number of creator hops; listArchiveCascadeOrder lists exactly the descendants, each before its creator; rollupCreatorOf is the creator; and getOpenSubagentUsage holds, per direct child, its subtree's workspace count and ledgers.";
 const REACHES = "usage reaches the nearest living creator";
 
 // ---------------------------------------------------------------------------------------------
@@ -402,6 +406,18 @@ interface Root {
   usage: SessionUsageService;
 }
 
+/**
+ * Waits for Config's queued writes. A load that finds config.json not in its migrated form queues
+ * a persist of its migrations (Config.migrationPersist, as config.test.ts reads it), and the next
+ * edit's gate load can queue one more, so this waits until none is queued.
+ */
+async function settleConfig(config: Config): Promise<void> {
+  const queued = () =>
+    (config as unknown as { migrationPersist: Promise<void> | null }).migrationPersist;
+  await config.editConfig((cfg) => cfg);
+  for (let persist = queued(); persist != null; persist = queued()) await persist;
+}
+
 /** A temporary root whose config.json holds the plan's rows, each with its own usage recorded. */
 async function openRoot(plan: Plan): Promise<Root> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "oracle-creator-tree-"));
@@ -417,11 +433,7 @@ async function openRoot(plan: Plan): Promise<Root> {
     JSON.stringify({ projects: [["/oracle/project", { trusted: true, workspaces }]] })
   );
   const config = new Config(dir);
-  // The written rows are not in config.json's migrated form, so a load schedules a persist of
-  // its migrations, and the gate load of the first edit can schedule one more behind that edit.
-  // Two identity edits leave the file migrated, so every later write is one the driver made.
-  await config.editConfig((cfg) => cfg);
-  await config.editConfig((cfg) => cfg);
+  await settleConfig(config);
   const usage = new SessionUsageService(config, new HistoryService(config));
   for (const row of plan.rows.filter((planned) => planned.tokens > 0)) {
     await usage.recordUsage(row.id, MODEL, {
@@ -450,7 +462,10 @@ async function projectionFor(root: Root, id: string): Promise<Projection> {
 
 /** The sidebar's rows in order, each with its depth and the row it sits under. */
 async function sidebarOf(root: Root, plan: Plan): Promise<Readers["sidebar"]> {
-  const metadata = await root.config.getAllWorkspaceMetadata();
+  return sidebarOfMetadata(await root.config.getAllWorkspaceMetadata(), plan);
+}
+
+function sidebarOfMetadata(metadata: FrontendWorkspaceMetadata[], plan: Plan): Readers["sidebar"] {
   const recency = Object.fromEntries(plan.rows.map((row) => [row.id, row.recency]));
   const rows = buildSortedWorkspacesFlat(metadata, recency);
   const depths = computeWorkspaceDepthMap(rows);
@@ -472,11 +487,21 @@ async function sidebarOf(root: Root, plan: Plan): Promise<Readers["sidebar"]> {
  * removal, so a reader that throws differs from it at that checkpoint.
  */
 type Outcome<T> = T | { threw: string };
+const thrown = (error: unknown) => ({
+  threw: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+});
 async function settle<T>(read: () => T | Promise<T>): Promise<Outcome<T>> {
   try {
     return await read();
   } catch (error) {
-    return { threw: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
+    return thrown(error);
+  }
+}
+function attempt<T>(read: () => T): Outcome<T> {
+  try {
+    return read();
+  } catch (error) {
+    return thrown(error);
   }
 }
 const threw = (outcome: unknown): outcome is { threw: string } =>
@@ -546,8 +571,9 @@ async function withRoot(plan: Plan, run: (root: Root) => Promise<void>): Promise
   try {
     await run(root);
   } finally {
-    // An edit the driver left in Config's queue must land before the root is deleted.
-    await root.config.editConfig((cfg) => cfg);
+    // Every write Config queued, a removal's and the migration persists it set off, must land
+    // before the root is deleted.
+    await settleConfig(root.config);
     await fs.rm(root.dir, { recursive: true, force: true });
   }
 }
@@ -984,14 +1010,11 @@ oracleProperty({
     "src/node/services/sessionUsageService.ts#getOpenDescendantModelUsage",
   ],
   law: {
-    statement:
-      "For every config, nesting, depth, the archive cascade and cost rollup read the same acyclic creator tree: a row's creator is its creatorWorkspaceId when a non-empty string, else its parentWorkspaceId, and that link counts when it names another listed row on no claim cycle. The sidebar shows the tree restricted to its shown rows (a sub-agent without a shown creator is hidden, any other such row sits at top level); getTaskDepthFromConfig is the number of creator hops; listArchiveCascadeOrder lists exactly the descendants, each before its creator; rollupCreatorOf is the creator; and getOpenSubagentUsage holds, per direct child, its subtree's workspace count and ledgers.",
+    statement: ONE_TREE_STATEMENT,
     authority: `${DECISION}. ${TREE_RULES}. The archive cascades deepest first (workspaceService.ts archiveWithDescendants, #4477).`,
     limits:
       "One project key, no repeated id and no side chat. Sibling order in the sidebar is not judged. The cascade's active check and the archive itself are not driven; only the order it walks.",
   },
-  // Every shortcut in the readers keeps its saving: a change that only adds work is rejected.
-  work: { ratio: 1 },
   histories: {
     arbitrary: historyArb,
     runs: 30,
@@ -1098,8 +1121,6 @@ oracleProperty({
     limits:
       "Removals that the sub-agent rule refuses are skipped, not driven. The steps run in removal's order without WorkspaceService.remove; timing rollup is not observed. One project key, no repeated id.",
   },
-  // Every shortcut in the readers keeps its saving: a change that only adds work is rejected.
-  work: { ratio: 1 },
   histories: {
     arbitrary: historyArb,
     runs: 30,
@@ -1168,6 +1189,128 @@ oracleProperty({
       corrupt: (trace) =>
         replaced(trace, "removal 0: removed from config", () => ({
           threw: "Error: the config write failed",
+        })),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// The sidebar alone, in memory
+
+/**
+ * The Config-backed property reads and writes config.json, and a test that held I/O open is no
+ * test the work bound judges. The sidebar's shortcuts (its placement and depth memos, the cycle
+ * walk) change no result, only work, so this property reads the sidebar alone, on metadata built
+ * in memory in the form Config lists it: a load names a legacy or malformed row's creator, so
+ * those kinds stay with the Config-backed property.
+ */
+const LISTED_KINDS = [
+  "user",
+  "created",
+  "sub-agent",
+  "apart",
+] as const satisfies readonly RowKind[];
+const listedHistoryArb: fc.Arbitrary<History> = fc.record({
+  rows: fc.array(
+    fc.record({
+      kind: fc.constantFrom(...LISTED_KINDS),
+      creator: fc.nat({ max: MAX_ROWS }),
+      parent: fc.nat({ max: MAX_ROWS }),
+      recency: fc.nat({ max: 40 }),
+      ran: fc.constant(true),
+    }),
+    { minLength: 1, maxLength: MAX_ROWS }
+  ),
+  removals: fc.constant([]),
+});
+const LOAD_ONLY_STATES: readonly string[] = [
+  STATES.legacy,
+  STATES.malformed,
+  STATES.idleCreator,
+  STATES.idleCreated,
+];
+const SIDEBAR_STATES = Object.values(STATES).filter((state) => !LOAD_ONLY_STATES.includes(state));
+const SIDEBAR_CONSTRUCTED = READER_CONSTRUCTED.filter((history) =>
+  history.enters.every((state) => SIDEBAR_STATES.includes(state))
+);
+
+/** The metadata Config lists for the plan's rows: each with its own creator and parent links. */
+function metadataOf(plan: Plan): FrontendWorkspaceMetadata[] {
+  return plan.rows.map((row) => ({
+    id: row.id,
+    name: row.id,
+    projectName: "project",
+    projectPath: "/oracle/project",
+    namedWorkspacePath: path.join("/oracle/src", row.id),
+    createdAt: CREATED_AT,
+    runtimeConfig: DEFAULT_RUNTIME_CONFIG,
+    ...(typeof row.creatorWorkspaceId === "string"
+      ? { creatorWorkspaceId: row.creatorWorkspaceId }
+      : {}),
+    ...(row.parentWorkspaceId != null ? { parentWorkspaceId: row.parentWorkspaceId } : {}),
+  }));
+}
+
+oracleProperty({
+  id: "creator-tree-one-tree-in-the-sidebar",
+  owns: [
+    "src/common/utils/creatorTree.ts#buildCreatorTree",
+    "src/browser/utils/ui/workspaceFiltering.ts#computeWorkspaceDepthMap",
+    "src/browser/utils/ui/workspaceFiltering.ts#placeInCreatorTree",
+    "src/browser/utils/ui/workspaceFiltering.ts#asTopLevelRow",
+  ],
+  law: {
+    statement: ONE_TREE_STATEMENT,
+    authority: `${DECISION}. ${TREE_RULES}.`,
+    limits:
+      "The sidebar alone, on metadata built in memory in the form Config lists it, so its shortcuts are judged by the work bound: no legacy or malformed rows (a load names their creators), one project key, no repeated id and no side chat. Sibling order in the sidebar is not judged.",
+  },
+  // Every shortcut in the sidebar keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: listedHistoryArb,
+    runs: 100,
+    fixedSeeds: [1],
+    bases: 2,
+    states: SIDEBAR_STATES,
+    constructed: SIDEBAR_CONSTRUCTED,
+  },
+  resolve,
+  reached: (plan) => readerStates(plan).filter((state) => SIDEBAR_STATES.includes(state)),
+  model: (plan) => expectedReaders(plan).sidebar,
+  driver: (plan, observe) => {
+    observe(
+      "sidebar",
+      attempt(() => sidebarOfMetadata(metadataOf(plan), plan))
+    );
+  },
+  check: (_plan, observations, expected) =>
+    differs(
+      "sidebar",
+      ONE_TREE,
+      observed(observations, "sidebar"),
+      expected,
+      "the sidebar nests a row under another creator, or shows or hides another row"
+    ) ?? pass,
+  calibrations: [
+    {
+      name: "a sidebar that reads a cycle without its hidden member as a chain",
+      law: ONE_TREE,
+      history: { constructed: "a cycle that a hidden sub-agent breaks in two" },
+      corrupt: (trace) =>
+        replaced(trace, "sidebar", (value) => ({
+          ...(value as object),
+          [CREATOR]: { depth: 1, creator: CREATED },
+        })),
+    },
+    {
+      name: "a sidebar that shows a sub-agent without a shown creator",
+      law: ONE_TREE,
+      history: { constructed: "a workspace under a hidden sub-agent" },
+      corrupt: (trace) =>
+        replaced(trace, "sidebar", (value) => ({
+          ...(value as object),
+          [CREATOR]: { depth: 0, creator: null },
         })),
     },
   ],
