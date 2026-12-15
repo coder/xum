@@ -614,7 +614,7 @@ function frameEnd(text: string, at: number, run: number, frame: Frame): number {
   if (frame === null) return -1;
   if (closesFrame(text, at, run, frame)) return at + run - frame.run;
   if (char === '"') return shallowerCloseEnd(at, run, frame.run);
-  return ESCAPED_BREAK.test(char) ? escapedBreakEnd(at, run, frame.run) : -1;
+  return ESCAPED_BREAK.test(char) ? escapedBreakEnd(at, run) : -1;
 }
 
 // The quote runs of JSON depths: a string at depth `d` escapes its quote with `2^d - 1` backslashes.
@@ -641,14 +641,17 @@ function shallowerCloseEnd(at: number, run: number, frameRun: number): number {
 }
 
 /**
- * Where an escaped line break (`n` or `r` behind the run at `at`) ends a frame whose quote run is
- * `frameRun`, else -1. A break at the frame's depth is `n` behind one more escape than its quote. A
- * break of a string around the frame ends it too, as a raw line break ends a frame in raw text: a
- * quoted argument that a note escaped (`curl -H \"Cookie: ...\"; echo` and the next line) does not
- * read on past the line it sits on.
+ * Where an escaped line break (`n` or `r` behind the run at `at`) ends a frame, else -1. A break of
+ * any depth ends it, as a raw line break ends a frame in raw text: a quoted argument that a note
+ * escaped (`curl -H \"Cookie: ...\"; echo` and the next line) does not read on past the line it
+ * sits on. That holds for a break escaped more often than the frame's quote too. JSON.stringify
+ * never escapes `'`, so a `'` frame's run never tells its depth, and an escaped note's text can
+ * stand in another note escaped again without its quotes. Read on over such a break, the value took
+ * the next line's header name and left that header's value readable
+ * (`'Cookie:\\ncurl -H 'Cookie:''auth_token='\n'' <value>`).
  */
-function escapedBreakEnd(at: number, run: number, frameRun: number): number {
-  const depthRun = depthRunOf(run - 1, frameRun);
+function escapedBreakEnd(at: number, run: number): number {
+  const depthRun = depthRunOf(run - 1, ESCAPE_RUN_MAX);
   return depthRun === -1 ? -1 : at + run - depthRun - 1;
 }
 
@@ -742,14 +745,14 @@ function keyValueEnds(text: string, at: number, frame: Frame): boolean {
 
 /**
  * True when the run at `pos` and the character behind it end the line a shell word sits on: the
- * text's end, a line break (escaped at the frame's depth or a shallower one), or the close of a JSON
- * string around the frame, which holds an escaped command (a `'` is content there).
+ * text's end, a line break (raw, or escaped at any depth: see escapedBreakEnd), or the close of a
+ * JSON string around the frame, which holds an escaped command (a `'` is content there).
  */
 function endsLine(text: string, pos: number, run: number, frame: QuotedFrame): boolean {
   const char = text.charAt(pos + run);
   if (char === "" || LINE_BREAK.test(char)) return true;
   if (char === '"') return run < frame.run;
-  return ESCAPED_BREAK.test(char) && escapedBreakEnd(pos, run, frame.run) !== -1;
+  return ESCAPED_BREAK.test(char) && escapedBreakEnd(pos, run) !== -1;
 }
 
 /** True when the shell word inside `frame` ends at `pos`, at the character behind its run. */
@@ -810,8 +813,8 @@ function readSegment(
 
 /**
  * True when the close at `end` is that of a shell argument that the value read on into: the last
- * quote like it before it stands after blanks behind a word (`-H '`). In a JSON-escaped note a `'`
- * frame's value reads on through the lines below, and it can end at the close of a later line's
+ * quote like it before it stands after blanks behind a word (`-H '`). A list's value reads on past
+ * its line (lists cross line breaks), and it can end at the close of a later line's
  * `curl -H 'Cookie: sid=x':<value>`, whose glued word is value too. The scans back for one quote
  * end at the close before, so they never overlap and the reader stays linear.
  */
