@@ -41,6 +41,7 @@ import assert from "@/common/utils/assert";
 import { AsyncSemaphore } from "@/node/utils/concurrency/asyncSemaphore";
 import { DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR } from "@/common/config/worktreeArchiveBehavior";
 import type { WorktreeArchiveBehavior } from "@/common/config/worktreeArchiveBehavior";
+import { listCheckoutBorrowers, sharedCheckoutOwner } from "@/node/config/sharedTaskCheckouts";
 import type { CoderWorkspaceArchiveBehavior } from "@/common/config/coderArchiveBehavior";
 import { DEFAULT_CODER_ARCHIVE_BEHAVIOR } from "@/common/config/coderArchiveBehavior";
 import type { WorktreeArchiveSnapshot } from "@/common/schemas/project";
@@ -1151,6 +1152,22 @@ function isDedicatedCoderRuntime(runtimeConfig: RuntimeConfig | undefined): bool
     runtimeConfig.coder.existingWorkspace !== true &&
     (runtimeConfig.coder.workspaceName?.trim() ?? "") !== ""
   );
+}
+
+/**
+ * The runtime of a workspace that borrows another's checkout. A dedicated Coder workspace stays
+ * its owner's: the borrower marks it existing, as a Coder fork does, so archiving or removing the
+ * borrower never stops or deletes it.
+ */
+function borrowedCheckoutRuntimeConfig(runtimeConfig: RuntimeConfig): RuntimeConfig {
+  if (
+    !isDedicatedCoderRuntime(runtimeConfig) ||
+    !isSSHRuntime(runtimeConfig) ||
+    runtimeConfig.coder == null
+  ) {
+    return runtimeConfig;
+  }
+  return { ...runtimeConfig, coder: { ...runtimeConfig.coder, existingWorkspace: true } };
 }
 
 /** What archiving does to the dedicated Coder workspace Xum created for this workspace. */
@@ -2726,6 +2743,33 @@ function bashMonitorWakeAdmission(owner: {
   if (owner.atSettledStep && owner.streaming && !owner.pendingTurn) return "successor";
   if (owner.pendingTurn || owner.turnBusy) return "after-idle";
   return owner.streaming ? "wait" : "idle";
+}
+
+/** How a refusal names a workspace config row: its title, and its id with an optional note. */
+function describeWorkspaceRow(row: Workspace, note?: string): string {
+  const details = note == null ? (row.id ?? "no id") : `${row.id ?? "no id"}, ${note}`;
+  return `"${row.title ?? row.name ?? "workspace"}" (${details})`;
+}
+
+/** An archive, as archiveDeletionRefusal judges what it would delete. */
+interface ArchiveDeletion {
+  workspaceId: string;
+  metadata: WorkspaceMetadata | undefined;
+  worktreeArchiveBehavior: WorktreeArchiveBehavior;
+  remoteBoxBehavior: CoderWorkspaceArchiveBehavior;
+  forbidCoderWorkspaceDeletion: boolean;
+}
+
+/** The shared workspaces a lent-checkout refusal protects, archived ones marked. */
+function describeBorrowers(rows: readonly Workspace[]): string {
+  return rows
+    .map((row) =>
+      describeWorkspaceRow(
+        row,
+        isWorkspaceArchived(row.archivedAt, row.unarchivedAt) ? "archived" : undefined
+      )
+    )
+    .join(", ");
 }
 
 /**
@@ -8073,9 +8117,8 @@ export class WorkspaceService
       // #4782: after the claim, so a child that another backend commits under this workspace
       // either lands before the marker (seen here; the finally releases the marker) or sees the
       // marker and refuses (TaskService's assertParentAdmitsChild).
-      if (this.agentTaskIntegration?.hasDescendantAgentTasks(workspaceId) === true) {
-        return Err(DESCENDANT_WORKSPACE_REMOVE_ERROR);
-      }
+      const treeRefusal = this.removalTreeRefusal(workspaceId);
+      if (treeRefusal != null) return Err(treeRefusal);
       // If this workspace is mid-init, cancel the fire-and-forget init work (postCreateSetup,
       // sync/checkout, .xum/init hook, etc.) so removal doesn't leave orphaned background work.
       // Only now that nothing above can refuse the removal (#5397): nothing reruns an aborted
@@ -12373,7 +12416,12 @@ export class WorkspaceService
       options?.coderWorkspaceArchiveBehaviorOverride ??
       this.config.loadConfigOrDefault().coderWorkspaceArchiveBehavior ??
       DEFAULT_CODER_ARCHIVE_BEHAVIOR;
-    const parentMetadata = await this.aiService.getWorkspaceMetadata(workspaceId);
+    const parentMetadata = await this.cascadeArchivePreflight({
+      workspaceId,
+      descendantIds: descendants.map((descendant) => descendant.workspaceId),
+      worktreeArchiveBehavior,
+      coderWorkspaceArchiveBehavior,
+    });
     if (!parentMetadata.success) return Err(parentMetadata.error);
     const parentGated = archiveTakesMutationGate(
       parentMetadata.data,
@@ -12426,6 +12474,58 @@ export class WorkspaceService
       // The task-tree lock remains held, so nested removal must not reacquire that lock.
       for (const id of archivedDescendantIds) await this.removeSideChatsOf(id, true);
     }
+  }
+
+  /**
+   * The cascade root's metadata, or why the cascade must not start. A cascade archives the
+   * workspaces a workspace created before it (#8700), so a shared workspace among them would stop
+   * counting as living before its lender's archive deletes the checkout it works in. The
+   * lent-checkout refusal therefore runs here, over the borrowers living before the cascade
+   * archives anything, for each workspace whose archive deletes its checkout.
+   */
+  private async cascadeArchivePreflight(cascade: {
+    workspaceId: string;
+    descendantIds: readonly string[];
+    worktreeArchiveBehavior: WorktreeArchiveBehavior;
+    coderWorkspaceArchiveBehavior: CoderWorkspaceArchiveBehavior;
+  }): Promise<Result<WorkspaceMetadata>> {
+    const metadata = await this.aiService.getWorkspaceMetadata(cascade.workspaceId);
+    if (!metadata.success) return Err(metadata.error);
+    const refusal = await this.cascadeLentCheckoutRefusal({ ...cascade, metadata: metadata.data });
+    return refusal == null ? Ok(metadata.data) : Err(refusal);
+  }
+
+  private async cascadeLentCheckoutRefusal(cascade: {
+    workspaceId: string;
+    metadata: WorkspaceMetadata;
+    descendantIds: readonly string[];
+    worktreeArchiveBehavior: WorktreeArchiveBehavior;
+    coderWorkspaceArchiveBehavior: CoderWorkspaceArchiveBehavior;
+  }): Promise<string | undefined> {
+    const rootRefusal = this.archiveDeletionRefusal({
+      workspaceId: cascade.workspaceId,
+      metadata: cascade.metadata,
+      worktreeArchiveBehavior: cascade.worktreeArchiveBehavior,
+      remoteBoxBehavior: remoteBoxArchiveBehavior(
+        cascade.metadata,
+        cascade.coderWorkspaceArchiveBehavior
+      ),
+      forbidCoderWorkspaceDeletion: false,
+    });
+    if (rootRefusal != null) return rootRefusal;
+    for (const descendantId of cascade.descendantIds) {
+      const metadata = await this.aiService.getWorkspaceMetadata(descendantId);
+      // archiveCascadeDescendant keeps every descendant's Coder workspace.
+      const refusal = this.archiveDeletionRefusal({
+        workspaceId: descendantId,
+        metadata: metadata.success ? metadata.data : undefined,
+        worktreeArchiveBehavior: cascade.worktreeArchiveBehavior,
+        remoteBoxBehavior: "keep",
+        forbidCoderWorkspaceDeletion: false,
+      });
+      if (refusal != null) return refusal;
+    }
+    return undefined;
   }
 
   /**
@@ -12678,11 +12778,14 @@ export class WorkspaceService
         beforeArchiveMetadata,
         coderWorkspaceArchiveBehavior
       );
-      if (options?.forbidCoderWorkspaceDeletion === true && remoteBoxBehavior === "delete") {
-        return Err(
-          'Coder workspace archive behavior is set to "Delete", which would permanently delete the dedicated remote Coder workspace without user confirmation (unarchive cannot recreate it). Ask the user to archive this workspace manually or change the Coder archive behavior.'
-        );
-      }
+      const deletionRefusal = this.archiveDeletionRefusal({
+        workspaceId,
+        metadata: beforeArchiveMetadata,
+        worktreeArchiveBehavior,
+        remoteBoxBehavior,
+        forbidCoderWorkspaceDeletion: options?.forbidCoderWorkspaceDeletion === true,
+      });
+      if (deletionRefusal != null) return Err(deletionRefusal);
 
       const canSnapshotManagedWorktree =
         snapshotBehaviorEnabled &&
@@ -12738,9 +12841,12 @@ export class WorkspaceService
           if (!gate.success) return Err(`Cannot archive workspace: ${gate.error}`);
           releaseMutationGate = gate.data;
         }
-        // A rename by another backend that finished before the gate was taken would leave the
-        // paths read above stale; the gate now excludes renames, so this read stays current.
-        const reloaded = await this.aiService.getWorkspaceMetadata(workspaceId);
+        const reloaded = await this.archiveMetadataUnderGate({
+          workspaceId,
+          worktreeArchiveBehavior,
+          remoteBoxBehavior,
+          forbidCoderWorkspaceDeletion: options?.forbidCoderWorkspaceDeletion === true,
+        });
         if (!reloaded.success) return Err(reloaded.error);
         beforeArchiveMetadata = reloaded.data;
       }
@@ -13118,13 +13224,74 @@ export class WorkspaceService
   }
 
   /**
-   * Admission for committing an unarchive. Returns the release for whichever guard it took:
-   * a workspace use lease for a keep-mode unarchive (#4871), or the structural mutation gate
-   * when a snapshot must be restored (#4476).
+   * A shared task target works in another workspace's checkout, so it unarchives only into one
+   * that is there. While the owner is archived or gone the checkout may not be (an archive
+   * snapshots or deletes it once no living target borrows it). An owner unarchived after a delete
+   * archive, or whose archived worktree was deleted, has none either, so the checkout itself is
+   * checked, on the target's own runtime (an SSH checkout on its host).
+   */
+  private async unarchiveCheckoutRefusal(workspaceId: string): Promise<string | undefined> {
+    const lent = sharedCheckoutOwner(this.config.loadConfigOrDefault().projects, workspaceId);
+    if (lent == null) return undefined;
+    const { owner } = lent;
+    if (owner == null) {
+      return 'Cannot unarchive: this workspace works in another workspace\'s checkout (isolation "none"), and that workspace was removed with its checkout. Remove this workspace instead.';
+    }
+    if (isWorkspaceArchived(owner.archivedAt, owner.unarchivedAt)) {
+      return `Cannot unarchive: this workspace works in the checkout of ${describeWorkspaceRow(owner)}, which is archived. Unarchive that workspace first.`;
+    }
+    const missing = await this.missingCheckout(workspaceId);
+    return missing == null
+      ? undefined
+      : `Cannot unarchive: this workspace works in the checkout of ${describeWorkspaceRow(owner)} at ${missing.path}, which is missing or unreachable (${missing.error}). Restore that checkout first, or remove this workspace.`;
+  }
+
+  /** This workspace's checkout and the error, when the workspace's own runtime cannot stat it. */
+  private async missingCheckout(
+    workspaceId: string
+  ): Promise<{ path: string; error: string } | undefined> {
+    const metadata = await this.config.findWorkspaceMetadata(workspaceId);
+    if (metadata?.namedWorkspacePath == null) return undefined;
+    try {
+      await createRuntimeForWorkspace(metadata).stat(metadata.namedWorkspacePath);
+      return undefined;
+    } catch (error) {
+      return { path: metadata.namedWorkspacePath, error: getErrorMessage(error) };
+    }
+  }
+
+  /**
+   * Admission for committing an unarchive: the shared-checkout check, the guard, and that check
+   * again under the guard. Another backend's archive that deletes the owner's checkout gates this
+   * workspace too (acquireStructuralMutationGate covers the shared workspaces in that checkout),
+   * so it refuses this guard, or sees it and refuses, or finished first and is seen by the second
+   * check. The first one gives the reason before a busy guard could hide it.
    */
   private async acquireUnarchiveAdmission(
     workspaceId: string
   ): Promise<Result<() => Promise<void>>> {
+    const checkoutRefusal = await this.unarchiveCheckoutRefusal(workspaceId);
+    if (checkoutRefusal != null) return Err(checkoutRefusal);
+    const guard = await this.acquireUnarchiveGuard(workspaceId);
+    if (!guard.success) return guard;
+    let lateRefusal: string | undefined;
+    try {
+      lateRefusal = await this.unarchiveCheckoutRefusal(workspaceId);
+    } catch (error) {
+      await guard.data();
+      throw error;
+    }
+    if (lateRefusal == null) return guard;
+    await guard.data();
+    return Err(lateRefusal);
+  }
+
+  /**
+   * The guard an unarchive commits under. Returns the release for whichever it took: a workspace
+   * use lease for a keep-mode unarchive (#4871), or the structural mutation gate when a snapshot
+   * must be restored (#4476).
+   */
+  private async acquireUnarchiveGuard(workspaceId: string): Promise<Result<() => Promise<void>>> {
     const hasSnapshot = () =>
       findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
         .worktreeArchiveSnapshot != null;
@@ -13330,6 +13497,92 @@ export class WorkspaceService
     }
   }
 
+  /**
+   * Why deleting this workspace's checkout would delete another workspace's: a
+   * task(kind: "workspace") target with isolation "none" lives in it. Removal and a worktree
+   * deletion count every such target, archived or not: an archived target unarchives into this
+   * checkout, and a removal would also leave its creator link pointing at a removed row (#8700's
+   * keep cascade archives the targets of an archived owner, so a worktree deletion meets only
+   * archived ones). An archive counts only living targets, since an archived one unarchives only
+   * after this workspace, into a checkout that is there (unarchiveCheckoutRefusal). The checks sit
+   * at the sinks, so no forced or cascading removal, and no startup cleanup, gets past them.
+   */
+  private lentCheckoutRefusal(
+    workspaceId: string,
+    deletion: { action: string; counts: "every" | "living" }
+  ): string | undefined {
+    const borrowers = listCheckoutBorrowers(
+      this.config.loadConfigOrDefault().projects,
+      workspaceId
+    ).filter(
+      (row) => deletion.counts === "every" || !isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
+    );
+    if (borrowers.length === 0) return undefined;
+    const [works, them] =
+      borrowers.length === 1 ? ["works", "that workspace"] : ["work", "those workspaces"];
+    const advice =
+      deletion.counts === "every"
+        ? `Remove ${them} first; archiving is not enough.`
+        : `Remove or archive ${them} first.`;
+    return `Cannot ${deletion.action}: ${describeBorrowers(borrowers)} ${works} in its checkout (isolation "none") and would lose it. ${advice}`;
+  }
+
+  /** A removal's refusals that depend on the workspaces around it, after its pendingRemoval claim. */
+  private removalTreeRefusal(workspaceId: string): string | undefined {
+    if (this.agentTaskIntegration?.hasDescendantAgentTasks(workspaceId) === true) {
+      return DESCENDANT_WORKSPACE_REMOVE_ERROR;
+    }
+    return this.lentCheckoutRefusal(workspaceId, {
+      action: "remove this workspace",
+      counts: "every",
+    });
+  }
+
+  /**
+   * An archive's metadata read again under its mutation gate, or why it must stop there. What
+   * another backend finished before the gate is visible now, and the gate refuses what it starts
+   * later: a rename would leave the paths read before stale, and a shared workspace unarchived
+   * into this checkout would live in it (the gate covers the workspaces in this checkout, so a
+   * later unarchive refuses on it).
+   */
+  private async archiveMetadataUnderGate(
+    archive: Omit<ArchiveDeletion, "metadata">
+  ): Promise<Result<WorkspaceMetadata>> {
+    const reloaded = await this.aiService.getWorkspaceMetadata(archive.workspaceId);
+    if (!reloaded.success) return Err(reloaded.error);
+    const refusal = this.archiveDeletionRefusal({ ...archive, metadata: reloaded.data });
+    return refusal == null ? Ok(reloaded.data) : Err(refusal);
+  }
+
+  /** An archive that would delete what it must not: a lent checkout, or a forbidden Coder box. */
+  private archiveDeletionRefusal(archive: ArchiveDeletion): string | undefined {
+    if (archive.forbidCoderWorkspaceDeletion && archive.remoteBoxBehavior === "delete") {
+      return 'Coder workspace archive behavior is set to "Delete", which would permanently delete the dedicated remote Coder workspace without user confirmation (unarchive cannot recreate it). Ask the user to archive this workspace manually or change the Coder archive behavior.';
+    }
+    // Without metadata no lifecycle hook runs, so nothing is deleted.
+    const deletesCheckout =
+      archive.metadata != null &&
+      (archiveDeletesManagedWorktree(archive.metadata, archive.worktreeArchiveBehavior) ||
+        archive.remoteBoxBehavior === "delete");
+    return deletesCheckout
+      ? this.lentCheckoutRefusal(archive.workspaceId, {
+          action: "archive this workspace and delete its checkout",
+          counts: "living",
+        })
+      : undefined;
+  }
+
+  /** Why an archived workspace's managed worktree must stay: it is borrowed, or it is lent. */
+  private managedWorktreeDeletionRefusal(metadata: WorkspaceMetadata): string | undefined {
+    if (metadata.taskIsolation === "none") {
+      return "Shared-checkout sub-agents do not own a managed worktree";
+    }
+    return this.lentCheckoutRefusal(metadata.id, {
+      action: "delete this workspace's checkout",
+      counts: "every",
+    });
+  }
+
   async deleteWorktree(workspaceId: string): Promise<Result<void>> {
     let releaseMutationGate: (() => Promise<void>) | undefined;
     try {
@@ -13352,9 +13605,8 @@ export class WorkspaceService
         return Err("Only archived workspaces can delete their managed worktree");
       }
 
-      if (workspaceMetadata.taskIsolation === "none") {
-        return Err("Shared-checkout sub-agents do not own a managed worktree");
-      }
+      const checkoutRefusal = this.managedWorktreeDeletionRefusal(workspaceMetadata);
+      if (checkoutRefusal != null) return Err(checkoutRefusal);
 
       if (!isWorktreeRuntime(workspaceMetadata.runtimeConfig)) {
         return Err("Deleting a managed worktree is only supported for worktree runtimes");
@@ -14923,6 +15175,82 @@ export class WorkspaceService
         await this.clearPendingDefaultUnrelatedConsent(forkWorkspaceId);
       }
     }
+  }
+
+  /**
+   * A workspace turn's new workspace with isolation "none" (WorkspaceHost.createSharedCheckout).
+   * Like a side chat, the row persists the owner's checkout path with taskIsolation "none", which
+   * every removal path treats as "never delete this directory", and skips init, which the owner's
+   * checkout already ran. Unlike a side chat it is a persistent workspace with its own history.
+   */
+  async createSharedCheckout(
+    ownerWorkspaceId: string,
+    options: Parameters<WorkspaceHost["createSharedCheckout"]>[1]
+  ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>> {
+    const ownerMetadataResult = await this.aiService.getWorkspaceMetadata(ownerWorkspaceId);
+    if (!ownerMetadataResult.success) {
+      return Err(`Failed to get workspace metadata: ${ownerMetadataResult.error}`);
+    }
+    const ownerMetadata = ownerMetadataResult.data;
+    const owner = this.config.findWorkspace(ownerWorkspaceId);
+    if (owner == null) {
+      return Err(`Workspace not found: ${ownerWorkspaceId}`);
+    }
+
+    const workspaceId = this.config.generateStableId();
+    const projectPath = ownerMetadata.projectPath;
+    this.getOrCreateSession(workspaceId);
+    this.initStateManager.startInit(workspaceId, projectPath);
+    const initLogger = this.createInitLogger(workspaceId);
+    const initAbortController = new AbortController();
+    this.initAbortControllers.set(workspaceId, initAbortController);
+    initLogger.logStep("Sharing the creator's checkout (isolation: none) — skipping init");
+    initLogger.logComplete(0);
+
+    const metadata: FrontendWorkspaceMetadata = {
+      id: workspaceId,
+      // Unique, so the plan path and runtime identity never collide with the owner's.
+      name: `shared-${workspaceId}`,
+      title: options.title,
+      projectName: ownerMetadata.projectName,
+      projectPath,
+      projects: ownerMetadata.projects,
+      createdAt: new Date().toISOString(),
+      runtimeConfig: borrowedCheckoutRuntimeConfig(ownerMetadata.runtimeConfig),
+      namedWorkspacePath: owner.workspacePath,
+      subProjectPath: ownerMetadata.subProjectPath,
+      tags: options.tags,
+      taskIsolation: "none",
+      // The checkout stays on the owner's branch; children of this workspace branch from it.
+      taskTrunkBranch: options.trunkBranch,
+    };
+    try {
+      await this.config.addWorkspace(projectPath, metadata, {
+        refuseTakenName: true,
+        requireActiveParent: { workspaceId: ownerWorkspaceId, workspacePath: owner.workspacePath },
+        delegation: {
+          delegatedCreation: { ...options.delegatedCreation },
+          creatorWorkspaceId: options.delegatedCreation.ownerWorkspaceId,
+        },
+        // requireActiveParent checks the owner itself; this also refuses under a creator chain
+        // whose cascade archive another backend has started (#4928).
+        admit: (config) => admitCreatedWorkspace(config, options.delegatedCreation),
+        ...(options.defaultUnrelatedConsent === "caller-finalizes"
+          ? { unrelatedWorkspaceConsentPending: true as const }
+          : {}),
+      });
+    } catch (error) {
+      await this.discardCreationStateAfterRollback(workspaceId, initAbortController, true);
+      return Err(`Failed to create a workspace in the shared checkout: ${getErrorMessage(error)}`);
+    }
+
+    const registered = (await this.config.getAllWorkspaceMetadata()).find(
+      (candidate) => candidate.id === workspaceId
+    );
+    const enrichedMetadata = this.enrichFrontendMetadata(registered ?? metadata);
+    this.getOrCreateSession(workspaceId).emitMetadata(enrichedMetadata);
+    eventSpine.emit("workspace.created", { workspaceId });
+    return Ok({ metadata: enrichedMetadata });
   }
 
   /**

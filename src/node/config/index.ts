@@ -2054,6 +2054,41 @@ export type ConfigEditTransform = (
   config: ProjectsConfig
 ) => ProjectsConfig | typeof CONFIG_UNCHANGED;
 
+/** Whether a registration's required parent is still the active row it was read as. */
+function isStillActiveParent(
+  parent: Workspace | undefined,
+  workspacePath: string
+): parent is Workspace {
+  return (
+    parent?.path === workspacePath &&
+    parent.pendingRemoval == null &&
+    parent.pendingArchive == null &&
+    !isWorkspaceArchived(parent.archivedAt, parent.unarchivedAt)
+  );
+}
+
+/** addWorkspace's refusals inside its write: the caller's admission, then the required parent. */
+function assertRegistrationAdmitted(
+  config: ProjectsConfig,
+  projectPath: string,
+  options: {
+    requireActiveParent?: { workspaceId: string; workspacePath: string };
+    admit?: (config: ProjectsConfig) => void;
+  }
+): void {
+  options.admit?.(config);
+  const requiredParent = options.requireActiveParent;
+  if (requiredParent == null) return;
+  const parent = config.projects
+    .get(projectPath)
+    ?.workspaces.find((workspace) => workspace.id === requiredParent.workspaceId);
+  if (!isStillActiveParent(parent, requiredParent.workspacePath)) {
+    throw new Error(
+      `Parent workspace ${requiredParent.workspaceId} changed or is being archived/removed; retry from an active workspace.`
+    );
+  }
+}
+
 export class Config {
   readonly rootDir: string;
   readonly sessionsDir: string;
@@ -5752,26 +5787,21 @@ export class Config {
         workspaceId: string;
         runtimeConfig: WorkspaceMetadata["runtimeConfig"];
       };
+      /**
+       * A delegated creation's mark and creator link (#4983), written only on a new row in its
+       * registration write, as create() writes them.
+       */
+      delegation?: Required<Pick<Workspace, "delegatedCreation" | "creatorWorkspaceId">>;
+      /**
+       * Runs inside the registration write, before the row lands: a throw refuses the
+       * registration. A created workspace passes its creator admission (#4928) here, so another
+       * backend's cascade archive either sees the row or this write sees its marker.
+       */
+      admit?: (config: ProjectsConfig) => void;
     } = {}
   ): Promise<void> {
     await this.editConfig((config) => {
-      const requiredParent = options.requireActiveParent;
-      if (requiredParent != null) {
-        const parent = config.projects
-          .get(projectPath)
-          ?.workspaces.find((workspace) => workspace.id === requiredParent.workspaceId);
-        if (
-          parent == null ||
-          parent.path !== requiredParent.workspacePath ||
-          parent.pendingRemoval != null ||
-          parent.pendingArchive != null ||
-          isWorkspaceArchived(parent.archivedAt, parent.unarchivedAt)
-        ) {
-          throw new Error(
-            `Parent workspace ${requiredParent.workspaceId} changed or is being archived/removed; retry from an active workspace.`
-          );
-        }
-      }
+      assertRegistrationAdmitted(config, projectPath, options);
       const sourceUpdate = options.sourceRuntimeConfigUpdate;
       if (sourceUpdate != null) {
         const source = [...config.projects.values()]
@@ -5913,6 +5943,7 @@ export class Config {
           ...(options.unrelatedWorkspaceConsentPending === true
             ? { unrelatedWorkspaceConsentPending: true as const }
             : {}),
+          ...options.delegation,
         });
       }
 

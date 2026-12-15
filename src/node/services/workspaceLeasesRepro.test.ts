@@ -779,6 +779,45 @@ describe("#4928: sub-agent creation under a parent another backend is archiving"
     }
   );
 
+  // A shared workspace (task(kind: "workspace"), isolation "none") is a third registration with a
+  // creator: B shares the checkout of a workspace that root created, while A's cascade archive of
+  // root has listed the tree and paused at that workspace. Root's marker is the only one: the
+  // workspace B shares from has none and is not archived yet.
+  test("no unarchived shared workspace remains under a creator that a cascade archive committed", async () => {
+    const madeId = "made-by-root";
+    await a.config.editConfig((config) => {
+      const project = [...config.projects.values()].find((candidate) =>
+        candidate.workspaces.some((row) => row.id === rootId)
+      );
+      const rootRow = project?.workspaces.find((row) => row.id === rootId);
+      project?.workspaces.push({
+        path: `${rootRow?.path ?? ""}-made`,
+        id: madeId,
+        name: "made",
+        createdAt: "2026-12-15T00:00:00.000Z",
+        runtimeConfig: { type: "local" },
+        creatorWorkspaceId: rootId,
+      });
+      return config;
+    });
+    const paused = pauseArchiveAfterRecheck(madeId);
+    const archiving = a.workspaceService.archive(rootId);
+    await paused.reached;
+    const shared = await b.workspaceService.createSharedCheckout(madeId, {
+      title: "shared",
+      tags: {},
+      trunkBranch: "main",
+      defaultUnrelatedConsent: "none",
+      delegatedCreation: { handleId: "wst_made_shared", ownerWorkspaceId: madeId },
+    });
+    paused.release();
+    expect((await archiving).success).toBe(true);
+    expect(findWorkspaceInConfig(a.config, madeId)?.archivedAt).toBeDefined();
+    // Target assertion: the cascade left no live shared workspace under the archived creator.
+    expect(liveCreatedOf(a.config, madeId)).toEqual([]);
+    expect(shared.success ? "registered" : shared.error).toContain("being archived");
+  });
+
   test("control: archiving a workspace that was never registered refuses as not found", async () => {
     const archived = await a.workspaceService.archive("never-registered");
     expect(archived.success ? "archived" : archived.error).toContain("Workspace not found");

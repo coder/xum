@@ -93,7 +93,14 @@ import {
 } from "@/node/services/utils/messageIds";
 import { defaultModel } from "@/common/utils/ai/models";
 import { SCRATCH_PROJECT_CONFIG_KEY } from "@/common/constants/scratch";
-import { RUNTIME_MODE, type RuntimeConfig } from "@/common/types/runtime";
+import {
+  RUNTIME_MODE,
+  runtimeModeSupportsSharedTaskWorkspace,
+  type RuntimeConfig,
+} from "@/common/types/runtime";
+import type { TaskIsolation } from "@/common/utils/tools/toolDefinitions";
+import { getRuntimeType } from "@/node/runtime/initHook";
+import { countActiveAgentTasks } from "@/node/services/agentTaskIndex";
 import type { FrontendWorkspaceMetadata, WorkspaceMetadata } from "@/common/types/workspace";
 import type { ProjectsConfig } from "@/common/types/project";
 import { AgentIdSchema } from "@/common/orpc/schemas";
@@ -122,7 +129,12 @@ import {
 } from "@/node/services/agentTaskReawakenAi";
 import { formatReawakenChangedMessage } from "@/constants/taskMessages";
 import type { AgentPeerMessageMeta } from "@/common/utils/agentMessageEnvelope";
-import type { ErrorEvent, StreamAbortEvent, StreamEndEvent } from "@/common/types/stream";
+import type {
+  ErrorEvent,
+  ParallelSlotWait,
+  StreamAbortEvent,
+  StreamEndEvent,
+} from "@/common/types/stream";
 import { formatSendMessageError } from "@/node/services/utils/sendMessageError";
 import { getErrorMessage } from "@/common/utils/errors";
 import { resolveWorkspaceTurnOwners } from "@/node/services/workspaceTurnOwners";
@@ -404,6 +416,18 @@ export interface WorkspaceTurnCreateArgs {
   /** Explicit speed override; like model and thinking it outranks the target's saved choice. */
   serviceTier?: ServiceTier;
   parentRuntimeAiSettings?: { modelString?: string; thinkingLevel?: ThinkingLevel };
+  /**
+   * Checkout of a new workspace. "none" shares the owner's checkout (worktree and SSH owners with
+   * one project; elsewhere the default applies), "fork" and omitted create a new checkout. The
+   * task schema refuses it with mode "existing" and, for "none", with a branch.
+   */
+  isolation?: TaskIsolation | null;
+  /**
+   * A caller that waits for a parallel slot (createWorkspaceTurnWhenSlotFree). The slot claim,
+   * under the task-creation lock and before anything is persisted or provisioned, tells it when
+   * the turn is refused over maxParallelAgentTasks, and refuses the turn once its signal aborted.
+   */
+  parallelSlotWaiter?: ParallelSlotWaiter;
   workspace?: {
     mode?: "new" | "fork" | "existing";
     workspaceId?: string;
@@ -562,6 +586,82 @@ const WORKSPACE_TURN_RECOVERABLE_STREAM_ERRORS: ReadonlySet<StreamErrorType> = n
   "aborted",
   "context_exceeded",
 ]);
+
+/**
+ * The branch a new workspace turn starts from. An omitted trunkBranch is the owner's branch: for
+ * a worktree owner, the branch its checkout is on now, which an auto-named owner's workspace name
+ * does not name. Where the checkout is not read, an isolation "none" owner falls back to the
+ * branch its shared checkout was on when it was created, since its synthetic name names none.
+ */
+async function resolveWorkspaceTurnTrunkBranch(
+  requested: string | null | undefined,
+  owner: { workspace: WorkspaceConfigEntry } | null,
+  ownerMeta: { name: string; runtimeConfig: RuntimeConfig },
+  checkout: () => { runtime: Runtime; workspacePath: string }
+): Promise<string> {
+  const sharedBranch =
+    owner?.workspace.taskIsolation === "none"
+      ? coerceNonEmptyString(owner.workspace.taskTrunkBranch)
+      : undefined;
+  return (
+    coerceNonEmptyString(requested) ??
+    (await readWorkspaceBranch(ownerMeta.runtimeConfig, sharedBranch ?? ownerMeta.name, checkout))
+  );
+}
+
+/** A createWorkspaceTurn caller that waits for a parallel slot instead of failing. */
+interface ParallelSlotWaiter {
+  onLimitReached: (running: number, maxParallel: number) => void;
+  abortSignal?: AbortSignal;
+}
+
+/**
+ * Passes on only a wait that differs from the last one: a call that every change to the line
+ * tells its place, or that rejoins the line after it was woken, hears no repeat.
+ */
+function changedSlotWaits(
+  onSlotWait: (wait: ParallelSlotWait) => void
+): (wait: ParallelSlotWait) => void {
+  let last: ParallelSlotWait | undefined;
+  return (wait) => {
+    if (
+      last?.place === wait.place &&
+      last.running === wait.running &&
+      last.maxParallel === wait.maxParallel
+    ) {
+      return;
+    }
+    last = wait;
+    onSlotWait(wait);
+  };
+}
+
+/** A createWorkspaceTurnWhenSlotFree call in this backend's line for a parallel slot. */
+interface WaitingForParallelSlot {
+  wake: () => void;
+  /** Its 1-based place in the line, after each change to the line. */
+  placed: (place: number) => void;
+}
+
+const PARALLEL_SLOT_WAIT_INTERRUPTED =
+  "Task.createWorkspaceTurn: interrupted while waiting for a parallel slot; no workspace was created";
+
+/**
+ * Refuses a turn while maxParallelAgentTasks turns are active, telling a caller that waits. A
+ * waiting caller interrupted after it was woken is refused too, so no stopped call starts work.
+ */
+function claimParallelSlot(
+  activeCount: number,
+  maxParallel: number,
+  waiter: ParallelSlotWaiter | undefined
+): Result<void, string> {
+  if (waiter?.abortSignal?.aborted === true) return Err(PARALLEL_SLOT_WAIT_INTERRUPTED);
+  if (activeCount < maxParallel) return Ok(undefined);
+  waiter?.onLimitReached(activeCount, maxParallel);
+  return Err(
+    `Task.createWorkspaceTurn: maxParallelAgentTasks exceeded (active=${activeCount}, max=${maxParallel})`
+  );
+}
 
 /** Marker persisted by settleStaleWorkspaceTurn when restart recovery interrupts a handle. */
 const WORKSPACE_TURN_STALE_RESTART_ERROR = "Workspace turn interrupted after restart";
@@ -1008,6 +1108,17 @@ export class WorkspaceTurnManager {
   private readonly silentLateHandleIds = new Set<string>();
   private readonly workspaceLifecycleLocks = new MutexMap<string>();
   private readonly pendingWorkspaceTurnWaitersByHandleId = new Map<string, WorkspaceTurnWaiter[]>();
+  /**
+   * Wakes of createWorkspaceTurnWhenSlotFree calls that wait for a parallel slot, oldest first.
+   * Nothing of such a call is persisted or provisioned yet, so a restart only ends its tool call.
+   */
+  private readonly parallelSlotWaiters: WaitingForParallelSlot[] = [];
+  /**
+   * How often waiting calls recheck capacity while any wait. A slot another backend frees sends
+   * this backend no signal, so its waiters would otherwise wait for an unrelated local event.
+   */
+  parallelSlotRecheckMs = 10_000;
+  private parallelSlotRecheck: ReturnType<typeof setInterval> | undefined;
   private readonly activeWorkspaceTurnHandleByWorkspaceId = new LiveWorkspaceTurnRegistrations(
     (workspaceId) => this.taskHost.onWorkspaceTurnRegistered(workspaceId),
     (workspaceId) => this.taskHost.onWorkspaceTurnRegistrationReleased(workspaceId)
@@ -1746,6 +1857,125 @@ export class WorkspaceTurnManager {
       : validation;
   }
 
+  /**
+   * createWorkspaceTurn for a caller that queues over maxParallelAgentTasks, as a sub-agent does
+   * (the task tool). With no free slot the call waits, persisting and provisioning nothing, until
+   * the task queue drain wakes it (wakeParallelSlotWaiters), and then tries again. `onSlotWait`
+   * hears its place in line when it starts to wait and each time the place changes.
+   */
+  async createWorkspaceTurnWhenSlotFree(
+    args: WorkspaceTurnCreateArgs & {
+      abortSignal?: AbortSignal;
+      onSlotWait?: (wait: ParallelSlotWait) => void;
+    }
+  ): Promise<Result<WorkspaceTurnCreateResult, string>> {
+    const { abortSignal, onSlotWait, ...turnArgs } = args;
+    const tellSlotWait = onSlotWait != null ? changedSlotWaits(onSlotWait) : undefined;
+    for (let woken = false; ; woken = true) {
+      const limit = { reached: false, running: 0, maxParallel: 0 };
+      const created = await this.createWorkspaceTurn({
+        ...turnArgs,
+        parallelSlotWaiter: {
+          onLimitReached: (running, maxParallel) => {
+            Object.assign(limit, { reached: true, running, maxParallel });
+          },
+          abortSignal,
+        },
+      });
+      if (!limit.reached) {
+        // A woken call that failed for another reason left its slot to the next waiting call.
+        if (woken) this.taskHost.scheduleMaybeStartQueuedTasks();
+        return created;
+      }
+      // An owner whose own turn holds a slot is refused, as before waiting existed: waiting while
+      // holding it can deadlock a tree, and lending it lets each nested level add a turn.
+      if (await this.ownerHoldsParallelSlot(args.ownerWorkspaceId)) return created;
+      const waited = await this.waitForParallelSlot(abortSignal, (place) =>
+        tellSlotWait?.({ place, running: limit.running, maxParallel: limit.maxParallel })
+      );
+      if (!waited.success) return waited;
+    }
+  }
+
+  /**
+   * Whether the owner's own turn counts toward maxParallelAgentTasks: it is a sub-agent the agent
+   * count includes, or the target of a workspace turn the turn count includes. Read without
+   * touching foreground-await state, which every concurrent count reads.
+   */
+  private async ownerHoldsParallelSlot(ownerWorkspaceId: string): Promise<boolean> {
+    const owner = findWorkspaceEntry(this.config.loadConfigOrDefault(), ownerWorkspaceId);
+    const ownerAsTask = owner?.workspace.parentWorkspaceId != null ? [owner.workspace] : [];
+    const countsAsTask =
+      countActiveAgentTasks(ownerAsTask, {
+        isStreaming: (workspaceId) => this.aiService.isStreaming(workspaceId),
+        isForegroundAwaiting: (workspaceId) => this.taskHost.isForegroundAwaiting(workspaceId),
+      }) > 0;
+    if (countsAsTask) return true;
+    const ownerTurns = (
+      await this.taskHandleStore.listAllWorkspaceTurns({
+        statuses: COUNTED_WORKSPACE_TURN_STATUSES,
+      })
+    ).filter((record) => record.workspaceId === ownerWorkspaceId);
+    return (await this.countActiveWorkspaceTurns(ownerTurns)) > 0;
+  }
+
+  /**
+   * Waits until wakeParallelSlotWaiters wakes this call or the caller aborts. `placed` hears the
+   * call's place in line when it joins the line and after each change to the line.
+   */
+  private async waitForParallelSlot(
+    abortSignal: AbortSignal | undefined,
+    placed: (place: number) => void
+  ): Promise<Result<void, string>> {
+    const interrupted = Err(PARALLEL_SLOT_WAIT_INTERRUPTED);
+    if (abortSignal?.aborted) return interrupted;
+    const wake = Promise.withResolvers<boolean>();
+    const waiter: WaitingForParallelSlot = { wake: () => wake.resolve(true), placed };
+    const onAbort = () => wake.resolve(false);
+    this.parallelSlotWaiters.push(waiter);
+    waiter.placed(this.parallelSlotWaiters.length);
+    this.parallelSlotRecheck ??= setInterval(
+      () => this.taskHost.scheduleMaybeStartQueuedTasks(),
+      this.parallelSlotRecheckMs
+    );
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
+    // The slot this owner gave up, or one that freed before this call waited, may be free now.
+    this.taskHost.scheduleMaybeStartQueuedTasks();
+    try {
+      return (await wake.promise) ? Ok(undefined) : interrupted;
+    } finally {
+      abortSignal?.removeEventListener("abort", onAbort);
+      const index = this.parallelSlotWaiters.indexOf(waiter);
+      if (index !== -1) this.parallelSlotWaiters.splice(index, 1);
+      this.reportParallelSlotPlaces();
+      if (this.parallelSlotWaiters.length === 0) {
+        clearInterval(this.parallelSlotRecheck);
+        this.parallelSlotRecheck = undefined;
+      }
+    }
+  }
+
+  /**
+   * Wakes as many waiting createWorkspaceTurnWhenSlotFree calls as slots are free, oldest first.
+   * TaskService's queue drain calls it after queued sub-agents took their slots. A woken call
+   * claims its slot under the task-creation lock, and waits again if another creation took it.
+   */
+  async wakeParallelSlotWaiters(): Promise<void> {
+    if (this.parallelSlotWaiters.length === 0) return;
+    const cfg = this.config.loadConfigOrDefault();
+    const freeSlots =
+      (cfg.taskSettings ?? DEFAULT_TASK_SETTINGS).maxParallelAgentTasks -
+      this.taskHost.countActiveAgentTasks(cfg) -
+      (await this.countActiveWorkspaceTurns());
+    for (const waiter of this.parallelSlotWaiters.splice(0, freeSlots)) waiter.wake();
+    this.reportParallelSlotPlaces();
+  }
+
+  /** Tells each waiting call its place in line (changedSlotWaits drops a repeat). */
+  private reportParallelSlotPlaces(): void {
+    this.parallelSlotWaiters.forEach((waiter, index) => waiter.placed(index + 1));
+  }
+
   async createWorkspaceTurn(
     args: WorkspaceTurnCreateArgs
   ): Promise<Result<WorkspaceTurnCreateResult, string>> {
@@ -1827,18 +2057,12 @@ export class WorkspaceTurnManager {
       statuses: COUNTED_WORKSPACE_TURN_STATUSES,
     });
     const activeAgentCount = this.taskHost.countActiveAgentTasks(cfg);
-    const ensureParallelSlot = async (): Promise<Result<void, string>> => {
-      const activeWorkspaceTurnCount = await this.countActiveWorkspaceTurns(
-        statusActiveWorkspaceTurns
+    const ensureParallelSlot = async (): Promise<Result<void, string>> =>
+      claimParallelSlot(
+        activeAgentCount + (await this.countActiveWorkspaceTurns(statusActiveWorkspaceTurns)),
+        taskSettings.maxParallelAgentTasks,
+        args.parallelSlotWaiter
       );
-      const activeCount = activeAgentCount + activeWorkspaceTurnCount;
-      if (activeCount >= taskSettings.maxParallelAgentTasks) {
-        return Err(
-          `Task.createWorkspaceTurn: maxParallelAgentTasks exceeded (active=${activeCount}, max=${taskSettings.maxParallelAgentTasks})`
-        );
-      }
-      return Ok(undefined);
-    };
 
     const handleId = `${WORKSPACE_TURN_TASK_ID_PREFIX}${this.config.generateStableId()}`;
     const turnId = this.config.generateStableId();
@@ -2040,11 +2264,12 @@ export class WorkspaceTurnManager {
           },
           isWorkspaceProjectTrustedIn(cfg.projects, parentMeta)
         );
-      // An omitted trunkBranch is the owner's branch: for a worktree owner, the branch its
-      // checkout is on, which an auto-named owner's workspace name does not name.
-      const trunkBranch =
-        coerceNonEmptyString(args.workspace?.trunkBranch) ??
-        (await readWorkspaceBranch(parentMeta.runtimeConfig, parentMeta.name, buildOwnerContext));
+      const trunkBranch = await resolveWorkspaceTurnTrunkBranch(
+        args.workspace?.trunkBranch,
+        parentEntry,
+        parentMeta,
+        buildOwnerContext
+      );
       // Owner-side vouching for the created checkout's agent definitions requires proof
       // that the target's base IS the branch actually checked out in the owner. The
       // workspace name cannot prove it: branch→name sanitization is not injective
@@ -2145,34 +2370,18 @@ export class WorkspaceTurnManager {
       const delegatedCreation = { handleId, ownerWorkspaceId };
       const defaultUnrelatedConsent =
         args.workspace?.disposable === true ? ("none" as const) : ("caller-finalizes" as const);
-      const createResult: Result<
-        { metadata: FrontendWorkspaceMetadata; createdBranch?: boolean },
-        string
-      > = ownerIsScratch
-        ? // A scratch chat is materialized once createScratch resolves (plain directory, no init).
-          await this.workspaceService.createScratch(title, tags, {
-            defaultUnrelatedConsent,
-            delegatedCreation,
-          })
-        : await this.workspaceService.create(
-            parentMeta.projectPath,
-            args.workspace?.branchName,
-            trunkBranch,
-            title,
-            parentMeta.runtimeConfig,
-            parentMeta.subProjectPath,
-            false,
-            tags,
-            // The agentId validation below reads the target checkout under the task mutex, so
-            // a local worktree must be populated before create() resolves. The default consent is
-            // granted when this turn settles (afterHandleWrite); disposable targets never get it.
-            {
-              awaitMaterialization: true,
-              defaultUnrelatedConsent,
-              // Binds the row to this handle and owner until the record below persists (#4983).
-              delegatedCreation,
-            }
-          );
+      const createResult = await this.createWorkspaceTurnTarget({
+        ownerWorkspaceId,
+        owner: parentMeta,
+        ownerIsScratch,
+        isolation: args.isolation,
+        branchName: args.workspace?.branchName,
+        trunkBranch,
+        title,
+        tags,
+        defaultUnrelatedConsent,
+        delegatedCreation,
+      });
       if (!createResult.success) {
         return Err(`Task.createWorkspaceTurn: workspace create failed (${createResult.error})`);
       }
@@ -3713,6 +3922,8 @@ export class WorkspaceTurnManager {
       let stopBlockingRequester: (() => void) | null = this.taskHost.startForegroundAwait(
         options.requestingWorkspaceId
       );
+      // A requester waiting in the foreground holds no slot, which a call waiting for one can take.
+      this.taskHost.scheduleMaybeStartQueuedTasks();
       const shouldBackgroundOnQueuedMessage = options.backgroundOnMessageQueued ?? true;
 
       const cleanup = () => {
@@ -5435,6 +5646,62 @@ export class WorkspaceTurnManager {
       statuses: COUNTED_WORKSPACE_TURN_STATUSES,
     });
     return { count: await this.countActiveWorkspaceTurns(scan.records), complete: scan.complete };
+  }
+
+  /** A new turn's workspace: a scratch chat, the owner's checkout (isolation "none") or a new one. */
+  private async createWorkspaceTurnTarget(params: {
+    ownerWorkspaceId: string;
+    owner: WorkspaceMetadata;
+    ownerIsScratch: boolean;
+    isolation: TaskIsolation | null | undefined;
+    branchName: string | null | undefined;
+    trunkBranch: string;
+    title: string;
+    tags: Record<string, string>;
+    defaultUnrelatedConsent: "caller-finalizes" | "none";
+    delegatedCreation: { handleId: string; ownerWorkspaceId: string };
+  }): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }, string>> {
+    const { owner, title, tags, trunkBranch, defaultUnrelatedConsent, delegatedCreation } = params;
+    if (params.ownerIsScratch) {
+      // A scratch chat is materialized once createScratch resolves (plain directory, no init).
+      return await this.workspaceService.createScratch(title, tags, {
+        defaultUnrelatedConsent,
+        delegatedCreation,
+      });
+    }
+    // Shared where a sub-agent's isolation "none" is: worktree and SSH owners (multi-project
+    // owners were refused). Elsewhere the default applies, as for a sub-agent.
+    if (
+      params.isolation === "none" &&
+      runtimeModeSupportsSharedTaskWorkspace(getRuntimeType(owner.runtimeConfig))
+    ) {
+      return await this.workspaceService.createSharedCheckout(params.ownerWorkspaceId, {
+        title,
+        tags,
+        trunkBranch,
+        defaultUnrelatedConsent,
+        delegatedCreation,
+      });
+    }
+    return await this.workspaceService.create(
+      owner.projectPath,
+      params.branchName ?? undefined,
+      trunkBranch,
+      title,
+      owner.runtimeConfig,
+      owner.subProjectPath,
+      false,
+      tags,
+      // The agentId validation below reads the target checkout under the task mutex, so
+      // a local worktree must be populated before create() resolves. The default consent is
+      // granted when this turn settles (afterHandleWrite); disposable targets never get it.
+      {
+        awaitMaterialization: true,
+        defaultUnrelatedConsent,
+        // Binds the row to this handle and owner until the record below persists (#4983).
+        delegatedCreation,
+      }
+    );
   }
 
   async countActiveWorkspaceTurns(

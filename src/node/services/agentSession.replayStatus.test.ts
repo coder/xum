@@ -15,7 +15,7 @@ import {
 } from "@/common/orpc/types";
 import { createMuxMessage } from "@/common/types/message";
 import { Err } from "@/common/types/result";
-import type { BashSandboxApprovalEvent } from "@/common/types/stream";
+import type { BashSandboxApprovalEvent, ParallelSlotWaitEvent } from "@/common/types/stream";
 import { sandboxApprovalManager } from "@/node/services/agentSandbox/sandboxApprovalManager";
 
 import { createAgentSessionHarness, type AgentSessionHarness } from "./agentSession.testHarness";
@@ -147,5 +147,27 @@ describe("replayHistory historyReplayStatus", () => {
     await answer;
     const after = await replay(h);
     expect(after.events.some((event) => event.type === "bash-sandbox-approval")).toBe(false);
+  });
+
+  it("replays the latest place of a task call that waits for a parallel slot, until it stops", async () => {
+    const h = await setup(false);
+    const slotWait = (place: number | null): ParallelSlotWaitEvent => ({
+      type: "parallel-slot-wait",
+      workspaceId,
+      toolCallId: "call-in-line",
+      wait: place === null ? null : { place, running: 2, maxParallel: 2 },
+      timestamp: 1,
+    });
+    h.aiEmitter.emit("parallel-slot-wait", slotWait(2));
+    h.aiEmitter.emit("parallel-slot-wait", slotWait(1));
+
+    const waiting = await replay(h);
+    expect(waiting.events.filter((event) => event.type === "parallel-slot-wait")).toEqual([
+      slotWait(1),
+    ]);
+
+    h.aiEmitter.emit("parallel-slot-wait", slotWait(null));
+    const after = await replay(h);
+    expect(after.events.some((event) => event.type === "parallel-slot-wait")).toBe(false);
   });
 });

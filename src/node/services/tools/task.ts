@@ -19,7 +19,12 @@ import {
   type RuntimeMode,
 } from "@/common/types/runtime";
 import type { Result } from "@/common/types/result";
-import type { BridgedBashCall, TaskCreatedEvent } from "@/common/types/stream";
+import type {
+  BridgedBashCall,
+  ParallelSlotWait,
+  ParallelSlotWaitEvent,
+  TaskCreatedEvent,
+} from "@/common/types/stream";
 import { log } from "@/node/services/log";
 import {
   ForegroundWaitBackgroundedError,
@@ -27,6 +32,7 @@ import {
 } from "@/node/services/taskService";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 
+import { formatParallelSlotWait } from "@/common/utils/tools/parallelSlotWait";
 import { buildTaskGroupLaunches } from "@/common/utils/tools/taskGroups";
 import { pageTaskReportForResult } from "@/common/utils/tools/pageToolText";
 import {
@@ -364,6 +370,58 @@ function emitTaskCreatedEvent(params: {
     } satisfies TaskCreatedEvent,
     "task"
   );
+}
+
+/**
+ * Shows a task(kind: "workspace") call that waits for a parallel slot, for as long as it waits.
+ * A call the model made gets a parallel-slot-wait event for each place in line, and one without a
+ * wait once its creation settles (`settled`); its card shows the wait in between. A bridged call
+ * has no card, so its `xum tool` process prints each place instead.
+ */
+function parallelSlotWaitDisplay(params: {
+  config: ToolConfiguration;
+  workspaceId: string;
+  toolCallId: string | undefined;
+  bridged: BridgedCall | undefined;
+}): {
+  onSlotWait: (wait: ParallelSlotWait) => void;
+  settled: <T>(creating: Promise<T>) => Promise<T>;
+} {
+  const { config, workspaceId, toolCallId, bridged } = params;
+  if (bridged != null) {
+    return {
+      onSlotWait: (wait) => bridged.notice?.(formatParallelSlotWait(wait)),
+      settled: (creating) => creating,
+    };
+  }
+  let waited = false;
+  const show = (wait: ParallelSlotWait | null) => {
+    if (toolCallId == null) return;
+    emitChatEventBestEffort(
+      config,
+      {
+        type: "parallel-slot-wait",
+        workspaceId,
+        toolCallId,
+        wait,
+        timestamp: nodeClock.nowMs(),
+      } satisfies ParallelSlotWaitEvent,
+      "task"
+    );
+  };
+  return {
+    onSlotWait: (wait) => {
+      waited = true;
+      show(wait);
+    },
+    settled: async (creating) => {
+      try {
+        return await creating;
+      } finally {
+        if (waited) show(null);
+      }
+    },
+  };
 }
 
 /**
@@ -934,7 +992,8 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
       }
 
       if (kind === "workspace") {
-        const created = await workspaceTurnManager.createWorkspaceTurn({
+        const slotWait = parallelSlotWaitDisplay({ config, workspaceId, toolCallId, bridged });
+        const creating = workspaceTurnManager.createWorkspaceTurnWhenSlotFree({
           ownerWorkspaceId: workspaceId,
           prompt,
           title,
@@ -946,6 +1005,11 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
             : {}),
           serviceTier: aiOverrides.serviceTier,
           ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
+          isolation,
+          // A turn over maxParallelAgentTasks waits for a slot before anything is created, as a
+          // sub-agent queues; interrupting this call ends the wait.
+          abortSignal,
+          onSlotWait: slotWait.onSlotWait,
           attentionPolicy,
           workspace: {
             mode: workspace?.mode ?? "new",
@@ -958,6 +1022,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
             ...(workspace?.disposable != null ? { disposable: workspace.disposable } : {}),
           },
         });
+        const created = await slotWait.settled(creating);
         if (!created.success) {
           throw new Error(created.error);
         }

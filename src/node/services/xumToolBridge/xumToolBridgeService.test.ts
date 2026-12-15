@@ -6,7 +6,11 @@ import * as path from "node:path";
 import { jsonSchema, tool, type Tool } from "ai";
 import { z } from "zod";
 import { DisposableTempDir } from "@/node/services/tempDir";
-import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
+import {
+  XUM_TOOL_NOTICES_MEDIA_TYPE,
+  XUM_TOOL_TOKEN_ENV,
+  XUM_TOOL_URL_ENV,
+} from "@/common/constants/xumToolBridge";
 import {
   MAX_BASH_RESULT_MEDIA_BYTES,
   MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST,
@@ -19,6 +23,7 @@ import type { XumCliLaunch } from "./shim";
 import { BashCallResultTake } from "./tokenRegistry";
 import {
   BRIDGE_OPS,
+  BridgeRefusal,
   XumToolBridgeService,
   type BashCallBridgeGrant,
   type BridgeOp,
@@ -116,6 +121,59 @@ describe("XumToolBridgeService", () => {
     expect(odd.status).toBe(500);
     expect(JSON.stringify(odd.body)).not.toContain("kept on the host");
     expect((await post(grant, "toString")).status).toBe(404);
+  });
+
+  test("an operation's notices go only to a client that asks for them, before its answer", async () => {
+    const { bridge } = createBridge({
+      waits: ({ notice }) => {
+        notice("2nd in line");
+        notice("1st in line");
+        return Promise.resolve({ started: true });
+      },
+      refused: ({ notice }) => {
+        notice("1st in line");
+        return Promise.reject(new BridgeRefusal(409, "the slot went elsewhere"));
+      },
+    });
+    const grant = await openCall(bridge, "ws-a", "call-1");
+    const asking = async (op: string) => {
+      const response = await fetch(`${grant.env[XUM_TOOL_URL_ENV]}/${op}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${grant.env[XUM_TOOL_TOKEN_ENV]}`,
+          accept: XUM_TOOL_NOTICES_MEDIA_TYPE,
+        },
+        body: "{}",
+      });
+      const lines = (await response.text()).split("\n");
+      return {
+        status: response.status,
+        lines: lines.map((line): unknown => line && JSON.parse(line)),
+      };
+    };
+
+    expect(await post(grant, "waits")).toEqual({
+      status: 200,
+      body: { ok: true, result: { started: true } },
+    });
+    expect(await asking("waits")).toEqual({
+      status: 200,
+      lines: [
+        { notice: "2nd in line" },
+        { notice: "1st in line" },
+        { ok: true, result: { started: true }, status: 200 },
+        "",
+      ],
+    });
+    // The status line went out with the first notice: the answer line carries the refusal's.
+    expect(await asking("refused")).toEqual({
+      status: 200,
+      lines: [
+        { notice: "1st in line" },
+        { ok: false, error: { message: "the slot went elsewhere" }, status: 409 },
+        "",
+      ],
+    });
   });
 
   test("a token reaches only its own workspace's bridge", async () => {

@@ -84,6 +84,7 @@ function setup() {
       openWork,
       holders: new BridgedHolders(),
       stopping: () => false,
+      notice: () => undefined,
     });
   };
   return {

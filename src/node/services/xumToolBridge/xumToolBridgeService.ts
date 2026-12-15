@@ -20,7 +20,11 @@ import { randomUUID } from "node:crypto";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Tool } from "ai";
-import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
+import {
+  XUM_TOOL_NOTICES_MEDIA_TYPE,
+  XUM_TOOL_TOKEN_ENV,
+  XUM_TOOL_URL_ENV,
+} from "@/common/constants/xumToolBridge";
 import type {
   BridgeErrorBody,
   BridgedToolCallAnswer,
@@ -75,6 +79,8 @@ export type BridgeOp = (request: {
   holders: BridgedHolders;
   /** True once Xum began to stop: a call it cuts then is left open in the side log. */
   stopping: () => boolean;
+  /** Prints a line on the CLI's stderr now, if it asked for notices (bridgedCall.ts). */
+  notice: (text: string) => void;
 }) => Promise<unknown>;
 
 export class BridgeRefusal extends Error {
@@ -134,7 +140,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
     const { name, tool } = requestedTool(call, input);
     return describeBridgedTool(name, tool);
   },
-  call: async ({ call, input, signal, sideLog, openWork, holders, stopping }) => {
+  call: async ({ call, input, signal, sideLog, openWork, holders, stopping, notice }) => {
     const { name, tool } = requestedTool(call, input);
     if (call.resultTake.closed) refuseAfterResult(name);
     const request = input as Partial<BridgedToolCallRequest>;
@@ -183,6 +189,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
           isHeld: (taskId) => holders.isHeld(taskId),
           answered: holds.drop,
           bashCall: { messageId: key.messageId, toolCallId: key.parentToolCallId },
+          notice,
         }),
       });
       const ui_only = getToolOutputUiOnly(output) ?? null;
@@ -365,10 +372,27 @@ export interface XumToolBridgeServiceOptions {
   ops?: Readonly<Record<string, BridgeOp>>;
 }
 
-function send(res: http.ServerResponse, status: number, body: unknown): void {
+type BridgeAnswerBody = { ok: true; result: unknown } | { ok: false; error: BridgeErrorBody };
+
+function send(res: http.ServerResponse, status: number, body: BridgeAnswerBody): void {
   if (res.writableEnded || res.destroyed) return;
+  // A notice sent the status line already: the answer is the last line, with its own status.
+  if (res.headersSent) {
+    res.end(`${JSON.stringify({ ...body, status })}\n`);
+    return;
+  }
   res.writeHead(status, { "content-type": "application/json" });
   res.end(JSON.stringify(body));
+}
+
+/** Writes each notice as a line, for a CLI that asked for them; drops them otherwise. */
+function noticeLines(req: http.IncomingMessage, res: http.ServerResponse): (text: string) => void {
+  if (req.headers.accept?.includes(XUM_TOOL_NOTICES_MEDIA_TYPE) !== true) return () => undefined;
+  return (text) => {
+    if (res.writableEnded || res.destroyed) return;
+    if (!res.headersSent) res.writeHead(200, { "content-type": XUM_TOOL_NOTICES_MEDIA_TYPE });
+    res.write(`${JSON.stringify({ notice: text })}\n`);
+  };
 }
 
 async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
@@ -591,6 +615,7 @@ export class XumToolBridgeService {
       openWork: this.openWork,
       holders: this.holders,
       stopping: () => this.stopping,
+      notice: noticeLines(req, res),
     });
     if (call.revoked.aborted) throw new BridgeRefusal(401, "the token was revoked during the call");
     return result;
