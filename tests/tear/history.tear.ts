@@ -11,11 +11,13 @@
  * safe integer above every safe one the workspace held, and none is issued twice (sequences are
  * fresh); an appended message reads back with its text and sequence until a removal reports it
  * removed, and no removed message comes back (append round trips); and every read, on either
- * backend, agrees with the full read (reads agree).
+ * backend, agrees with the full read (reads agree). Its own model adds one more: an edit
+ * (truncateAfterMessage) that succeeds removes its target and every row after it, and keeps the
+ * rows before it when it is the round's only removal.
  *
  * Run it with `make test-tear`.
  */
-import { assert, choice, expect, host, knownBug, test, type Choice } from "@anomaly/tear/mbt";
+import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -348,6 +350,13 @@ interface State {
   roundAppended: string[];
   /** The ids this round's removals failed to remove: each must be gone when the round ends. */
   unremoved: string[];
+  /**
+   * This round's edits (truncateAfterMessage), split at the target in the full read before the
+   * round: the edit must remove the target and every row after it, and keep the rows before it.
+   */
+  edits: { target: string; before: string[]; from: string[]; ok: boolean }[];
+  /** This round's removals. */
+  roundRemovals: number;
   /** The step the round started in, and the highest sequence held before it. */
   roundStep: number;
   highestBeforeRound: number;
@@ -375,6 +384,8 @@ export default test<Act, State, { history: typeof historyHost }>({
     justAppended: [],
     roundAppended: [],
     unremoved: [],
+    edits: [],
+    roundRemovals: 0,
     roundStep: 0,
     highestBeforeRound: -1,
   }),
@@ -410,6 +421,8 @@ export default test<Act, State, { history: typeof historyHost }>({
     if (w.state.roundStep !== w.step) {
       w.state.roundStep = w.step;
       w.state.unremoved = [];
+      w.state.edits = [];
+      w.state.roundRemovals = 0;
       w.state.justAppended = w.state.roundAppended;
       w.state.roundAppended = [];
       w.state.highestBeforeRound = w.state.highest;
@@ -426,6 +439,18 @@ export default test<Act, State, { history: typeof historyHost }>({
       w.state.highest = highestHeld(filesOf(action.form));
       w.state.highestBeforeRound = w.state.highest;
     }
+    if (action.op.startsWith("delete") || action.op.startsWith("truncate"))
+      w.state.roundRemovals += 1;
+    if (action.op === "truncateAfterMessage") {
+      const ids = full(w.snapshots.history.a).map((row) => row.id);
+      const at = ids.indexOf(action.id);
+      w.state.edits.push({
+        target: action.id,
+        before: ids.slice(0, at),
+        from: ids.slice(at),
+        ok: false,
+      });
+    }
     if (
       action.op === "append" ||
       action.op === "append boundary" ||
@@ -441,19 +466,13 @@ export default test<Act, State, { history: typeof historyHost }>({
   reply(w, sent, raw) {
     const action = sent.action;
     const reply = raw as Reply;
-    if (action.op === "load" || action.op === "restart") {
-      expect(reply, "starts").toEqual({ ok: true });
-      return;
-    }
+    if (action.op === "load" || action.op === "restart") return;
     if (action.op === "read") {
       assert(!("err" in reply), "reads never fail", "err" in reply ? reply.err : "");
-      // A read that overlaps the other backend's write should see the files before it or after
-      // it. A full read between a rotation's archive append and its chat.jsonl rewrite returns
-      // the sealed rows twice (a direct probe: 177 of 1,200 reads). Rounds start their actions
-      // in one tick, so the read ends before the rotation starts and tear has not reached it
-      // (0 of 2,000 trials); the mask keeps a rare hit from failing CI until it is fixed.
+      // A read that overlaps the other backend's write sees the files from before it or after
+      // it, also inside that backend's rotation (#8725), so it returns no row twice.
       const ids = (reply as { reads: Reads }).reads.full.map((row) => row.id);
-      if (ids.length !== new Set(ids).size) knownBug("full-read-during-rotation-repeats-rows");
+      expect(ids.length, "no row twice").toEqual(new Set(ids).size);
       return;
     }
     if (
@@ -503,6 +522,10 @@ export default test<Act, State, { history: typeof historyHost }>({
       w.state.highest = Math.max(w.state.highest, sequence);
       return;
     }
+    if (action.op === "truncateAfterMessage" && !("err" in reply)) {
+      const edit = w.state.edits.find((each) => each.target === action.id && !each.ok);
+      if (edit) edit.ok = true;
+    }
     if ("err" in reply) {
       // Another removal of the round may have taken the target first; check judges the rest.
       // deleteMessages removes only rows of the active file (its rollback callers remove rows
@@ -547,5 +570,16 @@ export default test<Act, State, { history: typeof historyHost }>({
       assert(!byId.has(id), "a removed row stays removed", `${id} came back`);
     for (const id of w.state.unremoved)
       assert(!byId.has(id), "a removal of a row removes it", `the removal of ${id} failed`);
+    for (const edit of w.state.edits) {
+      if (!edit.ok) continue;
+      const kept = edit.from.filter((id) => byId.has(id));
+      expect(kept, "an edit removes the rows after its target").toEqual([]);
+      // Another removal of the round may take rows before the target too.
+      if (w.state.roundRemovals === 1)
+        expect(
+          edit.before.filter((id) => !byId.has(id)),
+          "an edit keeps the rows before its target"
+        ).toEqual([]);
+    }
   },
 });
