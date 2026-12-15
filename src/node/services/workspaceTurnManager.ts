@@ -2208,6 +2208,9 @@ export class WorkspaceTurnManager {
     let queuedForExistingWorkspace = false;
     let maySupersedeTaskId: string | undefined;
     let persistedHandle = false;
+    // Whether the live-owner lock was this process's before this call (a caller-chosen ID that
+    // another turn holds): a refusal then must not release it (see reserveWorkspaceTurnHandle).
+    const ownerLock = { heldBefore: false };
     // Until the handle record persists, this call owns the created target's pending default
     // (#4453, see afterHandleWrite): every earlier exit clears it and releases the lock.
     // It also owns the target itself (#4819): no record means the parent never learns its id and a
@@ -2237,7 +2240,7 @@ export class WorkspaceTurnManager {
           // A no-op once the row is gone; fails closed if the removal did not complete.
           await this.workspaceService.clearPendingDefaultUnrelatedConsent(targetWorkspaceId);
         }
-        await this.releaseTurnOwnerLock(handleId);
+        await this.releaseCreationOwnerLock(handleId, ownerLock);
       },
     };
 
@@ -2468,7 +2471,12 @@ export class WorkspaceTurnManager {
       }
       const slot = await ensureParallelSlot();
       if (!slot.success) return Err(slot.error);
-      const reserved = await this.reserveWorkspaceTurnHandle(ownerWorkspaceId, handleId, args);
+      const reserved = await this.reserveWorkspaceTurnHandle(
+        ownerWorkspaceId,
+        handleId,
+        args,
+        ownerLock
+      );
       if (!reserved.success) return reserved;
       const tags = {
         [WORKSPACE_TURN_TASK_TAGS.handle]: handleId,
@@ -5931,13 +5939,18 @@ export class WorkspaceTurnManager {
    * pending mark. A fresh ID can only be refused for an unreadable lock state. A caller-chosen ID
    * is also refused while it is taken (another backend's live creation holds its lock, or a record
    * exists) or tombstoned. tombstoneWorkspaceTurn takes the same locks, so the two exclude each
-   * other.
+   * other. The lock is reentrant in this process, so `ownerLock` records whether this process
+   * held it already: then another turn of this process holds the ID, and the creation's exit
+   * must leave that turn's lock alone.
    */
   private async reserveWorkspaceTurnHandle(
     ownerWorkspaceId: string,
     handleId: string,
-    args: Pick<WorkspaceTurnCreateArgs, "handleId">
+    args: Pick<WorkspaceTurnCreateArgs, "handleId">,
+    ownerLock: { heldBefore: boolean }
   ): Promise<Result<void, string>> {
+    ownerLock.heldBefore = this.turnOwnerLocks.has(handleId);
+    if (ownerLock.heldBefore) return Err(WORKSPACE_TURN_HANDLE_EXISTS_ERROR);
     if ((await this.acquireTurnOwnerLock(handleId)) !== "held") {
       return Err(
         args.handleId != null
@@ -5947,6 +5960,14 @@ export class WorkspaceTurnManager {
     }
     const refusal = await this.refuseTakenHandle(ownerWorkspaceId, handleId);
     return args.handleId != null && refusal != null ? Err(refusal) : Ok(undefined);
+  }
+
+  /** A creation's exit releases the live-owner lock only if the creation took it. */
+  private async releaseCreationOwnerLock(
+    handleId: string,
+    ownerLock: { heldBefore: boolean }
+  ): Promise<void> {
+    if (!ownerLock.heldBefore) await this.releaseTurnOwnerLock(handleId);
   }
 
   /** Why a handle ID cannot be taken (a record or the owner's tombstone holds it), or null. */

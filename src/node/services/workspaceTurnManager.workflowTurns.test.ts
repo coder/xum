@@ -24,6 +24,7 @@ import {
 import {
   WORKSPACE_TURN_HANDLE_EXISTS_ERROR,
   WORKSPACE_TURN_HANDLE_TOMBSTONED_ERROR,
+  workspaceTurnOwnerLockPath,
   type WorkspaceTurnCreateArgs,
 } from "@/node/services/workspaceTurnManager";
 import { createWorkspaceTurnManagerHarness } from "@/node/services/workspaceTurnManager.testHarness";
@@ -82,6 +83,25 @@ describe("workspace turns for workflow steps", () => {
     const second = await startTurn({ handleId: "wst_rstep" });
     expect(second).toEqual({ success: false, error: WORKSPACE_TURN_HANDLE_EXISTS_ERROR });
     expect(events).toEqual(["create"]);
+  });
+
+  test("a refused duplicate of a running turn's ID leaves that turn's live-owner lock held", async () => {
+    const { config, startTurn } = await setUp();
+    const lockPath = workspaceTurnOwnerLockPath(config.rootDir, "wst_rstep");
+    const lockHeld = () =>
+      fsPromises.stat(lockPath).then(
+        () => true,
+        () => false
+      );
+
+    expect((await startTurn({ handleId: "wst_rstep" })).success).toBe(true);
+    expect(await lockHeld()).toBe(true);
+    expect(await startTurn({ handleId: "wst_rstep" })).toEqual({
+      success: false,
+      error: WORKSPACE_TURN_HANDLE_EXISTS_ERROR,
+    });
+    // Another backend reads a turn whose lock is free as stale, and settles it.
+    expect(await lockHeld()).toBe(true);
   });
 
   test("the workflow step reaches the target's row before its prompt is sent", async () => {
