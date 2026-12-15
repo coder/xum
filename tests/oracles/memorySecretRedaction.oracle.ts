@@ -146,6 +146,8 @@ type OrdinaryTag =
   | "punctuation value"
   | "glued credential";
 
+// Terminal colors that a tool result keeps: JSON.stringify writes each ESC as `\u001b`.
+const COLORED_LINE = "\u001b[32mPASS\u001b[0m smoke tests";
 const ORDINARY: readonly { text: string; tag: OrdinaryTag }[] = [
   { text: "Notes from the deploy run.", tag: "prose" },
   // The refusal message's own advice: say what the credential is for and where it lives.
@@ -162,6 +164,7 @@ const ORDINARY: readonly { text: string; tag: OrdinaryTag }[] = [
   { text: '{"region": "us-east-1", "retries": 3}', tag: "prose" },
   // The start of a JSON object that goes on below: its quotes pair before the lines below.
   { text: '{"a":1,', tag: "prose" },
+  { text: COLORED_LINE, tag: "prose" },
   { text: "https://h.test/p?sv=1&se=2", tag: "prose" },
   { text: "", tag: "prose" },
   // Quotes, apostrophes and escapes that the cookie reader tracks, with no header after them.
@@ -966,11 +969,29 @@ function keysWhereTheyStay<T extends { text: string; shape?: number }>(
 
 const plainLine = (): PlanLine => ({ kind: "ordinary", ...ORDINARY[0] });
 
-/** The note's lines as a note of `layers` JSON layers writes them. */
-function fitNote(lines: readonly PlanLine[], layers: number): PlanLine[] {
+// Main shows each of these once its note is escaped: the glued value reads to the escaped quote
+// around it, and the value under its key stays where the key's line ends in an escaped break.
+const ESCAPING_WITNESSES = [
+  "shell value glued behind markup in double quotes",
+  "password with its value on the next line",
+] as const;
+const WITNESS_SHAPES: ReadonlySet<number> = new Set(ESCAPING_WITNESSES.map(shapeNamed));
+type WitnessForms = "witnesses escaped" | "witnesses as raw";
+
+/**
+ * The note's lines as a note of `layers` JSON layers writes them. With `witnesses as raw`, a
+ * JSON-escaped note writes ESCAPING_WITNESSES as the raw note does, which it reads as
+ * (ESCAPED_AS_RAW_DECISION).
+ */
+function fitNote(
+  lines: readonly PlanLine[],
+  layers: number,
+  forms: WitnessForms = "witnesses escaped"
+): PlanLine[] {
   return lines.map((line): PlanLine => {
     const escaped = line.kind === "credential" ? SHAPES[line.shape].escaped : undefined;
     if (line.kind !== "credential" || layers === 0 || escaped === undefined) return line;
+    if (forms === "witnesses as raw" && WITNESS_SHAPES.has(line.shape)) return line;
     return { ...line, text: line.lead + escaped(line.secret) };
   });
 }
@@ -983,9 +1004,10 @@ function fitNote(lines: readonly PlanLine[], layers: number): PlanLine[] {
 const fitOrdinaryNote = (
   lines: readonly PlanLine[],
   layers: number,
-  endsInBreak: boolean
+  endsInBreak: boolean,
+  forms: WitnessForms = "witnesses escaped"
 ): PlanLine[] =>
-  keysWhereTheyStay(fitNote(lines, layers), layers, plainLine, endsInBreak).map((line) =>
+  keysWhereTheyStay(fitNote(lines, layers, forms), layers, plainLine, endsInBreak).map((line) =>
     layers > 0 && line.kind === "credential" && COOKIE_BEHIND_KEY.has(line.shape)
       ? plainLine()
       : line
@@ -2109,8 +2131,8 @@ function resolveEdit(history: EditHistory): EditPlan {
   const file = (lines: PlanLine[]) =>
     encoded(lines.length === 0 ? "" : `${textOf(lines)}\n`, history.layers);
   const [before, after] = [
-    fitOrdinaryNote(previous, history.layers, true),
-    fitOrdinaryNote(updated, history.layers, true),
+    fitOrdinaryNote(previous, history.layers, true, "witnesses as raw"),
+    fitOrdinaryNote(updated, history.layers, true, "witnesses as raw"),
   ];
   return {
     previous: before,
@@ -2182,6 +2204,28 @@ oracleProperty({
       "JSON-escaped file",
     ],
     constructed: [
+      // A JSON-escaped file reads as its raw text, so only the decoded reading takes the value
+      // under its key: the guard counts what the decoded readings take.
+      ...[1, MAX_LAYERS].map((layers) => ({
+        name: `a value under its key added to a file escaped ${layers} times`,
+        enters: ["JSON-escaped file", "credential added"],
+        build: (): EditHistory => ({
+          layers,
+          previous: [{ kind: "ordinary", form: 0 }],
+          edit: [
+            { op: "keep", at: 0 },
+            {
+              op: "add",
+              line: {
+                kind: "credential",
+                shape: shapeNamed("password with its value on the next line"),
+                body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+                lead: 0,
+              },
+            },
+          ],
+        }),
+      })),
       {
         name: "an ordinary line added below a quoted empty key",
         enters: ["edit below a quoted empty key"],
@@ -3514,13 +3558,6 @@ function resolveEscaping(history: EscapingHistory): EscapingPlan {
   };
 }
 
-// Main shows each of these once its note is escaped: the glued value reads to the escaped quote
-// around it, and the value under its key stays where the key's line ends in an escaped break.
-const ESCAPING_WITNESSES = [
-  "shell value glued behind markup in double quotes",
-  "password with its value on the next line",
-] as const;
-
 oracleProperty({
   id: "memory-redaction-escaping-hides-what-raw-hides",
   owns: ["src/node/services/memorySecretRedaction.ts#redactSecretLike"],
@@ -3564,6 +3601,30 @@ oracleProperty({
           }),
         }))
       ),
+      // A `\u` escape in the note's string: the string decodes, so the witness is read too.
+      ...ESCAPINGS.map((escaping, index) => ({
+        name: `${ESCAPING_WITNESSES[0]} below a colored line, ${escaping}`,
+        enters: [escaping],
+        build: (): EscapingHistory => ({
+          from: "note",
+          note: {
+            lines: [
+              {
+                kind: "ordinary",
+                form: ORDINARY.findIndex((form) => form.text === COLORED_LINE),
+              },
+              {
+                kind: "credential",
+                shape: shapeNamed(ESCAPING_WITNESSES[0]),
+                body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+                lead: 0,
+              },
+            ],
+            layers: 0,
+          },
+          escaping: index,
+        }),
+      })),
       {
         name: "a key pair between pieces of the cap law, as a JSON object's value",
         enters: ["a JSON object's value", CAP_TEXT],
@@ -3641,6 +3702,148 @@ oracleProperty({
       name: "the escaped note comes back unredacted",
       law: "escaping hides what raw hides",
       history: { constructed: `${ESCAPING_WITNESSES[1]}, escaped twice` },
+      corrupt: (trace, plan) =>
+        trace.map((observation) =>
+          observation.checkpoint === "redactSecretLike(escaped note)"
+            ? { ...observation, value: { returned: plan.escaped } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "escaped redaction stays": a note's escaped redaction, redacted again.
+// ---------------------------------------------------------------------------------------------
+
+// The note: a note of the laws above, raw, escaped as the escaping law escapes it (texts of the cap
+// law are out of this law's domain).
+interface StaysHistory {
+  note: NoteHistory;
+  escaping: number;
+}
+const staysHistory: fc.Arbitrary<StaysHistory> = fc.record({
+  note: noteHistory,
+  escaping: escapingArb,
+});
+const resolveStays = (history: StaysHistory): EscapingPlan =>
+  resolveEscaping({ from: "note", ...history });
+
+// A curl cookie with a header name glued behind its quote, above another credential: the marker
+// that the decoded reading writes joins the two lines' frames, and a second reading takes more of
+// them, which the rounds of redactSecretLike take at once.
+const GLUED_HEADER_ABOVE = "a glued header above another credential";
+const GLUED_HEADER_OVER_A_COOKIE = "a glued header over a curl cookie";
+
+oracleProperty({
+  id: "memory-redaction-escaped-redaction-stays",
+  owns: ["src/node/services/memorySecretRedaction.ts#redactSecretLike"],
+  law: {
+    statement:
+      "For every note whose redaction redactSecretLike leaves as it is when it reads it again, and for that note JSON-escaped once or twice (JSON.stringify of it, alone or as the value of a key in a JSON object), redactSecretLike of the escaped note's redaction is that redaction: a second redaction takes nothing more.",
+    authority:
+      '#8126 (no output change after a context-dependent pass may make an input that redacts stably unstable). The design note `redaction-json-aware.md` ("The oracle has to show that a second pass leaves the output as it is"). The root decision of 2026-12-15 on PR 1 (rounds, R1). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15, Option S1: this law, with its limits.',
+    limits:
+      "A note whose own redaction a second pass changes is out of the domain. That is the case on main for 11.2% of the laws' notes and 5.2% of the cap texts. A value in a single-quoted shell argument that no `'` closes on its line (`readsPastItsLine`, the limit \"ordinary text stays\" already has): its second redaction takes the closing quote of the note's string, as main's reading does, and the first redaction keeps the note JSON. Texts of the cap law are out of the domain.",
+  },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: staysHistory,
+    runs: 100,
+    fixedSeeds: [1],
+    states: [...ESCAPINGS, GLUED_HEADER_ABOVE],
+    constructed: ESCAPINGS.map((escaping, index) => ({
+      name: `${GLUED_HEADER_OVER_A_COOKIE}, ${escaping}`,
+      enters: [escaping, GLUED_HEADER_ABOVE],
+      build: (): StaysHistory => ({
+        note: {
+          lines: [
+            {
+              kind: "credential",
+              shape: shapeNamed("curl cookie with a header name glued behind its quote"),
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: 0,
+            },
+            {
+              kind: "credential",
+              shape: shapeNamed("curl cookie"),
+              body: "bcdfghjklmnpqrstvwxyz012",
+              lead: 0,
+            },
+          ],
+          layers: 0,
+        },
+        escaping: index,
+      }),
+    })),
+  },
+  resolve: resolveStays,
+  reached: (plan) => [
+    plan.escaping,
+    ...(plan.shapes.some(
+      (shape, index) => SHAPES[shape].endsInAKey === true && index < plan.shapes.length - 1
+    )
+      ? [GLUED_HEADER_ABOVE]
+      : []),
+  ],
+  // The model: whether the note is in the domain by its lines (the limit on a value that reads on
+  // past its line); whether its own redaction stays, its observations say.
+  model: (plan) => ({
+    readsOn: plan.shapes.some((shape) => SHAPES[shape].unclosedSingleQuote === true),
+    escaping: plan.escaping,
+  }),
+  driver: (plan, observe) => {
+    const redaction = attempt(() => redactSecretLike(plan.text));
+    observe("redactSecretLike(note)", redaction);
+    if ("returned" in redaction) {
+      observe(
+        "redactSecretLike(the note's redaction)",
+        attempt(() => redactSecretLike(redaction.returned))
+      );
+    }
+    const escaped = attempt(() => redactSecretLike(plan.escaped));
+    observe("redactSecretLike(escaped note)", escaped);
+    if ("returned" in escaped) {
+      observe(
+        "redactSecretLike(the escaped note's redaction)",
+        attempt(() => redactSecretLike(escaped.returned))
+      );
+    }
+  },
+  check: (_plan, observations, expected) => {
+    const law = "escaped redaction stays";
+    const raw = returnedOrThrew<string>(observations, "redactSecretLike(note)", law);
+    if ("verdict" in raw) return raw.verdict;
+    const rawAgain = returnedOrThrew<string>(
+      observations,
+      "redactSecretLike(the note's redaction)",
+      law
+    );
+    if ("verdict" in rawAgain) return rawAgain.verdict;
+    if (rawAgain.value !== raw.value || expected.readsOn) return pass;
+    const escaped = returnedOrThrew<string>(observations, "redactSecretLike(escaped note)", law);
+    if ("verdict" in escaped) return escaped.verdict;
+    const again = returnedOrThrew<string>(
+      observations,
+      "redactSecretLike(the escaped note's redaction)",
+      law
+    );
+    if ("verdict" in again) return again.verdict;
+    return again.value === escaped.value
+      ? pass
+      : violation(
+          "redactSecretLike(the escaped note's redaction)",
+          `a second redaction of the note ${expected.escaping} changes ${JSON.stringify(escaped.value)} to ${JSON.stringify(again.value)}`,
+          law
+        );
+  },
+  calibrations: [
+    // Without the rounds, the first redaction leaves what a second one takes.
+    {
+      name: "the escaped note's redaction leaves what a second redaction takes",
+      law: "escaped redaction stays",
+      history: { constructed: `${GLUED_HEADER_OVER_A_COOKIE}, escaped twice` },
       corrupt: (trace, plan) =>
         trace.map((observation) =>
           observation.checkpoint === "redactSecretLike(escaped note)"
