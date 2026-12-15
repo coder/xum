@@ -4,12 +4,13 @@ import assert from "@/common/utils/assert";
 import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import { isWorkspaceTurnTaskId } from "@/node/services/taskHandleStore";
 import type { TaskCreateResult, TaskRetiresClaim } from "@/node/services/taskService";
-import type {
-  WorkflowAgentResult,
-  WorkflowAgentSpec,
-  WorkflowAgentWaitOptions,
-  WorkflowApplyPatchSpec,
-  WorkflowTaskAdapter,
+import {
+  workflowStepReturnsPlan,
+  type WorkflowAgentResult,
+  type WorkflowAgentSpec,
+  type WorkflowAgentWaitOptions,
+  type WorkflowApplyPatchSpec,
+  type WorkflowTaskAdapter,
 } from "./WorkflowRunner";
 import {
   taskGitPatchEngine,
@@ -438,16 +439,18 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
   /**
    * Which attempts run on a turn. A replacement keeps the path of the attempt it retires (a wst_
    * task ID is a turn). A new attempt follows the experiment, read here and never on resume: a
-   * resumed attempt is awaited by its journaled task ID.
+   * resumed attempt is awaited by its journaled task ID. A new plan step stays a sub-agent: its
+   * result names its plan file, which a turn does not carry yet (PR 7).
    */
   private attemptsRunOnTurns(
     specs: WorkflowAgentSpec[],
     retires: ReadonlyArray<TaskRetiresClaim | undefined> | undefined
   ): boolean[] {
     const newAttemptsOnTurns = this.stepTurns?.newAttemptsRunOnTurns() === true;
-    return specs.map((_spec, index) => {
+    return specs.map((spec, index) => {
       const retired = retires?.[index];
-      return retired != null ? isWorkspaceTurnTaskId(retired.taskId) : newAttemptsOnTurns;
+      if (retired != null) return isWorkspaceTurnTaskId(retired.taskId);
+      return newAttemptsOnTurns && !workflowStepReturnsPlan(spec);
     });
   }
 

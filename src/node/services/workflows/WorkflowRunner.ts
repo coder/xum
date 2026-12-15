@@ -4484,6 +4484,16 @@ function normalizeWorkflowResultForEvent(result: unknown): WorkflowResult {
   return WorkflowResultSchema.parse({ reportMarkdown });
 }
 
+/**
+ * The agent whose step returns a plan, `{ reportMarkdown, planFilePath }` (__muxPlanAgentResult
+ * in the script's prelude, which reads this ID).
+ */
+const WORKFLOW_PLAN_AGENT_ID = "plan";
+
+export function workflowStepReturnsPlan(spec: Pick<WorkflowAgentSpec, "agentId">): boolean {
+  return spec.agentId === WORKFLOW_PLAN_AGENT_ID;
+}
+
 function compileWorkflowSource(source: string, options: { allowLegacyAgentType: boolean }): string {
   // Workflow scripts are evaluated as a script (not a module), so export
   // syntax must be rewritten away. Top-level named export declarations are
@@ -4726,7 +4736,7 @@ function __muxAgent(prompt, options) {
     delete spec.agentType;
   }
   const hasSchema = Object.prototype.hasOwnProperty.call(spec, "outputSchema");
-  const isPlanAgent = spec.agentId === "plan";
+  const isPlanAgent = spec.agentId === ${JSON.stringify(WORKFLOW_PLAN_AGENT_ID)};
   if (isPlanAgent && hasSchema) {
     throw new Error(
       "Workflow plan agents return { reportMarkdown, planFilePath }; do not provide schema/outputSchema."

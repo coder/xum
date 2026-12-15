@@ -122,9 +122,11 @@ function createBackend() {
         return Ok(results);
       }
     ),
+    // A plan step's sub-agent reports its plan file, as publishProposedPlan does.
     waitForAgentReport: async (taskId: string) => {
       settle(taskId);
-      return { reportMarkdown: reportOf(taskId) };
+      const plans = tasks.get(taskId) === "plan" ? { planFilePath: `/plans/${taskId}.md` } : {};
+      return { reportMarkdown: reportOf(taskId), ...plans };
     },
     // A sub-agent this backend still runs is live until its report.
     readAttemptOutcome: async (taskId: string) =>
@@ -138,7 +140,7 @@ function createBackend() {
   return { flag, counts, waitedOn, tasks, taskService };
 }
 
-async function createStore(sessionDir: string) {
+async function createStore(sessionDir: string, source = SOURCE) {
   const store = new WorkflowRunStore({ sessionDir, staleLeaseMs: 100 });
   await store.createRun({
     id: RUN_ID,
@@ -149,7 +151,7 @@ async function createStore(sessionDir: string) {
       scope: "built-in" as const,
       executable: true,
     },
-    source: SOURCE,
+    source,
     args: {},
     agentOutputSchemaRequired: false,
     now: "2026-12-15T00:00:00.000Z",
@@ -256,5 +258,25 @@ describe("a workflow step's path across an experiment flip", () => {
     // Only the new step follows the flag.
     expect(backend.counts).toEqual({ tasksCreated: 0, turnsCreated: 1 });
     expect(backend.waitedOn).toEqual(["task_old", "wst_turn1"]);
+  });
+
+  // A turn carries no plan file yet (PR 7), so the plan result comes only from a sub-agent.
+  test("a plan step runs as a sub-agent with the flag on, and returns its plan file", async () => {
+    using tmp = new DisposableTempDir("workflow-step-turns-plan");
+    const store = await createStore(
+      tmp.path,
+      `export default function workflow({ agent }) {
+  const plan = agent("Plan it", { id: "plan", agentId: "plan" });
+  return { reportMarkdown: plan.planFilePath };
+}
+`
+    );
+    const backend = createBackend();
+    backend.flag.stepsRunOnTurns = true;
+
+    await expect(createRunner(store, backend).run(RUN_ID)).resolves.toEqual({
+      reportMarkdown: "/plans/task_1.md",
+    });
+    expect(backend.counts).toEqual({ tasksCreated: 1, turnsCreated: 0 });
   });
 });
