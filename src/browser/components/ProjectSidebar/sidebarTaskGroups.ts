@@ -69,7 +69,11 @@ export interface SidebarTaskGroupModel {
   allMembers: FrontendWorkspaceMetadata[];
   title: string;
   totalCount: number;
-  completedCount: number;
+  /**
+   * Members whose turn finished, or null when the rows cannot show it: a created best-of
+   * candidate's turn status lives in its creator's handle records, never on its row.
+   */
+  completedCount: number | null;
   runningCount: number;
   queuedCount: number;
   interruptedCount: number;
@@ -362,11 +366,14 @@ export function computeSidebarTaskGroups(params: {
       allMembers,
       title,
       totalCount,
-      completedCount,
       runningCount,
       queuedCount,
       interruptedCount,
       hasActiveMember,
+      // A created candidate (task(kind: "workspace"), no parent) never carries a report.
+      completedCount: allMembers.some((member) => member.parentWorkspaceId == null)
+        ? null
+        : completedCount,
     });
     for (const member of allMembers) {
       memberGroupStorageKeyByWorkspaceId.set(member.id, storageKey);
