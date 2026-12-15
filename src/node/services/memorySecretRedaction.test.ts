@@ -2854,9 +2854,11 @@ describe("redactSecretLike", () => {
       repeated('x "Cookie: a"b Cookie: c" ', 4_000),
     ],
     // Main's read of each value goes on behind the key's marker, past where the shared read ends.
+    // Each segment holds an escaped line break outside any JSON string, so the note is read twice,
+    // with line feeds too: 2,000 segments cost what the slowest other rows do.
     [
       "single-quoted curl cookies whose keys open at a glued segment's close",
-      repeated(String.raw`curl -H 'Cookie:''password='\n'' x `, 3_000),
+      repeated(String.raw`curl -H 'Cookie:''password='\n'' x `, 2_000),
     ],
     [
       "curl cookies in a JSON string that each take the next name",
