@@ -37,6 +37,7 @@ import {
   SUBAGENT_FAILURE_ENVELOPE_TAG,
   parseSubagentReportEnvelope,
 } from "@/common/utils/subagentReportEnvelope";
+import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import { WORKSPACE_TURN_TASK_TAGS } from "@/constants/workspaceTags";
 import { log } from "@/node/services/log";
 // Outside the agent loop: WorkspaceTurnManager passes the host's runtimes (nodeRuntimeFactory) to agent and skill reads.
@@ -56,6 +57,7 @@ import { isWorkspaceProjectTrustedIn } from "@/node/utils/projectTrust";
 import {
   createRuntimeContextForWorkspace,
   createRuntimeForWorkspace,
+  type WorkspaceMetadataForRuntime,
 } from "@/node/runtime/runtimeHelpers";
 import {
   formatRuntimeUnreachableError,
@@ -65,6 +67,7 @@ import {
 import {
   coerceNonEmptyString,
   readWorkspaceBranch,
+  runsInSharedCheckout,
   tryReadGitBranchMatchesOrigin,
   tryReadGitCurrentBranch,
   tryReadGitHeadCommitSha,
@@ -1245,6 +1248,26 @@ function remoteBoxDeletionRefusal(
     return 'Coder workspace archive behavior is set to "Delete", which would permanently delete the dedicated remote Coder workspace without user confirmation (unarchive cannot recreate it). Ask the user to archive this workspace manually or change the Coder archive behavior to "Keep" or "Stop".';
   }
   return undefined;
+}
+
+/**
+ * The runtime and checkout a turn target's base is read through: its config row's, on the runtime
+ * create() returned when the turn made it (a later edit of the row does not redirect the read).
+ */
+function baseReadTarget(
+  row: NonNullable<ReturnType<typeof findWorkspaceEntry>>,
+  createdRuntimeConfig: RuntimeConfig | undefined
+): (WorkspaceMetadataForRuntime & { namedWorkspacePath: string }) | undefined {
+  const name = coerceNonEmptyString(row.workspace.name);
+  const namedWorkspacePath = coerceNonEmptyString(row.workspace.path);
+  if (name == null || namedWorkspacePath == null) return undefined;
+  return {
+    id: row.workspace.id,
+    runtimeConfig: createdRuntimeConfig ?? row.workspace.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG,
+    projectPath: row.projectPath,
+    name,
+    namedWorkspacePath,
+  };
 }
 
 /**
@@ -2589,6 +2612,9 @@ export class WorkspaceTurnManager {
       ) {
         maySupersedeTaskId = activeWorkspaceTurn.handleId;
       }
+      // A target created before turns recorded their base: without one its patch would reach back
+      // to where it branched, past work its owner already took. Its HEAD now is this turn's base.
+      await this.recordTargetBase(ownerWorkspaceId, existingWorkspaceId);
     } else {
       let ownerContext: WorkspaceTurnAgentContext | undefined;
       // The requested agent's subagent.skip_init_hook (checkWorkspaceTurnAgentInOwner).
@@ -2716,7 +2742,7 @@ export class WorkspaceTurnManager {
       createdWorkspace = true;
       createdTargetBranch = createResult.data.createdBranch === true;
       if (args.workspace?.disposable !== true) this.creationConsentFinalizers.add(handleId);
-      await this.recordCreatedTargetBase(createResult.data.metadata);
+      await this.recordTargetBase(ownerWorkspaceId, targetWorkspaceId, createResult.data.metadata);
       if (requestedAgentId != null && ownerContext != null) {
         // Post-create stage: re-validate against the TARGET checkout — project-local agent
         // definitions can diverge across branches/worktrees, so owner-path resolution is not
@@ -3883,13 +3909,18 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * Whether a turn's target shares its owner's checkout (isolation "none"): its commits are
-   * already there, so it has no patch.
+   * Whether a turn's target runs in its owner's checkout, so its commits are already there and it
+   * has no patch: it runs in a shared checkout (isolation "none", or a project directory, as a new
+   * workspace on the local runtime is; runsInSharedCheckout) that is the owner's, since the target
+   * is the owner's own (a turn's, with no parent, or its child). A grandchild with isolation "none"
+   * runs in its parent's checkout instead.
    */
-  workspaceTurnTargetSharesOwnerCheckout(workspaceId: string): boolean {
+  workspaceTurnTargetSharesOwnerCheckout(workspaceId: string, ownerWorkspaceId: string): boolean {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
     return (
-      findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
-        .taskIsolation === "none"
+      target != null &&
+      (target.parentWorkspaceId == null || target.parentWorkspaceId === ownerWorkspaceId) &&
+      runsInSharedCheckout(target)
     );
   }
 
@@ -3905,14 +3936,48 @@ export class WorkspaceTurnManager {
     if (
       target == null ||
       target.workspace.parentWorkspaceId != null ||
-      this.workspaceTurnTargetSharesOwnerCheckout(record.workspaceId)
+      this.workspaceTurnTargetSharesOwnerCheckout(record.workspaceId, record.ownerWorkspaceId)
     ) {
       return;
     }
     await this.taskHost.maybeStartPatchGenerationForReportedTask(record.workspaceId, {
       refreshForContinuation: true,
       ownerWorkspaceId: record.ownerWorkspaceId,
+      agentId: record.finalMessageRef?.agentId,
     });
+  }
+
+  /**
+   * Each target whose patch a completed workspace turn keeps in its owner's store, once per owner
+   * and target, with the agent its latest completed turn ran: startup recovery resumes a patch
+   * left pending. A sub-agent target's patch is its parent's (its own recovery), and one on its
+   * owner's checkout has none. A target that is gone stays, so its pending patch can fail.
+   */
+  async listCompletedTurnPatchTargets(): Promise<
+    Array<{ ownerWorkspaceId: string; workspaceId: string; archived: boolean; agentId?: string }>
+  > {
+    const cfg = this.config.loadConfigOrDefault();
+    const records = await this.taskHandleStore.listAllWorkspaceTurns({ statuses: ["completed"] });
+    const latest = new Map<
+      string,
+      { ownerWorkspaceId: string; workspaceId: string; archived: boolean; agentId?: string }
+    >();
+    for (const record of records.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+      const target = findWorkspaceEntry(cfg, record.workspaceId)?.workspace;
+      if (
+        target?.parentWorkspaceId != null ||
+        this.workspaceTurnTargetSharesOwnerCheckout(record.workspaceId, record.ownerWorkspaceId)
+      ) {
+        continue;
+      }
+      latest.set(`${record.ownerWorkspaceId}/${record.workspaceId}`, {
+        ownerWorkspaceId: record.ownerWorkspaceId,
+        workspaceId: record.workspaceId,
+        archived: target != null && isWorkspaceArchived(target.archivedAt, target.unarchivedAt),
+        agentId: record.finalMessageRef?.agentId,
+      });
+    }
+    return [...latest.values()];
   }
 
   /**
@@ -6397,20 +6462,48 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * Records a created target's HEAD as the base of its running patch (taskBaseCommitSha, as a
-   * sub-agent's launch records it), before its first prompt can commit. Read through the runtime
-   * create() returned. One on its owner's checkout has no patch, and a scratch chat no HEAD.
+   * Records a target's HEAD as the base of its running patch (taskBaseCommitSha), as a sub-agent's
+   * launch reads it once its fork made the checkout: before the first prompt can commit. SSH and
+   * Docker make a created target's checkout in the init create() started, so the read waits for
+   * that checkout and every tool waits for the read (InitStateManager.runWhenCheckoutReady). A
+   * read that fails records nothing, and a target with no base makes no patch. One on its owner's
+   * checkout has no patch, and a scratch chat no HEAD.
    */
-  private async recordCreatedTargetBase(target: FrontendWorkspaceMetadata): Promise<void> {
-    if (this.workspaceTurnTargetSharesOwnerCheckout(target.id)) return;
-    const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), target.id)?.workspace;
-    const workspacePath =
-      coerceNonEmptyString(target.namedWorkspacePath) ?? coerceNonEmptyString(row?.path);
-    if (workspacePath == null) return;
-    const base = await tryReadGitHeadCommitSha(createRuntimeForWorkspace(target), workspacePath);
+  private async recordTargetBase(
+    ownerWorkspaceId: string,
+    targetWorkspaceId: string,
+    created?: FrontendWorkspaceMetadata
+  ): Promise<void> {
+    if (!this.targetLacksBase(ownerWorkspaceId, targetWorkspaceId)) return;
+    const readBase = () => this.readTargetBase(targetWorkspaceId, created);
+    if (!this.initStateManager.runWhenCheckoutReady(targetWorkspaceId, readBase)) await readBase();
+  }
+
+  /** A turn's own target (no parent) off its owner's checkout, with no base recorded yet. */
+  private targetLacksBase(ownerWorkspaceId: string, targetWorkspaceId: string): boolean {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), targetWorkspaceId);
+    return (
+      target != null &&
+      target.workspace.parentWorkspaceId == null &&
+      coerceNonEmptyString(target.workspace.taskBaseCommitSha) == null &&
+      !this.workspaceTurnTargetSharesOwnerCheckout(targetWorkspaceId, ownerWorkspaceId)
+    );
+  }
+
+  private async readTargetBase(
+    targetWorkspaceId: string,
+    created: FrontendWorkspaceMetadata | undefined
+  ): Promise<void> {
+    const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), targetWorkspaceId);
+    const target = row != null ? baseReadTarget(row, created?.runtimeConfig) : undefined;
+    if (target == null) return;
+    const base = await tryReadGitHeadCommitSha(
+      createRuntimeForWorkspace(target),
+      target.namedWorkspacePath
+    );
     if (base == null) return;
     await this.taskHost.editWorkspaceEntry(
-      target.id,
+      targetWorkspaceId,
       (workspace) => {
         workspace.taskBaseCommitSha = base;
       },

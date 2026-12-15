@@ -1139,6 +1139,11 @@ export interface WorkspaceTurnTaskHost {
        * in: its owner's. A sub-agent's patch stays in its parent's store.
        */
       ownerWorkspaceId?: string;
+      /**
+       * The agent the turn ran, which decides whether it makes a patch. A workspace turn's
+       * per-turn agent is never saved on its target, so the target's saved one can differ.
+       */
+      agentId?: string;
     }
   ): Promise<void>;
   /** Resolves once the workspace's patch generation in this process settled (none: at once). */

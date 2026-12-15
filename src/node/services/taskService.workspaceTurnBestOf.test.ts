@@ -3,6 +3,8 @@
 // creator once per group: in the foreground call, in task_await, in a background call's wake and in
 // a bash-only call. The group is keyed by the creator, which owns the candidates' handle records;
 // sub-agent groups keep their parent key and are held on their own.
+import * as path from "node:path";
+
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
 
@@ -432,6 +434,16 @@ describe("a best-of 3 of workspace turns", () => {
     const s = await setUp();
     await s.runTask({ ...BEST_OF_3, run_in_background: true });
     const candidates = await s.candidates();
+    // Each on a checkout of its own: on the creator's local runtime a candidate's workspace is the
+    // project directory, the creator's checkout, which hands back no patch.
+    await s.config.editConfig((cfg) => {
+      for (const workspace of cfg.projects.get(s.projectPath)?.workspaces ?? []) {
+        if (candidates.some((record) => record.workspaceId === workspace.id)) {
+          workspace.runtimeConfig = { type: "worktree", srcBaseDir: path.join(rootDir, "src") };
+        }
+      }
+      return cfg;
+    });
     for (const [index, record] of candidates.entries()) {
       await upsertSubagentGitPatchArtifact({
         locks: nodeSessionLocks,
