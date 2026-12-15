@@ -61,7 +61,7 @@ import {
 } from "@/node/runtime/Runtime";
 import {
   coerceNonEmptyString,
-  readWorkspaceBranch,
+  readTaskParentBranch,
   tryReadGitBranchMatchesOrigin,
   tryReadGitCurrentBranch,
   tryReadGitPathsClean,
@@ -2064,10 +2064,13 @@ export class WorkspaceTurnManager {
           isWorkspaceProjectTrustedIn(cfg.projects, parentMeta)
         );
       // An omitted trunkBranch is the owner's branch: for a worktree owner, the branch its
-      // checkout is on, which an auto-named owner's workspace name does not name.
+      // checkout is on, which an auto-named owner's workspace name does not name; for an
+      // isolation "none" owner, the branch of the checkout it shares, which its synthetic
+      // name does not name either.
       const trunkBranch =
         coerceNonEmptyString(args.workspace?.trunkBranch) ??
-        (await readWorkspaceBranch(parentMeta.runtimeConfig, parentMeta.name, buildOwnerContext));
+        (await readTaskParentBranch(parentEntry, parentMeta, buildOwnerContext)) ??
+        parentMeta.name;
       // Owner-side vouching for the created checkout's agent definitions requires proof
       // that the target's base IS the branch actually checked out in the owner. The
       // workspace name cannot prove it: branch→name sanitization is not injective
