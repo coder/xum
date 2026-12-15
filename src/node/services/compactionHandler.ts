@@ -1,7 +1,11 @@
 import type { EventEmitter } from "events";
 import { isDeepStrictEqual } from "node:util";
 import assert from "@/common/utils/assert";
-import { isNonNegativeInteger, isPositiveInteger } from "@/common/utils/numbers";
+import {
+  isNonNegativeInteger,
+  isPositiveInteger,
+  isSafeNonNegativeInteger,
+} from "@/common/utils/numbers";
 import * as path from "path";
 
 import type { CompactionFollowUpCleanupOutcome, HistoryService } from "./historyService";
@@ -390,8 +394,9 @@ export class CompactionHandler {
         return maxSeq;
       }
 
-      if (!isNonNegativeInteger(sequence)) {
-        // Self-healing read path: malformed persisted historySequence should not brick boundary writes.
+      // Self-healing read path: malformed persisted historySequence should not brick boundary writes.
+      // Count only the safe sequences history allocation counts: no new boundary passes 1e300.
+      if (!isSafeNonNegativeInteger(sequence)) {
         log.warn(
           "Ignoring malformed historySequence while deriving compaction monotonicity bound",
           {
