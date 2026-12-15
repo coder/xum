@@ -92,6 +92,27 @@ interface GroupDescriptor {
   storageKey: string;
 }
 
+/**
+ * Best-of candidates group under their creator: task(kind: "workspace", n)
+ * candidates are root rows with no parent, and a sub-agent's creator is its
+ * parent, so sub-agent groups keep their storage key.
+ */
+function getBestOfGroupDescriptor(
+  workspace: FrontendWorkspaceMetadata,
+  bestOfGroupId: string
+): GroupDescriptor | null {
+  const creatorWorkspaceId = getCreatorWorkspaceId(workspace);
+  if (!creatorWorkspaceId || (workspace.bestOf?.total ?? 1) < 2) {
+    return null;
+  }
+  return {
+    id: bestOfGroupId,
+    kind: "bestOf",
+    parentWorkspaceId: creatorWorkspaceId,
+    storageKey: `task:${creatorWorkspaceId}:${bestOfGroupId}`,
+  };
+}
+
 function getGroupDescriptor(
   workspace: FrontendWorkspaceMetadata,
   hasChildren: (workspaceId: string) => boolean
@@ -102,36 +123,23 @@ function getGroupDescriptor(
     return null;
   }
 
-  // Best-of candidates group under their creator: task(kind: "workspace", n)
-  // candidates are root rows with no parent, and a sub-agent's creator is its
-  // parent, so sub-agent groups keep their storage key.
+  // bestOf grouping wins when both are present (D3).
   const bestOfGroupId = workspace.bestOf?.groupId;
-  const creatorWorkspaceId = getCreatorWorkspaceId(workspace);
-  if (bestOfGroupId && creatorWorkspaceId) {
-    if ((workspace.bestOf?.total ?? 1) < 2) {
-      return null;
-    }
-    return {
-      id: bestOfGroupId,
-      kind: "bestOf",
-      parentWorkspaceId: creatorWorkspaceId,
-      storageKey: `task:${creatorWorkspaceId}:${bestOfGroupId}`,
-    };
+  if (bestOfGroupId) {
+    return getBestOfGroupDescriptor(workspace, bestOfGroupId);
   }
 
-  // bestOf grouping wins when both are present (D3).
   const parentWorkspaceId = workspace.parentWorkspaceId;
   const workflowRunId = workspace.workflowTask?.runId;
-  if (parentWorkspaceId && workflowRunId) {
-    return {
-      id: workflowRunId,
-      kind: "workflow",
-      parentWorkspaceId,
-      storageKey: workflowGroupStorageKey(parentWorkspaceId, workflowRunId),
-    };
+  if (!parentWorkspaceId || !workflowRunId) {
+    return null;
   }
-
-  return null;
+  return {
+    id: workflowRunId,
+    kind: "workflow",
+    parentWorkspaceId,
+    storageKey: workflowGroupStorageKey(parentWorkspaceId, workflowRunId),
+  };
 }
 
 /**
