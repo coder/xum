@@ -85,14 +85,15 @@
  * 2^53 - 2, 2^53 and 1e300 in a row, the floor file and the input, a floor that leaves just the
  * room the appends need, one at Number.MAX_SAFE_INTEGER and one of exactly 2^53, each removal of
  * the row at Number.MAX_SAFE_INTEGER before a restart and a stale append, floor files no build
- * wrote, appends with no chat.jsonl or an empty one, a torn tail with two appends, a second
- * backend's append between two appends, an oversized boundary, an oversized malformed one and one
- * that is no JSON, an oversized row among the unreadable lines after a garbage floor (the provider
- * scan never parses it), a newline at a scan chunk's first byte, both reset floors, a garbage-only
- * file, a boundary with malformed parts, a BOM-wrapped replay copy, an archive torn at its end, and
- * a load whose rotation seals the newest sequence ahead of an older one (past a linked floor file,
- * a floor directory, and at Number.MAX_SAFE_INTEGER, with rivals that seal it last, twice, in a
- * line that is no row, or ahead of no lower safe sequence) into every campaign. The driver runs
+ * wrote, appends with no chat.jsonl or an empty one, a torn tail with two appends, a stale
+ * boundary append before chat.jsonl rotated, a second backend's append between two appends, an
+ * oversized boundary, an oversized malformed one and one that is no JSON, an oversized row among
+ * the unreadable lines after a garbage floor (the provider scan never parses it), a newline at a
+ * scan chunk's first byte, both reset floors, a garbage-only file, a boundary with malformed
+ * parts, a BOM-wrapped replay copy, an archive torn at its end, and a load whose rotation seals
+ * the newest sequence ahead of an older one (past a linked floor file, a floor directory, and at
+ * Number.MAX_SAFE_INTEGER, with rivals that seal it last, twice, in a line that is no row, or
+ * ahead of no lower safe sequence) into every campaign. The driver runs
  * real HistoryServices on a temporary root, through a SessionFiles that counts open handles and
  * SessionLocks that refuse a lock already held, and records every read, every append's result and
  * each file's lines.
@@ -2534,6 +2535,21 @@ const rotatesAtLoad = (plan: FilePlan): boolean =>
   (plan.chat ?? []).findLastIndex((line) => line.kind === "boundary") > 0;
 
 /**
+ * A refused durable-boundary append while chat.jsonl still holds rows before its latest boundary:
+ * no accepted boundary append and no removal runs before it, and the sequences law's driver reads
+ * nothing, so nothing has rotated yet. The refusal must leave both files as they are.
+ */
+const refusedBoundaryUnrotated = (plan: OpsPlan): boolean => {
+  if (!rotatesAtLoad(plan)) return false;
+  for (const op of plan.ops) {
+    if (op.kind === "removal" || op.kind === "remove newest") return false;
+    if (op.kind !== "append" || !op.boundary) continue;
+    return refused(op.sequence);
+  }
+  return false;
+};
+
+/**
  * Rotation at load seals an out-of-order sequence: the newest sequence leaves chat.jsonl for the
  * archive ahead of an older one, so the archive's tail no longer holds its newest sequence.
  */
@@ -2602,6 +2618,7 @@ const opsReached = (plan: OpsPlan): string[] => {
     ...(plan.held + consuming.length > MAX ? ["safe sequences run out"] : []),
     ...(appends.some(({ op }) => op.sequence in UNSAFE_INPUTS) ? ["unsafe explicit sequence"] : []),
     ...(appends.some(({ op }) => op.sequence === "stale") ? ["stale explicit sequence"] : []),
+    ...(refusedBoundaryUnrotated(plan) ? ["refused boundary append before any rotation"] : []),
     ...(lines.length > 0 && !lines.some((line) => isRow(line.kind)) ? ["garbage-only file"] : []),
     ...(rotatesAtLoad(plan) ? ["rotation at load"] : []),
     ...(sealsOutOfOrder(plan) ? ["rotation at load seals an out-of-order sequence"] : []),
@@ -2659,6 +2676,7 @@ const OPS_MEASURED = [
   "safe sequences run out",
   "unsafe explicit sequence",
   "stale explicit sequence",
+  "refused boundary append before any rotation",
   "garbage-only file",
   "rotation at load",
   "rotation at load seals an out-of-order sequence",
@@ -3002,6 +3020,7 @@ const FRESH_STATES = [
   "unsafe explicit sequence",
   "stale explicit sequence",
   "safe sequences run out",
+  "refused boundary append before any rotation",
   ...REMOVAL_STATES,
 ];
 
@@ -3176,6 +3195,20 @@ oracleProperty({
         enters: ["stale explicit sequence"],
         build: (generated: OpsHistory): OpsHistory =>
           withOps(generated, op("append"), op("restart"), op("append", 1, "stale")),
+      },
+      {
+        // Rotation runs only after an accepted boundary append: a refused one seals nothing.
+        name: "a stale boundary append before chat.jsonl rotated",
+        enters: ["stale explicit sequence", "refused boundary append before any rotation"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("append", appendNamed("compaction boundary"), "stale")),
+          archive: [],
+          noChat: false,
+          chat: [line(MESSAGE), line(COMPACTION_BOUNDARY), line(MESSAGE, { role: ASSISTANT })],
+          tornEnd: false,
+          floor: floorNamed("absent"),
+          base: 0,
+        }),
       },
       {
         name: "a 256-byte floor above the rows, then an append",
