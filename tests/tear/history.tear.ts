@@ -85,6 +85,14 @@ const BUGS = {
   "truncation-clears-all": [
     "a truncation removes the oldest rows up to its share and keeps the rest",
   ],
+  /** truncateHistory removes one row more than its share (computeTruncationRemoveCount + 1). */
+  "truncation-one-too-many": [
+    "a truncation removes the oldest rows up to its share and keeps the rest",
+  ],
+  /** truncateHistory reads its share as a percentage: 0.5 removes 0.5% of the tokens. */
+  "truncation-share-as-percent": [
+    "a truncation removes the oldest rows up to its share and keeps the rest",
+  ],
   /** truncateAfterMessage cuts at the row before its target. */
   "edit-cuts-one-early": [
     "an edit keeps the rows before its target",
@@ -229,6 +237,37 @@ interface Workspace {
 
 const LAST = 3;
 
+/** The share of the tokens the truncateHistory action asks to remove. */
+const TRUNCATION_SHARE = 0.5;
+/**
+ * No row this test can write weighs more than twice another under the approximate tokenizer it
+ * runs: from 26 tokens (old data's row with no sequence) to 52 (a boundary at the maximum
+ * sequence), counted over every row form. A heavier row form (a new metadata field, a longer
+ * id) breaks the ratio, and truncationBounds with it.
+ */
+const WEIGHT_RATIO = 2;
+
+/**
+ * The counts of rows a truncation may remove from `n` rows at `share`, when every row weighs at
+ * least 2 tokens and at most `ratio` times any other row. truncateHistory documents that it
+ * removes about `share` of the tokens from the beginning: the shortest prefix whose tokens S_k
+ * reach floor(share × W), W the total. With a the lightest row:
+ * - S_(k-1) < share × W. The k - 1 removed rows weigh at least (k - 1) a and the n - k + 1 kept
+ *   ones at most (n - k + 1) ratio a, so (1 - share)(k - 1) < share ratio (n - k + 1).
+ * - S_k ≥ floor(share × W) > share × W - 1. The k removed rows weigh at most k ratio a and the
+ *   n - k kept ones at least (n - k) a, with a ≥ 2, so share (n - k) - 1/2 < (1 - share) ratio k.
+ * - share × W ≥ 2 share n ≥ 1 here, so at least one row goes.
+ * For share 1/2 and ratio 2: (n - 1) / 3 < k < (2n + 3) / 3. Some history of rows of 26 to 52
+ * tokens reaches every count in that window (checked for up to 14 rows), so no check from the
+ * weight bound alone is tighter: it catches a truncation far from its share, and one that is a
+ * row off only on a few rows.
+ */
+function truncationBounds(n: number, share: number, ratio: number) {
+  const above = (share * n - 1 / 2) / (share + ratio * (1 - share));
+  const below = (share * ratio * (n + 1) + 1 - share) / (1 - share + share * ratio);
+  return { min: Math.max(1, Math.floor(above) + 1), max: Math.min(n, Math.ceil(below) - 1) };
+}
+
 /**
  * The numbers a refusal's text names, each as a whole token, so "next sequence is 1e+300" names
  * 1e+300 and no 1, 3 or 0. A copy of numbersIn in tests/oracles/historyLoad.oracle.ts, the rule
@@ -285,6 +324,15 @@ class PlantedHistoryService extends HistoryService {
     locks: SessionLocks
   ) {
     super(location, files, locks);
+    if (bug === "truncation-one-too-many") {
+      // The one private seam a planted bug uses: the count truncateHistory removes.
+      const counted = this as unknown as Record<string, unknown>;
+      const real = counted.computeTruncationRemoveCount;
+      if (typeof real !== "function")
+        throw new Error("truncation-one-too-many: computeTruncationRemoveCount is gone");
+      counted.computeTruncationRemoveCount = async (messages: MuxMessage[], share: number) =>
+        Math.min(messages.length, ((await real.call(this, messages, share)) as number) + 1);
+    }
   }
 
   override async appendToHistory(workspaceId: string, message: MuxMessage): Promise<Result<void>> {
@@ -366,11 +414,13 @@ class PlantedHistoryService extends HistoryService {
     ...args: Parameters<HistoryService["truncateHistory"]>
   ): ReturnType<HistoryService["truncateHistory"]> {
     const [workspaceId, percentage, options] = args;
-    return super.truncateHistory(
-      workspaceId,
-      this.bug === "truncation-clears-all" ? 1 : percentage,
-      options
-    );
+    const share =
+      this.bug === "truncation-clears-all"
+        ? 1
+        : this.bug === "truncation-share-as-percent"
+          ? percentage / 100
+          : percentage;
+    return super.truncateHistory(workspaceId, share, options);
   }
 
   override async truncateAfterMessage(
@@ -565,8 +615,8 @@ interface State {
    */
   edits: { target: string; before: string[]; from: string[]; ok: boolean }[];
   /**
-   * This round's truncations (truncateHistory), with the full read before the round: a share of
-   * 1/2 must remove its oldest rows, at least one, and keep the rest, the newest of three or more.
+   * This round's truncations (truncateHistory), with the full read before the round: they must
+   * remove its oldest rows, as many as truncationBounds allows, and keep the rest.
    */
   truncations: { before: string[]; ok: boolean }[];
   /** The boundaries the test appended: the provider read starts at the latest one. */
@@ -630,7 +680,7 @@ export default test<Act, State, { history: typeof historyHost }>({
         ? [choice<Act>({ op: "deleteMessages", on, ids: w.state.justAppended })]
         : []),
       ...targets.map((id) => choice<Act>({ op: "truncateAfterMessage", on, id })),
-      choice<Act>({ op: "truncateHistory", on, percentage: 0.5 }),
+      choice<Act>({ op: "truncateHistory", on, percentage: TRUNCATION_SHARE }),
       choice<Act>({ op: "read", on }, 2),
     ]);
   },
@@ -823,19 +873,18 @@ export default test<Act, State, { history: typeof historyHost }>({
         ).toEqual([]);
     }
     // Judged only as the round's one write: another removal or an append would move the rows.
-    // The rows here weigh within a factor of two of each other, so a share of 1/2 of the tokens
-    // takes at least the oldest row and never the newest of three or more.
+    // Every row here weighs at most WEIGHT_RATIO times another, the assumption of the bounds.
     if (w.state.roundRemovals === 1 && w.state.roundAppended.length === 0)
       for (const cut of w.state.truncations) {
         if (!cut.ok || cut.before.length === 0) continue;
         const kept = cut.before.filter((id) => byId.has(id));
         const taken = cut.before.length - kept.length;
+        const { min, max } = truncationBounds(cut.before.length, TRUNCATION_SHARE, WEIGHT_RATIO);
         assert(
-          kept.every((id, at) => id === cut.before[taken + at]) &&
-            taken >= 1 &&
-            (cut.before.length < 3 || kept.length >= 1),
+          kept.every((id, at) => id === cut.before[taken + at]) && taken >= min && taken <= max,
           "a truncation removes the oldest rows up to its share and keeps the rest",
-          `before ${cut.before.join(",")}, kept ${kept.join(",") || "none"}`
+          `${taken} of ${cut.before.join(",")} removed, kept ${kept.join(",") || "none"}; ` +
+            `the share allows ${min} to ${max}`
         );
       }
   },
