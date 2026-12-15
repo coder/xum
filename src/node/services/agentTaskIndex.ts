@@ -79,13 +79,38 @@ export function buildAgentTaskIndex(config: ProjectsConfig): AgentTaskIndex {
   return { byId, childrenByParent, parentById };
 }
 
+/**
+ * The most parent hops a walk takes before it reads the chain as a cycle. Damaged config can make
+ * sub-agents name each other as parent; real chains stop far below this (maxTaskNestingDepth).
+ */
+const MAX_PARENT_CHAIN_HOPS = 32;
+
+/**
+ * The workspace's parents, nearest first, up to the top-level workspace; undefined when the chain
+ * does not end (a parentWorkspaceId cycle in damaged config).
+ */
+export function ancestorWorkspaceIdsOf(
+  parentById: ReadonlyMap<string, string>,
+  taskId: string
+): string[] | undefined {
+  const ancestors: string[] = [];
+  let current = taskId;
+  for (let i = 0; i < MAX_PARENT_CHAIN_HOPS; i++) {
+    const parent = parentById.get(current);
+    if (!parent) return ancestors;
+    ancestors.push(parent);
+    current = parent;
+  }
+  return undefined;
+}
+
 export function isDescendantAgentTaskUsingParentById(
   parentById: Map<string, string>,
   ancestorWorkspaceId: string,
   taskId: string
 ): boolean {
   let current = taskId;
-  for (let i = 0; i < 32; i++) {
+  for (let i = 0; i < MAX_PARENT_CHAIN_HOPS; i++) {
     const parent = parentById.get(current);
     if (!parent) return false;
     if (parent === ancestorWorkspaceId) return true;

@@ -61,6 +61,7 @@ export type { TaskKind } from "@/node/services/taskWorkspaceSeam";
 export { ForegroundWaitBackgroundedError } from "@/node/services/taskWaiters";
 import {
   ACTIVE_AGENT_TASK_STATUSES,
+  ancestorWorkspaceIdsOf,
   buildAgentTaskIndex,
   countActiveAgentTasks,
   hasActiveDescendantAgentTasksUsingIndex,
@@ -13335,6 +13336,8 @@ export class TaskService implements AgentTaskIntegration {
       // Only self-sends reveal an invalid scope; discovery does not advertise private chats.
       return Err({ code: senderWorkspaceId === targetId ? "invalid_scope" : "not_found" });
     }
+    const brokenChain = this.refuseBrokenParentChain(cfg, senderWorkspaceId, targetId);
+    if (brokenChain != null) return Err(brokenChain);
 
     // The creator's lifecycle path (amend, reawaken, hold the report) needs a sub-agent's task
     // state. A workspace that task(kind: "workspace") created has none: the creator reaches it on
@@ -19878,19 +19881,35 @@ export class TaskService implements AgentTaskIntegration {
     parentById: Map<string, string>,
     taskId: string
   ): string[] {
-    const ancestors: string[] = [];
-
-    let current = taskId;
-    for (let i = 0; i < 32; i++) {
-      const parent = parentById.get(current);
-      if (!parent) return ancestors;
-      ancestors.push(parent);
-      current = parent;
-    }
-
+    const ancestors = ancestorWorkspaceIdsOf(parentById, taskId);
+    if (ancestors != null) return ancestors;
     throw new Error(
       `listAncestorWorkspaceIdsUsingParentById: possible parentWorkspaceId cycle starting at ${taskId}`
     );
+  }
+
+  /**
+   * Damaged config can make sub-agents name each other as parent. Neither the lifecycle path (its
+   * stop fence) nor the peer path (its interrupted-chain check) can walk such a chain, so a send
+   * from or to a workspace on one is refused before either runs, instead of throwing out of the
+   * request (self-healing: invalid persisted state never bricks a request).
+   */
+  private refuseBrokenParentChain(
+    cfg: ProjectsConfig,
+    senderWorkspaceId: string,
+    targetId: string
+  ): SendAgentTreeMessageError | null {
+    const { parentById } = this.buildAgentTaskIndex(cfg);
+    const broken = [senderWorkspaceId, targetId].some(
+      (id) => ancestorWorkspaceIdsOf(parentById, id) == null
+    );
+    return broken
+      ? {
+          code: "refused",
+          reason:
+            "The task tree is damaged: parent links in config form a cycle, so this message cannot be routed. Ask the user to repair parentWorkspaceId in config.json.",
+        }
+      : null;
   }
 
   listAgentTaskWorkspaces(
