@@ -1,7 +1,9 @@
-import { describe, it, expect, mock } from "bun:test";
+import { afterAll, describe, it, expect, mock } from "bun:test";
 import { nodeClock } from "@/node/utils/hostClock";
 import type { AgentDefinitionDescriptor } from "@/common/types/agentDefinition";
-import type { TaskCreatedEvent } from "@/common/types/stream";
+import type { ParallelSlotWaitEvent, TaskCreatedEvent } from "@/common/types/stream";
+import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
+import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
 
 import { tool } from "ai";
 import { z } from "zod";
@@ -469,6 +471,164 @@ describe("task tool", () => {
       workspaceId: "child-workspace",
       handleKind: "workspace_turn",
     });
+  });
+
+  it("creates a workspace turn that waits over the parallel limit and forwards its isolation", async () => {
+    using tempDir = new TestTempDir("test-task-tool-workspace-turn-isolation");
+    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const createWorkspaceTurnWhenSlotFree = mock(() =>
+      Promise.resolve(
+        Ok({
+          taskId: "wst_child-turn",
+          kind: "workspace_turn" as const,
+          status: "running" as const,
+          workspaceId: "child-workspace",
+        })
+      )
+    );
+    const createWorkspaceTurn = mock(() => Promise.resolve(Err("refused over the limit")));
+    const tool = createTaskTool({
+      ...baseConfig,
+      xumEnv: { MUX_RUNTIME: "worktree" },
+      taskService: unusedTaskService,
+      workspaceTurnManager: createFakeWorkspaceTurnManager({
+        createWorkspaceTurn,
+        createWorkspaceTurnWhenSlotFree,
+      }),
+    });
+    const abort = new AbortController();
+
+    const result: unknown = await Promise.resolve(
+      tool.execute!(
+        {
+          kind: "workspace",
+          isolation: "none",
+          prompt: "read the draft",
+          title: "Reader",
+          run_in_background: true,
+        },
+        { ...mockToolCallOptions, abortSignal: abort.signal }
+      )
+    );
+
+    expect(createWorkspaceTurn).not.toHaveBeenCalled();
+    expect(createWorkspaceTurnWhenSlotFree.mock.calls[0] as unknown[]).toMatchObject([
+      { isolation: "none", abortSignal: abort.signal, workspace: { mode: "new" } },
+    ]);
+    expect(result).toMatchObject({ status: "running", taskId: "wst_child-turn" });
+  });
+
+  describe("a workspace call that waits for a parallel slot", () => {
+    type SlotWaitEnd = Awaited<ReturnType<WorkspaceTurnManager["createWorkspaceTurnWhenSlotFree"]>>;
+    const tempDir = new TestTempDir("test-task-tool-parallel-slot-wait");
+    afterAll(() => tempDir[Symbol.dispose]());
+    const createdTurn: SlotWaitEnd = Ok({
+      taskId: "wst_child-turn",
+      kind: "workspace_turn" as const,
+      status: "running" as const,
+      workspaceId: "child-workspace",
+    });
+    /** A manager that puts the call at these places in line, then ends the wait with `end`. */
+    function waitingManager(places: number[], end: SlotWaitEnd) {
+      return createFakeWorkspaceTurnManager({
+        createWorkspaceTurnWhenSlotFree: (args) => {
+          for (const place of places) args.onSlotWait?.({ place, running: 4, maxParallel: 4 });
+          return Promise.resolve(end);
+        },
+      });
+    }
+    function run(places: number[], end: SlotWaitEnd, context?: Record<string, unknown>) {
+      const events: ParallelSlotWaitEvent[] = [];
+      const tool = createTaskTool({
+        ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+        taskService: unusedTaskService,
+        workspaceTurnManager: waitingManager(places, end),
+        emitChatEvent: (event) => {
+          if (event.type === "parallel-slot-wait") events.push(event);
+        },
+      });
+      const result = Promise.resolve(
+        tool.execute!(
+          { kind: "workspace", prompt: "read the draft", title: "Reader", run_in_background: true },
+          { ...mockToolCallOptions, ...(context != null ? { context } : {}) }
+        )
+      );
+      return { result, events };
+    }
+    const waitsOf = (events: ParallelSlotWaitEvent[]) =>
+      events.map((event) => [event.toolCallId, event.wait?.place ?? null]);
+
+    it("shows its card each place in line, then clears it once the turn starts", async () => {
+      const { result, events } = run([2, 1], createdTurn);
+
+      expect(await result).toMatchObject({ status: "running", taskId: "wst_child-turn" });
+      expect(waitsOf(events)).toEqual([
+        ["test-call-id", 2],
+        ["test-call-id", 1],
+        ["test-call-id", null],
+      ]);
+      expect(events[0]?.wait).toEqual({ place: 2, running: 4, maxParallel: 4 });
+    });
+
+    it("clears its card when the wait ends without a turn", async () => {
+      const { result, events } = run([1], Err("interrupted while waiting for a parallel slot"));
+
+      expect(await result.catch((thrown: unknown) => String(thrown))).toContain(
+        "interrupted while waiting"
+      );
+      expect(waitsOf(events)).toEqual([
+        ["test-call-id", 1],
+        ["test-call-id", null],
+      ]);
+    });
+
+    it("sends a call that starts at once no wait", async () => {
+      const { result, events } = run([], createdTurn);
+
+      await result;
+      expect(events).toEqual([]);
+    });
+
+    it("tells a bridged call's `xum tool` process each place, and sends no card a wait", async () => {
+      const notices: string[] = [];
+      const { result, events } = run([3, 2], Err("refused"), {
+        ...bridgedCallContext({
+          started: () => Promise.resolve(),
+          isHeld: () => false,
+          answered: () => undefined,
+          bashCall: { messageId: "bash-message", toolCallId: "bash-call" },
+          notice: (text) => notices.push(text),
+        }),
+      });
+      await result.catch(() => undefined);
+
+      expect(events).toEqual([]);
+      expect(notices).toHaveLength(2);
+      expect(notices[0]).toContain("3rd");
+      expect(notices[1]).toContain("2nd");
+      expect(notices[1]).toContain("4 of 4");
+    });
+  });
+
+  it.each([
+    { isolation: "fork", workspace: { mode: "existing", workspaceId: "child-workspace" } },
+    { isolation: "none", workspace: { branchName: "feature" } },
+    { isolation: "none", workspace: { trunkBranch: "main" } },
+  ])("refuses workspace isolation that cannot apply: %j", (args) => {
+    using tempDir = new TestTempDir("test-task-tool-workspace-isolation-schema");
+    const tool = createTaskTool({
+      ...createTestToolConfig(tempDir.path),
+      xumEnv: { MUX_RUNTIME: "worktree" },
+    });
+
+    const parsed = zodInputSchemaOf(tool).safeParse({
+      kind: "workspace",
+      prompt: "read the draft",
+      title: "Reader",
+      ...args,
+    });
+
+    expect(parsed.success).toBe(false);
   });
 
   it("forwards workspace turn queue dispatch mode", async () => {

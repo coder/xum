@@ -343,14 +343,44 @@ interface TaskToolAgentArgs {
   prompt: string;
   n?: number | null;
   desktop?: "shared" | "isolated" | null;
+  isolation?: TaskIsolation | null;
   workspace?: {
     mode?: "new" | "fork" | "existing" | null;
     workspaceId?: string | null;
     branchName?: string | null;
+    trunkBranch?: string | null;
   } | null;
 }
 
 type TaskToolArgsIssue = (message: string, path: string[]) => void;
+
+/** isolation picks a new workspace's checkout: an existing one keeps its own, a shared one its branch. */
+function refineWorkspaceTaskIsolation(
+  isolation: TaskIsolation | null | undefined,
+  workspace:
+    | { mode?: string | null; branchName?: string | null; trunkBranch?: string | null }
+    | null
+    | undefined,
+  ctx: z.RefinementCtx
+): void {
+  if (isolation == null) return;
+  const target = workspace ?? {};
+  if (target.mode === "existing") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'isolation applies only when creating a workspace (workspace.mode="new")',
+      path: ["isolation"],
+    });
+  }
+  if (isolation === "none" && (target.branchName != null || target.trunkBranch != null)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message:
+        'isolation: "none" shares your checkout and its branch; omit workspace.branchName and workspace.trunkBranch',
+      path: ["isolation"],
+    });
+  }
+}
 
 /** Shared validation across both task-arg schema variants (with/without `isolation`). */
 function refineTaskToolAgentArgs(args: TaskToolAgentArgs, ctx: z.RefinementCtx): void {
@@ -374,6 +404,7 @@ function refineTaskToolAgentArgs(args: TaskToolAgentArgs, ctx: z.RefinementCtx):
 
   if (kind === "workspace") {
     refineWorkspaceTaskArgs(args, hasSubagentType, issue);
+    refineWorkspaceTaskIsolation(args.isolation, args.workspace, ctx);
     return;
   }
 

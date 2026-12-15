@@ -31,6 +31,11 @@ export interface BridgedCall {
   readonly delivered?: () => Promise<void>;
   /** The bash call that runs this call: the transcript row its timeline entries link to. */
   readonly bashCall: BridgedBashCall;
+  /**
+   * Prints a line on the CLI's stderr while the call still runs, such as its place in line for a
+   * parallel slot. The call has no card of its own, so this is what the bash card shows.
+   */
+  readonly notice?: (text: string) => void;
 }
 
 const BRIDGED_CALL_CONTEXT_KEY = "xumBridgedCall";

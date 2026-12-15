@@ -328,7 +328,7 @@ describe("bridged task with kind workspace", () => {
     const turnManager = turnRecordDouble();
     const workspaceTurnManager = {
       holdWorkspaceTurnWakes: noopWorkspaceTurnWakeHold,
-      createWorkspaceTurn: () =>
+      createWorkspaceTurnWhenSlotFree: () =>
         Promise.resolve(Ok({ taskId: "wst_ws", workspaceId: "ws-2", status: "running" })),
       waitForWorkspaceTurn: () => {
         turnManager.settle("completed");
@@ -632,6 +632,19 @@ describe("bridged task_send_message", () => {
       targetRelation: "sibling",
     });
     expect(holdNextAgentReport).not.toHaveBeenCalled();
+  });
+
+  // A workspace turn's target that holds a parallel slot can message its owner while the owner
+  // waits for a slot in its own task call: a wait there would hold the slot the owner waits for.
+  it("to the workspace that is not its descendant, with --wait, answers with the delivery at once", async () => {
+    const { tool, holdNextAgentReport, waitForWorkspaceTurn } = setup({ descendant: false });
+    const { options } = bridgedOptions();
+
+    expect(
+      await tool.execute({ task_id: "owner-1", message: "need your call", wait: true }, options)
+    ).toEqual({ status: "accepted", taskId: "owner-1", targetRelation: "sibling" });
+    expect(holdNextAgentReport).not.toHaveBeenCalled();
+    expect(waitForWorkspaceTurn).not.toHaveBeenCalled();
   });
 
   // A hold left registered would swallow the child's next report and keep the parent blocked.
