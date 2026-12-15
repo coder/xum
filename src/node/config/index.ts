@@ -138,6 +138,7 @@ import { isProviderAutoRouteEligible } from "@/node/utils/providerRequirements";
 import { getContainerName as getDockerContainerName } from "@/node/runtime/DockerRuntime";
 import { deriveProjectHierarchy } from "@/common/utils/subProjects";
 import { backfillCreatorWorkspaceIds, relinkCreatedWorkspaces } from "./creatorWorkspaceIds";
+import { keepDelegatedWorkOfCreatedWorkspaces, normalizeDelegatedWorkStamp } from "./delegatedWork";
 import {
   keepIsolationOfCreatedWorkspaces,
   normalizeInheritedMessagingIsolation,
@@ -1172,7 +1173,11 @@ function normalizeProjectRuntimeSettings(projectConfig: ProjectConfig): ProjectC
   const workspaces = Array.isArray(record.workspaces) ? record.workspaces : [];
   next.workspaces = workspaces.map((workspace) =>
     normalizePersistedWorkspace(
-      normalizeBirthStamp(normalizeInheritedMessagingIsolation(dropEmptyWorkspaceId(workspace)))
+      normalizeBirthStamp(
+        normalizeDelegatedWorkStamp(
+          normalizeInheritedMessagingIsolation(dropEmptyWorkspaceId(workspace))
+        )
+      )
     )
   );
 
@@ -5931,6 +5936,8 @@ export class Config {
           delegatedCreation: existing.delegatedCreation,
           // Written only at birth (#5569): kept from the row, never taken from metadata.
           bornWithoutDelegation: existing.bornWithoutDelegation,
+          // Monotone and server-owned: a metadata round trip never lifts the stamp.
+          createdByDelegatedWork: existing.createdByDelegatedWork,
           // Monotone (#5174): a metadata round trip never un-marks a migrated plan.
           remotePlanMigrated: existing.remotePlanMigrated,
         };
@@ -5978,6 +5985,7 @@ export class Config {
       keepIsolationOfCreatedWorkspaces(config, workspaceId, (id) =>
         this.getLegacyTaskVariantGroup(id)
       );
+      keepDelegatedWorkOfCreatedWorkspaces(config, workspaceId);
       moved = relinkCreatedWorkspaces(config.projects, workspaceId);
       let workspaceFound = false;
 

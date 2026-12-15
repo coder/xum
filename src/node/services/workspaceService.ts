@@ -64,6 +64,7 @@ import {
   workspacesSharingPlanDirectory,
   type Config,
 } from "@/node/config";
+import { delegatedWorkStampOf } from "@/node/config/delegatedWork";
 import type { ProjectConfig, ProjectsConfig, Workspace } from "@/common/types/project";
 import type { Result } from "@/common/types/result";
 import { Ok, Err } from "@/common/types/result";
@@ -6439,6 +6440,7 @@ export class WorkspaceService
                   ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
                 },
                 creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
+                ...delegatedWorkStampOf(config, delegatedCreation.ownerWorkspaceId),
               }
             : // #5569: born without delegation, so no workspace turn can ever target it.
               { bornWithoutDelegation: true as const }),
@@ -6940,6 +6942,7 @@ export class WorkspaceService
                   },
                   // The creator link outlives the mark, which goes once the handle persists.
                   creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
+                  ...delegatedWorkStampOf(config, delegatedCreation.ownerWorkspaceId),
                 }
               : // #5569: the same birth fact as createScratch's stamp.
                 { bornWithoutDelegation: true as const }),
