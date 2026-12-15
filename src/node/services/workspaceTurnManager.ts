@@ -3916,6 +3916,7 @@ export class WorkspaceTurnManager {
     await this.taskHost.maybeStartPatchGenerationForReportedTask(record.workspaceId, {
       refreshForContinuation: true,
       ownerWorkspaceId: record.ownerWorkspaceId,
+      agentId: record.finalMessageRef?.agentId,
     });
   }
 

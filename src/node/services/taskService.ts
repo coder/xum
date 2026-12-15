@@ -24496,7 +24496,7 @@ export class TaskService implements AgentTaskIntegration {
 
   async maybeStartPatchGenerationForReportedTask(
     workspaceId: string,
-    options?: { refreshForContinuation?: boolean; ownerWorkspaceId?: string }
+    options?: { refreshForContinuation?: boolean; ownerWorkspaceId?: string; agentId?: string }
   ): Promise<void> {
     assert(
       workspaceId.length > 0,

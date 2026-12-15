@@ -70,7 +70,10 @@ describe("WorkspaceTurnManager turn results", () => {
     );
 
     expect(patchStart.mock.calls).toEqual([
-      ["childworkspace", { refreshForContinuation: true, ownerWorkspaceId: parentId }],
+      [
+        "childworkspace",
+        { refreshForContinuation: true, ownerWorkspaceId: parentId, agentId: "exec" },
+      ],
     ]);
     // A reader that sees the turn completed also sees its patch (pending or settled).
     expect(statusesAtPatchStart).toEqual(["running"]);
@@ -353,6 +356,40 @@ function handedBackPatch(result: Record<string, unknown> | undefined) {
   )?.gitFormatPatch;
 }
 
+/** A target an earlier turn of the owner created, on a checkout of its own with one commit. */
+async function existingTarget(
+  s: Awaited<ReturnType<typeof setUpTurnStack>>,
+  workspaceId: string
+): Promise<string> {
+  const targetPath = path.join(s.projectPath, workspaceId);
+  await fsPromises.mkdir(targetPath, { recursive: true });
+  gitIn(targetPath, "init", "-q");
+  gitIn(targetPath, "commit", "--allow-empty", "-qm", "checkout");
+  const base = gitIn(targetPath, "rev-parse", "HEAD");
+  await s.config.editConfig((cfg) => {
+    const row = cfg.projects
+      .get(s.projectPath)
+      ?.workspaces.find((workspace) => workspace.id === workspaceId);
+    if (row == null) throw new Error(`no row ${workspaceId}`);
+    row.taskBaseCommitSha = base;
+    return cfg;
+  });
+  await new TaskHandleStore(s.config).upsertWorkspaceTurn(
+    workspaceTurnRecord(s.owner, workspaceId, `wst_made_${workspaceId}`, "completed", {
+      createdWorkspace: true,
+    })
+  );
+  return targetPath;
+}
+
+/** A row of a target on its own worktree checkout, saved with `agentId`. */
+function worktreeTarget(rootDir: string, projectPath: string, id: string, agentId: string) {
+  return projectWorkspace(projectPath, id, id, {
+    runtimeConfig: { type: "worktree", srcBaseDir: path.join(rootDir, "src") },
+    agentId,
+  });
+}
+
 describe("a workspace turn's patch, end to end", () => {
   let rootDir: string;
 
@@ -396,5 +433,46 @@ describe("a workspace turn's patch, end to end", () => {
       status: "ready",
       totalCommitCount: 1,
     });
+  });
+
+  test("a turn that runs exec on a target saved with plan hands back its patch", async () => {
+    const s = await setUpTurnStack(rootDir, (projectPath) => [
+      worktreeTarget(rootDir, projectPath, "target", "plan"),
+    ]);
+    const targetPath = await existingTarget(s, "target");
+
+    const { taskId } = await s.runTask({
+      agentId: "exec",
+      workspace: { mode: "existing", workspaceId: "target" },
+      run_in_background: true,
+    });
+    gitIn(targetPath, "commit", "--allow-empty", "-qm", "this turn");
+    await s.finish(taskId);
+
+    expect(handedBackPatch(await s.taskAwait(taskId))).toMatchObject({
+      status: "ready",
+      totalCommitCount: 1,
+    });
+    // The override stays this turn's: the target keeps its saved agent.
+    expect(findWorkspaceInConfig(s.config, "target")?.agentId).toBe("plan");
+  });
+
+  test("a turn that runs plan on a target saved with exec hands back no patch", async () => {
+    const s = await setUpTurnStack(rootDir, (projectPath) => [
+      worktreeTarget(rootDir, projectPath, "target", "exec"),
+    ]);
+    const targetPath = await existingTarget(s, "target");
+
+    const { taskId } = await s.runTask({
+      agentId: "plan",
+      workspace: { mode: "existing", workspaceId: "target" },
+      run_in_background: true,
+    });
+    gitIn(targetPath, "commit", "--allow-empty", "-qm", "this turn");
+    await s.finish(taskId);
+
+    const result = await s.taskAwait(taskId);
+    expect(result?.status).toBe("completed");
+    expect(handedBackPatch(result)).toBeUndefined();
   });
 });

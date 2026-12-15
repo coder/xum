@@ -151,6 +151,26 @@ async function resolveAgentEditingCapability(args: {
       };
 }
 
+interface PatchGenerationOptions {
+  refreshForContinuation?: boolean;
+  config?: ProjectsConfig;
+  /**
+   * The agent the finished turn ran, which decides whether it makes a patch. A workspace turn's
+   * per-turn agent is never saved on its target, so the target's saved agent may be another.
+   */
+  agentId?: string;
+}
+
+/** The agents to decide a patch by: the one the turn ran when known, else the child's saved one. */
+function patchAgentIdCandidates(
+  workspace: WorkspaceConfigEntry,
+  options: PatchGenerationOptions | undefined
+): string[] {
+  return options?.agentId != null
+    ? [options.agentId]
+    : resolvePersistedAgentIdCandidates(workspace);
+}
+
 /**
  * The trunk a patch with no recorded base falls back to (its merge-base with HEAD). A sub-agent
  * falls back to where it branched from its trunk. A workspace turn's target (no parent; its
@@ -369,7 +389,7 @@ export class GitPatchArtifactService {
     parentWorkspaceId: string,
     childWorkspaceId: string,
     onComplete: OnPatchGenerationComplete,
-    options?: { refreshForContinuation?: boolean; config?: ProjectsConfig }
+    options?: PatchGenerationOptions
   ): Promise<void> {
     return await this.withOperationLock(childWorkspaceId, async () => {
       await this.maybeStartGenerationUnlocked(
@@ -385,7 +405,7 @@ export class GitPatchArtifactService {
     parentWorkspaceId: string,
     childWorkspaceId: string,
     onComplete: OnPatchGenerationComplete,
-    options?: { refreshForContinuation?: boolean; config?: ProjectsConfig }
+    options?: PatchGenerationOptions
   ): Promise<void> {
     assert(
       parentWorkspaceId.length > 0,
@@ -425,7 +445,7 @@ export class GitPatchArtifactService {
     // Only exec-like subagents are expected to make commits that should be handed back to the parent.
     // NOTE: Custom agents can inherit from exec (base: exec). Those should also generate patches,
     // but read-only subagents (e.g. explore) should not.
-    const childAgentIds = resolvePersistedAgentIdCandidates(childEntry.workspace);
+    const childAgentIds = patchAgentIdCandidates(childEntry.workspace, options);
     if (childAgentIds.length === 0) {
       return;
     }
