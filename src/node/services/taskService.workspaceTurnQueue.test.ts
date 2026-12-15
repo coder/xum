@@ -59,6 +59,15 @@ function createDistinctWorkspaces(config: Config, projectPath: string, idPrefix 
 
 type TurnResult = Awaited<ReturnType<WorkspaceTurnManager["createWorkspaceTurnWhenSlotFree"]>>;
 
+/** Which of the calls in flight returns first, and its result. */
+function firstToReturn(
+  calls: Record<string, { promise: Promise<TurnResult> }>
+): Promise<{ title: string; turn: TurnResult }> {
+  return Promise.race(
+    Object.entries(calls).map(([title, call]) => call.promise.then((turn) => ({ title, turn })))
+  );
+}
+
 /** A call in flight, and whether it has returned yet. */
 function track(call: Promise<TurnResult>): { promise: Promise<TurnResult>; returned: boolean } {
   const tracked = { promise: call, returned: false };
@@ -380,12 +389,11 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     // call arrives before the waiting call's recheck.
     await setForeignTaskStatus(config, parentId, "reported");
     const late = track(startTurn("Late"));
-    await settle();
+    const started = await firstToReturn({ Waiter: waiter, Late: late });
 
-    expect(sentPrompts()).toEqual(["Waiter"]);
+    expect(started.title).toBe("Waiter");
     expect(late.returned).toBe(false);
-
-    await endTurn(taskService, parentId, await waiter.promise);
+    await endTurn(taskService, parentId, started.turn);
     expect(await late.promise).toMatchObject({ success: true, data: { status: "running" } });
     expect(sentPrompts()).toEqual(["Waiter", "Late"]);
   });
@@ -399,7 +407,7 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     await settle();
     // A creation that does not wait in line (a follow-up to an idle sub-agent, say) takes the
     // slot First frees, after Second is woken and before Second claims it.
-    let intruder: TurnResult | undefined;
+    const intruded = Promise.withResolvers<TurnResult>();
     let intrusion: "idle" | "armed" | "done" = "idle";
     const wake = manager.wakeParallelSlotWaiters.bind(manager);
     spyOn(manager, "wakeParallelSlotWaiters").mockImplementation(async () => {
@@ -410,29 +418,30 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     spyOn(taskService, "acquireTaskCreationLock").mockImplementation(async () => {
       if (intrusion === "armed") {
         intrusion = "done";
-        intruder = await manager.createWorkspaceTurn({
-          ownerWorkspaceId: parentId,
-          prompt: "Intruder",
-          title: "Intruder",
-          workspace: { mode: "new" },
-        });
+        intruded.resolve(
+          await manager.createWorkspaceTurn({
+            ownerWorkspaceId: parentId,
+            prompt: "Intruder",
+            title: "Intruder",
+            workspace: { mode: "new" },
+          })
+        );
       }
       return acquire();
     });
 
     await endTurn(taskService, parentId, first);
-    await settle();
+    const intruder = await intruded.promise;
     expect(sentPrompts()).toEqual(["First", "Intruder"]);
     expect([second.returned, third.returned]).toEqual([false, false]);
-    if (intruder == null) throw new Error("the intruding creation never ran");
 
     await endTurn(taskService, parentId, intruder);
-    await settle();
-    expect(sentPrompts()).toEqual(["First", "Intruder", "Second"]);
-    expect(third.returned).toBe(false);
+    const next = await firstToReturn({ Second: second, Third: third });
 
-    await endTurn(taskService, parentId, await second.promise);
+    expect(next.title).toBe("Second");
+    await endTurn(taskService, parentId, next.turn);
     expect(await third.promise).toMatchObject({ success: true, data: { status: "running" } });
+    expect(sentPrompts()).toEqual(["First", "Intruder", "Second", "Third"]);
   });
 
   test("two backends on one config root wait for each other's slots without counting each other's waiting calls", async () => {
