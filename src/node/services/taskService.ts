@@ -20046,6 +20046,8 @@ export class TaskService implements AgentTaskIntegration {
       do {
         this.maybeStartQueuedTasksRerunRequested = false;
         await this.maybeStartQueuedTasksFromReservations();
+        // Workspace turn calls over the limit wait in the manager; they take the slots left over.
+        await this.workspaceTurnManager?.wakeParallelSlotWaiters();
       } while (this.maybeStartQueuedTasksRerunRequested);
     })().finally(() => {
       if (this.maybeStartQueuedTasksInFlight === run) {

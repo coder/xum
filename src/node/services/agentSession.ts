@@ -255,6 +255,7 @@ import {
   copyStreamLifecycleSnapshot,
   type BridgeCallEvent,
   type CompletedMessagePart,
+  type ParallelSlotWaitEvent,
   type RuntimeStatusEvent,
   type StreamAbortReason,
   type StreamEndEvent,
@@ -1717,6 +1718,8 @@ export class AgentSession {
   // Track known siblings and reserve soft interruption for that native-only boundary.
   private queuedProviderToolEndAbortInFlight = false;
   private readonly activeToolCallIds = new Set<string>();
+  /** Task calls that wait for a parallel slot, by toolCallId: the latest place each was told. */
+  private readonly parallelSlotWaits = new Map<string, ParallelSlotWaitEvent>();
   /**
    * Plan bytes each successful propose_plan read and validated, by tool call (see
    * ToolConfiguration.recordProposedPlan); consumed by that proposal's snapshot capture.
@@ -3975,6 +3978,22 @@ export class AgentSession {
     }
   }
 
+  /** Keeps a waiting task call's latest place for replayParallelSlotWaits, until it stops waiting. */
+  private keepParallelSlotWait(event: ParallelSlotWaitEvent): void {
+    if (event.wait !== null) this.parallelSlotWaits.set(event.toolCallId, event);
+    else this.parallelSlotWaits.delete(event.toolCallId);
+  }
+
+  /**
+   * Task calls still waiting for a parallel slot: their places changed while no subscription
+   * listened (another workspace was open, or a reload), so the card would show a stale place.
+   */
+  private replayParallelSlotWaits(listener: (event: AgentSessionReplayEvent) => void): void {
+    for (const event of this.parallelSlotWaits.values()) {
+      listener({ workspaceId: this.workspaceId, message: event });
+    }
+  }
+
   /**
    * Bash-only: the side-log records of the replayed messages, as `bridge-call` events marked
    * `replay`. A bridged call has no transcript row, so without them a reloaded chat would lose
@@ -4582,6 +4601,7 @@ export class AgentSession {
       }
 
       this.replayPendingSandboxApprovals(listener);
+      this.replayParallelSlotWaits(listener);
 
       // Rehydrate auto-retry state on reconnect/reload so RetryBarrier keeps showing "Stop"
       // while a backend timer is armed, or the stop reason after auto-retry gave up.
@@ -11288,6 +11308,10 @@ export class AgentSession {
       this.emitChatEvent(payload);
     });
     forward("task-created", (payload) => {
+      this.emitChatEvent(payload);
+    });
+    forward("parallel-slot-wait", (payload) => {
+      this.keepParallelSlotWait(payload as ParallelSlotWaitEvent);
       this.emitChatEvent(payload);
     });
     forward("workflow-run-attached", (payload) => {

@@ -8,7 +8,12 @@ import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
-import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
+import * as readline from "node:readline";
+import {
+  XUM_TOOL_NOTICES_MEDIA_TYPE,
+  XUM_TOOL_TOKEN_ENV,
+  XUM_TOOL_URL_ENV,
+} from "@/common/constants/xumToolBridge";
 import type {
   BridgeErrorBody,
   BridgedToolCallAnswer,
@@ -61,40 +66,65 @@ interface Bridge {
 
 interface BridgeReply {
   status: number;
-  answer?: { ok?: boolean; result?: unknown; error?: BridgeErrorBody };
+  answer?: { ok?: boolean; result?: unknown; error?: BridgeErrorBody; status?: number };
 }
 
-function parseAnswer(body: Buffer): BridgeReply["answer"] {
+function parseAnswer(body: string): BridgeReply["answer"] {
   try {
-    return JSON.parse(body.toString("utf8")) as BridgeReply["answer"];
+    return JSON.parse(body) as BridgeReply["answer"];
   } catch {
     return undefined;
   }
+}
+
+/** The body, or with notices (XUM_TOOL_NOTICES_MEDIA_TYPE) its last line, each notice told. */
+async function readAnswer(
+  response: http.IncomingMessage,
+  onNotice: (text: string) => void
+): Promise<string> {
+  if (response.headers["content-type"] !== XUM_TOOL_NOTICES_MEDIA_TYPE) {
+    const chunks: Buffer[] = [];
+    for await (const chunk of response) chunks.push(chunk as Buffer);
+    return Buffer.concat(chunks).toString("utf8");
+  }
+  let answer = "";
+  for await (const line of readline.createInterface({ input: response, crlfDelay: Infinity })) {
+    const notice = (parseAnswer(line) as { notice?: unknown } | undefined)?.notice;
+    if (typeof notice === "string") onNotice(notice);
+    else answer = line;
+  }
+  return answer;
 }
 
 /**
  * node:http, not fetch: fetch's default headers timeout (5 minutes in Node) would end a call that
  * blocks longer.
  */
-function post(bridge: Bridge, op: string, body: unknown): Promise<BridgeReply> {
+function post(
+  bridge: Bridge,
+  op: string,
+  body: unknown,
+  onNotice: (text: string) => void
+): Promise<BridgeReply> {
   return new Promise((resolve, reject) => {
     const request = http.request(
       `${bridge.url}/${op}`,
       {
         method: "POST",
-        headers: { authorization: `Bearer ${bridge.token}`, "content-type": "application/json" },
+        headers: {
+          authorization: `Bearer ${bridge.token}`,
+          "content-type": "application/json",
+          accept: `${XUM_TOOL_NOTICES_MEDIA_TYPE}, application/json`,
+        },
       },
       (response) => {
-        const chunks: Buffer[] = [];
-        response.on("data", (chunk: Buffer) => chunks.push(chunk));
-        response.on("error", reject);
-        response.on("end", () => {
-          const answer = parseAnswer(Buffer.concat(chunks));
+        readAnswer(response, onNotice).then((text) => {
+          const answer = parseAnswer(text);
           resolve({
-            status: response.statusCode ?? 0,
+            status: answer?.status ?? response.statusCode ?? 0,
             ...(answer !== undefined ? { answer } : {}),
           });
-        });
+        }, reject);
       }
     );
     request.on("error", reject);
@@ -122,11 +152,12 @@ function refusal(reply: BridgeReply, tool: string | undefined): CliExit {
 async function callBridge(
   bridge: Bridge,
   op: string,
-  body: { name?: string } & Record<string, unknown>
+  body: { name?: string } & Record<string, unknown>,
+  onNotice: (text: string) => void = () => undefined
 ): Promise<unknown> {
   let reply: BridgeReply;
   try {
-    reply = await post(bridge, op, body);
+    reply = await post(bridge, op, body, onNotice);
   } catch (error) {
     throw new CliExit(
       EXIT.failed,
@@ -235,7 +266,14 @@ async function runTool(
     context.io.stdout.write(toolHelpText(description));
     return EXIT.done;
   }
-  const answer = (await callBridge(bridge, "call", { name, ...input })) as BridgedToolCallAnswer;
+  // A notice tells how the call fares while it runs (a task waiting for a parallel slot).
+  const notice = (text: string) => context.io.stderr.write(`xum tool ${name}: ${text}\n`);
+  const answer = (await callBridge(
+    bridge,
+    "call",
+    { name, ...input },
+    notice
+  )) as BridgedToolCallAnswer;
   return writeAnswer(answer, context.io, context.env);
 }
 
