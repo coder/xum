@@ -163,6 +163,27 @@ struct WorkspaceTreeTests {
         #expect(tree(lone)["p"]?.map(\.id) == ["x"])
     }
 
+    @Test func createdBestOfCandidatesGroupUnderTheirCreator() {
+        // task(kind: "workspace", n: 3) candidates are root rows: a creator and no parent.
+        let all = [ws("p"), ws("c2", bestOf: ("g", 2, 3), creator: "p"), ws("c0", bestOf: ("g", 0, 3), creator: "p"),
+                   ws("c1", bestOf: ("g", 1, 3), creator: "p")]
+        let l = list(all)
+        #expect(l.roots == ["p"])
+        let nodes = l.tree["p"] ?? []
+        guard case .group(let g)? = nodes.first, nodes.count == 1 else { Issue.record("one best-of group"); return }
+        #expect(g.storageKey == "task:p:g" && g.parentId == "p")
+        #expect(g.header == "Best of 3 · c0")
+        #expect(g.members.map(\.id) == ["c0", "c1", "c2"])
+    }
+
+    @Test func aSubAgentBestOfGroupKeepsItsParentKeyWithOrWithoutACreator() {
+        let all = [ws("p"), ws("x", parent: "p", task: "running", bestOf: ("g", 0, 2)),
+                   ws("y", parent: "p", task: "running", bestOf: ("g", 1, 2), creator: "p")]
+        let nodes = tree(all)["p"] ?? []
+        guard case .group(let g)? = nodes.first, nodes.count == 1 else { Issue.record("one best-of group"); return }
+        #expect(g.storageKey == "task:p:g" && g.parentId == "p")
+    }
+
     @Test func aReawakenedMemberCountsAsRunningOverItsOldReport() throws {
         let all = [ws("p"), ws("a", parent: "p", task: "interrupted", exec: "running", reportedAt: "2026-01-01T00:00:00Z", run: "r")]
         guard case .group(let g)? = tree(all)["p"]?.first else { Issue.record("group"); return }

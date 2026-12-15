@@ -15,10 +15,9 @@ import {
 import { SessionLocksNode } from "./sessionLocks/nodeSessionLocks";
 import { createTestHistoryService } from "./testHistoryService";
 import { historyWriteLockPath } from "./workspaceRemoval";
+import { HISTORY_WRITE_LOCK_TIMEOUT_MS } from "@/constants/historyWriteLock";
 
 const WORKSPACE_ID = "ws-foreign-writer";
-/** HISTORY_WRITE_LOCK_TIMEOUT_MS in historyService.ts: the timeout the refusal names. */
-const HISTORY_WRITE_LOCK_TIMEOUT_MS = 10_000;
 
 test("a live foreign writer refuses at once with today's text, a dead one is reclaimed", async () => {
   const holders = makeForeignHolders();

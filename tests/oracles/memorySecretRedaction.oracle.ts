@@ -126,6 +126,11 @@ const PAST_ITS_LINE_AUTHORITY =
 const BELOW_AN_OPEN_VALUE_AUTHORITY =
   " The limit on a curl cookie whose single-quoted argument opens right before the header's name, below a quoted value that no quote of its kind closes on its own line: main's behavior (main keeps the same secret), the class of #8356. Approved as a limit by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09, on PR 8299. Narrowed by decision of Thomas Kosiewski (GitHub ThomasK33), 2026-12-14, to the half that still leaks, after PR 8682 fixed the rest: only a single-quoted curl cookie holding a key whose quoted value opens behind its argument's close and a double quote, in a note escaped twice, is above such a curl cookie in the limit (the verifier of PR 8686 found that the other value in a single-quoted argument that no `'` closes on its line no longer leaks there); below every other line, its value goes.";
 
+// The cap law's limit on spliced layers, Option A on the fix of #8684, #8702, #8703 and #8707. The
+// follow-up issue is #8737.
+const DECISION_6 =
+  " Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15: Option A, approve the limit text above as written (narrow wording) and file the follow-up issue.";
+
 // Secret bodies: letters and digits without lowercase vowels, so no run of a secret can spell a
 // word of an ordinary line or of the `[redacted]` marker.
 const SECRET_CHARS = "BCDFGHJKLMNPQRSTVWXYZbcdfghjklmnpqrstvwxyz0123456789";
@@ -2211,8 +2216,10 @@ oracleProperty({
   work: { ratio: 1 },
   histories: {
     arbitrary: editHistory,
-    runs: 100,
-    fixedSeeds: [1],
+    // The gap check's spin cut scales with the file's heaviest test, and a cut past the heap shows a
+    // spinning copy as a setup error: tests of 50 histories, as many fixed histories in all.
+    runs: 50,
+    fixedSeeds: [1, 2],
     states: [
       "edit below a quoted empty key",
       "credential copied",
@@ -3188,6 +3195,12 @@ const PIECES = [
 const OPEN_JWT_RUN = /^eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?$/;
 // A character no piece, shape or marker holds: shown only if the output reaches past the cap.
 const CANARY = "\u00a7";
+// The break that ends the head's line and the credential's: a line feed, a U+2028 or U+2029, which
+// JavaScript and the key pass read as line breaks too (#8684), or the escape of a line feed at one,
+// two or three layers (#8702, #8703). An escape here is raw text, as the pieces' `\` and `\"` are:
+// "No JSON-escaped text" in the limits means that no layer of JSON.stringify is applied.
+const CAP_LINE_BREAKS = ["\n", "\u2028", "\u2029", "\\n", "\\\\n", "\\\\\\\\n"] as const;
+type CapLineBreak = (typeof CAP_LINE_BREAKS)[number];
 
 interface CapHistory {
   head: number[];
@@ -3195,6 +3208,7 @@ interface CapHistory {
   tail: number[];
   cap: number;
   cut: boolean;
+  lineBreak: CapLineBreak;
 }
 interface CapPlan {
   text: string;
@@ -3218,7 +3232,55 @@ const capHistory: fc.Arbitrary<CapHistory> = fc.record({
   tail: piecesArb,
   cap: fc.nat({ max: 400 }),
   cut: fc.boolean(),
+  // Last: a seed draws the other fields as it drew them when every break was a line feed.
+  // Each break is drawn as often as the others: they cost the same, and each reads differently.
+  lineBreak: fc.constantFrom(...CAP_LINE_BREAKS),
 });
+
+// DECISION_6: where a break escaped twice or three times joins the lines, the credential's own line
+// holds no escape. Every cap shape that holds one holds it at one layer, so these are the shapes
+// whose line holds no backslash (no lead, secret or symbol holds one).
+const DEEPER_CAP_LINE_BREAKS: ReadonlySet<CapLineBreak> = new Set<CapLineBreak>([
+  "\\\\n",
+  "\\\\\\\\n",
+]);
+const SHAPES_WITHOUT_ESCAPES: readonly number[] = SHAPES.flatMap((shape, index) =>
+  shape.render(secretFor(index, SECRET_CHARS, 0)).includes("\\") ? [] : [index]
+);
+
+/**
+ * The cap law's histories (DECISION_6): over a deeper break, a shape that holds an escape gives way
+ * to one of SHAPES_WITHOUT_ESCAPES, drawn after the rest so that a seed keeps them. Every other draw
+ * stays as capHistory makes it, the line breaks too.
+ */
+const capHistoryInItsDomain: fc.Arbitrary<CapHistory> = fc
+  .tuple(capHistory, fc.nat({ max: SHAPES_WITHOUT_ESCAPES.length - 1 }))
+  .map(
+    ([history, instead]) =>
+      splicesLayers(history)
+        ? {
+            ...history,
+            credential: { ...history.credential, shape: SHAPES_WITHOUT_ESCAPES[instead] },
+          }
+        : history,
+    // A constructed history in the domain maps to itself, whatever shape would stand in.
+    (value) => {
+      const history = value as CapHistory;
+      if (splicesLayers(history)) throw new Error("the cap law draws no spliced layers");
+      return [history, 0];
+    }
+  );
+
+/** A credential's line that holds an escape, between lines a deeper break joins (DECISION_6). */
+function splicesLayers(
+  history: CapHistory
+): history is CapHistory & { credential: NonNullable<CapHistory["credential"]> } {
+  return (
+    history.credential !== null &&
+    DEEPER_CAP_LINE_BREAKS.has(history.lineBreak) &&
+    !SHAPES_WITHOUT_ESCAPES.includes(history.credential.shape)
+  );
+}
 
 function resolveCap(history: CapHistory): CapPlan {
   const head = history.head.map((piece) => PIECES[piece]).join("");
@@ -3229,8 +3291,9 @@ function resolveCap(history: CapHistory): CapPlan {
     // its line (a key's quoted value), and the credential's text must go all the same.
     const secret = secretFor(history.credential.shape, history.credential.body, 0);
     const credential = SHAPES[history.credential.shape].render(secret);
-    const start = head.length + 1 + LEADS[history.credential.lead].length;
-    const text = `${head}\n${LEADS[history.credential.lead]}${credential}\n${tail}`;
+    const { lineBreak } = history;
+    const start = head.length + lineBreak.length + LEADS[history.credential.lead].length;
+    const text = `${head}${lineBreak}${LEADS[history.credential.lead]}${credential}${lineBreak}${tail}`;
     const cap = start + 1 + (history.cap % (credential.length - 1));
     return { text, cap, cut: history.cut, secret, canary: false };
   }
@@ -3251,30 +3314,36 @@ function resolveCap(history: CapHistory): CapPlan {
 // #8356: a key's quote that its line leaves open, over a line that holds a key. Read whole, the
 // key's value takes that key's name or a cookie header's, and the value behind it stayed readable.
 // The cap falls ten characters into the secret.
-interface OpenQuoteOverAKey {
+interface CapWitness {
   name: string;
   head: readonly string[];
   shape: string;
   cap: number;
+  lineBreak: CapLineBreak;
+  /** The credential's body, if not all `B`s (a password of symbols then holds an `@`). */
+  body?: string;
 }
-const OPEN_QUOTES_OVER_A_KEY: readonly OpenQuoteOverAKey[] = [
+const OPEN_QUOTES_OVER_A_KEY: readonly CapWitness[] = [
   {
     name: "a key's open quote over a JSON value that starts with a delimiter that the cap cuts",
     head: ["password=", '"'],
     shape: "quoted value that starts with a JSON delimiter",
     cap: 25,
+    lineBreak: "\n",
   },
   {
     name: "a key's open quote over a JSON key that ends in a separator that the cap cuts",
     head: ["api_key: ", '"'],
     shape: "json key that ends in a separator",
     cap: 24,
+    lineBreak: "\n",
   },
   {
     name: "a key's open quote over a cookie header behind a key's value of punctuation that the cap cuts",
     head: ["password=", "'"],
     shape: "cookie header behind a key's value of punctuation in a JSON string",
     cap: 41,
+    lineBreak: "\n",
   },
   {
     name: "a key's open quote over a curl cookie whose argument opens before its name that the cap cuts",
@@ -3282,6 +3351,94 @@ const OPEN_QUOTES_OVER_A_KEY: readonly OpenQuoteOverAKey[] = [
     shape:
       "single-quoted curl cookie holding a key whose quoted value opens at the close of a segment glued behind its argument's close",
     cap: 42,
+    lineBreak: "\n",
+  },
+];
+
+// #8684: a cookie header that ends the head's line read its value on over a U+2028 or U+2029, as
+// over no break, and the secret on the credential's line stayed readable where a line feed hides it.
+const COOKIE_HEADERS_OVER_A_SEPARATOR: readonly CapWitness[] = [
+  {
+    name: "a quoted set-cookie header over a U+2028 and a set-cookie list that the cap cuts",
+    head: ["Authorization: Bearer ", "Set-Cookie: ", '"'],
+    shape: "set-cookie list with a bracket in an item",
+    cap: 35,
+    lineBreak: "\u2028",
+  },
+  {
+    name: "a quoted cookie header over a U+2029 and a JSON cookie key that the cap cuts",
+    head: ['"', "Cookie: ", "'"],
+    shape: COOKIE_KEY_WITH_ESCAPES,
+    cap: 41,
+    lineBreak: "\u2029",
+  },
+  {
+    name: "a quoted cookie header over a U+2028 and a cookie header behind a key that the cap cuts",
+    head: ['"', "Cookie: ", '"'],
+    shape: "cookie header behind a key's value of punctuation in a JSON string",
+    cap: 41,
+    lineBreak: "\u2028",
+  },
+];
+
+// #8702: a URL's userinfo that ends the head's line read on over an escaped line break, as over no
+// break, to the first `@` of the secret on the credential's line, and took the key's name there.
+const USERINFO_OVER_AN_ESCAPED_BREAK: readonly CapWitness[] = (
+  ["\\n", "\\\\n", "\\\\\\\\n"] as const
+).map((lineBreak, layer) => ({
+  name: `a URL's userinfo over a line break escaped ${["once", "twice", "three times"][layer]} and a password of symbols that the cap cuts`,
+  head: ["postgres://u:"],
+  shape: "password pair of symbols",
+  cap: 20,
+  lineBreak,
+  body: "bcdfghjklmnpqrstvwxyz012",
+}));
+
+// #8703: a quote right before a line break escaped one layer deeper than the quote, over a cookie
+// header whose value holds a raw quote: the value ended at that quote, and the word behind it,
+// which holds the secret, stayed readable.
+const QUOTES_OVER_A_DEEPER_BREAK: readonly CapWitness[] = [
+  {
+    name: "an escaped quote over a line break escaped twice and a cookie that the cap cuts",
+    head: ['\\"'],
+    shape: "cookie header holding a key whose quoted value spans a line break",
+    cap: 40,
+    lineBreak: "\\\\n",
+  },
+  {
+    name: "a quote escaped twice over a line break escaped three times and a cookie that the cap cuts",
+    head: ["\\", "\\", '\\"'],
+    shape: "cookie header holding a key whose quoted value spans a line break",
+    cap: 40,
+    lineBreak: "\\\\\\\\n",
+  },
+];
+
+// #8707: a cookie header behind an escaped quote whose line leaves a key's value open (a key's
+// quote, an auth scheme) over a cookie on the credential's line. The key's value reads over the
+// line break, and the header's value read on behind it to a quote in the next line's cookie, whose
+// header name it took: the rest of that cookie stayed readable.
+const VALUES_OPEN_BEHIND_AN_ESCAPED_HEADER: readonly CapWitness[] = [
+  {
+    name: "an escaped cookie header with a key's open quote over a curl cookie that the cap cuts",
+    head: ['\\"', "Cookie: ", "x", "'", "password=", '"'],
+    shape: "curl cookie with a word glued behind its quote",
+    cap: 40,
+    lineBreak: "\n",
+  },
+  {
+    name: "an escaped cookie header with a key's open quote over a U+2028 and a curl cookie that the cap cuts",
+    head: ['\\"', "Cookie: ", "x", "'", "password=", '"'],
+    shape: "curl cookie with a word glued behind its quote",
+    cap: 40,
+    lineBreak: "\u2028",
+  },
+  {
+    name: "an escaped cookie header with an auth scheme over a JSON cookie key that the cap cuts",
+    head: ['\\"', "Cookie: ", "x", '\\"', "Authorization: Bearer "],
+    shape: COOKIE_KEY_WITH_ESCAPES,
+    cap: 40,
+    lineBreak: "\n",
   },
 ];
 
@@ -3292,14 +3449,15 @@ oracleProperty({
     statement:
       "For every text, cap and cut flag, redactWithinCap(text, cap, { cut }) returns a prefix of redactSecretLike(text), all of it when the text fits in the cap, never a character that only the text past the cap holds, and never part of a credential that starts inside the cap and ends inside the text. It holds at least what redactSecretLike(text) and redactSecretLike of the text's first cap characters agree on (their common prefix), except that, with cut, it may stop where a run that could start a JWT (`eyJ`, letters, digits, `_`, `-` and at most one dot) ends the redacted text.",
     authority:
-      'memorySecretRedaction.ts redactWithinCap\'s JSDoc: "a secret that starts inside the cap is matched whole, and no output from past the cap is shown"; the text is "cut at its first `cap` characters", and "redacting its first `cap` characters alone shows only those"; with `cut`, "the output stops where a run that could be the start of a JWT begins". The lower bound: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04.',
+      'memorySecretRedaction.ts redactWithinCap\'s JSDoc: "a secret that starts inside the cap is matched whole, and no output from past the cap is shown"; the text is "cut at its first `cap` characters", and "redacting its first `cap` characters alone shows only those"; with `cut`, "the output stops where a run that could be the start of a JWT begins". The lower bound: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04.' +
+      DECISION_6,
     limits:
-      "A credential that goes on past the end of the window (a JWT the window cuts) is out of the domain: the text holds the whole credential. No JSON-escaped text.",
+      "A credential that goes on past the end of the window (a JWT the window cuts) is out of the domain: the text holds the whole credential. No JSON-escaped text. A text whose lines are joined by line breaks escaped more times than the escapes inside a credential's own line is out of the domain too: two layers of escaping spliced together, such as a raw `curl` line that holds `\\n` between lines joined by `\\\\n`. JSON.stringify never writes such a text.",
   },
   // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
   work: { ratio: 1 },
   histories: {
-    arbitrary: capHistory,
+    arbitrary: capHistoryInItsDomain,
     runs: 100,
     fixedSeeds: [1],
     states: ["secret crossing the cap", "character past the cap", "text fits the cap"],
@@ -3334,6 +3492,7 @@ oracleProperty({
           tail: [],
           cap: 116,
           cut: generated.cut,
+          lineBreak: "\n",
         }),
       },
       // The same quote over a single-quoted argument (ORACLE_SEED=310156107 on main, PR 8311's CI).
@@ -3350,6 +3509,7 @@ oracleProperty({
           tail: [],
           cap: 110,
           cut: generated.cut,
+          lineBreak: "\n",
         }),
       },
       // The key's value takes the name of the key inside the cookie's value, whose quoted value
@@ -3367,6 +3527,7 @@ oracleProperty({
           tail: [],
           cap: 44,
           cut: generated.cut,
+          lineBreak: "\n",
         }),
       },
       // A key's value that closes outside the curl argument's quotes, a quoted segment glued behind
@@ -3384,17 +3545,25 @@ oracleProperty({
           tail: [],
           cap: 48,
           cut: generated.cut,
+          lineBreak: "\n",
         }),
       },
-      ...OPEN_QUOTES_OVER_A_KEY.map(({ name, head, shape, cap }) => ({
+      ...[
+        ...OPEN_QUOTES_OVER_A_KEY,
+        ...COOKIE_HEADERS_OVER_A_SEPARATOR,
+        ...VALUES_OPEN_BEHIND_AN_ESCAPED_HEADER,
+        ...USERINFO_OVER_AN_ESCAPED_BREAK,
+        ...QUOTES_OVER_A_DEEPER_BREAK,
+      ].map(({ name, head, shape, cap, lineBreak, body = "BBBBBBBBBBBBBBBBBBBBBBBB" }) => ({
         name,
         enters: ["secret crossing the cap"],
         build: (generated: CapHistory): CapHistory => ({
           head: head.map((piece) => PIECES.indexOf(piece)),
-          credential: { shape: shapeNamed(shape), body: "BBBBBBBBBBBBBBBBBBBBBBBB", lead: 0 },
+          credential: { shape: shapeNamed(shape), body, lead: 0 },
           tail: [],
           cap,
           cut: generated.cut,
+          lineBreak,
         }),
       })),
       {
@@ -3598,7 +3767,7 @@ function resolveEscaping(history: EscapingHistory): EscapingPlan {
       ...prefixCuts(
         plan.text,
         escaping,
-        plan.secret === null ? [] : [plan.text.length - tail.length - 1]
+        plan.secret === null ? [] : [plan.text.length - tail.length - history.cap.lineBreak.length]
       ),
     };
   }
@@ -3638,8 +3807,10 @@ oracleProperty({
   work: { ratio: 1 },
   histories: {
     arbitrary: escapingHistory,
-    runs: 100,
-    fixedSeeds: [1],
+    // The gap check's spin cut scales with the file's heaviest test, and a cut past the heap shows a
+    // spinning copy as a setup error: tests of 50 histories, as many fixed histories in all.
+    runs: 50,
+    fixedSeeds: [1, 2],
     states: [...ESCAPINGS, UNDER_ITS_KEY, CAP_TEXT],
     constructed: [
       ...ESCAPINGS.flatMap((escaping, index) =>
@@ -3703,6 +3874,7 @@ oracleProperty({
             tail: [],
             cap: 0,
             cut: false,
+            lineBreak: "\n",
           },
           escaping: ESCAPINGS.indexOf("a JSON object's value"),
         }),
@@ -3850,8 +4022,10 @@ oracleProperty({
   work: { ratio: 1 },
   histories: {
     arbitrary: staysHistory,
-    runs: 100,
-    fixedSeeds: [1],
+    // The gap check's spin cut scales with the file's heaviest test, and a cut past the heap shows a
+    // spinning copy as a setup error: tests of 50 histories, as many fixed histories in all.
+    runs: 50,
+    fixedSeeds: [1, 2],
     states: [...ESCAPINGS, GLUED_HEADER_ABOVE],
     constructed: ESCAPINGS.map((escaping, index) => ({
       name: `${GLUED_HEADER_OVER_A_COOKIE}, ${escaping}`,
@@ -4024,10 +4198,10 @@ oracleProperty({
   histories: {
     arbitrary: escapedEditHistory,
     // Each history reads both files raw and escaped with both guards, so a test of 100 histories
-    // made the most work of the file, which the gap check's spin cut scales with: tests of 50, as
-    // many histories in all (three fixed seeds and the random one).
-    runs: 50,
-    fixedSeeds: [1, 2, 3],
+    // made the most work of the file, which the gap check's spin cut scales with: tests of 40, and
+    // more fixed histories in all (four fixed seeds and the random one).
+    runs: 40,
+    fixedSeeds: [1, 2, 3, 4],
     states: [...ESCAPINGS, CREDENTIAL_ADDED],
     // Only the decoded reading takes the value under its key out of the escaped file.
     constructed: ESCAPINGS.map((escaping, index) => ({

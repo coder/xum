@@ -97,7 +97,18 @@ function bestCpuMilliseconds(run: () => void, runs: number): number {
 }
 
 /** A row's text at a fraction of its full size (1 is the full text), in the row's own shape. */
-type TextAt = (fraction: number) => string;
+type TextAt = ((fraction: number) => string) & {
+  /** The fraction whose cost the ceiling judges: the full text, unless the row says otherwise. */
+  ceilingAt?: number;
+};
+
+/**
+ * `textAt` with the ceiling judging half of its full text. A row whose note is read more than once
+ * costs near the ceiling at a size where a quadratic cost barely shows in the growth, so its growth
+ * is measured on texts up to twice that size, where it does.
+ */
+const ceilingAtHalf = (textAt: TextAt): TextAt =>
+  Object.assign((fraction: number) => textAt(fraction), { ceilingAt: 1 / 2 });
 
 /** `head`, `count` repeats of `unit` and then `tail`, at a fraction of the repeats. */
 const repeated =
@@ -113,11 +124,14 @@ function keyStrings(count: number): string {
   ).join("");
 }
 
-/** The CPU time of the whole text, and the median growth of the cost per character per doubling. */
+/**
+ * The CPU time of the text the ceiling judges, and the median growth of the cost per character per
+ * doubling.
+ */
 function measureScan(
   scan: (text: string) => unknown,
   textAt: TextAt
-): { fullMs: number; growth: number } {
+): { judgedMs: number; growth: number } {
   const parts = SCAN_SIZE_DIVISORS.map((divisor) => textAt(1 / divisor));
   const timesMs = parts.map((part, i) => {
     scan(part);
@@ -131,15 +145,19 @@ function measureScan(
         next / parts[i + 1].length / (Math.max(timesMs[i], SCAN_CPU_FLOOR_MS) / parts[i].length)
     )
     .sort((a, b) => a - b);
+  const judged = SCAN_SIZE_DIVISORS.indexOf(1 / (textAt.ceilingAt ?? 1));
   // Four sizes give three growths, so the middle one is the median.
-  return { fullMs: timesMs[timesMs.length - 1], growth: growths[Math.floor(growths.length / 2)] };
+  return { judgedMs: timesMs[judged], growth: growths[Math.floor(growths.length / 2)] };
 }
 
-/** Fails when `scan` costs 300 ms or more on the text, or more than linear time as it grows. */
+/**
+ * Fails when `scan` costs more than linear time as the text grows, or 300 ms or more on the text
+ * the ceiling judges. The growth comes first: it does not depend on the host's load.
+ */
 function expectLinearScan(scan: (text: string) => unknown, textAt: TextAt): void {
-  const { fullMs, growth } = measureScan(scan, textAt);
-  expect(fullMs).toBeLessThan(SCAN_CPU_CEILING_MS);
+  const { judgedMs, growth } = measureScan(scan, textAt);
   expect(growth).toBeLessThan(SCAN_GROWTH_PER_DOUBLING_LIMIT);
+  expect(judgedMs).toBeLessThan(SCAN_CPU_CEILING_MS);
 }
 
 describe("redactSecretLike", () => {
@@ -972,6 +990,23 @@ describe("redactSecretLike", () => {
       expect(redactSecretLike(text)).toBe(
         "Note on the cookie: [redacted]\nSession cookie: [redacted]"
       );
+    });
+
+    // No layer of escaping writes a raw line break, so behind a key's value that crosses one the
+    // value of a header in an escaped string, or under an escaped key, goes on in raw text (#8707).
+    it.each([
+      [
+        "an escaped header",
+        String.raw`\"Cookie: x'password="` +
+          `\ncurl -H "Cookie: sid=p",${SESSION} https://example.com`,
+      ],
+      [
+        "an escaped cookie key",
+        String.raw`\"cookie\": x\"password="` +
+          `\n{"cookie": "theme=dark" sid=${SESSION}, "host": "h"}`,
+      ],
+    ])("hides a cookie behind a key's value over a raw line break, under %s", (_label, note) => {
+      expect(redactSecretLike(note)).not.toContain(SESSION.slice(0, 12));
     });
 
     // A cookie pair is a credential wherever the header sits: the frames a tool or a model wraps it
@@ -2837,9 +2872,12 @@ describe("redactSecretLike", () => {
       repeated('x "Cookie: a"b Cookie: c" ', 4_000),
     ],
     // Main's read of each value goes on behind the key's marker, past where the shared read ends.
+    // Each segment holds an escaped line break outside any JSON string, so the note is read twice,
+    // with line feeds too: the ceiling judges 2,000 segments, which cost what the slowest other rows
+    // do, and the growth runs to 4,000, where a cost of breaks times length shows.
     [
       "single-quoted curl cookies whose keys open at a glued segment's close",
-      repeated(String.raw`curl -H 'Cookie:''password='\n'' x `, 3_000),
+      ceilingAtHalf(repeated(String.raw`curl -H 'Cookie:''password='\n'' x `, 4_000)),
     ],
     [
       "curl cookies in a JSON string that each take the next name",
@@ -2912,6 +2950,36 @@ describe("redactSecretLike", () => {
             ` "'":x`.repeat(Math.round(4_000 * fraction))
         ),
     ],
+    // A text that holds a U+2028 is read again with line feeds, and so is each decoded text that
+    // holds one: the same chain over one costs two readings of each.
+    [
+      "a double-quoted curl cookie read on one word per pass, over a U+2028",
+      (fraction: number) =>
+        JSON.stringify(
+          `password=_"${"B".repeat(24)}"\u2028curl -H "Cookie: sid=prefix":${"C".repeat(24)} {` +
+            ` "'":x`.repeat(Math.round(2_000 * fraction))
+        ),
+    ],
+    // Main reads one value to the end of the text here, and the reading with line feeds reads a
+    // header on each line: the shape where the two readings differ most in cost.
+    [
+      "cookie headers that each end at a U+2028, escaped twice",
+      (fraction: number) =>
+        JSON.stringify(JSON.stringify("Cookie: a\u2028".repeat(Math.round(2_500 * fraction)))),
+    ],
+    // The costliest shape at the cap: a key's value that crosses a raw line under an escaped
+    // header (a second read of the cookie headers, #8707), a U+2028 and escaped breaks (a reading
+    // with line feeds of each text), and glued curl segments, escaped twice.
+    [
+      "glued curl segments below an escaped header's open key and a U+2028, escaped twice",
+      (fraction: number) =>
+        JSON.stringify(
+          JSON.stringify(
+            `\\"Cookie: x'password="\ncurl -H "Cookie: sid=p",${"C".repeat(24)} x\u2028` +
+              String.raw`curl -H 'Cookie:''password='\n'' x `.repeat(Math.round(200 * fraction))
+          )
+        ),
+    ],
   ])(
     "scans %s in linear time",
     (_label, textAt) => {
@@ -2926,6 +2994,7 @@ describe("redactSecretLike", () => {
 describe("redactWithinCap", () => {
   const CAP = 100;
   const KEY = `ghp_${"a1B2".repeat(5)}`;
+  const SPLICED = "bcdfGHJK0123lmnpQRST4567wxyz";
 
   /** A scan that cuts a window `tail` characters before its end. */
   const cutBefore = (tail: number) => (window: string) =>
@@ -2947,6 +3016,34 @@ describe("redactWithinCap", () => {
   it("takes a secret that crosses the cap whole, and shows no part of it", () => {
     const text = `${"x".repeat(CAP - 11)} ${KEY} tail`;
     expect(redactWithinCap(text, CAP, { cut: true })).toBe(`${"x".repeat(CAP - 11)} [redacted]`);
+  });
+
+  // The calibration of DECISION_6, a limit of the cap law in tests/oracles (#8737): lines that a
+  // break escaped twice or three times joins, around a credential whose own line holds a one-layer
+  // escape. The law no longer draws these texts, so these rows show that the limit still covers a
+  // secret that shows, on main too. Once a fix hides them, drop the limit and draw them again.
+  it.each([
+    [
+      "a cookie header in a key's quoted value, between breaks escaped twice",
+      "\n" + String.raw`'Set-Cookie: \\n  password=:'Cookie:\n${SPLICED} token=:\\n `,
+    ],
+    [
+      "a cookie header in a key's quoted value, between breaks escaped three times",
+      "\n" + String.raw`'Set-Cookie: \\\\n  password=:'Cookie:\n${SPLICED} token=:\\\\n `,
+    ],
+    [
+      "a curl cookie behind paired quotes, between breaks escaped three times",
+      String.raw`\"Set-Cookie: .\\\\n- curl -H 'Cookie: a'b"c'd"'password='\nbar' ${SPLICED}' https://example.com\\\\neyJ`,
+    ],
+    [
+      "a curl cookie whose argument opens before its name, between breaks escaped twice",
+      String.raw`password=sk-; 'Cookie: [redacted][eyJAuthorization: Bearer =\\n- curl -H 'Cookie:''password='\n'' ${SPLICED}\\nx`,
+    ],
+  ])("still shows a secret over spliced layers of escaping: %s", (_label, text) => {
+    expect(redactSecretLike(text)).toContain(SPLICED);
+    // The cap law's own violation: a window that ends ten characters into the secret shows them.
+    const cap = text.indexOf(SPLICED) + 10;
+    expect(redactWithinCap(text, cap, { cut: true })).toContain(SPLICED.slice(0, 10));
   });
 
   // A secret that starts at the first character past the cap is not in the kept text, so no marker

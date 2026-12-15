@@ -298,6 +298,21 @@ interface WorkspaceTurnAgentChainEntry {
   source?: string;
 }
 
+/** An agent lookup in one workspace's checkout (see resolveWorkspaceTurnAgent). */
+interface WorkspaceTurnAgentLookup extends WorkspaceTurnAgentContext {
+  cfg: ReturnType<Config["loadConfigOrDefault"]>;
+  agentId: string;
+  /** Workspace the validation is for (log correlation in chain resolution). */
+  workspaceId: string;
+}
+
+/** Where a validated agent's definition and its base chain came from (pinned at stream time). */
+interface WorkspaceTurnAgentProvenance {
+  scope: AgentDefinitionScope;
+  source?: string;
+  chain: WorkspaceTurnAgentChainEntry[];
+}
+
 /** Agent-discovery context for a workspace involved in a workspace turn. */
 interface WorkspaceTurnAgentContext {
   runtime: Runtime;
@@ -452,6 +467,19 @@ export interface WorkspaceTurnCreateArgs {
   agentTaskAi?: AgentTaskTurnAi;
   attentionPolicy?: BackgroundWorkAttentionPolicy;
   /**
+   * The best-of group this turn is a candidate of (task(kind: "workspace", n)). It goes on the
+   * created workspace's row, as on a sub-agent candidate's, never on the handle record: the
+   * previous release parses records strictly (WorkspaceTurnSnapshot). workspace.mode "new" only.
+   */
+  bestOf?: WorkspaceTurnGroupSlot;
+  /** "shared": the created workspace borrows its creator's desktop. workspace.mode "new" only. */
+  desktop?: "shared" | "isolated";
+  /**
+   * The creating call's hold on the turn's wake (holdWorkspaceTurnWakes): the handle joins it the
+   * moment it exists, before the turn can settle.
+   */
+  wakeHold?: WorkspaceTurnWakeHold;
+  /**
    * Internal-only: dispatch the prompt through this sender instead of
    * workspaceService.sendMessage. A bash-monitor wake that reactivates an inactive
    * sub-agent keeps the wake row's own metadata and acceptance callbacks while the
@@ -515,6 +543,184 @@ function workspaceTurnSendFields(
  */
 export interface WorkspaceTurnSnapshot extends WorkspaceTurnTaskHandleRecord {
   lateAfter?: string;
+}
+
+/** A call's hold on the wakes of the turns it prints itself (holdWorkspaceTurnWakes). */
+export interface WorkspaceTurnWakeHold extends Disposable {
+  /** Holds this handle's wake from now on; createWorkspaceTurn calls it as it mints the handle. */
+  add(handleId: string): void;
+}
+
+/** interruptWorkspaceTurn's answer. */
+export interface WorkspaceTurnInterruptResult {
+  workspaceId: string;
+  /**
+   * Set only when this call ended the turn. ownerWaited: the owner itself awaited the turn, so it
+   * heard the interrupt there.
+   */
+  stopped?: { ownerWaited: boolean };
+}
+
+/** A candidate's place in its best-of group: the row field `bestOf`. */
+export interface WorkspaceTurnGroupSlot {
+  groupId: string;
+  index: number;
+  total: number;
+}
+
+/**
+ * The candidate turns of one task(kind: "workspace", n) call. Its members are the creator's
+ * handle records that created a workspace whose row carries the group: the row's handle tag names
+ * the record, and the record names the row back, so a row that copied the tags joins nothing. A
+ * later mode="existing" turn on a candidate is another record and never a member. Keyed by the
+ * creator (the records' owner) and the group ID; sub-agent groups are keyed by their parent.
+ */
+export interface WorkspaceTurnGroup {
+  ownerWorkspaceId: string;
+  groupId: string;
+  total: number;
+  /**
+   * A candidate's create has not settled (beginWorkspaceTurnGroupCreate): that candidate is no
+   * member yet, so the group is not whole.
+   */
+  creating: boolean;
+  /** In candidate order. */
+  members: ReadonlyArray<{
+    handleId: string;
+    workspaceId: string;
+    index: number;
+    status: WorkspaceTurnTaskStatus;
+  }>;
+}
+
+/** Whether a workspace target names a git branch: its own (branchName) or its base (trunkBranch). */
+function namesGitBranch(target: WorkspaceTurnCreateArgs["workspace"]): boolean {
+  return (
+    coerceNonEmptyString(target?.branchName) != null ||
+    coerceNonEmptyString(target?.trunkBranch) != null
+  );
+}
+
+/** Why a turn's workspace cannot take the best-of slot or desktop it asks for, or null. */
+function createdWorkspaceBindingRefusal(
+  args: Pick<WorkspaceTurnCreateArgs, "bestOf" | "desktop" | "workspace">,
+  mode: "new" | "fork" | "existing"
+): string | null {
+  if (mode !== "new") {
+    return args.bestOf == null && args.desktop == null
+      ? null
+      : "bestOf and desktop need workspace.mode new";
+  }
+  // A disposable row goes with its settled turn, and with it the candidate's group membership.
+  return args.bestOf != null && args.workspace?.disposable === true
+    ? "a best-of candidate cannot be disposable: omit workspace.disposable, or set n to 1"
+    : null;
+}
+
+/** The row fields a created workspace gets before its turn's record persists. */
+interface CreatedWorkspaceBinding {
+  bestOf?: WorkspaceTurnGroupSlot;
+  desktopOwnerWorkspaceId?: string;
+}
+
+/**
+ * Whether a target row mirrors its turn's status (taskExecutionStatus): a sub-agent's row, and a
+ * created workspace's on a borrowed desktop, whose active status is the desktop's ledger.
+ */
+function mirrorsTurnExecution(row: WorkspaceConfigEntry | undefined): boolean {
+  return row?.parentWorkspaceId != null || row?.taskDesktopOwnerWorkspaceId !== undefined;
+}
+
+/**
+ * Whether a row borrows a desktop for one delegated turn only: a created workspace on a shared
+ * desktop. A sub-agent's binding lasts, since each reawakening marks its row active again. Nothing
+ * marks a created row active for a turn the user starts there, so its loan ends with the turn it
+ * was lent for (endDesktopLoan), and later turns use the workspace's own desktop.
+ */
+function lendsDesktopForOneTurn(row: WorkspaceConfigEntry): boolean {
+  return row.parentWorkspaceId == null && row.taskDesktopOwnerWorkspaceId !== undefined;
+}
+
+/** The end of a created workspace's desktop loan: its binding goes with the mirror that held it. */
+function endDesktopLoan(row: WorkspaceConfigEntry): void {
+  delete row.taskDesktopOwnerWorkspaceId;
+  delete row.taskExecutionId;
+  delete row.taskExecutionStatus;
+}
+
+type LentDesktopRow = ExecutionMirror & { id: string };
+
+/** The created rows on a lent desktop, which startup reconciliation visits as it does sub-agents. */
+function listLentDesktopRows(cfg: ProjectsConfig): LentDesktopRow[] {
+  return [...cfg.projects.values()]
+    .flatMap((project) => project.workspaces)
+    .filter((row): row is WorkspaceConfigEntry & LentDesktopRow => {
+      return row.id != null && lendsDesktopForOneTurn(row);
+    });
+}
+
+interface TimestampedWorkspaceTurn {
+  record: WorkspaceTurnTaskHandleRecord;
+  updatedAtMs: number;
+}
+
+/**
+ * The record a row's execution mirror stands for at startup: the one it names, unless a record of
+ * its workspace is newer. That recovers the crash window where the handle record became durable
+ * before the row's pointer. Records with invalid timestamps are left out by the caller, so a
+ * corrupt record cannot outrank active work.
+ */
+function selectExecutionRecord(
+  row: LentDesktopRow,
+  records: {
+    byWorkspaceId: ReadonlyMap<string, TimestampedWorkspaceTurn[]>;
+    byHandleId: ReadonlyMap<string, TimestampedWorkspaceTurn>;
+  }
+): WorkspaceTurnTaskHandleRecord | undefined {
+  const referenced =
+    row.taskExecutionId != null ? records.byHandleId.get(row.taskExecutionId) : undefined;
+  let selected = referenced;
+  for (const candidate of records.byWorkspaceId.get(row.id) ?? []) {
+    if (selected == null || candidate.updatedAtMs > selected.updatedAtMs) selected = candidate;
+  }
+  return selected?.record;
+}
+
+/** A settled turn's terminal mirror, or the end of the loan the turn was lent, in one write. */
+function recordTerminalMirror(row: WorkspaceConfigEntry, status: WorkspaceTurnTaskStatus): void {
+  if (lendsDesktopForOneTurn(row)) endDesktopLoan(row);
+  else row.taskExecutionStatus = status;
+}
+
+interface WorkspaceTurnGroupRow {
+  workspaceId: string;
+  index: number;
+  handleId: string;
+}
+
+/** The rows that carry a best-of group and name a workspace-turn handle, in candidate order. */
+function listWorkspaceTurnGroupRows(cfg: ProjectsConfig, groupId: string): WorkspaceTurnGroupRow[] {
+  const rows = [...cfg.projects.values()].flatMap((project) =>
+    project.workspaces.flatMap((row) => {
+      const handleId: unknown = row.tags?.[WORKSPACE_TURN_TASK_TAGS.handle];
+      return row.id != null && row.bestOf?.groupId === groupId && isWorkspaceTurnTaskId(handleId)
+        ? [{ workspaceId: row.id, index: row.bestOf.index, handleId }]
+        : [];
+    })
+  );
+  return rows.sort((left, right) => left.index - right.index);
+}
+
+/** Whether a candidate is still created or still runs, so its group holds every result. */
+export function isWorkspaceTurnGroupHeld(group: WorkspaceTurnGroup): boolean {
+  return (
+    group.creating || group.members.some((member) => isActiveWorkspaceTurnTaskStatus(member.status))
+  );
+}
+
+/** The key of a best-of group's pending creates: the creator and the group. */
+function workspaceTurnGroupKey(ownerWorkspaceId: string, groupId: string): string {
+  return `${ownerWorkspaceId}\u0000${groupId}`;
 }
 
 export interface WorkspaceTurnCreateResult {
@@ -1030,6 +1236,45 @@ function agentLookupFailure(error: unknown, agentId: string): string {
     : `Task.createWorkspaceTurn: unknown agentId (${agentId})`;
 }
 
+/** Why an agent's definition could not be read: an unreachable host (#4831), else a lookup miss. */
+function agentReadFailure(error: unknown, agentId: string): string {
+  return isRuntimeTransportError(error)
+    ? formatRuntimeUnreachableError(
+        `Task.createWorkspaceTurn: could not verify agentId (${agentId})`,
+        error
+      )
+    : agentLookupFailure(error, agentId);
+}
+
+type ResolvedAgentFrontmatter = Awaited<ReturnType<typeof resolveAgentFrontmatter>>;
+
+/** An owner-side agent verdict that post-create validation of the target decides instead. */
+function deferAgentCheckToTarget(
+  agentId: string,
+  error: string,
+  skipInitHook: boolean
+): Result<{ skipInitHook: boolean }, string> {
+  log.debug(
+    "Task.createWorkspaceTurn: owner-side agent validation failed; deferring to the target checkout",
+    { agentId, error }
+  );
+  return Ok({ skipInitHook });
+}
+
+/** Why a workspace turn may not use an agent whose definition it read; null when it may. */
+function workspaceTurnAgentRefusal(
+  cfg: ReturnType<Config["loadConfigOrDefault"]>,
+  agentId: string,
+  frontmatter: ResolvedAgentFrontmatter
+): string | null {
+  if (!resolveAgentVisibility(frontmatter.ui).selectable) {
+    return `Task.createWorkspaceTurn: agentId is not selectable for workspace turns (${agentId})`;
+  }
+  return isAgentEffectivelyDisabled({ cfg, agentId, resolvedFrontmatter: frontmatter })
+    ? `Task.createWorkspaceTurn: agentId is disabled (${agentId})`
+    : null;
+}
+
 /**
  * An uncorrelated stream-end that never supersedes the workspace's running turn: one that carries
  * other mux metadata, or a compaction's. Compaction turns are mechanical context operations, not
@@ -1118,6 +1363,10 @@ export class WorkspaceTurnManager {
   private readonly silentLateHandleIds = new Set<string>();
   private readonly workspaceLifecycleLocks = new MutexMap<string>();
   private readonly pendingWorkspaceTurnWaitersByHandleId = new Map<string, WorkspaceTurnWaiter[]>();
+  /** Handles whose wakes a call holds (holdWorkspaceTurnWakes), by how many holds name each. */
+  private readonly wakeHoldCountByHandleId = new Map<string, number>();
+  /** Best-of creates not settled yet (beginWorkspaceTurnGroupCreate), by workspaceTurnGroupKey. */
+  private readonly pendingGroupCreateCounts = new Map<string, number>();
   /**
    * This backend's createWorkspaceTurnWhenSlotFree calls, oldest first, from their first try to
    * their last. Nothing of a waiting call is persisted or provisioned yet, so a restart only ends
@@ -1632,108 +1881,129 @@ export class WorkspaceTurnManager {
    * the UI agent picker rule set (including Agent Plugins roots), so custom
    * user-visible agents pass without a hardcoded allowlist.
    */
-  private async validateWorkspaceTurnAgentId(params: {
-    cfg: ReturnType<Config["loadConfigOrDefault"]>;
-    agentId: string;
-    /** Workspace the validation is for (log correlation in chain resolution). */
-    workspaceId: string;
-    /** Discovery context of the workspace whose turn will run (or the owner pre-create). */
-    runtime: Runtime;
-    workspacePath: string;
-    /** #6426: whether that workspace's project plugin agents may load. */
-    projectPluginsTrusted: boolean;
-  }): Promise<
+  private async validateWorkspaceTurnAgentId(
+    params: WorkspaceTurnAgentLookup
+  ): Promise<Result<WorkspaceTurnAgentProvenance, string>> {
+    const resolved = await this.resolveWorkspaceTurnAgent(params);
+    if (!resolved.success) return resolved;
+    const refusal = workspaceTurnAgentRefusal(
+      params.cfg,
+      params.agentId,
+      resolved.data.frontmatter
+    );
+    return refusal != null ? Err(refusal) : Ok(resolved.data.provenance);
+  }
+
+  /**
+   * An agent's definition in a workspace's checkout, as a turn there would run it: the provenance
+   * its dispatch pins, and the resolved frontmatter that says whether the turn may use it. Err
+   * when it cannot be read: an invalid or unknown id, or an unreachable host.
+   */
+  private async resolveWorkspaceTurnAgent(
+    params: WorkspaceTurnAgentLookup
+  ): Promise<
     Result<
-      {
-        scope: AgentDefinitionScope;
-        source?: string;
-        chain: WorkspaceTurnAgentChainEntry[];
-      },
+      { provenance: WorkspaceTurnAgentProvenance; frontmatter: ResolvedAgentFrontmatter },
       string
     >
   > {
-    assert(params.agentId.length > 0, "validateWorkspaceTurnAgentId: agentId must be non-empty");
+    assert(params.agentId.length > 0, "resolveWorkspaceTurnAgent: agentId must be non-empty");
     const parsedAgentId = AgentIdSchema.safeParse(params.agentId);
     if (!parsedAgentId.success) {
       return Err(`Task.createWorkspaceTurn: invalid agentId (${params.agentId})`);
     }
+    const readOptions = {
+      projectPluginsTrusted: params.projectPluginsTrusted,
+      runtimeFactory: nodeRuntimeFactory,
+    };
     // The winning definition's provenance (scope + exact source) AND the resolved
     // base chain's provenance are captured so the dispatched turn can pin them at
     // stream time (strictAgentResolution): a validated definition or base shadow
     // vanishing must not let a different candidate with the same id run under a
     // strict send.
-    let scope: AgentDefinitionScope;
-    let source: string | undefined;
-    let chain: WorkspaceTurnAgentChainEntry[];
     try {
       const definition = await readAgentDefinition(
         params.runtime,
         params.workspacePath,
         parsedAgentId.data,
-        { projectPluginsTrusted: params.projectPluginsTrusted, runtimeFactory: nodeRuntimeFactory }
+        readOptions
       );
-      scope = definition.scope;
-      source = definition.source;
       const resolvedChain = await resolveAgentInheritanceChain({
         runtime: params.runtime,
         workspacePath: params.workspacePath,
         agentId: parsedAgentId.data,
         agentDefinition: definition,
         workspaceId: params.workspaceId,
-        projectPluginsTrusted: params.projectPluginsTrusted,
-        runtimeFactory: nodeRuntimeFactory,
+        ...readOptions,
       });
-      chain = resolvedChain.map((entry) => ({
+      const frontmatter = await resolveAgentFrontmatter(
+        params.runtime,
+        params.workspacePath,
+        params.agentId,
+        readOptions
+      );
+      const chain = resolvedChain.map((entry) => ({
         id: entry.id,
         scope: entry.scope,
         ...(entry.source != null ? { source: entry.source } : {}),
       }));
+      const source = definition.source;
+      return Ok({
+        provenance: { scope: definition.scope, ...(source != null ? { source } : {}), chain },
+        frontmatter,
+      });
     } catch (error) {
-      // An unreachable host is not an unknown agent (#4831): say it can be retried.
-      if (isRuntimeTransportError(error)) {
-        return Err(
-          formatRuntimeUnreachableError(
-            `Task.createWorkspaceTurn: could not verify agentId (${params.agentId})`,
-            error
-          )
-        );
-      }
-      return Err(agentLookupFailure(error, params.agentId));
+      return Err(agentReadFailure(error, params.agentId));
     }
-    let frontmatter: Awaited<ReturnType<typeof resolveAgentFrontmatter>>;
-    try {
-      frontmatter = await resolveAgentFrontmatter(
-        params.runtime,
-        params.workspacePath,
-        params.agentId,
-        { projectPluginsTrusted: params.projectPluginsTrusted, runtimeFactory: nodeRuntimeFactory }
-      );
-    } catch (error) {
-      if (isRuntimeTransportError(error)) {
-        return Err(
-          formatRuntimeUnreachableError(
-            `Task.createWorkspaceTurn: could not verify agentId (${params.agentId})`,
-            error
-          )
-        );
-      }
-      return Err(agentLookupFailure(error, params.agentId));
+  }
+
+  /**
+   * The agent check against the OWNER's checkout before a new turn creates its workspace. When
+   * the owner's checkout predicts the target's (`ownerPredictsTarget`, the vouch in
+   * createWorkspaceTurn), an agent it resolves but the turn may not use (hidden from selection,
+   * or disabled) is refused here, before any workspace, checkout or init hook exists: the hook
+   * runs a trusted project's code with the workspace's secrets, which a turn that cannot run
+   * must never cause.
+   *
+   * Everything else stays advisory, and post-create validation of the target decides: an
+   * unknown or unreadable agent may resolve in the created checkout, and an owner that cannot
+   * vouch (another base, uncommitted agent changes) may read another definition than the target.
+   * The agent's subagent.skip_init_hook decides whether the new workspace runs the hook, read
+   * from the owner's checkout as a sub-agent reads it from its parent's.
+   */
+  private async checkWorkspaceTurnAgentInOwner(params: {
+    cfg: ReturnType<Config["loadConfigOrDefault"]>;
+    agentId: string;
+    ownerWorkspaceId: string;
+    owner: WorkspaceTurnAgentContext;
+    ownerPredictsTarget: boolean;
+  }): Promise<
+    Result<{ agentDefinitionContext?: NodeAgentDefinitionContext; skipInitHook: boolean }, string>
+  > {
+    const { cfg, agentId, ownerWorkspaceId, owner } = params;
+    const resolved = await this.resolveWorkspaceTurnAgent({
+      cfg,
+      agentId,
+      workspaceId: ownerWorkspaceId,
+      ...owner,
+    });
+    if (!resolved.success) return deferAgentCheckToTarget(agentId, resolved.error, false);
+    const { frontmatter } = resolved.data;
+    const skipInitHook = frontmatter.subagent?.skip_init_hook === true;
+    const refusal = workspaceTurnAgentRefusal(cfg, agentId, frontmatter);
+    if (refusal == null) {
+      return Ok({
+        agentDefinitionContext: {
+          ...owner,
+          workspaceId: ownerWorkspaceId,
+          runtimeFactory: nodeRuntimeFactory,
+        },
+        skipInitHook,
+      });
     }
-    if (!resolveAgentVisibility(frontmatter.ui).selectable) {
-      return Err(
-        `Task.createWorkspaceTurn: agentId is not selectable for workspace turns (${params.agentId})`
-      );
-    }
-    if (
-      isAgentEffectivelyDisabled({
-        cfg: params.cfg,
-        agentId: params.agentId,
-        resolvedFrontmatter: frontmatter,
-      })
-    ) {
-      return Err(`Task.createWorkspaceTurn: agentId is disabled (${params.agentId})`);
-    }
-    return Ok({ scope, ...(source != null ? { source } : {}), chain });
+    return params.ownerPredictsTarget
+      ? Err(refusal)
+      : deferAgentCheckToTarget(agentId, refusal, skipInitHook);
   }
 
   /**
@@ -2074,16 +2344,13 @@ export class WorkspaceTurnManager {
     // reawakening inactive sub-agents. Their trust lives in the scratch config bucket
     // (parentMeta.projectPath is the scratch workdir), as in Task.create.
     const ownerIsScratch = parentEntry?.workspace.kind === "scratch";
-    if (
-      ownerIsScratch &&
-      mode === "new" &&
-      (coerceNonEmptyString(args.workspace?.branchName) != null ||
-        coerceNonEmptyString(args.workspace?.trunkBranch) != null)
-    ) {
+    if (ownerIsScratch && mode === "new" && namesGitBranch(args.workspace)) {
       return Err(
         "Task.createWorkspaceTurn: workspace.branchName/trunkBranch are not supported from a scratch workspace (scratch chats have no git branch)"
       );
     }
+    const binding = this.planCreatedWorkspaceBinding(args, mode);
+    if (!binding.success) return Err(binding.error);
     const taskProjectConfig = cfg.projects.get(
       ownerIsScratch ? SCRATCH_PROJECT_CONFIG_KEY : stripTrailingSlashes(parentMeta.projectPath)
     );
@@ -2115,7 +2382,7 @@ export class WorkspaceTurnManager {
         args.parallelSlotWaiter
       );
 
-    const handleId = `${WORKSPACE_TURN_TASK_ID_PREFIX}${this.config.generateStableId()}`;
+    const handleId = this.mintWorkspaceTurnHandleId(args.wakeHold);
     const turnId = this.config.generateStableId();
     const createdAt = this.nextWorkspaceTurnCreatedAt();
     // New workspace turns use exec. Follow-ups in a persistent agent-task workspace preserve that
@@ -2304,6 +2571,8 @@ export class WorkspaceTurnManager {
       }
     } else {
       let ownerContext: WorkspaceTurnAgentContext | undefined;
+      // The requested agent's subagent.skip_init_hook (checkWorkspaceTurnAgentInOwner).
+      let skipInitHook = false;
       const buildOwnerContext = () =>
         buildWorkspaceAgentContext(
           {
@@ -2372,39 +2641,23 @@ export class WorkspaceTurnManager {
           ownerBranchMatchesTargetBase &&
           ownerAgentDirsClean === true &&
           ownerCommitMatchesOrigin === true;
-        // Pre-create stage: catch obviously bad ids (unknown/hidden/disabled) against the
-        // OWNER's checkout before creating any workspace. Fatal only when the owner's
+        // Pre-create stage: an agent the turn may not use (hidden, disabled) is refused against
+        // the OWNER's checkout before any workspace exists, but only when the owner's
         // checked-out branch provably IS the target's base (an omitted trunkBranch of an owner
         // other than a worktree still resolves to parentMeta.name, which may be a DIFFERENT
-        // branch than a slash-branch owner's — that distinct branch could carry target-only
-        // agents); otherwise the miss is advisory and the target checkout is authoritative
-        // post-create.
-        const validation = await this.validateWorkspaceTurnAgentId({
+        // branch than a slash-branch owner's). An unknown id stays advisory even then: the
+        // created checkout may still bring it (a fetched origin commit, submodules, an init
+        // hook that installs it), so post-create validation decides.
+        const ownerCheck = await this.checkWorkspaceTurnAgentInOwner({
           cfg,
           agentId: requestedAgentId,
-          workspaceId: ownerWorkspaceId,
-          ...ownerContext,
+          ownerWorkspaceId,
+          owner: ownerContext,
+          ownerPredictsTarget: ownerVouchesForTargetBase,
         });
-        if (!validation.success) {
-          // Owner-side misses are ALWAYS advisory: the created checkout is the only
-          // authoritative source of the target's agent definitions. No owner-side
-          // equivalence proof is sound here — worktree creation may fetch a newer
-          // origin commit, attach to an existing branchName, initialize submodules the
-          // owner never materialized, or run a committed init hook that installs the
-          // requested agent — so a pre-create rejection could deny a launch the real
-          // target would accept. Post-create validation (and, for anything it cannot
-          // see, the stream-time strict provenance pin) fails loudly instead.
-          log.debug(
-            "Task.createWorkspaceTurn: owner-side agent validation failed; deferring to the target checkout",
-            { agentId: requestedAgentId, error: validation.error }
-          );
-        } else {
-          agentDefinitionContext = {
-            ...ownerContext,
-            workspaceId: ownerWorkspaceId,
-            runtimeFactory: nodeRuntimeFactory,
-          };
-        }
+        if (!ownerCheck.success) return ownerCheck;
+        agentDefinitionContext = ownerCheck.data.agentDefinitionContext;
+        skipInitHook = ownerCheck.data.skipInitHook;
       }
       const slot = await ensureParallelSlot();
       if (!slot.success) return Err(slot.error);
@@ -2432,6 +2685,7 @@ export class WorkspaceTurnManager {
         tags,
         defaultUnrelatedConsent,
         delegatedCreation,
+        skipInitHook,
       });
       if (!createResult.success) {
         return Err(`Task.createWorkspaceTurn: workspace create failed (${createResult.error})`);
@@ -2496,7 +2750,14 @@ export class WorkspaceTurnManager {
         }
       }
       workspaceTurnAgentId = requestedAgentId ?? workspaceTurnAgentId;
+      // Before the record persists, so whoever finds the record also finds its group and its
+      // desktop. The admission below checks the borrower rule once the row is bound.
+      if (!(await this.bindCreatedWorkspace(targetWorkspaceId, binding.data))) {
+        return Err("Task.createWorkspaceTurn: the created workspace disappeared before its turn");
+      }
     }
+
+    const mirrorsExecution = this.turnMirrorsExecution(targetIsAgentWorkspace, targetWorkspaceId);
 
     const agentTaskAi = args.agentTaskAi;
     if (agentTaskAi != null) {
@@ -2675,7 +2936,7 @@ export class WorkspaceTurnManager {
               accepted: false,
             });
           }
-          if (targetIsAgentWorkspace) {
+          if (mirrorsExecution) {
             await this.persistAgentTaskExecutionState(
               targetWorkspaceId,
               handleId,
@@ -2772,7 +3033,8 @@ export class WorkspaceTurnManager {
             }
             if (held != null && this.isTerminalWorkspaceTurnStatus(held.status)) return held;
             const base = held ?? current;
-            if (targetIsAgentWorkspace) {
+            // Read again: a created row's loan may have ended since this turn was planned under it.
+            if (this.turnMirrorsExecution(targetIsAgentWorkspace, targetWorkspaceId)) {
               const claimed = await this.desktopInputCoordinator.withAdmission(
                 targetWorkspaceId,
                 () =>
@@ -3071,6 +3333,8 @@ export class WorkspaceTurnManager {
     handleId: string;
     status: WorkspaceTurnTaskStatus;
     updatedAt: string;
+    /** The consumer returned every candidate of the handle's best-of group. */
+    returnedWholeGroup?: boolean;
   }): Promise<void> {
     assert(
       params.ownerWorkspaceId.length > 0,
@@ -3094,6 +3358,15 @@ export class WorkspaceTurnManager {
     if (
       params.consumingWorkspaceId !== params.ownerWorkspaceId ||
       !this.isTerminalWorkspaceTurnStatus(params.status)
+    ) {
+      return;
+    }
+    // A best-of candidate's wake is the group's: only a call that returned the whole group (the
+    // group's task_await, its bash-only call) retires it. A task_await of a held group shows the
+    // candidate as running and returned nothing of it.
+    if (
+      params.returnedWholeGroup !== true &&
+      (await this.getWorkspaceTurnGroup(params.ownerWorkspaceId, params.handleId)) != null
     ) {
       return;
     }
@@ -4466,7 +4739,7 @@ export class WorkspaceTurnManager {
       // Re-admission can fail if another child now controls this desktop. Do not revive the
       // handle, erase terminal attention, or register it live until its durable mirror reserves it.
       const taskEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
-      if (taskEntry?.workspace.parentWorkspaceId != null) {
+      if (mirrorsTurnExecution(taskEntry?.workspace)) {
         const claimed = await this.desktopInputCoordinator.withAdmission(record.workspaceId, () =>
           this.persistAgentTaskExecutionState(record.workspaceId, record.handleId, "running", true)
         );
@@ -4556,7 +4829,7 @@ export class WorkspaceTurnManager {
        */
       suppressDisposableCleanup?: boolean;
     }
-  ): Promise<Result<{ workspaceId: string }, string>> {
+  ): Promise<Result<WorkspaceTurnInterruptResult, string>> {
     let workspaceId: string | undefined;
     let shouldClearQueuedPrompt = false;
     let shouldStopStream = false;
@@ -4643,12 +4916,15 @@ export class WorkspaceTurnManager {
         ) {
           this.activeWorkspaceTurnHandleByWorkspaceId.delete(record.workspaceId);
         }
-        this.settleWorkspaceTurnWaiters(record.handleId, {
+        const waitingWorkspaceIds = this.settleWorkspaceTurnWaiters(record.handleId, {
           status: "error",
           error: new Error("Workspace turn interrupted"),
         });
         this.taskHost.markTaskForegroundRelevant(record.handleId);
-        return Ok({ workspaceId: record.workspaceId });
+        return Ok({
+          workspaceId: record.workspaceId,
+          stopped: { ownerWaited: waitingWorkspaceIds.has(record.ownerWorkspaceId) },
+        });
       });
 
       if (!result.success) {
@@ -4687,6 +4963,295 @@ export class WorkspaceTurnManager {
     } finally {
       releaseStopLatch?.();
     }
+  }
+
+  /**
+   * What a created workspace's row carries before its turn's record persists: its best-of slot,
+   * and the desktop it borrows when shared (its creator's own, or the one its creator borrows).
+   */
+  private planCreatedWorkspaceBinding(
+    args: WorkspaceTurnCreateArgs,
+    mode: "new" | "fork" | "existing"
+  ): Result<CreatedWorkspaceBinding, string> {
+    const refused = createdWorkspaceBindingRefusal(args, mode);
+    if (refused != null) return Err(`Task.createWorkspaceTurn: ${refused}`);
+    if (mode !== "new") return Ok({});
+    if (args.desktop !== "shared") return Ok({ bestOf: args.bestOf });
+    try {
+      const desktop = this.desktopInputCoordinator.resolveTarget(args.ownerWorkspaceId);
+      return Ok({ bestOf: args.bestOf, desktopOwnerWorkspaceId: desktop.ownerWorkspaceId });
+    } catch (error) {
+      return Err(`Task.createWorkspaceTurn: ${getErrorMessage(error)}`);
+    }
+  }
+
+  /** Writes a CreatedWorkspaceBinding on the row; false when the row is gone. */
+  private async bindCreatedWorkspace(
+    workspaceId: string,
+    binding: CreatedWorkspaceBinding
+  ): Promise<boolean> {
+    const { bestOf, desktopOwnerWorkspaceId } = binding;
+    if (bestOf == null && desktopOwnerWorkspaceId == null) return true;
+    return await this.taskHost.editWorkspaceEntry(
+      workspaceId,
+      (workspace) => {
+        if (bestOf != null) workspace.bestOf = { ...bestOf };
+        if (desktopOwnerWorkspaceId != null) {
+          workspace.taskDesktopOwnerWorkspaceId = desktopOwnerWorkspaceId;
+        }
+      },
+      { allowMissing: true }
+    );
+  }
+
+  private mirrorsTurnExecution(workspaceId: string): boolean {
+    return mirrorsTurnExecution(
+      findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
+    );
+  }
+
+  /** Whether a turn on the target mirrors its status: a sub-agent's, or as its row reads now. */
+  private turnMirrorsExecution(targetIsAgentWorkspace: boolean, workspaceId: string): boolean {
+    return targetIsAgentWorkspace || this.mirrorsTurnExecution(workspaceId);
+  }
+
+  /**
+   * An archive of a created workspace ends its creator's turns there as interrupted, as task_stop
+   * does, so whoever waits on them hears that once. A streaming turn would also end with its
+   * stream, but a turn between two streams has none to abort. The caller archives the workspace
+   * and holds its task-tree lock, as the lifecycle archive does around interruptWorkspaceTurn.
+   */
+  async interruptCreatorTurnsForArchive(workspaceId: string): Promise<void> {
+    const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    const creatorId = row?.creatorWorkspaceId;
+    if (row == null || row.parentWorkspaceId != null || creatorId == null) return;
+    const turns = await this.listWorkspaceTurnTasks(creatorId, {
+      statuses: ["queued", "starting", "running"],
+    });
+    // The interrupt writes an explicit Stop, which owes no wake, and the wake follows it: held in
+    // between, so a drain cannot release the turn's group without that wake.
+    using wakeHold = this.holdWorkspaceTurnWakes(creatorId);
+    for (const turn of turns.filter((record) => record.workspaceId === workspaceId)) {
+      wakeHold.add(turn.handleId);
+      const interrupted = await this.interruptWorkspaceTurn(creatorId, turn.handleId, {
+        suppressDisposableCleanup: true,
+      });
+      if (!interrupted.success) {
+        log.warn("Failed to interrupt a workspace turn of an archived workspace", {
+          workspaceId,
+          handleId: turn.handleId,
+          error: interrupted.error,
+        });
+        continue;
+      }
+      await this.wakeOwnerOfArchivedTurn(creatorId, turn.handleId, interrupted.data.stopped);
+    }
+  }
+
+  /**
+   * An archive ends a turn its owner did not stop, so the owner hears it as it hears any
+   * settlement (settleWorkspaceTurn): a background turn wakes it once, and a turn the owner
+   * awaited wakes nobody. A streaming turn whose stream the archive stops first settles through
+   * settleWorkspaceTurn itself; then this interrupt stopped nothing and adds no wake.
+   */
+  private async wakeOwnerOfArchivedTurn(
+    ownerWorkspaceId: string,
+    handleId: string,
+    stopped: WorkspaceTurnInterruptResult["stopped"]
+  ): Promise<void> {
+    if (stopped == null) return;
+    if (stopped.ownerWaited) {
+      this.taskHost.scheduleTerminalAttentionDrain(ownerWorkspaceId);
+      return;
+    }
+    const record = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
+    if (record?.attentionPolicy !== "notify_on_terminal") return;
+    // Enqueues the wake once: it marks the record notified (terminalAttentionNotifiedAt).
+    await this.markWorkspaceTurnBackgroundWorkNotifyOnTerminal(handleId, ownerWorkspaceId);
+  }
+
+  /**
+   * The best-of group of a workspace-turn handle (WorkspaceTurnGroup), or null when the handle
+   * is no candidate. Reads the config once and the members' records from the creator's store.
+   */
+  async getWorkspaceTurnGroup(
+    ownerWorkspaceId: string,
+    handleId: string
+  ): Promise<WorkspaceTurnGroup | null> {
+    const record = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
+    if (record == null) return null;
+    const cfg = this.config.loadConfigOrDefault();
+    const slot = findWorkspaceEntry(cfg, record.workspaceId)?.workspace.bestOf;
+    if (slot == null || slot.total < 2) return null;
+    const members = (
+      await Promise.all(
+        listWorkspaceTurnGroupRows(cfg, slot.groupId).map((row) =>
+          this.readWorkspaceTurnGroupMember(ownerWorkspaceId, row, record)
+        )
+      )
+    ).filter((member) => member != null);
+    // The asked record must be a member itself: a record whose row names another handle is none.
+    if (!members.some((member) => member.handleId === handleId)) return null;
+    const creating = this.pendingGroupCreateCounts.has(
+      workspaceTurnGroupKey(ownerWorkspaceId, slot.groupId)
+    );
+    return { ownerWorkspaceId, groupId: slot.groupId, total: slot.total, creating, members };
+  }
+
+  /** A group row's member: the creator's record that created the row and that the row names. */
+  private async readWorkspaceTurnGroupMember(
+    ownerWorkspaceId: string,
+    row: WorkspaceTurnGroupRow,
+    known: WorkspaceTurnSnapshot
+  ): Promise<WorkspaceTurnGroup["members"][number] | null> {
+    const record =
+      row.handleId === known.handleId
+        ? known
+        : await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, row.handleId);
+    if (record?.createdWorkspace !== true || record.workspaceId !== row.workspaceId) return null;
+    return {
+      handleId: record.handleId,
+      workspaceId: row.workspaceId,
+      index: row.index,
+      status: record.status,
+    };
+  }
+
+  /**
+   * A call that prints its turns' results itself (a bash-only call) holds their wakes from the
+   * moment each handle exists until it recorded them delivered. A turn that settles before the
+   * call waits on it queues a wake (notify_on_terminal, so a restart still wakes the owner), and no
+   * drain may send it while the call runs. The hold lives in memory, as the call does. Disposing it
+   * drains the owner once, so a wake the call did not record goes out then.
+   */
+  holdWorkspaceTurnWakes(ownerWorkspaceId: string): WorkspaceTurnWakeHold {
+    const held = new Set<string>();
+    return {
+      add: (handleId) => {
+        if (held.has(handleId)) return;
+        held.add(handleId);
+        this.wakeHoldCountByHandleId.set(
+          handleId,
+          (this.wakeHoldCountByHandleId.get(handleId) ?? 0) + 1
+        );
+      },
+      [Symbol.dispose]: () => {
+        for (const handleId of held) this.releaseWakeHold(handleId);
+        held.clear();
+        this.taskHost.scheduleTerminalAttentionDrain(ownerWorkspaceId);
+      },
+    };
+  }
+
+  private releaseWakeHold(handleId: string): void {
+    const count = (this.wakeHoldCountByHandleId.get(handleId) ?? 1) - 1;
+    if (count > 0) this.wakeHoldCountByHandleId.set(handleId, count);
+    else this.wakeHoldCountByHandleId.delete(handleId);
+  }
+
+  /**
+   * The handles among a drain's batch (`batchHandleIds`, the handles of the wakes it read) whose
+   * wakes it leaves pending. Decided once per best-of group, so one drain sends a group's wakes
+   * together or not at all: a hold let go while the drain reads cannot split a group across two
+   * wakes. A wake waits while a call holds it (holdWorkspaceTurnWakes) or its group holds.
+   */
+  async listHeldWorkspaceTurnWakes(
+    ownerWorkspaceId: string,
+    batchHandleIds: ReadonlySet<string>
+  ): Promise<Set<string>> {
+    const held = new Set<string>();
+    const decided = new Set<string>();
+    for (const handleId of batchHandleIds) {
+      if (decided.has(handleId)) continue;
+      const group = await this.getWorkspaceTurnGroup(ownerWorkspaceId, handleId);
+      const handleIds = group?.members.map((member) => member.handleId) ?? [handleId];
+      for (const id of handleIds) decided.add(id);
+      if (await this.areWakesHeld(ownerWorkspaceId, handleIds, group, batchHandleIds)) {
+        for (const id of handleIds) held.add(id);
+      }
+    }
+    return held;
+  }
+
+  /**
+   * Whether these wakes (a lone turn's, or every member's of `group`) wait: a call holds one, or
+   * the group holds until its one wake can name every member that owes one. It holds while a
+   * candidate is created or runs, or while a settled member owes a wake missing from the batch:
+   * one not written yet, or written after the drain read the pending wakes.
+   */
+  private async areWakesHeld(
+    ownerWorkspaceId: string,
+    handleIds: readonly string[],
+    group: WorkspaceTurnGroup | null,
+    batchHandleIds: ReadonlySet<string>
+  ): Promise<boolean> {
+    if (handleIds.some((handleId) => this.wakeHoldCountByHandleId.has(handleId))) return true;
+    if (group == null) return false;
+    if (isWorkspaceTurnGroupHeld(group)) return true;
+    const outside = handleIds.filter((handleId) => !batchHandleIds.has(handleId));
+    const owes = await Promise.all(
+      outside.map((handleId) => this.owesWakeOutsideBatch(ownerWorkspaceId, handleId))
+    );
+    return owes.includes(true);
+  }
+
+  /**
+   * Whether a settled turn owes its owner a wake that a drain's batch did not contain. A wake of its
+   * outcome that is written decides: pending, it is owed (written after the drain's read); delivered
+   * or superseded, it is not. With none written, it is owed when its settlement queues one
+   * (settlementQueuesWake) and none was recorded yet. An archive writes its wake after an explicit
+   * Stop, which queues none, so only the written wake can tell.
+   */
+  private async owesWakeOutsideBatch(ownerWorkspaceId: string, handleId: string): Promise<boolean> {
+    const record = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
+    if (record == null || !this.isTerminalWorkspaceTurnStatus(record.status)) return false;
+    const [, versionedId] = this.workspaceTurnTerminalAttentionIds(record);
+    const wake = await this.terminalAttentionStore.get(ownerWorkspaceId, versionedId);
+    if (wake != null) return wake.status === "pending";
+    return this.settlementQueuesWake(record) && record.terminalAttentionNotifiedAt == null;
+  }
+
+  /** Whether this settled record's settlement queues a wake for its owner (settleWorkspaceTurn). */
+  private settlementQueuesWake(record: WorkspaceTurnTaskHandleRecord): boolean {
+    return (
+      resolveBackgroundWorkAttentionPolicy(record.attentionPolicy) === "notify_on_terminal" &&
+      !workspaceTurnTerminalAttentionSuppressed(record) &&
+      !this.silentLateHandleIds.has(record.handleId) &&
+      // An explicit Stop's record carries no error, and the Stop wakes nobody.
+      !(record.status === "interrupted" && record.error == null)
+    );
+  }
+
+  /**
+   * One best-of candidate's create, held until it settles (success or failure): until then the
+   * candidate is no member, so its group holds (WorkspaceTurnGroup.creating). In memory, as the
+   * creating call is: after a restart nothing still creates. When the group's last create settles,
+   * the creator's drain runs once, so the wakes the group held go out together.
+   */
+  beginWorkspaceTurnGroupCreate(ownerWorkspaceId: string, groupId: string): Disposable {
+    const key = workspaceTurnGroupKey(ownerWorkspaceId, groupId);
+    this.pendingGroupCreateCounts.set(key, (this.pendingGroupCreateCounts.get(key) ?? 0) + 1);
+    let settled = false;
+    return {
+      [Symbol.dispose]: () => {
+        if (settled) return;
+        settled = true;
+        const count = (this.pendingGroupCreateCounts.get(key) ?? 1) - 1;
+        if (count > 0) {
+          this.pendingGroupCreateCounts.set(key, count);
+          return;
+        }
+        this.pendingGroupCreateCounts.delete(key);
+        this.taskHost.scheduleTerminalAttentionDrain(ownerWorkspaceId);
+      },
+    };
+  }
+
+  /** A fresh handle ID, joined at once to the creating call's wake hold, before it can settle. */
+  private mintWorkspaceTurnHandleId(wakeHold: WorkspaceTurnWakeHold | undefined): string {
+    const handleId = `${WORKSPACE_TURN_TASK_ID_PREFIX}${this.config.generateStableId()}`;
+    wakeHold?.add(handleId);
+    return handleId;
   }
 
   async archiveOwnedWorkspaceTurnWorkspace(
@@ -5711,6 +6276,11 @@ export class WorkspaceTurnManager {
     tags: Record<string, string>;
     defaultUnrelatedConsent: "caller-finalizes" | "none";
     delegatedCreation: { handleId: string; ownerWorkspaceId: string };
+    /**
+     * The turn's agent asks for no .xum/init hook (subagent.skip_init_hook). Only a new checkout
+     * runs the hook: a shared checkout and a scratch chat never run one.
+     */
+    skipInitHook: boolean;
   }): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }, string>> {
     const { owner, title, tags, trunkBranch, defaultUnrelatedConsent, delegatedCreation } = params;
     if (params.ownerIsScratch) {
@@ -5751,6 +6321,7 @@ export class WorkspaceTurnManager {
         defaultUnrelatedConsent,
         // Binds the row to this handle and owner until the record below persists (#4983).
         delegatedCreation,
+        skipInitHook: params.skipInitHook,
       }
     );
   }
@@ -6930,10 +7501,6 @@ export class WorkspaceTurnManager {
       return;
     }
 
-    interface TimestampedWorkspaceTurn {
-      record: WorkspaceTurnTaskHandleRecord;
-      updatedAtMs: number;
-    }
     const timestampedRecords: TimestampedWorkspaceTurn[] = [];
     for (const record of records) {
       const updatedAtMs = Date.parse(record.updatedAt);
@@ -6960,28 +7527,11 @@ export class WorkspaceTurnManager {
       recordsByWorkspaceId.set(candidate.record.workspaceId, workspaceRecords);
     }
 
+    const indexed = { byWorkspaceId: recordsByWorkspaceId, byHandleId: recordsByHandleId };
     for (const task of this.taskHost.listAgentTaskExecutionEntries(config)) {
       if (task.id == null) continue;
       try {
-        const candidates = recordsByWorkspaceId.get(task.id) ?? [];
-        const referenced =
-          task.taskExecutionId != null ? recordsByHandleId.get(task.taskExecutionId) : undefined;
-        // Recover the crash window where the handle record became durable before the stable child
-        // pointer. Invalid timestamps are ignored so corrupt records cannot outrank active work.
-        const latestCandidate = candidates.reduce<TimestampedWorkspaceTurn | undefined>(
-          (latest, candidate) => {
-            if (latest == null) return candidate;
-            return candidate.updatedAtMs > latest.updatedAtMs ? candidate : latest;
-          },
-          undefined
-        );
-        const selected =
-          referenced == null
-            ? latestCandidate
-            : latestCandidate != null && latestCandidate.updatedAtMs > referenced.updatedAtMs
-              ? latestCandidate
-              : referenced;
-        const record = selected?.record;
+        const record = selectExecutionRecord({ ...task, id: task.id }, indexed);
         if (record == null) {
           await this.clearUnbackedAgentTaskExecutionMirror(task.id, task.taskExecutionId, config);
           continue;
@@ -7061,6 +7611,47 @@ export class WorkspaceTurnManager {
         });
       }
     }
+    for (const row of listLentDesktopRows(config)) {
+      try {
+        await this.reconcileLentDesktopRow(row, selectExecutionRecord(row, indexed));
+      } catch (error: unknown) {
+        log.warn("Failed to end a created workspace's desktop loan at startup", {
+          workspaceId: row.id,
+          error,
+        });
+      }
+    }
+  }
+
+  /**
+   * Startup reconciliation of a created row on a lent desktop (lendsDesktopForOneTurn). Its mirror
+   * can still read active: the process died between a settlement's handle write and its mirror
+   * write, or mid-turn. A record still active settles as stale, as any later read of it would, and
+   * that settlement ends the loan; a turn that another live backend runs keeps it. Otherwise the
+   * turn is over and the loan ends here, unless a turn admitted since the snapshot owns the mirror.
+   */
+  private async reconcileLentDesktopRow(
+    row: LentDesktopRow,
+    record: WorkspaceTurnTaskHandleRecord | undefined
+  ): Promise<void> {
+    if (
+      record != null &&
+      isActiveWorkspaceTurnTaskStatus(record.status) &&
+      (await this.settleStaleWorkspaceTurn(record)) === "keep"
+    ) {
+      return;
+    }
+    let ended = false;
+    await this.taskHost.editWorkspaceEntry(
+      row.id,
+      (workspace) => {
+        if (!lendsDesktopForOneTurn(workspace) || !sameExecutionMirror(workspace, row)) return;
+        endDesktopLoan(workspace);
+        ended = true;
+      },
+      { allowMissing: true }
+    );
+    if (ended) await this.taskHost.emitWorkspaceMetadata(row.id);
   }
 
   /**
@@ -7289,7 +7880,7 @@ export class WorkspaceTurnManager {
             });
             return;
           }
-          workspace.taskExecutionStatus = status;
+          recordTerminalMirror(workspace, status);
           settledMatchingMirror = true;
         }
       },
