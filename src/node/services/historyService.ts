@@ -157,6 +157,17 @@ import {
 const HISTORY_WRITE_LOCK_TIMEOUT_MS = 10_000;
 /** `{ "next": N }` is a few dozen bytes; anything larger is not a floor this build wrote. */
 const HISTORY_SEQUENCE_FLOOR_MAX_BYTES = 256;
+/**
+ * The open errors of a floor path that holds no floor file: none there, or a link refused by
+ * O_NOFOLLOW (ELOOP; EMLINK on FreeBSD), or a directory where the platform refuses to open one.
+ */
+const NO_FLOOR_FILE_CODES: ReadonlySet<string> = new Set([
+  "ENOENT",
+  "ENOTDIR",
+  "ELOOP",
+  "EMLINK",
+  "EISDIR",
+]);
 
 /**
  * The `next` a removal of the row at Number.MAX_SAFE_INTEGER writes: every safe sequence is taken.
@@ -2459,9 +2470,13 @@ export class HistoryService {
     return next;
   }
 
-  /** Self-healing: a missing, unreadable or malformed floor file reads as 0 and never throws. */
+  /**
+   * Self-healing: a missing floor file, or a link, directory, FIFO, oversized or malformed file in
+   * its place, reads as 0. A read that fails otherwise throws: the floor may hold sequences that
+   * removed rows held, so a caller that went on without it could issue one of them again.
+   */
   private async readHistorySequenceFloor(workspaceId: string): Promise<number> {
-    let handle: fs.FileHandle | undefined;
+    let handle: fs.FileHandle;
     try {
       // Like the append-provenance receipt: never follow a link or block on a FIFO.
       handle = await this.files.promises.open(
@@ -2470,15 +2485,18 @@ export class HistoryService {
           (this.files.constants.O_NOFOLLOW ?? 0) |
           (this.files.constants.O_NONBLOCK ?? 0)
       );
+    } catch (error) {
+      if (NO_FLOOR_FILE_CODES.has((error as NodeJS.ErrnoException).code ?? "")) return 0;
+      throw error;
+    }
+    try {
       const stat = await handle.stat();
       if (!stat.isFile() || stat.size > HISTORY_SEQUENCE_FLOOR_MAX_BYTES) return 0;
       const buffer = Buffer.alloc(HISTORY_SEQUENCE_FLOOR_MAX_BYTES);
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
       return parseHistorySequenceFloor(buffer.subarray(0, bytesRead).toString("utf8"));
-    } catch {
-      return 0;
     } finally {
-      await handle?.close().catch(() => undefined);
+      await handle.close().catch(() => undefined);
     }
   }
 
