@@ -10,6 +10,7 @@ import {
   COMPLETED_REPORT_REFETCH_NOTE,
   TaskAwaitToolResultSchema,
   TOOL_DEFINITIONS,
+  workspaceTurnSharedTargetNote,
 } from "@/common/utils/tools/toolDefinitions";
 import { formatLateSubagentReportNote } from "@/common/utils/subagentReportEnvelope";
 import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryEligibility";
@@ -60,11 +61,6 @@ const WORKSPACE_TURN_DEFAULT_ERROR = "Workspace turn failed";
 // Root's wording: a target on the caller's checkout commits straight into it.
 const SHARED_CHECKOUT_TURN_NOTE =
   "Commits made in this turn are already in your checkout; there is no patch to apply.";
-
-/** A turn whose target had other turns: the target's patch holds all of their commits. */
-function sharedTargetTurnNote(targetWorkspaceId: string): string {
-  return `Workspace ${targetWorkspaceId} has had other turns, so no patch is this turn's alone; task_apply_git_patch with task_id "${targetWorkspaceId}" applies that workspace's patch, if it has one.`;
-}
 
 // Status values for which task_await still treats an agent task as live and
 // should surface the live status (plus an `elapsed_ms` field) instead of
@@ -156,7 +152,7 @@ async function workspaceTurnHandBack(
   if (
     !(await workspaceTurnManager.workspaceTurnTargetHadOneTurn(targetWorkspaceId, ownerWorkspaceId))
   ) {
-    return withNote(sharedTargetTurnNote(targetWorkspaceId));
+    return withNote(workspaceTurnSharedTargetNote(targetWorkspaceId));
   }
   const gitFormatPatch = await readCallerPatch(workspaceSessionDir, targetWorkspaceId);
   return { ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}), ...noteFields };

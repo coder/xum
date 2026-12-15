@@ -485,11 +485,11 @@ async function setUpTurnStack(
           mockToolCallOptions
         )) as { results: Array<Record<string, unknown>> }
       ).results[0],
-    applyPatch: async (taskId: string) =>
-      (await applyTool.execute!({ task_id: taskId, three_way: true }, mockToolCallOptions)) as {
-        success: boolean;
-        error?: string;
-      },
+    applyPatch: async (taskId: string, options: { dryRun?: boolean } = {}) =>
+      (await applyTool.execute!(
+        { task_id: taskId, three_way: true, dry_run: options.dryRun },
+        mockToolCallOptions
+      )) as { success: boolean; error?: string; note?: string },
   };
 }
 
@@ -781,6 +781,77 @@ describe("a workspace turn's patch, end to end", () => {
       totalCommitCount: 1,
     });
   });
+
+  // The one-turn rule holds for an apply as for an await: a handle of a target with more than one
+  // turn applies nothing, even as a dry run, and names the target, whose ID applies its patch.
+  test("task_apply_git_patch refuses either handle of a plan then an exec turn on one target, and applies the target's ID", async () => {
+    const s = await setUpTurnStack(rootDir, () => []);
+    await initOwnerCheckout(s);
+    const checkoutOf = giveNewTargetsOwnCheckouts(s, rootDir);
+    const review = await s.runTask({
+      agentId: "plan",
+      workspace: { mode: "new" },
+      run_in_background: true,
+    });
+    const target = await turnTarget(s, review.taskId);
+    await s.finish(review.taskId);
+    const edit = await s.runTask({
+      agentId: "exec",
+      workspace: { mode: "existing", workspaceId: target },
+      run_in_background: true,
+    });
+    await commitFile(checkoutOf(target), "edit.txt");
+    await s.finish(edit.taskId);
+
+    for (const handleId of [review.taskId, edit.taskId]) {
+      for (const dryRun of [true, false]) {
+        const refused = await s.applyPatch(handleId, { dryRun });
+        expect(refused.success).toBe(false);
+        expect(refused.note).toContain(`task_id "${target}"`);
+        expect((await s.taskAwait(handleId))?.note).toContain(String(refused.note));
+      }
+    }
+    await expect(fsPromises.access(path.join(s.projectPath, "edit.txt"))).rejects.toThrow();
+
+    expect(await s.applyPatch(target)).toMatchObject({ success: true });
+    expect(await fsPromises.readFile(path.join(s.projectPath, "edit.txt"), "utf-8")).toBe(
+      "edit.txt\n"
+    );
+  });
+
+  // A record the owner's store cannot read may be another turn on the target, so a turn whose owner
+  // has one hands back no patch and applies none: the count fails closed.
+  for (const [unreadable, contents] of [
+    ["a corrupt record", "{ not json"],
+    [
+      "a record its schema refuses",
+      JSON.stringify({ kind: "workspace_turn", fieldOfANewerBuild: true }),
+    ],
+  ] as const) {
+    test(`a turn whose owner has ${unreadable} hands back the note naming its target, not a patch`, async () => {
+      const s = await setUpTurnStack(rootDir, () => []);
+      await initOwnerCheckout(s);
+      const checkoutOf = giveNewTargetsOwnCheckouts(s, rootDir);
+      const { taskId } = await s.runTask({
+        agentId: "exec",
+        workspace: { mode: "new" },
+        run_in_background: true,
+      });
+      const target = await turnTarget(s, taskId);
+      await commitFile(checkoutOf(target), "turn.txt");
+      await s.finish(taskId);
+      await fsPromises.writeFile(
+        path.join(s.config.sessionsDir, s.owner, "task-handles", "wst_unreadable.json"),
+        contents
+      );
+
+      const result = await s.taskAwait(taskId);
+      expect(result?.status).toBe("completed");
+      expect(handedBackPatch(result)).toBeUndefined();
+      expect(result?.note).toContain(`task_id "${target}"`);
+      expect(await s.applyPatch(taskId)).toMatchObject({ success: false });
+    });
+  }
 
   test("task_apply_git_patch with a target's workspace ID applies the commits of every turn on it", async () => {
     const s = await setUpTurnStack(rootDir, () => []);

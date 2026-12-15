@@ -4163,7 +4163,8 @@ export class WorkspaceTurnManager {
    * target's patch in the owner's store (every commit since the base that turn recorded) is that
    * turn's alone. It counts the owner's records: the owner rule admits a turn on a parentless
    * target only when the owner's record of its creating turn exists, so another owner's turn never
-   * runs there, and no record is ever pruned while its owner lives. A target with a parent (a
+   * runs there, and no record is ever pruned while its owner lives. A record file the store cannot
+   * read may be another turn there, so one fails the check closed. A target with a parent (a
    * sub-agent a turn continued) has had its own runs.
    */
   async workspaceTurnTargetHadOneTurn(
@@ -4172,8 +4173,11 @@ export class WorkspaceTurnManager {
   ): Promise<boolean> {
     const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
     if (target?.parentWorkspaceId != null) return false;
-    const turns = await this.taskHandleStore.listWorkspaceTurns(ownerWorkspaceId);
-    return turns.filter((turn) => turn.workspaceId === workspaceId).length === 1;
+    const turns = await this.taskHandleStore.scanWorkspaceTurns(ownerWorkspaceId);
+    return (
+      turns.complete &&
+      turns.records.filter((turn) => turn.workspaceId === workspaceId).length === 1
+    );
   }
 
   /**
@@ -4232,14 +4236,22 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * The key of the patch a task ID names in its owner's store: a workspace turn's patch is kept
-   * under its target workspace, so the handle ID a turn's result shows applies as given. Any
-   * other ID (and a handle this owner does not own) names itself.
+   * The key of the patch a task ID names in its owner's store. A workspace turn's patch is kept
+   * under its target workspace, so the handle ID a turn's result shows applies as given, but only
+   * when that patch is the turn's alone (workspaceTurnTargetHadOneTurn), as task_await hands it
+   * back; else the handle names its target, whose ID applies the patch. Any other ID (and a handle
+   * this owner does not own) names itself.
    */
-  async resolveWorkspaceTurnPatchKey(ownerWorkspaceId: string, taskId: string): Promise<string> {
-    if (!isWorkspaceTurnTaskId(taskId)) return taskId;
+  async resolveWorkspaceTurnPatchKey(
+    ownerWorkspaceId: string,
+    taskId: string
+  ): Promise<{ patchKey: string } | { sharedTargetWorkspaceId: string }> {
+    if (!isWorkspaceTurnTaskId(taskId)) return { patchKey: taskId };
     const record = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, taskId);
-    return record?.workspaceId ?? taskId;
+    if (record == null) return { patchKey: taskId };
+    return (await this.workspaceTurnTargetHadOneTurn(record.workspaceId, ownerWorkspaceId))
+      ? { patchKey: record.workspaceId }
+      : { sharedTargetWorkspaceId: record.workspaceId };
   }
 
   private assertWorkspaceTurnSettlementCause(cause: WorkspaceTurnSettlementCause): void {
