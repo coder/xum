@@ -119,7 +119,7 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
       }),
     }),
   });
-  const { taskService } = createTaskServiceStack(config, {
+  const { taskService, terminalAttentionStore } = createTaskServiceStack(config, {
     historyService,
     aiService: ai.aiService,
     workspaceService: workspaceService as unknown as WorkspaceHost,
@@ -168,6 +168,7 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
     historyService,
     workspaceService,
     taskService,
+    terminalAttentionStore,
     manager,
     candidates,
     row: (workspaceId: string) => findWorkspaceInConfig(config, workspaceId),
@@ -235,8 +236,15 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
         toolCallId,
         abortSignal: new AbortController().signal,
       }) as Promise<Record<string, unknown>>,
-    /** A `xum tool task` call of a bash-only creator; aborting `cli` ends its CLI process. */
-    runBridgedTask: (args: Record<string, unknown>, cli: AbortController) =>
+    /**
+     * A `xum tool task` call of a bash-only creator; aborting `cli` ends its CLI process. `started`
+     * runs once the call created its turns, before it waits on them.
+     */
+    runBridgedTask: (
+      args: Record<string, unknown>,
+      cli: AbortController,
+      started: () => Promise<void> = () => Promise.resolve()
+    ) =>
       bashOnlyTaskTool.execute!(args, {
         toolCallId: "xumtool-1",
         messages: [],
@@ -245,7 +253,7 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
           isHeld: () => false,
           answered: () => undefined,
           bashCall: { messageId: "msg-bash", toolCallId: "bash-1" },
-          started: () => Promise.resolve(),
+          started,
         }),
       }) as Promise<Record<string, unknown>>,
     taskAwait: async (taskIds: string[], timeoutSecs: number) =>
@@ -260,7 +268,11 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
 
 type Harness = Awaited<ReturnType<typeof setUp>>;
 
-/** Whether the promise is still pending once every queued callback and timer of this tick ran. */
+/**
+ * Whether the promise is still pending 20 ms from now. Only for showing that a promise is still
+ * pending: a pending promise stays pending whatever the load, so this cannot fail falsely. A promise
+ * that settles wrongly but later than 20 ms passes it; each test's final result assertion fails then.
+ */
 async function isPending(promise: Promise<unknown>): Promise<boolean> {
   let settled = false;
   promise.then(
@@ -269,6 +281,24 @@ async function isPending(promise: Promise<unknown>): Promise<boolean> {
   );
   await new Promise((resolve) => setTimeout(resolve, 20));
   return !settled;
+}
+
+/**
+ * Whether the promise settles within `ms`. A correct release settles at once, and a stuck waiter
+ * never does, so the bound decides only how soon a stuck one fails, never whether a test passes.
+ */
+async function settles(promise: Promise<unknown>, ms = 5_000): Promise<boolean> {
+  const timedOut = Symbol("timed out");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const result = await Promise.race([
+    promise.then(
+      () => true,
+      () => true
+    ),
+    new Promise<typeof timedOut>((resolve) => (timer = setTimeout(() => resolve(timedOut), ms))),
+  ]);
+  clearTimeout(timer);
+  return result !== timedOut;
 }
 
 /** Waits until `call` created `count` candidates; rejects at once if the call failed first. */
@@ -563,7 +593,11 @@ describe("archiving a running created workspace", () => {
       const [archived, sibling] = records;
       if (streaming) s.startStream(archived.workspaceId);
       if (shape === "last running candidate") await s.finish(sibling, "the kept answer");
-      if (waiter === "task_await") call = s.taskAwait([archived.handleId], 60);
+      if (waiter === "task_await") {
+        call = s.taskAwait([archived.handleId], 60);
+        // The row is "archived while task_await waits": its waiter is registered before the archive.
+        await waitForCondition(() => s.taskService.isForegroundAwaiting(s.creator));
+      }
       if (call != null) expect(await isPending(call)).toBe(true);
 
       expect(await s.workspaceService.archive(archived.workspaceId)).toEqual(
@@ -581,7 +615,7 @@ describe("archiving a running created workspace", () => {
       }
 
       if (call != null) {
-        expect(await isPending(call)).toBe(false);
+        expect(await settles(call)).toBe(true);
         const settled = await call.then(
           (value) => ({ value }),
           (error: unknown) => ({ error })
@@ -644,6 +678,211 @@ describe("archiving a running created workspace", () => {
       expect(s.wakes()).toHaveLength(1);
     }
   );
+});
+
+/**
+ * A point the code under test stops at until the test opens it: `reached` resolves when the code
+ * arrives (`pass`), so a test orders events by awaiting it, with no sleeps.
+ */
+function gate() {
+  const reached = Promise.withResolvers<void>();
+  const opened = Promise.withResolvers<void>();
+  return {
+    reached: reached.promise,
+    open: () => opened.resolve(),
+    pass: async () => {
+      reached.resolve();
+      await opened.promise;
+    },
+  };
+}
+
+describe("each settled turn reaches its creator once, whatever the order", () => {
+  // A bash-only call prints its turns' results itself, so no wake may name them. Here each turn
+  // settles before the call waits on it (the call stops in `started`), and a drain runs while the
+  // call records the wakes as delivered (it stops in that consumption).
+  test.each(
+    ARCHIVE_SHAPES.flatMap((shape) =>
+      ([true, false] as const).map((streaming) => ({ shape, streaming }))
+    )
+  )(
+    "a bash-only call of a $shape wakes nobody when its turns settle before it waits (streaming: $streaming)",
+    async ({ shape, streaming }) => {
+      const s = await setUp();
+      const beforeWaiting = gate();
+      const recording = gate();
+      const consume = s.manager.markWorkspaceTurnTerminalAttentionConsumed.bind(s.manager);
+      spyOn(s.manager, "markWorkspaceTurnTerminalAttentionConsumed").mockImplementation(
+        async (params) => {
+          await recording.pass();
+          await consume(params);
+        }
+      );
+      const args = shape === "lone target" ? LONE : { ...BEST_OF_3, n: 2 };
+      const call = s.runBridgedTask(args, new AbortController(), beforeWaiting.pass);
+      await beforeWaiting.reached;
+      const [archived, sibling] = await s.candidates();
+      if (streaming) s.startStream(archived.workspaceId);
+      if (shape === "last running candidate") await s.finish(sibling, "the kept answer");
+      expect(await s.workspaceService.archive(archived.workspaceId)).toEqual(
+        Ok({ kind: "archived" })
+      );
+      await flushTerminalAttentionDrains(s.taskService);
+      expect(s.wakes()).toEqual([]);
+
+      beforeWaiting.open();
+      if (shape === "candidate beside a running sibling") {
+        await s.finish(sibling, "the kept answer");
+      }
+      await recording.reached;
+      s.taskService.scheduleTerminalAttentionDrain(s.creator);
+      await flushTerminalAttentionDrains(s.taskService);
+      expect(s.wakes()).toEqual([]);
+
+      recording.open();
+      const settled = await call.then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error })
+      );
+      if (shape === "lone target") {
+        expect(String((settled as { error: unknown }).error)).toContain("interrupted");
+      } else {
+        expect(settled).toMatchObject({
+          value: {
+            tasks: [
+              { taskId: archived.handleId, status: "interrupted" },
+              { taskId: sibling.handleId, status: "completed" },
+            ],
+            reports: [{ taskId: sibling.handleId, reportMarkdown: "the kept answer" }],
+          },
+        });
+      }
+      s.taskService.scheduleTerminalAttentionDrain(s.creator);
+      await flushTerminalAttentionDrains(s.taskService);
+      expect(s.wakes()).toEqual([]);
+    }
+  );
+
+  // A drain read the call's wakes as pending before the call recorded them delivered, and decides
+  // only after the call let go of them: the reread right before its send finds them delivered.
+  test("a drain that read a bash-only call's wakes before the call recorded them sends none", async () => {
+    const s = await setUp();
+    const beforeWaiting = gate();
+    const call = s.runBridgedTask(
+      { ...BEST_OF_3, n: 2 },
+      new AbortController(),
+      beforeWaiting.pass
+    );
+    await beforeWaiting.reached;
+    const [archived, sibling] = await s.candidates();
+    await s.finish(sibling, "the kept answer");
+    expect(await s.workspaceService.archive(archived.workspaceId)).toEqual(
+      Ok({ kind: "archived" })
+    );
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+
+    const listPending = s.terminalAttentionStore.listPending.bind(s.terminalAttentionStore);
+    const reading = gate();
+    let stopNextRead = true;
+    spyOn(s.terminalAttentionStore, "listPending").mockImplementation(async (ownerWorkspaceId) => {
+      const pending = await listPending(ownerWorkspaceId);
+      if (stopNextRead && ownerWorkspaceId === s.creator) {
+        stopNextRead = false;
+        await reading.pass();
+      }
+      return pending;
+    });
+    s.taskService.scheduleTerminalAttentionDrain(s.creator);
+    await reading.reached;
+    beforeWaiting.open();
+    expect(await call).toMatchObject({
+      tasks: [
+        { taskId: archived.handleId, status: "interrupted" },
+        { taskId: sibling.handleId, status: "completed" },
+      ],
+    });
+    reading.open();
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+  });
+
+  // The live finding: every candidate was terminal, but the last one's wake was not written yet
+  // when a drain read the pending wakes. That drain must hold the group, so the one wake names all.
+  test("a background group's one wake names every candidate when the last one's wake is written late", async () => {
+    const s = await setUp();
+    await s.runTask({ ...BEST_OF_3, run_in_background: true });
+    const [first, second, third] = await s.candidates();
+    await s.finish(first, "answer 0");
+    await s.finish(second, "answer 1");
+    const enqueue = s.taskService.enqueueTerminalAttention.bind(s.taskService);
+    const writing = gate();
+    spyOn(s.taskService, "enqueueTerminalAttention").mockImplementation(async (params) => {
+      if (params.sourceId === third.handleId) await writing.pass();
+      await enqueue(params);
+    });
+
+    const finishing = s.finish(third, "answer 2");
+    await writing.reached;
+    expect(s.row(third.workspaceId)).toBeDefined();
+    expect((await s.manager.getWorkspaceTurnRecord(s.creator, third.handleId))?.status).toBe(
+      "completed"
+    );
+    s.taskService.scheduleTerminalAttentionDrain(s.creator);
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+
+    writing.open();
+    await finishing;
+    expect(s.wakes()).toHaveLength(1);
+    for (const record of [first, second, third]) expect(s.wakes()[0]).toContain(record.handleId);
+  });
+
+  // A snapshot of a held group shows a finished candidate as running: it returned no result for
+  // it, so it leaves that candidate's wake to the group's wake.
+  test("a task_await snapshot of a held group leaves the finished candidate's wake to the group", async () => {
+    const s = await setUp();
+    await s.runTask({ ...BEST_OF_3, n: 2, run_in_background: true });
+    const [first, second] = await s.candidates();
+    await s.finish(first, "answer 0");
+    expect((await s.taskAwait([first.handleId], 0)).map((result) => result.status)).toEqual([
+      "running",
+      "running",
+    ]);
+
+    await s.finish(second, "answer 1");
+    expect(s.wakes()).toHaveLength(1);
+    for (const record of [first, second]) expect(s.wakes()[0]).toContain(record.handleId);
+  });
+
+  // Two lone turns are no group: a drain that ran before the second one's wake was written names
+  // the first alone, and the second then wakes its creator on its own. Each wake marks delivered
+  // only the turns it names. Main behaves the same.
+  test("two lone background turns that finish together wake their creator once for each", async () => {
+    const s = await setUp();
+    await s.runTask({ ...LONE, run_in_background: true }, "call-lone-1");
+    await s.runTask({ ...LONE, run_in_background: true }, "call-lone-2");
+    const [first, second] = await s.candidates();
+    const enqueue = s.taskService.enqueueTerminalAttention.bind(s.taskService);
+    const writing = gate();
+    spyOn(s.taskService, "enqueueTerminalAttention").mockImplementation(async (params) => {
+      if (params.sourceId === second.handleId) await writing.pass();
+      await enqueue(params);
+    });
+
+    const finishingSecond = s.finish(second, "answer 2");
+    await writing.reached;
+    await s.finish(first, "answer 1");
+    expect(s.wakes()).toHaveLength(1);
+    expect(s.wakes()[0]).toContain(first.handleId);
+    expect(s.wakes()[0]).not.toContain(second.handleId);
+
+    writing.open();
+    await finishingSecond;
+    expect(s.wakes()).toHaveLength(2);
+    expect(s.wakes()[1]).toContain(second.handleId);
+    expect(s.wakes()[1]).not.toContain(first.handleId);
+  });
 });
 
 const SUB_A = "sub-agent-a";
