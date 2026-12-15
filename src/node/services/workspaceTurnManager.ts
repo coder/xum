@@ -313,6 +313,42 @@ interface WorkspaceTurnAgentProvenance {
   chain: WorkspaceTurnAgentChainEntry[];
 }
 
+/** The agent check in a turn's target (see validateWorkspaceTurnAgentIdForTarget). */
+interface WorkspaceTurnTargetAgentCheck {
+  cfg: ReturnType<Config["loadConfigOrDefault"]>;
+  agentId: string;
+  /** Target workspace id (log correlation in chain resolution). */
+  workspaceId: string;
+  target: WorkspaceTurnAgentContext;
+  owner: WorkspaceTurnAgentContext;
+  /** Whether the target workspace's init hook is still running (see validateInReachableTarget). */
+  targetInitPending: boolean;
+  /**
+   * Whether the owner's checkout is a sound predictor of the target's agent
+   * definitions. Only true for workspaces this call just created from the branch
+   * verified (via git) to be checked out in the owner right now. False for existing
+   * targets (their checkout has unknown provenance — any branch, uncommitted shadows)
+   * and for new workspaces whose base branch differs from or cannot be proven equal
+   * to the owner's. When false, unreachable targets fail closed instead of trusting
+   * owner-side resolution.
+   */
+  ownerResolutionPredictsTarget: boolean;
+}
+
+/** The agent a turn's target checks and runs: its definition's provenance and context. */
+interface WorkspaceTurnTargetAgent extends WorkspaceTurnAgentProvenance {
+  validatedContext: WorkspaceTurnAgentContext;
+}
+
+/**
+ * Why a turn's target refuses the agent. `final` when the target's own definition of it refuses
+ * it (hidden from selection, or disabled), which no retry of the same turn can change.
+ */
+interface WorkspaceTurnTargetAgentRefusal {
+  message: string;
+  final: boolean;
+}
+
 /** Agent-discovery context for a workspace involved in a workspace turn. */
 interface WorkspaceTurnAgentContext {
   runtime: Runtime;
@@ -1056,6 +1092,26 @@ function agentReadFailure(error: unknown, agentId: string): string {
 }
 
 type ResolvedAgentFrontmatter = Awaited<ReturnType<typeof resolveAgentFrontmatter>>;
+
+/**
+ * The caller's error when a new turn's target refuses its agent. A final refusal never invites a
+ * retry: the workspace was created only for this turn, so the creation removes it (as every exit
+ * before the turn's record does). Another refusal keeps it, owned by the caller, for a retry with
+ * workspace.mode="existing" once the target is ready; a disposable one goes in the settlement's
+ * best-effort cleanup, so the wording does not promise its removal.
+ */
+function createdTargetAgentRefusalError(
+  refusal: WorkspaceTurnTargetAgentRefusal,
+  disposable: boolean,
+  targetWorkspaceId: string
+): string {
+  if (refusal.final) {
+    return `${refusal.message} — the created workspace's own agent definitions refuse it, so the same turn cannot succeed later: no turn was dispatched, and the workspace created for it is removed`;
+  }
+  return disposable
+    ? `${refusal.message} — no turn was dispatched; automatic cleanup of the disposable workspace (${targetWorkspaceId}) was scheduled (if cleanup fails, it remains owned by this caller and retryable via workspace.mode="existing")`
+    : `${refusal.message} — no turn was dispatched; the created workspace (${targetWorkspaceId}) is owned by this caller and can be retried via workspace.mode="existing" once ready`;
+}
 
 /** An owner-side agent verdict that post-create validation of the target decides instead. */
 function deferAgentCheckToTarget(
@@ -1815,10 +1871,9 @@ export class WorkspaceTurnManager {
    * Validate an explicit agentId against the TARGET workspace's checkout, tolerating
    * targets that are not reachable yet (deferred provisioning, stopped containers)
    * without permitting a silent exec fallback later:
-   * - reachable checkout: strict validation against the target. If that fails while
-   *   the target's init hook is still running, the verdict is not trustworthy (the
-   *   hook may still be installing/rewriting agent definitions), so the launch fails
-   *   with an explicitly transient error instead of a definitive "unknown agentId";
+   * - reachable checkout: strict validation against the target (validateInReachableTarget).
+   *   A definition there that refuses the agent is final; any other failure while the
+   *   target's init hook still runs fails with an explicitly transient error;
    * - unreachable checkout: resolve the definition via the OWNER's context, but only
    *   when the owner and target run agent discovery on the same host filesystem
    *   (runtimeConfigsShareAgentHost) — cross-host (Coder per-workspace hosts, per-
@@ -1835,54 +1890,46 @@ export class WorkspaceTurnManager {
    * as retryable errors (mode="existing" once the target is ready) rather than
    * dispatching an unverified id.
    */
-  private async validateWorkspaceTurnAgentIdForTarget(params: {
-    cfg: ReturnType<Config["loadConfigOrDefault"]>;
-    agentId: string;
-    /** Target workspace id (log correlation in chain resolution). */
-    workspaceId: string;
-    target: WorkspaceTurnAgentContext;
-    owner: WorkspaceTurnAgentContext;
-    /** Whether the target workspace's init hook is still running (see doc above). */
-    targetInitPending: boolean;
-    /**
-     * Whether the owner's checkout is a sound predictor of the target's agent
-     * definitions. Only true for workspaces this call just created from the branch
-     * verified (via git) to be checked out in the owner right now. False for existing
-     * targets (their checkout has unknown provenance — any branch, uncommitted shadows)
-     * and for new workspaces whose base branch differs from or cannot be proven equal
-     * to the owner's. When false, unreachable targets fail closed instead of trusting
-     * owner-side resolution.
-     */
-    ownerResolutionPredictsTarget: boolean;
-  }): Promise<
-    Result<
-      {
-        validatedContext: WorkspaceTurnAgentContext;
-        scope: AgentDefinitionScope;
-        source?: string;
-        chain: WorkspaceTurnAgentChainEntry[];
-      },
-      string
-    >
-  > {
-    const reachable = await runtimePathExists(params.target.runtime, params.target.workspacePath);
-    if (reachable) {
-      const validation = await this.validateWorkspaceTurnAgentId({
-        cfg: params.cfg,
-        agentId: params.agentId,
-        workspaceId: params.workspaceId,
-        ...params.target,
-      });
-      if (validation.success) {
-        return Ok({ validatedContext: params.target, ...validation.data });
-      }
-      if (params.targetInitPending) {
-        return Err(
-          `Task.createWorkspaceTurn: the target workspace is still initializing, so agentId (${params.agentId}) could not be verified yet (${validation.error})`
-        );
-      }
-      return validation;
+  private async validateWorkspaceTurnAgentIdForTarget(
+    params: WorkspaceTurnTargetAgentCheck
+  ): Promise<Result<WorkspaceTurnTargetAgent, WorkspaceTurnTargetAgentRefusal>> {
+    if (await runtimePathExists(params.target.runtime, params.target.workspacePath)) {
+      return await this.validateInReachableTarget(params);
     }
+    const throughOwner = await this.validateUnreachableTargetInOwner(params);
+    return throughOwner.success ? throughOwner : Err({ message: throughOwner.error, final: false });
+  }
+
+  /**
+   * The agent check in a reachable target checkout. A definition there that refuses the agent
+   * (hidden, disabled) is final, even while the target's init still runs. Any other failure
+   * then (an unknown id) is not trustworthy: the init hook may still be installing agent
+   * definitions, so the launch fails with an explicitly transient error instead of a definitive
+   * "unknown agentId".
+   */
+  private async validateInReachableTarget(
+    params: WorkspaceTurnTargetAgentCheck
+  ): Promise<Result<WorkspaceTurnTargetAgent, WorkspaceTurnTargetAgentRefusal>> {
+    const { cfg, agentId, workspaceId, target } = params;
+    const resolved = await this.resolveWorkspaceTurnAgent({ cfg, agentId, workspaceId, ...target });
+    if (resolved.success) {
+      const refusal = workspaceTurnAgentRefusal(cfg, agentId, resolved.data.frontmatter);
+      return refusal == null
+        ? Ok({ validatedContext: target, ...resolved.data.provenance })
+        : Err({ message: refusal, final: true });
+    }
+    return Err({
+      message: params.targetInitPending
+        ? `Task.createWorkspaceTurn: the target workspace is still initializing, so agentId (${agentId}) could not be verified yet (${resolved.error})`
+        : resolved.error,
+      final: false,
+    });
+  }
+
+  /** The agent check for a target checkout that is not reachable yet (see the doc above). */
+  private async validateUnreachableTargetInOwner(
+    params: WorkspaceTurnTargetAgentCheck
+  ): Promise<Result<WorkspaceTurnTargetAgent, string>> {
     if (!params.ownerResolutionPredictsTarget) {
       return Err(
         `Task.createWorkspaceTurn: target checkout is not reachable (provisioning, stopped runtime, or unknown checkout state), so agentId (${params.agentId}) cannot be verified there`
@@ -1912,15 +1959,7 @@ export class WorkspaceTurnManager {
       );
       resolvedScope = definition.scope;
     } catch (error) {
-      if (isRuntimeTransportError(error)) {
-        return Err(
-          formatRuntimeUnreachableError(
-            `Task.createWorkspaceTurn: could not verify agentId (${params.agentId})`,
-            error
-          )
-        );
-      }
-      return Err(agentLookupFailure(error, params.agentId));
+      return Err(agentReadFailure(error, params.agentId));
     }
     if (resolvedScope === "project") {
       return Err(
@@ -2333,7 +2372,7 @@ export class WorkspaceTurnManager {
           // owner's resolution. Omitting agentId still works (default identity).
           ownerResolutionPredictsTarget: false,
         });
-        if (!validation.success) return Err(validation.error);
+        if (!validation.success) return Err(validation.error.message);
         workspaceTurnAgentId = requestedAgentId;
         validatedAgentProvenance = {
           scope: validation.data.scope,
@@ -2507,11 +2546,12 @@ export class WorkspaceTurnManager {
       if (requestedAgentId != null && ownerContext != null) {
         // Post-create stage: re-validate against the TARGET checkout — project-local agent
         // definitions can diverge across branches/worktrees, so owner-path resolution is not
-        // an invariant. On failure, do NOT return before the workspace-turn record exists:
-        // the record marks the created workspace as owner-owned, so a mode="existing" retry
-        // (once the checkout is ready or with a valid agent) passes the ownership check
-        // instead of hitting invalid_scope. The failure settles through the normal handle
-        // machinery below.
+        // an invariant. A final refusal (the target's own definition refuses the agent) returns
+        // before the workspace-turn record exists, so _creationFinalizer removes the workspace
+        // made only for this turn. Any other failure waits for the record: it marks the created
+        // workspace as owner-owned, so a mode="existing" retry (once the checkout is ready)
+        // passes the ownership check instead of hitting invalid_scope, and the failure settles
+        // through the normal handle machinery below.
         const createdMeta = createResult.data.metadata;
         const targetContext = buildWorkspaceAgentContext(
           {
@@ -2536,14 +2576,14 @@ export class WorkspaceTurnManager {
           ownerResolutionPredictsTarget: ownerVouchesForTargetBase,
         });
         if (!validation.success) {
-          // Disposable workspaces are removed by the settlement's disposable cleanup.
-          // That cleanup is best-effort (failures are logged and swallowed), so the
-          // wording must not assert completed removal; if cleanup fails the workspace
-          // stays owner-owned and a mode="existing" retry still passes ownership.
-          agentValidationError =
-            args.workspace?.disposable === true
-              ? `${validation.error} — no turn was dispatched; automatic cleanup of the disposable workspace (${targetWorkspaceId}) was scheduled (if cleanup fails, it remains owned by this caller and retryable via workspace.mode="existing")`
-              : `${validation.error} — no turn was dispatched; the created workspace (${targetWorkspaceId}) is owned by this caller and can be retried via workspace.mode="existing" once ready`;
+          agentValidationError = createdTargetAgentRefusalError(
+            validation.error,
+            args.workspace?.disposable === true,
+            targetWorkspaceId
+          );
+          // Final: return before the record exists, so _creationFinalizer removes the target
+          // (keeping a branch it only reused) instead of keeping it for a retry.
+          if (validation.error.final) return Err(agentValidationError);
         } else {
           validatedAgentProvenance = {
             scope: validation.data.scope,
