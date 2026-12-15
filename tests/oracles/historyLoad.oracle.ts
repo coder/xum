@@ -101,13 +101,17 @@
  * SessionLocks that refuse a lock already held, and records every read, every append's result and
  * each file's lines.
  *
- * When a successor reclaims the history write lock in the middle of an append, a removal or a
- * load's rotation, the call leaves the session directory as the successor left it, but for removing
- * a file it made before the reclaim, and an append or removal reclaimed before it changed
- * chat.jsonl or the archive returns Err ("reclaimed lock"). The successor marks the holder dead, as
- * a lock is lost in-process, takes the lock after one of the call's file system calls returns, and
- * appends a row to chat.jsonl. The last append runs as appendToHistory, or as appendManyToHistory
- * of one row, which replaces chat.jsonl whole (appendChat's atomic branch).
+ * For every append, removal and rotation whose history write lock is reclaimed while it runs, the
+ * call leaves the session directory as the successor left it, but for removing its own temporary
+ * files, and an append or removal reclaimed before it changes chat.jsonl or the archive returns Err
+ * ("reclaimed lock"). Its histories are files of the grammar and appends, restarts and this build's
+ * removals, and only the last call is reclaimed: an append, a removal, or after a restart the
+ * provider read that rotates at load. The successor marks the holder dead, as a lock is lost
+ * in-process, takes the lock after one of the call's file system calls returns while the lock file
+ * exists, and appends one row to chat.jsonl, changing nothing else. The last append runs as
+ * appendToHistory, or as appendManyToHistory of one row, which replaces chat.jsonl whole
+ * (appendChat's atomic branch). An append reclaimed after it changed the files may return Ok
+ * because its receipt is best effort, and an Err would invite a replay of an accepted row.
  *
  * Limits: reset floors come only from the two shapes above, so no other line holds reset evidence
  * and no reset row is over the line limit. An oversized message right after a garbage floor stays
@@ -4821,10 +4825,10 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every chat.jsonl and archive of the grammar and every sequence of appends, restarts and this build's removals, when a successor reclaims the history write lock during the last call (an append, a removal, or after a restart the provider read that rotates at load), the call leaves the session directory as the successor left it, but for removing a file it made before the reclaim, and an append or removal reclaimed before it changed chat.jsonl or the archive returns Err.",
+      "For every append, removal and rotation whose history write lock is reclaimed while it runs, the call leaves the session directory as the successor left it, but for removing its own temporary files, and an append or removal reclaimed before it changes chat.jsonl or the archive returns Err.",
     authority: `${DECISION_RECLAIMED_LOCK} historyService.ts, ensureSealedHistoryRotatedUnlocked ("a reclaimed stale lock must stop rotation before its destructive steps") and withCrossProcessWriteLock ("Receipt finalization must also leave a successor's provenance untouched after reclamation"); fileLock.ts, the module doc (holders "expose assertStillOwned for critical sections"); fileLockTestHelpers.ts, markLockOwnerDead (a lost lock in-process).`,
     limits:
-      "The successor reclaims only after one of the call's file system calls returns while the lock file exists, so a reclaim between an ownership check and the write it guards is out of reach: no lock prevents it. It appends one row to chat.jsonl and changes nothing else. A read whose rotation is reclaimed returns what it reads, and an append or removal reclaimed after it changed chat.jsonl or the archive may return Ok: its receipt is best effort, and an Err would invite a replay of an accepted row. Only the last call is reclaimed. No file system call fails.",
+      "A read whose rotation at load is reclaimed returns what it reads. An append or removal reclaimed after it changed chat.jsonl or the archive may return Ok. The driver reclaims only after a file system call returns, so a reclaim between an ownership check and the write it guards is out of reach; no lock prevents it.",
   },
   histories: {
     arbitrary: reclaimHistory,
