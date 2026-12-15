@@ -231,9 +231,10 @@ describe("a workflow step sub-agent reawakened by its parent's message", () => {
     });
   });
 
-  // The turn refreshes no patch of a workflow step (its run owns the step's patch and replays it),
-  // so the patch its step reported earlier is no hand-back of this turn.
-  test("its turn hands back no patch its step made earlier", async () => {
+  // The turn refreshes no patch of a workflow step (its run owns the step's patch and replays it).
+  // The step's own ID hands back the patch its store keeps, as any sub-agent's await does; the
+  // turn's handle hands back none, since the step has had runs before this turn.
+  test("its turn's handle hands back no patch its step made earlier, and the step's ID hands back the step's", async () => {
     const s = await setUp();
     await upsertSubagentGitPatchArtifact({
       locks: nodeSessionLocks,
@@ -270,11 +271,13 @@ describe("a workflow step sub-agent reawakened by its parent's message", () => {
         mockToolCallOptions
       )
     )) as { results: Array<Record<string, unknown>> };
-    expect(
-      awaited.results.map((result) => [result.taskId, result.status, result.artifacts])
-    ).toEqual([
-      [CHILD, "completed", undefined],
-      [handleId, "completed", undefined],
-    ]);
+    const [step, turn] = awaited.results;
+    expect(step).toMatchObject({
+      taskId: CHILD,
+      status: "completed",
+      artifacts: { gitFormatPatch: { childTaskId: CHILD, totalCommitCount: 1 } },
+    });
+    expect(turn).toMatchObject({ taskId: handleId, status: "completed" });
+    expect(turn?.artifacts).toBeUndefined();
   });
 });
