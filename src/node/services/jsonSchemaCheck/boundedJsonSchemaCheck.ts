@@ -9,6 +9,9 @@
  * - A check past its limit, or one whose worker exits (a crash, the heap limit), fails closed
  *   with an error the model can act on. The host terminates that worker, and the next check
  *   starts a fresh one.
+ * - Nothing checks in the worker's place, so a worker that cannot start (a script missing from
+ *   the build, a load error) is logged as an error and fails every waiting check at once with
+ *   its cause; the next check tries to start one again.
  * - Ajv keeps every validator it compiled until its instance goes, so the host counts the
  *   distinct schema texts each worker has checked and starts a fresh worker past
  *   JSON_SCHEMA_CHECK_MAX_SCHEMAS_PER_WORKER: no model-written schema compiles on the host.
@@ -65,11 +68,25 @@ export function checkTimedOutError(
   };
 }
 
-/** The error of a check whose worker exited or never started. */
+/** The error of a check whose worker exited while it ran, or was stopped. */
 export function checkStoppedError(kind: JsonSchemaCheckKind): JsonSchemaValidationError {
   return {
     path: "$",
-    message: `Checking ${CHECKED[kind]} stopped before it finished: the schema-check worker exited or did not start. Try again; if it fails again, ${SMALLER[kind].charAt(0).toLowerCase()}${SMALLER[kind].slice(1)}`,
+    message: `Checking ${CHECKED[kind]} stopped before it finished: the schema-check worker exited. Try again; if it fails again, ${SMALLER[kind].charAt(0).toLowerCase()}${SMALLER[kind].slice(1)}`,
+  };
+}
+
+/**
+ * The error of a check that could not run because the worker could not start: no change to the
+ * schema or the value helps, so the model passes the cause on.
+ */
+export function checkUnavailableError(
+  kind: JsonSchemaCheckKind,
+  reason: string
+): JsonSchemaValidationError {
+  return {
+    path: "$",
+    message: `Checking ${CHECKED[kind]} could not run: the schema-check worker could not start (${reason}). Nothing was checked, so nothing was accepted. This is a fault in the Xum install, not in the schema or the value; tell the user.`,
   };
 }
 
@@ -177,7 +194,7 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
       clearTimeout(running.timer);
       running.check.settle(refused(checkStoppedError(running.check.task.kind)));
     }
-    this.failQueued();
+    this.failQueued(checkStoppedError);
     const life = this.life;
     this.life = null;
     if (life == null) return;
@@ -241,8 +258,7 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
     try {
       worker = this.startWorker();
     } catch (error) {
-      log.warn("[JsonSchemaCheck] Worker did not start", { error: getErrorMessage(error) });
-      this.failQueued();
+      this.failStart(getErrorMessage(error));
       return null;
     }
     // A worker that stays idle never keeps the process running; a check's own timer does.
@@ -255,10 +271,13 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
     };
     worker.on("message", (message: JsonSchemaCheckWorkerMessage) => this.onMessage(life, message));
     worker.on("error", (error: unknown) => {
-      log.warn("[JsonSchemaCheck] Worker failed", { error: getErrorMessage(error) });
-      this.onWorkerGone(life);
+      const reason = getErrorMessage(error);
+      if (life.ready) log.warn("[JsonSchemaCheck] Worker failed", { error: reason });
+      this.onWorkerGone(life, reason);
     });
-    worker.on("exit", () => this.onWorkerGone(life));
+    worker.on("exit", (code: number) =>
+      this.onWorkerGone(life, `it exited with code ${code} before it was ready`)
+    );
     this.life = life;
     return life;
   }
@@ -288,21 +307,19 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
     this.runNext();
   }
 
-  /** A worker that never said it was ready fails every waiting check, rather than restart. */
   private onStartTimeout(life: WorkerLife): void {
     if (this.life !== life || life.ready) return;
-    log.warn("[JsonSchemaCheck] Worker did not start in time", { limitMs: this.startTimeoutMs });
     this.retire(life);
-    this.failQueued();
+    this.failStart(`it did not say it was ready within ${this.startTimeoutMs} ms`);
   }
 
-  private onWorkerGone(life: WorkerLife): void {
+  /** `reason` says why a worker that never said it was ready went. */
+  private onWorkerGone(life: WorkerLife, reason: string): void {
     if (this.life !== life) return;
     this.life = null;
     clearTimeout(life.startTimer);
     if (!life.ready) {
-      // It exited while starting (a missing script, a load error): every later start would too.
-      this.failQueued();
+      this.failStart(reason);
       return;
     }
     const running = this.running;
@@ -326,9 +343,20 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
     });
   }
 
-  private failQueued(): void {
+  /**
+   * Fails every waiting check, rather than restart at once: a start that failed (a missing
+   * script, a load error) would fail again, and the next check tries again.
+   */
+  private failStart(reason: string): void {
+    log.error("[JsonSchemaCheck] The schema-check worker could not start, so schema checks fail", {
+      reason,
+    });
+    this.failQueued((kind) => checkUnavailableError(kind, reason));
+  }
+
+  private failQueued(error: (kind: JsonSchemaCheckKind) => JsonSchemaValidationError): void {
     for (const queued of this.queue.splice(0)) {
-      queued.settle(refused(checkStoppedError(queued.task.kind)));
+      queued.settle(refused(error(queued.task.kind)));
     }
   }
 }

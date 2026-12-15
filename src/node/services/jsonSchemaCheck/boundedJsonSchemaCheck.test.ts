@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Worker } from "node:worker_threads";
@@ -9,11 +9,13 @@ import {
   validateJsonSchemaSubsetSchema,
 } from "@/common/utils/jsonSchemaSubset";
 import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
+import { log } from "@/node/services/log";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import {
   BoundedJsonSchemaChecker,
   checkStoppedError,
   checkTimedOutError,
+  checkUnavailableError,
   startJsonSchemaCheckWorker,
 } from "./boundedJsonSchemaCheck";
 import * as shapes from "./jsonSchemaCheck.fixtures";
@@ -229,19 +231,84 @@ describe("BoundedJsonSchemaChecker", () => {
       expect(elapsedMs).toBeLessThan(MARGIN_MS);
       expect(await bounded.checkValue(ANSWER_SCHEMA, { answer: "yes" })).toEqual({ success: true });
     });
+  });
 
-    test("one that never starts fails every waiting check at the start limit", async () => {
-      using tmp = new DisposableTempDir("json-schema-check-mute");
-      const mute = await workerScript(tmp.path, "mute", "setInterval(() => {}, 1000);");
-      const bounded = checker({ startTimeoutMs: LIMIT_MS, startWorker: () => new Worker(mute) });
-      const verdicts = await Promise.all([
-        bounded.checkSchema(ANSWER_SCHEMA, { requireObjectSchema: true }),
-        bounded.checkValue(ANSWER_SCHEMA, { answer: "yes" }),
-      ]);
-      expect(verdicts).toEqual([
-        { success: false, errors: [checkStoppedError("schema")] },
-        { success: false, errors: [checkStoppedError("value")] },
-      ]);
+  // Every schema task and workflow step needs this worker, and nothing checks in its place: a
+  // start failure says so in the log and in each refused check, at once, with its cause.
+  describe("a worker that cannot start", () => {
+    const MISSING_SCRIPT = "jsonSchemaCheckWorker.js";
+    test.each([
+      { failure: "its script is missing", cause: MISSING_SCRIPT },
+      {
+        failure: "its script throws while it loads",
+        script: "throw new Error('the bundle is broken');",
+        cause: "the bundle is broken",
+      },
+      { failure: "it exits before it is ready", script: "process.exit(2);", cause: "code 2" },
+      { failure: "creating it throws", throws: "no thread is free", cause: "no thread is free" },
+      {
+        failure: "it never says it is ready",
+        script: "setInterval(() => {}, 1000);",
+        cause: `${LIMIT_MS} ms`,
+      },
+    ])("when $failure, every waiting check fails at once and names the cause", async (row) => {
+      using tmp = new DisposableTempDir("json-schema-check-no-start");
+      const script = path.join(tmp.path, row.script == null ? MISSING_SCRIPT : "worker.cjs");
+      if (row.script != null) await fs.writeFile(script, row.script, "utf-8");
+      const logged = spyOn(log, "error").mockImplementation(() => undefined);
+      try {
+        const bounded = checker({
+          startTimeoutMs: LIMIT_MS,
+          startWorker: () => {
+            if (row.throws != null) throw new Error(row.throws);
+            return new Worker(script);
+          },
+        });
+        const { result, elapsedMs } = await whileLoopRuns(() =>
+          Promise.all([
+            bounded.checkSchema(ANSWER_SCHEMA, { requireObjectSchema: true }),
+            bounded.checkValue(ANSWER_SCHEMA, { answer: "yes" }),
+          ])
+        );
+        // Each failed start logs its cause (a start that throws fails each check on its own).
+        const reasons = logged.mock.calls.map((call) => {
+          const [message, details] = call as [string, { reason: string }];
+          expect(message).toContain("could not start");
+          expect(details.reason).toContain(row.cause);
+          return details.reason;
+        });
+        assert(reasons.length > 0);
+        // The model reads the cause the log names, not a time limit or a smaller-schema hint.
+        expect(result).toEqual([
+          { success: false, errors: [checkUnavailableError("schema", reasons[0])] },
+          { success: false, errors: [checkUnavailableError("value", reasons[0])] },
+        ]);
+        expect(checkUnavailableError("value", reasons[0]).message).toContain(
+          "the schema-check worker could not start"
+        );
+        expect(elapsedMs).toBeLessThan(LIMIT_MS + MARGIN_MS);
+      } finally {
+        logged.mockRestore();
+      }
+    });
+
+    test("a check after a failed start starts the worker again", async () => {
+      const logged = spyOn(log, "error").mockImplementation(() => undefined);
+      try {
+        let starts = 0;
+        const bounded = checker({
+          startWorker: () => {
+            if (++starts === 1) throw new Error("no thread is free");
+            return startJsonSchemaCheckWorker();
+          },
+        });
+        expect((await bounded.checkValue(ANSWER_SCHEMA, { answer: "yes" })).success).toBe(false);
+        expect(await bounded.checkValue(ANSWER_SCHEMA, { answer: "yes" })).toEqual({
+          success: true,
+        });
+      } finally {
+        logged.mockRestore();
+      }
     });
   });
 });
