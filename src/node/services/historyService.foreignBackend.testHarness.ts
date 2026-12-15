@@ -70,7 +70,7 @@ export function backend(
     return base.stat(...args);
   }) as typeof base.stat;
   const readFile = (async (...args: Parameters<typeof base.readFile>) => {
-    await hooks.beforeAccess?.(String(args[0]));
+    if (typeof args[0] === "string") await hooks.beforeAccess?.(args[0]);
     return base.readFile(...args);
   }) as typeof base.readFile;
   const open: typeof base.open = async (file, flags, mode) => {

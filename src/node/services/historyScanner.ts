@@ -963,6 +963,42 @@ export async function openHistorySnapshot(
   };
 }
 
+// Windows: libuv's rename (MoveFileExW + MOVEFILE_REPLACE_EXISTING) fails with EPERM while any
+// handle has the destination open. In-process publications wait for unlocked scans
+// (unlockedHistoryScans), but another backend's (XUM_ALLOW_MULTIPLE_INSTANCES) synchronous
+// publications cannot, so Windows keeps the cross-process lock for the whole token-stats read
+// and the whole read of a history pair (withPinnedHistoryPair).
+export const PINNED_SCAN_RELEASES_HISTORY_LOCK = process.platform !== "win32";
+
+/**
+ * `read` on chat.jsonl and chat-archive.jsonl opened as one pair (a missing file is not in the
+ * map). `underLock` runs the open under the workspace's history write lock. A process's own
+ * history mutex does not exclude another backend's rotation, which appends the sealed rows to the
+ * archive and then replaces chat.jsonl under that lock: a read between the two steps returns those
+ * rows twice, and a forward read across both drops them. Opened under that lock, the pair is from
+ * before or after it. The archive only grows and chat.jsonl is only replaced (see
+ * getStatusHistorySuffix), so reads that stop at the sizes captured at open keep seeing that pair
+ * after the lock is released, and other backends' writes wait only for the open. Windows holds the
+ * lock for the read (PINNED_SCAN_RELEASES_HISTORY_LOCK).
+ */
+export async function withPinnedHistoryPair<T>(
+  paths: Record<HistoryArtifact, string>,
+  sessionFiles: SessionFiles,
+  underLock: <R>(operation: () => Promise<R>) => Promise<R>,
+  read: (files: OpenHistorySnapshot["files"]) => Promise<T>
+): Promise<T> {
+  const open = () => openHistorySnapshot(paths, sessionFiles);
+  const readPair = async (pair: OpenHistorySnapshot) => {
+    try {
+      return await read(pair.files);
+    } finally {
+      await pair.close();
+    }
+  };
+  if (PINNED_SCAN_RELEASES_HISTORY_LOCK) return readPair(await underLock(open));
+  return underLock(async () => readPair(await open()));
+}
+
 /** Run `read` on open descriptors of both history files and fail closed if either was replaced. */
 async function withVerifiedHistorySnapshot<T>(
   paths: Record<HistoryArtifact, string>,
@@ -981,7 +1017,7 @@ async function withVerifiedHistorySnapshot<T>(
 
 /** Keep raw location and projected tail reads on one verified snapshot, without write-lock re-entry. */
 async function readHistoryProjectionFromLatestBoundary<Row>(
-  paths: Record<HistoryArtifact, string>,
+  history: Record<HistoryArtifact, string> | OpenHistorySnapshot["files"],
   sessionFiles: SessionFiles,
   skip: number,
   project?: (value: unknown) => Row | null,
@@ -990,7 +1026,7 @@ async function readHistoryProjectionFromLatestBoundary<Row>(
   onBytesRead?: (bytes: number) => void
 ): Promise<{ messages: Row[]; boundary: PendingBoundary; boundaryPublicationId?: string }> {
   assert(Number.isSafeInteger(skip) && skip >= 0, "provider boundary skip must be non-negative");
-  return withVerifiedHistorySnapshot(paths, sessionFiles, async (files) => {
+  const scan = async (files: OpenHistorySnapshot["files"]) => {
     const locate = async (
       artifact: HistoryArtifact,
       skipCount: number
@@ -1057,11 +1093,15 @@ async function readHistoryProjectionFromLatestBoundary<Row>(
       } else messages = [...(await readTail("archive", 0)), ...(await readTail("chat", 0))];
     }
     return { messages, boundary, boundaryPublicationId };
-  });
+  };
+  // A pinned pair (withPinnedHistoryPair) needs no verify: its reads stop at the sizes it captured.
+  return "get" in history
+    ? scan(history)
+    : withVerifiedHistorySnapshot(history, sessionFiles, scan);
 }
 
 export function readProviderHistoryFromLatestBoundary(
-  paths: Record<HistoryArtifact, string>,
+  history: Record<HistoryArtifact, string> | OpenHistorySnapshot["files"],
   skip: number,
   options?: {
     /** Mutation classification needs the excluded floor itself; provider requests leave this off. */
@@ -1072,7 +1112,7 @@ export function readProviderHistoryFromLatestBoundary(
   sessionFiles: SessionFiles = nodeSessionFiles
 ): Promise<MuxMessage[]> {
   return readHistoryProjectionFromLatestBoundary(
-    paths,
+    history,
     sessionFiles,
     skip,
     (value) => (isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null),
