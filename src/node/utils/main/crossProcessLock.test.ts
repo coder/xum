@@ -16,6 +16,7 @@ import {
   guardPath,
   inspectCrossProcessLock,
 } from "./crossProcessLock";
+import { lockOnWorkerThread } from "@/node/utils/concurrency/workerThreadLock.testHarness";
 
 /** The folders that tempLockPath() made in the current test; afterEach removes them (#7326). */
 const tempLockDirs: string[] = [];
@@ -991,3 +992,18 @@ describe.skipIf(unixOnly)(
     }, 60_000);
   }
 );
+
+// The registry of tokens this process may still publish is module state, one per thread, and a
+// token with this pid that the registry lacks is a leak to reclaim: a worker thread's lock and the
+// main thread's would each reclaim the other's.
+describe("acquireCrossProcessLock on a worker thread", () => {
+  test("is refused, so the main thread keeps the lock it holds", async () => {
+    const lockPath = await tempLockPath();
+    const release = await acquireCrossProcessLock({ lockPath, ...baseOptions });
+    const token = await readToken(lockPath);
+
+    expect((await lockOnWorkerThread({ kind: "record", lockPath })).kind).toBe("refused");
+    expect(await readToken(lockPath)).toBe(token);
+    await release();
+  });
+});

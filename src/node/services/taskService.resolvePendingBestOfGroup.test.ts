@@ -34,8 +34,6 @@ type Input = Record<string, unknown>;
 const CURRENT_INPUT: Input = { subagent_type: "explore", prompt: "compare", title: TITLE, n: 2 };
 /** The removed `variants` form, which the recovery parser still accepts: its labels set the count. */
 const LEGACY_REQUEST: Input = { n: undefined, variants: ["a", "b"] };
-/** Only a legacy workspace task names no agent (a current one cannot ask for n > 1). */
-const NO_AGENT_REQUEST: Input = { ...LEGACY_REQUEST, kind: "workspace", subagent_type: undefined };
 
 /** A child row. Unset fields take ROW_DEFAULTS; an explicit undefined leaves the field out. */
 interface Row {
@@ -224,6 +222,11 @@ describe("TaskService.resolvePendingBestOfGroupForParent", () => {
       parts: [taskCall({ ...CURRENT_INPUT, prompt: "" }, "a")],
     },
     { name: "a single task (n: 1)", parts: [taskCall({ ...CURRENT_INPUT, n: 1 }, "a")] },
+    // Its candidates are created workspaces, never sub-agent rows.
+    {
+      name: "a best-of workspace call",
+      parts: [taskCall({ kind: "workspace", prompt: "compare", title: TITLE, n: 2 }, "a")],
+    },
   ])("$name: null before any config read", async ({ parts }) => {
     expect(await resolve([inG()], parts, STARTED_AT)).toEqual({ picked: null, reads: [] });
   });
@@ -258,12 +261,6 @@ describe("TaskService.resolvePendingBestOfGroupForParent", () => {
       picked: "g",
     },
     { name: "a row without an agent counts", rows: [inH({ agentType: undefined })], picked: "h" },
-    {
-      name: "a request without an agent counts any agent",
-      input: NO_AGENT_REQUEST,
-      rows: [inG({ agentType: "exec" })],
-      picked: "g",
-    },
     {
       name: "a row with another title does not count",
       rows: [inG(), inH({ title: "Other" })],

@@ -5,6 +5,7 @@ import * as path from "node:path";
 
 import { hasErrorCode } from "@/node/services/tools/skillFileUtils";
 import {
+  assertLockOnMainThread,
   getSelfIdentity,
   judgeHolder,
   parseProcessIdentity,
@@ -479,6 +480,7 @@ export async function acquireCrossProcessLock(
   options: CrossProcessLockOptions
 ): Promise<() => Promise<void>> {
   const { lockPath, acquireTimeoutMs, staleMs, timeoutMessage, signal } = options;
+  assertLockOnMainThread(lockPath);
   if (options.createParentDirectory !== false) {
     await fsPromises.mkdir(path.dirname(lockPath), { recursive: true });
   }
