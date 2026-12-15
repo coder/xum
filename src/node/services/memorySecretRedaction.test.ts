@@ -97,7 +97,18 @@ function bestCpuMilliseconds(run: () => void, runs: number): number {
 }
 
 /** A row's text at a fraction of its full size (1 is the full text), in the row's own shape. */
-type TextAt = (fraction: number) => string;
+type TextAt = ((fraction: number) => string) & {
+  /** The fraction whose cost the ceiling judges: the full text, unless the row says otherwise. */
+  ceilingAt?: number;
+};
+
+/**
+ * `textAt` with the ceiling judging half of its full text. A row whose note is read more than once
+ * costs near the ceiling at a size where a quadratic cost barely shows in the growth, so its growth
+ * is measured on texts up to twice that size, where it does.
+ */
+const ceilingAtHalf = (textAt: TextAt): TextAt =>
+  Object.assign((fraction: number) => textAt(fraction), { ceilingAt: 1 / 2 });
 
 /** `head`, `count` repeats of `unit` and then `tail`, at a fraction of the repeats. */
 const repeated =
@@ -113,11 +124,14 @@ function keyStrings(count: number): string {
   ).join("");
 }
 
-/** The CPU time of the whole text, and the median growth of the cost per character per doubling. */
+/**
+ * The CPU time of the text the ceiling judges, and the median growth of the cost per character per
+ * doubling.
+ */
 function measureScan(
   scan: (text: string) => unknown,
   textAt: TextAt
-): { fullMs: number; growth: number } {
+): { judgedMs: number; growth: number } {
   const parts = SCAN_SIZE_DIVISORS.map((divisor) => textAt(1 / divisor));
   const timesMs = parts.map((part, i) => {
     scan(part);
@@ -131,15 +145,19 @@ function measureScan(
         next / parts[i + 1].length / (Math.max(timesMs[i], SCAN_CPU_FLOOR_MS) / parts[i].length)
     )
     .sort((a, b) => a - b);
+  const judged = SCAN_SIZE_DIVISORS.indexOf(1 / (textAt.ceilingAt ?? 1));
   // Four sizes give three growths, so the middle one is the median.
-  return { fullMs: timesMs[timesMs.length - 1], growth: growths[Math.floor(growths.length / 2)] };
+  return { judgedMs: timesMs[judged], growth: growths[Math.floor(growths.length / 2)] };
 }
 
-/** Fails when `scan` costs 300 ms or more on the text, or more than linear time as it grows. */
+/**
+ * Fails when `scan` costs more than linear time as the text grows, or 300 ms or more on the text
+ * the ceiling judges. The growth comes first: it does not depend on the host's load.
+ */
 function expectLinearScan(scan: (text: string) => unknown, textAt: TextAt): void {
-  const { fullMs, growth } = measureScan(scan, textAt);
-  expect(fullMs).toBeLessThan(SCAN_CPU_CEILING_MS);
+  const { judgedMs, growth } = measureScan(scan, textAt);
   expect(growth).toBeLessThan(SCAN_GROWTH_PER_DOUBLING_LIMIT);
+  expect(judgedMs).toBeLessThan(SCAN_CPU_CEILING_MS);
 }
 
 describe("redactSecretLike", () => {
@@ -2855,10 +2873,11 @@ describe("redactSecretLike", () => {
     ],
     // Main's read of each value goes on behind the key's marker, past where the shared read ends.
     // Each segment holds an escaped line break outside any JSON string, so the note is read twice,
-    // with line feeds too: 2,000 segments cost what the slowest other rows do.
+    // with line feeds too: the ceiling judges 2,000 segments, which cost what the slowest other rows
+    // do, and the growth runs to 4,000, where a cost of breaks times length shows.
     [
       "single-quoted curl cookies whose keys open at a glued segment's close",
-      repeated(String.raw`curl -H 'Cookie:''password='\n'' x `, 2_000),
+      ceilingAtHalf(repeated(String.raw`curl -H 'Cookie:''password='\n'' x `, 4_000)),
     ],
     [
       "curl cookies in a JSON string that each take the next name",
