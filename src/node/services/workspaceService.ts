@@ -13221,15 +13221,37 @@ export class WorkspaceService
   }
 
   /**
-   * Admission for committing an unarchive. Returns the release for whichever guard it took:
-   * a workspace use lease for a keep-mode unarchive (#4871), or the structural mutation gate
-   * when a snapshot must be restored (#4476).
+   * Admission for committing an unarchive: the shared-checkout check, the guard, and that check
+   * again under the guard. Another backend's archive that deletes the owner's checkout gates this
+   * workspace too (acquireStructuralMutationGate covers the shared workspaces in that checkout),
+   * so it refuses this guard, or sees it and refuses, or finished first and is seen by the second
+   * check. The first one gives the reason before a busy guard could hide it.
    */
   private async acquireUnarchiveAdmission(
     workspaceId: string
   ): Promise<Result<() => Promise<void>>> {
     const checkoutRefusal = await this.unarchiveCheckoutRefusal(workspaceId);
     if (checkoutRefusal != null) return Err(checkoutRefusal);
+    const guard = await this.acquireUnarchiveGuard(workspaceId);
+    if (!guard.success) return guard;
+    let lateRefusal: string | undefined;
+    try {
+      lateRefusal = await this.unarchiveCheckoutRefusal(workspaceId);
+    } catch (error) {
+      await guard.data();
+      throw error;
+    }
+    if (lateRefusal == null) return guard;
+    await guard.data();
+    return Err(lateRefusal);
+  }
+
+  /**
+   * The guard an unarchive commits under. Returns the release for whichever it took: a workspace
+   * use lease for a keep-mode unarchive (#4871), or the structural mutation gate when a snapshot
+   * must be restored (#4476).
+   */
+  private async acquireUnarchiveGuard(workspaceId: string): Promise<Result<() => Promise<void>>> {
     const hasSnapshot = () =>
       findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
         .worktreeArchiveSnapshot != null;
