@@ -7624,6 +7624,8 @@ export class WorkspaceService
       backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
     }
   > {
+    // `sessions/` joined with "" is every session directory: refuse before any removal step.
+    if (workspaceId.length === 0) return Err("Cannot remove workspace: no workspace ID was given");
     return await this.removeLocked(workspaceId, force, options);
   }
 

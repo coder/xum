@@ -921,6 +921,25 @@ function dropRemovedWorkspaceNotifications(
   });
 }
 
+/**
+ * An empty `id` or `parentWorkspaceId` (hand edit, corruption) names no workspace, so it reads as
+ * absent. The row is kept: it still records a checkout and its settings, and dropping it would
+ * strand that checkout with nothing left to remove it. Without its empty id it is a legacy row
+ * without one, which the read-time id migration gives its generated id and persists; no API call,
+ * lock or session directory can address an empty id (`sessions/` + "" is every session). Without
+ * its empty parent it is a plain workspace, not a sub-agent of nothing that the sidebar would hide.
+ * An empty `creatorWorkspaceId` is dropped by backfillCreatorWorkspaceIds.
+ */
+function dropEmptyWorkspaceIds(
+  workspace: ProjectConfig["workspaces"][number]
+): ProjectConfig["workspaces"][number] {
+  if (workspace.id !== "" && workspace.parentWorkspaceId !== "") return workspace;
+  const next = { ...workspace };
+  if (next.id === "") delete next.id;
+  if (next.parentWorkspaceId === "") delete next.parentWorkspaceId;
+  return next;
+}
+
 function normalizePersistedWorkspace(
   workspace: ProjectConfig["workspaces"][number]
 ): ProjectConfig["workspaces"][number] {
@@ -1152,7 +1171,7 @@ function normalizeProjectRuntimeSettings(projectConfig: ProjectConfig): ProjectC
   const workspaces = Array.isArray(record.workspaces) ? record.workspaces : [];
   next.workspaces = workspaces.map((workspace) =>
     normalizePersistedWorkspace(
-      normalizeBirthStamp(normalizeInheritedMessagingIsolation(workspace))
+      normalizeBirthStamp(normalizeInheritedMessagingIsolation(dropEmptyWorkspaceIds(workspace)))
     )
   );
 
