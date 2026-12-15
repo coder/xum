@@ -139,6 +139,14 @@ function publishPluginHookNotice(event: PluginHookNoticeEvent): void {
   publish(event.workspaceId, `Plugin ${event.plugin}: ${boundPluginHookNotice(event.message)}`);
 }
 
+/** The tools whose calls can change the skill list the UI shows. */
+const SKILL_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "agent_skill_read",
+  "agent_skill_list",
+  "agent_skill_write",
+  "agent_skill_delete",
+]);
+
 export function applyWorkspaceChatEventToAggregator(
   aggregator: WorkspaceChatEventAggregator,
   event: WorkspaceChatMessage,
@@ -207,14 +215,7 @@ export function applyWorkspaceChatEventToAggregator(
   if (isToolCallEnd(event)) {
     aggregator.handleToolCallEnd(event);
 
-    if (
-      allowSideEffects &&
-      event.replay !== true &&
-      (event.toolName === "agent_skill_read" ||
-        event.toolName === "agent_skill_list" ||
-        event.toolName === "agent_skill_write" ||
-        event.toolName === "agent_skill_delete")
-    ) {
+    if (allowSideEffects && event.replay !== true && SKILL_TOOL_NAMES.has(event.toolName)) {
       dispatchSkillsRefreshRequested();
     }
 

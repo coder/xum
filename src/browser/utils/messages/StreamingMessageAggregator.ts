@@ -668,6 +668,16 @@ interface DerivedStateReplay {
   heldBridgedCalls: NestedToolCall[];
 }
 
+/** Whether a part was first stamped in [from, until): the window a stream-rewind takes back. */
+function isStampedWithin(part: MuxMessage["parts"][number], from: number, until: number): boolean {
+  return (
+    "timestamp" in part &&
+    part.timestamp != null &&
+    part.timestamp >= from &&
+    part.timestamp < until
+  );
+}
+
 export class StreamingMessageAggregator {
   private messages = new Map<string, MuxMessage>();
   private activeStreams = new Map<string, StreamingContext>();
@@ -2444,27 +2454,20 @@ export class StreamingMessageAggregator {
     const message = this.messages.get(data.messageId);
     if (!message) return;
 
+    const takenBack = new Set(
+      message.parts.filter((part) => isStampedWithin(part, data.fromTimestamp, data.timestamp))
+    );
+
     const context = this.activeStreams.get(data.messageId);
     if (context) {
       this.updateStreamClock(context, data.timestamp);
-    }
-
-    const kept: MuxMessage["parts"] = [];
-    for (const part of message.parts) {
-      const takenBack =
-        "timestamp" in part &&
-        part.timestamp != null &&
-        part.timestamp >= data.fromTimestamp &&
-        part.timestamp < data.timestamp;
-      if (!takenBack) {
-        kept.push(part);
-      } else if (part.type === "dynamic-tool") {
-        context?.pendingToolStarts.delete(part.toolCallId);
+      for (const part of takenBack) {
+        if (part.type === "dynamic-tool") context.pendingToolStarts.delete(part.toolCallId);
       }
     }
-    if (kept.length === message.parts.length) return;
+    if (takenBack.size === 0) return;
 
-    message.parts = kept;
+    message.parts = message.parts.filter((part) => !takenBack.has(part));
     this.markMessageDirty(data.messageId);
   }
 
