@@ -4758,6 +4758,10 @@ oracleProperty({
     "src/node/services/historyService.ts#HistoryService.deleteMessages",
     "src/node/services/historyService.ts#HistoryService.truncateAfterMessage",
     "src/node/services/historyService.ts#HistoryService.truncateHistory",
+    "src/node/services/historyService.ts#HistoryService.rewriteHistoryFilesUnlocked",
+    "src/node/services/historyService.ts#HistoryService.publishHistoryUnderWriteLock",
+    "src/node/services/historyAppendProvenance.ts#HistoryAppendProvenance.appendChat",
+    "src/node/services/sessionFiles/ownedWrites.ts#ownedWrites",
   ],
   law: {
     statement:

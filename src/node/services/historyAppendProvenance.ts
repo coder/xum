@@ -42,8 +42,13 @@ interface Transaction {
   expected: HistoryFileStamps;
   certified: boolean;
   active: boolean;
+  /** The history write lock's ownership check, run right before the append writes chat.jsonl. */
+  assertStillOwned: () => Promise<void>;
 }
 const transactions = new AsyncLocalStorage<Transaction>();
+/** The lock's ownership check, or none for a caller that holds no reclaimable lock. */
+const ownershipCheck = (check: (() => Promise<void>) | undefined): (() => Promise<void>) =>
+  check ?? (() => Promise.resolve());
 
 /** Canonical string identity of a receipt: fixed key order, so equal receipts give equal keys. */
 export function historyAppendReceiptKey(receipt: HistoryAppendReceipt): string {
@@ -289,6 +294,7 @@ export class HistoryAppendProvenance implements HistoryAppendReceipts {
       expected: initial,
       certified: matched,
       active: true,
+      assertStillOwned: ownershipCheck(assertStillOwned),
     };
     try {
       return await transactions.run(transaction, operation);
@@ -378,6 +384,8 @@ export class HistoryAppendProvenance implements HistoryAppendReceipts {
           bytes = Buffer.concat([Buffer.from("\n"), bytes]);
         }
         replacement = Buffer.concat([existing, bytes]);
+        // A holder that lost the lock stops before it changes the successor's chat.jsonl.
+        await transaction.assertStillOwned();
         // HistoryService supplies its commit-point observer without duplicating
         // raw-byte preservation, torn-tail repair, or append certification here.
         await (publishAtomic
@@ -392,6 +400,7 @@ export class HistoryAppendProvenance implements HistoryAppendReceipts {
         // evidence, but do not certify a repair as uninterrupted append history.
         if (line.length !== bytes.length) transaction.certified = false;
         bytes = line;
+        await transaction.assertStillOwned();
         if (publishAppend) await publishAppend(this.chatPath, bytes, before.chat == null);
         else await this.files.promises.appendFile(this.chatPath, bytes);
         published = true;
