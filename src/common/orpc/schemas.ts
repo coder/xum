@@ -152,6 +152,7 @@ export {
   BashOutputEventSchema,
   BashSandboxApprovalEventSchema,
   TaskCreatedEventSchema,
+  ParallelSlotWaitSchema,
   WorkflowRunAttachedEventSchema,
   BridgeCallEventSchema,
   BridgeCallRecordSchema,

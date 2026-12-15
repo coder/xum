@@ -524,6 +524,15 @@ export const TaskCreatedEventSchema = z.object({
   timestamp: z.number().meta({ description: "When the task was created (Date.now())" }),
 });
 
+/** A task(kind: "workspace") call's place in its backend's line for a parallel slot. */
+export const ParallelSlotWaitSchema = z.object({
+  /** 1-based, oldest first, among the calls this Xum process holds: another process's are unknown. */
+  place: z.number().int().positive(),
+  /** Active turns and sub-agents when the call last tried to start. */
+  running: z.number().int().nonnegative(),
+  maxParallel: z.number().int().positive(),
+});
+
 /** What a blocking `xum tool` call started (bash-only experiment). */
 export const BridgeCallStartedWorkSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("tasks"), taskIds: z.array(z.string().min(1)).min(1) }),
