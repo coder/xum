@@ -289,6 +289,32 @@ describe("the owner of a living shared workspace", () => {
     expect(leases.heldCount(borrowerId)).toBe(0);
   });
 
+  test("a delete archive of the owner is refused when another backend unarchives the shared workspace before the archive's gate", async () => {
+    await setArchiveBehavior("delete");
+    const borrowerId = await lendCheckout(LENDER_ID);
+    expect((await workspaceService.archive(borrowerId)).success).toBe(true);
+    const otherConfig = await createTestConfig(config.rootDir);
+    const otherBackend = createBackend(otherConfig, new HistoryService(otherConfig));
+    // The other backend unarchives it after this archive counted it as archived, before the gate.
+    const leases = workspaceUseLeasesFor(config);
+    const acquireMutationGate = leases.acquireMutationGate.bind(leases);
+    let otherUnarchive: Awaited<ReturnType<WorkspaceService["unarchive"]>> | undefined;
+    spyOn(leases, "acquireMutationGate").mockImplementation(async (workspaceIds, options) => {
+      if (workspaceIds.includes(LENDER_ID) && otherUnarchive == null) {
+        otherUnarchive = await otherBackend.unarchive(borrowerId);
+      }
+      return acquireMutationGate(workspaceIds, options);
+    });
+
+    const archived = await workspaceService.archive(LENDER_ID);
+
+    expect(otherUnarchive?.success).toBe(true);
+    expect(archived.success).toBe(false);
+    expect(archived.success ? "" : archived.error).toContain(borrowerId);
+    expect(findWorkspaceInConfig(config, LENDER_ID)?.archivedAt).toBeUndefined();
+    expectCheckoutIntact(LENDER_ID);
+  });
+
   test("once the shared workspace is removed, its owner and checkout can be removed", async () => {
     const borrowerId = await lendCheckout(LENDER_ID);
     expect((await workspaceService.remove(borrowerId, false)).success).toBe(true);
