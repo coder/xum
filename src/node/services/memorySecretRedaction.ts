@@ -50,6 +50,9 @@ function followPlaces(places: readonly number[], edits: readonly Edit[]): number
       shift += edits[next].added - edits[next].removed;
       next++;
     }
+    // mutation-equivalent: no edit starts at a place, as main's followPositions has it: a tracked `]`
+    // comes after its marker's head, and a place that placesAfter follows lies outside every span a
+    // pass took
     const replaced = place === -1 || (next < edits.length && edits[next].at <= place);
     followed.push(replaced ? -1 : place + shift);
   }
@@ -1602,7 +1605,8 @@ function decodeJsonStrings(
   quotes: Span[]
 ): DecodedText[] {
   const decoded: DecodedText[] = [];
-  for (let open = nextOpeningQuote(text, 0); open !== -1; ) {
+  // Past the last string `open` is -1: no index of the text, so the scan ends on any other value too.
+  for (let open = nextOpeningQuote(text, 0); open >= 0; ) {
     const string = readJsonString(text, open + 1, origin);
     if (string.decoded !== null) {
       decoded.push(string.decoded);
@@ -1684,12 +1688,15 @@ function gapsBetween(spans: readonly Span[]): Span[] {
   return gaps;
 }
 
-/** Where the ascending, apart spans of `a` and those of `b` overlap. */
+/**
+ * Where the ascending, apart spans of `a` and those of `b` overlap. The last span of `b` runs on
+ * past every text (gapsBetween), so `b` outlasts `a`.
+ */
 function overlaps(a: readonly Span[], b: readonly Span[]): Span[] {
   const both: Span[] = [];
   let inA = 0;
   let inB = 0;
-  while (inA < a.length && inB < b.length) {
+  while (inA < a.length) {
     const at = Math.max(a[inA].at, b[inB].at);
     const endA = a[inA].at + a[inA].removed;
     const endB = b[inB].at + b[inB].removed;
@@ -1762,13 +1769,14 @@ function overMarkers(text: string, span: Span): Span {
 const REDACTION_ROUNDS_MAX = 4;
 
 /**
- * How many layers of JSON `text` is, up to `JSON_LAYERS_MAX`: 0 for no JSON, 1 for JSON, 2 for a
- * JSON string whose text is JSON again.
+ * How many layers of JSON `text` is: 0 for no JSON, 1 for JSON, 2 for a JSON string whose text is
+ * JSON again. Each layer escapes every quote and backslash of the one inside it, so a text of `n`
+ * characters has fewer than log2(n + 2) layers, and no cap is needed to bound the reads.
  */
 function jsonLayers(text: string): number {
   let value: unknown = text;
   let layers = 0;
-  while (layers < JSON_LAYERS_MAX && typeof value === "string") {
+  while (typeof value === "string") {
     try {
       value = JSON.parse(value);
     } catch {
