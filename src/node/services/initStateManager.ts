@@ -112,6 +112,8 @@ export class InitStateManager extends EventEmitter {
       /** runWhenCheckoutReady steps not started yet, and the settlement of the started ones. */
       checkoutSteps: Array<() => Promise<void>>;
       checkoutStepsSettled: Promise<void>;
+      /** endInit began: it starts no step after its first start, so none is accepted. */
+      ending: boolean;
     }
   >();
 
@@ -282,6 +284,7 @@ export class InitStateManager extends EventEmitter {
       resolveHookPhase: resolveHookPhase!,
       checkoutSteps: [],
       checkoutStepsSettled: Promise.resolve(),
+      ending: false,
     });
 
     log.debug(`Init hook started for workspace ${workspaceId}: ${hookPath}`);
@@ -322,13 +325,14 @@ export class InitStateManager extends EventEmitter {
    * Runs `step` once the workspace's checkout exists (its init reaches the hook phase, or ends) and
    * holds every waitForInit caller until the step settles. SSH and Docker make the checkout inside
    * the init that create() started, so a step that must read it first (a delegated turn's patch
-   * base) waits here. False when no init is running: the checkout is as ready as it will get, and
-   * the caller runs the step itself.
+   * base) waits here. False when no init is running or it is ending (endInit began, and runs no
+   * step registered after that): the checkout is as ready as it will get, and the caller runs the
+   * step itself.
    */
   runWhenCheckoutReady(workspaceId: string, step: () => Promise<void>): boolean {
     const state = this.store.getState(workspaceId);
     const promiseEntry = this.initPromises.get(workspaceId);
-    if (state?.status !== "running" || promiseEntry == null) return false;
+    if (state?.status !== "running" || promiseEntry == null || promiseEntry.ending) return false;
     promiseEntry.checkoutSteps.push(step);
     if (state.phase === "init_hook") this.startCheckoutSteps(promiseEntry);
     return true;
@@ -419,6 +423,7 @@ export class InitStateManager extends EventEmitter {
     // Waiters see the init running until the steps that read its checkout settle.
     const pendingEntry = this.initPromises.get(workspaceId);
     if (pendingEntry != null) {
+      pendingEntry.ending = true;
       this.startCheckoutSteps(pendingEntry);
       await pendingEntry.checkoutStepsSettled;
       // Removal cleared this init meanwhile.

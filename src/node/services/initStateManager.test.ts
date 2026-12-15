@@ -867,6 +867,28 @@ describe("InitStateManager", () => {
       expect(runs).toBe(1);
     });
 
+    // endInit runs the accepted steps, then persists, all while the init still reads as running. A
+    // step registered in that window would be accepted after the last start: so once endInit
+    // begins, the caller runs its step itself, and it runs once.
+    for (const phase of ["runtime setup", "hook phase"] as const) {
+      it(`runs a step registered once endInit began in the ${phase} exactly once`, async () => {
+        manager.startInit(workspaceId, "/path/to/hook");
+        if (phase === "hook phase") manager.enterHookPhase(workspaceId);
+        let runs = 0;
+        const step = () => {
+          runs++;
+          return Promise.resolve();
+        };
+
+        const ending = manager.endInit(workspaceId, 0);
+        if (!manager.runWhenCheckoutReady(workspaceId, step)) await step();
+        await ending;
+
+        expect(runs).toBe(1);
+        expect(manager.getInitState(workspaceId)?.status).toBe("success");
+      });
+    }
+
     it("runs the step of an init that fails before its hook phase when it ends", async () => {
       manager.startInit(workspaceId, "/path/to/hook");
       let runs = 0;
