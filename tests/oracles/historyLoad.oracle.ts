@@ -4,7 +4,9 @@
  * they owe, an append comes back from every read as one new line, every new row gets a sequence no
  * row held, rotation moves each sealed row into the archive once, and no call waits on a lock its
  * caller holds or leaves a file handle open. It owns those reads, `appendToHistory`, sequence
- * allocation and sealed-history rotation in `src/node/services/historyService.ts`, the provider
+ * allocation, the removals that move it (`deleteMessage`, `deleteMessages`,
+ * `truncateAfterMessage`, `truncateHistory`) and sealed-history rotation in
+ * `src/node/services/historyService.ts`, the provider
  * scanner in `historyScanner.ts`, `lineAppendBytes`' torn-tail newline in
  * `historyAppendProvenance.ts`, and the two boundary predicates in `compactionBoundary.ts`. Out of
  * scope, each for a later oracle (Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06,
@@ -3066,13 +3068,17 @@ oracleProperty({
     "src/node/services/historyService.ts#HistoryService.getNewestHistorySequence",
     "src/node/services/historyService.ts#HistoryService.readHistorySequenceFloor",
     "src/node/services/historyService.ts#parseHistorySequenceFloor",
+    "src/node/services/historyService.ts#HistoryService.deleteMessage",
+    "src/node/services/historyService.ts#HistoryService.deleteMessages",
+    "src/node/services/historyService.ts#HistoryService.truncateAfterMessage",
+    "src/node/services/historyService.ts#HistoryService.truncateHistory",
   ],
   law: {
     statement:
       "For every file of the grammar and every sequence of appends, restarts and this build's removals (deleteMessages and truncateAfterMessage of chat.jsonl's newest row, truncateHistory at 1.0), each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1, where a next of exactly 2^53 holds Number.MAX_SAFE_INTEGER) held and every earlier append took, so no two are equal, and an append with none after one of those removals returns Ok with such a sequence; an explicit sequence below the next one (at most the newest held), one that is no safe non-negative integer, and any append once Number.MAX_SAFE_INTEGER is held are refused with chat.jsonl and the archive unchanged and an Err that names the refused sequence (and, for one below the next, the next) as a whole number of its text, so \"next sequence is 1e+300\" names no 1, 3 or 0.",
     authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE} ${DECISION_EXHAUSTED} ${DECISION_FLOOR_AT_MAX} ${DECISION_WHOLE_NUMBER} ${DECISION_PLAIN_AFTER_REMOVAL}`,
     limits:
-      "Safe sequences in the archive a history starts with increase in file order and stay below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the sequences it seals in the floor file). No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc; the live-counter law judges that case). Of the appends that are owed no refusal, this law judges a refusal only of a plain append after a removal; the round-trip and no-brick laws judge the others over histories without removals.",
+      "Safe sequences in the archive a history starts with increase in file order and stay below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the sequences it seals in the floor file). No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc; the live-counter law judges that case). Of the appends that are owed no refusal, this law judges a refusal only of a plain append after a removal; the round-trip and no-brick laws judge the others over histories without removals. Of the owned removals, no history calls deleteMessage, truncateAfterMessage of an archived row or truncateHistory below 1.0, so their own branches go unjudged.",
   },
   histories: {
     arbitrary: freshOpsHistory,
