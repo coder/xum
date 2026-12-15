@@ -1808,32 +1808,47 @@ export class WorkspaceTurnManager {
     args: WorkspaceTurnCreateArgs & { abortSignal?: AbortSignal }
   ): Promise<Result<WorkspaceTurnCreateResult, string>> {
     const { abortSignal, ...turnArgs } = args;
-    // From the first wait until the call returns, the owner counts as waiting in the foreground:
-    // a slot it holds is free, so a tree whose every slot holder waits for one cannot deadlock.
-    let stopAwaiting: (() => void) | undefined;
-    try {
-      for (let woken = false; ; woken = true) {
-        const limit = { reached: false };
-        const created = await this.createWorkspaceTurn({
-          ...turnArgs,
-          parallelSlotWaiter: {
-            onLimitReached: () => {
-              limit.reached = true;
-            },
-            abortSignal,
+    for (let woken = false; ; woken = true) {
+      const limit = { reached: false };
+      const created = await this.createWorkspaceTurn({
+        ...turnArgs,
+        parallelSlotWaiter: {
+          onLimitReached: () => {
+            limit.reached = true;
           },
-        });
-        if (!limit.reached) {
-          // A woken call that failed for another reason left its slot to the next waiting call.
-          if (woken) this.taskHost.scheduleMaybeStartQueuedTasks();
-          return created;
-        }
-        stopAwaiting ??= this.taskHost.startForegroundAwait(args.ownerWorkspaceId);
-        const waited = await this.waitForParallelSlot(abortSignal);
-        if (!waited.success) return waited;
+          abortSignal,
+        },
+      });
+      if (!limit.reached) {
+        // A woken call that failed for another reason left its slot to the next waiting call.
+        if (woken) this.taskHost.scheduleMaybeStartQueuedTasks();
+        return created;
       }
+      // An owner whose own turn holds a slot is refused, as before waiting existed: waiting while
+      // holding it can deadlock a tree, and lending it lets each nested level add a turn.
+      if (await this.ownerHoldsParallelSlot(args.ownerWorkspaceId)) return created;
+      const waited = await this.waitForParallelSlot(abortSignal);
+      if (!waited.success) return waited;
+    }
+  }
+
+  /**
+   * Whether the owner's own turn counts toward maxParallelAgentTasks (a running delegated turn or
+   * sub-agent): the count of one snapshot drops when the owner counts as waiting in the foreground.
+   */
+  private async ownerHoldsParallelSlot(ownerWorkspaceId: string): Promise<boolean> {
+    const cfg = this.config.loadConfigOrDefault();
+    const records = await this.taskHandleStore.listAllWorkspaceTurns({
+      statuses: COUNTED_WORKSPACE_TURN_STATUSES,
+    });
+    const count = async () =>
+      this.taskHost.countActiveAgentTasks(cfg) + (await this.countActiveWorkspaceTurns(records));
+    const counted = await count();
+    const stopAwaiting = this.taskHost.startForegroundAwait(ownerWorkspaceId);
+    try {
+      return (await count()) < counted;
     } finally {
-      stopAwaiting?.();
+      stopAwaiting();
     }
   }
 
