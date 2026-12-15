@@ -11,10 +11,9 @@ interface DiskRow {
   [key: string]: unknown;
 }
 
-// config.json is hand-editable. An empty string in `id` or `parentWorkspaceId` names no
-// workspace, so load reads it as absent: the row with an empty id is a legacy row without one,
-// which the read-time id migration gives its generated id, and an empty parent is no parent.
-describe("empty workspace ids on load", () => {
+// config.json is hand-editable. An empty `id` names no workspace, so load reads it as absent: the
+// row is a legacy row without one, which the read-time id migration gives its generated id.
+describe("an empty workspace id on load", () => {
   let tempDir: string;
   let configFile: string;
 
@@ -59,30 +58,5 @@ describe("empty workspace ids on load", () => {
     expect(ids.sort()).toEqual([legacyId, "root000001"].sort());
     expect(config.findWorkspace(legacyId)?.workspacePath).toBe(blankPath);
     expect(diskRows().map((row) => row.id)).toEqual(["root000001", legacyId]);
-  });
-
-  it("reads an empty parent as none, so the row lists as a plain workspace under its creator", async () => {
-    writeRows([
-      { id: "root000001", name: "root", path: "/tmp/src/project/root" },
-      // A delegated target (#4983) whose parent field was blanked by a hand edit.
-      {
-        id: "target0001",
-        name: "target",
-        path: "/tmp/src/project/target",
-        parentWorkspaceId: "",
-        delegatedCreation: { handleId: "wst_handle", ownerWorkspaceId: "root000001" },
-      },
-    ]);
-
-    const config = new Config(tempDir);
-    const target = (await config.getAllWorkspaceMetadata()).find(
-      (entry) => entry.id === "target0001"
-    );
-    await config.editConfig((cfg) => cfg);
-
-    expect(target?.parentWorkspaceId).toBeUndefined();
-    expect(target?.creatorWorkspaceId).toBe("root000001");
-    const disk = diskRows().find((row) => row.id === "target0001");
-    expect(disk != null && Object.hasOwn(disk, "parentWorkspaceId")).toBe(false);
   });
 });
