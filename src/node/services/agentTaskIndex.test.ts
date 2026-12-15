@@ -29,7 +29,10 @@ const damaged = indexOf({
   c: "a",
   d: "c",
   ...Object.fromEntries(
-    Array.from({ length: DEEP }, (_, i) => [`chain-${i}`, i === DEEP - 1 ? "top" : `chain-${i + 1}`])
+    Array.from({ length: DEEP }, (_, i) => [
+      `chain-${i}`,
+      i === DEEP - 1 ? "top" : `chain-${i + 1}`,
+    ])
   ),
 });
 const ids = [...new Set([...damaged.parentById.keys(), ...damaged.parentById.values()])];

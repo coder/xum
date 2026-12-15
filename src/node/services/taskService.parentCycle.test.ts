@@ -2,6 +2,7 @@ import * as path from "path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { StreamEndEvent } from "@/common/types/stream";
 import type { Config } from "@/node/config";
+import { readSubagentFailureArtifact } from "@/node/services/subagentFailureArtifacts";
 import { readSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
 import {
   createTestConfig,
@@ -128,31 +129,34 @@ describe("TaskService in a parent cycle", () => {
       ["root", "cycle-b", true],
       ["root", "cycle-b", false],
       ["healthy", "cycle-a", true],
-    ])("from %s to %s through bash-only xum tool (wait: %p) is refused", async (sender, target, wait) => {
-      const { taskService } = await setUp();
-      const tool = createTaskSendMessageTool({
-        ...createTestToolConfig(rootDir, { workspaceId: sender }),
-        bashVariant: "bashOnly",
-        taskService,
-      }) as unknown as { execute: (input: unknown, options: unknown) => Promise<unknown> };
+    ])(
+      "from %s to %s through bash-only xum tool (wait: %p) is refused",
+      async (sender, target, wait) => {
+        const { taskService } = await setUp();
+        const tool = createTaskSendMessageTool({
+          ...createTestToolConfig(rootDir, { workspaceId: sender }),
+          bashVariant: "bashOnly",
+          taskService,
+        }) as unknown as { execute: (input: unknown, options: unknown) => Promise<unknown> };
 
-      const result = await tool.execute(
-        { task_id: target, message: `hi from ${sender}`, wait },
-        {
-          toolCallId: "xumtool-1",
-          messages: [],
-          abortSignal: new AbortController().signal,
-          context: bridgedCallContext({
-            isHeld: () => false,
-            answered: () => undefined,
-            bashCall: { messageId: "msg-1", toolCallId: "bash-1" },
-            started: () => Promise.resolve(),
-          }),
-        }
-      );
+        const result = await tool.execute(
+          { task_id: target, message: `hi from ${sender}`, wait },
+          {
+            toolCallId: "xumtool-1",
+            messages: [],
+            abortSignal: new AbortController().signal,
+            context: bridgedCallContext({
+              isHeld: () => false,
+              answered: () => undefined,
+              bashCall: { messageId: "msg-1", toolCallId: "bash-1" },
+              started: () => Promise.resolve(),
+            }),
+          }
+        );
 
-      expect(result).toMatchObject({ status: "refused", taskId: target });
-    });
+        expect(result).toMatchObject({ status: "refused", taskId: target });
+      }
+    );
   });
 
   // The healthy child is the control: its report settles on any build.
@@ -185,6 +189,30 @@ describe("TaskService in a parent cycle", () => {
     expect((await reportIn(config, parent, child))?.reportMarkdown).toBe(`report from ${child}`);
   });
 
+  // workflow_run: a step that runs out of time fails its task terminally.
+  test.each([
+    ["cycle-b", "cycle-a"],
+    ["healthy", "root"],
+  ])(
+    "a workflow step's hard timeout of %s records its failure with its parent %s",
+    async (taskId, parent) => {
+      const { config, taskService } = await setUp();
+
+      await taskService.failAgentTaskForHardTimeout(taskId, {
+        workflowRunId: "wfr_timeout",
+        stepId: "slow-step",
+        inputHash: "hash",
+        reason: "timed out",
+      });
+
+      const failure = await readSubagentFailureArtifact(
+        path.join(config.sessionsDir, parent),
+        taskId
+      );
+      expect(failure).not.toBeNull();
+    }
+  );
+
   // A workspace's subtree is what lies below it, so a stop, an interrupt or a removal reaches it
   // deepest first and never reaches the workspace's own parent, although in a cycle that parent
   // is its child too.
@@ -212,7 +240,10 @@ describe("TaskService in a parent cycle", () => {
 
       const descendants = taskService.listWorkspaceRemovalDescendants("cycle-b");
 
-      expect(descendants.map((descendant) => descendant.workspaceId)).toEqual(["grandleaf", "leaf"]);
+      expect(descendants.map((descendant) => descendant.workspaceId)).toEqual([
+        "grandleaf",
+        "leaf",
+      ]);
     });
   });
 });
