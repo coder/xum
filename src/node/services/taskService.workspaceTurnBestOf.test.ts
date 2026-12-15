@@ -1,0 +1,776 @@
+// Best-of for task(kind: "workspace") (unification PR 5). A best-of call creates n workspaces, one
+// candidate turn each. Their results are held until every candidate settled, and they reach the
+// creator once per group: in the foreground call, in task_await, in a background call's wake and in
+// a bash-only call. The group is keyed by the creator, which owns the candidates' handle records;
+// sub-agent groups keep their parent key and are held on their own.
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+
+import { createMuxMessage } from "@/common/types/message";
+import { Err, Ok } from "@/common/types/result";
+import type { StreamEndEvent } from "@/common/types/stream";
+import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
+import type { Workspace as WorkspaceConfigEntry } from "@/node/config";
+import { DesktopInputCoordinator } from "@/node/services/desktop/DesktopInputCoordinator";
+import { HistoryService } from "@/node/services/historyService";
+import { InitStateManager } from "@/node/services/initStateManager";
+import type { WorkspaceTurnTaskHandleRecord } from "@/node/services/taskHandleStore";
+import {
+  collectFullHistory,
+  createTaskServiceTestRoot,
+  flushTerminalAttentionDrains,
+  getTaskToolPart,
+  removeTaskServiceTestRoot,
+} from "@/node/services/taskService.shared.testHarness";
+import {
+  createAIServiceMocks,
+  createTaskServiceStack,
+  createTestConfig,
+  findWorkspaceInConfig,
+  projectWorkspace,
+  saveLocalParentWorkspace,
+  streamEnd,
+  testTaskSettings,
+  workspaceTurnManagerFor,
+  workspaceTurnMuxMetadata,
+} from "@/node/services/taskService.testHarness";
+import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
+import { waitForCondition } from "@/node/services/testDispatchHelpers";
+import { createTaskTool } from "@/node/services/tools/task";
+import { createTaskAwaitTool } from "@/node/services/tools/task_await";
+import { createTestToolConfig, mockToolCallOptions } from "@/node/services/tools/testHelpers";
+import type { WorkspaceService } from "@/node/services/workspaceService";
+import {
+  createMockAIService,
+  createWorkspaceServiceForTest,
+} from "@/node/services/workspaceService.testHarness";
+import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
+
+let rootDir: string;
+beforeEach(async () => {
+  rootDir = await createTaskServiceTestRoot();
+});
+afterEach(async () => {
+  mock.restore();
+  await removeTaskServiceTestRoot(rootDir);
+});
+
+interface Results {
+  results: Array<Record<string, unknown>>;
+}
+
+/** A sub-agent row of the creator, on the local runtime so no checkout is needed. */
+function subAgent(
+  projectPath: string,
+  id: string,
+  parentWorkspaceId: string,
+  extra: Partial<WorkspaceConfigEntry> = {}
+): WorkspaceConfigEntry {
+  return projectWorkspace(projectPath, id, id, {
+    runtimeConfig: { type: "local" },
+    parentWorkspaceId,
+    creatorWorkspaceId: parentWorkspaceId,
+    agentId: "explore",
+    agentType: "explore",
+    taskStatus: "running",
+    title: id,
+    ...extra,
+  });
+}
+
+/**
+ * The real WorkspaceService, TaskService and WorkspaceTurnManager, wired as in production. The
+ * provider stream is a fake: a candidate's send is accepted at once, and stopping a streaming
+ * workspace aborts it with the user's reason, as the stream manager does.
+ */
+async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigEntry[] } = {}) {
+  const config = await createTestConfig(rootDir);
+  const historyService = new HistoryService(config);
+  const { parentId: creator, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+  await config.editConfig((cfg) => {
+    cfg.taskSettings = testTaskSettings(10);
+    cfg.projects.get(projectPath)?.workspaces.push(...(options.rows?.(projectPath) ?? []));
+    return cfg;
+  });
+  const streams = new Set<string>();
+  const isStreaming = mock((workspaceId: string) => streams.has(workspaceId));
+  let emitAbort: (workspaceId: string) => void = () => undefined;
+  const stopStream = mock((workspaceId: string) => {
+    if (streams.delete(workspaceId)) emitAbort(workspaceId);
+    return Promise.resolve(Ok(undefined));
+  });
+  const ai = createAIServiceMocks(config, { isStreaming, stopStream });
+  emitAbort = (workspaceId) =>
+    ai.events.emit("stream-abort", {
+      type: "stream-abort",
+      workspaceId,
+      messageId: `aborted-${workspaceId}`,
+      abortReason: "user",
+    });
+  const workspaceService = createWorkspaceServiceForTest({
+    config,
+    historyService,
+    initStateManager: new InitStateManager(config),
+    aiService: createMockAIService({
+      isStreaming,
+      stopStream,
+      getWorkspaceMetadata: mock(async (workspaceId: string) => {
+        const metadata = await config.getWorkspaceMetadataById(workspaceId);
+        return metadata ? Ok(metadata) : Err(`no metadata for ${workspaceId}`);
+      }),
+    }),
+  });
+  const { taskService } = createTaskServiceStack(config, {
+    historyService,
+    aiService: ai.aiService,
+    workspaceService: workspaceService as unknown as WorkspaceHost,
+  });
+  workspaceService.setAgentTaskIntegration(
+    taskService as unknown as Parameters<WorkspaceService["setAgentTaskIntegration"]>[0]
+  );
+  const manager = workspaceTurnManagerFor(taskService);
+  // A candidate's send is accepted at once; the creator's sends are its wakes.
+  const sendMessage = spyOn(workspaceService, "sendMessage").mockImplementation(
+    async (...args: unknown[]) => {
+      if (args[0] !== creator) {
+        const internal = args[3] as { onAccepted?: () => Promise<void> | void } | undefined;
+        await internal?.onAccepted?.();
+      }
+      return Ok(undefined);
+    }
+  );
+  // A sub-agent report wakes its creator by resuming it from history.
+  const resumeStream = spyOn(workspaceService, "resumeStream").mockResolvedValue(
+    Ok({ started: true })
+  );
+  const toolConfig = {
+    ...createTestToolConfig(rootDir, { workspaceId: creator }),
+    taskService,
+    workspaceTurnManager: manager,
+  };
+  const taskTool = createTaskTool(toolConfig);
+  const bashOnlyTaskTool = createTaskTool({ ...toolConfig, bashVariant: "bashOnly" });
+  const awaitTool = createTaskAwaitTool(toolConfig);
+
+  /** The candidates' handle records, in candidate order. */
+  const candidates = async (): Promise<WorkspaceTurnTaskHandleRecord[]> => {
+    const records = (await manager.listWorkspaceTurnTasks(creator)).filter(
+      (record) => record.createdWorkspace
+    );
+    const index = (record: WorkspaceTurnTaskHandleRecord) =>
+      findWorkspaceInConfig(config, record.workspaceId)?.bestOf?.index ?? Number.MAX_SAFE_INTEGER;
+    return records.sort((a, b) => index(a) - index(b) || a.createdAt.localeCompare(b.createdAt));
+  };
+
+  return {
+    config,
+    creator,
+    projectPath,
+    historyService,
+    workspaceService,
+    taskService,
+    manager,
+    candidates,
+    row: (workspaceId: string) => findWorkspaceInConfig(config, workspaceId),
+    /** The workspace's turn streams until a stop aborts it. */
+    startStream: (workspaceId: string) => streams.add(workspaceId),
+    /** The candidate's turn ends with `text` as its final answer. */
+    finish: async (record: WorkspaceTurnTaskHandleRecord, text: string) => {
+      streams.delete(record.workspaceId);
+      const event: StreamEndEvent = {
+        type: "stream-end",
+        workspaceId: record.workspaceId,
+        messageId: `msg-${record.handleId}`,
+        metadata: {
+          model: "anthropic:claude-opus-4-6",
+          agentId: "exec",
+          finishReason: "stop",
+          muxMetadata: workspaceTurnMuxMetadata(creator, record.handleId, record.turnId),
+        },
+        parts: [{ type: "text", text }],
+      };
+      await streamEnd(taskService, event);
+      await flushTerminalAttentionDrains(taskService);
+    },
+    /** The sub-agent's turn ends with an agent_report. */
+    report: async (workspaceId: string, reportMarkdown: string) => {
+      const messageId = `assistant-${workspaceId}-report`;
+      const partial = createMuxMessage(
+        messageId,
+        "assistant",
+        "",
+        { timestamp: Date.now(), historySequence: 0 },
+        [
+          {
+            type: "dynamic-tool",
+            toolCallId: `agent-report-${workspaceId}`,
+            toolName: "agent_report",
+            input: { reportMarkdown, title: "Result" },
+            state: "output-available",
+            output: { success: true },
+          },
+          { type: "text", text: reportMarkdown },
+        ]
+      );
+      expect((await historyService.writePartial(workspaceId, partial)).success).toBe(true);
+      await streamEnd(taskService, {
+        type: "stream-end",
+        workspaceId,
+        messageId,
+        metadata: { model: "test-model", finishReason: "stop" },
+        parts: partial.parts as StreamEndEvent["parts"],
+      });
+      await flushTerminalAttentionDrains(taskService);
+    },
+    /** The prompts of the turns the backend started in the creator: its wakes. */
+    wakes: () =>
+      sendMessage.mock.calls
+        .filter(([workspaceId]) => workspaceId === creator)
+        .map(([, message]) => String(message)),
+    /** The creator's resumes from history: the wakes of sub-agent reports. */
+    resumes: () =>
+      resumeStream.mock.calls.filter(([workspaceId]) => workspaceId === creator).length,
+    runTask: (args: Record<string, unknown>, toolCallId = "call-best-of") =>
+      taskTool.execute!(args, {
+        ...mockToolCallOptions,
+        toolCallId,
+        abortSignal: new AbortController().signal,
+      }) as Promise<Record<string, unknown>>,
+    /** A `xum tool task` call of a bash-only creator; aborting `cli` ends its CLI process. */
+    runBridgedTask: (args: Record<string, unknown>, cli: AbortController) =>
+      bashOnlyTaskTool.execute!(args, {
+        toolCallId: "xumtool-1",
+        messages: [],
+        abortSignal: cli.signal,
+        context: bridgedCallContext({
+          isHeld: () => false,
+          answered: () => undefined,
+          bashCall: { messageId: "msg-bash", toolCallId: "bash-1" },
+          started: () => Promise.resolve(),
+        }),
+      }) as Promise<Record<string, unknown>>,
+    taskAwait: async (taskIds: string[], timeoutSecs: number) =>
+      (
+        (await awaitTool.execute!(
+          { task_ids: taskIds, timeout_secs: timeoutSecs },
+          mockToolCallOptions
+        )) as Results
+      ).results,
+  };
+}
+
+type Harness = Awaited<ReturnType<typeof setUp>>;
+
+/** Whether the promise is still pending once every queued callback and timer of this tick ran. */
+async function isPending(promise: Promise<unknown>): Promise<boolean> {
+  let settled = false;
+  promise.then(
+    () => (settled = true),
+    () => (settled = true)
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  return !settled;
+}
+
+/** Waits until `call` created `count` candidates; rejects at once if the call failed first. */
+async function createdCandidates(s: Harness, count: number, call: Promise<unknown>) {
+  let failed: unknown;
+  call.catch((error: unknown) => (failed = error ?? new Error("call failed")));
+  await waitForCondition(
+    async () => {
+      if (failed != null) throw failed;
+      return (await s.candidates()).length === count;
+    },
+    { timeoutMs: 5_000 }
+  );
+  return await s.candidates();
+}
+
+const BEST_OF_3 = { kind: "workspace", prompt: "Find the bug", title: "Bug hunt", n: 3 };
+
+describe("a best-of 3 of workspace turns", () => {
+  test("its candidates are three new workspaces of one group, each nested under its creator", async () => {
+    const s = await setUp();
+    const result = await s.runTask({ ...BEST_OF_3, run_in_background: true });
+
+    const records = await s.candidates();
+    expect(records).toHaveLength(3);
+    expect(result).toMatchObject({ taskIds: records.map((record) => record.handleId) });
+    const groupIds = new Set(records.map((record) => s.row(record.workspaceId)?.bestOf?.groupId));
+    expect(groupIds.size).toBe(1);
+    records.forEach((record, index) => {
+      expect(s.row(record.workspaceId)).toMatchObject({
+        creatorWorkspaceId: s.creator,
+        bestOf: { index, total: 3 },
+      });
+      expect(s.row(record.workspaceId)?.parentWorkspaceId).toBeUndefined();
+    });
+  });
+
+  test("a foreground call returns one grouped result once all three settled, and none before", async () => {
+    const s = await setUp();
+    const call = s.runTask(BEST_OF_3);
+    const [first, second, third] = await createdCandidates(s, 3, call);
+
+    await s.finish(first, "answer 0");
+    await s.finish(second, "answer 1");
+    expect(await isPending(call)).toBe(true);
+
+    await s.finish(third, "answer 2");
+    expect(await call).toMatchObject({
+      status: "completed",
+      taskIds: [first.handleId, second.handleId, third.handleId],
+      reports: [
+        { taskId: first.handleId, reportMarkdown: "answer 0", handleKind: "workspace_turn" },
+        { taskId: second.handleId, reportMarkdown: "answer 1", handleKind: "workspace_turn" },
+        { taskId: third.handleId, reportMarkdown: "answer 2", handleKind: "workspace_turn" },
+      ],
+    });
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+  });
+
+  test("task_await on one candidate waits for the whole group and returns every candidate once", async () => {
+    const s = await setUp();
+    await s.runTask({ ...BEST_OF_3, run_in_background: true });
+    const [first, second, third] = await s.candidates();
+
+    await s.finish(first, "answer 0");
+    // A snapshot before the group settled reports no candidate's answer.
+    const early = await s.taskAwait([first.handleId], 0);
+    expect(early.map((result) => [result.taskId, result.status])).toEqual([
+      [first.handleId, "running"],
+      [second.handleId, "running"],
+      [third.handleId, "running"],
+    ]);
+    expect(early.some((result) => "reportMarkdown" in result)).toBe(false);
+
+    const awaited = s.taskAwait([first.handleId], 60);
+    await s.finish(second, "answer 1");
+    expect(await isPending(awaited)).toBe(true);
+    await s.finish(third, "answer 2");
+
+    expect(await awaited).toMatchObject([
+      { status: "completed", taskId: first.handleId, reportMarkdown: "answer 0" },
+      { status: "completed", taskId: second.handleId, reportMarkdown: "answer 1" },
+      { status: "completed", taskId: third.handleId, reportMarkdown: "answer 2" },
+    ]);
+    // task_await delivered the group, so no wake follows.
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+  });
+
+  test("a background call wakes its creator once, after the last candidate settled", async () => {
+    const s = await setUp();
+    await s.runTask({ ...BEST_OF_3, run_in_background: true });
+    const [first, second, third] = await s.candidates();
+
+    await s.finish(first, "answer 0");
+    await s.finish(second, "answer 1");
+    expect(s.wakes()).toEqual([]);
+
+    await s.finish(third, "answer 2");
+    expect(s.wakes()).toHaveLength(1);
+    for (const record of [first, second, third]) {
+      expect(s.wakes()[0]).toContain(record.handleId);
+    }
+    // The task_await the wake asks for returns the group, and nothing wakes the creator again.
+    expect(await s.taskAwait([third.handleId], 0)).toMatchObject([
+      { status: "completed", taskId: first.handleId, reportMarkdown: "answer 0" },
+      { status: "completed", taskId: second.handleId, reportMarkdown: "answer 1" },
+      { status: "completed", taskId: third.handleId, reportMarkdown: "answer 2" },
+    ]);
+    s.taskService.scheduleTerminalAttentionDrain(s.creator);
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toHaveLength(1);
+  });
+
+  test("a bash-only creator's call returns one grouped result and leaves no wake", async () => {
+    const s = await setUp();
+    const call = s.runBridgedTask(BEST_OF_3, new AbortController());
+    const [first, second, third] = await createdCandidates(s, 3, call);
+
+    await s.finish(first, "answer 0");
+    await s.finish(second, "answer 1");
+    expect(await isPending(call)).toBe(true);
+    await s.finish(third, "answer 2");
+
+    expect(await call).toMatchObject({
+      status: "completed",
+      taskIds: [first.handleId, second.handleId, third.handleId],
+      reports: [
+        { taskId: first.handleId, reportMarkdown: "answer 0" },
+        { taskId: second.handleId, reportMarkdown: "answer 1" },
+        { taskId: third.handleId, reportMarkdown: "answer 2" },
+      ],
+    });
+    s.taskService.scheduleTerminalAttentionDrain(s.creator);
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+  });
+
+  test("a bash-only call whose CLI ends interrupts every candidate and leaves no wake", async () => {
+    const s = await setUp();
+    const cli = new AbortController();
+    const call = s.runBridgedTask(BEST_OF_3, cli);
+    const records = await createdCandidates(s, 3, call);
+    await s.finish(records[0], "answer 0");
+
+    cli.abort();
+    await Promise.resolve(expect(call).rejects.toThrow("Interrupted"));
+    const statuses = (await s.candidates()).map((record) => record.status);
+    expect(statuses).toEqual(["completed", "interrupted", "interrupted"]);
+    s.taskService.scheduleTerminalAttentionDrain(s.creator);
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+  });
+});
+
+describe("archiving a candidate while its group is held", () => {
+  // The archive ends the candidate's turn as interrupted whether or not it streams right then (a
+  // turn between two streams has no stream to abort). The group then settles with it.
+  test.each([
+    ["streaming", true],
+    ["between streams", false],
+  ] as const)(
+    "a foreground call returns once, with the archived %s candidate interrupted",
+    async (_label, streaming) => {
+      const s = await setUp();
+      const call = s.runTask({ ...BEST_OF_3, n: 2 });
+      const [archived, kept] = await createdCandidates(s, 2, call);
+      if (streaming) s.startStream(archived.workspaceId);
+
+      expect(await s.workspaceService.archive(archived.workspaceId)).toEqual(
+        Ok({ kind: "archived" })
+      );
+      expect(await isPending(call)).toBe(true);
+      await s.finish(kept, "the kept answer");
+
+      expect(await call).toMatchObject({
+        tasks: [
+          { taskId: archived.handleId, status: "interrupted" },
+          { taskId: kept.handleId, status: "completed" },
+        ],
+        reports: [{ taskId: kept.handleId, reportMarkdown: "the kept answer" }],
+      });
+      await flushTerminalAttentionDrains(s.taskService);
+      expect(s.wakes()).toEqual([]);
+    }
+  );
+
+  test("a background group wakes its creator once, with the archived candidate interrupted", async () => {
+    const s = await setUp();
+    await s.runTask({ ...BEST_OF_3, run_in_background: true });
+    const [archived, second, third] = await s.candidates();
+
+    expect(await s.workspaceService.archive(archived.workspaceId)).toEqual(
+      Ok({ kind: "archived" })
+    );
+    await flushTerminalAttentionDrains(s.taskService);
+    await s.finish(second, "answer 1");
+    expect(s.wakes()).toEqual([]);
+    await s.finish(third, "answer 2");
+
+    expect(s.wakes()).toHaveLength(1);
+    expect(await s.taskAwait([second.handleId], 0)).toMatchObject([
+      { status: "interrupted", taskId: archived.handleId },
+      { status: "completed", taskId: second.handleId },
+      { status: "completed", taskId: third.handleId },
+    ]);
+  });
+
+  test("a single turn between streams settles interrupted when its workspace is archived", async () => {
+    const s = await setUp();
+    const created = await s.manager.createWorkspaceTurn({
+      ownerWorkspaceId: s.creator,
+      prompt: "go",
+      title: "Single",
+      workspace: { mode: "new" },
+    });
+    expect(created.success).toBe(true);
+    if (!created.success) return;
+    const wait = s.manager.waitForWorkspaceTurn(created.data.taskId, {
+      requestingWorkspaceId: s.creator,
+      timeoutMs: 60_000,
+    });
+    wait.catch(() => undefined);
+
+    expect(await s.workspaceService.archive(created.data.workspaceId!)).toEqual(
+      Ok({ kind: "archived" })
+    );
+    expect((await s.manager.getWorkspaceTurnRecord(s.creator, created.data.taskId))?.status).toBe(
+      "interrupted"
+    );
+    await Promise.resolve(expect(wait).rejects.toThrow());
+  });
+});
+
+const SUB_A = "sub-agent-a";
+const SUB_B = "sub-agent-b";
+const subAgentGroup = (index: number) => ({
+  bestOf: { groupId: "sub-agent-group", index, total: 2 },
+});
+
+/** Sub-agent report rows in the creator's chat, by task. */
+async function subAgentReportsIn(historyService: HistoryService, workspaceId: string) {
+  const history = await collectFullHistory(historyService, workspaceId);
+  return history.flatMap((message) => {
+    const text = message.parts.flatMap((part) => (part.type === "text" ? [part.text] : []));
+    const report = parseSubagentReportEnvelope(text.join(""));
+    return report == null ? [] : [report.taskId];
+  });
+}
+
+describe("a creator with a sub-agent group and a workspace-turn group at once", () => {
+  test("two foreground calls each return their own group, at their own time", async () => {
+    const s = await setUp({
+      rows: (projectPath) => [
+        subAgent(projectPath, SUB_A, "1111111111", subAgentGroup(0)),
+        subAgent(projectPath, SUB_B, "1111111111", subAgentGroup(1)),
+      ],
+    });
+    const created = [SUB_A, SUB_B];
+    spyOn(s.taskService, "create").mockImplementation(() =>
+      Promise.resolve(Ok({ taskId: created.shift() ?? "", kind: "agent", status: "running" }))
+    );
+    const subAgentCall = s.runTask(
+      { agentId: "explore", prompt: "look", title: "Look", n: 2 },
+      "call-sub-agents"
+    );
+    const workspaceCall = s.runTask(BEST_OF_3, "call-workspaces");
+    const [first, second, third] = await createdCandidates(s, 3, workspaceCall);
+
+    await s.finish(first, "answer 0");
+    await s.report(SUB_A, "sub-agent answer A");
+    await s.report(SUB_B, "sub-agent answer B");
+    expect(await subAgentCall).toMatchObject({
+      status: "completed",
+      taskIds: [SUB_A, SUB_B],
+      reports: [{ reportMarkdown: "sub-agent answer A" }, { reportMarkdown: "sub-agent answer B" }],
+    });
+    expect(await isPending(workspaceCall)).toBe(true);
+
+    await s.finish(second, "answer 1");
+    await s.finish(third, "answer 2");
+    expect(await workspaceCall).toMatchObject({
+      status: "completed",
+      taskIds: [first.handleId, second.handleId, third.handleId],
+    });
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+  });
+
+  test("background sub-agent reports reach the creator while the workspace-turn group is held, and the group wakes it once", async () => {
+    const background = { taskAttentionPolicy: "notify_on_terminal" as const };
+    const s = await setUp({
+      rows: (projectPath) => [
+        subAgent(projectPath, SUB_A, "1111111111", { ...subAgentGroup(0), ...background }),
+        subAgent(projectPath, SUB_B, "1111111111", { ...subAgentGroup(1), ...background }),
+      ],
+    });
+    await s.runTask({ ...BEST_OF_3, run_in_background: true });
+    const [first, second, third] = await s.candidates();
+
+    await s.finish(first, "answer 0");
+    await s.report(SUB_A, "sub-agent answer A");
+    await s.report(SUB_B, "sub-agent answer B");
+    await s.finish(second, "answer 1");
+    // The sub-agents' reports were not held behind the workspace-turn group...
+    expect(await subAgentReportsIn(s.historyService, s.creator)).toEqual([SUB_A, SUB_B]);
+    // ...and no wake so far released it.
+    const handles = [first, second, third].map((record) => record.handleId);
+    expect(s.wakes().filter((wake) => handles.some((id) => wake.includes(id)))).toEqual([]);
+
+    await s.finish(third, "answer 2");
+    const groupWakes = s.wakes().filter((wake) => handles.some((id) => wake.includes(id)));
+    expect(groupWakes).toHaveLength(1);
+    for (const id of handles) expect(groupWakes[0]).toContain(id);
+  });
+
+  // An interrupted creator turn leaves its pending task call in the partial; a sub-agent group's
+  // reports finalize a pending sub-agent call there. A pending workspace call is not theirs.
+  test.each([1, 3])(
+    "sub-agent reports never finalize a pending kind=workspace call (n=%d) in the creator's partial",
+    async (n) => {
+      const s = await setUp({
+        rows: (projectPath) => [
+          subAgent(projectPath, SUB_A, "1111111111", subAgentGroup(0)),
+          subAgent(projectPath, SUB_B, "1111111111", subAgentGroup(1)),
+        ],
+      });
+      const partial = createMuxMessage(
+        "assistant-creator-partial",
+        "assistant",
+        "",
+        { timestamp: Date.now() - 60_000 },
+        [
+          {
+            type: "dynamic-tool",
+            toolCallId: "pending-workspace-call",
+            toolName: "task",
+            input: {
+              kind: "workspace",
+              prompt: "Find the bug",
+              title: "Look",
+              ...(n > 1 ? { n } : {}),
+            },
+            state: "input-available",
+          },
+        ]
+      );
+      expect((await s.historyService.writePartial(s.creator, partial)).success).toBe(true);
+
+      await s.report(SUB_A, "sub-agent answer A");
+      await s.report(SUB_B, "sub-agent answer B");
+
+      expect(getTaskToolPart(await s.historyService.readPartial(s.creator))?.state).toBe(
+        "input-available"
+      );
+      expect(await subAgentReportsIn(s.historyService, s.creator)).toEqual([SUB_A, SUB_B]);
+    }
+  );
+});
+
+// An older build (main 234d49f366) reads a candidate row as this build writes it: a root row with
+// creatorWorkspaceId and bestOf, and no parentWorkspaceId. Its TaskService must not take it for a
+// sub-agent, nor for a member of a sub-agent group.
+describe("a created candidate row, as TaskService reads it", () => {
+  const candidate = (projectPath: string, id: string, index: number): WorkspaceConfigEntry =>
+    projectWorkspace(projectPath, id, id, {
+      runtimeConfig: { type: "local" },
+      creatorWorkspaceId: "1111111111",
+      title: "Look",
+      agentId: "explore",
+      bestOf: { groupId: "task-group:1111111111:call-workspaces", index, total: 2 },
+    });
+
+  test("is no sub-agent: not active, not a descendant", async () => {
+    const s = await setUp({
+      rows: (projectPath) => [
+        candidate(projectPath, "candidate-0", 0),
+        candidate(projectPath, "candidate-1", 1),
+      ],
+    });
+    s.startStream("candidate-0");
+
+    const cfg = s.config.loadConfigOrDefault();
+    expect(s.taskService.countActiveAgentTasks(cfg)).toBe(0);
+    expect(s.taskService.hasActiveDescendantAgentTasks(cfg, s.creator)).toBe(false);
+    expect(s.taskService.listActiveDescendantAgentTaskIds(s.creator)).toEqual([]);
+    expect(await s.taskService.isDescendantAgentTask(s.creator, "candidate-0")).toBe(false);
+  });
+
+  test("joins no sub-agent group of the same size and title", async () => {
+    const s = await setUp({
+      rows: (projectPath) => [
+        candidate(projectPath, "candidate-0", 0),
+        candidate(projectPath, "candidate-1", 1),
+        subAgent(projectPath, SUB_A, "1111111111", { ...subAgentGroup(0), title: "Look" }),
+        subAgent(projectPath, SUB_B, "1111111111", { ...subAgentGroup(1), title: "Look" }),
+      ],
+    });
+    // The creator's turn was cut while its best-of sub-agent call waited.
+    const partial = createMuxMessage(
+      "assistant-creator-partial",
+      "assistant",
+      "",
+      { timestamp: Date.now() - 60_000 },
+      [
+        {
+          type: "dynamic-tool",
+          toolCallId: "pending-sub-agent-call",
+          toolName: "task",
+          input: { agentId: "explore", prompt: "Look", title: "Look", n: 2 },
+          state: "input-available",
+        },
+      ]
+    );
+    expect((await s.historyService.writePartial(s.creator, partial)).success).toBe(true);
+
+    await s.report(SUB_A, "sub-agent answer A");
+    expect(getTaskToolPart(await s.historyService.readPartial(s.creator))?.state).toBe(
+      "input-available"
+    );
+    await s.report(SUB_B, "sub-agent answer B");
+    const finalized = getTaskToolPart(await s.historyService.readPartial(s.creator));
+    expect(finalized).toMatchObject({
+      state: "output-available",
+      output: { status: "completed", taskIds: [SUB_A, SUB_B] },
+    });
+  });
+});
+
+// desktop on a workspace turn: "shared" borrows the creator's desktop under the one-active-borrower
+// rule, with the borrower link on the creator instead of a parent; "isolated" is the workspace's own.
+describe("the desktop of a workspace turn", () => {
+  const SHARED = {
+    kind: "workspace",
+    prompt: "Click through the app",
+    title: "Operator",
+    desktop: "shared",
+    run_in_background: true,
+  };
+
+  test("a shared one drives its creator's desktop", async () => {
+    const s = await setUp();
+    await s.runTask(SHARED);
+    const [record] = await s.candidates();
+
+    expect(s.row(record.workspaceId)).toMatchObject({
+      taskDesktopOwnerWorkspaceId: s.creator,
+      taskExecutionId: record.handleId,
+      taskExecutionStatus: "running",
+    });
+    expect(s.row(record.workspaceId)?.parentWorkspaceId).toBeUndefined();
+    const desktops = new DesktopInputCoordinator(s.config);
+    expect(desktops.resolveTarget(record.workspaceId).ownerWorkspaceId).toBe(s.creator);
+    expect(await desktops.withInput(record.workspaceId, () => Promise.resolve("typed"))).toBe(
+      "typed"
+    );
+  });
+
+  test("a second shared one is refused while the first runs, and admitted once it settled", async () => {
+    const s = await setUp();
+    await s.runTask(SHARED, "call-first");
+    const [first] = await s.candidates();
+
+    await Promise.resolve(
+      expect(s.runTask(SHARED, "call-second")).rejects.toThrow(
+        `controlled by active borrower ${first.workspaceId}`
+      )
+    );
+    // The refused call left no workspace behind.
+    expect(await s.candidates()).toHaveLength(1);
+
+    await s.finish(first, "done");
+    expect(s.row(first.workspaceId)?.taskExecutionStatus).toBe("completed");
+    await s.runTask(SHARED, "call-third");
+    const records = await s.candidates();
+    expect(records).toHaveLength(2);
+    expect(s.row(records[1].workspaceId)).toMatchObject({
+      taskDesktopOwnerWorkspaceId: s.creator,
+      taskExecutionStatus: "running",
+    });
+  });
+
+  test("an isolated one gets its own desktop, beside a shared one", async () => {
+    const s = await setUp();
+    await s.runTask(SHARED, "call-shared");
+    await s.runTask({ ...SHARED, desktop: "isolated", n: 2 }, "call-isolated");
+    const records = await s.candidates();
+    expect(records).toHaveLength(3);
+
+    const desktops = new DesktopInputCoordinator(s.config);
+    for (const record of records.filter((r) => s.row(r.workspaceId)?.bestOf != null)) {
+      expect(s.row(record.workspaceId)?.taskDesktopOwnerWorkspaceId).toBeUndefined();
+      expect(desktops.resolveTarget(record.workspaceId).ownerWorkspaceId).toBe(record.workspaceId);
+    }
+  });
+
+  test("n > 1 on a shared desktop is refused before any workspace is created", async () => {
+    const s = await setUp();
+    await Promise.resolve(
+      expect(s.runTask({ ...SHARED, n: 2 })).rejects.toThrow("task tool input validation failed")
+    );
+    expect(await s.candidates()).toEqual([]);
+  });
+});

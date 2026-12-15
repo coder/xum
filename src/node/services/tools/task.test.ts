@@ -255,6 +255,79 @@ describe("task tool", () => {
     expect(parsed.success).toBe(false);
   });
 
+  // Best-of and desktop on a workspace turn (unification PR 5): accepted for new workspaces, and
+  // each remaining refusal names its reason.
+  describe("the workspace-task schema", () => {
+    const parse = (args: Record<string, unknown>) => {
+      using tempDir = new TestTempDir("test-task-tool-workspace-schema");
+      const tool = createTaskTool({
+        ...createTestToolConfig(tempDir.path),
+        xumEnv: { MUX_RUNTIME: "worktree" },
+      });
+      return zodInputSchemaOf(tool).safeParse({
+        kind: "workspace",
+        prompt: "find the bug",
+        title: "Bug hunt",
+        ...args,
+      });
+    };
+
+    it.each([
+      { n: 3 },
+      { n: 3, workspace: { mode: "new" } },
+      { n: 3, desktop: "isolated" },
+      { desktop: "shared" },
+      { desktop: "isolated" },
+      { agentId: "desktop", n: 2, desktop: "isolated" },
+    ])("accepts %j on a new workspace", (args) => {
+      expect(parse(args).success).toBe(true);
+    });
+
+    it.each([
+      [
+        { n: 2, workspace: { mode: "existing", workspaceId: "ws" } },
+        ["n"],
+        "Best-of needs new workspaces: n candidates cannot share one existing workspace",
+      ],
+      [
+        { desktop: "shared", workspace: { mode: "existing", workspaceId: "ws" } },
+        ["desktop"],
+        "An existing workspace keeps the desktop it was created with",
+      ],
+      [
+        { n: 2, desktop: "shared" },
+        ["n"],
+        'Shared desktop tasks cannot use n > 1. Request desktop: "isolated" for parallel GUI work.',
+      ],
+      [
+        { agentId: "desktop", n: 2 },
+        ["n"],
+        'Shared desktop tasks cannot use n > 1. Request desktop: "isolated" for parallel GUI work.',
+      ],
+      [
+        { subagent_type: "explore" },
+        ["subagent_type"],
+        "Workspace tasks do not accept subagent_type",
+      ],
+      [
+        { workspace: { mode: "fork" } },
+        ["workspace", "mode"],
+        'workspace.mode="fork" is not supported for workspace tasks yet',
+      ],
+      [
+        { workspace: { mode: "existing" } },
+        ["workspace", "workspaceId"],
+        "workspace.workspaceId is required when workspace.mode is existing",
+      ],
+    ] as const)("refuses %j at %j: %s", (args, issuePath, message) => {
+      const parsed = parse(args);
+      expect(parsed.success).toBe(false);
+      expect(parsed.error?.issues).toContainEqual(
+        expect.objectContaining({ path: issuePath, message })
+      );
+    });
+  });
+
   it("rejects sticky retention for full workspace tasks", () => {
     using tempDir = new TestTempDir("test-task-tool-workspace-sticky-schema");
     const tool = createTaskTool({
@@ -560,8 +633,8 @@ describe("task tool", () => {
   });
 
   it.each([
-    { kind: "workspace", desktop: "shared" },
-    { kind: "workspace", desktop: "isolated" },
+    { kind: "workspace", desktop: "shared", n: 2 },
+    { kind: "workspace", agentId: "desktop", n: 2 },
     { agentId: "desktop", n: 2 },
     { agentId: "desktop", desktop: null, n: 2 },
     { agentId: "custom", desktop: "shared", n: 2 },
