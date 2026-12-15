@@ -2939,6 +2939,19 @@ describe("redactSecretLike", () => {
             ` "'":x`.repeat(Math.round(2_000 * fraction))
         ),
     ],
+    // The costliest shape at the cap: a key's value that crosses a raw line under an escaped
+    // header (a second read of the cookie headers, #8707), a U+2028 and escaped breaks (a reading
+    // with line feeds of each text), and glued curl segments, escaped twice.
+    [
+      "glued curl segments below an escaped header's open key and a U+2028, escaped twice",
+      (fraction: number) =>
+        JSON.stringify(
+          JSON.stringify(
+            `\\"Cookie: x'password="\ncurl -H "Cookie: sid=p",${"C".repeat(24)} x\u2028` +
+              String.raw`curl -H 'Cookie:''password='\n'' x `.repeat(Math.round(200 * fraction))
+          )
+        ),
+    ],
   ])(
     "scans %s in linear time",
     (_label, textAt) => {

@@ -1709,31 +1709,42 @@ function charOrigin(origin: (position: number) => number, position: number): Spa
 const BREAKS_READ_AS_LINE_FEEDS = /[\u2028\u2029]|(?<!\\)\\+[nr]/g;
 
 /**
- * `decoded` with a line feed for each break that `BREAKS_READ_AS_LINE_FEEDS` reads, if it holds one,
- * but an escape inside one of its JSON strings (`strings`, ascending): the reading of the string's
- * text has a line feed there already, and the note's own reading reads the escape as JSON's.
+ * The breaks of `text` that its reading with line feeds reads as one: each that
+ * `BREAKS_READ_AS_LINE_FEEDS` finds, but an escape inside one of its JSON strings (`strings`,
+ * ascending). The reading of that string's text has a line feed there already, and the note's own
+ * reading reads the escape as JSON's.
  */
-function withBreaksAsLineFeeds(decoded: DecodedText, strings: readonly Span[]): DecodedText[] {
-  const { text, origin } = decoded;
-  const parts: string[] = [];
-  const starts: number[] = [];
-  let from = 0;
+function breaksToRead(text: string, strings: readonly Span[]): Span[] {
+  const breaks: Span[] = [];
   let string = 0;
   // The pattern's lastIndex is never moved, so each scan starts at the text's start.
   for (const found of text.matchAll(BREAKS_READ_AS_LINE_FEEDS)) {
     while (string < strings.length && strings[string].at + strings[string].removed <= found.index) {
       string++;
     }
-    const escape = found[0].length > 1;
-    if (escape && string < strings.length && strings[string].at <= found.index) continue;
-    for (let at = from; at <= found.index; at++) starts.push(origin(at));
-    parts.push(text.slice(from, found.index), "\n");
-    from = found.index + found[0].length;
+    const inString = string < strings.length && strings[string].at <= found.index;
+    if (found[0].length === 1 || !inString)
+      breaks.push({ at: found.index, removed: found[0].length });
   }
-  if (parts.length === 0) return [];
-  for (let at = from; at < text.length; at++) starts.push(origin(at));
+  return breaks;
+}
+
+/** `decoded` with a line feed for each break that `breaksToRead` reads, if it holds one. */
+function withBreaksAsLineFeeds(decoded: DecodedText, strings: readonly Span[]): DecodedText[] {
+  const { text, origin } = decoded;
+  const breaks = breaksToRead(text, strings);
+  if (breaks.length === 0) return [];
+  const parts: string[] = [];
+  const starts: number[] = [];
+  let from = 0;
+  for (const { at, removed } of breaks) {
+    // The line feed stands for all of its break, as a decoded escape does.
+    for (let position = from; position <= at; position++) starts.push(origin(position));
+    parts.push(text.slice(from, at), "\n");
+    from = at + removed;
+  }
+  for (let position = from; position < text.length; position++) starts.push(origin(position));
   parts.push(text.slice(from));
-  // The line feed for an escape stands for all of it, as a decoded escape does.
   const end = origin(text.length);
   return [{ text: parts.join(""), origin: (position) => starts[position] ?? end, base: text }];
 }
