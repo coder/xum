@@ -3,6 +3,7 @@ import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import type { ProjectConfig } from "@/common/types/project";
 import { hasCompletedAgentReport } from "@/common/utils/agentTaskCompletion";
 import { assert } from "@/common/utils/assert";
+import { buildCreatorTree, creatorClaimOf } from "@/common/utils/creatorTree";
 import { comparePinnedOrder, isWorkspacePinned } from "@/common/utils/pin";
 
 interface WorkspaceGroupConfig {
@@ -18,49 +19,7 @@ interface WorkspaceGroupConfig {
 export function getCreatorWorkspaceId(
   workspace: Pick<FrontendWorkspaceMetadata, "creatorWorkspaceId" | "parentWorkspaceId">
 ): string | undefined {
-  return workspace.creatorWorkspaceId ?? workspace.parentWorkspaceId;
-}
-
-/**
- * IDs of the workspaces on a creator cycle. Each workspace names at most one creator, so a walk
- * that reaches a workspace still on its own path has closed a cycle.
- */
-function findCreatorCycleMembers(
-  byId: ReadonlyMap<string, FrontendWorkspaceMetadata>
-): Set<string> {
-  const onCycle = new Set<string>();
-  const walked = new Set<string>();
-  for (const start of byId.values()) {
-    const path: string[] = [];
-    let current: FrontendWorkspaceMetadata | undefined = start;
-    while (current != null && !walked.has(current.id)) {
-      walked.add(current.id);
-      path.push(current.id);
-      const creatorId = getCreatorWorkspaceId(current);
-      current = creatorId != null ? byId.get(creatorId) : undefined;
-    }
-    const cycleStart = current != null ? path.indexOf(current.id) : -1;
-    for (const id of cycleStart >= 0 ? path.slice(cycleStart) : []) {
-      onCycle.add(id);
-    }
-  }
-  return onCycle;
-}
-
-/** The listed creator of each workspace, without the links of a creator cycle: an acyclic graph. */
-function mapListedCreators(
-  byId: ReadonlyMap<string, FrontendWorkspaceMetadata>
-): Map<string, FrontendWorkspaceMetadata> {
-  const onCycle = findCreatorCycleMembers(byId);
-  const creators = new Map<string, FrontendWorkspaceMetadata>();
-  for (const workspace of byId.values()) {
-    const creatorId = getCreatorWorkspaceId(workspace);
-    const creator = creatorId != null ? byId.get(creatorId) : undefined;
-    if (creator != null && !onCycle.has(workspace.id)) {
-      creators.set(workspace.id, creator);
-    }
-  }
-  return creators;
+  return creatorClaimOf(workspace);
 }
 
 /**
@@ -73,28 +32,28 @@ function mapListedCreators(
 function placeInCreatorTree(
   workspaces: readonly FrontendWorkspaceMetadata[]
 ): Map<string, string | undefined> {
-  const listedCreators = mapListedCreators(
-    new Map(workspaces.map((workspace) => [workspace.id, workspace] as const))
-  );
+  // A repeated id in config (#4550) lists one metadata object twice (buildSortedWorkspacesByProject
+  // looks each row's metadata up by id), so either entry names the same creator.
+  const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
+  // The listed rows' creator tree, the one that depth, the archive cascade and cost rollup read.
+  const listedCreatorIds = buildCreatorTree(workspaces).creatorById;
   const creatorById = new Map<string, string | undefined>();
   const dropped = new Set<string>();
 
-  // Returns whether the workspace is placed. The creator links are acyclic, so the recursion ends
-  // at a top-level row or a dropped one.
-  const place = (workspace: FrontendWorkspaceMetadata): boolean => {
-    if (creatorById.has(workspace.id)) return true;
-    if (dropped.has(workspace.id)) return false;
-    const creator = listedCreators.get(workspace.id);
-    if (creator != null && place(creator)) {
+  // Places the workspace after its creator: under it once the creator is placed, else at top
+  // level or, for a sub-agent, dropped. The creator links are acyclic, so the recursion ends at a
+  // top-level row or a dropped one; each row is decided once.
+  const place = (workspace: FrontendWorkspaceMetadata): void => {
+    if (creatorById.has(workspace.id) || dropped.has(workspace.id)) return;
+    const creator = byId.get(listedCreatorIds.get(workspace.id) ?? "");
+    if (creator != null) place(creator);
+    if (creator != null && creatorById.has(creator.id)) {
       creatorById.set(workspace.id, creator.id);
-      return true;
-    }
-    if (workspace.parentWorkspaceId != null) {
+    } else if (workspace.parentWorkspaceId != null) {
       dropped.add(workspace.id);
-      return false;
+    } else {
+      creatorById.set(workspace.id, undefined);
     }
-    creatorById.set(workspace.id, undefined);
-    return true;
   };
 
   for (const workspace of workspaces) {
@@ -103,18 +62,34 @@ function placeInCreatorTree(
   return creatorById;
 }
 
+/**
+ * A top-level row whose stored creator is a listed row (a creator cycle, or a creator the sidebar
+ * dropped) as a view copy without that link. Callers place the rows they get again (the depth map,
+ * the filter that hides sub-agents), and once a hidden member of a cycle is gone, the cycle's
+ * other stored links read as a chain. Only this sidebar view's copy changes.
+ */
+function asTopLevelRow(
+  workspace: FrontendWorkspaceMetadata,
+  listedIds: ReadonlySet<string>
+): FrontendWorkspaceMetadata {
+  const creatorId = getCreatorWorkspaceId(workspace);
+  if (creatorId == null || !listedIds.has(creatorId)) return workspace;
+  return { ...workspace, creatorWorkspaceId: undefined };
+}
+
 /** Each workspace directly under its creator, input order kept for roots and siblings. */
 function flattenWorkspaceTree(
   workspaces: FrontendWorkspaceMetadata[]
 ): FrontendWorkspaceMetadata[] {
   const creatorById = placeInCreatorTree(workspaces);
+  const listedIds = new Set(workspaces.map((workspace) => workspace.id));
   const childrenByCreator = new Map<string, FrontendWorkspaceMetadata[]>();
   const roots: FrontendWorkspaceMetadata[] = [];
   for (const workspace of workspaces) {
     if (!creatorById.has(workspace.id)) continue;
     const creatorId = creatorById.get(workspace.id);
     if (creatorId == null) {
-      roots.push(workspace);
+      roots.push(asTopLevelRow(workspace, listedIds));
       continue;
     }
     const children = childrenByCreator.get(creatorId) ?? [];
@@ -140,21 +115,15 @@ export function computeWorkspaceDepthMap(
   workspaces: FrontendWorkspaceMetadata[]
 ): Record<string, number> {
   const creatorById = placeInCreatorTree(workspaces);
-  const depths = new Map<string, number>();
-
-  const computeDepth = (workspaceId: string): number => {
-    const existing = depths.get(workspaceId);
-    if (existing !== undefined) return existing;
+  // Creator hops in the placed tree, which is acyclic. The trees are a few levels deep, so each
+  // row walks up on its own; the indent stops growing at 32.
+  const depthOf = (workspaceId: string): number => {
     const creatorId = creatorById.get(workspaceId);
-    const depth = creatorId != null ? Math.min(computeDepth(creatorId) + 1, 32) : 0;
-    depths.set(workspaceId, depth);
-    return depth;
+    return creatorId == null ? 0 : depthOf(creatorId) + 1;
   };
-
-  for (const workspace of workspaces) {
-    computeDepth(workspace.id);
-  }
-  return Object.fromEntries(depths);
+  return Object.fromEntries(
+    workspaces.map((workspace) => [workspace.id, Math.min(depthOf(workspace.id), 32)])
+  );
 }
 
 export interface WorkspaceDelegatedActivity {
