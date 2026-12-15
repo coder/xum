@@ -92,11 +92,11 @@ describe("a sub-agent of a dedicated Coder parent", () => {
     isolation: "none" as const,
   };
 
-  const cases = [
+  const cases: Array<{ label: string; queued: boolean; call: "create" | "createMany" }> = [
     { label: "launched by create", queued: false, call: "create" },
     { label: "queued by create", queued: true, call: "create" },
     { label: "queued by createMany", queued: true, call: "createMany" },
-  ] as const;
+  ];
 
   test.each(cases)(
     "a shared checkout $label does not own the parent's Coder workspace",
