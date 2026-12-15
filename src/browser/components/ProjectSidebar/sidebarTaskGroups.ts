@@ -208,22 +208,6 @@ function sortWorkflowMembers(members: FrontendWorkspaceMetadata[]): FrontendWork
  * gather non-contiguous members because steps spawn over time and interleave
  * with other rows (D5/D6).
  */
-/**
- * How an inactive group member ended. A sub-agent's report and taskStatus say it; a created
- * workspace (a best-of candidate of task(kind: "workspace")) has neither, so its latest turn's
- * settlement, the execution mirror, says it.
- */
-function memberSettlement(member: FrontendWorkspaceMetadata): "completed" | "interrupted" | null {
-  if (member.parentWorkspaceId == null) {
-    if (member.taskExecutionStatus === "completed") return "completed";
-    return member.taskExecutionStatus === "interrupted" || member.taskExecutionStatus === "error"
-      ? "interrupted"
-      : null;
-  }
-  if (hasCompletedAgentReport(member)) return "completed";
-  return member.taskStatus === "interrupted" ? "interrupted" : null;
-}
-
 export function computeSidebarTaskGroups(params: {
   /** Ordered rows the sidebar would render (visibility rules already applied). */
   rows: FrontendWorkspaceMetadata[];
@@ -320,9 +304,13 @@ export function computeSidebarTaskGroups(params: {
         queuedCount += 1;
         continue;
       }
-      const settled = memberSettlement(member);
-      if (settled === "completed") completedCount += 1;
-      if (settled === "interrupted") interruptedCount += 1;
+      if (hasCompletedAgentReport(member)) {
+        completedCount += 1;
+        continue;
+      }
+      if (member.taskStatus === "interrupted") {
+        interruptedCount += 1;
+      }
     }
     const hasActiveMember = runningCount > 0 || queuedCount > 0;
 
