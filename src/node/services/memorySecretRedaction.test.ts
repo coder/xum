@@ -551,7 +551,7 @@ describe("redactSecretLike", () => {
       "redacts %s as the same note with a raw line break",
       (_name, lineBreak, note) => {
         expect(redactSecretLike(note(lineBreak))).toBe(
-          redactSecretLike(note("\n")).replace("\n", lineBreak)
+          redactSecretLike(note("\n")).replaceAll("\n", lineBreak)
         );
       }
     );
