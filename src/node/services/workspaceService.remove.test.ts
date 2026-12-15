@@ -1596,3 +1596,28 @@ describe("WorkspaceService.remove of a workspace that a task created", () => {
     }
   });
 });
+
+describe("WorkspaceService.remove of an empty workspace ID", () => {
+  // `sessions/` joined with "" is every workspace's session directory, so no removal step may run
+  // for an empty ID. Load gives a config row with an empty id its generated id, so only a caller
+  // can pass one; removal refuses it before any effect.
+  test.each([false, true])(
+    "refuses (forced: %p) and leaves every session in place",
+    async (force) => {
+      await using harness = await createWorkspaceServiceHarness();
+      const { config } = harness;
+      const projectPath = path.join(harness.rootDir, "project");
+      await saveWorkspaces(config, projectPath, [projectWorkspace(projectPath, "kept", "kept")]);
+      const keptChat = path.join(sessionDirOf(config, "kept"), "chat.jsonl");
+      await fsPromises.mkdir(path.dirname(keptChat), { recursive: true });
+      await fsPromises.writeFile(keptChat, "{}\n");
+      const configBefore = await fsPromises.readFile(configFilePath(config.rootDir), "utf-8");
+
+      const result = await harness.service.remove("", force);
+
+      expect(result.success).toBe(false);
+      expect(await fsPromises.readFile(keptChat, "utf-8")).toBe("{}\n");
+      expect(await fsPromises.readFile(configFilePath(config.rootDir), "utf-8")).toBe(configBefore);
+    }
+  );
+});

@@ -313,6 +313,18 @@ function hasDurableCompactionBoundary(metadata: MuxMetadata | undefined): boolea
   return isPositiveInteger(metadata.compactionEpoch);
 }
 
+/**
+ * Whether a row's sequence lies inside a compaction epoch: below its summary and above the
+ * previous boundary's recorded sequence, a bound that still holds once that boundary row is
+ * deleted. Only a safe sequence bounds the epoch from below: a row persisted before #8690 can sit
+ * at 1e300, above every row of the epoch after it.
+ */
+function isWithinEpochSequences(sequence: number, metadata: CompactionCompletionMetadata): boolean {
+  const lowerBound = metadata.previousBoundaryHistorySequence;
+  if (sequence >= metadata.summaryHistorySequence) return false;
+  return !isSafeNonNegativeInteger(lowerBound) || sequence > lowerBound;
+}
+
 function tailCutChangesProviderContext(removedMessages: MuxMessage[]): boolean {
   // Even an empty boundary can hide older context. Removing it changes the
   // provider view; unreadable reset evidence is preserved outside this parsed tail.
@@ -2627,7 +2639,6 @@ export class HistoryService {
     try {
       const messages: MuxMessage[] = [];
       let summary: MuxMessage | undefined;
-      const lowerBound = metadata.previousBoundaryHistorySequence;
       const seenHistorySequences = new Set<number>();
 
       // The just-compacted epoch can straddle chat-archive.jsonl and chat.jsonl after
@@ -2649,10 +2660,13 @@ export class HistoryService {
               continue;
             }
 
-            if (sequence >= metadata.summaryHistorySequence) continue;
-            if (lowerBound !== undefined && sequence <= lowerBound) continue;
+            // The epoch starts after the last boundary row above its summary in the file.
+            if (isDurableContextBoundaryMarker(message)) {
+              if (summary === undefined) messages.length = 0;
+              continue;
+            }
+            if (!isWithinEpochSequences(sequence, metadata)) continue;
             if (message.id === metadata.compactionRequestMessageId) continue;
-            if (isDurableContextBoundaryMarker(message)) continue;
             messages.push(message);
           }
         })
