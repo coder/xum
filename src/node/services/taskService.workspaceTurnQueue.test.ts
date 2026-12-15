@@ -378,16 +378,18 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     expect(sentPrompts()).toEqual(["First", "Second", "Follow-up"]);
   });
 
-  test("an owner that waits for a slot gives up its own, so a nested call cannot deadlock", async () => {
-    const { startTurn, sentPrompts } = await setUp(1);
-    // The outer turn holds the only slot; its own workspace then asks for one more turn.
+  test("an owner whose own turn holds a slot is refused over the limit instead of waiting", async () => {
+    const { startTurn, sentPrompts, createdTitles } = await setUp(1);
+    // The outer turn holds the only slot; its own workspace then asks for one more turn. Waiting
+    // would hold that slot forever, and lending it would put two turns over a limit of one.
     const outer = await startTurn("Outer");
     if (!outer.success) throw new Error(outer.error);
 
     const inner = await startTurn("Inner", { ownerWorkspaceId: outer.data.workspaceId });
 
-    expect(inner).toMatchObject({ success: true, data: { status: "running" } });
-    expect(sentPrompts()).toEqual(["Outer", "Inner"]);
+    expect(inner.success ? "" : inner.error).toContain("maxParallelAgentTasks exceeded");
+    expect(createdTitles()).toEqual(["Outer"]);
+    expect(sentPrompts()).toEqual(["Outer"]);
   });
 
   test("an owner that waits in the foreground frees its slot for a waiting call", async () => {
