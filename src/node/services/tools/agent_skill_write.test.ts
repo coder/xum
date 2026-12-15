@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -18,6 +19,8 @@ import {
   seedForeignTargetLock,
 } from "@/node/services/refinement/refinementTestHelpers";
 import { targetMutationLockFilePath } from "@/node/services/refinement/targetMutationLocks";
+import { DockerRuntime } from "@/node/runtime/DockerRuntime";
+import type { SpawnResult } from "@/node/runtime/RemoteRuntime";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import { createAgentSkillReadTool } from "./agent_skill_read";
 import { createAgentSkillWriteTool } from "./agent_skill_write";
@@ -35,6 +38,23 @@ import {
   writeProjectSkill,
   writeSkill,
 } from "./testHelpers";
+
+/** A Docker workspace whose container shell is a local bash, so the real file commands run here. */
+class LocalShellDockerRuntime extends DockerRuntime {
+  constructor(private readonly workspace: string) {
+    super({ image: "test", containerName: "test" });
+  }
+
+  protected override getBasePath(): string {
+    return this.workspace;
+  }
+
+  protected override spawnRemoteProcess(fullCommand: string): Promise<SpawnResult> {
+    return Promise.resolve({
+      process: spawn("bash", ["-c", fullCommand], { stdio: ["pipe", "pipe", "pipe"] }),
+    });
+  }
+}
 
 async function createWriteTool(
   xumHome: string,
@@ -863,6 +883,45 @@ printf '%s\\n' "$tmp"
       const stored = await fs.readFile(canonicalSkillPath, "utf-8");
       expect(stored).toBe(content);
     });
+
+    it.skipIf(process.platform === "win32")(
+      "fails when filePath names an existing folder on a Docker workspace, and leaves it as it was",
+      async () => {
+        using tempDir = new TestTempDir("test-agent-skill-write-folder-target");
+        const skillName = "folder-target-skill";
+        const skillDir = path.join(tempDir.path, ".xum", "skills", skillName);
+        await fs.mkdir(path.join(skillDir, "references"), { recursive: true });
+        await fs.writeFile(path.join(skillDir, SKILL_FILENAME), skillMarkdown(skillName));
+
+        const config = {
+          ...createTestToolConfig(tempDir.path, {
+            workspaceId: "regular-workspace",
+            runtime: new LocalShellDockerRuntime(tempDir.path),
+            xumScope: {
+              type: "project",
+              xumHome: tempDir.path,
+              projectRoot: tempDir.path,
+              projectStorageAuthority: "runtime",
+            },
+          }),
+          cwd: tempDir.path,
+        };
+        const result = (await createAgentSkillWriteTool(config).execute!(
+          { name: skillName, filePath: "references", content: "notes\n" },
+          mockToolCallOptions
+        )) as AgentSkillWriteToolResult;
+
+        expect({
+          success: result.success,
+          references: await fs.readdir(path.join(skillDir, "references")),
+          skillDir: (await fs.readdir(skillDir)).sort(),
+        }).toEqual({
+          success: false,
+          references: [],
+          skillDir: [SKILL_FILENAME, "references"],
+        });
+      }
+    );
   });
 
   it("updates SKILL.md and returns ui_only diff payload", async () => {

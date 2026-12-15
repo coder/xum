@@ -323,6 +323,65 @@ describe("DevcontainerRuntime.exec pathEnv", () => {
   );
 });
 
+describe("DevcontainerRuntime.writeFile in the container", () => {
+  // A fake `devcontainer` CLI on PATH that runs `exec`'s command here, with its --remote-env
+  // values exported, so the write command for a path outside the mounted workspace really runs.
+  let binDir: string;
+  let originalPath: string | undefined;
+
+  beforeEach(async () => {
+    binDir = await fs.mkdtemp(path.join(os.tmpdir(), "fake-devcontainer-exec-"));
+    await fs.writeFile(
+      path.join(binDir, "devcontainer"),
+      [
+        "#!/bin/sh",
+        "shift",
+        'while [ "$#" -gt 0 ]; do',
+        '  case "$1" in',
+        '    --remote-env) export "$2"; shift 2 ;;',
+        "    --) shift; break ;;",
+        "    *) shift 2 ;;",
+        "  esac",
+        "done",
+        'exec "$@"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+    originalPath = process.env.PATH;
+    process.env.PATH = `${binDir}${path.delimiter}${originalPath ?? ""}`;
+  });
+
+  afterEach(async () => {
+    process.env.PATH = originalPath;
+    await fs.rm(binDir, { recursive: true, force: true });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "fails on an existing folder outside the mounted workspace, and leaves it as it was",
+    async () => {
+      // binDir stands in for the mounted workspace; the folder lies outside it, in the container.
+      const container = await fs.mkdtemp(path.join(os.tmpdir(), "devcontainer-unmounted-"));
+      try {
+        await fs.mkdir(path.join(container, "folder"));
+        const runtime = createRuntime({ currentWorkspacePath: binDir });
+        const writer = runtime.writeFile(path.join(container, "folder")).getWriter();
+        const failed = await writer.write(new TextEncoder().encode("text")).then(
+          () => writer.close().then(() => false),
+          () => true
+        );
+        expect({
+          failed,
+          container: await fs.readdir(container),
+          folder: await fs.readdir(path.join(container, "folder")),
+        }).toEqual({ failed: true, container: ["folder"], folder: [] });
+      } finally {
+        await fs.rm(container, { recursive: true, force: true });
+      }
+    }
+  );
+});
+
 describe("DevcontainerRuntime.exec output streams", () => {
   // Bun 1.4.3: a child pipe can emit `data` after the caller cancelled its reader (the bash tool
   // does on output overflow). Readable.toWeb then enqueues on a closed controller and throws from
