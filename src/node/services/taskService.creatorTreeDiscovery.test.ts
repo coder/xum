@@ -99,14 +99,13 @@ describe("TaskService discovery in the creator tree", () => {
     const tree = taskService.listTaskTreeAgents("creator");
 
     expect(tree).toMatchObject({ rootWorkspaceId: "creator", rootRelationship: "self" });
+    // Oldest first, then by depth.
     expect(
       tree.tasks.map(({ taskId, relationship, depth }) => ({ taskId, relationship, depth }))
-    ).toEqual(
-      expect.arrayContaining([
-        { taskId: "sub-agent", relationship: "descendant", depth: 1 },
-        { taskId: "made-child", relationship: "descendant", depth: 2 },
-      ])
-    );
+    ).toEqual([
+      { taskId: "sub-agent", relationship: "descendant", depth: 1 },
+      { taskId: "made-child", relationship: "descendant", depth: 2 },
+    ]);
     expect(tree).toMatchObject({
       createdWorkspaces: [
         { workspaceId: "created", relationship: "descendant", depth: 1 },

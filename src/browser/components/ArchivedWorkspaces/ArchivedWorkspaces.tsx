@@ -50,6 +50,7 @@ import {
   partitionArchivedHistoryRows,
   sumKnownCosts,
 } from "./archivedHistoryRows";
+import { getCreatorWorkspaceId } from "@/browser/utils/ui/workspaceFiltering";
 
 type SessionUsageFile = z.infer<typeof SessionUsageFileSchema>;
 
@@ -147,14 +148,16 @@ function sortWorkspaceIdsDeepestFirst(
     if (visiting.has(workspaceId)) return 0;
 
     const workspace = workspaceById.get(workspaceId);
-    const parentWorkspaceId = workspace?.parentWorkspaceId;
-    if (parentWorkspaceId == null || !workspaceById.has(parentWorkspaceId)) {
+    // The creator tree: a workspace that task(kind: "workspace") created is removed before its
+    // creator too, so its usage rolls into a creator that is still there.
+    const creatorWorkspaceId = workspace == null ? undefined : getCreatorWorkspaceId(workspace);
+    if (creatorWorkspaceId == null || !workspaceById.has(creatorWorkspaceId)) {
       depthById.set(workspaceId, 0);
       return 0;
     }
 
     visiting.add(workspaceId);
-    const depth = Math.min(getDepth(parentWorkspaceId, visiting) + 1, 32);
+    const depth = Math.min(getDepth(creatorWorkspaceId, visiting) + 1, 32);
     visiting.delete(workspaceId);
     depthById.set(workspaceId, depth);
     return depth;

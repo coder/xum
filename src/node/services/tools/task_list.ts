@@ -80,13 +80,13 @@ const INACTIVE_CHILD_RETENTION_NOTE = `Inactive persistent children remain avail
 
 const TREE_SCOPE_NOTE =
   'Rows (including the root "workspace" row) are addressable via task_send_message, except your own "self" row, best-of candidate rows (`bestOf` metadata, refused to preserve candidate independence), and non-descendant rows in terminal states like reported/interrupted (peers cannot reactivate a task — only its parent can); ' +
-  "the relationship field is computed relative to this workspace. main_chat/side_chat rows are direct side-chat ↔ own-main links, and tagged rows are root chats sharing your user-set messaging @tag; all are explicit-messaging addresses only, not task ancestry or lifecycle control.";
+  'the relationship field is computed relative to this workspace, and a workspace that task(kind:"workspace") created lists as a "workspace" row at its place in the tree. main_chat/side_chat rows are direct side-chat ↔ own-main links, and tagged rows are root chats sharing your user-set messaging @tag; all are explicit-messaging addresses only, not task ancestry or lifecycle control.';
 
 const TREE_SCOPE_RESTRICTED_NOTE =
   "This workspace cannot send or receive peer messages (best-of candidates stay independent; workflow-owned tasks communicate through the workflow journal), so only self/descendant rows are listed; descendants remain addressable via task_send_message guidance.";
 
 const INSTANCE_SCOPE_NOTE =
-  'Rows are local/worktree root workspaces in this Xum instance and an availability snapshot. Unrelated roots must have consented (newly created roots are opted in by default, task(kind:"workspace") targets once their first turn ends; others enable it in their workspace settings); absent or revoked consent hides them, including from searches and counts. Non-local or unresolved runtimes, archived, user-stopped, stopping, and delegated-turn roots are omitted, and a listed target can still refuse if its state changes (including consent, runtime, or a delegated turn starting on it). ' +
+  'Rows are local/worktree root workspaces in this Xum instance and an availability snapshot. Your own line of creators lists too; other workspaces of your own task tree list under scope tree instead. Unrelated roots must have consented (newly created roots are opted in by default, task(kind:"workspace") targets once their first turn ends; others enable it in their workspace settings); absent or revoked consent hides them, including from searches and counts. Non-local or unresolved runtimes, archived, user-stopped, stopping, and delegated-turn roots are omitted, and a listed target can still refuse if its state changes (including consent, runtime, or a delegated turn starting on it). ' +
   'Message them with task_send_message — "unrelated" rows receive your text as an untrusted agent message, delivered at their next tool boundary while they are busy (or after the turn, if they chose that), under their own agent/model settings; discovery grants no additional control. Your own "self" row is not addressable.';
 
 // The tree note promises self/descendant rows, which would be false here: a restricted caller
@@ -231,6 +231,24 @@ function shouldHideArchivedWorkspaceTurn(
   );
 }
 
+/**
+ * The workspaces task(kind: "workspace") created in the caller's creator tree: plain workspaces
+ * with no task lifecycle, listed by their tree relationship and depth like the root row.
+ */
+function createdWorkspaceRows(
+  tree: TaskTreeAgentsResult,
+  includeWorkspaces: boolean
+): TaskListToolSuccessResult["tasks"] {
+  if (!includeWorkspaces) return [];
+  return (tree.createdWorkspaces ?? []).map((workspace) => ({
+    taskId: workspace.workspaceId,
+    status: "workspace" as const,
+    ...(workspace.title != null ? { title: workspace.title } : {}),
+    relationship: workspace.relationship,
+    depth: workspace.depth,
+  }));
+}
+
 /** Direct links are plain messaging addresses, not owned tasks or execution handles. */
 function relatedChatRows(
   tree: TaskTreeAgentsResult,
@@ -248,9 +266,10 @@ function relatedChatRows(
 }
 
 /**
- * scope:"tree" — peer-discovery view: every agent workspace in the caller's task tree plus the
- * root workspace row and direct main/side-chat messaging links. Workflow runs, workspace turns,
- * and bash processes stay descendants-only.
+ * scope:"tree" — peer-discovery view: every agent workspace in the caller's creator tree, the
+ * workspaces task(kind: "workspace") created in it, the root workspace row and direct
+ * main/side-chat messaging links. Workflow runs, workspace turns, and bash processes stay
+ * descendants-only.
  */
 async function executeTreeScope(
   taskService: TaskService,
@@ -286,6 +305,7 @@ async function executeTreeScope(
   }
 
   tasks.push(...relatedChatRows(tree, statusFilter.has("workspace")));
+  tasks.push(...createdWorkspaceRows(tree, statusFilter.has("workspace")));
 
   const resolveAgentExecution =
     taskService.getDescendantAgentTaskExecutionSnapshot?.bind(taskService);
