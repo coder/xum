@@ -1352,7 +1352,9 @@ oracleProperty({
             },
             {
               kind: "credential",
-              shape: shapeNamed("cookie header holding a key whose quoted value spans a line break"),
+              shape: shapeNamed(
+                "cookie header holding a key whose quoted value spans a line break"
+              ),
               body: "bcdfghjklmnpqrstvwxyz012",
               lead: FIRST_INDENT,
             }
