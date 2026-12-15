@@ -6,15 +6,15 @@
 // Each mutant of the report is placed in the tree as it is now, applied to a scratch copy of the
 // tree (never the working tree), and judged by `tear test <file> --runs N --seed S --json`:
 //
-// - caught: a trial failed, and replaying its token on the unchanged tree passes, so the failure is
-//   the mutant's. The row names the failure's identity (`assert:<invariant>`, or `error:act` when
-//   the app threw) and its replay token, which replays on the mutated copy.
+// - caught: a trial failed, its token replays that failure on the mutated tree, and the same replay
+//   passes on the unchanged tree, so the failure is the mutant's. The row names the failure's
+//   identity (`assert:<invariant>`, or `error:act` when the app threw) and the token.
 // - missed: every trial passed.
 // - ambiguous: sites fit the mutant (its function, operator, text and statement), but no evidence
 //   picks one. gone: none fits. Neither is run: a guess would judge another mutant.
 // - error: the mutant does not parse or build, tear itself fails (exit 2 or 3), a host step hangs
 //   (tear cuts it after 10 s; oracle-gaps counts a timeout as no kill), the run passes --timeout, or
-//   the replay fails without the mutant too. An error is never a catch.
+//   a catch's replay does not hold. An error is never a catch.
 //
 // Positions in a report hold only for the tree it ran on, and a report from another commit is
 // common (the positions of a #8709 report match 8 of 464 mutants on main). So a mutant is placed
@@ -455,7 +455,9 @@ const trialsOf = (file, args) => [
 
 /**
  * Judges one placed mutant in the copy `dir`: each tear file in turn, until one catches it. A
- * catch counts only when its replay passes on the unchanged tree: the failure is the mutant's.
+ * catch counts only when its token replays: the failure again on the mutated tree (a failure that
+ * comes and goes, such as a leaked handle's garbage collection, would not gate CI), and a pass on
+ * the unchanged tree (the failure is the mutant's).
  */
 async function judge(dir, ts, site, pristine, args, timeoutMs, children) {
   let mutated;
@@ -468,32 +470,37 @@ async function judge(dir, ts, site, pristine, args, timeoutMs, children) {
   if (broken) return { kind: "error", reason: `does not parse: ${broken}`, seconds: 0 };
   const target = path.join(dir, site.source);
   let seconds = 0;
+  const tear = async (argv) => {
+    const run = await runTear(dir, argv, timeoutMs, children);
+    seconds += run.seconds;
+    return classify(run);
+  };
+  const replay = (verdict) => [
+    "test",
+    verdict.file,
+    "--test",
+    verdict.test,
+    "--replay",
+    verdict.replay,
+  ];
   let verdict;
   try {
     fs.writeFileSync(target, mutated);
     for (const file of args.tearFiles) {
-      const run = await runTear(dir, trialsOf(file, args), timeoutMs, children);
-      seconds += run.seconds;
-      verdict = { ...classify(run), file };
+      verdict = { ...(await tear(trialsOf(file, args))), file };
       if (verdict.kind !== "missed") break;
     }
+    if (verdict.kind === "caught" && (await tear(replay(verdict))).kind !== "caught")
+      verdict = { kind: "error", reason: `its failure does not replay (${verdict.invariant})` };
   } finally {
     fs.writeFileSync(target, pristine);
   }
   if (verdict.kind === "caught") {
-    const replay = await runTear(
-      dir,
-      ["test", verdict.file, "--test", verdict.test, "--replay", verdict.replay],
-      timeoutMs,
-      children
-    );
-    seconds += replay.seconds;
-    const unchanged = classify(replay);
+    const unchanged = await tear(replay(verdict));
     if (unchanged.kind !== "missed")
       verdict = {
         kind: "error",
         reason: `its replay fails without the mutant too (${unchanged.invariant ?? unchanged.reason})`,
-        file: verdict.file,
       };
   }
   return { ...verdict, seconds };
