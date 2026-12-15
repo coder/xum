@@ -2032,20 +2032,21 @@ export class HistoryService {
    * batch of parsed messages and the raw bytes of its lines. Uses raw byte scanning for \n to handle
    * multi-byte UTF-8 safely at chunk boundaries.
    *
-   * Returns false when the visitor stopped iteration early, true otherwise —
-   * so multi-file iteration (archive + chat.jsonl) can honor early exits.
+   * A visitor that returns false ends the read of this file. The visitor's false is the only stop
+   * signal: iterateFullHistoryUnlocked reads it to leave the other file unread, so no return value
+   * has to repeat it.
    */
   private async iterateForward(
     filePath: string,
     visitor: (messages: MuxMessage[], rawBytes: Buffer) => boolean | void | Promise<boolean | void>
-  ): Promise<boolean> {
+  ): Promise<void> {
     let fileSize: number;
     try {
       const stat = await this.files.promises.stat(filePath);
       fileSize = stat.size;
     } catch (error) {
       if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-        return true; // No history
+        return; // No history
       }
       throw error;
     }
@@ -2089,18 +2090,14 @@ export class HistoryService {
 
         if (messages.length > 0) {
           const shouldContinue = await visitor(messages, buffer.subarray(0, lastNewline + 1));
-          if (shouldContinue === false) return false;
+          if (shouldContinue === false) return;
         }
       }
 
       // Handle remaining carryover (last line without trailing newline). A line that is no row
       // is skipped, but a visitor's I/O failure is never swallowed.
       const msg = parseHistoryRow(carryoverBytes.toString("utf-8"));
-      if (msg) {
-        const shouldContinue = await visitor([msg], carryoverBytes);
-        if (shouldContinue === false) return false;
-      }
-      return true;
+      if (msg) await visitor([msg], carryoverBytes);
     } finally {
       await fh.close();
     }
@@ -2109,21 +2106,19 @@ export class HistoryService {
   /**
    * Read a history file from end to start in chunks, calling visitor with each
    * batch of parsed messages (newest first within each chunk), from the lines of
-   * historyLinesBackward.
-   *
-   * Returns false when the visitor stopped iteration early, true otherwise.
+   * historyLinesBackward. A visitor that returns false ends the read of this file.
    */
   private async iterateBackward(
     filePath: string,
     visitor: (messages: MuxMessage[]) => boolean | void | Promise<boolean | void>
-  ): Promise<boolean> {
+  ): Promise<void> {
     let fileSize: number;
     try {
       const stat = await this.files.promises.stat(filePath);
       fileSize = stat.size;
     } catch (error) {
       if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-        return true; // No history
+        return; // No history
       }
       throw error;
     }
@@ -2137,10 +2132,9 @@ export class HistoryService {
           .filter((message): message is MuxMessage => message !== null);
         if (messages.length > 0) {
           const shouldContinue = await visitor(messages);
-          if (shouldContinue === false) return false;
+          if (shouldContinue === false) return;
         }
       }
-      return true;
     } finally {
       await fh.close();
     }
@@ -2284,17 +2278,20 @@ export class HistoryService {
     const chatPath = this.getChatHistoryPath(workspaceId);
     const archivePath = this.getChatArchivePath(workspaceId);
     try {
+      // The visitor's false ends the whole iteration, so the second file stays unread.
+      let stopped = false;
+      const visit = async (messages: MuxMessage[]) => {
+        const shouldContinue = await visitor(messages);
+        stopped = shouldContinue === false;
+        return shouldContinue;
+      };
       if (direction === "forward") {
         // Archived rows are strictly older than active rows.
-        const completed = await this.iterateForward(archivePath, visitor);
-        if (completed) {
-          await this.iterateForward(chatPath, visitor);
-        }
+        await this.iterateForward(archivePath, visit);
+        if (!stopped) await this.iterateForward(chatPath, visit);
       } else {
-        const completed = await this.iterateBackward(chatPath, visitor);
-        if (completed) {
-          await this.iterateBackward(archivePath, visitor);
-        }
+        await this.iterateBackward(chatPath, visit);
+        if (!stopped) await this.iterateBackward(archivePath, visit);
       }
       return Ok(undefined);
     } catch (error) {
