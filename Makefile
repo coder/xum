@@ -728,10 +728,10 @@ check-oracles: node_modules/.installed src/version.ts ## Fail when an oracle law
 
 # tear model tests (@anomaly/tear, every *.tear.ts): seeded sequences of actions, some of them
 # concurrent, against the real code, with failures shrunk to a replay token. `tear test` runs
-# them in Bun and loads no preload. TEAR_ARGS takes more of its flags (--seed N, --plant-bug).
-TEAR_FILES = $(shell git ls-files --cached --others --exclude-standard -- '*.tear.ts')
-test-tear: node_modules/.installed src/version.ts ## Run the tear model tests (*.tear.ts) [TEAR_ARGS="--seed N"]
-	@node_modules/.bin/tear test $(TEAR_FILES) --runs 200 $(TEAR_ARGS)
+# them in Bun and loads no preload. TEAR_ARGS takes more of its flags (--seed N, --plant-bug);
+# TEAR_SHARD=<i>/<n> runs one share of the files (scripts/test-tear.sh deals them).
+test-tear: node_modules/.installed src/version.ts ## Run the tear model tests (*.tear.ts) [TEAR_SHARD=i/n] [TEAR_ARGS="--seed N"]
+	@TEAR_SHARD='$(TEAR_SHARD)' ./scripts/test-tear.sh $(TEAR_ARGS)
 
 formal-check: ## Model-check that a Stop ends the auto-retry loop (TLA+/TLC, Java 11+; see .xum/skills/formal-stop-retry)
 	@./.xum/skills/formal-stop-retry/check.sh

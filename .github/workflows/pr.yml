@@ -466,10 +466,24 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-xum
       - run: make check-oracles
-      # The tear pilot: tests/tear/history.tear.ts drives the history flow that historyLoad's
-      # laws cover, with appends, removals and reads from two backends at once (about 45 s).
-      - name: tear model tests
-        run: make test-tear
+
+  # The tear model tests (tests/tear/*.tear.ts, 200 seeded trials each) test flows, where the
+  # oracles test modules (docs/AGENTS.md, "Oracles or tear"). A job of their own beside
+  # Test / Oracles, so they add no time to it. `make test-tear` takes TEAR_SHARD=<i>/<n>: when
+  # one job grows too slow, a matrix splits the files.
+  test-tear:
+    name: Test / Tear
+    needs: [changes]
+    if: needs.changes.outputs.tests == 'true' && github.event.inputs.test_filter == ''
+    # The history flow's 200 trials took 16 s on this runner.
+    timeout-minutes: 10
+    runs-on: ${{ needs.changes.outputs.runner-4 }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-xum
+      - run: make test-tear
 
   test-integration:
     name: Test / Integration (${{ matrix.shard }}/${{ strategy.job-total }})
@@ -1542,6 +1556,7 @@ jobs:
       - lint-actions
       - test-unit
       - test-oracles
+      - test-tear
       - test-integration
       - test-storybook
       - test-windows
