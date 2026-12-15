@@ -1249,6 +1249,38 @@ describe("CompactionHandler", () => {
       });
     });
 
+    it("an epoch read after its previous boundary was deleted holds only that epoch's rows", async () => {
+      const onCompactionComplete = mock((_metadata: CompactionCompletionMetadata) => undefined);
+      handler = new CompactionHandler({
+        workspaceId,
+        historyService,
+        sessionDir,
+        telemetryService,
+        emitter: mockEmitter,
+        onCompactionComplete,
+      });
+      await seedHistory(
+        createMuxMessage("old-user", "user", "Previous epoch"),
+        createCompactionRequest("req-1")
+      );
+      expect(await handler.handleCompletion(createStreamEndEvent("First summary"))).toBe(true);
+      await seedHistory(
+        createMuxMessage("epoch-user", "user", "Current epoch"),
+        createCompactionRequest("req-2")
+      );
+      expect(await handler.handleCompletion(createStreamEndEvent("Second summary"))).toBe(true);
+      const [previous, metadata] = onCompactionComplete.mock.calls.map(
+        ([completion]) => completion
+      );
+      assert(previous !== undefined && metadata !== undefined, "both compactions must complete");
+
+      const deleted = await historyService.deleteMessage(workspaceId, previous.summaryMessageId);
+      if (!deleted.success) throw new Error(deleted.error);
+      const epoch = await historyService.getMessagesForCompactionEpoch(workspaceId, metadata);
+      if (!epoch.success) throw new Error(epoch.error);
+      expect(epoch.data.messages.map((message) => message.id)).toEqual(["epoch-user"]);
+    });
+
     it("should derive next compaction epoch from legacy compacted summaries", async () => {
       const legacySummary = createMuxMessage("summary-legacy", "assistant", "Older summary", {
         historySequence: 2,

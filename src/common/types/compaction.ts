@@ -4,9 +4,9 @@ export interface CompactionCompletionMetadata {
   summaryHistorySequence: number;
   compactionEpoch: number;
   /**
-   * No longer read: getMessagesForCompactionEpoch bounds the epoch by the boundary row's
-   * position. Still written because an older binary that retries a persisted harvest record
-   * bounds the epoch by it.
+   * getMessagesForCompactionEpoch skips rows at or below it when it is a safe integer, so
+   * deleting the boundary row cannot widen the epoch. An unsafe value such as 1e300 bounds
+   * nothing, and the boundary row's position alone bounds the epoch.
    */
   previousBoundaryHistorySequence?: number;
   compactionRequestMessageId: string;
