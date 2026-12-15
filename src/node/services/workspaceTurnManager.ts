@@ -3701,6 +3701,8 @@ export class WorkspaceTurnManager {
       return;
     }
     await this.startOwnerPatchGeneration(record);
+    // Before the disposable target, and the usage the charge reads, is removed.
+    await this.taskHost.attributeWorkflowStepTurnToOwnerGoal(record);
   }
 
   /**

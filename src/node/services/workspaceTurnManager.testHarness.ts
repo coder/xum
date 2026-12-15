@@ -164,6 +164,7 @@ function createWorkspaceTurnManagerHost(
     maybeStartPatchGenerationForReportedTask: () => Promise.resolve(),
     waitForPatchGeneration: () => Promise.resolve(),
     recordWorkspaceTurnStructuredOutput: () => Promise.resolve({ kind: "none" as const }),
+    attributeWorkflowStepTurnToOwnerGoal: () => Promise.resolve(),
     registerBackgroundableForegroundWaiter: (workspaceId, waiter) => {
       const waiters = foregroundWaiters.get(workspaceId) ?? new Set();
       waiters.add(waiter);

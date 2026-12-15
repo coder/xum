@@ -24437,6 +24437,21 @@ export class TaskService implements AgentTaskIntegration {
     }
   }
 
+  async attributeWorkflowStepTurnToOwnerGoal(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
+    if (target?.workspace.workflowTask == null) return;
+    // Informational, as for a sub-agent's report: a failure is logged and the turn settles.
+    try {
+      await this.attributeChildReportToParentGoal(record.ownerWorkspaceId, record.workspaceId);
+    } catch (error: unknown) {
+      log.error("Failed to attribute a workflow step's turn to its owner's goal", {
+        ownerWorkspaceId: record.ownerWorkspaceId,
+        targetWorkspaceId: record.workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
+  }
+
   /**
    * A completed workspace turn's structured output, for a target that owes one (a workflow step on
    * a handle): the latest successful agent_report of the turn, checked against the target's schema

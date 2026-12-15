@@ -1157,6 +1157,12 @@ export interface WorkspaceTurnTaskHost {
   recordWorkspaceTurnStructuredOutput(
     record: WorkspaceTurnTaskHandleRecord
   ): Promise<WorkspaceTurnStructuredOutputCapture>;
+  /**
+   * Charges a completed workflow step's turn (its cost and one used turn) to its owner's goal, as
+   * a workflow-owned sub-agent's report charges its parent's. Other turns are not charged. Never
+   * throws.
+   */
+  attributeWorkflowStepTurnToOwnerGoal(record: WorkspaceTurnTaskHandleRecord): Promise<void>;
   registerBackgroundableForegroundWaiter(
     workspaceId: string,
     waiter: BackgroundableForegroundWaiter

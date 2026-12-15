@@ -28,6 +28,7 @@ import {
   type WorkspaceTurnCreateArgs,
 } from "@/node/services/workspaceTurnManager";
 import { createWorkspaceTurnManagerHarness } from "@/node/services/workspaceTurnManager.testHarness";
+import type { WorkspaceGoalService } from "@/node/services/workspaceGoalService";
 
 const WORKFLOW_TASK = { runId: "wfr_run", stepId: "step", workflowName: "demo" };
 
@@ -343,5 +344,48 @@ describe("workspace turns for workflow steps", () => {
     await streamEnd(taskService, workspaceTurnStreamEndEvent(parentId, "msg_step", "Step done"));
     expect((await workspaceTurnSnapshot(taskService, parentId))?.status).toBe("completed");
     expect(await new TerminalAttentionStore(config).listPending(parentId)).toHaveLength(wakes);
+  });
+
+  // A workflow-owned sub-agent's report charges its cost and one used turn to its parent's goal
+  // (attributeChildReportToParentGoal); a step on a turn is charged to its owner's the same way.
+  test.each([
+    { label: "a step's turn charges", workflowTask: WORKFLOW_TASK, charges: true },
+    { label: "a plain turn does not charge", workflowTask: undefined, charges: false },
+  ])("$label its owner's goal when it completes", async ({ workflowTask, charges }) => {
+    const config = await createTestConfig(rootDir);
+    stubStableIds(config, ["turn"]);
+    const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+    const attributeChildReport = mock(
+      (_args: { parentWorkspaceId: string; childWorkspaceId: string }) => Promise.resolve(null)
+    );
+    const workspaceGoalService = {
+      attributeChildReport,
+      forgetStreamAccountingReceipts: () => undefined,
+    } as unknown as WorkspaceGoalService;
+    const { taskService } = createTaskServiceHarness(config, {
+      aiService: createAIServiceMocks(config).aiService,
+      workspaceService: createWorkspaceServiceMocks({
+        create: makeWorkspaceTurnCreateMock(config, projectPath),
+      }).workspaceService,
+      workspaceGoalService,
+    });
+    const created = await workspaceTurnManagerFor(taskService).createWorkspaceTurn({
+      ownerWorkspaceId: parentId,
+      prompt: "Run the step",
+      title: "Step",
+      handleId: "wst_handle",
+      workspace: { mode: "new", disposable: true },
+      ...(workflowTask != null ? { workflowTask } : {}),
+    });
+    expect(created.success).toBe(true);
+
+    await streamEnd(taskService, workspaceTurnStreamEndEvent(parentId, "msg_step", "Step done"));
+    expect((await workspaceTurnSnapshot(taskService, parentId))?.status).toBe("completed");
+    expect(
+      attributeChildReport.mock.calls.map(([args]) => [
+        args.parentWorkspaceId,
+        args.childWorkspaceId,
+      ])
+    ).toEqual(charges ? [[parentId, "childworkspace"]] : []);
   });
 });
