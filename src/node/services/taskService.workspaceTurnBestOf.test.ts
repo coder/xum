@@ -13,10 +13,7 @@ import type { Workspace as WorkspaceConfigEntry } from "@/node/config";
 import { DesktopInputCoordinator } from "@/node/services/desktop/DesktopInputCoordinator";
 import { HistoryService } from "@/node/services/historyService";
 import { InitStateManager } from "@/node/services/initStateManager";
-import type {
-  TaskHandleStore,
-  WorkspaceTurnTaskHandleRecord,
-} from "@/node/services/taskHandleStore";
+import type { WorkspaceTurnTaskHandleRecord } from "@/node/services/taskHandleStore";
 import {
   collectFullHistory,
   createTaskServiceTestRoot,
