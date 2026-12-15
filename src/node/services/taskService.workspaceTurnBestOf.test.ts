@@ -687,10 +687,13 @@ describe("archiving a running created workspace", () => {
 function gate() {
   const reached = Promise.withResolvers<void>();
   const opened = Promise.withResolvers<void>();
+  let passed = false;
   return {
     reached: reached.promise,
     open: () => opened.resolve(),
+    wasPassed: () => passed,
     pass: async () => {
+      passed = true;
       reached.resolve();
       await opened.promise;
     },
@@ -996,6 +999,48 @@ describe("each settled turn reaches its creator once, whatever the order", () =>
       expect(s.wakes()).toHaveLength(1);
     }
   );
+
+  // One drain decides a group once: it checked one candidate while the archive still held the
+  // other's wake, and the archive let go before it checked the second. Deciding each wake on its
+  // own would send the second alone and the first in a later wake: two wakes for one group.
+  test("a drain sends a group's wakes together even when a hold is let go mid-drain", async () => {
+    const s = await setUp();
+    await s.runTask({ ...BEST_OF_3, n: 2, run_in_background: true });
+    const [archived, sibling] = await s.candidates();
+    await s.finish(sibling, "the kept answer");
+    const notify = s.manager.markWorkspaceTurnBackgroundWorkNotifyOnTerminal.bind(s.manager);
+    const woken = gate();
+    spyOn(s.manager, "markWorkspaceTurnBackgroundWorkNotifyOnTerminal").mockImplementation(
+      async (taskId, ownerWorkspaceId) => {
+        await notify(taskId, ownerWorkspaceId);
+        await woken.pass();
+      }
+    );
+    const archiving = s.workspaceService.archive(archived.workspaceId);
+    await woken.reached;
+    // The wake's own drain finds the group held; only the drain below runs from here on.
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+
+    // That drain stops as it reads the second of the two candidates.
+    const readRecord = s.manager.getWorkspaceTurnRecord.bind(s.manager);
+    const checkingSecond = gate();
+    const read = new Set<string>();
+    spyOn(s.manager, "getWorkspaceTurnRecord").mockImplementation(async (owner, handleId) => {
+      read.add(handleId);
+      if (read.size === 2 && !checkingSecond.wasPassed()) await checkingSecond.pass();
+      return await readRecord(owner, handleId);
+    });
+    s.taskService.scheduleTerminalAttentionDrain(s.creator);
+    await checkingSecond.reached;
+    woken.open();
+    expect(await archiving).toEqual(Ok({ kind: "archived" }));
+    checkingSecond.open();
+    await flushTerminalAttentionDrains(s.taskService);
+
+    expect(s.wakes()).toHaveLength(1);
+    for (const record of [archived, sibling]) expect(s.wakes()[0]).toContain(record.handleId);
+  });
 
   // A snapshot of a held group shows a finished candidate as running: it returned no result for
   // it, so it leaves that candidate's wake to the group's wake.
