@@ -2476,10 +2476,15 @@ function appendStates(
 
 /**
  * The numbers a refusal's text names, each as a whole token: "next sequence is 1e+300" names
- * 1e+300 and no 1, 3 or 0 (DECISION_WHOLE_NUMBER).
+ * 1e+300 and no 1, 3 or 0 (DECISION_WHOLE_NUMBER). No letter, digit or `_` touches a token, nor a
+ * `.`, `+` or `-` before it, nor a `.` and a digit after it, so `ws3`, `0x1F` and the harness's
+ * temporary root `xum-test-history-a2b3` name none of their digits, while a sentence's period
+ * ends a token: "sequence 3." names 3.
  */
 const numbersIn = (text: string): string[] =>
-  text.match(/-?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|Infinity)|NaN/g) ?? [];
+  text.match(
+    /(?<![\p{L}\p{N}_.+-])-?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|Infinity|NaN)(?![\p{L}\p{N}_]|\.\p{N})/gu
+  ) ?? [];
 
 /** A violation when a refused append was accepted, changed the files or names no reason. */
 function checkRefusal(
