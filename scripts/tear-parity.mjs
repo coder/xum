@@ -6,21 +6,21 @@
 // Each mutant of the report is placed in the tree as it is now, applied to a scratch copy of the
 // tree (never the working tree), and judged by `tear test <file> --runs N --seed S --json`:
 //
-// - caught: a trial failed. The row names the failure's identity (`assert:<invariant>`, or
-//   `error:act` when the app threw) and its replay token, which replays on the mutated copy.
+// - caught: a trial failed, and replaying its token on the unchanged tree passes, so the failure is
+//   the mutant's. The row names the failure's identity (`assert:<invariant>`, or `error:act` when
+//   the app threw) and its replay token, which replays on the mutated copy.
 // - missed: every trial passed.
-// - ambiguous: the mutant's operator, text and statement fit several sites, and none is on the
-//   report's line. gone: none fits (the code changed). Neither is run: a guess could judge another
-//   site's mutant.
-// - error: the mutant does not build, tear itself fails (exit 2 or 3), or the run passes --timeout.
-//   An error is never a catch.
+// - ambiguous: sites fit the mutant (its function, operator, text and statement), but no evidence
+//   picks one. gone: none fits. Neither is run: a guess would judge another mutant.
+// - error: the mutant does not parse or build, tear itself fails (exit 2 or 3), a host step hangs
+//   (tear cuts it after 10 s; oracle-gaps counts a timeout as no kill), the run passes --timeout, or
+//   the replay fails without the mutant too. An error is never a catch.
 //
 // Positions in a report hold only for the tree it ran on, and a report from another commit is
 // common (the positions of a #8709 report match 8 of 464 mutants on main). So a mutant is placed
-// among oracle-gaps' own mutants of the source as it is now: by its key (function, operator,
-// statement and rank among identical statements), as `--gaps-of` follows gaps across commits, and
-// failing that by a site of the same operator and text in the same statement of its function, on
-// the report's line when several are.
+// among oracle-gaps' own mutants of the source as it is now: at its own id and position, or by its
+// key (function, operator, statement and rank among identical statements), as `--gaps-of` follows
+// gaps across commits, while the report and the tree hold as many statements with that key.
 //
 // Every scratch copy is the working tree's tracked and untracked files (git ls-files), so an
 // uncommitted tear file is the one judged, with node_modules linked. Each job owns one copy and
@@ -36,7 +36,7 @@
 //          (--ids <id,...> | --outcome <outcome> [--source <file>] [--function <name>] [--by <prefix>])
 //          [--runs 200] [--seed 1] [--jobs 4] [--timeout <seconds>] [--out <file.json>] <file.tear.ts>...
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -115,42 +115,48 @@ export async function loadInstrument() {
   };
 }
 
+/** A key without its rank among identical statements (`~n`, oracle-gaps' report.mjs). */
+const keyBase = (key) => key?.replace(/~\d+$/, "");
+
 /**
  * Where a report's mutant sits in the source as it is now, among `sites` (oracle-gaps' mutants of
- * that source). By its key first: oracle-gaps keys a mutant by its function, operator, statement
- * and rank among that function's identical statements, so the key survives a move (`--gaps-of`
- * reads it the same way). Then by the line and text of a site of the same operator and statement,
- * in the same function while that function exists. Pure.
+ * that source). `reported` is every mutant of the report in that source. Pure.
+ *
+ * Found only on evidence: the same site at the same position under the same id (the report's own
+ * tree), or the same key (function, operator, statement, and rank among that function's identical
+ * statements) while the report and the tree hold as many statements with that key, so the rank
+ * still names the same one. Anything else that fits is ambiguous, and nothing that fits is gone:
+ * an identical statement in another function, or one inserted or removed beside it, is another
+ * mutant.
  *
  * @param {ReportMutant} mutant
  * @param {Site[]} sites
- * @returns {{kind: "found", site: Site, how: "position" | "key" | "statement" | "line"}
+ * @param {ReportMutant[]} reported
+ * @returns {{kind: "found", site: Site, how: "position" | "key"}
  *   | {kind: "ambiguous", lines: number[]} | {kind: "gone", reason: string}}
  */
-export function locate(mutant, sites) {
-  const same = sites.filter(
+export function locate(mutant, sites, reported) {
+  if (!sites.some((site) => site.function === mutant.function))
+    return { kind: "gone", reason: `its function ${mutant.function} is gone` };
+  const fits = sites.filter(
     (site) =>
+      site.function === mutant.function &&
       site.operator === mutant.operator &&
       site.original === mutant.original &&
-      site.replacement === mutant.replacement
+      site.replacement === mutant.replacement &&
+      site.anchor === mutant.anchor
   );
-  if (same.length === 0) return { kind: "gone", reason: `no ${mutant.operator} site of its text` };
-  const unmoved = (site) => site.position === mutant.position && site.line === mutant.line;
-  const keyed = same.find((site) => site.key === mutant.key);
-  if (keyed) return { kind: "found", site: keyed, how: unmoved(keyed) ? "position" : "key" };
-  // A function that still exists holds its own mutants: an identical statement elsewhere is
-  // another mutant. Only a renamed or removed function leaves the whole file to search.
-  const inPlace = sites.some((site) => site.function === mutant.function)
-    ? (site) => site.function === mutant.function
-    : () => true;
-  const anchored = same.filter((site) => site.anchor === mutant.anchor && inPlace(site));
-  if (anchored.length === 0) return { kind: "gone", reason: "its statement changed" };
-  const exact = anchored.find(unmoved);
-  if (exact) return { kind: "found", site: exact, how: "position" };
-  if (anchored.length === 1) return { kind: "found", site: anchored[0], how: "statement" };
-  const onLine = anchored.filter((site) => site.line === mutant.line);
-  if (onLine.length === 1) return { kind: "found", site: onLine[0], how: "line" };
-  return { kind: "ambiguous", lines: anchored.map((site) => site.line) };
+  if (fits.length === 0) return { kind: "gone", reason: "its statement changed" };
+  const unmoved = fits.find(
+    (site) =>
+      site.id === mutant.id && site.position === mutant.position && site.line === mutant.line
+  );
+  if (unmoved) return { kind: "found", site: unmoved, how: "position" };
+  const base = keyBase(mutant.key);
+  const count = (list) => list.filter((m) => keyBase(m.key) === base).length;
+  const keyed = fits.find((site) => site.key === mutant.key);
+  if (keyed && count(sites) === count(reported)) return { kind: "found", site: keyed, how: "key" };
+  return { kind: "ambiguous", lines: fits.map((site) => site.line) };
 }
 
 /**
@@ -175,26 +181,33 @@ export function applyMutant(ts, text, site) {
     case "return-undefined":
       // The returned expression still runs; only its value is lost.
       return splice(`void (${site.original})`);
+    case "if-true":
+    case "if-false":
+      // The switch forces the branch after the condition runs (`cond(...)` takes its value).
+      return splice(`((${site.original}), ${site.replacement})`);
     case "field-drop": {
       // The property and the comma after it: `{ a: 1, b }` keeps `{ b }`.
-      const comma = /^\s*,/.exec(text.slice(end));
-      return splice("", comma ? end + comma[0].length : end);
+      const next = ts.skipTrivia(text, end);
+      return splice("", text[next] === "," ? next + 1 : end);
     }
     case "binary-swap":
-      // `??` cannot sit beside `&&` unparenthesized, so the swapped expression keeps its own tree.
-      if (site.original === "??") return swapNullish(ts, text, site, splice);
+      // A logical operator's swap keeps its own operands: `a || b || c` swapped at its second `||`
+      // is `(a || b) && c`, and `??` cannot sit beside `&&` unparenthesized.
+      if (LOGICAL.has(site.original)) return swapLogical(ts, text, site, splice);
       return splice(site.replacement);
     default:
       return splice(site.replacement);
   }
 }
 
+const LOGICAL = new Set(["&&", "||", "??"]);
+
 /** The nodes that `test` accepts and that contain `position`, outermost first, with their file. */
-function nodesAt(ts, text, position, test) {
-  const file = ts.createSourceFile("mutant.ts", text, ts.ScriptTarget.Latest, true);
+function nodesAt(ts, text, site, test) {
+  const file = ts.createSourceFile(site.source, text, ts.ScriptTarget.Latest, true);
   const found = [];
   const visit = (node) => {
-    if (node.pos > position || node.end <= position) return;
+    if (node.pos > site.position || node.end <= site.position) return;
     if (test(node, file)) found.push(node);
     ts.forEachChild(node, visit);
   };
@@ -202,15 +215,15 @@ function nodesAt(ts, text, position, test) {
   return { file, found };
 }
 
-function swapNullish(ts, text, site, splice) {
+function swapLogical(ts, text, site, splice) {
   const { file, found } = nodesAt(
     ts,
     text,
-    site.position,
+    site,
     (node, f) => ts.isBinaryExpression(node) && node.operatorToken.getStart(f) === site.position
   );
   const [node] = found;
-  if (!node) throw new Error(`${site.id}: no ?? expression at ${site.position}`);
+  if (!node) throw new Error(`${site.id}: no ${site.original} expression at ${site.position}`);
   const operand = (part) => `(${part.getText(file)})`;
   return splice(
     `(${operand(node.left)} ${site.replacement} ${operand(node.right)})`,
@@ -224,7 +237,7 @@ function dropQuestionDot(ts, text, site) {
   const { found } = nodesAt(
     ts,
     text,
-    site.position,
+    site,
     (node, file) =>
       (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
       node.questionDotToken !== undefined &&
@@ -234,6 +247,23 @@ function dropQuestionDot(ts, text, site) {
   if (!token) throw new Error(`${site.id}: no ?. access at ${site.position}`);
   const element = text[token.end] === "[";
   return text.slice(0, token.end - 2) + (element ? "" : ".") + text.slice(token.end);
+}
+
+/**
+ * The first syntax error of `text` as the source `source`, if it has one.
+ *
+ * @param {TypeScript} ts
+ * @param {string} text
+ * @param {string} source
+ * @returns {string | undefined}
+ */
+export function syntaxError(ts, text, source) {
+  const file = ts.createSourceFile(source, text, ts.ScriptTarget.Latest, false);
+  // parseDiagnostics is internal to TypeScript, and has held every syntax error since 1.x.
+  /** @type {import("typescript").DiagnosticWithLocation[]} */
+  const diagnostics = /** @type {any} */ (file).parseDiagnostics;
+  const [first] = diagnostics;
+  return first && ts.flattenDiagnosticMessageText(first.messageText, " ");
 }
 
 /**
@@ -253,10 +283,14 @@ export function classify(run) {
     return { kind: "error", reason: firstLine || `tear exited ${run.status} with no report` };
   }
   // One test prints its report; several print {tests: [{report}]}.
-  const reports = Array.isArray(json?.tests) ? json.tests.map((t) => t.report) : [json];
+  const reports = Array.isArray(json?.tests) ? json.tests.map((t) => t?.report) : [json];
   const failed = reports.find((report) => report?.failure?.replayToken);
   if (run.status === 1 && failed) {
     const { failure } = failed;
+    // tear cuts a host step after 10 s: a hang (a mutant's endless loop, or a starved host), which
+    // oracle-gaps counts as a timeout, never a kill.
+    if (failure.kind?.kind === "error" && /host timed out/.test(failure.kind.message ?? ""))
+      return { kind: "error", reason: failure.kind.message };
     return {
       kind: "caught",
       invariant: failure.origin?.operator ?? failure.kind?.kind,
@@ -267,7 +301,7 @@ export function classify(run) {
     };
   }
   if (run.status === 0 && reports.every((report) => report?.verdict === "pass"))
-    return { kind: "missed", trials: reports.reduce((sum, report) => sum + report.runs, 0) };
+    return { kind: "missed", trials: reports.reduce((sum, report) => sum + (report.runs ?? 0), 0) };
   return {
     kind: "error",
     reason: firstLine || `tear exited ${run.status}: ${json?.verdict ?? "no verdict"}`,
@@ -331,11 +365,8 @@ function readReport(file) {
 function selectMutants(mutants, args) {
   if (args.ids) {
     const wanted = new Set(args.ids);
-    const selected = mutants.filter((m) => wanted.has(m.id) || wanted.has(m.key));
-    for (const m of selected) {
-      wanted.delete(m.id);
-      wanted.delete(m.key);
-    }
+    const selected = mutants.filter((m) => wanted.has(m.id));
+    for (const m of selected) wanted.delete(m.id);
     if (wanted.size > 0) throw new Error(`the report has no mutant ${[...wanted].join(", ")}`);
     return selected;
   }
@@ -367,23 +398,13 @@ function makeCopy(files, dir) {
   fs.symlinkSync(path.join(ROOT, "node_modules"), path.join(dir, "node_modules"));
 }
 
-/** One `tear test` of `file` in `dir`, killed with its hosts after `timeoutMs`. */
-function runTear(dir, file, args, timeoutMs, children) {
+/** One `tear test` in `dir`, killed with its hosts after `timeoutMs`. */
+function runTear(dir, argv, timeoutMs, children) {
   const started = performance.now();
   const tear = path.join(dir, "node_modules/.bin/tear");
-  const argv = [
-    "test",
-    file,
-    "--runs",
-    String(args.runs),
-    "--seed",
-    args.seed,
-    "--jobs",
-    "1",
-    "--json",
-  ];
   return new Promise((resolve) => {
-    const child = spawn(tear, argv, {
+    // A session of its own (detached), so a timeout can kill tear and every host it starts.
+    const child = spawn(tear, [...argv, "--json"], {
       cwd: dir,
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -396,7 +417,7 @@ function runTear(dir, file, args, timeoutMs, children) {
     child.stderr.on("data", (chunk) => (stderr += chunk));
     const timer = setTimeout(() => {
       timedOut = true;
-      killGroup(child);
+      killSession(child);
     }, timeoutMs);
     const finish = (status) => {
       clearTimeout(timer);
@@ -411,7 +432,9 @@ function runTear(dir, file, args, timeoutMs, children) {
   });
 }
 
-function killGroup(child) {
+/** Kills tear and its hosts: tear moves each host into a process group of its own, in its session. */
+function killSession(child) {
+  spawnSync("pkill", ["-KILL", "-s", String(child.pid)]);
   try {
     process.kill(-child.pid, "SIGKILL");
   } catch {
@@ -419,7 +442,21 @@ function killGroup(child) {
   }
 }
 
-/** Judges one placed mutant in the copy `dir`: each tear file in turn, until one catches it. */
+const trialsOf = (file, args) => [
+  "test",
+  file,
+  "--runs",
+  String(args.runs),
+  "--seed",
+  args.seed,
+  "--jobs",
+  "1",
+];
+
+/**
+ * Judges one placed mutant in the copy `dir`: each tear file in turn, until one catches it. A
+ * catch counts only when its replay passes on the unchanged tree: the failure is the mutant's.
+ */
 async function judge(dir, ts, site, pristine, args, timeoutMs, children) {
   let mutated;
   try {
@@ -427,21 +464,39 @@ async function judge(dir, ts, site, pristine, args, timeoutMs, children) {
   } catch (error) {
     return { kind: "error", reason: `cannot apply: ${error.message}`, seconds: 0 };
   }
+  const broken = syntaxError(ts, mutated, site.source);
+  if (broken) return { kind: "error", reason: `does not parse: ${broken}`, seconds: 0 };
   const target = path.join(dir, site.source);
-  fs.writeFileSync(target, mutated);
+  let seconds = 0;
+  let verdict;
   try {
-    let seconds = 0;
-    let verdict;
+    fs.writeFileSync(target, mutated);
     for (const file of args.tearFiles) {
-      const run = await runTear(dir, file, args, timeoutMs, children);
+      const run = await runTear(dir, trialsOf(file, args), timeoutMs, children);
       seconds += run.seconds;
       verdict = { ...classify(run), file };
       if (verdict.kind !== "missed") break;
     }
-    return { ...verdict, seconds };
   } finally {
     fs.writeFileSync(target, pristine);
   }
+  if (verdict.kind === "caught") {
+    const replay = await runTear(
+      dir,
+      ["test", verdict.file, "--test", verdict.test, "--replay", verdict.replay],
+      timeoutMs,
+      children
+    );
+    seconds += replay.seconds;
+    const unchanged = classify(replay);
+    if (unchanged.kind !== "missed")
+      verdict = {
+        kind: "error",
+        reason: `its replay fails without the mutant too (${unchanged.invariant ?? unchanged.reason})`,
+        file: verdict.file,
+      };
+  }
+  return { ...verdict, seconds };
 }
 
 const shorten = (text, max) => {
@@ -497,23 +552,28 @@ function git(args) {
 
 async function run(args, children, scratch) {
   const report = path.resolve(args.report);
-  const selected = selectMutants(readReport(report), args);
+  const mutants = readReport(report);
+  const selected = selectMutants(mutants, args);
   if (selected.length === 0) throw new Error("no mutant of the report fits the filter");
   for (const file of args.tearFiles)
     if (!fs.existsSync(path.join(ROOT, file))) throw new Error(`no tear file ${file}`);
   const { ts, sitesOf } = await loadInstrument();
 
-  /** @type {Map<string, {text: string, sites: object[]} | null>} */
+  /** @type {Map<string, {text: string, sites: Site[], reported: ReportMutant[]} | null>} */
   const sources = new Map();
   const rows = selected.map((m) => {
     if (!sources.has(m.source)) {
       const file = path.join(ROOT, m.source);
       const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
-      sources.set(m.source, text === null ? null : { text, sites: sitesOf(text, m.source) });
+      const reported = mutants.filter((each) => each.source === m.source);
+      sources.set(
+        m.source,
+        text === null ? null : { text, sites: sitesOf(text, m.source), reported }
+      );
     }
     const source = sources.get(m.source);
     const location = source
-      ? locate(m, source.sites)
+      ? locate(m, source.sites, source.reported)
       : { kind: "gone", reason: "the source is gone" };
     const row = {
       id: m.id,
@@ -554,7 +614,12 @@ async function run(args, children, scratch) {
   // The baseline: every tear file passes on the unchanged copy, or no verdict means anything.
   let baseline = 0;
   for (const file of jobs > 0 ? args.tearFiles : []) {
-    const result = await runTear(copies[0], file, args, (args.timeout ?? 3600) * 1000, children);
+    const result = await runTear(
+      copies[0],
+      trialsOf(file, args),
+      (args.timeout ?? 3600) * 1000,
+      children
+    );
     const verdict = classify(result);
     if (verdict.kind !== "missed")
       throw new Error(
@@ -636,10 +701,11 @@ async function main() {
   const children = new Set();
   let scratch;
   const cleanup = () => {
-    for (const child of children) killGroup(child);
+    for (const child of children) killSession(child);
     if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
   };
   for (const [signal, status] of [
+    ["SIGHUP", 129],
     ["SIGINT", 130],
     ["SIGTERM", 143],
   ])

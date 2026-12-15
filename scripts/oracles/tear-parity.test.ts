@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { applyMutant, classify, loadInstrument, locate } from "../tear-parity.mjs";
+import { applyMutant, classify, loadInstrument, locate, syntaxError } from "../tear-parity.mjs";
 
 type Instrument = Awaited<ReturnType<typeof loadInstrument>>;
 type Site = ReturnType<Instrument["sitesOf"]>[number];
@@ -58,15 +58,16 @@ describe("locate", () => {
   test("a report from the same tree places each mutant at its own position", () => {
     const text = sample();
     for (const mutant of sitesOf(text, SOURCE)) {
-      const where = locate(mutant, sitesOf(text, SOURCE));
+      const where = locate(mutant, sitesOf(text, SOURCE), [mutant]);
       expect(where).toMatchObject({ kind: "found", how: "position" });
       if (where.kind === "found") expect(where.site.id).toBe(mutant.id);
     }
   });
 
-  test("a mutant moved by lines above it is placed in its own function", () => {
+  test("a mutant moved by lines above it is placed in its own function by its key", () => {
+    const report = sitesOf(sample(), SOURCE);
     const mutant = swapInFirst(sample());
-    const where = locate(mutant, sitesOf(MOVED + sample(), SOURCE));
+    const where = locate(mutant, sitesOf(MOVED + sample(), SOURCE), report);
     expect(where).toMatchObject({ kind: "found", how: "key" });
     if (where.kind !== "found") return;
     expect(where.site.line).toBe(mutant.line + 3);
@@ -75,28 +76,38 @@ describe("locate", () => {
     expect(lines[mutant.line + 6]).toBe("  if (a === b) return a + 1;");
   });
 
-  test("with no key to follow, the report's line picks one of two identical statements", () => {
-    const mutant = swapInFirst(sample());
-    const where = locate(mutant, sitesOf(sample(["total", "equal"]), SOURCE));
-    expect(where).toMatchObject({ kind: "found", how: "line" });
-    if (where.kind === "found") expect(where.site.line).toBe(mutant.line);
-  });
+  // Twins: one function that holds a statement twice, so only a key's rank tells them apart.
+  const twins = (statements: string[]) =>
+    `export function f(a: number, b: number) {\n${statements.map((x) => `  ${x}\n`).join("")}  return 0;\n}\n`;
+  const TWIN = "if (a === b) return 1;";
 
-  test("two identical statements, neither on the report's line, are ambiguous", () => {
-    const mutant = swapInFirst(sample());
-    const moved = MOVED + sample(["total", "equal"]);
-    expect(locate(mutant, sitesOf(moved, SOURCE))).toEqual({
+  test("an identical statement inserted beside the mutant's leaves it ambiguous", () => {
+    const before = twins([TWIN]);
+    const mutant = swapInFirst(before);
+    const after = twins(["const c = a;", TWIN, TWIN]);
+    expect(locate(mutant, sitesOf(after, SOURCE), sitesOf(before, SOURCE))).toEqual({
       kind: "ambiguous",
-      lines: [mutant.line + 3, mutant.line + 7],
+      lines: [mutant.line + 1, mutant.line + 2],
     });
   });
 
-  test("a mutant whose statement changed, or whose text left the file, is gone", () => {
+  test("the twin left after the mutant's own statement was removed is not the mutant", () => {
+    const before = twins([TWIN, TWIN]);
+    const mutant = swapInFirst(before);
+    const after = twins(["const c = a;", TWIN]);
+    expect(locate(mutant, sitesOf(after, SOURCE), sitesOf(before, SOURCE))).toMatchObject({
+      kind: "ambiguous",
+    });
+  });
+
+  test("a mutant whose statement changed, or whose function is gone, is gone", () => {
+    const report = sitesOf(sample(), SOURCE);
     const mutant = swapInFirst(sample());
     const edited = sample().replace("if (a === b) return a + 1;", "if (a === b + 2) return a;");
-    expect(locate(mutant, sitesOf(edited, SOURCE))).toMatchObject({ kind: "gone" });
-    const removed = sample().replaceAll("if (a === b) ", "if (a > b) ");
-    expect(locate(mutant, sitesOf(removed, SOURCE))).toMatchObject({ kind: "gone" });
+    expect(locate(mutant, sitesOf(edited, SOURCE), report)).toMatchObject({ kind: "gone" });
+    // `same` still holds the identical statement, and it is another mutant.
+    const renamed = sample(["total", "same"]);
+    expect(locate(mutant, sitesOf(renamed, SOURCE), report)).toMatchObject({ kind: "gone" });
   });
 });
 
@@ -114,14 +125,42 @@ function g(_: number, __: boolean) {}
     const sites = sitesOf(text, SOURCE);
     const operators = new Set(sites.map((s) => s.operator));
     expect(operators.size).toBeGreaterThanOrEqual(11);
-    for (const site of sites) {
-      const file = ts.createSourceFile("m.ts", applyMutant(ts, text, site), ts.ScriptTarget.Latest);
-      const { parseDiagnostics } = file as unknown as { parseDiagnostics: unknown[] };
-      expect({ site: site.id, errors: parseDiagnostics.length }).toEqual({
+    for (const site of sites)
+      expect({
         site: site.id,
-        errors: 0,
+        error: syntaxError(ts, applyMutant(ts, text, site), SOURCE),
+      }).toEqual({
+        site: site.id,
+        error: undefined,
       });
-    }
+  });
+
+  test("syntaxError names a mutant that would not parse", () => {
+    expect(syntaxError(ts, "export const f = () => ({ , b: 2 });\n", SOURCE)).toBeString();
+  });
+
+  test("a swapped && or || keeps the operands the expression had", async () => {
+    const text = "export const f = (a: any, b: any, c: any) => a || b || c;\n";
+    // (a || b) || c: the outer || is the first site. Swapped, it is (a || b) && c, where the text
+    // `a || b && c` would read a || (b && c).
+    const swapped = await Promise.all(
+      [0, 1].map(async (rank) => exported(mutated(text, "binary-swap", "||", rank), "f"))
+    );
+    expect(swapped.map((f) => f(true, false, false))).toEqual([false, false]);
+    expect((await exported(text, "f"))(true, false, false)).toBe(true);
+  });
+
+  test("a forced if still runs its condition", async () => {
+    const text =
+      "export function f(seen: string[]) {\n  if (seen.push('ran') > 5) return 1;\n  return 0;\n}\n";
+    const seen: string[] = [];
+    expect((await exported(mutated(text, "if-true", "seen.push('ran') > 5"), "f"))(seen)).toBe(1);
+    expect(seen).toEqual(["ran"]);
+  });
+
+  test("field-drop takes the comma past a comment", async () => {
+    const text = "export const f = () => ({ a: 1 /* why */, b: 2 });\n";
+    expect((await exported(mutated(text, "field-drop", "a: 1"), "f"))()).toEqual({ b: 2 });
   });
 
   test("return-undefined still runs the returned expression", async () => {
@@ -193,6 +232,14 @@ describe("classify", () => {
     expect(classify(run(1, failure(kind, "error:act")))).toMatchObject({
       kind: "caught",
       invariant: "error:act",
+    });
+  });
+
+  test("a host step that tear cuts after 10 s is a hang, never a catch", () => {
+    const kind = { kind: "error", phase: "act", message: "act (id 5): host timed out after 10s" };
+    expect(classify(run(1, failure(kind, "error:act")))).toEqual({
+      kind: "error",
+      reason: "act (id 5): host timed out after 10s",
     });
   });
 
