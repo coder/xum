@@ -8404,6 +8404,23 @@ describe("AIService durable watchers for delegated work", () => {
     );
   });
 
+  // Removing the sub-agent moves the workspaces it created to the owner (relinkCreatedWorkspaces),
+  // so the creator chain no longer shows it. Its work still runs there, and its processes can
+  // still wake those workspaces.
+  it("after the sub-agent is removed, the workspaces its work created stay refused, monitor wakes included", async () => {
+    using root = new DisposableTempDir("delegated-durable-removed");
+    const { config, projectPath } = await ownerWithSubAgent(root.path);
+    const child = await delegate(config, projectPath, SUB_AGENT, "created001");
+    const grandchild = await delegate(config, projectPath, child.targetId, "created002");
+    await config.removeWorkspace(SUB_AGENT);
+    expect(rowOf(config, child.targetId)?.creatorWorkspaceId).toBe(OWNER);
+    const wake: MuxMessageMetadata = { type: "bash-monitor-wake", records: [] };
+    for (const id of [child.targetId, grandchild.targetId]) {
+      expect(outcomeOf(await armDurableWatcher(root.path, id))).toContain(SUB_AGENT_REFUSAL);
+      expect(outcomeOf(await armDurableWatcher(root.path, id, wake))).toContain(SUB_AGENT_REFUSAL);
+    }
+  });
+
   // The stated difference: a workspace a top-level owner created is an ordinary workspace for the
   // user's own turns, as that owner itself is.
   it("the user's own turn in a workspace a top-level owner created arms the watcher", async () => {
