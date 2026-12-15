@@ -9171,11 +9171,9 @@ export class TaskService implements AgentTaskIntegration {
           name: plan.workspaceName,
           title: plan.title,
           createdAt: plan.createdAt,
-          // A shared checkout's launch reuses this config (shareParentCheckout's rule).
-          runtimeConfig:
-            plan.sharedWorkspacePath != null
-              ? withoutCoderWorkspaceOwnership(plan.taskRuntimeConfig)
-              : plan.taskRuntimeConfig,
+          // The parent's config until the launch writes the checkout's: a task runs on its
+          // parent's Coder workspace, shared or forked, and never owns it.
+          runtimeConfig: withoutCoderWorkspaceOwnership(plan.taskRuntimeConfig),
           // New rows have no legacy plan to migrate (#5174).
           remotePlanMigrated: true,
           aiSettings: { ...plan.childAiSettings },
@@ -11833,10 +11831,9 @@ export class TaskService implements AgentTaskIntegration {
       name: plan.workspaceName,
       title: plan.args.title,
       createdAt: plan.createdAt,
-      // A shared checkout's launch reuses this config (shareParentCheckout's rule).
-      runtimeConfig: plan.useSharedWorkspace
-        ? withoutCoderWorkspaceOwnership(plan.taskRuntimeConfig)
-        : plan.taskRuntimeConfig,
+      // The parent's config until the launch writes the checkout's: a task runs on its parent's
+      // Coder workspace, shared or forked, and never owns it.
+      runtimeConfig: withoutCoderWorkspaceOwnership(plan.taskRuntimeConfig),
       // New rows have no legacy plan to migrate (#5174).
       remotePlanMigrated: true,
       aiSettings: { ...childAiSettings },
