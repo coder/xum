@@ -34,6 +34,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parse as parseJsonc } from "jsonc-parser";
 import { isTestSupportPath } from "../lib/testSupportPaths.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -51,6 +52,15 @@ export const ORACLE_FILES_ENV = "XUM_ORACLE_FILES";
 const GLOBAL_FILES = [ORACLE_CONFIG, "tsconfig.json", ORACLE_TSCONFIG, SELF];
 // Dependencies that decide how the gap check runs or judges.
 const GAP_CHECK_PACKAGES = ["@tanstack/oracles", "vitest", "fast-check"];
+// Where package.json and bun.lock hold a package's own spec, patch or resolution (packages).
+const PACKAGE_MAPS = [
+  "dependencies",
+  "devDependencies",
+  "optionalDependencies",
+  "peerDependencies",
+  "patchedDependencies",
+  "packages",
+];
 // The most bytes one --only value holds: Linux refuses one argument of 128 KiB (131,072 bytes) or more.
 const ONLY_BYTES = 120_000;
 // Workers per gap check: oracle-gaps' default (cores - 2, up to 16) starts 16 in every workspace
@@ -201,15 +211,37 @@ export function makefileOracleParts(text) {
   return { sources: sources ? sources.split(",") : [], recipe };
 }
 
-/** The gap-check packages a change of package.json or bun.lock, from `before` to `now`, touches. */
+/**
+ * Each gap-check package's own entries in a package.json or bun.lock text: its spec in each
+ * dependency map, its patch (`vitest@4.1.12`), and in bun.lock its resolution and the copies
+ * nested under it (`vitest/@vitest/expect`). An entry of another package that lists it
+ * as a dependency or a peer belongs to that package.
+ */
+function gapCheckEntries(text) {
+  const errors = [];
+  const json = text === "" ? {} : parseJsonc(text, errors, { allowTrailingComma: true });
+  if (errors.length > 0)
+    throw new Error(`package.json or bun.lock does not parse (offset ${errors[0].offset})`);
+  const entries = new Map(GAP_CHECK_PACKAGES.map((name) => [name, []]));
+  // bun.lock repeats package.json's dependency maps under each workspace.
+  for (const scope of [json, ...Object.values(json.workspaces ?? {})])
+    for (const map of PACKAGE_MAPS)
+      for (const [key, value] of Object.entries(scope[map] ?? {})) {
+        const name = GAP_CHECK_PACKAGES.find(
+          (n) => key === n || key.startsWith(`${n}/`) || key.startsWith(`${n}@`)
+        );
+        if (name) entries.get(name).push([map, key, value]);
+      }
+  return entries;
+}
+
+/** The gap-check packages whose own entries differ between two versions of package.json or bun.lock. */
 export function gapCheckPackageChanges(before, now) {
-  const was = new Set(before.split("\n"));
-  const is = new Set(now.split("\n"));
-  const edited = [
-    ...before.split("\n").filter((line) => !is.has(line)),
-    ...now.split("\n").filter((line) => !was.has(line)),
-  ];
-  return GAP_CHECK_PACKAGES.filter((name) => edited.some((line) => line.includes(`"${name}`)));
+  const was = gapCheckEntries(before);
+  const is = gapCheckEntries(now);
+  return GAP_CHECK_PACKAGES.filter(
+    (name) => JSON.stringify(was.get(name)) !== JSON.stringify(is.get(name))
+  );
 }
 
 // ---------------------------------------------------------------------------------------------

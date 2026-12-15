@@ -207,7 +207,11 @@ test("Makefile parts: the source list and the test-oracles recipe", () => {
 
 type Deps = Record<string, string>;
 type Packages = Record<string, unknown[]>;
-const ORACLE_DEPS: Deps = { "@tanstack/oracles": "0.0.7", "fast-check": "4.11.0", vitest: "4.1.12" };
+const ORACLE_DEPS: Deps = {
+  "@tanstack/oracles": "0.0.7",
+  "fast-check": "4.11.0",
+  vitest: "4.1.12",
+};
 const ORACLE_PACKAGES: Packages = {
   "@tanstack/oracles": [
     "@tanstack/oracles@0.0.7",
@@ -285,9 +289,9 @@ test("a new version or spec of vitest changes vitest", () => {
   };
   expect(gapCheckPackageChanges(baseLock, bunLock(ORACLE_DEPS, nested))).toEqual(["vitest"]);
   const patch = { "vitest@4.1.12": "patches/vitest@4.1.12.patch" };
-  expect(gapCheckPackageChanges(baseLock, bunLock(ORACLE_DEPS, ORACLE_PACKAGES, patch))).toEqual(
-    ["vitest"]
-  );
+  expect(gapCheckPackageChanges(baseLock, bunLock(ORACLE_DEPS, ORACLE_PACKAGES, patch))).toEqual([
+    "vitest",
+  ]);
 });
 
 test("a change to @tanstack/oracles' own entry changes only @tanstack/oracles", () => {
