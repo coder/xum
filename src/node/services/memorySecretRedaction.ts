@@ -305,8 +305,12 @@ const QUOTE_GLUE = String.raw`(?:[^${UNQUOTED_VALUE_END}]*[^${UNQUOTED_VALUE_END
 const MARKUP_END = String.raw`(?:[\s,;&}\])]|\\[nrt]|$)`;
 const NOT_ONLY_MARKUP = String.raw`(?![*_~\x60>|.-]+${MARKUP_END})`;
 // An unquoted value is a shell word: quoted runs glued to it on its line are part of it
-// (`ab"<value>"`, `_'<value>'`). Each piece starts with a quote, so the scan stays linear.
-const UNQUOTED_VALUE = String.raw`[^${UNQUOTED_VALUE_END}]+(?:(?:"[^"\r\n]*"|'[^'\r\n]*')[^${UNQUOTED_VALUE_END}]*)*`;
+// (`ab"<value>"`, `_'<value>'`), and so are escaped ones in JSON-escaped text (`_\\"<value>\\"`,
+// what JSON.stringify writes of `_"<value>"`), which end at an escaped line break as a raw run ends
+// at a raw one. Each piece starts with a quote or a run of backslashes, and a run inside an escaped
+// one is taken whole, so the scan stays linear.
+const ESCAPED_GLUED_RUN = String.raw`\\{1,${ESCAPE_RUN_MAX}}"(?:[^"\\\r\n]|\\{1,${ESCAPE_RUN_MAX}}(?![\\"nr]))*\\{1,${ESCAPE_RUN_MAX}}"`;
+const UNQUOTED_VALUE = String.raw`[^${UNQUOTED_VALUE_END}]+(?:(?:"[^"\r\n]*"|'[^'\r\n]*'|${ESCAPED_GLUED_RUN})[^${UNQUOTED_VALUE_END}]*)*`;
 const KEY_VALUE_START = String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}`;
 const SECRET_KEY_VALUE_PATTERN = new RegExp(
   `(${KEY_VALUE_PREFIX})` +
