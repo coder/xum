@@ -1055,6 +1055,17 @@ export interface AgentTaskIntegration {
   ): Promise<Result<void, string> | null>;
 }
 
+/**
+ * What recordWorkspaceTurnStructuredOutput did with a completed turn's structured output: stored
+ * it, stored none (the target owes none, or the turn's report is missing or invalid), or could not
+ * check it because no schema-check worker could start (#8698). That last is no verdict on the
+ * report: the turn fails with `message`, which names the worker's cause.
+ */
+export type WorkspaceTurnStructuredOutputCapture =
+  | { kind: "recorded" }
+  | { kind: "none" }
+  | { kind: "unchecked"; message: string };
+
 export interface WorkspaceTurnTaskHost {
   acquireTaskCreationLock(): Promise<AsyncDisposable>;
   backgroundForegroundWaitIfQueued(
@@ -1140,9 +1151,11 @@ export interface WorkspaceTurnTaskHost {
   waitForPatchGeneration(workspaceId: string): Promise<void>;
   /**
    * Records a completed turn's structured output, when its target owes one (a workflow step on a
-   * handle), in the owner's report store under the handle ID. Never throws.
+   * handle), in the owner's report store under the handle ID, and says what it did. Never throws.
    */
-  recordWorkspaceTurnStructuredOutput(record: WorkspaceTurnTaskHandleRecord): Promise<void>;
+  recordWorkspaceTurnStructuredOutput(
+    record: WorkspaceTurnTaskHandleRecord
+  ): Promise<WorkspaceTurnStructuredOutputCapture>;
   registerBackgroundableForegroundWaiter(
     workspaceId: string,
     waiter: BackgroundableForegroundWaiter

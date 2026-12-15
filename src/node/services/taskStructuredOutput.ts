@@ -187,6 +187,8 @@ export function buildTaskCompletionRecoveryMessage(
  * A final report checked against the schema of the task it finalizes (`workspace`, the task's
  * row before the report): the report with its structured output normalized for that check, and
  * why it fails, or null when it conforms, the task owes none, or a legacy run may skip it.
+ * `unchecked` marks a refusal no check gave (the worker could not start): it is no verdict on the
+ * report, so a caller that would treat a bad report as no report fails with the cause instead.
  * `checker` runs the check: a workflow step's schema and every report are model-written, so
  * TaskService passes the schema-check worker.
  */
@@ -199,9 +201,11 @@ export async function checkReportStructuredOutput<T extends { structuredOutput?:
   rawReportArgs: T,
   allowLegacyInvalidOutputSchema: boolean,
   checker: JsonSchemaChecker
-): Promise<{ reportArgs: T; validationMessage: string | null }> {
+): Promise<{ reportArgs: T; validationMessage: string | null; unchecked: boolean }> {
   const schema = workspace != null ? resolveTaskOutputSchema(workspace) : undefined;
-  if (schema === undefined) return { reportArgs: rawReportArgs, validationMessage: null };
+  if (schema === undefined) {
+    return { reportArgs: rawReportArgs, validationMessage: null, unchecked: false };
+  }
   const stepId = workspace?.workflowTask?.stepId;
   if (rawReportArgs.structuredOutput === undefined) {
     return {
@@ -209,14 +213,17 @@ export async function checkReportStructuredOutput<T extends { structuredOutput?:
       validationMessage: allowLegacyInvalidOutputSchema
         ? null
         : diagnosticOf([MISSING_STRUCTURED_OUTPUT], stepId),
+      unchecked: false,
     };
   }
   const { normalized, validation } = await checker.checkReport(
     schema,
     rawReportArgs.structuredOutput
   );
+  const validationMessage = allowLegacyInvalidOutputSchema ? null : refusalOf(validation, stepId);
   return {
     reportArgs: { ...rawReportArgs, structuredOutput: normalized },
-    validationMessage: allowLegacyInvalidOutputSchema ? null : refusalOf(validation, stepId),
+    validationMessage,
+    unchecked: validationMessage != null && uncheckedReason(validation) != null,
   };
 }
