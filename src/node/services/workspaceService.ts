@@ -7880,76 +7880,80 @@ export class WorkspaceService
 
   /**
    * Folds a removed workspace's timing and usage into its creator's ledgers, after the producers
-   * drained and before its session directory goes (see removeSingleWorkspaceUnlocked).
+   * drained and before its session directory goes (see removeSingleWorkspaceUnlocked). The
+   * creator is a sub-agent's parent, or the workspace that task(kind: "workspace") created it
+   * from. Each rollup reads it again right before it runs, never from the removal's earlier
+   * config snapshot: a removal of that creator in another backend (its own locks) may have moved
+   * this workspace up meanwhile.
    */
   private async rollUpRemovedWorkspace(
     workspaceId: string,
     metadata: Pick<WorkspaceMetadata, "agentType" | "taskModelString">
   ): Promise<void> {
-    // The creator whose ledger this workspace's usage and timing fold into: a sub-agent's
-    // parent, or the workspace that task(kind: "workspace") created it from. Read again right
-    // before each rollup, never from the removal's earlier config snapshot: a removal of that
-    // creator in another backend (its own locks) may have moved this workspace up meanwhile.
-    const currentRollupCreator = () =>
-      rollupCreatorOf(this.config.loadConfigOrDefault(), workspaceId);
-    if (this.sessionTimingService) {
-      try {
-        // Flush any last timing write (e.g. from stream-abort) before reading.
-        await this.sessionTimingService.waitForIdle(workspaceId);
-        const rollupCreatorId = currentRollupCreator();
-        if (rollupCreatorId) {
-          await this.sessionTimingService.rollUpTimingIntoParent(rollupCreatorId, workspaceId);
-        }
-      } catch (error: unknown) {
-        log.error("Failed to roll up child session timing into parent", {
-          workspaceId,
-          error: getErrorMessage(error),
-        });
-      }
+    try {
+      await this.rollUpRemovedTiming(workspaceId);
+    } catch (error: unknown) {
+      log.error("Failed to roll up child session timing into parent", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
     }
-
-    if (this.sessionUsageService) {
-      let rollupCreatorId: string | undefined;
-      try {
-        const childUsage = await this.sessionUsageService.getSessionUsage(workspaceId);
-        rollupCreatorId = currentRollupCreator();
-        if (rollupCreatorId && childUsage && Object.keys(childUsage.byModel).length > 0) {
-          const rollup = await this.sessionUsageService.rollUpUsageIntoParent(
-            rollupCreatorId,
-            workspaceId,
-            childUsage.byModel,
-            {
-              agentType: metadata.agentType,
-              model: metadata.taskModelString,
-            }
-          );
-
-          if (rollup.didRollUp) {
-            // Live UI update (best-effort): only emit if the creator session is already active.
-            this.sessions.get(rollupCreatorId)?.emitChatEvent({
-              type: "session-usage-delta",
-              workspaceId: rollupCreatorId,
-              sourceWorkspaceId: workspaceId,
-              byModelDelta: childUsage.byModel,
-              timestamp: Date.now(),
-            });
-          } else if (this.config.findWorkspace(rollupCreatorId) == null) {
-            // Refused because the creator went away after the read: this usage is lost.
-            log.warn("Removed workspace's usage was not rolled up: its creator is gone", {
-              workspaceId,
-              rollupCreatorId,
-            });
-          }
-        }
-      } catch (error: unknown) {
-        log.error("Failed to roll up child session usage into parent", {
-          workspaceId,
-          rollupCreatorId,
-          error: getErrorMessage(error),
-        });
-      }
+    try {
+      await this.rollUpRemovedUsage(workspaceId, metadata);
+    } catch (error: unknown) {
+      log.error("Failed to roll up child session usage into parent", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
     }
   }
+
+  private currentRollupCreator(workspaceId: string): string | undefined {
+    return rollupCreatorOf(this.config.loadConfigOrDefault(), workspaceId);
+  }
+
+  private async rollUpRemovedTiming(workspaceId: string): Promise<void> {
+    if (!this.sessionTimingService) return;
+    // Flush any last timing write (e.g. from stream-abort) before reading.
+    await this.sessionTimingService.waitForIdle(workspaceId);
+    const rollupCreatorId = this.currentRollupCreator(workspaceId);
+    if (rollupCreatorId) {
+      await this.sessionTimingService.rollUpTimingIntoParent(rollupCreatorId, workspaceId);
+    }
+  }
+
+  private async rollUpRemovedUsage(
+    workspaceId: string,
+    metadata: Pick<WorkspaceMetadata, "agentType" | "taskModelString">
+  ): Promise<void> {
+    if (!this.sessionUsageService) return;
+    const childUsage = await this.sessionUsageService.getSessionUsage(workspaceId);
+    const rollupCreatorId = this.currentRollupCreator(workspaceId);
+    if (!rollupCreatorId || !childUsage || Object.keys(childUsage.byModel).length === 0) return;
+    const rollup = await this.sessionUsageService.rollUpUsageIntoParent(
+      rollupCreatorId,
+      workspaceId,
+      childUsage.byModel,
+      { agentType: metadata.agentType, model: metadata.taskModelString }
+    );
+    if (rollup.didRollUp) {
+      // Live UI update (best-effort): only emit if the creator session is already active.
+      this.sessions.get(rollupCreatorId)?.emitChatEvent({
+        type: "session-usage-delta",
+        workspaceId: rollupCreatorId,
+        sourceWorkspaceId: workspaceId,
+        byModelDelta: childUsage.byModel,
+        timestamp: Date.now(),
+      });
+    } else if (this.config.findWorkspace(rollupCreatorId) == null) {
+      // Refused because the creator went away after the read: this usage is lost.
+      log.warn("Removed workspace's usage was not rolled up: its creator is gone", {
+        workspaceId,
+        rollupCreatorId,
+      });
+    }
+  }
+
   private async removeSingleWorkspaceUnlocked(
     workspaceId: string,
     force = false,
