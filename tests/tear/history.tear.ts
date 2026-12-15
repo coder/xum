@@ -11,9 +11,11 @@
  * safe integer above every safe one the workspace held, and none is issued twice (sequences are
  * fresh); an appended message reads back with its text and sequence until a removal reports it
  * removed, and no removed message comes back (append round trips); and every read, on either
- * backend, agrees with the full read (reads agree). Its own model adds one more: an edit
- * (truncateAfterMessage) that succeeds removes its target and every row after it, and keeps the
- * rows before it when it is the round's only removal.
+ * backend, agrees with the full read (reads agree). Its own model adds three: the provider read
+ * is the full read from the latest boundary the test appended; an edit (truncateAfterMessage)
+ * that succeeds removes its target and every row after it, and keeps the rows before it when it
+ * is the round's only removal; and a truncation (truncateHistory) removes the oldest rows up to
+ * its share and keeps the rest.
  *
  * Run it with `make test-tear`. Each planted bug (BUGS) fails the invariants it lists, the proof
  * that they can fail: `tear test tests/tear/history.tear.ts --bug-name <name>`.
@@ -76,7 +78,13 @@ const BUGS = {
   /** The last-rows read stops one row short of the end. */
   "last-read-skips-newest": ["the last rows are the full read's"],
   /** The provider read stops one row short of the end. */
-  "provider-read-drops-newest": ["the provider read is the full read's tail"],
+  "provider-read-drops-newest": ["the provider read is the full read from its latest boundary"],
+  /** The provider read starts one row after its boundary. */
+  "provider-read-drops-oldest": ["the provider read is the full read from its latest boundary"],
+  /** truncateHistory clears the whole history whatever its share. */
+  "truncation-clears-all": [
+    "a truncation removes the oldest rows up to its share and keeps the rest",
+  ],
   /** truncateAfterMessage cuts at the row before its target. */
   "edit-cuts-one-early": [
     "an edit keeps the rows before its target",
@@ -221,6 +229,17 @@ interface Workspace {
 
 const LAST = 3;
 
+/**
+ * The numbers a refusal's text names, each as a whole token, so "next sequence is 1e+300" names
+ * 1e+300 and no 1, 3 or 0. A copy of numbersIn in tests/oracles/historyLoad.oracle.ts, the rule
+ * of its DECISION_WHOLE_NUMBER (2026-12-15); the oracle file cannot be imported here, since
+ * importing it registers its Vitest tests.
+ */
+const numbersIn = (text: string): string[] =>
+  text.match(
+    /(?<![\p{L}\p{N}_.+-])-?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|Infinity|NaN)(?![\p{L}\p{N}_]|\.\p{N})/gu
+  ) ?? [];
+
 /** The SessionFiles of the planted bugs that live in the file writes (BUGS). */
 function plantedFiles(files: SessionFiles, bug: Bug | undefined): SessionFiles {
   if (bug === "floor-write-lost")
@@ -337,9 +356,21 @@ class PlantedHistoryService extends HistoryService {
     ...args: Parameters<HistoryService["getHistoryFromLatestBoundary"]>
   ): Promise<Result<MuxMessage[]>> {
     const result = await super.getHistoryFromLatestBoundary(...args);
-    return this.bug === "provider-read-drops-newest" && result.success
-      ? Ok(result.data.slice(0, -1))
-      : result;
+    if (!result.success) return result;
+    if (this.bug === "provider-read-drops-newest") return Ok(result.data.slice(0, -1));
+    if (this.bug === "provider-read-drops-oldest") return Ok(result.data.slice(1));
+    return result;
+  }
+
+  override async truncateHistory(
+    ...args: Parameters<HistoryService["truncateHistory"]>
+  ): ReturnType<HistoryService["truncateHistory"]> {
+    const [workspaceId, percentage, options] = args;
+    return super.truncateHistory(
+      workspaceId,
+      this.bug === "truncation-clears-all" ? 1 : percentage,
+      options
+    );
   }
 
   override async truncateAfterMessage(
@@ -533,6 +564,13 @@ interface State {
    * round: the edit must remove the target and every row after it, and keep the rows before it.
    */
   edits: { target: string; before: string[]; from: string[]; ok: boolean }[];
+  /**
+   * This round's truncations (truncateHistory), with the full read before the round: a share of
+   * 1/2 must remove its oldest rows, at least one, and keep the rest, the newest of three or more.
+   */
+  truncations: { before: string[]; ok: boolean }[];
+  /** The boundaries the test appended: the provider read starts at the latest one. */
+  boundaries: string[];
   /** This round's removals. */
   roundRemovals: number;
   /** The step the round started in, and the highest sequence held before it. */
@@ -563,6 +601,8 @@ export default test<Act, State, { history: typeof historyHost }>({
     roundAppended: [],
     unremoved: [],
     edits: [],
+    truncations: [],
+    boundaries: [],
     roundRemovals: 0,
     roundStep: 0,
     highestBeforeRound: -1,
@@ -600,6 +640,7 @@ export default test<Act, State, { history: typeof historyHost }>({
       w.state.roundStep = w.step;
       w.state.unremoved = [];
       w.state.edits = [];
+      w.state.truncations = [];
       w.state.roundRemovals = 0;
       w.state.justAppended = w.state.roundAppended;
       w.state.roundAppended = [];
@@ -629,6 +670,11 @@ export default test<Act, State, { history: typeof historyHost }>({
         ok: false,
       });
     }
+    if (action.op === "truncateHistory")
+      w.state.truncations.push({
+        before: full(w.snapshots.history.a).map((row) => row.id),
+        ok: false,
+      });
     if (
       action.op === "append" ||
       action.op === "append boundary" ||
@@ -670,12 +716,20 @@ export default test<Act, State, { history: typeof historyHost }>({
           (explicit !== undefined &&
             (!Number.isSafeInteger(explicit) || explicit <= w.state.highest));
         assert(justified, "no brick", `the append of ${id} was refused: ${reply.err}`);
-        if (explicit !== undefined && !exhausted)
+        if (explicit !== undefined && !exhausted) {
+          // What historyLoad's refusalOf owes: an unsafe sequence names itself, a stale one
+          // names itself and the next sequence, the one above the highest held. Any wording
+          // passes that names them as whole numbers.
+          const owed = Number.isSafeInteger(explicit)
+            ? [explicit, w.state.highest + 1]
+            : [explicit];
+          const named = numbersIn(reply.err);
           assert(
-            reply.err.includes(`historySequence ${String(explicit)}`),
+            owed.every((each) => named.includes(String(each))),
             "a refusal names its sequence",
-            reply.err
+            `${reply.err} (it owes ${owed.join(" and ")})`
           );
+        }
         return;
       }
       const sequence = (reply as { sequence?: unknown }).sequence;
@@ -697,8 +751,13 @@ export default test<Act, State, { history: typeof historyHost }>({
       w.state.issued.push(sequence);
       w.state.appendedIds[id] = sequence;
       w.state.roundAppended.push(id);
+      if (action.op === "append boundary") w.state.boundaries.push(id);
       w.state.highest = Math.max(w.state.highest, sequence);
       return;
+    }
+    if (action.op === "truncateHistory" && !("err" in reply)) {
+      const cut = w.state.truncations.find((each) => !each.ok);
+      if (cut) cut.ok = true;
     }
     if (action.op === "truncateAfterMessage" && !("err" in reply)) {
       const edit = w.state.edits.find((each) => each.target === action.id && !each.ok);
@@ -725,8 +784,12 @@ export default test<Act, State, { history: typeof historyHost }>({
     const ids = a.full.map((row) => row.id);
     expect(ids.length, "no row twice").toEqual(new Set(ids).size);
     expect(a.last, "the last rows are the full read's").toEqual(ids.slice(-LAST));
-    expect(a.provider, "the provider read is the full read's tail").toEqual(
-      ids.slice(ids.length - a.provider.length)
+    // The active epoch: the full read from its latest boundary on, all of it before the first.
+    // The old data holds no durable boundary (its r1 is a user row), so only appended ones count.
+    let epoch = 0;
+    for (const [at, id] of ids.entries()) if (w.state.boundaries.includes(id)) epoch = at;
+    expect(a.provider, "the provider read is the full read from its latest boundary").toEqual(
+      ids.slice(epoch)
     );
     const byId = new Map(a.full.map((row) => [row.id, row]));
     for (const [id, sequence] of Object.entries(w.state.appendedIds)) {
@@ -759,5 +822,21 @@ export default test<Act, State, { history: typeof historyHost }>({
           "an edit keeps the rows before its target"
         ).toEqual([]);
     }
+    // Judged only as the round's one write: another removal or an append would move the rows.
+    // The rows here weigh within a factor of two of each other, so a share of 1/2 of the tokens
+    // takes at least the oldest row and never the newest of three or more.
+    if (w.state.roundRemovals === 1 && w.state.roundAppended.length === 0)
+      for (const cut of w.state.truncations) {
+        if (!cut.ok || cut.before.length === 0) continue;
+        const kept = cut.before.filter((id) => byId.has(id));
+        const taken = cut.before.length - kept.length;
+        assert(
+          kept.every((id, at) => id === cut.before[taken + at]) &&
+            taken >= 1 &&
+            (cut.before.length < 3 || kept.length >= 1),
+          "a truncation removes the oldest rows up to its share and keeps the rest",
+          `before ${cut.before.join(",")}, kept ${kept.join(",") || "none"}`
+        );
+      }
   },
 });
