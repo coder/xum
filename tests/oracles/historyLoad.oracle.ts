@@ -4818,6 +4818,7 @@ oracleProperty({
     "src/node/services/historyService.ts#HistoryService.publishHistoryUnderWriteLock",
     "src/node/services/historyAppendProvenance.ts#replaceChatIfOwned",
     "src/node/services/historyAppendProvenance.ts#appendChatIfOwned",
+    "src/node/services/historyContextResetFence.ts#JournalContextResetFence.beforeAppend",
     "src/node/services/sessionFiles/ownedWrites.ts#ownedWrites",
   ],
   law: {
