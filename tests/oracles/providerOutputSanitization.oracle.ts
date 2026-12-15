@@ -1179,7 +1179,11 @@ const show = (value: unknown): string => {
   return text.length > 160 ? `${text.slice(0, 157)}...` : text;
 };
 
-/** The keys from the root to `index`, the innermost four of them when the path is long. */
+/**
+ * The keys from the root to `index`, the innermost four of them when the path is long. It walks up
+ * to the root, so a check calls it only for the violation it reports: called for every row, it
+ * walks DEEPEST² / 2 rows for one chain of DEEPEST levels.
+ */
 function pathOf(rows: readonly Row[], index: number): string {
   const keys: string[] = [];
   let depth = 0;
@@ -1339,23 +1343,23 @@ function checkRest(observations: readonly Observation[], expected: Expected): Ve
       continue;
     }
     const got = actual[at];
-    const where = pathOf(actual, at);
+    const where = (): string => pathOf(actual, at);
     if (got.is !== row.is)
-      return violation("sanitize", `${where} holds a ${got.is}, not a ${row.is}`, REST);
+      return violation("sanitize", `${where()} holds a ${got.is}, not a ${row.is}`, REST);
     if (
       (got.is === "record" || got.is === "array") &&
       (row.is === "record" || row.is === "array")
     ) {
       if (got.size !== row.size)
-        return violation("sanitize", `${where} has ${got.size} entries, not ${row.size}`, REST);
+        return violation("sanitize", `${where()} has ${got.size} entries, not ${row.size}`, REST);
     } else if (got.is === "cycle" && row.is === "cycle") {
       if (got.to !== mapped[row.to])
-        return violation("sanitize", `${where} points to another container`, REST);
+        return violation("sanitize", `${where()} points to another container`, REST);
     } else if (
       got.is !== "string" &&
       !sameRow({ ...got, at: 0, key: null }, { ...row, at: 0, key: null })
     ) {
-      return violation("sanitize", `${where} holds ${show(got)}, not ${show(row)}`, REST, {
+      return violation("sanitize", `${where()} holds ${show(got)}, not ${show(row)}`, REST, {
         actual: got,
         expected: row,
       });
