@@ -3,6 +3,11 @@ export interface CompactionCompletionMetadata {
   summaryMessageId: string;
   summaryHistorySequence: number;
   compactionEpoch: number;
+  /**
+   * No longer read: getMessagesForCompactionEpoch bounds the epoch by the boundary row's
+   * position. Still written because an older binary that retries a persisted harvest record
+   * bounds the epoch by it.
+   */
   previousBoundaryHistorySequence?: number;
   compactionRequestMessageId: string;
   /**

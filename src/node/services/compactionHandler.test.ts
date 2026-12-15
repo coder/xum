@@ -1211,6 +1211,42 @@ describe("CompactionHandler", () => {
         expect(result.success).toBe(true);
         expect(await boundarySequences()).toEqual([5]);
       });
+
+      it("the next compaction's epoch holds the rows after a boundary at 1e300", async () => {
+        const onCompactionComplete = mock((_metadata: CompactionCompletionMetadata) => undefined);
+        handler = new CompactionHandler({
+          workspaceId,
+          historyService,
+          sessionDir,
+          telemetryService,
+          emitter: mockEmitter,
+          onCompactionComplete,
+        });
+        await seedHistory(createMuxMessage("old-user", "user", "Previous epoch"));
+        await fsPromises.appendFile(
+          historyPath,
+          JSON.stringify({
+            ...createMuxMessage("old-summary", "assistant", "Previous summary", {
+              historySequence: 1e300,
+              compacted: "user",
+              compactionBoundary: true,
+              compactionEpoch: 1,
+            }),
+            workspaceId,
+          }) + "\n"
+        );
+        await seedHistory(
+          createMuxMessage("epoch-user", "user", "Current epoch"),
+          createCompactionRequest()
+        );
+
+        expect(await handler.handleCompletion(createStreamEndEvent("Summary"))).toBe(true);
+        const metadata = onCompactionComplete.mock.calls[0]?.[0];
+        assert(metadata !== undefined, "compaction must report its completion");
+        const epoch = await historyService.getMessagesForCompactionEpoch(workspaceId, metadata);
+        if (!epoch.success) throw new Error(epoch.error);
+        expect(epoch.data.messages.map((message) => message.id)).toEqual(["epoch-user"]);
+      });
     });
 
     it("should derive next compaction epoch from legacy compacted summaries", async () => {
