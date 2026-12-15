@@ -500,6 +500,16 @@ export interface WorkspaceTurnSnapshot extends WorkspaceTurnTaskHandleRecord {
   lateAfter?: string;
 }
 
+/** interruptWorkspaceTurn's answer. */
+export interface WorkspaceTurnInterruptResult {
+  workspaceId: string;
+  /**
+   * Set only when this call ended the turn. ownerWaited: the owner itself awaited the turn, so it
+   * heard the interrupt there.
+   */
+  stopped?: { ownerWaited: boolean };
+}
+
 /** A candidate's place in its best-of group: the row field `bestOf`. */
 export interface WorkspaceTurnGroupSlot {
   groupId: string;
@@ -4354,7 +4364,7 @@ export class WorkspaceTurnManager {
        */
       suppressDisposableCleanup?: boolean;
     }
-  ): Promise<Result<{ workspaceId: string }, string>> {
+  ): Promise<Result<WorkspaceTurnInterruptResult, string>> {
     let workspaceId: string | undefined;
     let shouldClearQueuedPrompt = false;
     let shouldStopStream = false;
@@ -4441,12 +4451,15 @@ export class WorkspaceTurnManager {
         ) {
           this.activeWorkspaceTurnHandleByWorkspaceId.delete(record.workspaceId);
         }
-        this.settleWorkspaceTurnWaiters(record.handleId, {
+        const waitingWorkspaceIds = this.settleWorkspaceTurnWaiters(record.handleId, {
           status: "error",
           error: new Error("Workspace turn interrupted"),
         });
         this.taskHost.markTaskForegroundRelevant(record.handleId);
-        return Ok({ workspaceId: record.workspaceId });
+        return Ok({
+          workspaceId: record.workspaceId,
+          stopped: { ownerWaited: waitingWorkspaceIds.has(record.ownerWorkspaceId) },
+        });
       });
 
       if (!result.success) {
@@ -4557,8 +4570,32 @@ export class WorkspaceTurnManager {
           handleId: turn.handleId,
           error: interrupted.error,
         });
+        continue;
       }
+      await this.wakeOwnerOfArchivedTurn(creatorId, turn.handleId, interrupted.data.stopped);
     }
+  }
+
+  /**
+   * An archive ends a turn its owner did not stop, so the owner hears it as it hears any
+   * settlement (settleWorkspaceTurn): a background turn wakes it once, and a turn the owner
+   * awaited wakes nobody. A streaming turn whose stream the archive stops first settles through
+   * settleWorkspaceTurn itself; then this interrupt stopped nothing and adds no wake.
+   */
+  private async wakeOwnerOfArchivedTurn(
+    ownerWorkspaceId: string,
+    handleId: string,
+    stopped: WorkspaceTurnInterruptResult["stopped"]
+  ): Promise<void> {
+    if (stopped == null) return;
+    if (stopped.ownerWaited) {
+      this.taskHost.scheduleTerminalAttentionDrain(ownerWorkspaceId);
+      return;
+    }
+    const record = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
+    if (record?.attentionPolicy !== "notify_on_terminal") return;
+    // Enqueues the wake once: it marks the record notified (terminalAttentionNotifiedAt).
+    await this.markWorkspaceTurnBackgroundWorkNotifyOnTerminal(handleId, ownerWorkspaceId);
   }
 
   /**

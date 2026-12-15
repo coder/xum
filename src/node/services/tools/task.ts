@@ -874,12 +874,48 @@ async function waitForWorkspaceTurnCandidate(
       return { kind: "timed_out" };
     }
     // An interrupted or failed candidate is settled: the group can still return.
-    const record = await manager.getWorkspaceTurnRecord(workspaceId, turn.taskId);
-    if (record != null && !isActiveWorkspaceTurnTaskStatus(record.status)) {
+    if (await settledWithoutAnswer(manager, workspaceId, turn.taskId)) {
       return { kind: "task_interrupted" };
     }
     return { kind: "error", error };
   }
+}
+
+/** Whether a candidate whose wait failed has settled (interrupted, e.g. archived, or failed). */
+async function settledWithoutAnswer(
+  manager: WorkspaceTurnManagerOf,
+  workspaceId: string,
+  taskId: string
+): Promise<boolean> {
+  const record = await manager.getWorkspaceTurnRecord(workspaceId, taskId);
+  return record != null && !isActiveWorkspaceTurnTaskStatus(record.status);
+}
+
+/**
+ * A settled group's one result: every candidate's report, and each candidate without one named
+ * interrupted. Every member of `outcomes` is "completed" or "task_interrupted".
+ */
+function buildSettledWorkspaceTurnGroupResult(
+  tasks: readonly SpawnedTaskInfo[],
+  outcomes: readonly ForegroundWaitOutcome[],
+  paged: boolean
+): unknown {
+  const reports = outcomes.flatMap((outcome) =>
+    outcome.kind === "completed" ? [outcome.report] : []
+  );
+  if (reports.length === tasks.length) {
+    return parseToolResult(
+      TaskToolResultSchema,
+      buildCompletedTaskResult({ reports, paged }),
+      "task"
+    );
+  }
+  const settled = tasks.map((task, index) => ({
+    ...task,
+    status:
+      outcomes[index].kind === "completed" ? ("completed" as const) : ("interrupted" as const),
+  }));
+  return buildGroupedPendingResult(settled, buildInterruptedTaskNote(tasks.length), reports);
 }
 
 /**
@@ -940,7 +976,24 @@ async function waitForBridgedWorkspaceTurnGroup(params: {
     await interruptAll();
     throw params.failures[0];
   }
-  const outcome = await raceWithAbortAndTimeout(Promise.all(waits), {
+  // A candidate that settled without an answer (an archive interrupted it, or it failed) leaves
+  // the others running: the group returns once every candidate settled, naming it interrupted, as
+  // the foreground group does. Only a wait that fails on a running candidate ends the call.
+  const outcomes = created.map((turn, index) =>
+    waits[index].then(
+      (report): ForegroundWaitOutcome => ({
+        kind: "completed",
+        report: workspaceTurnReportOf(turn, report),
+      }),
+      async (error: unknown): Promise<ForegroundWaitOutcome> => {
+        if (await settledWithoutAnswer(manager, workspaceId, turn.taskId)) {
+          return { kind: "task_interrupted" };
+        }
+        throw error;
+      }
+    )
+  );
+  const outcome = await raceWithAbortAndTimeout(Promise.all(outcomes), {
     signal: params.abortSignal,
   }).catch(async (error: unknown) => {
     await interruptAll();
@@ -951,13 +1004,10 @@ async function waitForBridgedWorkspaceTurnGroup(params: {
     throw new Error(BRIDGED_CALL_ENDED);
   }
   await consumeWakes();
-  return parseToolResult(
-    TaskToolResultSchema,
-    buildCompletedTaskResult({
-      reports: outcome.value.map((report, index) => workspaceTurnReportOf(created[index], report)),
-      paged: false,
-    }),
-    "task"
+  return buildSettledWorkspaceTurnGroupResult(
+    created.map(workspaceTurnTaskOf),
+    outcome.value,
+    false
   );
 }
 
@@ -1065,22 +1115,11 @@ async function waitForWorkspaceTurnGroup(
       outcome.kind === "error"
   );
   if (failure) throw failure.error;
-  const reports = outcomes.flatMap((outcome) =>
-    outcome.kind === "completed" ? [outcome.report] : []
-  );
-  if (reports.length === created.length) {
-    return parseToolResult(TaskToolResultSchema, buildCompletedTaskResult({ reports }), "task");
-  }
   if (
     outcomes.every((outcome) => outcome.kind === "completed" || outcome.kind === "task_interrupted")
   ) {
     // Every candidate settled: the group returns now, its interrupted candidates named so.
-    const settled = tasks.map((task, index) => ({
-      ...task,
-      status:
-        outcomes[index].kind === "completed" ? ("completed" as const) : ("interrupted" as const),
-    }));
-    return buildGroupedPendingResult(settled, buildInterruptedTaskNote(tasks.length), reports);
+    return buildSettledWorkspaceTurnGroupResult(tasks, outcomes, true);
   }
   return await continueWorkspaceTurnGroupInBackground(params, created, tasks, outcomes);
 }
