@@ -100,11 +100,19 @@ const BUGS = {
   "truncation-share-as-percent": [
     "a truncation removes the oldest rows up to its share and keeps the rest",
   ],
+  /** appendToHistory stores each appended row with a 400-character part nobody wrote. */
+  "append-stores-padding": ["an append reads back"],
   /**
-   * appendToHistory stores each appended row with a 400-character second part: a heavier row
-   * form, as a new field would be, that outgrows WEIGHT_RATIO.
+   * appendToHistory stores a row's later parts swapped. The first part and every weight stay as
+   * written, so only a read-back of the whole row sees it.
    */
-  "append-stores-padding": ["a truncation's rows keep WEIGHT_RATIO"],
+  "append-swaps-later-parts": ["an append reads back"],
+  /**
+   * Not a service bug: the test itself writes boundaries with LATER_PARTS too, the heavier row
+   * form WEIGHT_RATIO's check exists to report. Every stored field reads back as written, so a
+   * heavier row the service stores by mistake fails "an append reads back" first.
+   */
+  "boundaries-with-later-parts": ["a truncation's rows keep WEIGHT_RATIO"],
   /** truncateAfterMessage cuts at the row before its target. */
   "edit-cuts-one-early": [
     "an edit keeps the rows before its target",
@@ -220,13 +228,8 @@ type Act =
   | { op: "truncateHistory"; on: Backend; percentage: number }
   | { op: "read"; on: Backend };
 
-/** A row as a read returns it: enough to tell rows apart and check a round trip. */
-interface Row {
-  id: string;
-  sequence: unknown;
-  text: string;
-  workspaceId: unknown;
-}
+/** A row as a read returns it: the whole stored message, so a round trip compares every field. */
+type Row = MuxMessage & { workspaceId?: unknown };
 interface Reads {
   full: Row[];
   /** Each full row's tokens, as truncateHistory counts them: what WEIGHT_RATIO bounds. */
@@ -255,8 +258,9 @@ const LAST = 3;
 const TRUNCATION_SHARE = 0.5;
 /**
  * The weight ratio truncationBounds assumes. Under the pinned approximate tokenizer the rows this
- * test writes weigh 26 to 52 tokens, and the widest ratio within one history is 49 / 26 ≈ 1.885:
- * old data's `missing` r1 (no sequence) beside a boundary with a two-digit id and sequence.
+ * test writes weigh 26 to 52 tokens (a plain append, with its later parts, 45 to 49), and the
+ * widest ratio within one history is 49 / 26 ≈ 1.885: old data's `missing` r1 (no sequence)
+ * beside a boundary with a two-digit id and sequence.
  * The check asserts it at every truncation it judges ("a truncation's rows keep WEIGHT_RATIO").
  * A heavier row form or a longer id that breaks it fails that check, and replays from its token:
  * the signal to widen WEIGHT_RATIO on purpose, since the bounds no longer hold.
@@ -393,6 +397,10 @@ class PlantedHistoryService extends HistoryService {
   override async appendToHistory(workspaceId: string, message: MuxMessage): Promise<Result<void>> {
     if (this.bug === "append-stores-padding")
       message.parts = [...message.parts, { type: "text", text: "x".repeat(400) }];
+    if (this.bug === "append-swaps-later-parts" && message.parts.length > 2) {
+      const [first, second, third, ...rest] = message.parts;
+      message.parts = [first, third, second, ...rest];
+    }
     const stamped =
       this.bug === "append-stamps-a-copy"
         ? { ...message, metadata: { ...message.metadata } }
@@ -508,16 +516,6 @@ function start(workspace: Workspace, on: Backend): HistoryService {
 
 const scrub = (text: string, root: string) => text.split(root).join("<root>");
 
-const rowOf = (message: MuxMessage): Row => {
-  const part = message.parts[0];
-  return {
-    id: message.id,
-    sequence: message.metadata?.historySequence ?? null,
-    text: part?.type === "text" ? part.text : "",
-    workspaceId: (message as MuxMessage & { workspaceId?: unknown }).workspaceId ?? null,
-  };
-};
-
 async function readAll(service: HistoryService): Promise<Reads | { err: string }> {
   const messages: MuxMessage[] = [];
   const iterated = await service.iterateFullHistory(WS, "forward", (batch) => {
@@ -534,7 +532,8 @@ async function readAll(service: HistoryService): Promise<Reads | { err: string }
   const last = await service.getLastMessages(WS, LAST);
   if (!last.success) return { err: `last read: ${last.error}` };
   return {
-    full: messages.map(rowOf),
+    // A copy: the snapshot must not change if the service later touches what it returned.
+    full: structuredClone(messages),
     tokens,
     provider: provider.data.map((message) => message.id),
     last: last.data.map((message) => message.id),
@@ -557,12 +556,30 @@ async function writeOldData(workspace: Workspace, files: Files): Promise<void> {
     );
 }
 
-const message = (id: string, metadata?: Record<string, unknown>): MuxMessage => ({
-  id,
-  role: metadata?.compactionBoundary === true ? "assistant" : "user",
-  parts: [{ type: "text", text: `text ${id}` }],
-  ...(metadata ? { metadata } : {}),
-});
+/**
+ * The parts after the first of a plain append, so the read-back check sees past the first part.
+ * A boundary keeps one part, as a compaction summary does: three would make it outweigh old
+ * data's lightest row more than WEIGHT_RATIO times.
+ */
+const LATER_PARTS = ["more", "last"];
+
+const message = (id: string, metadata?: Record<string, unknown>, bug?: string): MuxMessage => {
+  const boundary = metadata?.compactionBoundary === true;
+  const later = boundary && bug !== "boundaries-with-later-parts" ? [] : LATER_PARTS;
+  return {
+    id,
+    role: boundary ? "assistant" : "user",
+    parts: [`text ${id}`, ...later].map((text) => ({ type: "text" as const, text })),
+    ...(metadata ? { metadata } : {}),
+  };
+};
+
+type Append = Extract<Act, { op: "append" | "append boundary" | "append with sequence" }>;
+/** The message an append writes; the test keeps its own copy to check the read-back. */
+const appendedMessage = (action: Append, id: string, bug: string | undefined): MuxMessage =>
+  action.op === "append with sequence"
+    ? message(id, { historySequence: action.sequence })
+    : message(id, action.op === "append boundary" ? boundaryMetadata(2) : undefined, bug);
 
 const outcome = <T>(
   result: { success: true; data: T } | { success: false; error: string },
@@ -582,11 +599,7 @@ async function perform(workspace: Workspace, action: Act): Promise<Reply> {
     case "append":
     case "append boundary":
     case "append with sequence": {
-      const id = action.id ?? "missing-id";
-      const sent =
-        action.op === "append with sequence"
-          ? message(id, { historySequence: action.sequence })
-          : message(id, action.op === "append boundary" ? boundaryMetadata(2) : undefined);
+      const sent = appendedMessage(action, action.id ?? "missing-id", workspace.bug);
       return outcome(await service.appendToHistory(WS, sent), root, () => ({
         ok: true,
         sequence: sent.metadata?.historySequence ?? null,
@@ -660,8 +673,8 @@ interface State {
   highest: number;
   /** Every sequence an append took, in reply order. */
   issued: number[];
-  /** The appended messages, by id: the sequence each took. */
-  appendedIds: Record<string, number>;
+  /** The appended messages, by id: what the test wrote, and the sequence it took. */
+  written: Record<string, { message: MuxMessage; sequence: number }>;
   removedIds: string[];
   removedSequences: number[];
   /** Ids a full read returned, and those of them a later full read did not. */
@@ -706,7 +719,7 @@ export default test<Act, State, { history: typeof historyHost }>({
     appended: 0,
     highest: -1,
     issued: [],
-    appendedIds: {},
+    written: {},
     removedIds: [],
     removedSequences: [],
     seen: [],
@@ -866,7 +879,7 @@ export default test<Act, State, { history: typeof historyHost }>({
         `${id} took ${sequence}, which an earlier append took`
       );
       w.state.issued.push(sequence);
-      w.state.appendedIds[id] = sequence;
+      w.state.written[id] = { message: appendedMessage(action, id, w.bug), sequence };
       w.state.roundAppended.push(id);
       if (action.op === "append boundary") w.state.boundaries.push(id);
       w.state.highest = Math.max(w.state.highest, sequence);
@@ -909,7 +922,7 @@ export default test<Act, State, { history: typeof historyHost }>({
       ids.slice(epoch)
     );
     const byId = new Map(a.full.map((row) => [row.id, row]));
-    for (const [id, sequence] of Object.entries(w.state.appendedIds)) {
+    for (const [id, { message: wrote, sequence }] of Object.entries(w.state.written)) {
       const removed =
         w.state.removedIds.includes(id) || w.state.removedSequences.includes(sequence);
       const row = byId.get(id);
@@ -917,10 +930,12 @@ export default test<Act, State, { history: typeof historyHost }>({
         assert(row === undefined, "a removed row stays removed", `${id} still reads back`);
         continue;
       }
-      expect(row, "an append reads back").toEqual({
-        id,
-        sequence,
-        text: `text ${id}`,
+      // The service adds two fields, as _appendToHistoryUnlocked documents: metadata's
+      // historySequence (a message without one takes the next) and workspaceId (the row's
+      // workspace context). Every other field reads back as the test wrote it.
+      expect<unknown>(row, "an append reads back").toEqual({
+        ...wrote,
+        metadata: { ...wrote.metadata, historySequence: sequence },
         workspaceId: WS,
       });
     }
