@@ -2215,8 +2215,10 @@ oracleProperty({
   work: { ratio: 1 },
   histories: {
     arbitrary: editHistory,
-    runs: 100,
-    fixedSeeds: [1],
+    // The gap check's spin cut scales with the file's heaviest test, and a cut past the heap shows a
+    // spinning copy as a setup error: tests of 50 histories, as many fixed histories in all.
+    runs: 50,
+    fixedSeeds: [1, 2],
     states: [
       "edit below a quoted empty key",
       "credential copied",
@@ -3804,8 +3806,10 @@ oracleProperty({
   work: { ratio: 1 },
   histories: {
     arbitrary: escapingHistory,
-    runs: 100,
-    fixedSeeds: [1],
+    // The gap check's spin cut scales with the file's heaviest test, and a cut past the heap shows a
+    // spinning copy as a setup error: tests of 50 histories, as many fixed histories in all.
+    runs: 50,
+    fixedSeeds: [1, 2],
     states: [...ESCAPINGS, UNDER_ITS_KEY, CAP_TEXT],
     constructed: [
       ...ESCAPINGS.flatMap((escaping, index) =>
@@ -4017,8 +4021,10 @@ oracleProperty({
   work: { ratio: 1 },
   histories: {
     arbitrary: staysHistory,
-    runs: 100,
-    fixedSeeds: [1],
+    // The gap check's spin cut scales with the file's heaviest test, and a cut past the heap shows a
+    // spinning copy as a setup error: tests of 50 histories, as many fixed histories in all.
+    runs: 50,
+    fixedSeeds: [1, 2],
     states: [...ESCAPINGS, GLUED_HEADER_ABOVE],
     constructed: ESCAPINGS.map((escaping, index) => ({
       name: `${GLUED_HEADER_OVER_A_COOKIE}, ${escaping}`,
@@ -4191,10 +4197,10 @@ oracleProperty({
   histories: {
     arbitrary: escapedEditHistory,
     // Each history reads both files raw and escaped with both guards, so a test of 100 histories
-    // made the most work of the file, which the gap check's spin cut scales with: tests of 50, as
-    // many histories in all (three fixed seeds and the random one).
-    runs: 50,
-    fixedSeeds: [1, 2, 3],
+    // made the most work of the file, which the gap check's spin cut scales with: tests of 40, and
+    // more fixed histories in all (four fixed seeds and the random one).
+    runs: 40,
+    fixedSeeds: [1, 2, 3, 4],
     states: [...ESCAPINGS, CREDENTIAL_ADDED],
     // Only the decoded reading takes the value under its key out of the escaped file.
     constructed: ESCAPINGS.map((escaping, index) => ({

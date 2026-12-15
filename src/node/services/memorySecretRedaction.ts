@@ -1722,6 +1722,8 @@ function breaksToRead(text: string, strings: readonly Span[]): Span[] {
     while (string < strings.length && strings[string].at + strings[string].removed <= found.index) {
       string++;
     }
+    // A span starts at its string's opening `"`, and no break starts with a quote, so `at` never
+    // equals the break's index: no note tells `<=` from `<` here, and the gap check lists it.
     const inString = string < strings.length && strings[string].at <= found.index;
     if (found[0].length === 1 || !inString)
       breaks.push({ at: found.index, removed: found[0].length });
