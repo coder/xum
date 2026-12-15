@@ -259,8 +259,6 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
       this.failStart(getErrorMessage(error));
       return null;
     }
-    // A worker that stays idle never keeps the process running; a check's own timer does.
-    worker.unref();
     const life: WorkerLife = {
       worker,
       ready: false,
@@ -276,6 +274,10 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
     worker.on("exit", (code: number) =>
       this.onWorkerGone(life, `it exited with code ${code} before it was ready`)
     );
+    // A worker that stays idle never keeps the process running; a check's own timer and the
+    // start timer do. After the listeners: under Node, a `message` listener refs the worker's
+    // port again.
+    worker.unref();
     this.life = life;
     return life;
   }

@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Worker } from "node:worker_threads";
+import { build } from "esbuild";
 
 import { JSON_SCHEMA_CHECK_MAX_ERRORS } from "@/common/constants/jsonSchema";
 import {
@@ -11,6 +14,7 @@ import {
 import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
 import { log } from "@/node/services/log";
 import { DisposableTempDir } from "@/node/services/tempDir";
+import { DisposableProcess } from "@/node/utils/disposableExec";
 import {
   BoundedJsonSchemaChecker,
   checkStoppedError,
@@ -359,3 +363,54 @@ describe("BoundedJsonSchemaChecker", () => {
 function assert(condition: boolean): asserts condition {
   if (!condition) throw new Error("test precondition failed");
 }
+
+// The desktop and server backends run on Node, which keeps a process running while a worker's
+// message port is referenced (Bun does not): a process that ran a check and has nothing left to
+// do must still exit on its own, as `xum` CLI commands and scripts rely on.
+describe("BoundedJsonSchemaChecker under Node", () => {
+  // Long enough for Node to start, bundle-load and answer one check on a loaded machine.
+  const NODE_EXIT_LIMIT_MS = 10_000;
+
+  test("a process whose checks are done exits on its own", async () => {
+    using tmp = new DisposableTempDir("json-schema-check-node");
+    await fs.symlink(path.resolve("node_modules"), path.join(tmp.path, "node_modules"), "junction");
+    const bundle = (entry: string, outfile: string) =>
+      build({
+        entryPoints: [path.resolve("src/node/services/jsonSchemaCheck", entry)],
+        bundle: true,
+        platform: "node",
+        target: "node20",
+        format: "cjs",
+        packages: "external",
+        outfile: path.join(tmp.path, outfile),
+        logLevel: "silent",
+      });
+    await bundle("jsonSchemaCheck.nodeFixture.ts", "fixture.cjs");
+    await bundle("jsonSchemaCheckWorker.ts", "worker.cjs");
+
+    using child = new DisposableProcess(
+      spawn("node", [path.join(tmp.path, "fixture.cjs"), path.join(tmp.path, "worker.cjs")], {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      })
+    );
+    let stdout = "";
+    let stderr = "";
+    child.underlying.stdout?.on("data", (data) => (stdout += String(data)));
+    child.underlying.stderr?.on("data", (data) => (stderr += String(data)));
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const ended = await Promise.race([
+      once(child.underlying, "exit").then(([code]) => ({ exitCode: code as number | null })),
+      new Promise<"still running">((resolve) => {
+        deadline = setTimeout(() => resolve("still running"), NODE_EXIT_LIMIT_MS);
+      }),
+    ]);
+    clearTimeout(deadline);
+
+    expect({ ended, stdout, stderr }).toEqual({
+      ended: { exitCode: 0 },
+      stdout: `${JSON.stringify({ success: true })}\n`,
+      stderr: "",
+    });
+  }, 30_000);
+});
