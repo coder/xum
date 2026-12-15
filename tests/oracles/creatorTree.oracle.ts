@@ -340,6 +340,8 @@ interface Snapshot {
 }
 interface RemovalStep {
   removed: string;
+  /** The rows removal reports as moved, so the sidebar can show them under their new creator. */
+  moved: string[];
   /** After the rollup into the creator, before the config write. */
   rolledUp: Snapshot;
   /** After the config write and the session directory's deletion. */
@@ -373,8 +375,11 @@ function expectedRemovals(plan: Plan): RemovalStep[] {
     const rolledUp = snapshot(creator != null ? removed : undefined);
     claims.delete(removed);
     ledgers.delete(removed);
-    for (const [id, claim] of claims) if (claim === removed) claims.set(id, creator);
-    return { removed, rolledUp, removedFromConfig: snapshot() };
+    const claimers = [...claims].filter(([, claim]) => claim === removed).map(([id]) => id);
+    for (const id of claimers) claims.set(id, creator);
+    // With no creator left, the rows stay where they read: at top level, so none moved.
+    const moved = creator != null ? claimers.sort() : [];
+    return { removed, moved, rolledUp, removedFromConfig: snapshot() };
   });
 }
 
@@ -516,13 +521,15 @@ async function driveRemovals(root: Root, plan: Plan, observe: (c: string, v: unk
     observe(`removal ${step}: rolled up`, rolledUp);
     if (threw(rolledUp)) return;
     living = living.filter((id) => id !== removed);
+    let moved: unknown;
     const removedFromConfig = await settle(async () => {
-      await root.config.removeWorkspace(removed);
+      moved = await root.config.removeWorkspace(removed);
       await fs.rm(path.join(root.config.sessionsDir, removed), { recursive: true, force: true });
       return snapshotOf(root, living);
     });
     observe(`removal ${step}: removed from config`, removedFromConfig);
     if (threw(removedFromConfig)) return;
+    observe(`removal ${step}: moved`, Array.isArray(moved) ? [...moved].sort() : moved);
   }
 }
 
@@ -630,6 +637,13 @@ function checkRemovals(observations: readonly Observation[], expected: RemovalSt
         observed(observations, `removal ${step}: removed from config`),
         owed.removedFromConfig,
         `removing ${owed.removed}: afterwards, a ledger or projection does not hold each usage once, at its nearest living creator`
+      ) ??
+      differs(
+        `removal ${step}: moved`,
+        REACHES,
+        observed(observations, `removal ${step}: moved`),
+        owed.moved,
+        `removing ${owed.removed}: removal reports other rows as moved than the ones that named it`
       );
     if (verdict) return verdict;
   }
@@ -662,6 +676,7 @@ const REMOVAL_STATES = {
   refused: "a removal the sub-agent rule refuses",
   cycleBroken: "a removal that gives a former cycle member a creator",
   keptGone: "a row with a parent keeps its removed creator",
+  besideOther: "a creator removed beside a row that names another creator",
 } as const;
 
 const isCreatorString = (row: PlanRow) =>
@@ -754,6 +769,9 @@ function removalStates(plan: Plan): string[] {
     if (creator == null && claimers.some((id) => rowById.get(id)?.parentWorkspaceId != null)) {
       holds.add(REMOVAL_STATES.keptGone);
     }
+    const namesAnother = ([id, claim]: [string, string | undefined]) =>
+      id !== removed && claim != null && claim !== removed && claims.has(claim);
+    if (creator != null && [...claims].some(namesAnother)) holds.add(REMOVAL_STATES.besideOther);
     if (creator != null) ledgers.set(creator, (ledgers.get(creator) ?? 0) + ledger);
     claims.delete(removed);
     ledgers.delete(removed);
@@ -888,6 +906,17 @@ const REMOVAL_CONSTRUCTED = [
     enters: [REMOVAL_STATES.cycleBroken],
     build: (base: History): History =>
       withRemovals(base, [row("created", 2), row("created", 0), row("created", 1)], [0, 1]),
+  },
+  {
+    // Row 4 names row 3, a creator in another tree: removing row 1 must leave both in place.
+    name: "a middle creator removed beside another tree",
+    enters: [REMOVAL_STATES.movedUp, REMOVAL_STATES.besideOther],
+    build: (base: History): History =>
+      withRemovals(
+        base,
+        [row("user"), row("created", 0), row("created", 1), row("user"), row("created", 3)],
+        [1]
+      ),
   },
   {
     name: "a row with a parent outlives its creator",
@@ -1035,7 +1064,7 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every removal order, each workspace's usage reaches its nearest living creator exactly once: removing a workspace moves its ledger (its own usage and every removal it received) into its creator in the tree, its nearest creator still there, or nowhere when it has none, and every row that named it then nests under that creator; between the rollup and the config write, every projection counts the removed workspace's usage once, through that creator.",
+      "For every removal order, each workspace's usage reaches its nearest living creator exactly once: removing a workspace moves its ledger (its own usage and every removal it received) into its creator in the tree, its nearest creator still there, or nowhere when it has none, and every row that named it then nests under that creator, which removal reports as moved; between the rollup and the config write, every projection counts the removed workspace's usage once, through that creator.",
     authority: `${DECISION}. ${TREE_RULES}. Removal folds usage into the creator once per child (sessionUsageService.ts rollUpUsageIntoParent's rolledUpFrom ledger); removal refuses a workspace with sub-agents (workspaceService.ts DESCENDANT_WORKSPACE_REMOVE_ERROR).`,
     limits:
       "Removals that the sub-agent rule refuses are skipped, not driven. The steps run in removal's order without WorkspaceService.remove; timing rollup is not observed. One project key, no repeated id.",
@@ -1095,6 +1124,13 @@ oracleProperty({
             },
           };
         }),
+    },
+    {
+      name: "a removal that reports a row of another tree as moved",
+      law: REACHES,
+      history: { constructed: "a middle creator removed beside another tree" },
+      corrupt: (trace) =>
+        replaced(trace, "removal 0: moved", (value) => [...(value as string[]), idOf(4)].sort()),
     },
     {
       name: "a removal whose config write throws",

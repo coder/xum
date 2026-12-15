@@ -3,6 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { Config } from "@/node/config";
+import { getTaskDepthFromConfig } from "@/node/services/taskUtils";
 
 const PROJECT = "/home/user/project";
 
@@ -220,13 +221,15 @@ describe("removing a creator", () => {
     });
   });
 
-  it("leaves the workspaces a top-level creator made at top level", async () => {
+  it("leaves the workspaces a top-level creator made at top level, and moves none", async () => {
     const config = await configWith([
       row("root000001"),
       row("created001", { creatorWorkspaceId: "root000001" }),
     ]);
 
-    expect(await config.removeWorkspace("root000001")).toEqual(["created001"]);
-    expect(creatorsOf(config)).toEqual({ created001: undefined });
+    // With no creator left there is nowhere to move them: the link names a workspace that no
+    // longer exists, which every reader of the tree reads as top level.
+    expect(await config.removeWorkspace("root000001")).toEqual([]);
+    expect(getTaskDepthFromConfig(config.loadConfigOrDefault(), "created001")).toBe(0);
   });
 });
