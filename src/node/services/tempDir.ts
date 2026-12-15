@@ -11,10 +11,13 @@ export class DisposableTempDir implements Disposable {
   public readonly path: string;
 
   constructor(prefix = "xum-temp") {
-    // Create unique temp directory
-    const id = Math.random().toString(16).substring(2, 10);
-    this.path = path.join(os.tmpdir(), `${prefix}-${id}`);
-    fs.mkdirSync(this.path, { recursive: true, mode: 0o700 });
+    // mkdtemp (mode 0o700), never a name from Math.random(): a seeded Math.random (the oracle
+    // gap check seeds it per test) repeats the name, and a recursive mkdir would share the path.
+    // The temp folder itself is made first, as the recursive mkdir did: xum run, xum workflow and
+    // the IPC bash call make their roots here, and a TMPDIR may name a folder not made yet.
+    const tmp = os.tmpdir();
+    fs.mkdirSync(tmp, { recursive: true });
+    this.path = fs.mkdtempSync(path.join(tmp, `${prefix}-`));
   }
 
   [Symbol.dispose](): void {
