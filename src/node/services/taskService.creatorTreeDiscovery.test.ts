@@ -1,5 +1,8 @@
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import type { ToolExecutionOptions } from "ai";
+import { createTaskListTool } from "@/node/services/tools/task_list";
+import { createTestToolConfig } from "@/node/services/tools/testHelpers";
 import {
   createTestConfig,
   createWorkspaceServiceMocks,
@@ -240,6 +243,57 @@ describe("TaskService discovery in the creator tree", () => {
       await taskService.sendAgentTreeMessage("creator", "made-archived", "archived")
     ).toMatchObject({ success: false });
     expect(await taskService.sendAgentTreeMessage("creator", "made-stale", "stale")).toMatchObject({
+      success: false,
+    });
+  });
+
+  test("task_list hides a queued sub-agent below a created workspace, which its creator's sends meet as a peer", async () => {
+    const config = await createTestConfig(rootDir);
+    const projectPath = path.join(rootDir, "repo");
+    const local = { runtimeConfig: { type: "local" as const } };
+    const queuedChildOf = (parent: string) => ({
+      ...local,
+      parentWorkspaceId: parent,
+      creatorWorkspaceId: parent,
+      taskStatus: "queued" as const,
+    });
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        projectWorkspace(projectPath, "creator", "creator", local),
+        projectWorkspace(projectPath, "created", "created", {
+          ...local,
+          creatorWorkspaceId: "creator",
+        }),
+        projectWorkspace(projectPath, "made-queued", "made-queued", queuedChildOf("created")),
+        projectWorkspace(projectPath, "own-queued", "own-queued", queuedChildOf("creator")),
+      ],
+      testTaskSettings()
+    );
+    const { workspaceService } = createWorkspaceServiceMocks();
+    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    const tool = createTaskListTool({
+      ...createTestToolConfig(rootDir, { workspaceId: "creator" }),
+      taskService,
+    });
+    const options: ToolExecutionOptions<unknown> = {
+      toolCallId: "call",
+      messages: [],
+      context: undefined,
+    };
+
+    const listed = (await tool.execute!({ scope: "tree" }, options)) as {
+      tasks: Array<{ taskId: string; status: string }>;
+    };
+
+    // Its own queued sub-agent takes guidance (the lifecycle path amends a queued brief).
+    expect(listed.tasks.map(({ taskId, status }) => ({ taskId, status }))).toEqual([
+      { taskId: "creator", status: "workspace" },
+      { taskId: "created", status: "workspace" },
+      { taskId: "own-queued", status: "queued" },
+    ]);
+    expect(await taskService.sendAgentTreeMessage("creator", "made-queued", "hi")).toMatchObject({
       success: false,
     });
   });
