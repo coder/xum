@@ -871,6 +871,38 @@ describe("each settled turn reaches its creator once, whatever the order", () =>
     for (const record of [archived, sibling]) expect(s.wakes()[0]).toContain(record.handleId);
   });
 
+  // The archive writes an explicit Stop (which owes no wake) and only then the archived
+  // candidate's wake. A drain in between must hold the group, so its one wake names both.
+  test("a drain between an archive's stop and its wake holds the group", async () => {
+    const s = await setUp();
+    await s.runTask({ ...BEST_OF_3, n: 2, run_in_background: true });
+    const [archived, sibling] = await s.candidates();
+    await s.finish(sibling, "the kept answer");
+    const notify = s.manager.markWorkspaceTurnBackgroundWorkNotifyOnTerminal.bind(s.manager);
+    const waking = gate();
+    spyOn(s.manager, "markWorkspaceTurnBackgroundWorkNotifyOnTerminal").mockImplementation(
+      async (taskId, ownerWorkspaceId) => {
+        await waking.pass();
+        await notify(taskId, ownerWorkspaceId);
+      }
+    );
+
+    const archiving = s.workspaceService.archive(archived.workspaceId);
+    await waking.reached;
+    expect((await s.manager.getWorkspaceTurnRecord(s.creator, archived.handleId))?.status).toBe(
+      "interrupted"
+    );
+    s.taskService.scheduleTerminalAttentionDrain(s.creator);
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+
+    waking.open();
+    expect(await archiving).toEqual(Ok({ kind: "archived" }));
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toHaveLength(1);
+    for (const record of [archived, sibling]) expect(s.wakes()[0]).toContain(record.handleId);
+  });
+
   // A snapshot of a held group shows a finished candidate as running: it returned no result for
   // it, so it leaves that candidate's wake to the group's wake.
   test("a task_await snapshot of a held group leaves the finished candidate's wake to the group", async () => {
