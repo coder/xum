@@ -1004,9 +1004,9 @@ describe("AIService status page turn-end nudge", () => {
       const nudge = (id: string) =>
         harness.service.statusPageTurnEndNudge(metadata.id, { messageId: id, parts: [] });
 
-      expect(await nudge("another-turn")).toBe("armed");
+      expect(await nudge("another-turn")).toBeNull();
       expect(await nudge(messageId)).toBe(row.nudge);
-      expect(await nudge(messageId)).toBe("armed");
+      expect(await nudge(messageId)).toBeNull();
     } finally {
       await testHistory.cleanup();
     }
@@ -1114,9 +1114,9 @@ describe("AIService layout turn-end nudge", () => {
     const { testHistory, audit, nudge } = await setup();
     try {
       audit.mockResolvedValueOnce(false);
-      expect(await nudge()).toBe("armed");
+      expect(await nudge()).toBeNull();
       audit.mockRejectedValueOnce(new Error("runtime unreachable"));
-      expect(await nudge()).toBe("armed");
+      expect(await nudge()).toBeNull();
     } finally {
       await testHistory.cleanup();
     }
@@ -1126,7 +1126,7 @@ describe("AIService layout turn-end nudge", () => {
     const { testHistory, audit, nudge } = await setup(false);
     try {
       audit.mockResolvedValue(true);
-      expect(await nudge()).toBe("armed");
+      expect(await nudge()).toBeNull();
       expect(audit).not.toHaveBeenCalled();
     } finally {
       await testHistory.cleanup();
@@ -1142,7 +1142,7 @@ describe("AIService layout turn-end nudge", () => {
     try {
       audit.mockResolvedValue(true);
       const turn = await startTurn(agent);
-      expect(await nudge(undefined, turn)).toBe("armed");
+      expect(await nudge(undefined, turn)).toBeNull();
       expect(audit).not.toHaveBeenCalled();
       // The next turn that can publish gets it: the page stayed due.
       expect(await nudge(undefined, await startTurn())).toBe(LAYOUT_TURN_END_NUDGE);
@@ -1156,7 +1156,7 @@ describe("AIService layout turn-end nudge", () => {
     try {
       audit.mockResolvedValue(true);
       spyOn(config, "findWorkspace").mockReturnValue(null);
-      expect(await nudge()).toBe("armed");
+      expect(await nudge()).toBeNull();
       expect(audit).not.toHaveBeenCalled();
     } finally {
       await testHistory.cleanup();
@@ -1173,7 +1173,7 @@ describe("AIService layout turn-end nudge", () => {
     try {
       audit.mockResolvedValue(true);
       const turn = await startTurn();
-      expect(await nudge(undefined, turn)).toBe("armed");
+      expect(await nudge(undefined, turn)).toBeNull();
       expect(audit).not.toHaveBeenCalled();
       removeHook();
       // Without the hook the next turn sends the tool, and the page that stayed due is audited.
@@ -1188,7 +1188,7 @@ describe("AIService layout turn-end nudge", () => {
     const { testHistory, audit, nudge } = await setup();
     try {
       audit.mockResolvedValue(true);
-      expect(await nudge(undefined, "another-turn")).toBe("armed");
+      expect(await nudge(undefined, "another-turn")).toBeNull();
       expect(audit).not.toHaveBeenCalled();
     } finally {
       await testHistory.cleanup();
@@ -1544,7 +1544,7 @@ describe("AIService turn engine events", () => {
       parts: [{ type: "text", text: "y".repeat(Math.ceil(DEBUG_LLM_REQUEST_MAX_BYTES * 0.2)) }],
     });
     expect(snapshotOf("bytes-b")?.response).toBeDefined();
-    expect(snapshotOf("bytes-a")).toBe("armed");
+    expect(snapshotOf("bytes-a")).toBeNull();
   });
 });
 
@@ -3124,7 +3124,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     });
 
     expect(result.success).toBe(true);
-    expect(getSetGoalRefusalReason(getGoalToolContextFromHarness(harness))).toBe("armed");
+    expect(getSetGoalRefusalReason(getGoalToolContextFromHarness(harness))).toBeNull();
   });
 
   // The selection gate compares the agent the turn ACTUALLY runs: a requested agent
@@ -4999,7 +4999,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       return result.data;
     };
     // Each snapshot copies a whole request, so the oldest workspace's copy is dropped.
-    expect(snapshotOf(ids[0])).toBe("armed");
+    expect(snapshotOf(ids[0])).toBeNull();
     expect(snapshotOf(ids.at(-1)!)?.workspaceId).toBe(ids.at(-1));
     expect(snapshotOf(ids[1])?.workspaceId).toBe(ids[1]);
   });
@@ -5032,7 +5032,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         if (!read.success) throw new Error(read.error);
         return read.data;
       };
-      expect(snapshotOf("bytes-a")).toBe("armed");
+      expect(snapshotOf("bytes-a")).toBeNull();
       expect(snapshotOf("bytes-b")?.workspaceId).toBe("bytes-b");
       expect(snapshotOf("bytes-c")?.workspaceId).toBe("bytes-c");
     }
@@ -5061,7 +5061,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     harness.service.handleWorkspaceMetadata({ workspaceId: metadata.id, metadata: {} });
     expect(snapshot()?.workspaceId).toBe(metadata.id);
     harness.service.handleWorkspaceMetadata({ workspaceId: metadata.id, metadata: eventMetadata });
-    expect(snapshot()).toBe("armed");
+    expect(snapshot()).toBeNull();
   });
 
   it("shares one overview between selections that reach the same wire model", async () => {
@@ -5398,7 +5398,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         success: false,
         error: "Tool 'file_edit_insert' is not allowed in reader mode. Switch agents to use it.",
       });
-      expect(await fs.stat(target).catch(() => null)).toBe("armed");
+      expect(await fs.stat(target).catch(() => null)).toBeNull();
       expect(
         await toolsByAgent.reader.bash.execute!(
           { script: `touch ${target}`, timeout_secs: 5, display_name: "t" },
@@ -5408,7 +5408,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         success: false,
         error: "Tool 'bash' is not allowed in reader mode. Switch agents to use it.",
       });
-      expect(await fs.stat(target).catch(() => null)).toBe("armed");
+      expect(await fs.stat(target).catch(() => null)).toBeNull();
       // Each built-in mode refuses the other mode's tools.
       expect(
         await toolsByAgent.plan.task_remove.execute!({ task_ids: ["t"] }, callOptions)
@@ -5455,7 +5455,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
           callOptions
         )
       ).toEqual({ success: false, error: "Tool 'bash' is disabled for this turn." });
-      expect(await fs.stat(target).catch(() => null)).toBe("armed");
+      expect(await fs.stat(target).catch(() => null)).toBeNull();
     });
 
     // Read-only agents may own research goals: neither explore's tool policy
@@ -8372,7 +8372,7 @@ describe("AIService durable watchers for delegated work", () => {
 
   // A later turn without the correlation (the user's own, or a wake after the delegated turn
   // settled) in a workspace a sub-agent created is refused too, until such a turn can be told
-  // apart from the delegated one's processes (gap 18).
+  // apart from the delegated one's processes.
   it("an uncorrelated turn in a workspace a sub-agent created is refused", async () => {
     using root = new DisposableTempDir("delegated-durable-after");
     const { config, projectPath } = await ownerWithSubAgent(root.path);
