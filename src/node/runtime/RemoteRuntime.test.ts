@@ -571,12 +571,34 @@ describe("RemoteRuntime.writeFile when its mv runs", () => {
     await fs.rm(binDir, { recursive: true, force: true });
   });
 
-  it.skipIf(noShellTransport)(
-    "fails on a folder made after the folder check, and leaves it as it was",
-    async () => {
+  // Each wrapper makes the folder after the command checked the path, as a concurrent mkdir would.
+  const folderRaces: Array<{ name: string; wrapper: (target: string) => string[] }> = [
+    {
+      name: "a folder made before the move",
+      wrapper: (target) => [`mkdir -p '${target}'`],
+    },
+    {
+      // mv -T fails on the folder, which is gone when the command checks again, and back when it
+      // retries with a plain mv.
+      name: "a folder that comes and goes",
+      wrapper: (target) => [
+        `if [ "$1" = -T ]; then mkdir -p '${target}'; "$REAL_MV" "$@"; S=$?; rmdir '${target}'; exit $S; fi`,
+        `mkdir -p '${target}'`,
+      ],
+    },
+    {
+      name: "a folder made before the move, with an mv that has no -T, as on BSD",
+      wrapper: (target) => [
+        `case "$1" in -T) echo 'mv: illegal option -- T' >&2; exit 64 ;; esac`,
+        `mkdir -p '${target}'`,
+      ],
+    },
+  ];
+
+  for (const race of folderRaces) {
+    it.skipIf(noShellTransport)(`fails on ${race.name}, and leaves it as it was`, async () => {
       const target = path.join(root, "target");
-      // A concurrent mkdir that lands after the command checked the path and before it moves.
-      await writeMvWrapper(binDir, [`mkdir -p '${target}'`]);
+      await writeMvWrapper(binDir, race.wrapper(target));
       const failed = await writeFileString(new RootShellRemoteRuntime(root), target, "x").then(
         () => false,
         () => true
@@ -586,8 +608,8 @@ describe("RemoteRuntime.writeFile when its mv runs", () => {
         root: await fs.readdir(root),
         target: await fs.readdir(target),
       }).toEqual({ failed: true, root: ["target"], target: [] });
-    }
-  );
+    });
+  }
 
   it.skipIf(noShellTransport)(
     "writes as before with an mv that has no -T, as on BSD",

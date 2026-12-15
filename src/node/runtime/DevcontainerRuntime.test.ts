@@ -384,8 +384,7 @@ describe("DevcontainerRuntime.writeFile in the container", () => {
     }
   );
 
-  // An mv without -T (BSD, as on macOS) keeps the window between the folder check and the move.
-  it.skipIf(process.platform !== "linux")(
+  it.skipIf(process.platform === "win32")(
     "fails on a folder made outside the mounted workspace after the folder check, and leaves it as it was",
     async () => {
       const container = await fs.mkdtemp(path.join(os.tmpdir(), "devcontainer-unmounted-"));

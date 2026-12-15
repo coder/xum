@@ -175,15 +175,20 @@ export const MISSING_CWD_COMMANDS: readonly string[] = [
 ];
 
 /**
- * Writes an `mv` into `binDir` that runs the shell `lines` and then the real mv. With `binDir`
- * first on PATH, a test acts at the moment a write command moves its temp file into place.
+ * Writes an `mv` into `binDir` that runs the shell `lines` and then the real mv, which `lines` can
+ * run as "$REAL_MV". With `binDir` first on PATH, a test acts at the moment a write command moves
+ * its temp file into place.
  */
 export async function writeMvWrapper(binDir: string, lines: string[]): Promise<void> {
-  const realMv = Bun.which("mv");
+  const PATH = (process.env.PATH ?? "")
+    .split(path.delimiter)
+    .filter((dir) => dir !== binDir)
+    .join(path.delimiter);
+  const realMv = Bun.which("mv", { PATH });
   if (realMv == null) throw new Error("mv is not on PATH");
   await fs.writeFile(
     path.join(binDir, "mv"),
-    ["#!/bin/sh", ...lines, `exec '${realMv}' "$@"`, ""].join("\n"),
+    ["#!/bin/sh", `REAL_MV='${realMv}'`, ...lines, 'exec "$REAL_MV" "$@"', ""].join("\n"),
     { mode: 0o755 }
   );
 }
