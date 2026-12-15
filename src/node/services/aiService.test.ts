@@ -375,6 +375,7 @@ function resolvedAgentResultFor(
       agentDiscoveryPath: metadata.projectPath,
       // As resolveAgentForStream decides it.
       isSubagentWorkspace: Boolean(metadata.parentWorkspaceId),
+      delegatedAgent: agentResolution.runsDelegatedAgent(metadata),
       agentInheritanceChain: [{ id: "exec", scope: "built-in", tools: { add: [".*"] } }],
       agentAiSettingsChain: [{ id: "exec", scope: "built-in", tools: { add: [".*"] } }],
       agentIsPlanLike: false,
@@ -8540,6 +8541,8 @@ describe("per-agent prompt cache TTL", () => {
     projectAgents?: Record<string, string>;
     /** Run the turn in a sub-agent workspace (a delegated task run) of this agent. */
     delegatedAgentId?: string;
+    /** Run the turn in a workflow step's target (its step, no parent): a delegated run too. */
+    workflowStep?: boolean;
     /** Send the turn's user row as a /compact request. */
     compactionRequest?: boolean;
   }
@@ -8561,7 +8564,9 @@ describe("per-agent prompt cache TTL", () => {
       projectPath,
       input.delegatedAgentId != null
         ? { parentWorkspaceId: "workspace-parent", agentType: input.delegatedAgentId }
-        : undefined
+        : input.workflowStep === true
+          ? { workflowTask: { runId: "wfr_run", stepId: "step" } }
+          : undefined
     );
     const {
       config,
@@ -8750,6 +8755,15 @@ describe("per-agent prompt cache TTL", () => {
       input: {
         agentId: "exec",
         delegatedAgentId: "exec",
+        agentAiDefaults: { exec: { cacheTtl: "5m", subagent: { cacheTtl: "1h" } } },
+      },
+      expected: "1h",
+    },
+    {
+      name: "a workflow step's turn takes Exec's sub-agent value, as its sub-agent step does",
+      input: {
+        agentId: "exec",
+        workflowStep: true,
         agentAiDefaults: { exec: { cacheTtl: "5m", subagent: { cacheTtl: "1h" } } },
       },
       expected: "1h",

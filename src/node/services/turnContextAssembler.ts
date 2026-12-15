@@ -1076,6 +1076,8 @@ export interface BuildStreamSystemContextOptions {
   agentDiscoveryRuntime: Runtime;
   agentDiscoveryPath: string;
   isSubagentWorkspace: boolean;
+  /** The agent is delegated (AgentResolutionResult.delegatedAgent): it takes its append prompt. */
+  delegatedAgent: boolean;
   effectiveAdditionalInstructions: string | undefined;
   /** Active workspace plan file path used by mode instructions and tool configuration. */
   planFilePath?: string;
@@ -1483,6 +1485,7 @@ export async function buildStreamSystemContext(
     agentDiscoveryRuntime,
     agentDiscoveryPath,
     isSubagentWorkspace,
+    delegatedAgent,
     effectiveAdditionalInstructions,
     planFilePath,
     modelString,
@@ -1531,7 +1534,7 @@ export async function buildStreamSystemContext(
       agentDefinition.id,
       agentResolveOptions
     ),
-    isSubagentWorkspace
+    delegatedAgent
       ? resolveAgentFrontmatter(
           agentDiscoveryRuntime,
           agentDiscoveryPath,
@@ -1592,7 +1595,7 @@ export async function buildStreamSystemContext(
   const memory = resolveMemorySetting(opts.memoryToolAvailable, opts.workspaceMemoryWritable);
   const agentSystemPromptSections = buildAgentPromptSections({
     resolvedBody,
-    subagentAppendPrompt: isSubagentWorkspace ? subagentAppendPrompt : undefined,
+    subagentAppendPrompt: delegatedAgent ? subagentAppendPrompt : undefined,
     memory,
     tokenBudgetEnabled: opts.tokenBudgetEnabled,
     toolMode,

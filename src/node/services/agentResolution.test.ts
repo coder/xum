@@ -758,6 +758,54 @@ describe("resolveAgentForStream strict resolution", () => {
     );
   });
 
+  // A workflow step's turn replaces a workflow-owned sub-agent, whose agent is fixed for its
+  // workspace: it switches to no other agent, so even a selectable agent's tool block carries
+  // only its own policy, and it takes its agent's sub-agent prompt.
+  test.each([
+    { label: "a step's target", workflowTask: STEP, delegated: true },
+    { label: "a plain top-level workspace", workflowTask: undefined, delegated: false },
+  ])("$label streams its agent as delegated: $delegated", async ({ workflowTask, delegated }) => {
+    using tempDir = new DisposableTempDir("agent-resolution-step-delegated");
+    const projectPath = path.join(tempDir.path, "project");
+    await fs.mkdir(projectPath, { recursive: true });
+    const resolve = async (agentId: string) => {
+      const resolved = await resolveTopLevel({
+        projectPath,
+        agentId,
+        strictAgentResolution: workflowTask != null,
+        workflowTask,
+      });
+      if (!resolved.success) throw new Error(`${agentId} must resolve`);
+      return resolved.data;
+    };
+
+    const exec = await resolve("exec");
+    const switchable = exec.switchableAgents?.map((agent) => agent.id) ?? [];
+    expect(switchable.length > 1).toBe(!delegated);
+
+    const explore = await resolve("explore");
+    const metadata = createTopLevelMetadata(projectPath, workflowTask);
+    const context = await buildStreamSystemContext({
+      runtime: new LocalRuntime(projectPath),
+      metadata,
+      workspacePath: projectPath,
+      workspaceId: metadata.id,
+      agentDefinition: explore.agentDefinition,
+      effectiveMode: explore.effectiveMode,
+      agentDiscoveryRuntime: explore.agentDiscoveryRuntime,
+      agentDiscoveryPath: explore.agentDiscoveryPath,
+      isSubagentWorkspace: explore.isSubagentWorkspace,
+      delegatedAgent: explore.delegatedAgent,
+      effectiveAdditionalInstructions: undefined,
+      modelString: "openai:gpt-5.2",
+      cfg: { projects: new Map() },
+      providersConfig: null,
+      runtimeFactory: nodeRuntimeFactory,
+    });
+    // explore's subagent.append_prompt opens with this line.
+    expect(context.systemMessage.includes("You are an Explore sub-agent")).toBe(delegated);
+  });
+
   test("hidden exec shadow fails loudly in strict mode instead of running the shadow", async () => {
     using tempDir = new DisposableTempDir("agent-resolution-strict-exec-shadow");
     const projectPath = path.join(tempDir.path, "project");
@@ -1032,6 +1080,7 @@ describe("resolveAgentForStream per-request agent definition cache", () => {
       agentDiscoveryRuntime: agent.agentDiscoveryRuntime,
       agentDiscoveryPath: agent.agentDiscoveryPath,
       isSubagentWorkspace: false,
+      delegatedAgent: false,
       effectiveAdditionalInstructions: undefined,
       modelString: "openai:gpt-5.2",
       cfg: params.cfg,

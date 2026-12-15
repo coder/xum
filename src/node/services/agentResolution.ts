@@ -108,6 +108,12 @@ export interface AgentResolutionResult {
   /** Path used for agent discovery (workspace path or project path if agents disabled). */
   agentDiscoveryPath: string;
   isSubagentWorkspace: boolean;
+  /**
+   * The workspace runs a delegated agent, fixed for it (runsDelegatedAgent): a sub-agent's, or a
+   * workflow step's on a workspace turn. Its turns take the agent's sub-agent profile and prompt
+   * and switch to no other agent.
+   */
+  delegatedAgent: boolean;
   /** Resolved inheritance chain in child → base order for capability checks. */
   agentInheritanceChain: Awaited<ReturnType<typeof resolveAgentInheritanceChain>>;
   /** The chain the agent's AI settings resolve over (ai.settingsBase applied); see resolveAgentAiSettingsChain. */
@@ -273,6 +279,17 @@ function createCallerPolicyComposers(callerToolPolicy: ToolPolicy | undefined) {
       ...callerRequireRules,
     ],
   };
+}
+
+/**
+ * Whether a workspace runs a delegated agent fixed for it: a sub-agent's (it has a parent), or a
+ * workflow step's on a workspace turn, whose target carries its step and has no parent. The step
+ * replaces a workflow-owned sub-agent, so its turns stream as that sub-agent's would.
+ */
+export function runsDelegatedAgent(
+  metadata: Pick<WorkspaceMetadata, "parentWorkspaceId" | "workflowTask">
+): boolean {
+  return Boolean(metadata.parentWorkspaceId) || metadata.workflowTask != null;
 }
 
 /**
@@ -652,8 +669,9 @@ export async function resolveAgentForStream(
   let switchableAgents: SwitchableAgent[] | undefined;
   // Visibility can be inherited from a base, so check the resolved frontmatter
   // like the mode picker does.
+  const delegatedAgent = runsDelegatedAgent(metadata);
   const activeSelectable =
-    !isSubagentWorkspace &&
+    !delegatedAgent &&
     effectiveToolPolicy !== undefined &&
     resolveAgentVisibility(
       (
@@ -763,6 +781,7 @@ export async function resolveAgentForStream(
     agentDiscoveryRuntime,
     agentDiscoveryPath,
     isSubagentWorkspace,
+    delegatedAgent,
     agentInheritanceChain: agentsForInheritance,
     agentAiSettingsChain,
     agentIsPlanLike,

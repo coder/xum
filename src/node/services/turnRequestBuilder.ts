@@ -2666,6 +2666,7 @@ export class TurnRequestBuilder {
       agentDiscoveryRuntime,
       agentDiscoveryPath,
       isSubagentWorkspace,
+      delegatedAgent,
       agentInheritanceChain,
       agentAiSettingsChain,
       agentIsPlanLike,
@@ -2731,7 +2732,7 @@ export class TurnRequestBuilder {
       effectiveAgentId,
       cfg.agentAiDefaults,
       agentAiSettingsChain,
-      { isSubagentWorkspace, isCompactionRequest }
+      { isSubagentWorkspace: delegatedAgent, isCompactionRequest }
     );
     // The context the request is built from: a cleared or replaced history starts a new baseline.
     promptCacheScope.setContextEpoch(providerRequestMessages[0]?.id);
@@ -3061,6 +3062,7 @@ export class TurnRequestBuilder {
         agentDiscoveryRuntime,
         agentDiscoveryPath,
         isSubagentWorkspace,
+        delegatedAgent,
         effectiveAdditionalInstructions,
         planFilePath,
         installationId,
