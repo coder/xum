@@ -1339,6 +1339,28 @@ oracleProperty({
       },
       // Behind `\t`, the escape of the tab, only the cookie reader sees the header.
       {
+        name: "cookie headers with unquoted values after a tab in a note escaped once",
+        enters: ["JSON-escaped note", "credential after a lead"],
+        build: (generated: NoteHistory): NoteHistory => ({
+          ...withLine(
+            generated,
+            {
+              kind: "credential",
+              shape: shapeNamed("cookie pairs"),
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: FIRST_INDENT,
+            },
+            {
+              kind: "credential",
+              shape: shapeNamed("cookie header holding a key whose quoted value spans a line break"),
+              body: "bcdfghjklmnpqrstvwxyz012",
+              lead: FIRST_INDENT,
+            }
+          ),
+          layers: 1,
+        }),
+      },
+      {
         name: "a set-cookie list after a tab in a note escaped once",
         enters: ["JSON-escaped note"],
         build: (generated: NoteHistory): NoteHistory => ({
