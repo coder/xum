@@ -13279,7 +13279,9 @@ export class WorkspaceService
       workspaceId
     );
     if (borrowers.length === 0) return undefined;
-    const names = borrowers.map((row) => `"${row.title ?? row.name}" (${row.id})`).join(", ");
+    const names = borrowers
+      .map((row) => `"${row.title ?? row.name ?? "workspace"}" (${row.id ?? "no id"})`)
+      .join(", ");
     return `Cannot ${action}: ${names} works in its checkout (isolation "none") and would lose it. Remove or archive that workspace first.`;
   }
 
