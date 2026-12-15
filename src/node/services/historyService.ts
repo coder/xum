@@ -5495,7 +5495,7 @@ export class HistoryService {
           const maxSeq = filteredMessages.reduce((max, message) => {
             const sequence = message.metadata?.historySequence;
             if (sequence === undefined) return max;
-            if (!isNonNegativeInteger(sequence)) {
+            if (!isSafeNonNegativeInteger(sequence)) {
               log.warn(
                 "Ignoring malformed persisted historySequence while updating sequence counter after batch delete",
                 {
@@ -5651,7 +5651,7 @@ export class HistoryService {
           return max;
         }
 
-        if (!isNonNegativeInteger(seq)) {
+        if (!isSafeNonNegativeInteger(seq)) {
           log.warn(
             "Ignoring malformed persisted historySequence while updating sequence counter after delete",
             {
@@ -5865,7 +5865,7 @@ export class HistoryService {
               return max;
             }
 
-            if (!isNonNegativeInteger(seq)) {
+            if (!isSafeNonNegativeInteger(seq)) {
               log.warn(
                 "Ignoring malformed persisted historySequence while updating sequence counter after truncation",
                 {
@@ -5991,7 +5991,7 @@ export class HistoryService {
           return max;
         }
 
-        if (!isNonNegativeInteger(seq)) {
+        if (!isSafeNonNegativeInteger(seq)) {
           log.warn(
             "Ignoring malformed persisted historySequence while updating sequence counter after archived truncation",
             {
@@ -6319,7 +6319,7 @@ export class HistoryService {
               return max;
             }
 
-            if (!isNonNegativeInteger(seq)) {
+            if (!isSafeNonNegativeInteger(seq)) {
               log.warn(
                 "Ignoring malformed persisted historySequence while updating sequence counter after truncateHistory",
                 {
