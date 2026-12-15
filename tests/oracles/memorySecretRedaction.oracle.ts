@@ -69,9 +69,10 @@
  * Limits: no more than two JSON layers, and no JSON-escaped capped window. A word character, `_`
  * or `-` right before a key pair or a PEM block does not keep it readable (`DB_PASSWORD`). One
  * word right after `name:` on its line is a value, and so is the first word of the line under a
- * key that ends its line in raw text, as main reads it: where a law needs the other lines to stay,
- * such a key ends a raw note. In a JSON-escaped note the string's closing quote after such a key
- * opens a value, as on main, so there the key ends any line but an unbroken note's last. A key's value may continue on an indented next line (a YAML value),
+ * key that ends its line, in raw text as main reads it and in a JSON-escaped note, which reads as
+ * its raw text: where a law needs the other lines to stay, such a key ends a note. In a JSON-escaped
+ * note the string's closing quote after such a key opens a value, as on main, so there the key ends
+ * only a file's last line. A key's value may continue on an indented next line (a YAML value),
  * so only "secrets go" generates indented lines. A signed
  * URL's marker alone is refused as on main, and so is a cookie header with no value (`Set-Cookie:`
  * alone on its line): the guard refuses at least what main's regex passes refuse. A cookie header
@@ -108,6 +109,10 @@ const JSON_AUTHORITY =
 
 const DECISION =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-03: a key name whose value is left out (at the end of a note or of a JSON-escaped note's line, closed by the quote it sits in, or followed only by punctuation) is ordinary text, and one word right after `name:` on its line stays a value. Narrowed 2026-12-04 after the Codex security review of PR 8228: in raw text a key that ends its line takes the next line's first word as its value, as main does; and a quote after a key's separator always opens a value, so a key at the end of a JSON-escaped note takes the string's closing quote as its value's opening one, as main does (a quoted value may start with `,`, `}` or `]`).";
+
+// Option A on PR 8699: a JSON-escaped note reads as its raw text, a key at the end of a line too.
+const ESCAPED_AS_RAW_DECISION =
+  " Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15, Option A on PR 8699: a JSON-escaped note is read as its raw text, so there too a key that ends its line takes the next line's first word as its value. This amends the decision of 2026-12-04, under which such a key in a JSON-escaped note left the next line alone.";
 
 // Option S on PR 8299: a cookie header's value reads on behind a key's value at an argument's quote.
 const READ_ON_DECISION =
@@ -923,13 +928,13 @@ const KEYS_AT_LINE_END = new Set(
 );
 
 /**
- * In raw text a key that ends its line takes the next line's first word as its value
- * (memorySecretRedaction.ts, gapOf), so where a law needs every line but credentials to stay, such
- * a key stands only at the end of a raw note: elsewhere it is written as ORDINARY[0]. In a
- * JSON-escaped note the next line starts behind `\n`, which is no gap, so the key stays on every
- * line but the note's last: there its value position holds the quote that closes the note's
- * string, which reads as a value's opening quote, as on main. A file's last line ends in a break,
- * so in a JSON-escaped file the key stays on every line.
+ * A key that ends its line takes the next line's first word as its value (memorySecretRedaction.ts,
+ * gapOf), in raw text and in a JSON-escaped note, which reads as its raw text
+ * (ESCAPED_AS_RAW_DECISION). So where a law needs every line but credentials to stay, such a key
+ * stands only on a note's last line: elsewhere it is written as ORDINARY[0]. In a JSON-escaped note
+ * that line's value position holds the quote that closes the note's string, which reads as a
+ * value's opening quote, as on main, so the key stays there only where the last line ends in a
+ * break, as a file's does.
  */
 function keysWhereTheyStay<T extends { text: string }>(
   lines: readonly T[],
@@ -938,8 +943,7 @@ function keysWhereTheyStay<T extends { text: string }>(
   endsInBreak: boolean
 ): T[] {
   return lines.map((line, index) => {
-    const last = index === lines.length - 1;
-    const stays = layers === 0 ? last : !last || endsInBreak;
+    const stays = index === lines.length - 1 && (layers === 0 || endsInBreak);
     return !stays && KEYS_AT_LINE_END.has(line.text) ? plain(line) : line;
   });
 }
@@ -1687,10 +1691,10 @@ oracleProperty({
   owns: ["src/node/services/memorySecretRedaction.ts#redactSecretLike"],
   law: {
     statement:
-      "For every note, each ordinary line comes back from redactSecretLike unchanged and in order, so a note without a credential comes back as it is; in a JSON-escaped note (JSON.stringify of it, once or twice), each line comes back as the escaping wrote it. Ordinary lines include a key name whose value is left out: at the end of a raw note or of a JSON-escaped note's line other than the note's last, closed by the quote it sits in (`\"API_KEY=\"`), or followed only by punctuation (`` ` ``, `**`, `~~`, `>`). They include a provider key, `Bearer`, a JWT or a cookie header with a letter, a digit or `_` glued right before it, and a JWT or a cookie header after `-` (`X-Cookie:`). On a credential's line, the text before the credential comes back, and so does what its shape keeps around the value: the scheme and the host around `user:pass@`, a signed URL up to its signature, a cookie header's name, and the text after the quote, JSON string or JSON array that closes a cookie value (for a header in a shell argument, after the shell word that the quote and what is glued behind it make, unless that glued text holds no letter or digit, and a quoted segment in it that does not close ends at its line's end; a key's quoted value that opens at a quote of the argument's kind takes the value on behind it to the argument's next close, or to its line's end where no such quote follows, whichever quotes a shell would pair before it (in `curl -H \"Cookie: a\"password=\"\\n<value>\" -o out.txt`, ` -o out.txt` is the value's); a header string in JSON or a list, whose quote opens after `[`, `{`, `,`, `:` or `=`, ends at its quote, so the next item stays). Where the value was stands one marker, with at most the credential's own text before and after its secret around it, so no other text shows there.",
-    authority: `${DECISION} memorySecretRedaction.ts: GAP_MAX is "the widest gap of spaces around the separator"; a tail "counts only when a letter or a digit of any script" stands outside its markers; the userinfo pattern ("only the userinfo goes, so the host stays readable"), the signed-URL pattern ("Only the value goes"), and the cookie header ("the header name stays", its value ends "at the quote that closes it", "\`getCookie:\` and \`X-Cookie:\` are not headers"). memoryService.ts assertNoNewSecret's refusal: "say what the credential is for and where it lives, and leave the value out". The glued shapes and the kept text: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05, Option B on PR 8228: a shell argument's value runs to the end of its shell word.${READ_ON_DECISION}${PAST_ITS_LINE_AUTHORITY}${JSON_AUTHORITY}`,
+      "For every note, each ordinary line comes back from redactSecretLike unchanged and in order, so a note without a credential comes back as it is; in a JSON-escaped note (JSON.stringify of it, once or twice), each line comes back as the escaping wrote it. Ordinary lines include a key name whose value is left out: at the end of a raw note, closed by the quote it sits in (`\"API_KEY=\"`), or followed only by punctuation (`` ` ``, `**`, `~~`, `>`). They include a provider key, `Bearer`, a JWT or a cookie header with a letter, a digit or `_` glued right before it, and a JWT or a cookie header after `-` (`X-Cookie:`). On a credential's line, the text before the credential comes back, and so does what its shape keeps around the value: the scheme and the host around `user:pass@`, a signed URL up to its signature, a cookie header's name, and the text after the quote, JSON string or JSON array that closes a cookie value (for a header in a shell argument, after the shell word that the quote and what is glued behind it make, unless that glued text holds no letter or digit, and a quoted segment in it that does not close ends at its line's end; a key's quoted value that opens at a quote of the argument's kind takes the value on behind it to the argument's next close, or to its line's end where no such quote follows, whichever quotes a shell would pair before it (in `curl -H \"Cookie: a\"password=\"\\n<value>\" -o out.txt`, ` -o out.txt` is the value's); a header string in JSON or a list, whose quote opens after `[`, `{`, `,`, `:` or `=`, ends at its quote, so the next item stays). Where the value was stands one marker, with at most the credential's own text before and after its secret around it, so no other text shows there.",
+    authority: `${DECISION} memorySecretRedaction.ts: GAP_MAX is "the widest gap of spaces around the separator"; a tail "counts only when a letter or a digit of any script" stands outside its markers; the userinfo pattern ("only the userinfo goes, so the host stays readable"), the signed-URL pattern ("Only the value goes"), and the cookie header ("the header name stays", its value ends "at the quote that closes it", "\`getCookie:\` and \`X-Cookie:\` are not headers"). memoryService.ts assertNoNewSecret's refusal: "say what the credential is for and where it lives, and leave the value out". The glued shapes and the kept text: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05, Option B on PR 8228: a shell argument's value runs to the end of its shell word.${READ_ON_DECISION}${PAST_ITS_LINE_AUTHORITY}${JSON_AUTHORITY}${ESCAPED_AS_RAW_DECISION}`,
     limits:
-      "The text that a shell would keep as words of their own behind a key's quoted value at a curl argument's quote is not promised: the value takes it. In a JSON-escaped note, a cookie value in a single-quoted shell argument that no `'` closes on its line can read on past the line, and the text behind it there is not promised: JSON.stringify escapes `\"` and never `'`, so the argument's quote does not tell how deep the string around it is, and read at the quote's depth the string's closing quote is text and a line break escaped twice is an escaped backslash and an `n`. Escaped once, the value on the note's last line takes the string's closing quote; escaped twice, it reads on through the lines below it, as main's reader does. One word right after `name:` on its line is a value, so such a line is not ordinary, and so is the first word of the line under a key that ends its line in raw text: there the histories write such a key only as a note's last line. In a JSON-escaped note the quote that closes the note's string is read as a value's opening quote, so there such a key ends any line but the last, unless the note ends in a line break. No ordinary line starts with a blank: a key's value may continue on an indented next line. A cookie header with no value (`Set-Cookie:` alone on its line) is redacted, and both guards count it, as main's do: the guard refuses at least what main's regex passes refuse (memorySecretRedaction.test.ts, addsSecretLike), and a false refusal of a line with no secret is the safe side. No more than two JSON layers.",
+      "The text that a shell would keep as words of their own behind a key's quoted value at a curl argument's quote is not promised: the value takes it. In a JSON-escaped note, a cookie value in a single-quoted shell argument that no `'` closes on its line can read on past the line, and the text behind it there is not promised: JSON.stringify escapes `\"` and never `'`, so the argument's quote does not tell how deep the string around it is, and read at the quote's depth the string's closing quote is text and a line break escaped twice is an escaped backslash and an `n`. Escaped once, the value on the note's last line takes the string's closing quote; escaped twice, it reads on through the lines below it, as main's reader does. One word right after `name:` on its line is a value, so such a line is not ordinary, and so is the first word of the line under a key that ends its line, in raw text and in a JSON-escaped note, which reads as its raw text: there the histories write such a key only as a note's last line. In a JSON-escaped note the quote that closes the note's string is read as a value's opening quote, so there such a key ends no line of a note, and only the last line of a file, which ends in a line break. No ordinary line starts with a blank: a key's value may continue on an indented next line. A cookie header with no value (`Set-Cookie:` alone on its line) is redacted, and both guards count it, as main's do: the guard refuses at least what main's regex passes refuse (memorySecretRedaction.test.ts, addsSecretLike), and a false refusal of a line with no secret is the safe side. No more than two JSON layers.",
   },
   // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
   work: { ratio: 1 },
@@ -1723,16 +1727,16 @@ oracleProperty({
           ),
       },
       {
-        name: "a key at the end of a line before another line",
+        name: "a key at the end of a raw note",
         enters: ["key at line end"],
-        // JSON-escaped: in raw text the next line's first word would be the key's value.
+        // Raw: below a key that ends its line the next line's first word is its value, in a raw
+        // note and in a JSON-escaped one, and an escaped note's closing quote opens a value.
         build: (generated: NoteHistory): NoteHistory => ({
-          ...withLine(
-            generated,
+          lines: [
+            ...generated.lines.slice(0, MAX_LINES - 1),
             { kind: "ordinary", form: formOf("key at line end") },
-            { kind: "ordinary", form: 2 }
-          ),
-          layers: Math.max(1, generated.layers),
+          ],
+          layers: 0,
         }),
       },
       {
@@ -2143,7 +2147,8 @@ oracleProperty({
       DECISION +
       MAIN_GUARD_DECISION +
       PAST_ITS_LINE_AUTHORITY +
-      JSON_AUTHORITY,
+      JSON_AUTHORITY +
+      ESCAPED_AS_RAW_DECISION,
     limits:
       "No edit inside a line (the accepted false refusal of an edit inside a matched value), and no rename that changes how the value is written: quoting it or moving it into a cookie header changes the value the passes take out, and is refused. Both files have the same JSON layers, at most two. Where a file holds a line that main's guard refuses, addsSecretLike is promised only to refuse an added credential: main's key read of that line runs to the next quote in the text, so an edit after it can read as a new value and be refused, as on main. The same holds where a JSON-escaped file holds a value in a single-quoted shell argument that no `'` closes on its line: escaped once, on the file's last line it takes the string's closing quote, and escaped twice it reads on through the lines below it (\"ordinary text stays\" states why), so an edit below it can read as a new value and be refused, as on main.",
   },
@@ -2667,7 +2672,7 @@ oracleProperty({
   law: {
     statement:
       'For every note of ordinary lines and lines that quote the marker where a credential\'s value stood (`password=[redacted]`, `API_KEY: [redacted]`, `Authorization: Bearer [redacted]`, `"password": "[redacted]"`, `Cookie: [redacted]`, `postgres://[redacted]@host`, `?sig=[redacted]`), with or without punctuation behind the marker, and also JSON-escaped once or twice: redactSecretLike returns the note as it is, and containsSecretLike is false unless the note holds a line that main\'s guard refuses, which the guards refuse as main\'s do: a signed URL\'s marker, a quoted marker after a key (`credential: "[redacted]"`, `"password": "[redacted]"`), `Bearer [redacted]` after a key, or an ordinary line of MAIN_REFUSES (see guards agree). A cookie header\'s marker (`Cookie: [redacted]`, `{"cookie": "[redacted]"}`), alone or with a tail behind it, is one copy of the marker, the same in every header, as main\'s guard counts it: containsSecretLike is true for a note that holds one, and addsSecretLike is true when updated holds more of them than previous. A tail (a letter or a digit between a key\'s, a signed URL\'s or a cookie header\'s marker and the end of its value: `password=[redacted]SEKRIT`, `?sig=[redacted].9x`; behind a quoted marker\'s closing quote, any text glued to it but sentence punctuation: `"[redacted]"@%^+`) is a credential: containsSecretLike is true exactly when a note holds one or such a line, and addsSecretLike(previous, updated) is true when updated holds some tail more often than previous or the first such line, and false when neither holds such a line and no tail is more often.',
-    authority: `memorySecretRedaction.ts runRedactionPasses' JSDoc ("\`redactSecretLike\` can take it out and the \`]\` stops growing") and markerTails' comment (a tail "counts only when a letter or a digit of any script" stands outside its markers; "what a note that quotes a marker puts behind it is punctuation ... and that stays as it is") and the cookie reader ("A value of only blanks, or only the marker, is left as it is"). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04: both guards accept a quoted marker; narrowed the same day on PR 8228 to the markers that main's key and Bearer reads leave alone (Option B, second round), and to markers outside a cookie header, whose marker the guards refuse as main's do (Option A, third round).${MAIN_GUARD_DECISION}${JSON_AUTHORITY}`,
+    authority: `memorySecretRedaction.ts runRedactionPasses' JSDoc ("\`redactSecretLike\` can take it out and the \`]\` stops growing") and markerTails' comment (a tail "counts only when a letter or a digit of any script" stands outside its markers; "what a note that quotes a marker puts behind it is punctuation ... and that stays as it is") and the cookie reader ("A value of only blanks, or only the marker, is left as it is"). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04: both guards accept a quoted marker; narrowed the same day on PR 8228 to the markers that main's key and Bearer reads leave alone (Option B, second round), and to markers outside a cookie header, whose marker the guards refuse as main's do (Option A, third round).${MAIN_GUARD_DECISION}${JSON_AUTHORITY}${ESCAPED_AS_RAW_DECISION}`,
     limits:
       "No claim on what redactSecretLike writes for a tail (the text as main writes it, #8143). A signed URL's marker alone (`?sig=[redacted]`) is refused as on main: the signed-URL pattern's read of the marker counts, which refuses a copy whose signature goes on past what the pattern reads (`&#43;`, `\\/`, `;`), and the guard refuses at least what main's regex passes refuse. A tail behind a URL's userinfo marker or a bare `Bearer [redacted]` is not read. No edit inside a line.",
   },
@@ -3425,6 +3430,206 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "redactWithinCap"
             ? { ...observation, value: { returned: "" } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "escaping hides what raw hides": a note, and the note JSON-escaped.
+// ---------------------------------------------------------------------------------------------
+
+const ESCAPINGS = ["escaped once", "escaped twice", "a JSON object's value"] as const;
+type Escaping = (typeof ESCAPINGS)[number];
+// A tool result reaches a note as JSON (memoryToolText.ts serializeToolValue): a string of it, a
+// string of a string, or the value of a key.
+const ESCAPE: Record<Escaping, (text: string) => string> = {
+  "escaped once": (text) => JSON.stringify(text),
+  "escaped twice": (text) => JSON.stringify(JSON.stringify(text)),
+  "a JSON object's value": (text) => JSON.stringify({ output: text }),
+};
+const UNDER_ITS_KEY = "value on the line under its key";
+const VALUE_UNDER_ITS_KEY = shapeNamed("password with its value on the next line");
+const CAP_TEXT = "text of the cap law";
+
+// The note: a note of the laws above, raw (its layers are not read), or a text of the cap law
+// (pieces around a credential).
+type EscapingHistory =
+  | { from: "note"; note: NoteHistory; escaping: number }
+  | { from: "cap"; cap: CapHistory; escaping: number };
+interface EscapingPlan {
+  text: string;
+  secrets: string[];
+  escaping: Escaping;
+  escaped: string;
+  shapes: number[];
+  fromCap: boolean;
+}
+
+const escapingArb = fc.nat({ max: ESCAPINGS.length - 1 });
+const escapingHistory: fc.Arbitrary<EscapingHistory> = fc.oneof(
+  fc.record({ from: fc.constant("note" as const), note: noteHistory, escaping: escapingArb }),
+  fc.record({ from: fc.constant("cap" as const), cap: capHistory, escaping: escapingArb })
+);
+
+function resolveEscaping(history: EscapingHistory): EscapingPlan {
+  const escaping = ESCAPINGS[history.escaping];
+  if (history.from === "cap") {
+    const plan = resolveCap(history.cap);
+    const credential = history.cap.credential;
+    return {
+      text: plan.text,
+      secrets: plan.secret === null ? [] : [plan.secret],
+      escaping,
+      escaped: ESCAPE[escaping](plan.text),
+      shapes: credential === null ? [] : [credential.shape],
+      fromCap: true,
+    };
+  }
+  const plan = resolveNote({ ...history.note, layers: 0 });
+  const credentials = plan.lines.flatMap((line) => (line.kind === "credential" ? [line] : []));
+  return {
+    text: plan.text,
+    secrets: credentials.map((line) => line.secret),
+    escaping,
+    escaped: ESCAPE[escaping](plan.text),
+    shapes: credentials.map((line) => line.shape),
+    fromCap: false,
+  };
+}
+
+// Main shows each of these once its note is escaped: the glued value reads to the escaped quote
+// around it, and the value under its key stays where the key's line ends in an escaped break.
+const ESCAPING_WITNESSES = [
+  "shell value glued behind markup in double quotes",
+  "password with its value on the next line",
+] as const;
+
+oracleProperty({
+  id: "memory-redaction-escaping-hides-what-raw-hides",
+  owns: ["src/node/services/memorySecretRedaction.ts#redactSecretLike"],
+  law: {
+    statement:
+      "For every note, and for the note JSON-escaped once or twice (JSON.stringify of it, alone or as the value of a key in a JSON object), redactSecretLike of the escaped note leaves no six-character run of a secret that redactSecretLike of the note itself hides.",
+    authority:
+      "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15, Option A on PR 8699: a note in JSON strings is read as its raw text (memorySecretRedaction.ts decodedTexts), so that escaping a note shows none of what its raw text hides." +
+      ESCAPED_AS_RAW_DECISION +
+      JSON_AUTHORITY,
+    limits:
+      'Whole-string escaping only: a fragment of an escaped note (a window that starts inside a string, a bare `\\"token\\": \\"S\\"`) and a note escaped three or more times are out of the domain. Only the secrets\' runs are compared: what else the escaped note\'s redaction takes or keeps is the other laws\' matter.',
+  },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: escapingHistory,
+    runs: 100,
+    fixedSeeds: [1],
+    states: [...ESCAPINGS, UNDER_ITS_KEY, CAP_TEXT],
+    constructed: [
+      ...ESCAPINGS.flatMap((escaping, index) =>
+        ESCAPING_WITNESSES.map((shape) => ({
+          name: `${shape}, ${escaping}`,
+          enters: [escaping, ...(shapeNamed(shape) === VALUE_UNDER_ITS_KEY ? [UNDER_ITS_KEY] : [])],
+          build: (): EscapingHistory => ({
+            from: "note",
+            note: {
+              lines: [
+                {
+                  kind: "credential",
+                  shape: shapeNamed(shape),
+                  body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+                  lead: 0,
+                },
+                { kind: "ordinary", form: 0 },
+              ],
+              layers: 0,
+            },
+            escaping: index,
+          }),
+        }))
+      ),
+      {
+        name: "a key pair between pieces of the cap law, as a JSON object's value",
+        enters: ["a JSON object's value", CAP_TEXT],
+        build: (): EscapingHistory => ({
+          from: "cap",
+          cap: {
+            head: [PIECES.indexOf("password="), PIECES.indexOf('"')],
+            credential: {
+              shape: shapeNamed("password pair"),
+              body: "bcdfghjklmnpqrstvwxyz012",
+              lead: 0,
+            },
+            tail: [],
+            cap: 0,
+            cut: false,
+          },
+          escaping: ESCAPINGS.indexOf("a JSON object's value"),
+        }),
+      },
+    ],
+  },
+  resolve: resolveEscaping,
+  reached: (plan) => [
+    plan.escaping,
+    ...(plan.shapes.includes(VALUE_UNDER_ITS_KEY) ? [UNDER_ITS_KEY] : []),
+    ...(plan.fromCap ? [CAP_TEXT] : []),
+  ],
+  // The model: the secrets. Which of them the note's own redaction hides, its observation says.
+  model: (plan) => ({ secrets: plan.secrets, escaping: plan.escaping }),
+  driver: (plan, observe) => {
+    observe(
+      "redactSecretLike(note)",
+      attempt(() => redactSecretLike(plan.text))
+    );
+    observe(
+      "redactSecretLike(escaped note)",
+      attempt(() => redactSecretLike(plan.escaped))
+    );
+  },
+  check: (_plan, observations, expected) => {
+    const law = "escaping hides what raw hides";
+    const raw = returnedOrThrew<string>(observations, "redactSecretLike(note)", law);
+    if ("verdict" in raw) return raw.verdict;
+    const escaped = returnedOrThrew<string>(observations, "redactSecretLike(escaped note)", law);
+    if ("verdict" in escaped) return escaped.verdict;
+    const hidden = expected.secrets.filter(
+      (secret) => leakedRun(raw.value, [secret]) === undefined
+    );
+    const run = leakedRun(escaped.value, hidden);
+    return run === undefined
+      ? pass
+      : violation(
+          "redactSecretLike(escaped note)",
+          `the note ${expected.escaping} shows ${JSON.stringify(run)} of a secret that the note itself hides`,
+          law
+        );
+  },
+  calibrations: [
+    // Main's output (98b7a7588ed): the marker stops at the escaped quote, and the value stays.
+    {
+      name: "the escaped note shows the glued value, as main's output does",
+      law: "escaping hides what raw hides",
+      history: { constructed: `${ESCAPING_WITNESSES[0]}, escaped once` },
+      corrupt: (trace, plan) =>
+        trace.map((observation) =>
+          observation.checkpoint === "redactSecretLike(escaped note)"
+            ? {
+                ...observation,
+                value: { returned: plan.escaped.replace("password=_", "password=[redacted]") },
+              }
+            : observation
+        ),
+    },
+    {
+      name: "the escaped note comes back unredacted",
+      law: "escaping hides what raw hides",
+      history: { constructed: `${ESCAPING_WITNESSES[1]}, escaped twice` },
+      corrupt: (trace, plan) =>
+        trace.map((observation) =>
+          observation.checkpoint === "redactSecretLike(escaped note)"
+            ? { ...observation, value: { returned: plan.escaped } }
             : observation
         ),
     },
