@@ -433,5 +433,10 @@ describe("archiving a creator cascades over the workspaces its tasks created", (
       expect(await exists(checkoutsById.get(id)!)).toBe(true);
     }
     expect(findWorkspaceInConfig(backend.config, otherId)?.archivedAt).toBeUndefined();
+    // Only a removal moves a creator link; an archive keeps it, so unarchiving restores the tree.
+    expect(findWorkspaceInConfig(backend.config, createdId)?.creatorWorkspaceId).toBe(creatorId);
+    expect(findWorkspaceInConfig(backend.config, createdChildId)?.creatorWorkspaceId).toBe(
+      createdId
+    );
   });
 });

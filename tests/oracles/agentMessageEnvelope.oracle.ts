@@ -200,10 +200,11 @@ function stringsOf(value: unknown, out: string[] = []): string[] {
 
 /**
  * The recipient's reading of the sender, by the routing relation's meaning
- * (agentPeerMessageBroker.ts PEER_PATH_RELATIONSHIPS' JSDoc): the target is the sender's
- * ancestor, so the sender is its descendant; the target is the sender's own sub-agent, so the
- * sender is its ancestor (its creator or above); the target is the sender's main chat, so the
- * sender is its side chat.
+ * (agentPeerMessageBroker.ts PEER_PATH_RELATIONSHIPS' JSDoc). The relation is the target's place
+ * in the creator tree, where a sub-agent and a workspace that task(kind: "workspace") created
+ * both sit under their creator: the target is the sender's ancestor, so the sender is its
+ * descendant; the target is below the sender, so the sender is its ancestor (its creator or
+ * above); the target is the sender's main chat, so the sender is its side chat.
  */
 const RELATIONSHIP_OF: Record<AgentMessageRouteRelation, AgentMessageRelationship> = {
   peer: "sibling",

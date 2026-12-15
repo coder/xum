@@ -122,7 +122,11 @@ describe("creatorWorkspaceId backfill on load", () => {
     expect(diskRows().find((row) => row.id === "orphan0001")?.parentWorkspaceId).toBe("removed001");
   });
 
-  it("keeps a creator written at creation even after that creator is gone", async () => {
+  // Removal now moves a creator's workspaces up in the write that drops its row (see "removing a
+  // creator" below), so only a creator removed by an older build, or a creator that leaves a row
+  // with a parent no creator above it, stays named. Load keeps that link: it cannot know whom the
+  // gone creator was created by, and the link reads as top level.
+  it("keeps a stored creator that an older build removed", async () => {
     writeRows([
       { id: "root000001", name: "root", path: "/tmp/r" },
       // Written by the creating backend; the parent link names another workspace.

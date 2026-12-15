@@ -183,7 +183,8 @@ describe("the sidebar tree follows the creator", () => {
     const rows = [
       workspace("creator"),
       created("nested", "creator"),
-      // Creator archived or removed.
+      // Creator archived (an archive cascades over its workspaces, which can be unarchived alone)
+      // or removed by an older build: a removal now moves them up to the next creator.
       created("orphan", "gone"),
       // Parent row gone: the backend names no creator. Old sub-agents like this must stay hidden.
       workspace("stale-sub-agent", { parentWorkspaceId: "gone", taskStatus: "running" }),
