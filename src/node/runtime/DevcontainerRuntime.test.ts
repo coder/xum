@@ -8,7 +8,7 @@ import { DevcontainerRuntime } from "./DevcontainerRuntime";
 import type { ToolExecutionOptions } from "ai";
 import type { ExecOptions, ExecStream } from "./Runtime";
 import { MISSING_CWD_COMMANDS, MULTI_LINE_COMMAND_CASES } from "./testRemoteRuntime";
-import { execBuffered } from "@/node/utils/runtime/helpers";
+import { execBuffered, writeFileString } from "@/node/utils/runtime/helpers";
 import { createFileEditInsertTool } from "@/node/services/tools/file_edit_insert";
 import { createFileReadTool } from "@/node/services/tools/file_read";
 import { createTestToolConfig } from "@/node/services/tools/testHelpers";
@@ -365,9 +365,8 @@ describe("DevcontainerRuntime.writeFile in the container", () => {
       try {
         await fs.mkdir(path.join(container, "folder"));
         const runtime = createRuntime({ currentWorkspacePath: binDir });
-        const writer = runtime.writeFile(path.join(container, "folder")).getWriter();
-        const failed = await writer.write(new TextEncoder().encode("text")).then(
-          () => writer.close().then(() => false),
+        const failed = await writeFileString(runtime, path.join(container, "folder"), "text").then(
+          () => false,
           () => true
         );
         expect({
