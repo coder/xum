@@ -489,14 +489,13 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
     specs: WorkflowAgentSpec[],
     lifecycle: AgentTaskLifecycle | undefined
   ): Promise<CreatedAgentTask[]> {
+    // Every task service that runs workflows batches (createProductionWorkflowTaskAdapter and the
+    // CLI's TaskService), and a replacement is published only by createMany's single-use commit.
+    assert(
+      this.taskService.createMany != null,
+      "WorkflowTaskServiceAdapter: creating sub-agent tasks requires createMany"
+    );
     const replaces = lifecycle?.retires?.some((claim) => claim != null) === true;
-    if (this.taskService.createMany == null) {
-      // A replacement is published only by createMany's single-use commit: the one-by-one create()
-      // fallback cannot consume a claim, so it must never publish one.
-      assert(!replaces, "WorkflowTaskServiceAdapter: a replacement requires createMany");
-      return await this.createSubagentsOneByOne(specs, lifecycle);
-    }
-
     const createResult = await this.taskService.createMany(
       specs.map((spec) => this.buildCreateArgs(spec)),
       createManyOptions(lifecycle, replaces)
@@ -514,26 +513,6 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
       assert(result.taskId.length > 0, "createAgentTasks: taskId is required");
       return { taskId: result.taskId, status: result.status };
     });
-  }
-
-  private async createSubagentsOneByOne(
-    specs: WorkflowAgentSpec[],
-    lifecycle: AgentTaskLifecycle | undefined
-  ): Promise<CreatedAgentTask[]> {
-    const created: CreatedAgentTask[] = [];
-    for (const [index, spec] of specs.entries()) {
-      // Single-task creation has no cancellable admission; the signal can only stop the
-      // next reservation from starting.
-      throwIfReservationCanceled(lifecycle?.abortSignal, spec.id);
-      const createResult = await this.taskService.create(this.buildCreateArgs(spec));
-      if (!createResult.success) {
-        throw new Error(`Workflow agent reservation failed: ${createResult.error}`);
-      }
-      assert(createResult.data.taskId.length > 0, "createAgentTasks: taskId is required");
-      await lifecycle?.onTaskCreated?.(index, createResult.data.taskId);
-      created.push({ taskId: createResult.data.taskId, status: createResult.data.status });
-    }
-    return created;
   }
 
   private buildCreateArgs(
