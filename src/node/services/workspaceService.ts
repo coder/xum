@@ -13313,22 +13313,23 @@ export class WorkspaceService
 
   /**
    * Why deleting this workspace's checkout would delete another workspace's: a
-   * task(kind: "workspace") target with isolation "none" lives in it. Removal refuses while any
-   * such target exists, archived or not, since the target would keep a creator link to a removed
-   * row and unarchive into a deleted checkout. An archive or worktree deletion keeps this row, and
-   * an archived target unarchives only into a checkout that is there (unarchiveCheckoutRefusal), so those refuse only
-   * while a target lives. The checks sit at the sinks, so no forced or cascading removal, and no
-   * startup cleanup, gets past them.
+   * task(kind: "workspace") target with isolation "none" lives in it. Removal and a worktree
+   * deletion count every such target, archived or not: an archived target unarchives into this
+   * checkout, and a removal would also leave its creator link pointing at a removed row (#8700's
+   * keep cascade archives the targets of an archived owner, so a worktree deletion meets only
+   * archived ones). An archive counts only living targets, since an archived one unarchives only
+   * after this workspace, into a checkout that is there (unarchiveCheckoutRefusal). The checks sit
+   * at the sinks, so no forced or cascading removal, and no startup cleanup, gets past them.
    */
   private lentCheckoutRefusal(
     workspaceId: string,
-    deletion: "remove" | { deleteCheckout: string }
+    deletion: { action: string; counts: "every" | "living" }
   ): string | undefined {
     const borrowers = listCheckoutBorrowers(
       this.config.loadConfigOrDefault().projects,
       workspaceId
     ).filter(
-      (row) => deletion === "remove" || !isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
+      (row) => deletion.counts === "every" || !isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
     );
     if (borrowers.length === 0) return undefined;
     const names = borrowers
@@ -13338,9 +13339,11 @@ export class WorkspaceService
           : describeWorkspaceRow(row)
       )
       .join(", ");
-    return deletion === "remove"
-      ? `Cannot remove this workspace: ${names} works in its checkout (isolation "none") and would lose it. Remove that workspace first; archiving it is not enough.`
-      : `Cannot ${deletion.deleteCheckout}: ${names} works in its checkout (isolation "none") and would lose it. Remove or archive that workspace first.`;
+    const advice =
+      deletion.counts === "every"
+        ? "Remove that workspace first; archiving it is not enough."
+        : "Remove or archive that workspace first.";
+    return `Cannot ${deletion.action}: ${names} works in its checkout (isolation "none") and would lose it. ${advice}`;
   }
 
   /** A removal's refusals that depend on the workspaces around it, after its pendingRemoval claim. */
@@ -13348,7 +13351,10 @@ export class WorkspaceService
     if (this.agentTaskIntegration?.hasDescendantAgentTasks(workspaceId) === true) {
       return DESCENDANT_WORKSPACE_REMOVE_ERROR;
     }
-    return this.lentCheckoutRefusal(workspaceId, "remove");
+    return this.lentCheckoutRefusal(workspaceId, {
+      action: "remove this workspace",
+      counts: "every",
+    });
   }
 
   /** An archive that would delete what it must not: a lent checkout, or a forbidden Coder box. */
@@ -13369,7 +13375,8 @@ export class WorkspaceService
         archive.remoteBoxBehavior === "delete");
     return deletesCheckout
       ? this.lentCheckoutRefusal(archive.workspaceId, {
-          deleteCheckout: "archive this workspace and delete its checkout",
+          action: "archive this workspace and delete its checkout",
+          counts: "living",
         })
       : undefined;
   }
@@ -13380,7 +13387,8 @@ export class WorkspaceService
       return "Shared-checkout sub-agents do not own a managed worktree";
     }
     return this.lentCheckoutRefusal(metadata.id, {
-      deleteCheckout: "delete this workspace's checkout",
+      action: "delete this workspace's checkout",
+      counts: "every",
     });
   }
 
