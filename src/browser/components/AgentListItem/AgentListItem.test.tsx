@@ -1159,34 +1159,43 @@ describe("AgentListItem", () => {
     expect(elbow.getAttribute("style")).toContain(`width: ${width}`);
   });
 
+  // Archive is in every workspace's menu, sub-agents included; only the heartbeat icon stays
+  // a created workspace's.
   test.each([
-    { kind: "a created workspace keeps", link: { creatorWorkspaceId: "creator" }, keeps: true },
     {
-      kind: "a sub-agent lacks",
-      link: { parentWorkspaceId: "creator", creatorWorkspaceId: "creator" },
-      keeps: false,
+      kind: "a created workspace shows",
+      link: { creatorWorkspaceId: "creator" },
+      showsHeartbeat: true,
     },
-  ])("nested under its creator, $kind Archive and the heartbeat icon", async ({ link, keeps }) => {
-    mockRowMenuOpen = true;
-    const onArchiveWorkspace = mock(() => Promise.resolve());
-    const { row } = renderWorkspaceItem({
-      metadata: { ...createHeartbeatMetadata(), ...link },
-      rowRenderMeta: SUBAGENT_ROW_META,
-      onArchiveWorkspace,
-    });
-    // The open menu positions itself asynchronously.
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
+    {
+      kind: "a sub-agent hides",
+      link: { parentWorkspaceId: "creator", creatorWorkspaceId: "creator" },
+      showsHeartbeat: false,
+    },
+  ])(
+    "nested under its creator, $kind the heartbeat icon and keeps Archive",
+    async ({ link, showsHeartbeat }) => {
+      mockRowMenuOpen = true;
+      const onArchiveWorkspace = mock(() => Promise.resolve());
+      const { row } = renderWorkspaceItem({
+        metadata: { ...createHeartbeatMetadata(), ...link },
+        rowRenderMeta: SUBAGENT_ROW_META,
+        onArchiveWorkspace,
+      });
+      // The open menu positions itself asynchronously.
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
 
-    expect(within(row).queryByTestId("heartbeat-icon") != null).toBe(keeps);
-    const archiveItem = Array.from(document.body.querySelectorAll("button")).find((button) =>
-      button.textContent?.includes("Archive workspace")
-    );
-    expect(archiveItem != null).toBe(keeps);
-    archiveItem?.click();
-    expect(onArchiveWorkspace).toHaveBeenCalledTimes(keeps ? 1 : 0);
-  });
+      expect(within(row).queryByTestId("heartbeat-icon") != null).toBe(showsHeartbeat);
+      const archiveItem = Array.from(document.body.querySelectorAll("button")).find((button) =>
+        button.textContent?.includes("Archive workspace")
+      );
+      expect(archiveItem != null).toBe(true);
+      archiveItem?.click();
+      expect(onArchiveWorkspace).toHaveBeenCalledTimes(1);
+    }
+  );
 
   test("keeps the sub-agent elbow active during live interrupted-state fallback", () => {
     const { view } = renderWorkspaceItem({
