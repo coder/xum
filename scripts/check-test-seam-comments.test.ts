@@ -234,6 +234,7 @@ test("separates production sources from tests, support code, stories and generat
     "src/browser/stories/mocks/data.js",
     "src/node/services/aiService.md",
     "src/node/services/taskService.testHarness.ts",
+    "src/node/services/historyService.tear.ts",
     "src/node/services/taskWorkspaceSeam.testUtils.ts",
     "src/browser/features/desktop/desktopRfb.test-fixture.ts",
     "src/node/runtime/testRemoteRuntime.ts",

@@ -466,6 +466,10 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-xum
       - run: make check-oracles
+      # The tear pilot: tests/tear/history.tear.ts drives the history flow that historyLoad's
+      # laws cover, with appends, removals and reads from two backends at once (about 45 s).
+      - name: tear model tests
+        run: make test-tear
 
   test-integration:
     name: Test / Integration (${{ matrix.shard }}/${{ strategy.job-total }})

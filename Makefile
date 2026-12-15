@@ -155,7 +155,7 @@ include fmt.mk
 .PHONY: all build dev start clean help
 .PHONY: build-renderer version build-icons build-static build-docker-runtime verify-docker-runtime-artifacts
 .PHONY: lint lint-eslint lint-full lint-fix check-oxlint-config check-no-css-zoom typecheck static-check static-check-full
-.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts test-oracles test-oracles-affected check-oracles
+.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts test-oracles test-oracles-affected check-oracles test-tear
 .PHONY: formal-check
 .PHONY: test-bugbash-repros test-bugbash-known-failures bugbash-sandbox-key bugbash-sandbox-image bugbash-sandbox-publish bug-bash-sandbox-recover bug-bash-sandbox-check test-bugbash-repros-sandbox
 .PHONY: test test-unit test-unit-ci update-test-unit-timings test-host-proof test-integration test-watch test-coverage test-e2e test-e2e-perf perf-tape-replay smoke-test
@@ -725,6 +725,13 @@ test-oracles-affected: node_modules/.installed src/version.ts ## Run the gap che
 # It judges no gaps, so it is no substitute for test-oracles when you change an oracle.
 check-oracles: node_modules/.installed src/version.ts ## Fail when an oracle law fails (CI; agents use test-oracles)
 	@node_modules/.bin/vitest run --config vitest.oracle.config.mts
+
+# tear model tests (@anomaly/tear, every *.tear.ts): seeded sequences of actions, some of them
+# concurrent, against the real code, with failures shrunk to a replay token. `tear test` runs
+# them in Bun and loads no preload. TEAR_ARGS takes more of its flags (--seed N, --plant-bug).
+TEAR_FILES = $(shell git ls-files --cached --others --exclude-standard -- '*.tear.ts')
+test-tear: node_modules/.installed src/version.ts ## Run the tear model tests (*.tear.ts) [TEAR_ARGS="--seed N"]
+	@node_modules/.bin/tear test $(TEAR_FILES) --runs 200 $(TEAR_ARGS)
 
 formal-check: ## Model-check that a Stop ends the auto-retry loop (TLA+/TLC, Java 11+; see .xum/skills/formal-stop-retry)
 	@./.xum/skills/formal-stop-retry/check.sh

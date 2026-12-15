@@ -23,6 +23,8 @@ export function isTestSupportPath(relPath) {
   // foo.test.ts, foo.spec.ts, foo.testHarness.ts, foo.testUtils.ts, foo.testChild.ts,
   // foo.test-fixture.ts, foo.stories.tsx.
   if (/\.(?:test|spec)[\w-]*\.[cm]?[jt]sx?$/.test(base)) return true;
+  // tear's model tests: foo.tear.ts, foo.tear.tsx.
+  if (/\.tear\.[cm]?[jt]sx?$/.test(base)) return true;
   if (/\.stories\.[cm]?[jt]sx?$/.test(base)) return true;
   // testUtils.ts, testHelpers.ts, testRemoteRuntime.ts, test-isolation.d.ts.
   if (/^test(?:[A-Z_.-])/.test(base)) return true;
