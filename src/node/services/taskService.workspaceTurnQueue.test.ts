@@ -317,6 +317,42 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     expect(sentPrompts()).toEqual(["First"]);
   });
 
+  test("a waiting call starts when a slot frees that sends this backend no signal", async () => {
+    const { config, parentId, manager, startTurn, sentPrompts, settle } = await setUp(1);
+    manager.parallelSlotRecheckMs = 50;
+    // Another backend's sub-agent holds the only slot, and finishes there.
+    const setForeignTaskStatus = (taskStatus: "running" | "reported") =>
+      config.editConfig((cfg) => {
+        const project = [...cfg.projects.values()].find((candidate) =>
+          candidate.workspaces.some((workspace) => workspace.id === parentId)
+        );
+        const row = project?.workspaces.find((workspace) => workspace.id === "foreign-task");
+        if (row != null) row.taskStatus = taskStatus;
+        else {
+          project?.workspaces.push({
+            path: path.join(rootDir, "foreign-task"),
+            id: "foreign-task",
+            name: "foreign-task",
+            createdAt: "2026-12-15T00:00:00.000Z",
+            runtimeConfig: { type: "local" },
+            parentWorkspaceId: parentId,
+            agentId: "explore",
+            taskStatus,
+          });
+        }
+        return cfg;
+      });
+    await setForeignTaskStatus("running");
+    const first = track(startTurn("First"));
+    await settle();
+    expect(first.returned).toBe(false);
+
+    await setForeignTaskStatus("reported");
+
+    expect(await first.promise).toMatchObject({ success: true, data: { status: "running" } });
+    expect(sentPrompts()).toEqual(["First"]);
+  });
+
   test("a follow-up to an idle workspace over the limit waits, then starts there", async () => {
     const { parentId, taskService, startTurn, sentPrompts, settle } = await setUp(1);
     const first = await startTurn("First");
