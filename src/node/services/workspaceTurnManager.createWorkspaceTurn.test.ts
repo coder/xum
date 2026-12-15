@@ -150,6 +150,39 @@ describe("WorkspaceTurnManager", () => {
     expect(createCall[2]).toBe("sidebar-k3m9");
   });
 
+  test("createWorkspaceTurn bases a shared SSH workspace's new workspace on its checkout's branch", async () => {
+    const config = await createTestConfig(rootDir);
+    stubStableIds(config, ["childworkspace", "turnhandle"]);
+    const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+    // An isolation "none" workspace on SSH: its name is synthetic, and the checkout it shares
+    // stays on the branch recorded when it was created.
+    await config.editConfig((cfg) => {
+      const owner = cfg.projects.get(projectPath)?.workspaces.find((ws) => ws.id === parentId);
+      if (owner == null) throw new Error("the owner must exist");
+      owner.name = `shared-${parentId}`;
+      owner.runtimeConfig = { type: "ssh", host: "peer.example", srcBaseDir: "/home/user/src" };
+      owner.taskIsolation = "none";
+      owner.taskTrunkBranch = "creator-branch";
+      return cfg;
+    });
+    const createWorkspace = makeWorkspaceTurnCreateMock(config, projectPath);
+    const workspaceMocks = createWorkspaceServiceMocks({ create: createWorkspace });
+    const { taskService } = createWorkspaceTurnManagerHarness(config, {
+      workspaceService: workspaceMocks.workspaceService,
+    });
+
+    const result = await taskService.createWorkspaceTurn({
+      ownerWorkspaceId: parentId,
+      prompt: "Summarize the repo",
+      title: "Workspace turn",
+      workspace: { mode: "new" },
+    });
+
+    expect(result.success).toBe(true);
+    const createCall = createWorkspace.mock.calls[0] as unknown[];
+    expect(createCall[2]).toBe("creator-branch");
+  });
+
   test("createWorkspaceTurn creates delegated targets without default unrelated-messaging consent", async () => {
     const config = await createTestConfig(rootDir);
     stubStableIds(config, ["childworkspace", "turnhandle"]);
