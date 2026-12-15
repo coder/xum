@@ -110,6 +110,8 @@ interface RowHistory {
   creator: number;
   parent: number;
   recency: number;
+  /** False for a workspace that never ran: it has no ledger. */
+  ran: boolean;
 }
 interface History {
   rows: RowHistory[];
@@ -122,6 +124,7 @@ const rowArb: fc.Arbitrary<RowHistory> = fc.record({
   creator: fc.nat({ max: MAX_ROWS }),
   parent: fc.nat({ max: MAX_ROWS }),
   recency: fc.nat({ max: 40 }),
+  ran: fc.boolean(),
 });
 const historyArb: fc.Arbitrary<History> = fc.record({
   rows: fc.array(rowArb, { minLength: 1, maxLength: MAX_ROWS }),
@@ -140,7 +143,10 @@ interface PlanRow {
   creatorWorkspaceId?: string | number;
   parentWorkspaceId?: string;
   recency: number;
-  /** This row's own usage: input tokens, distinct powers of two, so every sum names its rows. */
+  /**
+   * This row's own usage: input tokens, distinct powers of two, so every sum names its rows; 0 for
+   * a row that never ran.
+   */
   tokens: number;
 }
 interface Plan {
@@ -183,7 +189,7 @@ function resolve(history: History): Plan {
       id: idOf(index),
       ...linksOf(row, history.rows.length),
       recency: row.recency,
-      tokens: 2 ** index,
+      tokens: row.ran ? 2 ** index : 0,
     })
   );
   const living = new Set(rows.map((row) => row.id));
@@ -267,8 +273,9 @@ type Projection = Record<string, SubtreeUsage>;
 
 /**
  * The open-usage projection of `root`: per direct child, the count and the sum of the ledgers of
- * its subtree's workspaces, leaving out one whose usage is already in its creator's ledger
- * (`rolledUp`, between a removal's rollup and its config write).
+ * its subtree's workspaces that hold usage, leaving out one whose usage is already in its
+ * creator's ledger (`rolledUp`, between a removal's rollup and its config write). A workspace with
+ * an empty ledger adds nothing, as the Costs tab counts only workspaces that spent.
  */
 function projectionOf(
   tree: ReadonlyMap<string, string>,
@@ -279,7 +286,7 @@ function projectionOf(
 ): Projection {
   const projection: Projection = {};
   for (const [child, members] of subtreesOf(tree, ids, root)) {
-    const counted = members.filter((id) => id !== rolledUp);
+    const counted = members.filter((id) => id !== rolledUp && (ledgers.get(id) ?? 0) > 0);
     if (counted.length === 0) continue;
     projection[child] = {
       workspaceCount: counted.length,
@@ -416,7 +423,7 @@ async function openRoot(plan: Plan): Promise<Root> {
   await config.editConfig((cfg) => cfg);
   await config.editConfig((cfg) => cfg);
   const usage = new SessionUsageService(config, new HistoryService(config));
-  for (const row of plan.rows) {
+  for (const row of plan.rows.filter((planned) => planned.tokens > 0)) {
     await usage.recordUsage(row.id, MODEL, {
       input: { tokens: row.tokens },
       output: { tokens: 0 },
@@ -666,6 +673,8 @@ const STATES = {
   hidden: "a sub-agent the sidebar hides",
   underHidden: "a workspace under a hidden sub-agent",
   cycleSplit: "a cycle that a hidden sub-agent breaks in two",
+  idleCreator: "a workspace that never ran above one that did",
+  idleCreated: "a workspace that never ran below a creator",
   deep: "three creator hops",
 } as const;
 const REMOVAL_STATES = {
@@ -742,6 +751,13 @@ function readerStates(plan: Plan): string[] {
       plan.rows.some((row) => onCycle(row.id) && !(row.id in sidebar)) &&
       plan.rows.filter((row) => onCycle(row.id) && row.id in sidebar).length >= 2,
     [STATES.deep]: plan.rows.some((row) => depthIn(tree, row.id) >= 3),
+    // The projection reads a creator's ledger and each descendant's; either can be missing.
+    [STATES.idleCreator]: plan.rows.some(
+      (row) =>
+        row.tokens === 0 &&
+        plan.rows.some((other) => other.tokens > 0 && isBelow(tree, row.id, other.id))
+    ),
+    [STATES.idleCreated]: plan.rows.some((row) => row.tokens === 0 && tree.has(row.id)),
   };
   return Object.keys(holds).filter((state) => holds[state]);
 }
@@ -791,11 +807,12 @@ function removalStates(plan: Plan): string[] {
 // Constructed histories and calibrations
 
 const GONE = MAX_ROWS;
-const row = (kind: RowKind, creator = GONE, parent = GONE): RowHistory => ({
+const row = (kind: RowKind, creator = GONE, parent = GONE, ran = true): RowHistory => ({
   kind,
   creator,
   parent,
   recency: 0,
+  ran,
 });
 /** The rows first, then the generated ones, which cannot change the rows' own links. */
 const withRows = (base: History, rows: RowHistory[]): History => ({
@@ -868,6 +885,17 @@ const READER_CONSTRUCTED = [
     enters: [STATES.cycle, STATES.hidden, STATES.cycleSplit],
     build: (base: History): History =>
       withRows(base, [row("created", 1), row("created", 2), row("apart", 0, 3), row("user")]),
+  },
+  {
+    // Row 0 and row 2 never ran: the projection meets a missing ledger above and below row 1.
+    name: "workspaces that never ran in a tree",
+    enters: [STATES.created, STATES.idleCreator, STATES.idleCreated],
+    build: (base: History): History =>
+      withRows(base, [
+        row("user", GONE, GONE, false),
+        row("created", 0),
+        row("created", 1, GONE, false),
+      ]),
   },
   {
     name: "three creator hops",
