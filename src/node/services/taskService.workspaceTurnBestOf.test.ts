@@ -13,7 +13,10 @@ import type { Workspace as WorkspaceConfigEntry } from "@/node/config";
 import { DesktopInputCoordinator } from "@/node/services/desktop/DesktopInputCoordinator";
 import { HistoryService } from "@/node/services/historyService";
 import { InitStateManager } from "@/node/services/initStateManager";
-import type { WorkspaceTurnTaskHandleRecord } from "@/node/services/taskHandleStore";
+import type {
+  TaskHandleStore,
+  WorkspaceTurnTaskHandleRecord,
+} from "@/node/services/taskHandleStore";
 import {
   collectFullHistory,
   createTaskServiceTestRoot,
@@ -1513,6 +1516,62 @@ describe("the desktop of a workspace turn", () => {
       expect(s.row(record.workspaceId)?.taskDesktopOwnerWorkspaceId).toBeUndefined();
       expect(desktops.resolveTarget(record.workspaceId).ownerWorkspaceId).toBe(record.workspaceId);
     }
+  });
+
+  // The loan ends with the delegated turn. The user may then open the workspace and run turns of
+  // their own there, and nothing marks such a turn active on the creator's desktop: it must drive
+  // the workspace's own desktop, as any workspace does, and leave the creator's free.
+  test("a shared one's loan ends with its turn: a later turn there drives its own desktop", async () => {
+    const s = await setUp();
+    await s.runTask(SHARED, "call-first");
+    const [first] = await s.candidates();
+    await s.finish(first, "done");
+
+    const desktops = new DesktopInputCoordinator(s.config);
+    expect(desktops.resolveTarget(first.workspaceId).ownerWorkspaceId).toBe(first.workspaceId);
+    expect(await desktops.withInput(first.workspaceId, () => Promise.resolve("typed"))).toBe(
+      "typed"
+    );
+    expect(await desktops.withInput(s.creator, () => Promise.resolve("clicked"))).toBe("clicked");
+    await s.runTask(SHARED, "call-second");
+    const second = (await s.candidates())[1];
+    expect(desktops.resolveTarget(second.workspaceId).ownerWorkspaceId).toBe(s.creator);
+    expect(await desktops.withInput(second.workspaceId, () => Promise.resolve("typed"))).toBe(
+      "typed"
+    );
+    // The user's turn in the first workspace still drives its own desktop beside the new borrower.
+    expect(await desktops.withInput(first.workspaceId, () => Promise.resolve("typed"))).toBe(
+      "typed"
+    );
+  });
+
+  // A follow-up (workspace.mode "existing") may not ask for a desktop, and the loan it would
+  // continue has ended: it runs on the workspace's own desktop and blocks no shared borrower.
+  test("a follow-up turn after the loan ended takes no part of its creator's desktop", async () => {
+    const s = await setUp();
+    await s.runTask(SHARED, "call-first");
+    const [first] = await s.candidates();
+    await s.finish(first, "done");
+
+    await s.runTask(
+      {
+        kind: "workspace",
+        prompt: "Check the result",
+        title: "Operator",
+        workspace: { mode: "existing", workspaceId: first.workspaceId },
+        run_in_background: true,
+      },
+      "call-follow-up"
+    );
+    expect((await s.manager.listWorkspaceTurnTasks(s.creator)).map((r) => r.status)).toEqual([
+      "completed",
+      "running",
+    ]);
+    await s.runTask(SHARED, "call-second");
+    const second = (await s.candidates())[1];
+    const desktops = new DesktopInputCoordinator(s.config);
+    expect(desktops.resolveTarget(second.workspaceId).ownerWorkspaceId).toBe(s.creator);
+    expect(desktops.resolveTarget(first.workspaceId).ownerWorkspaceId).toBe(first.workspaceId);
   });
 
   test("n > 1 on a shared desktop is refused before any workspace is created", async () => {
