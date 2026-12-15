@@ -137,7 +137,11 @@ import { stripTrailingSlashes } from "@/node/utils/pathUtils";
 import { isProviderAutoRouteEligible } from "@/node/utils/providerRequirements";
 import { getContainerName as getDockerContainerName } from "@/node/runtime/DockerRuntime";
 import { deriveProjectHierarchy } from "@/common/utils/subProjects";
-import { backfillCreatorWorkspaceIds } from "./creatorWorkspaceIds";
+import { backfillCreatorWorkspaceIds, relinkCreatedWorkspaces } from "./creatorWorkspaceIds";
+import {
+  keepIsolationOfCreatedWorkspaces,
+  normalizeInheritedMessagingIsolation,
+} from "./messagingIsolation";
 import { deriveSharedTaskCheckouts } from "./sharedTaskCheckouts";
 import { loadOrCreateInstallationId } from "./installationIdentity";
 import {
@@ -1147,7 +1151,9 @@ function normalizeProjectRuntimeSettings(projectConfig: ProjectConfig): ProjectC
 
   const workspaces = Array.isArray(record.workspaces) ? record.workspaces : [];
   next.workspaces = workspaces.map((workspace) =>
-    normalizePersistedWorkspace(normalizeBirthStamp(workspace))
+    normalizePersistedWorkspace(
+      normalizeBirthStamp(normalizeInheritedMessagingIsolation(workspace))
+    )
   );
 
   const projectKind = normalizeProjectKind(record.projectKind);
@@ -5855,9 +5861,12 @@ export class Config {
           ...workspaceEntry,
           taskAttemptId: existing.taskAttemptId,
           taskAttemptUnproven: existing.taskAttemptUnproven,
-          // Written once at creation (CREATOR_WORKSPACE_ID_DESCRIPTION): kept from the row, so a
-          // metadata round trip can neither drop the link nor name another creator.
+          // Backend-owned (CREATOR_WORKSPACE_ID_DESCRIPTION): kept from the row, so a metadata
+          // round trip can neither drop the link nor name another creator.
           creatorWorkspaceId: existing.creatorWorkspaceId,
+          // Written only by removal and unpublished: a round trip must not lift the isolation a
+          // moved workspace kept (keepIsolationOfCreatedWorkspaces).
+          inheritedMessagingIsolation: existing.inheritedMessagingIsolation,
           // Server-owned, not part of WorkspaceMetadata (see TaskLaunchStart in taskService).
           taskPromptSendId: existing.taskPromptSendId,
           taskAttemptRetiredBy: existing.taskAttemptRetiredBy,
@@ -5899,7 +5908,13 @@ export class Config {
    *   it still carries that marker (throws otherwise), so a removal whose marker another backend
    *   took over cannot deregister the workspace under it.
    */
-  async removeWorkspace(workspaceId: string, options?: { removalId?: string }): Promise<void> {
+  /**
+   * Deregister a workspace. The workspaces it created move up to its own creator in the same
+   * write (relinkCreatedWorkspaces), keeping the messaging isolation they inherited from it
+   * (keepIsolationOfCreatedWorkspaces); returns their IDs, whose nesting the caller republishes.
+   */
+  async removeWorkspace(workspaceId: string, options?: { removalId?: string }): Promise<string[]> {
+    let moved: string[] = [];
     await this.editConfig((config) => {
       if (options?.removalId != null) {
         const row = [...config.projects.values()]
@@ -5909,6 +5924,10 @@ export class Config {
           throw new Error(`Workspace ${workspaceId} is no longer held by this removal`);
         }
       }
+      keepIsolationOfCreatedWorkspaces(config, workspaceId, (id) =>
+        this.getLegacyTaskVariantGroup(id)
+      );
+      moved = relinkCreatedWorkspaces(config.projects, workspaceId);
       let workspaceFound = false;
 
       for (const [_projectPath, project] of config.projects) {
@@ -5926,6 +5945,7 @@ export class Config {
 
       return config;
     });
+    return moved;
   }
 
   /**

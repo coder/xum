@@ -172,8 +172,16 @@ describe("TaskService.createMany preparation paths before the split", () => {
       if (label === "an untrusted project") project.trusted = false;
       if (label === "a parent that already reported") project.workspaces[0].taskStatus = "reported";
       if (label === "a parent too deep for maxTaskNestingDepth") {
-        // The parent is itself a task (depth 1), so its child would be at depth 2.
-        project.workspaces[0].parentWorkspaceId = "rootroot00";
+        // The parent is itself a task of a root that exists (depth 1), so its child would be at
+        // depth 2. A parent row that is gone reads as top level in the creator tree.
+        const parent = project.workspaces[0];
+        project.workspaces.push({
+          ...parent,
+          id: "rootroot00",
+          name: "root",
+          path: `${parent.path}-root`,
+        });
+        parent.parentWorkspaceId = "rootroot00";
       }
     });
     if (label === "a parent too deep for maxTaskNestingDepth") {
@@ -188,7 +196,8 @@ describe("TaskService.createMany preparation paths before the split", () => {
     expect(created.success).toBe(false);
     if (created.success) return;
     expect(created.error).toContain(reason);
-    expect(workspaceIds(config)).toEqual([parentId]);
+    const existing = label === "a parent too deep for maxTaskNestingDepth" ? ["rootroot00"] : [];
+    expect(workspaceIds(config).sort()).toEqual([parentId, ...existing].sort());
     expect(host.sendMessage).not.toHaveBeenCalled();
   });
 

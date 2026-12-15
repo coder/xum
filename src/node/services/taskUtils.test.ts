@@ -5,7 +5,8 @@ import * as path from "node:path";
 
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { DisposableTempDir } from "@/node/services/tempDir";
-import { tryReadGitBranchMatchesOrigin } from "./taskUtils";
+import type { Config } from "@/node/config";
+import { getTaskDepthFromConfig, tryReadGitBranchMatchesOrigin } from "./taskUtils";
 
 function initGitRepo(repoPath: string): void {
   execSync("git init -b main", { cwd: repoPath, stdio: "ignore" });
@@ -59,5 +60,44 @@ describe("tryReadGitBranchMatchesOrigin", () => {
     expect(await tryReadGitBranchMatchesOrigin(runtime, repoPath, "main")).toBe(false);
 
     expect(await tryReadGitBranchMatchesOrigin(runtime, repoPath, "no-such-branch")).toBe(true);
+  });
+});
+
+describe("getTaskDepthFromConfig", () => {
+  const configOf = (
+    workspaces: Array<{ id: string; parentWorkspaceId?: string; creatorWorkspaceId?: string }>
+  ) =>
+    ({
+      projects: new Map([
+        [
+          "/repo",
+          {
+            workspaces: workspaces.map((workspace) => ({
+              ...workspace,
+              path: `/repo/${workspace.id}`,
+            })),
+          },
+        ],
+      ]),
+    }) as unknown as ReturnType<Config["loadConfigOrDefault"]>;
+
+  test("counts a workspace that a task created as one level below its creator", () => {
+    const config = configOf([
+      { id: "root" },
+      { id: "created", creatorWorkspaceId: "root" },
+      { id: "sub-agent", parentWorkspaceId: "created", creatorWorkspaceId: "created" },
+    ]);
+
+    expect(getTaskDepthFromConfig(config, "created")).toBe(1);
+    expect(getTaskDepthFromConfig(config, "sub-agent")).toBe(2);
+  });
+
+  test("a creator cycle reads as top level instead of failing the workspace", () => {
+    const config = configOf([
+      { id: "a", parentWorkspaceId: "b" },
+      { id: "b", parentWorkspaceId: "a" },
+    ]);
+
+    expect(getTaskDepthFromConfig(config, "a")).toBe(0);
   });
 });
