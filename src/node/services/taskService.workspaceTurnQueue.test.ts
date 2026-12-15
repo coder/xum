@@ -27,11 +27,11 @@ import {
  */
 
 /** create() that registers one new workspace per call: target-1, target-2, ... */
-function createDistinctWorkspaces(config: Config, projectPath: string) {
+function createDistinctWorkspaces(config: Config, projectPath: string, idPrefix = "target") {
   let created = 0;
   return mock(async (...args: Parameters<WorkspaceHost["create"]>) => {
     created += 1;
-    const id = `target-${created}`;
+    const id = `${idPrefix}-${created}`;
     const metadata: WorkspaceMetadata = {
       id,
       name: id,
@@ -84,13 +84,23 @@ describe("workspace turns over maxParallelAgentTasks", () => {
       cfg.taskSettings = { maxParallelAgentTasks, maxTaskNestingDepth: 3 };
       return cfg;
     });
+    return { ...(await startBackend(config, parentId, projectPath)), projectPath };
+  }
+
+  /** One Xum backend's task stack over a config root, as a second process on that root has. */
+  async function startBackend(
+    config: Config,
+    parentId: string,
+    projectPath: string,
+    targetIdPrefix = "target"
+  ) {
     // Every accepted send reaches acceptance, as WorkspaceService does once the stream starts.
     const sendMessage = mock(async (...args: unknown[]): Promise<Result<void>> => {
       const internal = args[3] as { onAccepted?: () => Promise<void> | void } | undefined;
       await internal?.onAccepted?.();
       return Ok(undefined);
     });
-    const create = createDistinctWorkspaces(config, projectPath);
+    const create = createDistinctWorkspaces(config, projectPath, targetIdPrefix);
     const { workspaceService } = createWorkspaceServiceMocks({ create, sendMessage });
     const { taskService, aiService } = createTaskServiceHarness(config, { workspaceService });
     const manager = workspaceTurnManagerFor(taskService);
@@ -352,6 +362,58 @@ describe("workspace turns over maxParallelAgentTasks", () => {
 
     expect(await first.promise).toMatchObject({ success: true, data: { status: "running" } });
     expect(sentPrompts()).toEqual(["First"]);
+  });
+
+  test("two backends on one config root wait for each other's slots without counting each other's waiting calls", async () => {
+    const a = await setUp(1);
+    // A second Xum process on the same root, with its own owner workspace.
+    const ownerB = "2222222222";
+    await a.config.editConfig((cfg) => {
+      cfg.projects.get(a.projectPath)?.workspaces.push({
+        path: path.join(rootDir, "owner-b"),
+        id: ownerB,
+        name: "owner-b",
+        createdAt: "2026-12-15T00:00:00.000Z",
+        runtimeConfig: { type: "local" },
+      });
+      return cfg;
+    });
+    const b = await startBackend(
+      await createTestConfig(rootDir),
+      ownerB,
+      a.projectPath,
+      "b-target"
+    );
+    const running = async () => [
+      await a.manager.countActiveWorkspaceTurns(),
+      await b.manager.countActiveWorkspaceTurns(),
+    ];
+
+    const first = await a.startTurn("A first");
+    const fromB = track(b.startTurn("B waits", { ownerWorkspaceId: ownerB }));
+    await b.settle();
+    const fromA = track(a.startTurn("A waits"));
+    await a.settle();
+
+    // Each backend counts the one running turn, and neither the other's waiting call nor its own.
+    expect(await running()).toEqual([1, 1]);
+    expect([fromA.returned, fromB.returned]).toEqual([false, false]);
+
+    // A's freed slot goes to A's waiting call (its drain), and B's next check finds it taken.
+    await endTurn(a.taskService, a.parentId, first);
+    const startedInA = await fromA.promise;
+    expect(startedInA).toMatchObject({ success: true, data: { status: "running" } });
+    await b.settle();
+    expect(fromB.returned).toBe(false);
+    expect(await running()).toEqual([1, 1]);
+
+    // B's check, which no signal from A triggers, takes the next freed slot.
+    await endTurn(a.taskService, a.parentId, startedInA);
+    await b.settle();
+    expect(await fromB.promise).toMatchObject({ success: true, data: { status: "running" } });
+    expect(a.sentPrompts()).toEqual(["A first", "A waits"]);
+    expect(b.sentPrompts()).toEqual(["B waits"]);
+    expect(await running()).toEqual([1, 1]);
   });
 
   test("a follow-up to an idle workspace over the limit waits, then starts there", async () => {
