@@ -126,9 +126,10 @@ const PAST_ITS_LINE_AUTHORITY =
 const BELOW_AN_OPEN_VALUE_AUTHORITY =
   " The limit on a curl cookie whose single-quoted argument opens right before the header's name, below a quoted value that no quote of its kind closes on its own line: main's behavior (main keeps the same secret), the class of #8356. Approved as a limit by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09, on PR 8299. Narrowed by decision of Thomas Kosiewski (GitHub ThomasK33), 2026-12-14, to the half that still leaks, after PR 8682 fixed the rest: only a single-quoted curl cookie holding a key whose quoted value opens behind its argument's close and a double quote, in a note escaped twice, is above such a curl cookie in the limit (the verifier of PR 8686 found that the other value in a single-quoted argument that no `'` closes on its line no longer leaks there); below every other line, its value goes.";
 
-// Option A on the fix of #8684, #8702, #8703 and #8707: the cap law's limit on spliced layers.
+// The cap law's limit on spliced layers, Option A on the fix of #8684, #8702, #8703 and #8707. The
+// follow-up issue is #8737.
 const DECISION_6 =
-  " Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15, Option A on the fix of #8684, #8702, #8703 and #8707: a text that splices two layers of escaping, lines joined by line breaks escaped more times than the escapes inside a credential's own line, is out of the cap law's domain, and the cap law draws no such text until a fix lands (#8737).";
+  " Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15: Option A, approve the limit text above as written (narrow wording) and file the follow-up issue.";
 
 // Secret bodies: letters and digits without lowercase vowels, so no run of a secret can spell a
 // word of an ordinary line or of the `[redacted]` marker.
