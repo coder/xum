@@ -617,6 +617,12 @@ function endDesktopLoan(row: WorkspaceConfigEntry): void {
   delete row.taskExecutionStatus;
 }
 
+/** A settled turn's terminal mirror, or the end of the loan the turn was lent, in one write. */
+function recordTerminalMirror(row: WorkspaceConfigEntry, status: WorkspaceTurnTaskStatus): void {
+  if (lendsDesktopForOneTurn(row)) endDesktopLoan(row);
+  else row.taskExecutionStatus = status;
+}
+
 interface WorkspaceTurnGroupRow {
   workspaceId: string;
   index: number;
@@ -2584,7 +2590,7 @@ export class WorkspaceTurnManager {
       }
     }
 
-    const mirrorsExecution = targetIsAgentWorkspace || this.mirrorsTurnExecution(targetWorkspaceId);
+    const mirrorsExecution = this.turnMirrorsExecution(targetIsAgentWorkspace, targetWorkspaceId);
 
     const agentTaskAi = args.agentTaskAi;
     if (agentTaskAi != null) {
@@ -2861,10 +2867,7 @@ export class WorkspaceTurnManager {
             if (held != null && this.isTerminalWorkspaceTurnStatus(held.status)) return held;
             const base = held ?? current;
             // Read again: a created row's loan may have ended since this turn was planned under it.
-            if (
-              mirrorsExecution &&
-              (targetIsAgentWorkspace || this.mirrorsTurnExecution(targetWorkspaceId))
-            ) {
+            if (this.turnMirrorsExecution(targetIsAgentWorkspace, targetWorkspaceId)) {
               const claimed = await this.desktopInputCoordinator.withAdmission(
                 targetWorkspaceId,
                 () =>
@@ -4840,6 +4843,11 @@ export class WorkspaceTurnManager {
     return mirrorsTurnExecution(
       findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
     );
+  }
+
+  /** Whether a turn on the target mirrors its status: a sub-agent's, or as its row reads now. */
+  private turnMirrorsExecution(targetIsAgentWorkspace: boolean, workspaceId: string): boolean {
+    return targetIsAgentWorkspace || this.mirrorsTurnExecution(workspaceId);
   }
 
   /**
@@ -7681,9 +7689,7 @@ export class WorkspaceTurnManager {
             });
             return;
           }
-          // The settlement that ends a lent turn ends the loan in the same write.
-          if (lendsDesktopForOneTurn(workspace)) endDesktopLoan(workspace);
-          else workspace.taskExecutionStatus = status;
+          recordTerminalMirror(workspace, status);
           settledMatchingMirror = true;
         }
       },
