@@ -98,7 +98,13 @@ export async function consumeBridgedTurnWake(
     WorkspaceTurnManager,
     "getWorkspaceTurnRecord" | "markWorkspaceTurnTerminalAttentionConsumed"
   >,
-  turn: { ownerWorkspaceId: string; consumingWorkspaceId: string; handleId: string },
+  turn: {
+    ownerWorkspaceId: string;
+    consumingWorkspaceId: string;
+    handleId: string;
+    /** The call prints every candidate of the turn's best-of group. */
+    returnedWholeGroup?: boolean;
+  },
   settled: Promise<unknown>
 ): Promise<void> {
   await raceWithAbortAndTimeout(
