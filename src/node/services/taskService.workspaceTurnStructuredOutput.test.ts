@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { createMuxMessage } from "@/common/types/message";
 import type { StreamEndEvent } from "@/common/types/stream";
+import { AttachmentService } from "@/node/services/attachmentService";
 import { readSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
 import { startWorkspaceTurnForTest } from "@/node/services/taskService.shared.testHarness";
 import {
@@ -88,7 +89,7 @@ describe("a workspace turn's structured output", () => {
       path.join(config.sessionsDir, parentId),
       "wst_handle"
     );
-    return { parentId, snapshot, stored };
+    return { config, parentId, snapshot, stored };
   }
 
   test("only the turn's own agent_report that passes the schema is stored", async () => {
@@ -129,5 +130,21 @@ describe("a workspace turn's structured output", () => {
     });
     expect(missing.snapshot?.status).toBe("completed");
     expect(missing.stored).toBeNull();
+  });
+
+  test("a step turn's stored output is its run's: the owner's completed-report index skips it", async () => {
+    const { config, parentId, stored } = await runStepTurn({
+      dir: path.join(rootDir, "index"),
+      finalParts: [agentReportPart({ answer: "42" }), { type: "text", text: "Done" }],
+    });
+    expect(stored?.structuredOutput).toEqual({ answer: "42" });
+
+    // As a workflow-owned sub-agent's report, it reaches the owner through the run's report.
+    const index = await AttachmentService.generateCompletedReportsAttachment({
+      workspaceId: parentId,
+      sessionDir: path.join(config.sessionsDir, parentId),
+      completedBeforeMs: Date.now() + 60_000,
+    });
+    expect(index).toBeNull();
   });
 });

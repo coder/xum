@@ -24396,32 +24396,53 @@ export class TaskService implements AgentTaskIntegration {
         });
         return;
       }
-      const owner = record.ownerWorkspaceId;
-      await upsertSubagentReportArtifact({
-        locks: this.historyService.locks,
-        workspaceId: owner,
-        workspaceSessionDir: path.join(this.config.sessionsDir, owner),
-        childTaskId: record.handleId,
-        parentWorkspaceId: owner,
-        ancestorWorkspaceIds: [
-          owner,
-          ...this.listAncestorWorkspaceIdsUsingParentById(
-            this.buildAgentTaskIndex(cfg).parentById,
-            owner
-          ),
-        ],
-        reportMarkdown:
-          coerceNonEmptyString(record.reportMarkdown) ??
-          STRUCTURED_WORKFLOW_REPORT_PLACEHOLDER_MARKDOWN,
-        title: record.title,
-        structuredOutput: reportArgs.structuredOutput,
-      });
+      await this.upsertWorkspaceTurnReportEntry(
+        record,
+        target.workspace,
+        reportArgs.structuredOutput,
+        cfg
+      );
     } catch (error: unknown) {
       log.error("Failed to record a workspace turn's structured output", {
         handleId: record.handleId,
         error: getErrorMessage(error),
       });
     }
+  }
+
+  /** The owner's report entry for a turn whose target owed structured output (keyed by handle). */
+  private async upsertWorkspaceTurnReportEntry(
+    record: WorkspaceTurnTaskHandleRecord,
+    target: WorkspaceConfigEntry,
+    structuredOutput: unknown,
+    cfg: ProjectsConfig
+  ): Promise<void> {
+    const owner = record.ownerWorkspaceId;
+    const ancestorWorkspaceIds = [
+      owner,
+      ...this.listAncestorWorkspaceIdsUsingParentById(
+        this.buildAgentTaskIndex(cfg).parentById,
+        owner
+      ),
+    ];
+    await upsertSubagentReportArtifact({
+      locks: this.historyService.locks,
+      workspaceId: owner,
+      workspaceSessionDir: path.join(this.config.sessionsDir, owner),
+      childTaskId: record.handleId,
+      parentWorkspaceId: owner,
+      ancestorWorkspaceIds,
+      // A workflow step's turn reaches every ancestor through its run's report, as a
+      // workflow-owned sub-agent's does, so none lists it among its own completed reports.
+      ...(target.workflowTask != null
+        ? { workflowOwnedAncestorWorkspaceIds: ancestorWorkspaceIds }
+        : {}),
+      reportMarkdown:
+        coerceNonEmptyString(record.reportMarkdown) ??
+        STRUCTURED_WORKFLOW_REPORT_PLACEHOLDER_MARKDOWN,
+      title: record.title,
+      structuredOutput,
+    });
   }
 
   /** The latest agent_report of a turn, read from its target's history (none if a newer one failed). */
