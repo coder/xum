@@ -277,6 +277,22 @@ describe("task(kind: workspace) with isolation none", () => {
     expectOwnerCheckoutIntact();
   });
 
+  test("a shared workspace is unarchived only after the workspace whose checkout it works in", async () => {
+    stubStableIds(config, ["sharedhandle", "sharedturn", "sharedtarget"]);
+    await config.editConfig((cfg) => ({ ...cfg, worktreeArchiveBehavior: "snapshot" }));
+    const { manager } = startManager();
+    const target = await createSharedTarget(manager);
+    expect((await harness.service.archive(target.workspaceId)).success).toBe(true);
+    // With no living borrower left, the owner's archive snapshots and removes its checkout.
+    expect((await harness.service.archive(OWNER_ID)).success).toBe(true);
+
+    const refused = await harness.service.unarchive(target.workspaceId);
+    expect(refused.success ? "" : refused.error).toContain(OWNER_ID);
+
+    expect((await harness.service.unarchive(OWNER_ID)).success).toBe(true);
+    expect((await harness.service.unarchive(target.workspaceId)).success).toBe(true);
+  });
+
   test("archiving the shared workspace of a dedicated Coder workspace neither stops nor deletes it", async () => {
     stubStableIds(config, ["coderhandle", "coderturn", "codertarget"]);
     const coderOwnerId = "coder-owner";

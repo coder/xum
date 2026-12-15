@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { ProjectConfig, Workspace } from "@/common/types/project";
-import { listCheckoutBorrowers } from "@/node/config/sharedTaskCheckouts";
+import {
+  listCheckoutBorrowers,
+  unavailableCheckoutLender,
+} from "@/node/config/sharedTaskCheckouts";
 
 const CHECKOUT = "/home/user/src/repo/owner";
 
@@ -59,5 +62,28 @@ describe("listCheckoutBorrowers", () => {
     );
 
     expect(borrowerIds(projects, "a")).toEqual([]);
+  });
+});
+
+describe("unavailableCheckoutLender", () => {
+  test("names the archived owner of a shared target's checkout, through a shared creator", () => {
+    const archived = { archivedAt: "2026-12-15T01:00:00.000Z" };
+    const projects = projectsOf(
+      row("a", archived),
+      sharedTarget("b", "a", archived),
+      sharedTarget("c", "b", archived)
+    );
+
+    expect(unavailableCheckoutLender(projects, "c")).toEqual({
+      lender: projects.get("/home/user/repo")?.workspaces[0],
+    });
+    expect(unavailableCheckoutLender(projects, "a")).toBeUndefined();
+  });
+
+  test("reports a shared target whose checkout owner is gone, and nothing while the owner is active", () => {
+    expect(unavailableCheckoutLender(projectsOf(sharedTarget("b", "removed")), "b")).toEqual({});
+    expect(
+      unavailableCheckoutLender(projectsOf(row("a"), sharedTarget("b", "a")), "b")
+    ).toBeUndefined();
   });
 });
