@@ -737,9 +737,10 @@ test-tear: node_modules/.installed src/version.ts ## Run the tear model tests (*
 # moves from its oracle to a tear test only once the test catches every mutant of its parity bar.
 # Each mutant runs on a scratch copy of the tree, never the working tree, 4 at a time (--jobs).
 # Exit 0 means every mutant was caught; the rows also go to a JSON file (--out) for later diffs.
-# For example: TEAR_PARITY_ARGS="--report <dir>/results.json --outcome killed
-# --source src/node/services/historyService.ts --by history-load- tests/tear/history.tear.ts"
-tear-parity: node_modules/.installed src/version.ts ## Which gap report mutants a tear test catches [TEAR_PARITY_ARGS="--report <results.json> --ids <id,...> <file.tear.ts>"]
+# --commit names the commit the report ran on. For example: TEAR_PARITY_ARGS="--report
+# <dir>/results.json --commit HEAD --outcome killed --source src/node/services/historyService.ts
+# --by history-load- tests/tear/history.tear.ts"
+tear-parity: node_modules/.installed src/version.ts ## Which gap report mutants a tear test catches [TEAR_PARITY_ARGS="--report <results.json> --commit <rev> --ids <id,...> <file.tear.ts>"]
 	@node scripts/tear-parity.mjs $(TEAR_PARITY_ARGS)
 
 formal-check: ## Model-check that a Stop ends the auto-retry loop (TLA+/TLC, Java 11+; see .xum/skills/formal-stop-retry)
