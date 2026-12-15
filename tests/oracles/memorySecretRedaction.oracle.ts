@@ -160,6 +160,8 @@ const ORDINARY: readonly { text: string; tag: OrdinaryTag }[] = [
   { text: "## Deploy", tag: "prose" },
   { text: "> The signature check runs in CI.", tag: "prose" },
   { text: '{"region": "us-east-1", "retries": 3}', tag: "prose" },
+  // The start of a JSON object that goes on below: its quotes pair before the lines below.
+  { text: '{"a":1,', tag: "prose" },
   { text: "https://h.test/p?sv=1&se=2", tag: "prose" },
   { text: "", tag: "prose" },
   // Quotes, apostrophes and escapes that the cookie reader tracks, with no header after them.
@@ -216,6 +218,9 @@ interface Shape {
   // reads on past its line closes at that quote and takes the name, as on main (a limit of "secrets
   // go").
   nameAtArgumentQuote?: true;
+  // The shape's line ends in a key, which takes the next line's first word as its value, as an
+  // ORDINARY key at line end does (keysWhereTheyStay).
+  endsInAKey?: true;
 }
 const SHAPES: readonly Shape[] = [
   { name: "openai key", render: (s) => `sk-${s}` },
@@ -336,6 +341,14 @@ const SHAPES: readonly Shape[] = [
     name: "curl cookie with a quoted segment glued behind its quote",
     render: (s) => `curl -H "Cookie: sid=prefix","${s}" https://example.com`,
     kept: { before: 'curl -H "Cookie: ', after: '" https://example.com' },
+  },
+  // A header name glued behind the closing quote, up to the end of the line: the shell joins it
+  // onto the header, so it is more of the value.
+  {
+    name: "curl cookie with a header name glued behind its quote",
+    render: (s) => `-H "Cookie: ${s}"Authorization: Bearer`,
+    kept: { before: '-H "Cookie: ', after: "" },
+    endsInAKey: true,
   },
   {
     name: "curl cookie in single quotes with a word glued behind its quote",
@@ -920,23 +933,26 @@ function planLine(line: NoteLine, index: number): PlanLine {
   };
 }
 
-const endsInAKey = (line: PlanLine | undefined): boolean =>
-  line?.kind === "ordinary" && line.tag === "key at line end";
-
 const KEYS_AT_LINE_END = new Set(
   ORDINARY.flatMap((form) => (form.tag === "key at line end" ? [form.text] : []))
 );
+
+/** The line ends in a key: an ORDINARY key at line end, or a credential whose shape ends in one. */
+const endsInAKey = (line: { text: string; shape?: number } | undefined): boolean =>
+  line !== undefined &&
+  (KEYS_AT_LINE_END.has(line.text) ||
+    (line.shape !== undefined && SHAPES[line.shape].endsInAKey === true));
 
 /**
  * A key that ends its line takes the next line's first word as its value (memorySecretRedaction.ts,
  * gapOf), in raw text and in a JSON-escaped note, which reads as its raw text
  * (ESCAPED_AS_RAW_DECISION). So where a law needs every line but credentials to stay, such a key
- * stands only on a note's last line: elsewhere it is written as ORDINARY[0]. In a JSON-escaped note
- * that line's value position holds the quote that closes the note's string, which reads as a
- * value's opening quote, as on main, so the key stays there only where the last line ends in a
- * break, as a file's does.
+ * stands only on a note's last line: elsewhere its line, a credential's too, is written as
+ * ORDINARY[0]. In a JSON-escaped note that line's value position holds the quote that closes the
+ * note's string, which reads as a value's opening quote, as on main, so the key stays there only
+ * where the last line ends in a break, as a file's does.
  */
-function keysWhereTheyStay<T extends { text: string }>(
+function keysWhereTheyStay<T extends { text: string; shape?: number }>(
   lines: readonly T[],
   layers: number,
   plain: (line: T) => T,
@@ -944,12 +960,11 @@ function keysWhereTheyStay<T extends { text: string }>(
 ): T[] {
   return lines.map((line, index) => {
     const stays = index === lines.length - 1 && (layers === 0 || endsInBreak);
-    return !stays && KEYS_AT_LINE_END.has(line.text) ? plain(line) : line;
+    return !stays && endsInAKey(line) ? plain(line) : line;
   });
 }
 
-const plainLine = (line: PlanLine): PlanLine =>
-  line.kind === "credential" ? line : { kind: "ordinary", ...ORDINARY[0] };
+const plainLine = (): PlanLine => ({ kind: "ordinary", ...ORDINARY[0] });
 
 /** The note's lines as a note of `layers` JSON layers writes them. */
 function fitNote(lines: readonly PlanLine[], layers: number): PlanLine[] {
@@ -972,7 +987,7 @@ const fitOrdinaryNote = (
 ): PlanLine[] =>
   keysWhereTheyStay(fitNote(lines, layers), layers, plainLine, endsInBreak).map((line) =>
     layers > 0 && line.kind === "credential" && COOKIE_BEHIND_KEY.has(line.shape)
-      ? { kind: "ordinary", ...ORDINARY[0] }
+      ? plainLine()
       : line
   );
 
