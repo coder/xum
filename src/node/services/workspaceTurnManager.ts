@@ -1598,7 +1598,9 @@ export class WorkspaceTurnManager {
         terminalOutcome: TerminalAttentionOutcome;
       } | null> => {
         const current = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, taskId);
-        if (current == null) return null;
+        // A workflow step's run hears its end, as a workflow-owned sub-agent's report reaches
+        // only its run: a backgrounded wait for it never wakes the owner.
+        if (current == null || this.runsWorkflowStep(current)) return null;
 
         const updatedRecord: WorkspaceTurnTaskHandleRecord =
           current.attentionPolicy === "notify_on_terminal"
@@ -6308,14 +6310,18 @@ export class WorkspaceTurnManager {
     handleIds: string[]
   ): Promise<string[]> {
     if (handleIds.length === 0) return handleIds;
-    const cfg = this.config.loadConfigOrDefault();
     const kept: string[] = [];
     for (const handleId of handleIds) {
       const record = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
-      const target = record != null ? findWorkspaceEntry(cfg, record.workspaceId) : null;
-      if (target?.workspace.workflowTask == null) kept.push(handleId);
+      if (record == null || !this.runsWorkflowStep(record)) kept.push(handleId);
     }
     return kept;
+  }
+
+  /** Whether a turn's target runs a workflow step (its row's workflowTask). */
+  private runsWorkflowStep(record: Pick<WorkspaceTurnTaskHandleRecord, "workspaceId">): boolean {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
+    return target?.workspace.workflowTask != null;
   }
 
   /**

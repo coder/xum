@@ -300,4 +300,37 @@ describe("workspace turns for workflow steps", () => {
     expect(ownerHistory.success && ownerHistory.data).toEqual([]);
     expect(ownerSends()).toEqual([]);
   });
+
+  // A step's wait backgrounded by a queued message: its run hears the step's end, as a
+  // workflow-owned sub-agent's report reaches only its run, so the owner gets no wake.
+  test.each([
+    { label: "a step's turn wakes no one", workflowTask: WORKFLOW_TASK, wakes: 0 },
+    { label: "a plain turn wakes its owner", workflowTask: undefined, wakes: 1 },
+  ])("once its wait is backgrounded, $label at its end", async ({ workflowTask, wakes }) => {
+    const config = await createTestConfig(rootDir);
+    stubStableIds(config, ["turn"]);
+    const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+    const workspaceMocks = createWorkspaceServiceMocks({
+      create: makeWorkspaceTurnCreateMock(config, projectPath),
+    });
+    const { taskService } = createTaskServiceHarness(config, {
+      aiService: createAIServiceMocks(config).aiService,
+      workspaceService: workspaceMocks.workspaceService,
+    });
+    const manager = workspaceTurnManagerFor(taskService);
+    const created = await manager.createWorkspaceTurn({
+      ownerWorkspaceId: parentId,
+      prompt: "Run the step",
+      title: "Step",
+      handleId: "wst_handle",
+      workspace: { mode: "new", disposable: true },
+      ...(workflowTask != null ? { workflowTask } : {}),
+    });
+    expect(created.success).toBe(true);
+
+    await manager.markWorkspaceTurnBackgroundWorkNotifyOnTerminal("wst_handle", parentId);
+    await streamEnd(taskService, workspaceTurnStreamEndEvent(parentId, "msg_step", "Step done"));
+    expect((await workspaceTurnSnapshot(taskService, parentId))?.status).toBe("completed");
+    expect(await new TerminalAttentionStore(config).listPending(parentId)).toHaveLength(wakes);
+  });
 });
