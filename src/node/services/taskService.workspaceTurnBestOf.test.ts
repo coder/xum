@@ -13,7 +13,10 @@ import type { Workspace as WorkspaceConfigEntry } from "@/node/config";
 import { DesktopInputCoordinator } from "@/node/services/desktop/DesktopInputCoordinator";
 import { HistoryService } from "@/node/services/historyService";
 import { InitStateManager } from "@/node/services/initStateManager";
-import type { WorkspaceTurnTaskHandleRecord } from "@/node/services/taskHandleStore";
+import type {
+  TaskHandleStore,
+  WorkspaceTurnTaskHandleRecord,
+} from "@/node/services/taskHandleStore";
 import {
   collectFullHistory,
   createTaskServiceTestRoot,
@@ -32,6 +35,7 @@ import {
   testTaskSettings,
   workspaceTurnManagerFor,
   workspaceTurnMuxMetadata,
+  workspaceTurnRecord,
 } from "@/node/services/taskService.testHarness";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { waitForCondition } from "@/node/services/testDispatchHelpers";
@@ -1621,6 +1625,67 @@ describe("the desktop of a workspace turn", () => {
     const desktops = new DesktopInputCoordinator(s.config);
     expect(desktops.resolveTarget(second.workspaceId).ownerWorkspaceId).toBe(s.creator);
     expect(desktops.resolveTarget(first.workspaceId).ownerWorkspaceId).toBe(first.workspaceId);
+  });
+
+  // A restart can find a shared created row whose mirror still reads running: the process died
+  // after a settlement wrote the terminal handle but before its mirror write, or mid-turn. Startup
+  // reconciliation visits such rows as it visits sub-agents, and the loan ends there.
+  async function restartWithLentRow(record: WorkspaceTurnTaskHandleRecord["status"] | null) {
+    const s = await setUp({
+      rows: (projectPath) => [
+        projectWorkspace(projectPath, "operator", "operator", {
+          runtimeConfig: { type: "local" },
+          creatorWorkspaceId: "1111111111",
+          title: "Operator",
+          taskDesktopOwnerWorkspaceId: "1111111111",
+          taskExecutionId: "wst_operator",
+          taskExecutionStatus: "running",
+        }),
+      ],
+    });
+    if (record != null) {
+      const store = (s.manager as unknown as { taskHandleStore: TaskHandleStore }).taskHandleStore;
+      await store.upsertWorkspaceTurn(
+        workspaceTurnRecord(s.creator, "operator", "wst_operator", record, {
+          createdWorkspace: true,
+          attentionPolicy: "notify_on_terminal",
+        })
+      );
+    }
+    const desktops = new DesktopInputCoordinator(s.config);
+    const ownerInput = () =>
+      desktops.withInput(s.creator, () => Promise.resolve("clicked")).catch(String);
+    expect(await ownerInput()).toContain("controlled by active borrower operator");
+
+    await s.manager.reconcileAgentTaskExecutionIds();
+
+    expect(s.row("operator")).not.toHaveProperty("taskDesktopOwnerWorkspaceId");
+    expect(s.row("operator")).not.toHaveProperty("taskExecutionId");
+    expect(s.row("operator")).not.toHaveProperty("taskExecutionStatus");
+    expect(await ownerInput()).toBe("clicked");
+    await s.runTask(SHARED, "call-after-restart");
+    const [borrower] = (await s.candidates()).filter((r) => r.workspaceId !== "operator");
+    expect(desktops.resolveTarget(borrower.workspaceId).ownerWorkspaceId).toBe(s.creator);
+    expect(desktops.resolveTarget("operator").ownerWorkspaceId).toBe("operator");
+    return s;
+  }
+
+  test.each([
+    ["a completed record", "completed"],
+    ["no record", null],
+  ] as const)(
+    "a restart ends the loan of a shared one whose mirror still runs, with %s",
+    async (_label, record) => {
+      await restartWithLentRow(record);
+    }
+  );
+
+  test("a crash mid-turn also unbinds", async () => {
+    const s = await restartWithLentRow("running");
+    expect(await s.manager.getWorkspaceTurnRecord(s.creator, "wst_operator")).toMatchObject({
+      status: "interrupted",
+      error: "Workspace turn interrupted after restart",
+    });
   });
 
   test("n > 1 on a shared desktop is refused before any workspace is created", async () => {
