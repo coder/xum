@@ -57,6 +57,7 @@ import {
   type ExecMarker,
 } from "./remoteExecMarker";
 import {
+  buildFolderRefusal,
   buildRegularFileReadCommand,
   CAT_VIA_EXEC_COMMAND,
   ensureDirViaExec,
@@ -758,7 +759,7 @@ export class DevcontainerRuntime extends LocalBaseRuntime {
       filePath,
       (signal) =>
         this.exec(
-          `mkdir -p "$(dirname "$${FILE_PATH_ENV}")" && cat > "$${TEMP_FILE_PATH_ENV}" && mv "$${TEMP_FILE_PATH_ENV}" "$${FILE_PATH_ENV}"`,
+          `${buildFolderRefusal(`"$${FILE_PATH_ENV}"`)} && mkdir -p "$(dirname "$${FILE_PATH_ENV}")" && cat > "$${TEMP_FILE_PATH_ENV}" && mv "$${TEMP_FILE_PATH_ENV}" "$${FILE_PATH_ENV}"`,
           {
             cwd: this.getContainerBasePath(),
             pathEnv: {

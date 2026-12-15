@@ -138,6 +138,15 @@ export function buildRegularFileReadCommand(quotedPath: string): string {
 }
 
 /**
+ * A shell condition that fails, before anything is created, when the quoted path names a folder
+ * (or a link to one). `mv` onto a folder moves the temp file into it and succeeds, so the remote
+ * write would report success and leave a stray file, where LocalRuntime's rename fails (EISDIR).
+ */
+export function buildFolderRefusal(quotedPath: string): string {
+  return `{ [ ! -d ${quotedPath} ] || { echo 'Is a directory' >&2; false; }; }`;
+}
+
+/**
  * Read file contents as a stream via exec.
  */
 export function readFileViaExec(

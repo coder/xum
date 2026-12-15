@@ -51,6 +51,7 @@ import { getAtomicWriteTempPath } from "./atomicWriteTempPath";
 import { buildGuardedCommand, buildShellExport, buildShellPathExport } from "./shellEnv";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import {
+  buildFolderRefusal,
   buildRegularFileReadCommand,
   CAT_VIA_EXEC_COMMAND,
   ensureDirViaExec,
@@ -560,6 +561,9 @@ export abstract class RemoteRuntime implements Runtime {
    * failure's status. One `rmdir -p` (never a recursive rm, so a folder a concurrent writer
    * filled stays, and so do the folders above it) removes them from the deepest one that exists.
    *
+   * A path that names a folder is refused before anything is created, as LocalRuntime's rename
+   * onto a folder fails: `mv` would move the temp file into the folder and report success.
+   *
    * The command costs the same few forks for any path: a path of REMOTE_PATH_MAX or more is
    * refused before anything is created, and both folder walks step with parameter expansion.
    * The path and the temp path are quoted once each, into FILE and TEMP, so the command holds a
@@ -579,6 +583,7 @@ export abstract class RemoteRuntime implements Runtime {
       `TEMP=${quotedTempPath}`,
       `{ [ \${#FILE} -lt ${REMOTE_PATH_MAX} ] || { echo "File path has ${REMOTE_PATH_MAX} characters or more" >&2; false; }; }`,
       `RESOLVED=$(readlink -f "$FILE" 2>/dev/null || echo "$FILE")`,
+      buildFolderRefusal(`"$RESOLVED"`),
       `PERMS=$(stat -c '%a' "$RESOLVED" 2>/dev/null || echo ${this.newFileMode()})`,
       `DIR=$(dirname "$RESOLVED")`,
       `KEEP=$DIR`,
