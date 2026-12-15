@@ -616,6 +616,67 @@ function mirrorsTurnExecution(row: WorkspaceConfigEntry | undefined): boolean {
   return row?.parentWorkspaceId != null || row?.taskDesktopOwnerWorkspaceId !== undefined;
 }
 
+/**
+ * Whether a row borrows a desktop for one delegated turn only: a created workspace on a shared
+ * desktop. A sub-agent's binding lasts, since each reawakening marks its row active again. Nothing
+ * marks a created row active for a turn the user starts there, so its loan ends with the turn it
+ * was lent for (endDesktopLoan), and later turns use the workspace's own desktop.
+ */
+function lendsDesktopForOneTurn(row: WorkspaceConfigEntry): boolean {
+  return row.parentWorkspaceId == null && row.taskDesktopOwnerWorkspaceId !== undefined;
+}
+
+/** The end of a created workspace's desktop loan: its binding goes with the mirror that held it. */
+function endDesktopLoan(row: WorkspaceConfigEntry): void {
+  delete row.taskDesktopOwnerWorkspaceId;
+  delete row.taskExecutionId;
+  delete row.taskExecutionStatus;
+}
+
+type LentDesktopRow = ExecutionMirror & { id: string };
+
+/** The created rows on a lent desktop, which startup reconciliation visits as it does sub-agents. */
+function listLentDesktopRows(cfg: ProjectsConfig): LentDesktopRow[] {
+  return [...cfg.projects.values()]
+    .flatMap((project) => project.workspaces)
+    .filter((row): row is WorkspaceConfigEntry & LentDesktopRow => {
+      return row.id != null && lendsDesktopForOneTurn(row);
+    });
+}
+
+interface TimestampedWorkspaceTurn {
+  record: WorkspaceTurnTaskHandleRecord;
+  updatedAtMs: number;
+}
+
+/**
+ * The record a row's execution mirror stands for at startup: the one it names, unless a record of
+ * its workspace is newer. That recovers the crash window where the handle record became durable
+ * before the row's pointer. Records with invalid timestamps are left out by the caller, so a
+ * corrupt record cannot outrank active work.
+ */
+function selectExecutionRecord(
+  row: LentDesktopRow,
+  records: {
+    byWorkspaceId: ReadonlyMap<string, TimestampedWorkspaceTurn[]>;
+    byHandleId: ReadonlyMap<string, TimestampedWorkspaceTurn>;
+  }
+): WorkspaceTurnTaskHandleRecord | undefined {
+  const referenced =
+    row.taskExecutionId != null ? records.byHandleId.get(row.taskExecutionId) : undefined;
+  let selected = referenced;
+  for (const candidate of records.byWorkspaceId.get(row.id) ?? []) {
+    if (selected == null || candidate.updatedAtMs > selected.updatedAtMs) selected = candidate;
+  }
+  return selected?.record;
+}
+
+/** A settled turn's terminal mirror, or the end of the loan the turn was lent, in one write. */
+function recordTerminalMirror(row: WorkspaceConfigEntry, status: WorkspaceTurnTaskStatus): void {
+  if (lendsDesktopForOneTurn(row)) endDesktopLoan(row);
+  else row.taskExecutionStatus = status;
+}
+
 interface WorkspaceTurnGroupRow {
   workspaceId: string;
   index: number;
@@ -2583,7 +2644,7 @@ export class WorkspaceTurnManager {
       }
     }
 
-    const mirrorsExecution = targetIsAgentWorkspace || this.mirrorsTurnExecution(targetWorkspaceId);
+    const mirrorsExecution = this.turnMirrorsExecution(targetIsAgentWorkspace, targetWorkspaceId);
 
     const agentTaskAi = args.agentTaskAi;
     if (agentTaskAi != null) {
@@ -2859,7 +2920,8 @@ export class WorkspaceTurnManager {
             }
             if (held != null && this.isTerminalWorkspaceTurnStatus(held.status)) return held;
             const base = held ?? current;
-            if (mirrorsExecution) {
+            // Read again: a created row's loan may have ended since this turn was planned under it.
+            if (this.turnMirrorsExecution(targetIsAgentWorkspace, targetWorkspaceId)) {
               const claimed = await this.desktopInputCoordinator.withAdmission(
                 targetWorkspaceId,
                 () =>
@@ -4833,6 +4895,11 @@ export class WorkspaceTurnManager {
     return mirrorsTurnExecution(
       findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
     );
+  }
+
+  /** Whether a turn on the target mirrors its status: a sub-agent's, or as its row reads now. */
+  private turnMirrorsExecution(targetIsAgentWorkspace: boolean, workspaceId: string): boolean {
+    return targetIsAgentWorkspace || this.mirrorsTurnExecution(workspaceId);
   }
 
   /**
@@ -7315,10 +7382,6 @@ export class WorkspaceTurnManager {
       return;
     }
 
-    interface TimestampedWorkspaceTurn {
-      record: WorkspaceTurnTaskHandleRecord;
-      updatedAtMs: number;
-    }
     const timestampedRecords: TimestampedWorkspaceTurn[] = [];
     for (const record of records) {
       const updatedAtMs = Date.parse(record.updatedAt);
@@ -7345,28 +7408,11 @@ export class WorkspaceTurnManager {
       recordsByWorkspaceId.set(candidate.record.workspaceId, workspaceRecords);
     }
 
+    const indexed = { byWorkspaceId: recordsByWorkspaceId, byHandleId: recordsByHandleId };
     for (const task of this.taskHost.listAgentTaskExecutionEntries(config)) {
       if (task.id == null) continue;
       try {
-        const candidates = recordsByWorkspaceId.get(task.id) ?? [];
-        const referenced =
-          task.taskExecutionId != null ? recordsByHandleId.get(task.taskExecutionId) : undefined;
-        // Recover the crash window where the handle record became durable before the stable child
-        // pointer. Invalid timestamps are ignored so corrupt records cannot outrank active work.
-        const latestCandidate = candidates.reduce<TimestampedWorkspaceTurn | undefined>(
-          (latest, candidate) => {
-            if (latest == null) return candidate;
-            return candidate.updatedAtMs > latest.updatedAtMs ? candidate : latest;
-          },
-          undefined
-        );
-        const selected =
-          referenced == null
-            ? latestCandidate
-            : latestCandidate != null && latestCandidate.updatedAtMs > referenced.updatedAtMs
-              ? latestCandidate
-              : referenced;
-        const record = selected?.record;
+        const record = selectExecutionRecord({ ...task, id: task.id }, indexed);
         if (record == null) {
           await this.clearUnbackedAgentTaskExecutionMirror(task.id, task.taskExecutionId, config);
           continue;
@@ -7446,6 +7492,47 @@ export class WorkspaceTurnManager {
         });
       }
     }
+    for (const row of listLentDesktopRows(config)) {
+      try {
+        await this.reconcileLentDesktopRow(row, selectExecutionRecord(row, indexed));
+      } catch (error: unknown) {
+        log.warn("Failed to end a created workspace's desktop loan at startup", {
+          workspaceId: row.id,
+          error,
+        });
+      }
+    }
+  }
+
+  /**
+   * Startup reconciliation of a created row on a lent desktop (lendsDesktopForOneTurn). Its mirror
+   * can still read active: the process died between a settlement's handle write and its mirror
+   * write, or mid-turn. A record still active settles as stale, as any later read of it would, and
+   * that settlement ends the loan; a turn that another live backend runs keeps it. Otherwise the
+   * turn is over and the loan ends here, unless a turn admitted since the snapshot owns the mirror.
+   */
+  private async reconcileLentDesktopRow(
+    row: LentDesktopRow,
+    record: WorkspaceTurnTaskHandleRecord | undefined
+  ): Promise<void> {
+    if (
+      record != null &&
+      isActiveWorkspaceTurnTaskStatus(record.status) &&
+      (await this.settleStaleWorkspaceTurn(record)) === "keep"
+    ) {
+      return;
+    }
+    let ended = false;
+    await this.taskHost.editWorkspaceEntry(
+      row.id,
+      (workspace) => {
+        if (!lendsDesktopForOneTurn(workspace) || !sameExecutionMirror(workspace, row)) return;
+        endDesktopLoan(workspace);
+        ended = true;
+      },
+      { allowMissing: true }
+    );
+    if (ended) await this.taskHost.emitWorkspaceMetadata(row.id);
   }
 
   /**
@@ -7674,7 +7761,7 @@ export class WorkspaceTurnManager {
             });
             return;
           }
-          workspace.taskExecutionStatus = status;
+          recordTerminalMirror(workspace, status);
           settledMatchingMirror = true;
         }
       },

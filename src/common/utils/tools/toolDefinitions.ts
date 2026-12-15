@@ -455,7 +455,11 @@ function refineExistingWorkspaceTaskArgs(args: TaskToolAgentArgs, issue: TaskToo
     issue("Best-of needs new workspaces: n candidates cannot share one existing workspace", ["n"]);
   }
   if (args.desktop != null) {
-    issue("An existing workspace keeps the desktop it was created with", ["desktop"]);
+    // A shared desktop is lent for the creating turn only (WorkspaceTurnManager endDesktopLoan).
+    issue(
+      'desktop needs workspace.mode "new": a created workspace borrows a shared desktop only for the turn that creates it',
+      ["desktop"]
+    );
   }
   if (args.workspace?.workspaceId == null) {
     issue("workspace.workspaceId is required when workspace.mode is existing", [
