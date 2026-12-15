@@ -2460,9 +2460,10 @@ export class HistoryService {
   }
 
   /**
-   * Self-healing: a missing floor file, or a link, directory, FIFO, oversized or malformed file in
-   * its place, reads as 0. A read that fails otherwise throws: the floor may hold sequences that
-   * removed rows held, so a caller that went on without it could issue one of them again.
+   * A missing floor file, or a link that O_NOFOLLOW refuses, reads as 0, and so does a directory,
+   * FIFO, oversized or malformed file in its place (self-healing). Any other failure to read it
+   * throws, so the call fails: the floor may hold sequences that removed rows held, and a caller
+   * that went on without it could issue one of them again.
    */
   private async readHistorySequenceFloor(workspaceId: string): Promise<number> {
     let handle: fs.FileHandle;
