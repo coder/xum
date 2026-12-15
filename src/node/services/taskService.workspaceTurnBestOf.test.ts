@@ -1652,9 +1652,10 @@ describe("the desktop of a workspace turn", () => {
         })
       );
     }
-    const desktops = new DesktopInputCoordinator(s.config);
     const ownerInput = () =>
-      desktops.withInput(s.creator, () => Promise.resolve("clicked")).catch(String);
+      new DesktopInputCoordinator(s.config)
+        .withInput(s.creator, () => Promise.resolve("clicked"))
+        .catch(String);
     expect(await ownerInput()).toContain("controlled by active borrower operator");
 
     await s.manager.reconcileAgentTaskExecutionIds();
@@ -1663,11 +1664,16 @@ describe("the desktop of a workspace turn", () => {
     expect(s.row("operator")).not.toHaveProperty("taskExecutionId");
     expect(s.row("operator")).not.toHaveProperty("taskExecutionStatus");
     expect(await ownerInput()).toBe("clicked");
+    return s;
+  }
+
+  /** The creator's desktop admits a second shared borrower, and the lent row has its own. */
+  async function expectSecondBorrowerAdmitted(s: Harness) {
     await s.runTask(SHARED, "call-after-restart");
     const [borrower] = (await s.candidates()).filter((r) => r.workspaceId !== "operator");
+    const desktops = new DesktopInputCoordinator(s.config);
     expect(desktops.resolveTarget(borrower.workspaceId).ownerWorkspaceId).toBe(s.creator);
     expect(desktops.resolveTarget("operator").ownerWorkspaceId).toBe("operator");
-    return s;
   }
 
   test.each([
@@ -1676,16 +1682,65 @@ describe("the desktop of a workspace turn", () => {
   ] as const)(
     "a restart ends the loan of a shared one whose mirror still runs, with %s",
     async (_label, record) => {
-      await restartWithLentRow(record);
+      await expectSecondBorrowerAdmitted(await restartWithLentRow(record));
     }
   );
 
   test("a crash mid-turn also unbinds", async () => {
     const s = await restartWithLentRow("running");
-    expect(await s.manager.getWorkspaceTurnRecord(s.creator, "wst_operator")).toMatchObject({
+    // The stored record, as the restart left it: any read through the manager, or the slot count of
+    // the next task call, would settle a stale record itself.
+    const store = (s.manager as unknown as { taskHandleStore: TaskHandleStore }).taskHandleStore;
+    expect(await store.getWorkspaceTurn(s.creator, "wst_operator")).toMatchObject({
       status: "interrupted",
       error: "Workspace turn interrupted after restart",
     });
+    await expectSecondBorrowerAdmitted(s);
+  });
+
+  // The pass reads config once and can overlap early clients. A follow-up admitted on the row after
+  // that read owns the mirror and the loan: the pass must leave both to it.
+  test("a restart leaves the loan to a turn admitted after its config read", async () => {
+    const s = await setUp({
+      rows: (projectPath) => [
+        projectWorkspace(projectPath, "operator", "operator", {
+          runtimeConfig: { type: "local" },
+          creatorWorkspaceId: "1111111111",
+          title: "Operator",
+          taskDesktopOwnerWorkspaceId: "1111111111",
+          taskExecutionId: "wst_operator",
+          taskExecutionStatus: "completed",
+        }),
+      ],
+    });
+    const store = (s.manager as unknown as { taskHandleStore: TaskHandleStore }).taskHandleStore;
+    await store.upsertWorkspaceTurn(
+      workspaceTurnRecord(s.creator, "operator", "wst_operator", "completed", {
+        createdWorkspace: true,
+      })
+    );
+    const listAll = store.listAllWorkspaceTurns.bind(store);
+    spyOn(store, "listAllWorkspaceTurns").mockImplementationOnce(async (...args) => {
+      await s.config.editConfig((cfg) => {
+        const row = cfg.projects.get(s.projectPath)?.workspaces.find((w) => w.id === "operator");
+        if (row != null)
+          Object.assign(row, { taskExecutionId: "wst_next", taskExecutionStatus: "running" });
+        return cfg;
+      });
+      return await listAll(...args);
+    });
+
+    await s.manager.reconcileAgentTaskExecutionIds();
+
+    expect(s.row("operator")).toMatchObject({
+      taskDesktopOwnerWorkspaceId: s.creator,
+      taskExecutionId: "wst_next",
+      taskExecutionStatus: "running",
+    });
+    const desktops = new DesktopInputCoordinator(s.config);
+    expect(
+      await desktops.withInput(s.creator, () => Promise.resolve("clicked")).catch(String)
+    ).toContain("controlled by active borrower operator");
   });
 
   test("n > 1 on a shared desktop is refused before any workspace is created", async () => {
