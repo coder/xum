@@ -43,11 +43,13 @@
  * root composition, a node holding both anyOf and oneOf, a composition beside properties whose
  * branch declares properties, a strict object that requires a property it does not declare (itself
  * or through a property-less branch), a draft other than draft-07, the 2019 keywords and OpenAI's
- * size limits ("reported"). The host check compiles each schema text once per process, validates
- * the value's lowering, returns a result, and lists a rejection's errors by kind: missing required
- * property, enum, type, any other kind, additional property ("host check"). Both sanitizers are
- * idempotent and deterministic ("idempotent"). No owned
- * function throws on a JSON value, the installed OpenAI SDK builds a request from every MCP
+ * size limits ("reported"). The host check compiles each schema text at most once per load of the
+ * jsonSchemaSubset module (the host loads it again in a fresh worker after a set number of schema
+ * texts or a check past its time limit), validates the value's lowering, returns a result, and
+ * lists a rejection's errors by kind: missing required property, enum, type, any other kind,
+ * additional property ("host check"). Both sanitizers are
+ * idempotent and deterministic, and a tool with no schema comes back as it was ("idempotent"). No
+ * owned function throws on a JSON value, the installed OpenAI SDK builds a request from every MCP
  * provider schema, and an MCP tool takes any JSON value as arguments ("no throw").
  *
  * The model is a fresh draft-07 Ajv from node_modules, never the gate's own, plus lift, lower
@@ -70,10 +72,11 @@
  * `toString` key that const, enum or uniqueItems compares is outside the domain (coder/xum#8294); a
  * schema deeper than JSON.stringify can serialize is outside the domain; the gate's and the host's
  * error wording and paths, and the order within a kind, are not checked; an MCP tool without an
- * object inputSchema, which no MCP server can produce, is outside the domain, and so are an
- * inputSchema the MCP specification rules out (a properties that is not an object), MCP arguments
- * that are not an object, and a workflow schema the gate reports; a nullable form
- * that states neither a type nor an enum only has to admit null. A value that S accepts only
+ * object inputSchema, which no MCP server can produce, is outside the domain beyond coming back
+ * as it was when it has no parameters either, and so are an inputSchema the MCP specification
+ * rules out (a properties that is not an object), MCP arguments that are not an object, and a
+ * workflow schema the gate reports; a nullable form that states neither a type nor an enum only
+ * has to admit null. A value that S accepts only
  * through keys lift drops is outside "sound" as well: S rejects it once they are gone, and a
  * closed object cannot carry them. So is, on the MCP path, a value that S rejects once every
  * propertyNames is gone: dropping one inside a oneOf, a not or an if can narrow the schema. On
@@ -100,6 +103,7 @@ import {
 import {
   sanitizeJsonSchemaForOpenAI,
   sanitizeMCPToolsForOpenAI,
+  sanitizeToolSchemaForOpenAI,
   sanitizeWorkflowAgentReportSchemaForOpenAI,
   unsanitizedTool,
 } from "@/common/utils/tools/schemaSanitizer";
@@ -126,7 +130,7 @@ const DECIDED_1012 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-1
 const DECIDED_1112 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-11";
 const DECIDED_1412 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14";
 const DECIDED_1512 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15";
-const TOOL_SHAPE_LIMIT = `MCP tools are built as mcpClient.ts builds them: the MCP SDK's ToolSchema requires an inputSchema with type "object", and the single production caller, tools.ts, passes sanitizeMCPToolsForOpenAI only the tools mcpClient built. A tool with no object inputSchema.jsonSchema, a legacy parameters tool, and a declaredToolInputSchema call without an inputSchema are outside the domain (${DECIDED_0712}).`;
+const TOOL_SHAPE_LIMIT = `MCP tools are built as mcpClient.ts builds them: the MCP SDK's ToolSchema requires an inputSchema with type "object", declaredToolInputSchema's parameter requires one (${DECIDED_1512}, Option A), and the single production caller, tools.ts, passes sanitizeMCPToolsForOpenAI only the tools mcpClient built. A tool with no object inputSchema.jsonSchema and a legacy parameters tool are outside the domain (${DECIDED_0712}), except in the idempotent law, where such a tool with no parameters comes back as that same tool (${DECIDED_1512}).`;
 const MCP_SPEC =
   'MCP specification 2025-11-25 (schema.ts): Tool.inputSchema is "A JSON Schema object defining the expected parameters for the tool", with `properties?: { [key: string]: object }`, and CallToolRequestParams.arguments is `{ [key: string]: unknown }`';
 // The MCP SDK's ToolSchema checks only `type: "object"`, so a server can still send either shape.
@@ -4359,7 +4363,8 @@ oracleProperty({
 });
 
 // ---------------------------------------------------------------------------------------------
-// "host check": the host compiles each schema text once, and lists a rejection's errors by kind.
+// "host check": the host compiles each schema text at most once per module load, and lists a
+// rejection's errors by kind.
 // ---------------------------------------------------------------------------------------------
 
 /** The error kinds, in the order the host must list them. */
@@ -4902,6 +4907,122 @@ const IDEMPOTENT_STATES = [
   "an optional property that admits null",
 ];
 
+/** Where a tool with no schema holds what a schema would be. */
+const NO_SCHEMA_FORMS = [
+  "no inputSchema",
+  "an inputSchema that is no object",
+  "an inputSchema with no jsonSchema",
+  "an inputSchema whose jsonSchema is no object",
+  "the SDK's jsonSchema() of no object",
+] as const;
+const NO_PARAMETERS = ["no parameters key", "parameters undefined", "parameters null"] as const;
+interface NoSchemaTool {
+  form: (typeof NO_SCHEMA_FORMS)[number];
+  /** The value the form holds where an object would be. */
+  value: undefined | null | boolean | number | string;
+  parameters: (typeof NO_PARAMETERS)[number];
+  /** The tool's description, or null for none. */
+  description: string | null;
+}
+const noSchemaToolArb: fc.Arbitrary<NoSchemaTool> = fc.record({
+  form: fc.constantFrom(...NO_SCHEMA_FORMS),
+  value: fc.oneof(
+    fc.constant(undefined),
+    fc.constant(null),
+    fc.boolean(),
+    fc.double(),
+    fc.string({ unit: "binary" })
+  ),
+  parameters: fc.constantFrom(...NO_PARAMETERS),
+  description: fc.option(fc.string({ unit: "binary" }), { nil: null }),
+});
+interface IdempotentHistory {
+  schema: SchemaHistory;
+  tool: NoSchemaTool;
+}
+type IdempotentPlan = SchemaPlan & { tool: NoSchemaTool };
+const toolStates = (tool: NoSchemaTool): string[] => [
+  `a tool with ${tool.form}`,
+  `a tool with ${tool.parameters}`,
+];
+
+/** The tool `history` describes, shaped as dynamicTool shapes an MCP tool. */
+function noSchemaTool(history: NoSchemaTool): Tool {
+  const held: Record<NoSchemaTool["form"], () => Record<string, unknown>> = {
+    "no inputSchema": () => ({}),
+    "an inputSchema that is no object": () => ({ inputSchema: history.value }),
+    "an inputSchema with no jsonSchema": () => ({ inputSchema: {} }),
+    "an inputSchema whose jsonSchema is no object": () => ({
+      inputSchema: { jsonSchema: history.value },
+    }),
+    "the SDK's jsonSchema() of no object": () => ({
+      inputSchema: jsonSchema(history.value as never),
+    }),
+  };
+  const parameters: Record<NoSchemaTool["parameters"], Record<string, unknown>> = {
+    "no parameters key": {},
+    "parameters undefined": { parameters: undefined },
+    "parameters null": { parameters: null },
+  };
+  return {
+    type: "dynamic",
+    ...(history.description === null ? {} : { description: history.description }),
+    ...held[history.form](),
+    ...parameters[history.parameters],
+    execute: () => Promise.resolve(null),
+  } as unknown as Tool;
+}
+
+interface Handed {
+  /** The entry point returned the tool it was given. */
+  same: boolean;
+  /** The own keys (string and symbol) the tool gained. */
+  added: string[];
+}
+const NO_SCHEMA_ENTRIES = [
+  "sanitizeToolSchemaForOpenAI",
+  "sanitizeMCPToolsForOpenAI",
+  "sanitizeMCPToolsForOpenAI twice",
+] as const;
+
+/** What each tool entry point hands back for a fresh copy of the tool `history` describes. */
+function noSchemaPasses(history: NoSchemaTool): Record<string, Outcome<Handed>> {
+  const handed = (run: (tool: Tool) => Tool): Outcome<Handed> =>
+    attempt(() => {
+      const tool = noSchemaTool(history);
+      const keys = Reflect.ownKeys(tool);
+      const returned = run(tool);
+      return {
+        same: returned === tool,
+        added: Reflect.ownKeys(tool)
+          .filter((key) => !keys.includes(key))
+          .map(String),
+      };
+    });
+  const mcp = (tool: Tool): Tool => sanitizeMCPToolsForOpenAI({ oracle: tool }).oracle;
+  const runs: Record<(typeof NO_SCHEMA_ENTRIES)[number], (tool: Tool) => Tool> = {
+    sanitizeToolSchemaForOpenAI,
+    sanitizeMCPToolsForOpenAI: mcp,
+    "sanitizeMCPToolsForOpenAI twice": (tool) => mcp(mcp(tool)),
+  };
+  return Object.fromEntries(NO_SCHEMA_ENTRIES.map((entry) => [entry, handed(runs[entry])]));
+}
+
+/** The first entry point that does not hand back the tool with no schema as it was. */
+function noSchemaViolation(passes: Record<string, Outcome<Handed>>): Verdict {
+  for (const entry of NO_SCHEMA_ENTRIES) {
+    const outcome = passes[entry] as Outcome<Handed> | undefined;
+    const at = (message: string): Verdict =>
+      violation("no-schema tool", `${entry} ${message} for a tool with no schema`, "idempotent");
+    if (outcome === undefined) return at("recorded nothing");
+    if ("threw" in outcome) return at(`threw ${outcome.threw}`);
+    if (!outcome.returned.same) return at("returned another object than the tool");
+    if (outcome.returned.added.length > 0)
+      return at(`added the own keys ${outcome.returned.added.join(", ")}`);
+  }
+  return pass;
+}
+
 oracleProperty({
   id: "json-schema-subset-idempotent",
   owns: [
@@ -4912,26 +5033,51 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every schema S and both sanitizers, sanitizing the provider schema P again returns P, and two sanitizations of S are equal, through every entry point (sanitizeJsonSchemaForOpenAI, sanitizeToolSchemaForOpenAI on an inputSchema or a parameters tool, sanitizeMCPToolsForOpenAI once or twice).",
-    authority:
-      "The law for a normalizer: it is idempotent and deterministic. schemaSanitizer.ts sanitizeToolSchemaForOpenAI: MCP tools carry the schema in inputSchema, regular tools in parameters.",
-    limits: "Equality is JSON equality: key order does not count.",
+      "For every schema S and both sanitizers, sanitizing the provider schema P again returns P, and two sanitizations of S are equal, through every entry point (sanitizeJsonSchemaForOpenAI, sanitizeToolSchemaForOpenAI on an inputSchema or a parameters tool, sanitizeMCPToolsForOpenAI once or twice); and a tool with no object inputSchema.jsonSchema and no parameters comes back as that same tool, with no own key added, from sanitizeToolSchemaForOpenAI and from sanitizeMCPToolsForOpenAI once or twice.",
+    authority: `The law for a normalizer: it is idempotent and deterministic. schemaSanitizer.ts sanitizeToolSchemaForOpenAI: MCP tools carry the schema in inputSchema, regular tools in parameters. A tool with no schema comes back as that same tool, with no own key added: ${DECIDED_1512}.`,
+    limits:
+      'Equality is JSON equality: key order does not count. For a tool with no schema: an own key is a string or a symbol key (Reflect.ownKeys); an array inputSchema.jsonSchema is an object, as typeof reads it, and is sanitized as a schema; no parameters is no parameters key, or one that holds undefined or null, so another falsy parameters (false, 0, "") is not generated, and neither is a jsonSchema getter that throws.',
   },
   histories: {
-    arbitrary: schemaHistory,
+    arbitrary: fc.record({ schema: schemaHistory, tool: noSchemaToolArb }),
     runs: 60,
     fixedSeeds: [1],
-    states: IDEMPOTENT_STATES,
-    measured: measuredBesides(IDEMPOTENT_STATES),
-    constructed: constructedSchemas(PATHS, IDEMPOTENT_STATES, schemaStates, SHAPES.slice(0, 4)),
+    states: [...IDEMPOTENT_STATES, ...NO_SCHEMA_FORMS.map((form) => `a tool with ${form}`)],
+    measured: [
+      ...measuredBesides(IDEMPOTENT_STATES),
+      ...NO_PARAMETERS.map((parameters) => `a tool with ${parameters}`),
+    ],
+    constructed: [
+      ...constructedSchemas(PATHS, IDEMPOTENT_STATES, schemaStates, SHAPES.slice(0, 4)).map(
+        (constructed) => ({
+          ...constructed,
+          build: (generated: IdempotentHistory): IdempotentHistory => ({
+            ...generated,
+            schema: constructed.build(generated.schema),
+          }),
+        })
+      ),
+      ...NO_SCHEMA_FORMS.map((form) => ({
+        name: `a tool with ${form}`,
+        enters: [`a tool with ${form}`],
+        build: (generated: IdempotentHistory): IdempotentHistory => ({
+          ...generated,
+          tool: { ...generated.tool, form },
+        }),
+      })),
+    ],
   },
-  resolve: resolveSchema,
-  reached: (plan) => schemaStates(plan),
+  resolve: (history: IdempotentHistory): IdempotentPlan => ({
+    ...resolveSchema(history.schema),
+    tool: history.tool,
+  }),
+  reached: (plan) => [...schemaStates(plan), ...toolStates(plan.tool)],
   model: () => undefined,
   driver: (plan, observe) => {
     // A throw is an observation too: an entry point that throws has no sanitization to compare.
     const sanitized = attempt(() => sanitizations(plan));
     observe("sanitized", "threw" in sanitized ? { threw: sanitized.threw } : sanitized.returned);
+    observe("no-schema tool", noSchemaPasses(plan.tool));
   },
   check: (_plan, observations) => {
     const sanitized = observed<Record<string, string>>(observations, "sanitized");
@@ -4950,7 +5096,10 @@ oracleProperty({
       );
       if (differ !== undefined) return differ;
     }
-    return pass;
+    const passes = observed<Record<string, Outcome<Handed>>>(observations, "no-schema tool");
+    return passes === undefined
+      ? violation("no-schema tool", "the driver recorded nothing", "idempotent")
+      : noSchemaViolation(passes);
   },
   calibrations: [
     {
@@ -4958,10 +5107,16 @@ oracleProperty({
       law: "idempotent",
       history: { constructed: "nullable forms of an enum on optional properties (mcp)" },
       corrupt: (trace) =>
-        trace.map((observation) => ({
-          ...observation,
-          value: { threw: "TypeError: Cannot read properties of undefined (reading 'jsonSchema')" },
-        })),
+        trace.map((observation) =>
+          observation.checkpoint === "sanitized"
+            ? {
+                ...observation,
+                value: {
+                  threw: "TypeError: Cannot read properties of undefined (reading 'jsonSchema')",
+                },
+              }
+            : observation
+        ),
     },
     {
       name: "a repeat run appends a second null branch",
@@ -4969,6 +5124,7 @@ oracleProperty({
       history: { constructed: "nullable forms of an enum on optional properties (mcp)" },
       corrupt: (trace) =>
         trace.map((observation) => {
+          if (observation.checkpoint !== "sanitized") return observation;
           const sanitized = observation.value as Record<string, string>;
           return {
             ...observation,
@@ -4976,6 +5132,41 @@ oracleProperty({
           };
         }),
     },
+    ...(
+      [
+        // The sanitizer reads a jsonSchema that is no object as a schema.
+        [
+          "a tool with no schema comes back as a copy",
+          "sanitizeToolSchemaForOpenAI",
+          { returned: { same: false, added: [] } },
+        ],
+        // The parameters fallback reads a tool with no parameters.
+        [
+          "a tool with no schema makes a pass throw",
+          "sanitizeMCPToolsForOpenAI",
+          { threw: 'SyntaxError: JSON Parse error: Unexpected identifier "undefined"' },
+        ],
+        // The link to the unsanitized tool is written onto the tool itself.
+        [
+          "a tool with no schema gains the unsanitized link",
+          "sanitizeMCPToolsForOpenAI twice",
+          { returned: { same: true, added: ["Symbol(xum.unsanitizedTool)"] } },
+        ],
+      ] as const
+    ).map(([name, entry, outcome]) => ({
+      name,
+      law: "idempotent",
+      history: { constructed: "a tool with an inputSchema whose jsonSchema is no object" },
+      corrupt: <T extends { checkpoint: string; value: unknown }>(trace: readonly T[]) =>
+        trace.map((observation) =>
+          observation.checkpoint === "no-schema tool"
+            ? {
+                ...observation,
+                value: { ...(observation.value as Record<string, unknown>), [entry]: outcome },
+              }
+            : observation
+        ),
+    })),
   ],
 });
 

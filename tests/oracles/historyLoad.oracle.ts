@@ -2670,10 +2670,15 @@ function appendStates(
 
 /**
  * The numbers a refusal's text names, each as a whole token: "next sequence is 1e+300" names
- * 1e+300 and no 1, 3 or 0 (DECISION_WHOLE_NUMBER).
+ * 1e+300 and no 1, 3 or 0 (DECISION_WHOLE_NUMBER). A token has no letter, digit or `_` on either
+ * side, no `.`, `+` or `-` before it and no `.` and digit after it, so `ws3`, `0x1F` and the
+ * harness's temporary root `xum-test-history-a2b3` name none of their digits, while a sentence's
+ * period ends a token: "sequence 3." names 3.
  */
 const numbersIn = (text: string): string[] =>
-  text.match(/-?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|Infinity)|NaN/g) ?? [];
+  text.match(
+    /(?<![\p{L}\p{N}_.+-])-?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|Infinity|NaN)(?![\p{L}\p{N}_]|\.\p{N})/gu
+  ) ?? [];
 
 /** A violation when a refused append was accepted, changed the files or names no reason. */
 function checkRefusal(
@@ -3577,13 +3582,14 @@ oracleProperty({
         ),
     },
     // A refusal whose text holds an owed sequence only inside a wrong number: a digit of 1e+300,
-    // as the pre-#8690 counter's "next sequence is 1e+300" did, or the prefix of a longer next
-    // sequence (DECISION_WHOLE_NUMBER).
+    // as the pre-#8690 counter's "next sequence is 1e+300" did, the prefix of a longer next
+    // sequence, or a digit with a letter after it, as in a hex literal (DECISION_WHOLE_NUMBER).
     ...[
       { owed: 1, wrong: "1e+300", rows: "a row at 0", err: "0; next sequence is 1e+300" },
       { owed: 0, wrong: "1e+300", rows: "a row at 0", err: "1e+300; next sequence is 1" },
       { owed: 3, wrong: "1e+300", rows: "rows at 0 to 2", err: "2; next sequence is 1e+300" },
       { owed: 3, wrong: "31", rows: "rows at 0 to 2", err: "2; next sequence is 31" },
+      { owed: 0, wrong: "0x1F", rows: "a row at 0", err: "0x1F; next sequence is 1" },
     ].map(({ owed, wrong, rows, err }) => ({
       name: `a refusal names ${wrong} where ${owed} is owed`,
       law: "sequences are fresh",
@@ -3602,6 +3608,29 @@ oracleProperty({
             : observation
         ),
     })),
+    {
+      // An Err that is no refusal but prints the harness's temporary root, whose base-36 suffix
+      // (testHistoryService.ts) holds both owed sequences only glued to letters
+      // (DECISION_WHOLE_NUMBER).
+      name: "an Err names the owed sequences only inside a path",
+      law: "sequences are fresh",
+      difference: "does not name 2 and 3:",
+      history: { constructed: "rows at 0 to 2, then a stale append" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "op 0: append"
+            ? {
+                ...observation,
+                value: {
+                  ...(observation.value as AppendRecord),
+                  outcome: {
+                    err: "Failed to append history: ENOENT: no such file or directory, open '/tmp/xum-test-history-1765800000000-a2b3/chat.jsonl'",
+                  },
+                },
+              }
+            : observation
+        ),
+    },
   ],
 });
 
