@@ -48,7 +48,10 @@ function createBackend() {
 
   const turnManager: Pick<
     WorkflowStepTurnManager,
-    "createWorkspaceTurnWhenSlotFree" | "waitForWorkspaceTurn" | "getWorkspaceTurnSnapshot"
+    | "createWorkspaceTurnWhenSlotFree"
+    | "waitForWorkspaceTurnCreation"
+    | "waitForWorkspaceTurn"
+    | "getWorkspaceTurnSnapshot"
   > = {
     createWorkspaceTurnWhenSlotFree: async (args) => {
       counts.turnsCreated += 1;
@@ -73,6 +76,7 @@ function createBackend() {
         workspaceId: `target-${handleId}`,
       });
     },
+    waitForWorkspaceTurnCreation: (_handleId, creation) => creation,
     waitForWorkspaceTurn: async (handleId) => {
       settle(handleId);
       const record = turns.get(handleId);

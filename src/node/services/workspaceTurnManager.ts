@@ -4121,6 +4121,47 @@ export class WorkspaceTurnManager {
     }
   }
 
+  /**
+   * Waits for `creation`, the creation of turn `handleId`, as the requester's foreground wait, as a
+   * queued sub-agent's report wait is one before the sub-agent runs: it holds the requester in the
+   * foreground, and unless `backgroundOnMessageQueued` is false a message queued for the requester
+   * backgrounds it (ForegroundWaitBackgroundedError). It has no bound of its own: the creation's
+   * refusal or abort ends it, and a wait for the turn's end starts once the turn exists.
+   */
+  async waitForWorkspaceTurnCreation<T>(
+    handleId: string,
+    creation: Promise<T>,
+    options: { requestingWorkspaceId: string; backgroundOnMessageQueued: boolean }
+  ): Promise<T> {
+    const { requestingWorkspaceId, backgroundOnMessageQueued } = options;
+    const backgrounded = Promise.withResolvers<never>();
+    const waiter: BackgroundableForegroundWaiter = {
+      taskId: handleId,
+      requestingWorkspaceId,
+      backgroundOnMessageQueued,
+      reject: (error) => backgrounded.reject(error),
+      cleanup: () => undefined,
+    };
+    const stopBlockingRequester = this.taskHost.startForegroundAwait(requestingWorkspaceId);
+    // A requester waiting in the foreground holds no slot, which a call waiting for one can take.
+    this.taskHost.scheduleMaybeStartQueuedTasks();
+    if (backgroundOnMessageQueued) {
+      this.taskHost.registerBackgroundableForegroundWaiter(requestingWorkspaceId, waiter);
+    }
+    try {
+      const settled = Promise.race([creation, backgrounded.promise]);
+      // A message already queued backgrounds the wait at once.
+      this.taskHost.backgroundForegroundWaitIfQueued(
+        backgroundOnMessageQueued,
+        requestingWorkspaceId
+      );
+      return await settled;
+    } finally {
+      this.taskHost.unregisterBackgroundableForegroundWaiter(requestingWorkspaceId, waiter);
+      stopBlockingRequester();
+    }
+  }
+
   async waitForWorkspaceTurn(
     handleId: string,
     options: {

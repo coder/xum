@@ -30,6 +30,7 @@ import type { WorkflowAgentResult, WorkflowAgentWaitOptions } from "./WorkflowRu
 export type WorkflowStepTurnManager = Pick<
   WorkspaceTurnManager,
   | "createWorkspaceTurnWhenSlotFree"
+  | "waitForWorkspaceTurnCreation"
   | "waitForWorkspaceTurn"
   | "getWorkspaceTurnSnapshot"
   | "interruptWorkspaceTurn"
@@ -277,7 +278,7 @@ export class WorkflowStepTurns {
   ): Promise<WorkflowAgentResult> {
     // The turn runs once created (its target is new, its slot claimed first), and the wait's
     // bound starts then, as a queued sub-agent's wait arms its timer once the sub-agent runs.
-    await this.created(handleId);
+    await this.created(handleId, waitOptions?.backgroundOnMessageQueued ?? true);
     await waitOptions?.onExecutionStarted?.();
     let report: WorkspaceTurnWaitResult;
     try {
@@ -370,9 +371,20 @@ export class WorkflowStepTurns {
     }
   }
 
-  /** Settles once this process's creation of the turn, if any, has; a refused one fails the step. */
-  private async created(handleId: string): Promise<void> {
-    const refusal = await this.creations.get(handleId)?.refusal;
+  /**
+   * Settles once this process's creation of the turn, if any, has; a refused one fails the step.
+   * While it is pending, the wait is the owner's backgroundable foreground wait, as a queued
+   * sub-agent's is.
+   */
+  private async created(handleId: string, backgroundOnMessageQueued: boolean): Promise<void> {
+    const creation = this.creations.get(handleId);
+    if (creation == null) return;
+    const refusal = creation.pending
+      ? await this.host.turns.waitForWorkspaceTurnCreation(handleId, creation.refusal, {
+          requestingWorkspaceId: this.ownerWorkspaceId,
+          backgroundOnMessageQueued,
+        })
+      : await creation.refusal;
     if (refusal != null) throw new Error(`Workflow agent reservation failed: ${refusal}`);
   }
 

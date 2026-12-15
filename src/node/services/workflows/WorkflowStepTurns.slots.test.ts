@@ -81,6 +81,7 @@ function createOneSlotTurns() {
         workspaceId: `target-${handleId}`,
       });
     },
+    waitForWorkspaceTurnCreation: (_handleId, creation) => creation,
     waitForWorkspaceTurn: async (handleId, options) => {
       const record = records.get(handleId);
       if (record == null) throw new Error("Workspace turn not found");

@@ -102,6 +102,7 @@ function createFakeStepTurns(options: { stepsRunOnTurns?: boolean } = {}) {
         workspaceId: record.workspaceId,
       });
     },
+    waitForWorkspaceTurnCreation: (_handleId, creation) => creation,
     waitForWorkspaceTurn,
     getWorkspaceTurnSnapshot: async (_owner, handleId) => records.get(handleId) ?? null,
     interruptWorkspaceTurn: async (_owner, handleId) => {
@@ -533,7 +534,7 @@ describe("workflow steps on a real turn manager", () => {
     const create = mock(async (...args: Parameters<WorkspaceHost["create"]>) => {
       return await createTarget(...args);
     });
-    const { taskService: manager } = createWorkspaceTurnManagerHarness(config, {
+    const { taskService: manager, taskHost } = createWorkspaceTurnManagerHarness(config, {
       aiService: createAIServiceMocks(config).aiService,
       workspaceService: createWorkspaceServiceMocks({ create }).workspaceService,
     });
@@ -550,7 +551,7 @@ describe("workflow steps on a real turn manager", () => {
         workflowRunId: RUN_ID,
         defaultAgentId: "exec",
       });
-    return { config, parentId, manager, create, adapterFor };
+    return { config, parentId, manager, taskHost, create, adapterFor };
   }
 
   test("two runners that replace one turn make one replacement turn", async () => {
@@ -629,5 +630,41 @@ describe("workflow steps on a real turn manager", () => {
       success: false,
       error: "published",
     });
+  });
+
+  // A queued sub-agent's wait is its owner's backgroundable foreground wait before the sub-agent
+  // runs; a step's wait for a turn that waits for its slot is one too.
+  test("a step waiting for its slot is backgrounded by a message queued for its owner", async () => {
+    const { config, parentId, taskHost, adapterFor } = await setUp();
+    await config.editConfig((cfg) => ({
+      ...cfg,
+      taskSettings: { ...cfg.taskSettings, maxParallelAgentTasks: 1, maxTaskNestingDepth: 3 },
+    }));
+    const adapter = adapterFor();
+    const [running] = await adapter.createAgentTasks([{ id: "running", prompt: "Hold the slot" }]);
+    await untilTurnRuns(adapter, running.taskId);
+    const queuedSpec = { id: "queued", prompt: "Wait for the slot" };
+    const [queued] = await adapter.createAgentTasks([queuedSpec]);
+    try {
+      const unbackgroundable = adapter.waitForAgentTask(queued.taskId, queuedSpec, {
+        backgroundOnMessageQueued: false,
+      });
+      const wait = adapter.waitForAgentTask(queued.taskId, queuedSpec);
+
+      // Only the wait that may be backgrounded is.
+      expect(taskHost.backgroundForegroundWaitsForWorkspace(parentId)).toBe(1);
+      await expect(wait).rejects.toBeInstanceOf(ForegroundWaitBackgroundedError);
+      // The other still waits for its slot, until the run stops.
+      const stopped = unbackgroundable.then(
+        () => "resolved",
+        (error: unknown) => error
+      );
+      await adapter.interruptRun();
+      expect(await stopped).toMatchObject({
+        message: expect.stringContaining("Workflow agent reservation failed") as unknown,
+      });
+    } finally {
+      await adapter.interruptRun();
+    }
   });
 });

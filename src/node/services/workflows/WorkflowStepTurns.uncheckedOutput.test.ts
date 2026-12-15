@@ -120,6 +120,7 @@ describe("a workflow step on a turn whose output no worker could check", () => {
         waiting.resolve();
         return await waited;
       },
+      waitForWorkspaceTurnCreation: (...args) => manager.waitForWorkspaceTurnCreation(...args),
       getWorkspaceTurnSnapshot: (...args) => manager.getWorkspaceTurnSnapshot(...args),
       interruptWorkspaceTurn: (...args) => manager.interruptWorkspaceTurn(...args),
       tombstoneWorkspaceTurn: (...args) => manager.tombstoneWorkspaceTurn(...args),
