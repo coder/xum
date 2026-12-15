@@ -3192,9 +3192,8 @@ const CANARY = "\u00a7";
 // JavaScript and the key pass read as line breaks too (#8684), or the escape of a line feed at one,
 // two or three layers (#8702, #8703). An escape here is raw text, as the pieces' `\` and `\"` are:
 // "No JSON-escaped text" in the limits means that no layer of JSON.stringify is applied.
-const CAP_LINE_BREAKS = ["\n", "\u2028", "\u2029", "\\n"] as const;
-const CAP_DEEPER_LINE_BREAKS = ["\\\\n", "\\\\\\\\n"] as const;
-type CapLineBreak = (typeof CAP_LINE_BREAKS)[number] | (typeof CAP_DEEPER_LINE_BREAKS)[number];
+const CAP_LINE_BREAKS = ["\n", "\u2028", "\u2029", "\\n", "\\\\n", "\\\\\\\\n"] as const;
+type CapLineBreak = (typeof CAP_LINE_BREAKS)[number];
 
 interface CapHistory {
   head: number[];
@@ -3227,14 +3226,8 @@ const capHistory: fc.Arbitrary<CapHistory> = fc.record({
   cap: fc.nat({ max: 400 }),
   cut: fc.boolean(),
   // Last: a seed draws the other fields as it drew them when every break was a line feed.
-  lineBreak: fc.oneof(
-    { weight: 30, arbitrary: fc.constantFrom(...CAP_LINE_BREAKS) },
-    // Breaks escaped twice or three times between lines whose shapes hold escapes of one layer
-    // still show a secret, on main too, in 1 of about 32,000 such histories. At this weight a
-    // history fails in about 1 of 1,000,000, near main's own oracle (1 of 800,000, #8707), and
-    // constructed histories pin the classes that these breaks found (#8702, #8703).
-    { weight: 1, arbitrary: fc.constantFrom(...CAP_DEEPER_LINE_BREAKS) }
-  ),
+  // Each break is drawn as often as the others: they cost the same, and each reads differently.
+  lineBreak: fc.constantFrom(...CAP_LINE_BREAKS),
 });
 
 function resolveCap(history: CapHistory): CapPlan {
