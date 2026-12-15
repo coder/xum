@@ -49,6 +49,9 @@ import {
   createWorkspaceServiceForTest,
 } from "@/node/services/workspaceService.testHarness";
 import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
+import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import { upsertSubagentGitPatchArtifact } from "@/node/services/subagentGitPatchArtifacts";
+import { upsertSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
 
 let rootDir: string;
 beforeEach(async () => {
@@ -170,6 +173,8 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
     config,
     creator,
     projectPath,
+    /** The creator's session dir, whose stores task_await reads a turn's patch and output from. */
+    sessionDir: toolConfig.workspaceSessionDir ?? "",
     historyService,
     workspaceService,
     taskService,
@@ -420,6 +425,64 @@ describe("a best-of 3 of workspace turns", () => {
     // task_await delivered the group, so no wake follows.
     await flushTerminalAttentionDrains(s.taskService);
     expect(s.wakes()).toEqual([]);
+  });
+
+  // A candidate hands back what is its own, as a lone turn does: the patch the creator's store
+  // keeps under its target workspace and the structured output under its handle, also once a
+  // snapshot held its result for the group.
+  test("task_await returns each candidate's own patch and structured output, a held one's too", async () => {
+    const s = await setUp();
+    await s.runTask({ ...BEST_OF_3, run_in_background: true });
+    const candidates = await s.candidates();
+    for (const [index, record] of candidates.entries()) {
+      await upsertSubagentGitPatchArtifact({
+        locks: nodeSessionLocks,
+        workspaceId: s.creator,
+        workspaceSessionDir: s.sessionDir,
+        childTaskId: record.workspaceId,
+        updater: () => ({
+          childTaskId: record.workspaceId,
+          parentWorkspaceId: s.creator,
+          createdAtMs: 1,
+          status: "ready",
+          projectArtifacts: [],
+          readyProjectCount: 0,
+          failedProjectCount: 0,
+          skippedProjectCount: 0,
+          totalCommitCount: index + 1,
+        }),
+      });
+      await upsertSubagentReportArtifact({
+        locks: nodeSessionLocks,
+        workspaceId: s.creator,
+        workspaceSessionDir: s.sessionDir,
+        childTaskId: record.handleId,
+        parentWorkspaceId: s.creator,
+        ancestorWorkspaceIds: [s.creator],
+        reportMarkdown: `answer ${index}`,
+        structuredOutput: { candidate: index },
+      });
+    }
+    const [first, second, third] = candidates;
+
+    await s.finish(first, "answer 0");
+    expect((await s.taskAwait([first.handleId], 0)).map((result) => result.status)).toEqual([
+      "running",
+      "running",
+      "running",
+    ]);
+    const awaited = s.taskAwait([first.handleId], 60);
+    await s.finish(second, "answer 1");
+    await s.finish(third, "answer 2");
+
+    const handedBack = (await awaited).map((result) => {
+      const patch = (result.artifacts as { gitFormatPatch?: { childTaskId: string } } | undefined)
+        ?.gitFormatPatch;
+      return [result.taskId, patch?.childTaskId, result.structuredOutput];
+    });
+    expect(handedBack).toEqual(
+      candidates.map((record, index) => [record.handleId, record.workspaceId, { candidate: index }])
+    );
   });
 
   test("a task_await that times out after one candidate finished leaves the group's one wake naming all three", async () => {
