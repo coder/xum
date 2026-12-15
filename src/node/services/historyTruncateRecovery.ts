@@ -123,22 +123,18 @@ function contentsMatch(contents: Buffer | null, hash: string | null, rawHash?: s
   );
 }
 
-/** The marker and tombstone an interrupted transaction leaves next to a session's archive. */
-export function truncateArtifactPaths(sessionDir: string): { marker: string; tombstone: string } {
-  const archive = path.join(sessionDir, CHAT_ARCHIVE_FILE_NAME);
-  return { marker: `${archive}.truncate.json`, tombstone: `${archive}.truncate` };
-}
-
 /** The file-backed recovery of the marker and tombstone next to a session's archive. */
 export class FileHistoryTruncateRecovery implements HistoryTruncateRecovery {
   constructor(private readonly deps: FileHistoryTruncateRecoveryDeps) {}
 
   private paths(workspaceId: string) {
     const dir = this.deps.sessionDir(workspaceId);
+    const archive = path.join(dir, CHAT_ARCHIVE_FILE_NAME);
     return {
-      archive: path.join(dir, CHAT_ARCHIVE_FILE_NAME),
+      archive,
       chat: path.join(dir, CHAT_FILE_NAME),
-      ...truncateArtifactPaths(dir),
+      marker: `${archive}.truncate.json`,
+      tombstone: `${archive}.truncate`,
     };
   }
 

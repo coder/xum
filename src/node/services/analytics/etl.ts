@@ -16,13 +16,7 @@ import {
 } from "@/common/utils/tokens/displayUsage";
 import modelsData from "@/common/utils/tokens/models.json";
 import { modelsExtra } from "@/common/utils/tokens/models-extra";
-import { HISTORY_WRITE_LOCK_TIMEOUT_MS } from "@/constants/historyWriteLock";
-import { withPinnedHistoryPair } from "@/node/services/historyScanner";
-import { truncateArtifactPaths } from "@/node/services/historyTruncateRecovery";
 import { log } from "@/node/services/log";
-import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles";
-import { historyWriteLockPath } from "@/node/services/workspaceRemoval";
-import { acquireProcessFileLock } from "@/node/utils/concurrency/fileLock";
 import { toUtcDateString } from "@/node/services/analytics/dateUtils";
 import {
   CHAT_FILE_NAME,
@@ -89,67 +83,23 @@ export async function statSessionChatHistory(
   return mtimeMs === null ? null : { mtimeMs, changeSignal };
 }
 
-/** The Xum home of a `<root>/sessions/<workspaceId>` session dir, or null for any other dir. */
-function xumRootOfSessionDir(sessionDir: string): string | null {
-  const sessionsDir = path.dirname(path.resolve(sessionDir));
-  return path.basename(sessionsDir) === "sessions" ? path.dirname(sessionsDir) : null;
-}
-
 /**
  * Read full workspace history: sealed archive (older) followed by chat.jsonl.
  * Either file may be missing (uncompacted or archive-only sessions).
- *
- * HistoryService, in this process or in another backend on the same Xum home, rotates sealed rows
- * from chat.jsonl into the archive and truncates both under the history write lock, so the two
- * files are read as one pair opened under that lock (withPinnedHistoryPair). A truncation that
- * crashed leaves its marker or tombstone until HistoryService recovers it, so the read fails and
- * the next ingest reads the recovered files.
  */
-async function readSessionChatHistoryContents(
-  workspaceId: string,
-  sessionDir: string
-): Promise<string> {
-  const root = xumRootOfSessionDir(sessionDir);
-  const underLock = async <R>(open: () => Promise<R>): Promise<R> => {
-    // Outside a Xum home no HistoryService writes these files, so no lock serializes them.
-    if (root === null) return open();
-    await using _lock = await acquireProcessFileLock({
-      lockPath: historyWriteLockPath(root, workspaceId),
-      timeoutMs: HISTORY_WRITE_LOCK_TIMEOUT_MS,
-      label: "history write lock",
-    });
-    for (const artifact of Object.values(truncateArtifactPaths(sessionDir))) {
-      const exists = await fs.stat(artifact).then(
-        () => true,
-        (error: unknown) => {
-          if (isRecord(error) && error.code === "ENOENT") return false;
-          throw error;
-        }
-      );
-      if (exists) throw new Error("History has an unrecovered truncation");
-    }
-    return open();
-  };
-  const paths = {
-    chat: path.join(sessionDir, CHAT_FILE_NAME),
-    archive: path.join(sessionDir, CHAT_ARCHIVE_FILE_NAME),
-  };
-  return withPinnedHistoryPair(paths, nodeSessionFiles, underLock, async (files) => {
-    let contents = "";
-    for (const artifact of ["archive", "chat"] as const) {
-      const file = files.get(artifact);
-      if (!file) continue;
-      // Only the bytes captured at open: the archive may have grown since the lock was released.
-      const bytes = Buffer.alloc(file.size);
-      for (let offset = 0; offset < file.size; ) {
-        const { bytesRead } = await file.handle.read(bytes, offset, file.size - offset, offset);
-        if (bytesRead === 0) throw new Error("History ended before its captured size");
-        offset += bytesRead;
+async function readSessionChatHistoryContents(sessionDir: string): Promise<string> {
+  let contents = "";
+  for (const fileName of [CHAT_ARCHIVE_FILE_NAME, CHAT_FILE_NAME]) {
+    try {
+      contents += await fs.readFile(path.join(sessionDir, fileName), "utf-8");
+    } catch (error) {
+      if (!(isRecord(error) && error.code === "ENOENT")) {
+        throw error;
       }
-      contents += bytes.toString("utf-8");
     }
-    return contents;
-  });
+  }
+
+  return contents;
 }
 const METADATA_FILE_NAME = "metadata.json";
 const SUBAGENT_TRANSCRIPTS_DIR_NAME = "subagent-transcripts";
@@ -1357,7 +1307,7 @@ export async function ingestWorkspace(
     return;
   }
 
-  const chatContents = await readSessionChatHistoryContents(workspaceId, sessionDir);
+  const chatContents = await readSessionChatHistoryContents(sessionDir);
   const lines = chatContents.split("\n").filter((line) => line.trim().length > 0);
 
   let responseIndex = 0;
@@ -1889,7 +1839,7 @@ export async function parseWorkspaceFromDisk(
   const persistedMeta = await readWorkspaceMetaFromDisk(sessionDir);
   const workspaceMeta = mergeWorkspaceMeta(persistedMeta, suppliedMeta);
 
-  const chatContents = await readSessionChatHistoryContents(workspaceId, sessionDir);
+  const chatContents = await readSessionChatHistoryContents(sessionDir);
   const lines = chatContents.split("\n").filter((line) => line.trim().length > 0);
 
   let responseIndex = 0;

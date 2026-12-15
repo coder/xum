@@ -41,8 +41,6 @@ import {
   type HistoryControlRow,
   type BoundedHistoryScanOptions,
   parseHistoryRow,
-  PINNED_SCAN_RELEASES_HISTORY_LOCK,
-  withPinnedHistoryPair,
 } from "./historyScanner";
 import {
   scanHistoryReplacementRows,
@@ -73,7 +71,6 @@ import {
   type ContinuousCompactionPublication,
 } from "./continuousCompactionJournal";
 import { CONTINUOUS_COMPACTION_JOURNAL_FILE } from "@/constants/continuousCompaction";
-import { HISTORY_WRITE_LOCK_TIMEOUT_MS } from "@/constants/historyWriteLock";
 import {
   FileCompactionCancellationStorage,
   type CompactionCancellationReplacementWitness,
@@ -150,6 +147,14 @@ import {
   isWorkspaceRemovalTombstoned,
 } from "@/node/services/workspaceRemoval";
 
+/**
+ * Generous bound on waiting for a foreign backend's write: legitimate holds
+ * are one append or one read+replace of the active file (ms). A timeout
+ * fails the mutation visibly instead of corrupting history. The lockfile
+ * itself lives OUTSIDE the session directory (r63, historyWriteLockPath) so
+ * workspace removal can hold it across its tombstone+delete critical section.
+ */
+const HISTORY_WRITE_LOCK_TIMEOUT_MS = 10_000;
 /** `{ "next": N }` is a few dozen bytes; anything larger is not a floor this build wrote. */
 const HISTORY_SEQUENCE_FLOOR_MAX_BYTES = 256;
 
@@ -176,6 +181,12 @@ function parseHistorySequenceFloor(text: string): number {
 }
 
 const STATUS_SUFFIX_ERROR_PREFIX = "Failed to read history suffix from boundary";
+// Windows: libuv's rename (MoveFileExW + MOVEFILE_REPLACE_EXISTING) fails with EPERM while any
+// handle has the destination open. In-process publications wait for unlocked scans
+// (unlockedHistoryScans), but another backend's (XUM_ALLOW_MULTIPLE_INSTANCES) synchronous
+// publications cannot, so Windows keeps the cross-process lock for the whole token-stats read
+// and the whole read of a history pair (withHistoryPair).
+const PINNED_SCAN_RELEASES_HISTORY_LOCK = process.platform !== "win32";
 
 /** A history file's descriptor and the size its reads stop at. */
 interface PinnedHistoryFile {
@@ -2124,35 +2135,66 @@ export class HistoryService {
   }
 
   /**
-   * withPinnedHistoryPair for this workspace. `lock: "held"` is for a caller that holds the
-   * history write lock already, and so has run the writers' truncate recovery under it.
+   * `read` on chat.jsonl and chat-archive.jsonl opened as one pair (a missing file is not in the
+   * map). This process's mutex does not exclude another backend's rotation, which appends the
+   * sealed rows to the archive and then replaces chat.jsonl under the history write lock: a read
+   * between the two steps returns those rows twice, and a forward read across both drops them.
+   * Opened under that lock, the pair is from before or after it. The archive only grows and
+   * chat.jsonl is only replaced (see getStatusHistorySuffix), so reads that stop at the sizes
+   * captured at open keep seeing that pair after the lock is released, and other backends'
+   * writes wait only for the open. Windows holds the lock for the read
+   * (PINNED_SCAN_RELEASES_HISTORY_LOCK). `lock: "held"` is for a caller that holds it already,
+   * and so has run the writers' truncate recovery under it.
    */
   private async withHistoryPair<T>(
     workspaceId: string,
     lock: "held" | "take",
     read: (files: OpenHistorySnapshot["files"]) => Promise<T>
   ): Promise<T> {
-    return withPinnedHistoryPair(
-      { chat: this.getChatHistoryPath(workspaceId), archive: this.getChatArchivePath(workspaceId) },
-      this.files,
-      lock === "held"
-        ? (open) => open()
-        : (open) =>
-            this.withHistoryWriteFileLock(workspaceId, async (assertStillOwned) => {
-              // The caller's recoverBeforeRead probed without this lock. A backend that crashed
-              // inside a truncation after that probe left an archive and a chat.jsonl of two
-              // different histories, so recover before the pair opens.
-              if (await this.truncateRecovery.pending(workspaceId)) {
-                await this.recoverTruncateHoldingWriteLock(
-                  workspaceId,
-                  (owned) => this.truncateRecovery.recoverBeforeWrite(workspaceId, owned),
-                  assertStillOwned
-                );
-              }
-              return open();
-            }),
-      read
+    const open = () =>
+      openHistorySnapshot(
+        {
+          chat: this.getChatHistoryPath(workspaceId),
+          archive: this.getChatArchivePath(workspaceId),
+        },
+        this.files
+      );
+    const readPair = async (pair: OpenHistorySnapshot) => {
+      try {
+        return await read(pair.files);
+      } finally {
+        await pair.close();
+      }
+    };
+    if (lock === "held") return readPair(await open());
+    const openRecovered = (assertStillOwned: () => Promise<void>) =>
+      this.openHistoryPairRecovered(workspaceId, open, assertStillOwned);
+    if (PINNED_SCAN_RELEASES_HISTORY_LOCK) {
+      return readPair(await this.withHistoryWriteFileLock(workspaceId, openRecovered));
+    }
+    return this.withHistoryWriteFileLock(workspaceId, async (assertStillOwned) =>
+      readPair(await openRecovered(assertStillOwned))
     );
+  }
+
+  /**
+   * `open` under the history write lock, after the truncate recovery a crash left behind. The
+   * caller's recoverBeforeRead probed without the lock, so a backend that crashed inside a
+   * truncation after that probe left an archive and a chat.jsonl of two different histories.
+   */
+  private async openHistoryPairRecovered(
+    workspaceId: string,
+    open: () => Promise<OpenHistorySnapshot>,
+    assertStillOwned: () => Promise<void>
+  ): Promise<OpenHistorySnapshot> {
+    if (await this.truncateRecovery.pending(workspaceId)) {
+      await this.recoverTruncateHoldingWriteLock(
+        workspaceId,
+        (owned) => this.truncateRecovery.recoverBeforeWrite(workspaceId, owned),
+        assertStillOwned
+      );
+    }
+    return open();
   }
 
   /**

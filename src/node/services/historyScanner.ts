@@ -963,42 +963,6 @@ export async function openHistorySnapshot(
   };
 }
 
-// Windows: libuv's rename (MoveFileExW + MOVEFILE_REPLACE_EXISTING) fails with EPERM while any
-// handle has the destination open. In-process publications wait for unlocked scans
-// (unlockedHistoryScans), but another backend's (XUM_ALLOW_MULTIPLE_INSTANCES) synchronous
-// publications cannot, so Windows keeps the cross-process lock for the whole token-stats read
-// and the whole read of a history pair (withPinnedHistoryPair).
-export const PINNED_SCAN_RELEASES_HISTORY_LOCK = process.platform !== "win32";
-
-/**
- * `read` on chat.jsonl and chat-archive.jsonl opened as one pair (a missing file is not in the
- * map). `underLock` runs the open under the workspace's history write lock. A process's own
- * history mutex does not exclude another backend's rotation, which appends the sealed rows to the
- * archive and then replaces chat.jsonl under that lock: a read between the two steps returns those
- * rows twice, and a forward read across both drops them. Opened under that lock, the pair is from
- * before or after it. The archive only grows and chat.jsonl is only replaced (see
- * getStatusHistorySuffix), so reads that stop at the sizes captured at open keep seeing that pair
- * after the lock is released, and other backends' writes wait only for the open. Windows holds the
- * lock for the read (PINNED_SCAN_RELEASES_HISTORY_LOCK).
- */
-export async function withPinnedHistoryPair<T>(
-  paths: Record<HistoryArtifact, string>,
-  sessionFiles: SessionFiles,
-  underLock: <R>(operation: () => Promise<R>) => Promise<R>,
-  read: (files: OpenHistorySnapshot["files"]) => Promise<T>
-): Promise<T> {
-  const open = () => openHistorySnapshot(paths, sessionFiles);
-  const readPair = async (pair: OpenHistorySnapshot) => {
-    try {
-      return await read(pair.files);
-    } finally {
-      await pair.close();
-    }
-  };
-  if (PINNED_SCAN_RELEASES_HISTORY_LOCK) return readPair(await underLock(open));
-  return underLock(async () => readPair(await open()));
-}
-
 /** Run `read` on open descriptors of both history files and fail closed if either was replaced. */
 async function withVerifiedHistorySnapshot<T>(
   paths: Record<HistoryArtifact, string>,
@@ -1016,8 +980,8 @@ async function withVerifiedHistorySnapshot<T>(
 }
 
 /**
- * `read` on a pair opened under the history write lock (withPinnedHistoryPair) as it is, since
- * its reads stop at the sizes it captured, or on a verified snapshot of the paths.
+ * `read` on a pair opened under the history write lock (HistoryService.withHistoryPair) as it is,
+ * since its reads stop at the sizes it captured, or on a verified snapshot of the paths.
  */
 function withHistoryFiles<T>(
   history: Record<HistoryArtifact, string> | OpenHistorySnapshot["files"],
