@@ -43,9 +43,11 @@
  * root composition, a node holding both anyOf and oneOf, a composition beside properties whose
  * branch declares properties, a strict object that requires a property it does not declare (itself
  * or through a property-less branch), a draft other than draft-07, the 2019 keywords and OpenAI's
- * size limits ("reported"). The host check compiles each schema text once per process, validates
- * the value's lowering, returns a result, and lists a rejection's errors by kind: missing required
- * property, enum, type, any other kind, additional property ("host check"). Both sanitizers are
+ * size limits ("reported"). The host check compiles each schema text at most once per load of the
+ * jsonSchemaSubset module (the host loads it again in a fresh worker after a set number of schema
+ * texts or a check past its time limit), validates the value's lowering, returns a result, and
+ * lists a rejection's errors by kind: missing required property, enum, type, any other kind,
+ * additional property ("host check"). Both sanitizers are
  * idempotent and deterministic, and a tool with no schema comes back as it was ("idempotent"). No
  * owned function throws on a JSON value, the installed OpenAI SDK builds a request from every MCP
  * provider schema, and an MCP tool takes any JSON value as arguments ("no throw").
@@ -4361,7 +4363,8 @@ oracleProperty({
 });
 
 // ---------------------------------------------------------------------------------------------
-// "host check": the host compiles each schema text once, and lists a rejection's errors by kind.
+// "host check": the host compiles each schema text at most once per module load, and lists a
+// rejection's errors by kind.
 // ---------------------------------------------------------------------------------------------
 
 /** The error kinds, in the order the host must list them. */
