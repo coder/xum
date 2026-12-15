@@ -527,24 +527,12 @@ export interface WorkspaceTurnGroup {
   }>;
 }
 
-/** Why the owner's project cannot run a workspace turn, or null when it can. */
-function refuseWorkspaceTurnProject(
-  cfg: ProjectsConfig,
-  parentMeta: Pick<WorkspaceMetadata, "projectPath" | "projects">,
-  ownerIsScratch: boolean
-): string | null {
-  if ((parentMeta.projects?.length ?? 0) > 1) {
-    // The host's create() only materializes one project checkout; fail loudly instead of
-    // silently dropping secondary repos from a multi-project caller's task context.
-    return "Task.createWorkspaceTurn: multi-project workspace turns are not supported yet";
-  }
-  const taskProjectConfig = cfg.projects.get(
-    ownerIsScratch ? SCRATCH_PROJECT_CONFIG_KEY : stripTrailingSlashes(parentMeta.projectPath)
+/** Whether a workspace target names a git branch: its own (branchName) or its base (trunkBranch). */
+function namesGitBranch(target: WorkspaceTurnCreateArgs["workspace"]): boolean {
+  return (
+    coerceNonEmptyString(target?.branchName) != null ||
+    coerceNonEmptyString(target?.trunkBranch) != null
   );
-  if (!taskProjectConfig?.trusted) {
-    return "This project must be trusted before creating workspaces. Trust the project in Settings → Project trust, or create a workspace from the project page.";
-  }
-  return null;
 }
 
 /** The row fields a created workspace gets before its turn's record persists. */
@@ -1863,20 +1851,26 @@ export class WorkspaceTurnManager {
     // reawakening inactive sub-agents. Their trust lives in the scratch config bucket
     // (parentMeta.projectPath is the scratch workdir), as in Task.create.
     const ownerIsScratch = parentEntry?.workspace.kind === "scratch";
-    if (
-      ownerIsScratch &&
-      mode === "new" &&
-      (coerceNonEmptyString(args.workspace?.branchName) != null ||
-        coerceNonEmptyString(args.workspace?.trunkBranch) != null)
-    ) {
+    if (ownerIsScratch && mode === "new" && namesGitBranch(args.workspace)) {
       return Err(
         "Task.createWorkspaceTurn: workspace.branchName/trunkBranch are not supported from a scratch workspace (scratch chats have no git branch)"
       );
     }
-    const projectRefusal = refuseWorkspaceTurnProject(cfg, parentMeta, ownerIsScratch);
-    if (projectRefusal != null) return Err(projectRefusal);
     const binding = this.planCreatedWorkspaceBinding(args, mode);
     if (!binding.success) return Err(binding.error);
+    const taskProjectConfig = cfg.projects.get(
+      ownerIsScratch ? SCRATCH_PROJECT_CONFIG_KEY : stripTrailingSlashes(parentMeta.projectPath)
+    );
+    if ((parentMeta.projects?.length ?? 0) > 1) {
+      // The host's create() only materializes one project checkout; fail loudly instead of
+      // silently dropping secondary repos from a multi-project caller's task context.
+      return Err("Task.createWorkspaceTurn: multi-project workspace turns are not supported yet");
+    }
+    if (!taskProjectConfig?.trusted) {
+      return Err(
+        "This project must be trusted before creating workspaces. Trust the project in Settings → Project trust, or create a workspace from the project page."
+      );
+    }
 
     // Closures in this function share one scope, and callbacks handed to sendMessage (onCanceled)
     // can outlive the turn. Capturing every owner's records pinned ~82 MB per copy in a long-lived
