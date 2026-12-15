@@ -65,6 +65,11 @@
  * the documented normalizations: `cmuxMetadata` becomes `muxMetadata`, `idleCompacted` becomes
  * `compacted: "idle"`, and a tool payload nested deeper than the bound becomes the rejection text.
  *
+ * For every k ≥ 1 and each direction, a visitor of iterateFullHistory that returns false once it
+ * has received k rows is called no more; the call returns Ok, and the visitor received, in calls
+ * of at least one row each, the first rows of that direction: at least k of them, or all of them
+ * when there are fewer ("early stop").
+ *
  * The model is the plan's list of lines, each tagged by the grammar with what a reader must see
  * (row, boundary, reset floor, garbage floor or no row) and, for a row, the value it reads back
  * as; the expected reads, windows, sequences and the rows of each file after rotation follow from
@@ -77,7 +82,8 @@
  * oversized file in its place); then appends (with and without an explicit sequence), appends on
  * a second live backend over the same files, and restarts. The rotation law adds crash-replay
  * copies of the archive's last lines before the seal, a repaired row that keeps the archive's
- * newest sequence in other bytes, and an archive whose last line has no newline; the sequences
+ * newest sequence in other bytes, and an archive whose last line has no newline (the early-stop
+ * law's archive may also end in a row without one); the sequences
  * law adds this build's removals (deleteMessages and truncateAfterMessage of chat.jsonl's newest
  * row, truncateHistory at 1.0); the live-counter law adds an older build that removes chat.jsonl's
  * newest row.
@@ -89,7 +95,8 @@
  * backend's append between two appends, an oversized boundary, an oversized malformed one and one
  * that is no JSON, an oversized row among the unreadable lines after a garbage floor (the provider
  * scan never parses it), a newline at a scan chunk's first byte, both reset floors, a garbage-only
- * file, a boundary with malformed parts, a BOM-wrapped replay copy, an archive torn at its end, and
+ * file, a boundary with malformed parts, a BOM-wrapped replay copy, an archive torn at its end
+ * (for the early-stop law also after a row), an archive of lines but no rows, and
  * a load whose rotation seals the newest sequence ahead of an older one (past a linked floor file,
  * a floor directory, and at Number.MAX_SAFE_INTEGER, with rivals that seal it last, twice, in a
  * line that is no row, or ahead of no lower safe sequence) into every campaign. The driver runs
@@ -101,8 +108,8 @@
  * and no reset row is over the line limit. An oversized message right after a garbage floor stays
  * excluded with the floor's unreadable run when its own JSON holds a `"reset"` value token or it
  * lies between a marker's key and its value (fail-closed). Outside the rotation law no row repeats
- * byte for byte across the archive and chat.jsonl, and the archive ends in a newline, as rotation
- * leaves it. Safe sequences in the archive a history starts with increase in file order and stay
+ * byte for byte across the archive and chat.jsonl, and outside it and the early-stop law the
+ * archive ends in a newline, as rotation leaves it. How rows split into a visitor's calls is free. Safe sequences in the archive a history starts with increase in file order and stay
  * below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the
  * sequences it seals in the floor file), and outside the live-counter law no writer removes rows
  * without raising the floor. The driver runs one call at a time, so a call that acquires a held
@@ -4298,6 +4305,306 @@ oracleProperty({
             ? { ...observation, value: ["load: full: 1 left open"] }
             : observation
         ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "early stop": iterateFullHistory stops when its visitor says so.
+// ---------------------------------------------------------------------------------------------
+
+const DECISION_EARLY_STOP =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (W13 P2): a visitor of iterateFullHistory that returns false once it has received k rows is called no more, iterateFullHistory returns Ok, and the rows it received are, in order, the first rows a visitor that never stops receives, no call carrying zero rows.";
+
+interface StopHistory extends FileHistory {
+  /**
+   * The archive's last line has no newline: a write that stopped before it. A row there reaches
+   * iterateForward's carryover call, a line that is no row does not.
+   */
+  archiveTornEnd: boolean;
+}
+const stopHistory: fc.Arbitrary<StopHistory> = fc.record({
+  ...fileFields,
+  archiveTornEnd: fc.constantFrom(false, false, false, true),
+});
+const resolveStop = (history: StopHistory): FilePlan => {
+  const plan = resolveFile(history, 0);
+  return { ...plan, archiveTornEnd: plan.archive !== null && history.archiveTornEnd };
+};
+
+/** What one visitor received: each call's rows, and the calls after it returned false. */
+interface StopRead {
+  calls: string[][];
+  afterStop: number;
+}
+const DIRECTIONS = ["forward", "backward"] as const;
+
+/**
+ * One iterateFullHistory call whose visitor returns false once it has received `k` rows
+ * (Infinity: a visitor that never stops). Past every line the files hold it stops anyway, so a
+ * read that never ends stays small and still differs.
+ */
+async function readUntil(
+  root: Root,
+  checkpoint: string,
+  direction: (typeof DIRECTIONS)[number],
+  k: number,
+  bound: number
+): Promise<Outcome<StopRead>> {
+  const read: StopRead = { calls: [], afterStop: 0 };
+  let received = 0;
+  let stopped = false;
+  return attempt(
+    root,
+    checkpoint,
+    async () => {
+      const result = await root.service.iterateFullHistory(WS, direction, (chunk) => {
+        if (stopped) read.afterStop++;
+        read.calls.push(chunk.map(fingerprint));
+        received += chunk.length;
+        stopped = received >= k || received > bound;
+        return !stopped;
+      });
+      return result.success ? { success: true as const, data: read } : result;
+    },
+    (data) => data
+  );
+}
+
+/**
+ * Each direction once with a visitor that never stops, then once per call that read made, with
+ * the smallest k that stops at that call: every k ≥ 1 stops at one of those calls (k past the rows
+ * never stops), and how rows split into calls is the service's.
+ */
+async function driveStops(
+  plan: FilePlan,
+  observe: (checkpoint: string, value: unknown) => void
+): Promise<void> {
+  const root = await openRoot(plan);
+  const bound = (plan.archive?.length ?? 0) + (plan.chat?.length ?? 0) + 1;
+  try {
+    for (const direction of DIRECTIONS) {
+      const never = await readUntil(root, `${direction}: never stops`, direction, Infinity, bound);
+      observe(`${direction}: never stops`, never);
+      endIfHung(never);
+      if (!("ok" in never)) continue;
+      let before = 0;
+      for (const call of never.ok.calls) {
+        const k = before + 1;
+        before += call.length;
+        if (call.length === 0) continue;
+        const checkpoint = `${direction}: stops at ${k}`;
+        const outcome = await readUntil(root, checkpoint, direction, k, bound);
+        observe(checkpoint, outcome);
+        endIfHung(outcome);
+      }
+    }
+  } finally {
+    await root.cleanup();
+  }
+}
+
+/** Every read under "early stop": Ok, no call after the false, none of zero rows, the first rows. */
+function checkStops(observations: readonly Observation[], expected: ExpectedReads): Verdict {
+  for (const { checkpoint } of observations) {
+    const [direction, stop] = checkpoint.split(": ") as [(typeof DIRECTIONS)[number], string];
+    const k = stop === "never stops" ? Infinity : Number(stop.slice("stops at ".length));
+    const result = outcomeAt<StopRead>(observations, checkpoint, "early stop");
+    if ("verdict" in result) return result.verdict;
+    if ("err" in result.outcome)
+      return violation(
+        checkpoint,
+        `iterateFullHistory returned Err ${result.outcome.err}`,
+        "early stop"
+      );
+    const { calls, afterStop } = result.outcome.ok;
+    if (afterStop > 0)
+      return violation(
+        checkpoint,
+        `the visitor was called ${afterStop} more time(s) after it returned false`,
+        "early stop"
+      );
+    if (calls.some((call) => call.length === 0))
+      return violation(checkpoint, "a call carried zero rows", "early stop");
+    const all = direction === "forward" ? expected.full : expected.backward;
+    const received = calls.flat();
+    // Until it has k rows the visitor never returns false, so it is a visitor that never stops.
+    const owed = Math.min(k, all.length);
+    if (received.length < owed)
+      return violation(
+        checkpoint,
+        `the visitor received ${received.length} rows before the iteration ended, where ${owed} are owed`,
+        "early stop"
+      );
+    const difference = differs(checkpoint, "early stop", received, all.slice(0, received.length));
+    if (difference) return difference;
+  }
+  return pass;
+}
+
+const STOP_STATES = [
+  "rows in both files",
+  "a torn archive end's row before chat.jsonl's rows",
+  "a file of lines but no rows",
+] as const;
+const STOP_MEASURED = [
+  "a torn archive end that is no row",
+  "a line at the line limit or over it",
+  "complete last row without a newline",
+] as const;
+
+const hasRows = (lines: readonly PlanLine[] | null): boolean =>
+  (lines ?? []).some((entry) => isRow(entry.kind));
+const stopReached = (plan: FilePlan): string[] => {
+  const archiveLast = plan.archive?.at(-1);
+  const chatLast = plan.chat?.at(-1);
+  const tornArchive = (plan.archiveTornEnd ?? false) && archiveLast !== undefined;
+  const lines = [...(plan.archive ?? []), ...(plan.chat ?? [])];
+  return [
+    ...(hasRows(plan.archive) && hasRows(plan.chat) ? ["rows in both files"] : []),
+    ...(tornArchive && isRow(archiveLast.kind) && hasRows(plan.chat)
+      ? ["a torn archive end's row before chat.jsonl's rows"]
+      : []),
+    ...([plan.archive, plan.chat].some(
+      (file) => file !== null && file.some((entry) => entry.bytes.length > 0) && !hasRows(file)
+    )
+      ? ["a file of lines but no rows"]
+      : []),
+    ...(tornArchive && !isRow(archiveLast.kind) ? ["a torn archive end that is no row"] : []),
+    ...(lines.some((entry) => entry.bytes.length >= SESSION_HISTORY_MAX_LINE_BYTES)
+      ? ["a line at the line limit or over it"]
+      : []),
+    ...(plan.tornEnd && chatLast !== undefined && isRow(chatLast.kind)
+      ? ["complete last row without a newline"]
+      : []),
+  ];
+};
+
+const STOP_CONSTRUCTED = [
+  {
+    name: "rows in the archive and chat.jsonl",
+    enters: ["rows in both files"],
+    build: (generated: StopHistory): StopHistory => ({
+      ...generated,
+      archive: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
+      seal: line(0),
+      noChat: false,
+      chat: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
+      tornEnd: false,
+      archiveTornEnd: false,
+    }),
+  },
+  {
+    // iterateForward hands a last line without a newline to the visitor in a call of its own.
+    name: "an archive torn after a row, then chat.jsonl's rows",
+    enters: ["rows in both files", "a torn archive end's row before chat.jsonl's rows"],
+    build: (generated: StopHistory): StopHistory => ({
+      ...generated,
+      archive: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
+      seal: line(0),
+      noChat: false,
+      chat: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
+      tornEnd: false,
+      archiveTornEnd: true,
+    }),
+  },
+  {
+    // An archive of lines that are no row, ahead of a chat.jsonl of rows.
+    name: "an archive of lines but no rows",
+    enters: ["a file of lines but no rows"],
+    build: (generated: StopHistory): StopHistory => ({
+      ...generated,
+      archive: [line(formNamed("malformed JSON")), line(formNamed("non-message JSON"))],
+      seal: line(0),
+      noChat: false,
+      chat: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
+      tornEnd: false,
+      archiveTornEnd: false,
+    }),
+  },
+];
+
+/** `trace` with the reads at `checkpoint` changed by `change`. */
+const changedRead = (
+  trace: readonly Observation[],
+  checkpoint: string,
+  change: (read: StopRead) => StopRead
+): Observation[] =>
+  trace.map((observation) =>
+    observation.checkpoint === checkpoint
+      ? { ...observation, value: { ok: change((observation.value as { ok: StopRead }).ok) } }
+      : observation
+  );
+
+oracleProperty({
+  id: "history-load-early-stop",
+  owns: [
+    "src/node/services/historyService.ts#HistoryService.iterateFullHistory",
+    "src/node/services/historyService.ts#HistoryService.iterateFullHistoryUnlocked",
+    "src/node/services/historyService.ts#HistoryService.iterateForward",
+    "src/node/services/historyService.ts#HistoryService.iterateBackward",
+  ],
+  law: {
+    statement:
+      "For every chat.jsonl and archive of the grammar, each direction and every k ≥ 1, a visitor that returns false once it has received k rows is called no more; iterateFullHistory returns Ok, and the rows it received are, in order, the first rows a visitor that never stops receives, no call carrying zero rows.",
+    authority: `${DECISION_EARLY_STOP} historyService.ts, the doc of iterateFullHistory ("The visitor may return \`false\` to stop iteration early"; "Called with each chunk of messages"), and the rows law for what a visitor that never stops receives.`,
+    limits:
+      "How rows split into calls is free, so a visitor may receive more than k rows. Until it has k rows the visitor returns true, so it receives at least k rows, or every row when there are fewer. The archive's last line may lack its newline; chat.jsonl's may too. No file is replaced during a read and no file system call fails.",
+  },
+  histories: {
+    arbitrary: stopHistory,
+    runs: 40,
+    fixedSeeds: [1],
+    bases: 1,
+    states: [...STOP_STATES],
+    measured: [...STOP_MEASURED],
+    constructed: STOP_CONSTRUCTED,
+  },
+  resolve: resolveStop,
+  reached: stopReached,
+  model: (plan) => expectedReads(modelLines(plan), plan),
+  driver: driveStops,
+  check: (_plan, observations, expected) => checkStops(observations, expected),
+  calibrations: [
+    {
+      name: "the visitor is called once more after it returned false",
+      law: "early stop",
+      history: { constructed: "rows in the archive and chat.jsonl" },
+      corrupt: (trace) =>
+        changedRead(trace, "forward: stops at 1", (read) => ({
+          calls: [...read.calls, read.calls[0]],
+          afterStop: 1,
+        })),
+    },
+    {
+      name: "a call carries zero rows",
+      law: "early stop",
+      history: { constructed: "an archive of lines but no rows" },
+      corrupt: (trace) =>
+        changedRead(trace, "forward: never stops", (read) => ({
+          ...read,
+          calls: [[], ...read.calls],
+        })),
+    },
+    {
+      name: "the iteration ends before chat.jsonl after a torn archive's last row",
+      law: "early stop",
+      history: { constructed: "an archive torn after a row, then chat.jsonl's rows" },
+      corrupt: (trace) =>
+        changedRead(trace, "forward: never stops", (read) => ({
+          ...read,
+          calls: read.calls.slice(0, -1),
+        })),
+    },
+    {
+      name: "the stopped visitor receives a row out of order",
+      law: "early stop",
+      history: { constructed: "rows in the archive and chat.jsonl" },
+      corrupt: (trace) =>
+        changedRead(trace, "backward: stops at 1", (read) => ({
+          ...read,
+          calls: read.calls.map((call) => [...call].reverse()),
+        })),
     },
   ],
 });
