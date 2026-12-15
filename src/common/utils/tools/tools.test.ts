@@ -24,6 +24,10 @@ import {
   type WorkspaceHeartbeatToolService,
 } from "./tools";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import {
+  inThreadJsonSchemaChecker,
+  type JsonSchemaChecker,
+} from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import { registerCodexPluginHooks } from "@/node/services/agentPlugins/codexHookRunner";
 import { eventSpine } from "@/node/services/events/eventSpine";
 import { splitBashOnlyTools } from "@/node/services/toolMode";
@@ -197,6 +201,50 @@ describe("getToolsForModel", () => {
       initStateManager
     );
     expect(workflowStepTools.agent_report).toBeDefined();
+  });
+
+  // A workflow step's schema and its reports are model-written: getToolsForModel checks them with
+  // the configured checker (the process's schema-check worker when none is given).
+  test("checks agent_report's schema and reports with the configured checker", async () => {
+    const calls: string[] = [];
+    const recording: JsonSchemaChecker = {
+      checkSchema: (schema, options) => {
+        calls.push("schema");
+        return inThreadJsonSchemaChecker.checkSchema(schema, options);
+      },
+      checkValue: (schema, value) => {
+        calls.push("value");
+        return inThreadJsonSchemaChecker.checkValue(schema, value);
+      },
+      checkReport: (schema, value) => {
+        calls.push("report");
+        return inThreadJsonSchemaChecker.checkReport(schema, value);
+      },
+    };
+    const tools = await getToolsForModel(
+      "noop:model",
+      {
+        sessionLocks: nodeSessionLocks,
+        cwd: process.cwd(),
+        runtime: new LocalRuntime(process.cwd()),
+        runtimeTempDir: "/tmp",
+        isSubagent: true,
+        workflowAgentOutputSchema: {
+          type: "object",
+          properties: { answer: { type: "string" } },
+          required: ["answer"],
+        },
+        jsonSchemaChecker: recording,
+      },
+      "ws-1",
+      createInitStateManager()
+    );
+    const result: unknown = await tools.agent_report.execute!(
+      { answer: "yes" },
+      { toolCallId: "call-1", messages: [], context: undefined }
+    );
+    expect(result).toMatchObject({ success: true });
+    expect(calls).toEqual(["schema", "report"]);
   });
 
   test("includes heartbeat only for top-level workspaces with a heartbeat service", async () => {
