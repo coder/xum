@@ -80,30 +80,55 @@ export function buildAgentTaskIndex(config: ProjectsConfig): AgentTaskIndex {
 }
 
 /**
- * The most parent hops a walk takes before it reads the chain as a cycle. Damaged config can make
- * sub-agents name each other as parent; real chains stop far below this (maxTaskNestingDepth).
+ * The most parent hops a walk takes. Damaged config can make sub-agents name each other as
+ * parent; real chains stop far below this (maxTaskNestingDepth).
  */
-const MAX_PARENT_CHAIN_HOPS = 32;
+export const MAX_PARENT_CHAIN_HOPS = 32;
 
 /**
- * The workspace's parents, nearest first, up to the top-level workspace; undefined when the chain
- * does not end (a parentWorkspaceId cycle in damaged config).
+ * Where a walk up the parentWorkspaceId links stops. A healthy chain reaches a top-level
+ * workspace; in damaged config it comes back to a workspace it passed (a cycle), or runs past
+ * MAX_PARENT_CHAIN_HOPS, deeper than any task tree nests.
  */
-export function ancestorWorkspaceIdsOf(
+export type ParentChainEnd =
+  | { kind: "top_level" }
+  | { kind: "cycle"; backTo: string }
+  | { kind: "too_deep" };
+
+export interface ParentChain {
+  /** The workspaces the links pass through, nearest first, each once and never the start. */
+  ancestors: string[];
+  end: ParentChainEnd;
+}
+
+/**
+ * The walk up a workspace's parent links. It never throws: in damaged config the ancestors are
+ * the workspaces the links pass through, so a caller still reaches each of them (self-healing,
+ * AGENTS.md), and `end` tells it the chain is damaged.
+ */
+export function parentChainOf(
   parentById: ReadonlyMap<string, string>,
   taskId: string
-): string[] | undefined {
+): ParentChain {
   const ancestors: string[] = [];
+  const passed = new Set([taskId]);
   let current = taskId;
   for (let i = 0; i < MAX_PARENT_CHAIN_HOPS; i++) {
     const parent = parentById.get(current);
-    if (!parent) return ancestors;
+    if (!parent) return { ancestors, end: { kind: "top_level" } };
+    if (passed.has(parent)) return { ancestors, end: { kind: "cycle", backTo: parent } };
+    passed.add(parent);
     ancestors.push(parent);
     current = parent;
   }
-  return undefined;
+  return { ancestors, end: { kind: "too_deep" } };
 }
 
+/**
+ * Whether `ancestorWorkspaceId` is one of parentChainOf's ancestors of `taskId`, without its
+ * allocations: a walk that comes back to the start has passed every workspace on its cycle, and
+ * no workspace is its own descendant.
+ */
 export function isDescendantAgentTaskUsingParentById(
   parentById: Map<string, string>,
   ancestorWorkspaceId: string,
@@ -112,14 +137,34 @@ export function isDescendantAgentTaskUsingParentById(
   let current = taskId;
   for (let i = 0; i < MAX_PARENT_CHAIN_HOPS; i++) {
     const parent = parentById.get(current);
-    if (!parent) return false;
+    if (!parent || parent === taskId) return false;
     if (parent === ancestorWorkspaceId) return true;
     current = parent;
   }
+  return false;
+}
 
-  throw new Error(
-    `isDescendantAgentTaskUsingParentById: possible parentWorkspaceId cycle starting at ${taskId}`
-  );
+/** A walk down the task tree; see descendantWalkFrom. */
+export interface DescendantWalk {
+  /** The task's children that the walk has not reached yet, now marked reached. */
+  childrenOf: (taskId: string) => string[];
+}
+
+/**
+ * A walk down from `workspaceId` that reaches each task under it once, and never the workspace
+ * itself or one of its ancestors. A parentWorkspaceId cycle in damaged config makes a parent its
+ * child's descendant too: without this the walk would loop forever, and holding a report for the
+ * child's descendants, or stopping them, would hold it for its own parent or stop that parent.
+ */
+export function descendantWalkFrom(index: AgentTaskIndex, workspaceId: string): DescendantWalk {
+  const reached = new Set([workspaceId, ...parentChainOf(index.parentById, workspaceId).ancestors]);
+  return {
+    childrenOf: (taskId) => {
+      const children = (index.childrenByParent.get(taskId) ?? []).filter((id) => !reached.has(id));
+      for (const id of children) reached.add(id);
+      return children;
+    },
+  };
 }
 
 /**
@@ -149,9 +194,8 @@ function ownerChildOnAncestorPath(
   taskId: string
 ): string | undefined {
   let current = taskId;
-  // Same depth bound as isDescendantAgentTaskUsingParentById, but best effort: a cycle in
-  // damaged config yields no child instead of throwing into a resume.
-  for (let depth = 0; depth < 32; depth++) {
+  // A cycle in damaged config yields no child instead of throwing into a resume.
+  for (let depth = 0; depth < MAX_PARENT_CHAIN_HOPS; depth++) {
     const parent = parentById.get(current);
     if (parent == null) return undefined;
     if (parent === ownerWorkspaceId) return current;
@@ -234,20 +278,14 @@ export function hasActiveDescendantAgentTasksUsingIndex(
     "hasActiveDescendantAgentTasksUsingIndex: workspaceId must be non-empty"
   );
 
-  const stack: string[] = [...(index.childrenByParent.get(workspaceId) ?? [])];
-  while (stack.length > 0) {
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-    const next = stack.pop()!;
+  const walk = descendantWalkFrom(index, workspaceId);
+  const stack = walk.childrenOf(workspaceId);
+  for (let next = stack.pop(); next != null; next = stack.pop()) {
     const entry = index.byId.get(next);
     if (entry != null && isActiveAgentTaskEntry(entry, isStreaming)) {
       return true;
     }
-    const children = index.childrenByParent.get(next);
-    if (children) {
-      for (const child of children) {
-        stack.push(child);
-      }
-    }
+    stack.push(...walk.childrenOf(next));
   }
 
   return false;

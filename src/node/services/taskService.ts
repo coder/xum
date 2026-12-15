@@ -61,17 +61,20 @@ export type { TaskKind } from "@/node/services/taskWorkspaceSeam";
 export { ForegroundWaitBackgroundedError } from "@/node/services/taskWaiters";
 import {
   ACTIVE_AGENT_TASK_STATUSES,
-  ancestorWorkspaceIdsOf,
   buildAgentTaskIndex,
   countActiveAgentTasks,
+  descendantWalkFrom,
   hasActiveDescendantAgentTasksUsingIndex,
   isActiveAgentTaskEntry,
   isDescendantAgentTaskUsingParentById,
   listAgentTaskWorkspaces,
+  MAX_PARENT_CHAIN_HOPS,
   newestOwnerChildCreatedAtMs,
+  parentChainOf,
   resolveWorkspaceAISettings,
   type AgentTaskIndex,
   type AgentTaskWorkspaceEntry,
+  type ParentChain,
 } from "@/node/services/agentTaskIndex";
 import { buildMessagingIsolation } from "@/node/config/messagingIsolation";
 import type { MessagingIsolation } from "@/common/schemas/project";
@@ -759,6 +762,22 @@ function lateTurnParentWorkspaceId(
     return null;
   }
   return workspace.parentWorkspaceId;
+}
+
+/**
+ * What a send's refusal names when a workspace's parent links are damaged: the links themselves,
+ * so the user knows which parentWorkspaceId entries to repair. Undefined for a healthy chain.
+ */
+function parentChainDamage(taskId: string, chain: ParentChain): string | undefined {
+  const links = [taskId, ...chain.ancestors];
+  switch (chain.end.kind) {
+    case "top_level":
+      return undefined;
+    case "cycle":
+      return `the parentWorkspaceId links ${[...links, chain.end.backTo].join(" → ")} loop`;
+    case "too_deep":
+      return `the parentWorkspaceId links from ${taskId} run past ${MAX_PARENT_CHAIN_HOPS} workspaces`;
+  }
 }
 
 /** A send refusal as text: its message, else its code. */
@@ -5092,22 +5111,11 @@ export class TaskService implements AgentTaskIntegration {
   ): WorkflowTaskOwner[] {
     assert(taskId.length > 0, "findWorkflowTaskOwnersInAncestry requires taskId");
     const owners: WorkflowTaskOwner[] = [];
-    let current: string | undefined = taskId;
-    for (let depth = 0; current != null; depth += 1) {
-      assert(
-        depth < 32,
-        `findWorkflowTaskOwnersInAncestry: possible parentWorkspaceId cycle starting at ${taskId}`
-      );
-      const entry = index.byId.get(current);
-      if (entry == null) {
-        current = index.parentById.get(current);
-        continue;
+    for (const id of [taskId, ...parentChainOf(index.parentById, taskId).ancestors]) {
+      const entry = index.byId.get(id);
+      if (entry?.workflowTask != null) {
+        owners.push({ taskId: id, workspace: entry, workflowTask: entry.workflowTask });
       }
-      const workflowTask = entry.workflowTask;
-      if (workflowTask != null) {
-        owners.push({ taskId: current, workspace: entry, workflowTask });
-      }
-      current = index.parentById.get(current);
     }
     return owners;
   }
@@ -18320,15 +18328,11 @@ export class TaskService implements AgentTaskIntegration {
     const index = this.buildAgentTaskIndex(cfg);
 
     const result: string[] = [];
-    const stack: Array<{ taskId: string; workflowOwned: boolean }> = [
-      ...(index.childrenByParent.get(workspaceId) ?? []).map((taskId) => ({
-        taskId,
-        workflowOwned: false,
-      })),
-    ];
-    while (stack.length > 0) {
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-      const next = stack.pop()!;
+    const walk = descendantWalkFrom(index, workspaceId);
+    const stack: Array<{ taskId: string; workflowOwned: boolean }> = walk
+      .childrenOf(workspaceId)
+      .map((taskId) => ({ taskId, workflowOwned: false }));
+    for (let next = stack.pop(); next != null; next = stack.pop()) {
       const entry = index.byId.get(next.taskId);
       const workflowOwned = next.workflowOwned || entry?.workflowTask != null;
       if (
@@ -18338,11 +18342,8 @@ export class TaskService implements AgentTaskIntegration {
       ) {
         result.push(next.taskId);
       }
-      const children = index.childrenByParent.get(next.taskId);
-      if (children) {
-        for (const child of children) {
-          stack.push({ taskId: child, workflowOwned });
-        }
+      for (const child of walk.childrenOf(next.taskId)) {
+        stack.push({ taskId: child, workflowOwned });
       }
     }
     return result;
@@ -19030,14 +19031,13 @@ export class TaskService implements AgentTaskIntegration {
 
     const result: DescendantAgentTaskInfo[] = [];
 
+    const walk = descendantWalkFrom(index, workspaceId);
     const stack: Array<{ taskId: string; depth: number; workflowOwned: boolean }> = [];
-    for (const childTaskId of index.childrenByParent.get(workspaceId) ?? []) {
+    for (const childTaskId of walk.childrenOf(workspaceId)) {
       stack.push({ taskId: childTaskId, depth: 1, workflowOwned: false });
     }
 
-    while (stack.length > 0) {
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-      const next = stack.pop()!;
+    for (let next = stack.pop(); next != null; next = stack.pop()) {
       const entry = index.byId.get(next.taskId);
       if (!entry) continue;
 
@@ -19055,7 +19055,7 @@ export class TaskService implements AgentTaskIntegration {
         result.push(toDescendantAgentTaskInfo(next.taskId, entry, next.depth));
       }
 
-      for (const childTaskId of index.childrenByParent.get(next.taskId) ?? []) {
+      for (const childTaskId of walk.childrenOf(next.taskId)) {
         stack.push({ taskId: childTaskId, depth: next.depth + 1, workflowOwned });
       }
     }
@@ -19132,22 +19132,11 @@ export class TaskService implements AgentTaskIntegration {
     );
 
     const result: string[] = [];
-    const visited = new Set([workspaceId]);
-    const stack: string[] = [...(index.childrenByParent.get(workspaceId) ?? [])];
-    while (stack.length > 0) {
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-      const next = stack.pop()!;
-      if (visited.has(next)) {
-        continue;
-      }
-      visited.add(next);
+    const walk = descendantWalkFrom(index, workspaceId);
+    const stack = walk.childrenOf(workspaceId);
+    for (let next = stack.pop(); next != null; next = stack.pop()) {
       result.push(next);
-      const children = index.childrenByParent.get(next);
-      if (children) {
-        for (const child of children) {
-          stack.push(child);
-        }
-      }
+      stack.push(...walk.childrenOf(next));
     }
     return result;
   }
@@ -19221,19 +19210,18 @@ export class TaskService implements AgentTaskIntegration {
     let current = taskId;
     let workflowOwned = false;
 
-    for (let i = 0; i < 32; i++) {
+    for (let i = 0; i < MAX_PARENT_CHAIN_HOPS; i++) {
       const entry = index.byId.get(current);
       workflowOwned ||= entry?.workflowTask != null;
 
       const parent = index.parentById.get(current);
-      if (!parent) return null;
+      // As isDescendantAgentTaskUsingParentById: a chain back at its start is a cycle in damaged
+      // config, and no workspace is its own descendant.
+      if (!parent || parent === taskId) return null;
       if (parent === ancestorWorkspaceId) return workflowOwned;
       current = parent;
     }
-
-    throw new Error(
-      `getWorkflowOwnedDescendantAgentTaskUsingIndex: possible parentWorkspaceId cycle starting at ${taskId}`
-    );
+    return null;
   }
 
   async isDescendantAgentTask(ancestorWorkspaceId: string, taskId: string): Promise<boolean> {
@@ -19877,15 +19865,17 @@ export class TaskService implements AgentTaskIntegration {
 
   // --- Internal orchestration ---
 
+  /**
+   * The task's parents, nearest first. In damaged config (a parentWorkspaceId cycle) these are
+   * the workspaces the links pass through, each once: a report, a stop or a removal still reaches
+   * every one of them instead of throwing (self-healing: invalid persisted state never bricks a
+   * request). A send refuses such a chain first (refuseBrokenParentChain).
+   */
   private listAncestorWorkspaceIdsUsingParentById(
     parentById: Map<string, string>,
     taskId: string
   ): string[] {
-    const ancestors = ancestorWorkspaceIdsOf(parentById, taskId);
-    if (ancestors != null) return ancestors;
-    throw new Error(
-      `listAncestorWorkspaceIdsUsingParentById: possible parentWorkspaceId cycle starting at ${taskId}`
-    );
+    return parentChainOf(parentById, taskId).ancestors;
   }
 
   /**
@@ -19900,14 +19890,13 @@ export class TaskService implements AgentTaskIntegration {
     targetId: string
   ): SendAgentTreeMessageError | null {
     const { parentById } = this.buildAgentTaskIndex(cfg);
-    const broken = [senderWorkspaceId, targetId].some(
-      (id) => ancestorWorkspaceIdsOf(parentById, id) == null
-    );
-    return broken
+    const damage = [senderWorkspaceId, targetId]
+      .map((id) => parentChainDamage(id, parentChainOf(parentById, id)))
+      .find((text) => text != null);
+    return damage != null
       ? {
           code: "refused",
-          reason:
-            "The task tree is damaged: parent links in config form a cycle, so this message cannot be routed. Ask the user to repair parentWorkspaceId in config.json.",
+          reason: `The task tree is damaged: ${damage}, so this message cannot be routed. Ask the user to repair parentWorkspaceId in config.json.`,
         }
       : null;
   }
@@ -20140,15 +20129,11 @@ export class TaskService implements AgentTaskIntegration {
     );
 
     const result: string[] = [];
-    const stack: Array<{ taskId: string; workflowOwned: boolean }> = [
-      ...(index.childrenByParent.get(workspaceId) ?? []).map((taskId) => ({
-        taskId,
-        workflowOwned: false,
-      })),
-    ];
-    while (stack.length > 0) {
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-      const next = stack.pop()!;
+    const walk = descendantWalkFrom(index, workspaceId);
+    const stack: Array<{ taskId: string; workflowOwned: boolean }> = walk
+      .childrenOf(workspaceId)
+      .map((taskId) => ({ taskId, workflowOwned: false }));
+    for (let next = stack.pop(); next != null; next = stack.pop()) {
       const entry = index.byId.get(next.taskId);
       const workflowOwned = next.workflowOwned || entry?.workflowTask != null;
       const nonBlockingSubtree =
@@ -20162,9 +20147,8 @@ export class TaskService implements AgentTaskIntegration {
       ) {
         result.push(next.taskId);
       }
-      const children = index.childrenByParent.get(next.taskId);
-      if (!nonBlockingSubtree && children) {
-        for (const child of children) {
+      if (!nonBlockingSubtree) {
+        for (const child of walk.childrenOf(next.taskId)) {
           stack.push({ taskId: child, workflowOwned });
         }
       }
@@ -20192,23 +20176,13 @@ export class TaskService implements AgentTaskIntegration {
     return getTaskDepthFromConfig(config, workspaceId);
   }
 
+  /**
+   * How deep a task sits by its parent links, for the deepest-first orders of a stop or a removal.
+   * A parentWorkspaceId cycle in damaged config counts each workspace on it once, so a task's
+   * depth still exceeds its parent's within a descendantWalkFrom walk.
+   */
   private getTaskDepthFromParentById(parentById: Map<string, string>, workspaceId: string): number {
-    let depth = 0;
-    let current = workspaceId;
-    for (let i = 0; i < 32; i++) {
-      const parent = parentById.get(current);
-      if (!parent) break;
-      depth += 1;
-      current = parent;
-    }
-
-    if (depth >= 32) {
-      throw new Error(
-        `getTaskDepthFromParentById: possible parentWorkspaceId cycle starting at ${workspaceId}`
-      );
-    }
-
-    return depth;
+    return parentChainOf(parentById, workspaceId).ancestors.length;
   }
 
   async maybeStartQueuedTasks(): Promise<void> {
