@@ -4,13 +4,13 @@ import type { Config } from "@/node/config";
 import { Ok, type Result } from "@/common/types/result";
 import type { WorkspaceMetadata } from "@/common/types/workspace";
 import type { TaskService } from "@/node/services/taskService";
+import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import {
   createWorkspaceServiceMocks,
   createTestConfig,
   saveLocalParentWorkspace,
   streamEnd,
-  stubStableIds,
   workspaceTurnManagerFor,
   workspaceTurnMuxMetadata,
   workspaceTurnSnapshot,
@@ -22,8 +22,8 @@ import {
 } from "@/node/services/taskService.shared.testHarness";
 
 /**
- * R8 for task(kind: "workspace"): a turn over maxParallelAgentTasks waits for a slot instead of
- * failing, holds none while it waits, and starts when one frees.
+ * R8 for task(kind: "workspace"): a call over maxParallelAgentTasks waits for a slot instead of
+ * failing, creates nothing while it waits, and creates and starts its turn when a slot frees.
  */
 
 /** create() that registers one new workspace per call: target-1, target-2, ... */
@@ -57,6 +57,17 @@ function createDistinctWorkspaces(config: Config, projectPath: string) {
   });
 }
 
+type TurnResult = Awaited<ReturnType<WorkspaceTurnManager["createWorkspaceTurnWhenSlotFree"]>>;
+
+/** A call in flight, and whether it has returned yet. */
+function track(call: Promise<TurnResult>): { promise: Promise<TurnResult>; returned: boolean } {
+  const tracked = { promise: call, returned: false };
+  void call.then(() => {
+    tracked.returned = true;
+  });
+  return tracked;
+}
+
 describe("workspace turns over maxParallelAgentTasks", () => {
   let rootDir: string;
   beforeEach(async () => {
@@ -66,225 +77,270 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     await removeTaskServiceTestRoot(rootDir);
   });
 
-  async function setUp(maxParallelAgentTasks: number, stableIds: string[]) {
+  async function setUp(maxParallelAgentTasks: number) {
     const config = await createTestConfig(rootDir);
-    stubStableIds(config, stableIds);
     const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
     await config.editConfig((cfg) => {
       cfg.taskSettings = { maxParallelAgentTasks, maxTaskNestingDepth: 3 };
       return cfg;
     });
     // Every accepted send reaches acceptance, as WorkspaceService does once the stream starts.
-    const sends = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>();
-    const sendOf = (prompt: string) => {
-      const send = sends.get(prompt) ?? Promise.withResolvers<void>();
-      sends.set(prompt, send);
-      return send;
-    };
     const sendMessage = mock(async (...args: unknown[]): Promise<Result<void>> => {
       const internal = args[3] as { onAccepted?: () => Promise<void> | void } | undefined;
       await internal?.onAccepted?.();
-      sendOf(args[1] as string).resolve();
       return Ok(undefined);
     });
-    const { workspaceService } = createWorkspaceServiceMocks({
-      create: createDistinctWorkspaces(config, projectPath),
-      sendMessage,
-    });
+    const create = createDistinctWorkspaces(config, projectPath);
+    const { workspaceService } = createWorkspaceServiceMocks({ create, sendMessage });
     const { taskService } = createTaskServiceHarness(config, { workspaceService });
     const manager = workspaceTurnManagerFor(taskService);
     const startTurn = (
       prompt: string,
-      workspace: { mode: "new" } | { mode: "existing"; workspaceId: string } = { mode: "new" },
-      ownerWorkspaceId = parentId
+      options: {
+        workspace?: { mode: "new" } | { mode: "existing"; workspaceId: string };
+        ownerWorkspaceId?: string;
+        abortSignal?: AbortSignal;
+      } = {}
     ) =>
-      manager.createWorkspaceTurn({
-        ownerWorkspaceId,
+      manager.createWorkspaceTurnWhenSlotFree({
+        ownerWorkspaceId: options.ownerWorkspaceId ?? parentId,
         prompt,
         title: prompt,
-        overParallelLimit: "queue",
-        workspace,
+        workspace: options.workspace ?? { mode: "new" },
+        ...(options.abortSignal != null ? { abortSignal: options.abortSignal } : {}),
       });
     const sentPrompts = () => sendMessage.mock.calls.map((call) => call[1] as string);
-    const sent = (prompt: string) => sendOf(prompt).promise;
-    return { config, parentId, taskService, manager, startTurn, sentPrompts, sent };
+    const createdTitles = () => create.mock.calls.map((call) => call[3]);
+    /** Runs the queue drain and lets a woken call act on it, so a call still waiting has not returned. */
+    const settle = async () => {
+      await taskService.maybeStartQueuedTasks();
+      await Bun.sleep(50);
+    };
+    return { config, parentId, taskService, manager, startTurn, sentPrompts, createdTitles, settle };
   }
 
   /** Ends the turn's stream, then waits for the queue drain its settlement schedules. */
   async function endTurn(
     taskService: TaskService,
     ownerWorkspaceId: string,
-    turn: { workspaceId: string },
-    ids: { handleId: string; turnId: string }
+    turn: TurnResult
   ): Promise<void> {
+    if (!turn.success) throw new Error(turn.error);
+    const record = await workspaceTurnSnapshot(taskService, ownerWorkspaceId, turn.data.taskId);
+    if (record == null) throw new Error(`no handle ${turn.data.taskId}`);
     await streamEnd(taskService, {
       type: "stream-end",
-      workspaceId: turn.workspaceId,
-      messageId: `${ids.handleId}-reply`,
+      workspaceId: turn.data.workspaceId,
+      messageId: `${turn.data.taskId}-reply`,
       metadata: {
         model: "anthropic:claude-opus-5-5",
         agentId: "exec",
         finishReason: "stop",
-        muxMetadata: workspaceTurnMuxMetadata(ownerWorkspaceId, ids.handleId, ids.turnId),
+        muxMetadata: workspaceTurnMuxMetadata(ownerWorkspaceId, turn.data.taskId, record.turnId),
       },
       parts: [{ type: "text", text: "Done." }],
     });
     await taskService.maybeStartQueuedTasks();
   }
 
-  test("a turn over the limit waits, holds no slot, and starts when a slot frees", async () => {
-    const { parentId, taskService, manager, startTurn, sentPrompts } = await setUp(1, [
-      "first",
-      "firstturn",
-      "second",
-      "secondturn",
-    ]);
-
+  test("a call over the limit creates nothing while it waits, then starts its turn", async () => {
+    const { parentId, taskService, manager, startTurn, sentPrompts, createdTitles, settle } =
+      await setUp(1);
     const first = await startTurn("First");
     expect(first).toMatchObject({ success: true, data: { status: "running" } });
-    const second = await startTurn("Second");
-    expect(second).toMatchObject({
-      success: true,
-      data: { taskId: "wst_second", status: "queued" },
-    });
-    if (!first.success || !second.success) return;
-    await taskService.maybeStartQueuedTasks();
+
+    const second = track(startTurn("Second"));
+    await settle();
+
+    expect(second.returned).toBe(false);
+    expect(createdTitles()).toEqual(["First"]);
     expect(sentPrompts()).toEqual(["First"]);
-    // The owner's turn-end scan sees it as open work, not as a stale handle to settle.
-    expect(await manager.listActiveWorkspaceTurnTaskIdsForOwner(parentId)).toContain("wst_second");
-    expect(await workspaceTurnSnapshot(taskService, parentId, "wst_second")).toMatchObject({
-      status: "queued",
-    });
+    expect(await manager.listActiveWorkspaceTurnTaskIdsForOwner(parentId)).toHaveLength(1);
 
-    await endTurn(taskService, parentId, first.data, {
-      handleId: "wst_first",
-      turnId: "firstturn",
-    });
+    await endTurn(taskService, parentId, first);
 
+    expect(await second.promise).toMatchObject({ success: true, data: { status: "running" } });
+    expect(createdTitles()).toEqual(["First", "Second"]);
     expect(sentPrompts()).toEqual(["First", "Second"]);
-    expect(await workspaceTurnSnapshot(taskService, parentId, "wst_second")).toMatchObject({
-      status: "running",
-      workspaceId: second.data.workspaceId,
-    });
   });
 
-  test("waiting turns start in creation order, one per freed slot", async () => {
-    const { parentId, taskService, startTurn, sentPrompts } = await setUp(1, [
-      "first",
-      "firstturn",
-      "second",
-      "secondturn",
-      "third",
-      "thirdturn",
-    ]);
+  test("waiting calls start in the order they began waiting, one per freed slot", async () => {
+    const { parentId, taskService, startTurn, sentPrompts, settle } = await setUp(1);
     const first = await startTurn("First");
-    const second = await startTurn("Second");
-    const third = await startTurn("Third");
-    if (!first.success || !second.success || !third.success) throw new Error("create failed");
-    expect([second.data.status, third.data.status]).toEqual(["queued", "queued"]);
+    const second = track(startTurn("Second"));
+    await settle();
+    const third = track(startTurn("Third"));
+    await settle();
 
-    await endTurn(taskService, parentId, first.data, {
-      handleId: "wst_first",
-      turnId: "firstturn",
-    });
+    await endTurn(taskService, parentId, first);
+    const secondResult = await second.promise;
+    await settle();
     expect(sentPrompts()).toEqual(["First", "Second"]);
+    expect(third.returned).toBe(false);
 
-    await endTurn(taskService, parentId, second.data, {
-      handleId: "wst_second",
-      turnId: "secondturn",
-    });
+    await endTurn(taskService, parentId, secondResult);
+    expect(await third.promise).toMatchObject({ success: true });
     expect(sentPrompts()).toEqual(["First", "Second", "Third"]);
   });
 
-  test("a waiting turn that is stopped never starts", async () => {
-    const { parentId, taskService, manager, startTurn, sentPrompts } = await setUp(1, [
-      "first",
-      "firstturn",
-      "second",
-      "secondturn",
-    ]);
+  test("an interrupted waiting call creates nothing, and the slot goes to the next call", async () => {
+    const { parentId, taskService, startTurn, sentPrompts, createdTitles, settle } =
+      await setUp(1);
     const first = await startTurn("First");
-    const second = await startTurn("Second");
-    if (!first.success || !second.success) throw new Error("create failed");
+    const interrupt = new AbortController();
+    const second = track(startTurn("Second", { abortSignal: interrupt.signal }));
+    await settle();
+    const third = track(startTurn("Third"));
+    await settle();
 
-    const stopped = await manager.interruptWorkspaceTurn(parentId, second.data.taskId);
-    expect(stopped.success).toBe(true);
-    await endTurn(taskService, parentId, first.data, {
-      handleId: "wst_first",
-      turnId: "firstturn",
-    });
+    interrupt.abort();
+    const secondResult = await second.promise;
+    expect(secondResult.success).toBe(false);
+    expect(secondResult.success ? "" : secondResult.error).toContain("no workspace was created");
 
-    expect(sentPrompts()).toEqual(["First"]);
-    expect(await workspaceTurnSnapshot(taskService, parentId, "wst_second")).toMatchObject({
-      status: "interrupted",
-    });
+    await endTurn(taskService, parentId, first);
+    expect(await third.promise).toMatchObject({ success: true, data: { status: "running" } });
+    expect(createdTitles()).toEqual(["First", "Third"]);
+    expect(sentPrompts()).toEqual(["First", "Third"]);
   });
 
-  test("a follow-up to an idle workspace over the limit waits and then starts there", async () => {
-    const { parentId, taskService, startTurn, sentPrompts } = await setUp(1, [
-      "first",
-      "firstturn",
-      "second",
-      "secondturn",
-      "followup",
-      "followupturn",
-    ]);
+  test("a call that is already interrupted when it would wait returns at once", async () => {
+    const { startTurn, createdTitles } = await setUp(1);
+    await startTurn("First");
+
+    const never = await startTurn("Never", { abortSignal: AbortSignal.abort() });
+
+    expect(never.success ? "" : never.error).toContain("no workspace was created");
+    expect(createdTitles()).toEqual(["First"]);
+  });
+
+  test("a woken call that fails otherwise hands the slot to the next waiting call", async () => {
+    const { config, parentId, taskService, startTurn, sentPrompts, settle } = await setUp(1);
     const first = await startTurn("First");
     if (!first.success) throw new Error(first.error);
-    await endTurn(taskService, parentId, first.data, {
-      handleId: "wst_first",
-      turnId: "firstturn",
+    await endTurn(taskService, parentId, first);
+    await startTurn("Second");
+    const followUp = track(
+      startTurn("Follow-up", {
+        workspace: { mode: "existing", workspaceId: first.data.workspaceId },
+      })
+    );
+    await settle();
+    const third = track(startTurn("Third"));
+    await settle();
+    // The follow-up's target is archived while it waits, so its retry fails once it is woken.
+    // One more slot, then exactly one drain: it wakes only the follow-up.
+    await config.editConfig((cfg) => {
+      for (const project of cfg.projects.values()) {
+        for (const workspace of project.workspaces) {
+          if (workspace.id === first.data.workspaceId) workspace.archivedAt = "2026-12-15T01:00:00Z";
+        }
+      }
+      cfg.taskSettings = { maxParallelAgentTasks: 2, maxTaskNestingDepth: 3 };
+      return cfg;
     });
-    const second = await startTurn("Second");
-    if (!second.success) throw new Error(second.error);
+    await taskService.maybeStartQueuedTasks();
 
-    const followUp = await startTurn("Follow-up", {
-      mode: "existing",
-      workspaceId: first.data.workspaceId,
-    });
-    expect(followUp).toMatchObject({ success: true, data: { status: "queued" } });
-    expect(sentPrompts()).toEqual(["First", "Second"]);
-
-    await endTurn(taskService, parentId, second.data, {
-      handleId: "wst_second",
-      turnId: "secondturn",
-    });
-
-    expect(sentPrompts()).toEqual(["First", "Second", "Follow-up"]);
-    expect(await workspaceTurnSnapshot(taskService, parentId, "wst_followup")).toMatchObject({
-      status: "running",
-      workspaceId: first.data.workspaceId,
-    });
+    expect(await followUp.promise).toMatchObject({ success: false });
+    expect(await third.promise).toMatchObject({ success: true, data: { status: "running" } });
+    expect(sentPrompts()).toEqual(["First", "Second", "Third"]);
   });
 
-  test("an owner that waits in the foreground frees its own slot for the turn it waits on", async () => {
-    const { taskService, manager, startTurn, sentPrompts, sent } = await setUp(1, [
-      "outer",
-      "outerturn",
-      "inner",
-      "innerturn",
-    ]);
-    // The outer turn holds the only slot; its workspace starts the inner turn and waits for it.
+  test("a slot a sub-agent holds is not free for a waiting call, which keeps its place", async () => {
+    const { config, parentId, startTurn, sentPrompts, settle, taskService } = await setUp(1);
+    const setSubAgentStatus = (taskStatus: "running" | "reported") =>
+      config.editConfig((cfg) => {
+        for (const project of cfg.projects.values()) {
+          const row = project.workspaces.find((workspace) => workspace.id === "sub-agent");
+          if (row != null) row.taskStatus = taskStatus;
+          else if (project.workspaces.some((workspace) => workspace.id === parentId)) {
+            project.workspaces.push({
+              path: path.join(rootDir, "sub-agent"),
+              id: "sub-agent",
+              name: "sub-agent",
+              createdAt: "2026-12-15T00:00:00.000Z",
+              runtimeConfig: { type: "local" },
+              parentWorkspaceId: parentId,
+              agentId: "explore",
+              taskStatus,
+            });
+          }
+        }
+        return cfg;
+      });
+    await setSubAgentStatus("running");
+    const first = track(startTurn("First"));
+    await settle();
+    const second = track(startTurn("Second"));
+    await settle();
+    expect([first.returned, second.returned]).toEqual([false, false]);
+
+    await setSubAgentStatus("reported");
+    await taskService.maybeStartQueuedTasks();
+
+    expect(await first.promise).toMatchObject({ success: true, data: { status: "running" } });
+    expect(sentPrompts()).toEqual(["First"]);
+  });
+
+  test("a follow-up to an idle workspace over the limit waits, then starts there", async () => {
+    const { parentId, taskService, startTurn, sentPrompts, settle } = await setUp(1);
+    const first = await startTurn("First");
+    if (!first.success) throw new Error(first.error);
+    await endTurn(taskService, parentId, first);
+    const second = await startTurn("Second");
+
+    const followUp = track(
+      startTurn("Follow-up", {
+        workspace: { mode: "existing", workspaceId: first.data.workspaceId },
+      })
+    );
+    await settle();
+    expect(followUp.returned).toBe(false);
+    expect(sentPrompts()).toEqual(["First", "Second"]);
+
+    await endTurn(taskService, parentId, second);
+
+    expect(await followUp.promise).toMatchObject({
+      success: true,
+      data: { status: "running", workspaceId: first.data.workspaceId },
+    });
+    expect(sentPrompts()).toEqual(["First", "Second", "Follow-up"]);
+  });
+
+  test("an owner that waits for a slot gives up its own, so a nested call cannot deadlock", async () => {
+    const { startTurn, sentPrompts } = await setUp(1);
+    // The outer turn holds the only slot; its own workspace then asks for one more turn.
     const outer = await startTurn("Outer");
     if (!outer.success) throw new Error(outer.error);
-    const inner = await startTurn("Inner", { mode: "new" }, outer.data.workspaceId);
-    expect(inner).toMatchObject({ success: true, data: { status: "queued" } });
-    if (!inner.success) return;
-    await taskService.maybeStartQueuedTasks();
-    expect(sentPrompts()).toEqual(["Outer"]);
 
-    // No drain is called here: the wait itself must start the turn it frees a slot for.
-    const abort = new AbortController();
+    const inner = await startTurn("Inner", { ownerWorkspaceId: outer.data.workspaceId });
+
+    expect(inner).toMatchObject({ success: true, data: { status: "running" } });
+    expect(sentPrompts()).toEqual(["Outer", "Inner"]);
+  });
+
+  test("an owner that waits in the foreground frees its slot for a waiting call", async () => {
+    const { manager, startTurn, sentPrompts, settle } = await setUp(2);
+    const outer = await startTurn("Outer");
+    if (!outer.success) throw new Error(outer.error);
+    const inner = await startTurn("Inner", { ownerWorkspaceId: outer.data.workspaceId });
+    if (!inner.success) throw new Error(inner.error);
+    const second = track(startTurn("Second"));
+    await settle();
+    expect(second.returned).toBe(false);
+
+    // No drain is called here: the wait itself must hand its slot to the waiting call.
+    const stopWaiting = new AbortController();
     const waiting = manager
       .waitForWorkspaceTurn(inner.data.taskId, {
         requestingWorkspaceId: outer.data.workspaceId,
-        abortSignal: abort.signal,
+        abortSignal: stopWaiting.signal,
       })
       .catch(() => undefined);
-    await sent("Inner");
 
-    expect(sentPrompts()).toEqual(["Outer", "Inner"]);
-    abort.abort();
+    expect(await second.promise).toMatchObject({ success: true, data: { status: "running" } });
+    expect(sentPrompts()).toEqual(["Outer", "Inner", "Second"]);
+    stopWaiting.abort();
     await waiting;
   });
 });

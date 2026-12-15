@@ -436,7 +436,14 @@ export function createIsolatedAgentSkillsRoots(root: string) {
 export function createFakeWorkspaceTurnManager(
   methods: Partial<WorkspaceTurnManager> = {}
 ): WorkspaceTurnManager {
-  return methods as WorkspaceTurnManager;
+  // The task tool creates through createWorkspaceTurnWhenSlotFree; a fake that only stubs
+  // createWorkspaceTurn stands for a call that found a free slot.
+  return {
+    ...(methods.createWorkspaceTurn != null
+      ? { createWorkspaceTurnWhenSlotFree: methods.createWorkspaceTurn }
+      : {}),
+    ...methods,
+  } as WorkspaceTurnManager;
 }
 
 /**

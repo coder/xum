@@ -391,25 +391,30 @@ describe("task tool", () => {
     });
   });
 
-  it("asks a workspace turn to wait over the parallel limit and forwards its isolation", async () => {
+  it("creates a workspace turn that waits over the parallel limit and forwards its isolation", async () => {
     using tempDir = new TestTempDir("test-task-tool-workspace-turn-isolation");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
-    const createWorkspaceTurn = mock(() =>
+    const createWorkspaceTurnWhenSlotFree = mock(() =>
       Promise.resolve(
         Ok({
           taskId: "wst_child-turn",
           kind: "workspace_turn" as const,
-          status: "queued" as const,
+          status: "running" as const,
           workspaceId: "child-workspace",
         })
       )
     );
+    const createWorkspaceTurn = mock(() => Promise.resolve(Err("refused over the limit")));
     const tool = createTaskTool({
       ...baseConfig,
       xumEnv: { MUX_RUNTIME: "worktree" },
       taskService: unusedTaskService,
-      workspaceTurnManager: createFakeWorkspaceTurnManager({ createWorkspaceTurn }),
+      workspaceTurnManager: createFakeWorkspaceTurnManager({
+        createWorkspaceTurn,
+        createWorkspaceTurnWhenSlotFree,
+      }),
     });
+    const abort = new AbortController();
 
     const result: unknown = await Promise.resolve(
       tool.execute!(
@@ -420,14 +425,15 @@ describe("task tool", () => {
           title: "Reader",
           run_in_background: true,
         },
-        mockToolCallOptions
+        { ...mockToolCallOptions, abortSignal: abort.signal }
       )
     );
 
-    expect(createWorkspaceTurn.mock.calls[0] as unknown[]).toMatchObject([
-      { isolation: "none", overParallelLimit: "queue", workspace: { mode: "new" } },
+    expect(createWorkspaceTurn).not.toHaveBeenCalled();
+    expect(createWorkspaceTurnWhenSlotFree.mock.calls[0] as unknown[]).toMatchObject([
+      { isolation: "none", abortSignal: abort.signal, workspace: { mode: "new" } },
     ]);
-    expect(result).toMatchObject({ status: "queued", taskId: "wst_child-turn" });
+    expect(result).toMatchObject({ status: "running", taskId: "wst_child-turn" });
   });
 
   it.each([
