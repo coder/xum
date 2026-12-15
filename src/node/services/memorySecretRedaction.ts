@@ -1053,14 +1053,19 @@ type KeyAt = (at: number) => Span | undefined;
  * leaves the text behind it a word of its own (`curl -H "Cookie: a"password="\nbar"'<value>' -o
  * out.txt` loses ` -o out.txt`): which quotes a shell pairs depends on every quote before, which
  * escaping and quoted prefixes make guesswork, and a guess that keeps a word keeps a credential,
- * so the reader fails toward redacting.
+ * so the reader fails toward redacting. For the same reason a close that ends the value there is
+ * read as a shell argument's, and the word glued behind it goes too: behind a key's value across a
+ * line break the value can end at a quote inside a curl cookie's argument on the next line
+ * (`"Cookie: x"Authorization: Bearer` over `curl -H "Cookie: sid=a"b",<value>`), whose own header
+ * the value took, so no read of that header takes the word.
  */
 function readThroughKeys(text: string, keyAt: KeyAt, end: number, frame: Frame): number {
+  const asShell: Frame = frame === null ? null : { ...frame, shell: true };
   let at = end;
   for (;;) {
     const key = keyAt(at);
     if (key === undefined || at >= key.at + key.removed) return at;
-    at = shellValueEnd(text, readToFrameEnd(text, key.at + key.removed, frame), frame);
+    at = shellValueEnd(text, readToFrameEnd(text, key.at + key.removed, frame), asShell);
   }
 }
 
