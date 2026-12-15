@@ -2743,9 +2743,22 @@ function bashMonitorWakeAdmission(owner: {
   return owner.streaming ? "wait" : "idle";
 }
 
-/** How a refusal names a workspace config row: its title, and its id. */
-function describeWorkspaceRow(row: Workspace): string {
-  return `"${row.title ?? row.name ?? "workspace"}" (${row.id ?? "no id"})`;
+/** How a refusal names a workspace config row: its title, and its id with an optional note. */
+function describeWorkspaceRow(row: Workspace, note?: string): string {
+  const details = note == null ? (row.id ?? "no id") : `${row.id ?? "no id"}, ${note}`;
+  return `"${row.title ?? row.name ?? "workspace"}" (${details})`;
+}
+
+/** The shared workspaces a lent-checkout refusal protects, archived ones marked. */
+function describeBorrowers(rows: readonly Workspace[]): string {
+  return rows
+    .map((row) =>
+      describeWorkspaceRow(
+        row,
+        isWorkspaceArchived(row.archivedAt, row.unarchivedAt) ? "archived" : undefined
+      )
+    )
+    .join(", ");
 }
 
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
@@ -13332,18 +13345,13 @@ export class WorkspaceService
       (row) => deletion.counts === "every" || !isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
     );
     if (borrowers.length === 0) return undefined;
-    const names = borrowers
-      .map((row) =>
-        isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
-          ? `${describeWorkspaceRow(row)}, archived`
-          : describeWorkspaceRow(row)
-      )
-      .join(", ");
+    const [works, them] =
+      borrowers.length === 1 ? ["works", "that workspace"] : ["work", "those workspaces"];
     const advice =
       deletion.counts === "every"
-        ? "Remove that workspace first; archiving it is not enough."
-        : "Remove or archive that workspace first.";
-    return `Cannot ${deletion.action}: ${names} works in its checkout (isolation "none") and would lose it. ${advice}`;
+        ? `Remove ${them} first; archiving is not enough.`
+        : `Remove or archive ${them} first.`;
+    return `Cannot ${deletion.action}: ${describeBorrowers(borrowers)} ${works} in its checkout (isolation "none") and would lose it. ${advice}`;
   }
 
   /** A removal's refusals that depend on the workspaces around it, after its pendingRemoval claim. */
