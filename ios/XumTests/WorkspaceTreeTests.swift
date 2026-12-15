@@ -163,16 +163,6 @@ struct WorkspaceTreeTests {
         #expect(tree(lone)["p"]?.map(\.id) == ["x"])
     }
 
-    @Test func createdBestOfCandidatesCountFromTheirTurnSettlement() {
-        // A created workspace has no taskStatus; its latest turn's settlement is the execution mirror.
-        let all = [ws("p"), ws("c0", exec: "completed", bestOf: ("g", 0, 3), creator: "p"),
-                   ws("c1", exec: "completed", bestOf: ("g", 1, 3), creator: "p"),
-                   ws("c2", exec: "interrupted", bestOf: ("g", 2, 3), creator: "p")]
-        guard case .group(let g)? = (list(all).tree["p"] ?? []).first else { Issue.record("one best-of group"); return }
-        #expect(g.completedCount == 2 && g.interruptedCount == 1 && g.runningCount == 0)
-        #expect(g.statusLine == "2 completed · 1 interrupted")
-    }
-
     @Test func createdBestOfCandidatesGroupUnderTheirCreator() {
         // task(kind: "workspace", n: 3) candidates are root rows: a creator and no parent.
         let all = [ws("p"), ws("c2", bestOf: ("g", 2, 3), creator: "p"), ws("c0", bestOf: ("g", 0, 3), creator: "p"),

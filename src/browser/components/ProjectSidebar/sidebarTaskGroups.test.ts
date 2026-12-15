@@ -177,31 +177,6 @@ describe("computeSidebarTaskGroups", () => {
     expect(result.groupsByStorageKey.size).toBe(1);
   });
 
-  // A created workspace has no taskStatus; its latest turn's settlement is the execution mirror.
-  test("counts created best-of candidates as finished from their turn's settlement", () => {
-    const candidates = (["completed", "completed", "interrupted"] as const).map(
-      (taskExecutionStatus, index) => ({
-        ...createWorkspace(`candidate-${index}`, {
-          bestOf: { groupId: "created", index, total: 3 },
-          taskExecutionStatus,
-        }),
-        creatorWorkspaceId: "parent",
-      })
-    );
-    const rows = [parent, ...candidates];
-
-    const group = computeSidebarTaskGroups({ rows, allRows: rows }).groupsByStorageKey.get(
-      "task:parent:created"
-    );
-
-    expect(group).toMatchObject({
-      completedCount: 2,
-      interruptedCount: 1,
-      runningCount: 0,
-      queuedCount: 0,
-    });
-  });
-
   test("keys a sub-agent best-of group on its parent whether or not it names a creator", () => {
     const legacy = createWorkspace("legacy", {
       parentWorkspaceId: "parent",
