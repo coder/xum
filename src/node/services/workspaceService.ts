@@ -4725,6 +4725,23 @@ export class WorkspaceService
   }
 
   /**
+   * What ends before archive writes archivedAt. Borrowed desktop viewers release input before
+   * archivedAt revokes their bridge identity (a snapshot archive closed them before its capture).
+   * An archived sub-agent runs again only once it is unarchived and reawakened, so an active one
+   * ends as task_stop ends it, and whoever waits on its report hears it was interrupted. The write
+   * then finds it interrupted, so its shared-desktop settlement leaves it alone.
+   */
+  private async endActivityBeforeArchiveWrite(
+    workspaceId: string,
+    options: { desktopSessionClosed: boolean }
+  ): Promise<void> {
+    if (!options.desktopSessionClosed) {
+      await this.closeDesktopSessionBestEffort(workspaceId, "archive");
+    }
+    await this.agentTaskIntegration?.stopAgentTaskForArchiveWhileTaskTreeLocked(workspaceId);
+  }
+
+  /**
    * Setup listeners to update metadata store based on AIService events.
    * This tracks workspace recency and streaming status for VS Code extension integration.
    */
@@ -12777,8 +12794,9 @@ export class WorkspaceService
         capturedWorktreeSnapshot = captureResult.data;
       }
 
-      // Let borrowed viewers release input before archivedAt revokes their bridge identity.
-      if (!needsSnapshotCapture) await this.closeDesktopSessionBestEffort(workspaceId, "archive");
+      await this.endActivityBeforeArchiveWrite(workspaceId, {
+        desktopSessionClosed: needsSnapshotCapture,
+      });
 
       // Set when this archive's write interrupted a shared-desktop child task.
       let interruptedSharedDesktopTask = false;

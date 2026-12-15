@@ -2977,10 +2977,10 @@ function isActiveStartupTask(
 }
 
 /**
- * Whether startup recovery re-drives this row. Archived rows are not re-driven. Archiving stops a
- * task's stream but keeps its taskStatus (see isActiveAgentTaskEntry), and every send to an
- * archived workspace is refused, so a re-drive failed on every restart. An unarchive makes the row
- * an ordinary one again, and a task_send_message to it unarchives and reactivates it.
+ * Whether startup recovery re-drives this row. Archived rows are not re-driven. A row archived
+ * before archive stopped its task keeps its taskStatus (see isActiveAgentTaskEntry), and every
+ * send to an archived workspace is refused, so a re-drive failed on every restart. Unarchive
+ * makes the row an ordinary one again, and a task_send_message to it unarchives and reactivates it.
  */
 function isStartupRedriveCandidate(
   task: AgentTaskWorkspaceEntry,
@@ -14350,10 +14350,40 @@ export class TaskService implements AgentTaskIntegration {
     return Ok({ stoppedTaskIds: stopped.data.stoppedTaskIds });
   }
 
+  /**
+   * The archive of a sub-agent (WorkspaceService.archiveUnlocked, under its task-tree lock). An
+   * archived sub-agent runs again only once it is unarchived and reawakened, so an active one is
+   * stopped as task_stop stops it. Its waiters get the answer every wait on an interrupted task
+   * gets, so a wait from before the archive and one after it read the same. An inactive one is
+   * left alone, so a cascade (it archives only inactive sub-agents) never takes the stop's mutex
+   * under the lifecycle locks a model-facing archive holds: the order is task-tree, mutex,
+   * lifecycle.
+   */
+  async stopAgentTaskForArchiveWhileTaskTreeLocked(workspaceId: string): Promise<void> {
+    const workspace = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    if (workspace?.parentWorkspaceId == null) return;
+    const isStreaming = (id: string) => this.aiService.isStreaming(id);
+    if (!isActiveAgentTaskEntry(workspace, isStreaming) && !isStreaming(workspaceId)) return;
+    // Its own jobs hold the report it wrote (holdForOwnProcesses). The archive ended them, so the
+    // hold's resume is refused and sends that report instead (releaseHeldReport).
+    if (this.ownProcessHolds.has(workspaceId)) return;
+    const stopped = await this.stopDescendantAgentTaskUnderLifecycleLock(
+      workspace.parentWorkspaceId,
+      workspaceId,
+      true,
+      "Task interrupted"
+    );
+    if (!stopped.success) {
+      log.warn("Failed to stop an archived sub-agent", { workspaceId, error: stopped.error });
+    }
+  }
+
   private async stopDescendantAgentTaskUnderLifecycleLock(
     ancestorWorkspaceId: string,
     taskId: string,
-    drainQueue = true
+    drainQueue = true,
+    /** What the stopped tasks' report waiters reject with. */
+    waiterRejection = "Task stopped"
   ): Promise<Result<{ stoppedTaskIds: string[]; latchedTaskIds: readonly string[] }, string>> {
     const stoppedTaskIds: string[] = [];
     const metadataToEmit = new Set<string>();
@@ -14458,7 +14488,7 @@ export class TaskService implements AgentTaskIntegration {
         if (interrupted) goalPausesOwed.push(id);
         if (transitioned) {
           this.recordTaskInterrupted(id, parentWorkspaceId);
-          this.rejectWaiters(id, new Error("Task stopped"));
+          this.rejectWaiters(id, new Error(waiterRejection));
           metadataToEmit.add(id);
         }
         stoppedTaskIds.push(id);

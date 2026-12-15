@@ -982,6 +982,11 @@ export interface AgentTaskIntegration {
    */
   settleOwedChildGoalPause(workspaceId: string): Promise<void>;
   /**
+   * The archive of an active sub-agent stops it as task_stop does: interrupted, its waiters
+   * answered. A no-op for any other workspace. The caller holds the workspace's task-tree lock.
+   */
+  stopAgentTaskForArchiveWhileTaskTreeLocked(workspaceId: string): Promise<void>;
+  /**
    * Admission barrier: true while a stop cascade holds this workspace's latch (from its epoch
    * bump until the stopped execution has authoritatively settled and cleanup finished). Every
    * path that could start or feed an execution refuses with
