@@ -227,6 +227,8 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
       sendMessage.mock.calls
         .filter(([workspaceId]) => workspaceId === creator)
         .map(([, message]) => String(message)),
+    /** WorkspaceService.sendMessage, accepting every send at once (see above). */
+    sendMessage,
     /** The creator's resumes from history: the wakes of sub-agent reports. */
     resumes: () =>
       resumeStream.mock.calls.filter(([workspaceId]) => workspaceId === creator).length,
@@ -1589,9 +1591,9 @@ describe("the desktop of a workspace turn", () => {
       (workspaceId) => (workspaceId === first.workspaceId ? firstRuns : hasQueued(workspaceId))
     );
     const queued = gate();
-    const sendMessage = s.workspaceService.sendMessage as unknown as ReturnType<typeof mock>;
-    const accept = sendMessage.getMockImplementation()!;
-    sendMessage.mockImplementation(async (...args: unknown[]) => {
+    const accept = s.sendMessage.getMockImplementation();
+    if (accept == null) throw new Error("setUp accepts every send");
+    s.sendMessage.mockImplementation(async (...args) => {
       if (args[0] === first.workspaceId) await queued.pass();
       return await accept(...args);
     });
