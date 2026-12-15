@@ -82,13 +82,42 @@ export function listCheckoutBorrowers(
   );
 }
 
-function isLivingSharedTarget(workspace: Workspace): boolean {
+/** A task(kind: "workspace") target with isolation "none": shared, but not a sub-agent or side chat. */
+function isSharedTarget(workspace: Workspace): boolean {
   return (
     workspace.taskIsolation === "none" &&
     workspace.parentWorkspaceId == null &&
-    workspace.sideChatParentWorkspaceId == null &&
-    !isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)
+    workspace.sideChatParentWorkspaceId == null
   );
+}
+
+function isLivingSharedTarget(workspace: Workspace): boolean {
+  return (
+    isSharedTarget(workspace) && !isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)
+  );
+}
+
+/**
+ * Why a shared target could not work in its checkout now: the workspace that owns the checkout is
+ * archived (its archive may have deleted or snapshotted the checkout), or gone (`lender` absent).
+ * Undefined for any other workspace, and while the owner is active.
+ */
+export function unavailableCheckoutLender(
+  projects: Map<string, ProjectConfig>,
+  workspaceId: string
+): { lender?: Workspace } | undefined {
+  const workspacesById = new Map(
+    [...projects.values()].flatMap((project) =>
+      project.workspaces.flatMap((workspace) =>
+        workspace.id ? [[workspace.id, workspace] as const] : []
+      )
+    )
+  );
+  const target = workspacesById.get(workspaceId);
+  if (target == null || !isSharedTarget(target)) return undefined;
+  const owner = findCheckoutOwner(target, workspacesById);
+  if (owner == null) return {};
+  return isWorkspaceArchived(owner.archivedAt, owner.unarchivedAt) ? { lender: owner } : undefined;
 }
 
 /** Every workspace a shared workspace's checkout comes through, up to and including its owner. */

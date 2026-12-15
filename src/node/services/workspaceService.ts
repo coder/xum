@@ -40,7 +40,10 @@ import assert from "@/common/utils/assert";
 import { AsyncSemaphore } from "@/node/utils/concurrency/asyncSemaphore";
 import { DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR } from "@/common/config/worktreeArchiveBehavior";
 import type { WorktreeArchiveBehavior } from "@/common/config/worktreeArchiveBehavior";
-import { listCheckoutBorrowers } from "@/node/config/sharedTaskCheckouts";
+import {
+  listCheckoutBorrowers,
+  unavailableCheckoutLender,
+} from "@/node/config/sharedTaskCheckouts";
 import type { CoderWorkspaceArchiveBehavior } from "@/common/config/coderArchiveBehavior";
 import { DEFAULT_CODER_ARCHIVE_BEHAVIOR } from "@/common/config/coderArchiveBehavior";
 import type { WorktreeArchiveSnapshot } from "@/common/schemas/project";
@@ -13059,9 +13062,28 @@ export class WorkspaceService
    * a workspace use lease for a keep-mode unarchive (#4871), or the structural mutation gate
    * when a snapshot must be restored (#4476).
    */
+  /**
+   * A shared task target works in another workspace's checkout. While that workspace is archived
+   * or gone, the checkout may be too (an archive snapshots or deletes it once no living target
+   * borrows it), so the target stays archived instead of becoming an active workspace with none.
+   */
+  private unarchiveLenderRefusal(workspaceId: string): string | undefined {
+    const unavailable = unavailableCheckoutLender(
+      this.config.loadConfigOrDefault().projects,
+      workspaceId
+    );
+    if (unavailable == null) return undefined;
+    const lender = unavailable.lender;
+    return lender == null
+      ? 'Cannot unarchive: this workspace works in another workspace\'s checkout (isolation "none"), and that workspace was removed with its checkout. Remove this workspace instead.'
+      : `Cannot unarchive: this workspace works in the checkout of "${lender.title ?? lender.name ?? "workspace"}" (${lender.id ?? "no id"}), which is archived. Unarchive that workspace first.`;
+  }
+
   private async acquireUnarchiveAdmission(
     workspaceId: string
   ): Promise<Result<() => Promise<void>>> {
+    const lenderRefusal = this.unarchiveLenderRefusal(workspaceId);
+    if (lenderRefusal != null) return Err(lenderRefusal);
     const hasSnapshot = () =>
       findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
         .worktreeArchiveSnapshot != null;
