@@ -90,6 +90,15 @@ describe("DesktopInputCoordinator", () => {
       for (const id of ["child", "created"]) {
         expect(coordinator.resolveTarget(id).ownerWorkspaceId).toBe("owner");
       }
+      // Below the owner, a removed creator ends the chain before the owner is reached.
+      await write([
+        owner,
+        workspace("created", {
+          creatorWorkspaceId: "removed-creator",
+          taskDesktopOwnerWorkspaceId: "owner",
+        }),
+      ]);
+      expect(() => coordinator.resolveTarget("created")).toThrow("not an ancestor");
     });
   });
 
