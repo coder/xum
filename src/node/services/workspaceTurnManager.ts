@@ -416,10 +416,11 @@ export interface WorkspaceTurnCreateArgs {
    */
   isolation?: TaskIsolation | null;
   /**
-   * Called when the turn is refused over maxParallelAgentTasks, before anything is persisted or
-   * provisioned. createWorkspaceTurnWhenSlotFree waits for a slot then and calls again.
+   * A caller that waits for a parallel slot (createWorkspaceTurnWhenSlotFree). The slot claim,
+   * under the task-creation lock and before anything is persisted or provisioned, tells it when
+   * the turn is refused over maxParallelAgentTasks, and refuses the turn once its signal aborted.
    */
-  onParallelLimitReached?: () => void;
+  parallelSlotWaiter?: ParallelSlotWaiter;
   workspace?: {
     mode?: "new" | "fork" | "existing";
     workspaceId?: string;
@@ -597,14 +598,27 @@ async function resolveWorkspaceTurnTrunkBranch(
   );
 }
 
-/** Refuses a turn while maxParallelAgentTasks turns are active, telling a caller that waits. */
+/** A createWorkspaceTurn caller that waits for a parallel slot instead of failing. */
+interface ParallelSlotWaiter {
+  onLimitReached: () => void;
+  abortSignal?: AbortSignal;
+}
+
+const PARALLEL_SLOT_WAIT_INTERRUPTED =
+  "Task.createWorkspaceTurn: interrupted while waiting for a parallel slot; no workspace was created";
+
+/**
+ * Refuses a turn while maxParallelAgentTasks turns are active, telling a caller that waits. A
+ * waiting caller interrupted after it was woken is refused too, so no stopped call starts work.
+ */
 function claimParallelSlot(
   activeCount: number,
   maxParallel: number,
-  onParallelLimitReached: (() => void) | undefined
+  waiter: ParallelSlotWaiter | undefined
 ): Result<void, string> {
+  if (waiter?.abortSignal?.aborted === true) return Err(PARALLEL_SLOT_WAIT_INTERRUPTED);
   if (activeCount < maxParallel) return Ok(undefined);
-  onParallelLimitReached?.();
+  waiter?.onLimitReached();
   return Err(
     `Task.createWorkspaceTurn: maxParallelAgentTasks exceeded (active=${activeCount}, max=${maxParallel})`
   );
@@ -1793,8 +1807,11 @@ export class WorkspaceTurnManager {
         const limit = { reached: false };
         const created = await this.createWorkspaceTurn({
           ...turnArgs,
-          onParallelLimitReached: () => {
-            limit.reached = true;
+          parallelSlotWaiter: {
+            onLimitReached: () => {
+              limit.reached = true;
+            },
+            abortSignal,
           },
         });
         if (!limit.reached) {
@@ -1815,9 +1832,7 @@ export class WorkspaceTurnManager {
   private async waitForParallelSlot(
     abortSignal: AbortSignal | undefined
   ): Promise<Result<void, string>> {
-    const interrupted = Err(
-      "Task.createWorkspaceTurn: interrupted while waiting for a parallel slot; no workspace was created"
-    );
+    const interrupted = Err(PARALLEL_SLOT_WAIT_INTERRUPTED);
     if (abortSignal?.aborted) return interrupted;
     const wake = Promise.withResolvers<boolean>();
     const waiter = () => wake.resolve(true);
@@ -1933,7 +1948,7 @@ export class WorkspaceTurnManager {
       claimParallelSlot(
         activeAgentCount + (await this.countActiveWorkspaceTurns(statusActiveWorkspaceTurns)),
         taskSettings.maxParallelAgentTasks,
-        args.onParallelLimitReached
+        args.parallelSlotWaiter
       );
 
     const handleId = `${WORKSPACE_TURN_TASK_ID_PREFIX}${this.config.generateStableId()}`;
