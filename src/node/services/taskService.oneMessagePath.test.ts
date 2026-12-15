@@ -13,7 +13,7 @@ import {
   testTaskSettings,
 } from "@/node/services/taskService.testHarness";
 import { AgentPeerMessageBroker } from "@/node/services/agentPeerMessageBroker";
-import { buildAgentTaskIndex, isMessagingIsolatedUsingIndex } from "@/node/services/agentTaskIndex";
+import { buildMessagingIsolation } from "@/node/config/messagingIsolation";
 import {
   collectFullHistory,
   createTaskServiceHarness,
@@ -295,7 +295,7 @@ describe("TaskService one message path", () => {
   });
 
   // The prompt names a creator only where a message to it gets through: the isolation rule the
-  // prompt reads (isMessagingIsolatedUsingIndex) agrees with the send's own refusal.
+  // prompt reads (buildMessagingIsolation) agrees with the send's own refusal.
   test.each([
     { name: "a plain sub-agent", sender: "plain-child", creator: "creator-ws", isolated: false },
     { name: "a best-of candidate", sender: "candidate", creator: "creator-ws", isolated: true },
@@ -309,6 +309,12 @@ describe("TaskService one message path", () => {
       name: "a sub-agent of a workflow task",
       sender: "under-workflow",
       creator: "workflow-child",
+      isolated: true,
+    },
+    {
+      name: "a sub-agent of a workspace a candidate created",
+      sender: "under-made",
+      creator: "made",
       isolated: true,
     },
   ])("$name reaches its creator exactly when the isolation rule allows it", async (row) => {
@@ -342,6 +348,14 @@ describe("TaskService one message path", () => {
           parentWorkspaceId: "workflow-child",
           ...running,
         }),
+        projectWorkspace(projectPath, "made", "made", {
+          creatorWorkspaceId: "candidate",
+          runtimeConfig: { type: "local" },
+        }),
+        projectWorkspace(projectPath, "under-made", "under-made", {
+          parentWorkspaceId: "made",
+          ...running,
+        }),
       ],
       testTaskSettings()
     );
@@ -357,11 +371,7 @@ describe("TaskService one message path", () => {
     );
 
     expect(
-      isMessagingIsolatedUsingIndex(
-        buildAgentTaskIndex(config.loadConfigOrDefault()),
-        row.sender,
-        () => undefined
-      )
+      buildMessagingIsolation(config.loadConfigOrDefault(), () => undefined).has(row.sender)
     ).toBe(row.isolated);
     expect(sent.success).toBe(!row.isolated);
     if (!sent.success) expect(sent.error.code).toBe("refused");

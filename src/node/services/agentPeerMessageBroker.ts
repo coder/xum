@@ -22,19 +22,19 @@ export type AgentPeerMessageAdmissionError =
   | { code: "rate_limited"; retryAfterMs?: number };
 
 /**
- * Routing relations whose sends take the peer admission path: every relation except a send to
- * the sender's own sub-agent, which goes through the creator's lifecycle path (reawakening).
+ * Every routing relation of an agent message; each one gets the same envelope. Each takes the
+ * peer admission path except a send to the sender's own sub-agent, which goes through the
+ * creator's lifecycle path (reawakening). A send to a descendant that task(kind: "workspace")
+ * created has no task state to reawaken, so it takes the peer path as target_descendant.
  */
-export type PeerPathRelation =
+export type AgentMessageRouteRelation =
+  | "target_descendant"
   | "target_ancestor"
   | "peer"
   | "target_unrelated"
   | "target_main_chat"
   | "target_side_chat"
   | "target_tagged";
-
-/** Every routing relation of an agent message; each one gets the same envelope. */
-export type AgentMessageRouteRelation = PeerPathRelation | "target_descendant";
 
 /**
  * Routing relation (sender-centric) → envelope relationship (what the recipient reads about the
