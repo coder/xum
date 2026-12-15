@@ -40,6 +40,7 @@ import {
 } from "@/node/services/taskHandleStore";
 import { buildWorkflowProgressSummary, formatWorkflowProgressNote } from "./workflowProgress";
 import type { AgentTaskStatus } from "@/node/services/taskWorkspaceSeam";
+import type { TaskService } from "@/node/services/taskService";
 import {
   ForegroundWaitBackgroundedError,
   type AgentTaskStatusLookup,
@@ -347,6 +348,8 @@ function isSettledCandidateResult(result: { status: string } | undefined): boole
 class AwaitedWorkspaceTurnGroups {
   /** Groups found not whole at refresh: still creating, or with a member not awaited. */
   private readonly incompleteGroupIds = new Set<string>();
+  /** Settled candidates whose results this call held back (heldResult). */
+  private readonly heldTaskIds = new Set<string>();
 
   private constructor(
     /** The awaited IDs; a group's members keep candidate order, at the first one asked for. */
@@ -440,6 +443,7 @@ class AwaitedWorkspaceTurnGroups {
     ) {
       return null;
     }
+    this.heldTaskIds.add(taskId);
     return {
       status: "running" as const,
       taskId,
@@ -447,6 +451,17 @@ class AwaitedWorkspaceTurnGroups {
       workspaceId: group.members.find((member) => member.handleId === taskId)?.workspaceId,
       note: `Finished; held until every candidate of its best-of group settles (${group.total} candidates).`,
     };
+  }
+
+  /**
+   * Owes a wake for each settled candidate this call held back. One that settled during this
+   * call's wait owed none, because its result went to the wait, so without this its group would
+   * wait for that wake forever. The group sends it with the others once every candidate settled.
+   */
+  async rearmHeldWakes(taskService: TaskService, ownerWorkspaceId: string): Promise<void> {
+    for (const taskId of this.heldTaskIds) {
+      await taskService.markBackgroundWorkNotifyOnTerminal(taskId, ownerWorkspaceId);
+    }
   }
 
   /**
@@ -1245,6 +1260,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         return pageCompletedReport(withUserWaitNote(result), args.offset_chars);
       });
       await awaitedGroups.retireReturnedCandidates(workspaceTurnManager, workspaceId, results);
+      await awaitedGroups.rearmHeldWakes(taskService, workspaceId);
 
       return parseToolResult(TaskAwaitToolResultSchema, { results }, "task_await");
     },
