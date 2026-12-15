@@ -152,6 +152,23 @@ async function workspaceTurnHandBack(
 }
 
 /**
+ * What a sub-agent continued through a turn hands back besides its report: its own result shape,
+ * with the patch its report branch returns (the caller's store entry keyed by the child, which
+ * the turn's settlement refreshes), on its own checkout or not.
+ */
+async function continuedAgentHandBack(
+  workspaceSessionDir: string | undefined,
+  childTaskId: string,
+  lateAfter: string | undefined
+) {
+  const gitFormatPatch = await readCallerPatch(workspaceSessionDir, childTaskId);
+  return {
+    ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}),
+    ...completedWorkspaceTurnNoteFields(lateAfter),
+  };
+}
+
+/**
  * A turn's structured output, which the caller's report store keeps under the handle ID when the
  * turn's target owed one. Paging caps it (withCappedStructuredOutput), as a sub-agent's.
  */
@@ -738,13 +755,12 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               updatedAt: record.updatedAt,
             });
           };
-          // A sub-agent continued through a turn keeps its own result shape.
           const completedWorkspaceTurnHandBack = (
             targetWorkspaceId: string,
             lateAfter: string | undefined
           ) =>
             isAgentContinuation
-              ? Promise.resolve(completedWorkspaceTurnNoteFields(lateAfter))
+              ? continuedAgentHandBack(config.workspaceSessionDir, taskId, lateAfter)
               : workspaceTurnHandBack(workspaceTurnManager, config.workspaceSessionDir, {
                   handleId: workspaceTurnTaskId,
                   targetWorkspaceId,

@@ -2723,6 +2723,83 @@ describe("task_await on a completed workspace turn", () => {
     expect(capped.chars).toBeGreaterThan(50_000);
   });
 
+  it("returns a continued sub-agent's refreshed patch, keyed by the child, in its own shape", async () => {
+    using tempDir = new TestTempDir("test-task-await-continued-agent-patch");
+    const childTaskId = "child-task";
+    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: ownerWorkspaceId });
+    const workspaceSessionDir = baseConfig.workspaceSessionDir;
+    if (workspaceSessionDir == null) throw new Error("test tool config has a session dir");
+    const childPatch = { ...targetPatch, childTaskId };
+    await fs.promises.mkdir(workspaceSessionDir, { recursive: true });
+    await fs.promises.writeFile(
+      getSubagentGitPatchArtifactsFilePath(workspaceSessionDir),
+      JSON.stringify({ version: 2, artifactsByChildTaskId: { [childTaskId]: childPatch } })
+    );
+    // A report entry under the continuation's handle: a sub-agent's result does not read it.
+    await upsertSubagentReportArtifact({
+      locks: nodeSessionLocks,
+      workspaceId: ownerWorkspaceId,
+      workspaceSessionDir,
+      childTaskId: "wst_continued",
+      parentWorkspaceId: ownerWorkspaceId,
+      ancestorWorkspaceIds: [ownerWorkspaceId],
+      reportMarkdown: "Done",
+      structuredOutput: { answer: "42" },
+    });
+    const continuation: WorkspaceTurnTaskHandleRecord = {
+      ...completedTurn,
+      handleId: "wst_continued",
+      workspaceId: childTaskId,
+      createdWorkspace: false,
+    };
+
+    const results: Array<Record<string, unknown>> = [];
+    for (const recordStatus of ["completed", "running"] as const) {
+      const taskServices = createFakeTaskServices({
+        isDescendantAgentTask: mock(() => Promise.resolve(true)),
+        getAgentTaskExecutionId: mock(() => continuation.handleId),
+        getDescendantAgentTaskExecutionSnapshot: mock(() =>
+          Promise.resolve({
+            ownerWorkspaceId,
+            record: { ...continuation, status: recordStatus },
+          })
+        ),
+        markWorkspaceTurnTerminalAttentionConsumed: mock(() => Promise.resolve()),
+        waitForWorkspaceTurn: mock(() =>
+          Promise.resolve({
+            taskId: continuation.handleId,
+            workspaceId: childTaskId,
+            updatedAt: continuation.updatedAt,
+            reportMarkdown: "Done",
+          })
+        ),
+        // A sub-agent with isolation "none" keeps a sub-agent's patch and note.
+        workspaceTurnTargetSharesOwnerCheckout: mock(() => true),
+      });
+      const tool = createTaskAwaitTool({ ...baseConfig, ...taskServices });
+      const result = (await Promise.resolve(
+        tool.execute!(
+          { task_ids: [childTaskId], timeout_secs: recordStatus === "completed" ? 0 : 5 },
+          mockToolCallOptions
+        )
+      )) as { results: Array<Record<string, unknown>> };
+      results.push(...result.results);
+    }
+
+    expect(results).toHaveLength(2);
+    for (const result of results) {
+      expect(result).toMatchObject({
+        status: "completed",
+        taskId: childTaskId,
+        reportMarkdown: "Done",
+        artifacts: { gitFormatPatch: childPatch },
+        note: COMPLETED_REPORT_REFETCH_NOTE,
+      });
+      expect(result.structuredOutput).toBeUndefined();
+      expect(result.handleKind).toBeUndefined();
+    }
+  });
+
   it("returns no patch for a target on the caller's checkout and says why", async () => {
     using tempDir = new TestTempDir("test-task-await-turn-shared");
     const results = await awaitCompletedTurn(tempDir.path, { sharesOwnerCheckout: true });
