@@ -2751,6 +2751,15 @@ function describeWorkspaceRow(row: Workspace, note?: string): string {
   return `"${row.title ?? row.name ?? "workspace"}" (${details})`;
 }
 
+/** An archive, as archiveDeletionRefusal judges what it would delete. */
+interface ArchiveDeletion {
+  workspaceId: string;
+  metadata: WorkspaceMetadata | undefined;
+  worktreeArchiveBehavior: WorktreeArchiveBehavior;
+  remoteBoxBehavior: CoderWorkspaceArchiveBehavior;
+  forbidCoderWorkspaceDeletion: boolean;
+}
+
 /** The shared workspaces a lent-checkout refusal protects, archived ones marked. */
 function describeBorrowers(rows: readonly Workspace[]): string {
   return rows
@@ -12804,9 +12813,12 @@ export class WorkspaceService
           if (!gate.success) return Err(`Cannot archive workspace: ${gate.error}`);
           releaseMutationGate = gate.data;
         }
-        // A rename by another backend that finished before the gate was taken would leave the
-        // paths read above stale; the gate now excludes renames, so this read stays current.
-        const reloaded = await this.aiService.getWorkspaceMetadata(workspaceId);
+        const reloaded = await this.archiveMetadataUnderGate({
+          workspaceId,
+          worktreeArchiveBehavior,
+          remoteBoxBehavior,
+          forbidCoderWorkspaceDeletion: options?.forbidCoderWorkspaceDeletion === true,
+        });
         if (!reloaded.success) return Err(reloaded.error);
         beforeArchiveMetadata = reloaded.data;
       }
@@ -13498,14 +13510,24 @@ export class WorkspaceService
     });
   }
 
+  /**
+   * An archive's metadata read again under its mutation gate, or why it must stop there. What
+   * another backend finished before the gate is visible now, and the gate refuses what it starts
+   * later: a rename would leave the paths read before stale, and a shared workspace unarchived
+   * into this checkout would live in it (the gate covers the workspaces in this checkout, so a
+   * later unarchive refuses on it).
+   */
+  private async archiveMetadataUnderGate(
+    archive: Omit<ArchiveDeletion, "metadata">
+  ): Promise<Result<WorkspaceMetadata>> {
+    const reloaded = await this.aiService.getWorkspaceMetadata(archive.workspaceId);
+    if (!reloaded.success) return Err(reloaded.error);
+    const refusal = this.archiveDeletionRefusal({ ...archive, metadata: reloaded.data });
+    return refusal == null ? Ok(reloaded.data) : Err(refusal);
+  }
+
   /** An archive that would delete what it must not: a lent checkout, or a forbidden Coder box. */
-  private archiveDeletionRefusal(archive: {
-    workspaceId: string;
-    metadata: WorkspaceMetadata | undefined;
-    worktreeArchiveBehavior: WorktreeArchiveBehavior;
-    remoteBoxBehavior: CoderWorkspaceArchiveBehavior;
-    forbidCoderWorkspaceDeletion: boolean;
-  }): string | undefined {
+  private archiveDeletionRefusal(archive: ArchiveDeletion): string | undefined {
     if (archive.forbidCoderWorkspaceDeletion && archive.remoteBoxBehavior === "delete") {
       return 'Coder workspace archive behavior is set to "Delete", which would permanently delete the dedicated remote Coder workspace without user confirmation (unarchive cannot recreate it). Ask the user to archive this workspace manually or change the Coder archive behavior.';
     }
