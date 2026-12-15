@@ -109,9 +109,10 @@
  * leaves it. Safe sequences in the archive a history starts with increase in file order and stay
  * below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the
  * sequences it seals in the floor file), and outside the live-counter law no writer removes rows
- * without raising the floor. The driver runs one call at a time, so a call that acquires a held
- * lock re-enters it. No file is replaced while a read runs, no lock is contended and no file system
- * call fails.
+ * without raising the floor. No history calls deleteMessage, truncateAfterMessage of an archived
+ * row or truncateHistory below 1.0, so the sequences law owns their own branches without judging
+ * them. The driver runs one call at a time, so a call that acquires a held lock re-enters it. No
+ * file is replaced while a read runs, no lock is contended and no file system call fails.
  */
 
 import fc from "fast-check";
