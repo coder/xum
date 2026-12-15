@@ -53,10 +53,21 @@ describe("listCheckoutBorrowers", () => {
     expect(borrowerIds(projects, "host-b")).toEqual([]);
   });
 
-  test("archived targets, sub-agents and side chats do not count as borrowers", () => {
+  test("an archived shared workspace still borrows from its creator chain", () => {
+    const archived = { archivedAt: "2026-12-15T01:00:00.000Z" };
     const projects = projectsOf(
       row("a"),
-      sharedTarget("archived", "a", { archivedAt: "2026-12-15T01:00:00.000Z" }),
+      sharedTarget("b", "a", archived),
+      sharedTarget("c", "b", archived)
+    );
+
+    expect(borrowerIds(projects, "a")).toEqual(["b", "c"]);
+    expect(borrowerIds(projects, "b")).toEqual(["c"]);
+  });
+
+  test("sub-agents and side chats do not count as borrowers", () => {
+    const projects = projectsOf(
+      row("a"),
       row("sub-agent", { taskIsolation: "none", parentWorkspaceId: "a" }),
       sharedTarget("side-chat", "a", { sideChatParentWorkspaceId: "a" })
     );

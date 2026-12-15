@@ -28,10 +28,11 @@ import {
 } from "@/node/services/workspaceService.testHarness";
 
 /**
- * A task(kind: "workspace") target with isolation "none" lives in its owner's checkout. No way of
- * removing or archiving the owner may delete that checkout while the target lives: each is
- * refused, naming the target, until the target is removed or archived. Real git worktrees, a
- * real TaskService for the sub-agent cascades, and the archive hook production registers.
+ * A task(kind: "workspace") target with isolation "none" lives in its owner's checkout. Removing
+ * the owner is refused while the target exists, archived or not. An archive or a worktree
+ * deletion that would delete the checkout is refused while the target lives. Each refusal names
+ * the target. Real git worktrees, a real TaskService for the sub-agent cascades, and the archive
+ * hook production registers.
  */
 
 const LENDER_ID = "lender";
@@ -137,10 +138,16 @@ describe("the owner of a living shared workspace", () => {
     expect(existsSync(path.join(checkouts.get(workspaceId) ?? "", "README.md"))).toBe(true);
   }
 
-  test.each([{ force: false }, { force: true }])(
-    "removing it is refused and names the shared workspace (force=$force)",
-    async ({ force }) => {
+  test.each([
+    { force: false, archived: false },
+    { force: true, archived: false },
+    { force: false, archived: true },
+    { force: true, archived: true },
+  ])(
+    "removing it is refused and names the shared workspace (force=$force, shared workspace archived=$archived)",
+    async ({ force, archived }) => {
       const borrowerId = await lendCheckout(LENDER_ID);
+      if (archived) expect((await workspaceService.archive(borrowerId)).success).toBe(true);
 
       const removed = await workspaceService.remove(LENDER_ID, force);
 
@@ -188,19 +195,23 @@ describe("the owner of a living shared workspace", () => {
     expectCheckoutIntact(LENDER_ID);
   });
 
-  test("a sub-agent removal cascade stops at a sub-agent whose checkout is lent", async () => {
-    const borrowerId = await lendCheckout(CHILD_ID);
+  test.each([{ archived: false }, { archived: true }])(
+    "a sub-agent removal cascade stops at a sub-agent whose checkout is lent (shared workspace archived=$archived)",
+    async ({ archived }) => {
+      const borrowerId = await lendCheckout(CHILD_ID);
+      if (archived) expect((await workspaceService.archive(borrowerId)).success).toBe(true);
 
-    const removed = await workspaceService.remove(ROOT_ID, true, {
-      acknowledgedDescendantIds: [CHILD_ID],
-    });
+      const removed = await workspaceService.remove(ROOT_ID, true, {
+        acknowledgedDescendantIds: [CHILD_ID],
+      });
 
-    expect(removed.success).toBe(false);
-    expect(removed.success ? "" : removed.error).toContain(borrowerId);
-    expect(findWorkspaceInConfig(config, CHILD_ID)).toBeDefined();
-    expect(findWorkspaceInConfig(config, borrowerId)).toBeDefined();
-    expectCheckoutIntact(CHILD_ID);
-  });
+      expect(removed.success).toBe(false);
+      expect(removed.success ? "" : removed.error).toContain(borrowerId);
+      expect(findWorkspaceInConfig(config, CHILD_ID)).toBeDefined();
+      expect(findWorkspaceInConfig(config, borrowerId)).toBeDefined();
+      expectCheckoutIntact(CHILD_ID);
+    }
+  );
 
   test("a delete archive cascade stops at a sub-agent whose checkout is lent", async () => {
     await setArchiveBehavior("delete");
