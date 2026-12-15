@@ -3107,8 +3107,15 @@ const OPEN_JWT_RUN = /^eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?$/;
 // A character no piece, shape or marker holds: shown only if the output reaches past the cap.
 const CANARY = "\u00a7";
 
+// What ends the credential's line on both sides: U+2028 and U+2029 end a line as `\n` does, so a
+// value that a line's end stops stops there too (#8684: a cookie header that ended the line above
+// read its value on over U+2028 into the credential's line).
+const CAP_LINE_BREAKS = ["\n", "\u2028", "\u2029"];
+
 interface CapHistory {
   head: number[];
+  // The break before the credential's line and after it.
+  lineBreak: string;
   credential: { shape: number; body: string; lead: number } | null;
   tail: number[];
   cap: number;
@@ -3125,6 +3132,7 @@ interface CapPlan {
 const piecesArb = fc.array(fc.nat({ max: PIECES.length - 1 }), { maxLength: 12 });
 const capHistory: fc.Arbitrary<CapHistory> = fc.record({
   head: piecesArb,
+  lineBreak: fc.constantFrom(...CAP_LINE_BREAKS),
   credential: fc.option(
     fc.record({
       shape: fc.nat({ max: SHAPES.length - 1 }),
@@ -3147,8 +3155,8 @@ function resolveCap(history: CapHistory): CapPlan {
     // its line (a key's quoted value), and the credential's text must go all the same.
     const secret = secretFor(history.credential.shape, history.credential.body, 0);
     const credential = SHAPES[history.credential.shape].render(secret);
-    const start = head.length + 1 + LEADS[history.credential.lead].length;
-    const text = `${head}\n${LEADS[history.credential.lead]}${credential}\n${tail}`;
+    const start = head.length + history.lineBreak.length + LEADS[history.credential.lead].length;
+    const text = `${head}${history.lineBreak}${LEADS[history.credential.lead]}${credential}${history.lineBreak}${tail}`;
     const cap = start + 1 + (history.cap % (credential.length - 1));
     return { text, cap, cut: history.cut, secret, canary: false };
   }
@@ -3166,42 +3174,91 @@ function resolveCap(history: CapHistory): CapPlan {
   return { text: base, cap, cut: history.cut, secret: null, canary: false };
 }
 
-// #8356: a key's quote that its line leaves open, over a line that holds a key. Read whole, the
-// key's value takes that key's name or a cookie header's, and the value behind it stayed readable.
-// The cap falls ten characters into the secret.
-interface OpenQuoteOverAKey {
+// Lines whose value read on over the break into the credential's line, so the value behind it stayed
+// readable. #8356: a key's quote that its line leaves open, over a line that holds a key: read whole,
+// the key's value takes that key's name or a cookie header's. So did a quote glued behind a key's
+// value (`password=:'`) over a line that U+2028 or U+2029 ends (PR 8682). #8684: a cookie header
+// that ends its line before U+2028 or U+2029, whose value took the name of the credential's key or
+// header.
+interface ValueOverALine {
   name: string;
   head: readonly string[];
+  lineBreak: string;
   shape: string;
-  cap: number;
 }
-const OPEN_QUOTES_OVER_A_KEY: readonly OpenQuoteOverAKey[] = [
+const VALUES_OVER_A_LINE: readonly ValueOverALine[] = [
   {
     name: "a key's open quote over a JSON value that starts with a delimiter that the cap cuts",
     head: ["password=", '"'],
+    lineBreak: "\n",
     shape: "quoted value that starts with a JSON delimiter",
-    cap: 25,
   },
   {
     name: "a key's open quote over a JSON key that ends in a separator that the cap cuts",
     head: ["api_key: ", '"'],
+    lineBreak: "\n",
     shape: "json key that ends in a separator",
-    cap: 24,
   },
   {
     name: "a key's open quote over a cookie header behind a key's value of punctuation that the cap cuts",
     head: ["password=", "'"],
+    lineBreak: "\n",
     shape: "cookie header behind a key's value of punctuation in a JSON string",
-    cap: 41,
   },
   {
     name: "a key's open quote over a curl cookie whose argument opens before its name that the cap cuts",
     head: ["token=", "'"],
-    shape:
-      "single-quoted curl cookie holding a key whose quoted value opens at the close of a segment glued behind its argument's close",
-    cap: 42,
+    lineBreak: "\n",
+    shape: NAME_AT_ARGUMENT_QUOTE,
+  },
+  {
+    name: "a key's glued open quote over U+2028 and a JSON value that starts with a delimiter that the cap cuts",
+    head: ["password=", ":", '"'],
+    lineBreak: "\u2028",
+    shape: "quoted value that starts with a JSON delimiter",
+  },
+  {
+    name: "a key's glued open quote over U+2028 and a curl cookie whose argument opens before its name that the cap cuts",
+    head: ["password=", ":", "'"],
+    lineBreak: "\u2028",
+    shape: NAME_AT_ARGUMENT_QUOTE,
+  },
+  {
+    name: "a key's glued open quote over U+2029 and a cookie header behind a key's value of punctuation that the cap cuts",
+    head: ["password=", ":", "'"],
+    lineBreak: "\u2029",
+    shape: "cookie header behind a key's value of punctuation in a JSON string",
+  },
+  {
+    name: "a set-cookie header's open quote over U+2028 and a shell value that the cap cuts",
+    head: ["Authorization: Bearer ", "Set-Cookie: ", '"'],
+    lineBreak: "\u2028",
+    shape: "shell value glued behind markup",
+  },
+  {
+    name: "a set-cookie header's open quote over U+2029 and a set-cookie list that the cap cuts",
+    head: ["Authorization: Bearer ", "Set-Cookie: ", '"'],
+    lineBreak: "\u2029",
+    shape: "set-cookie list with a bracket in an item",
+  },
+  {
+    name: "a quoted cookie header's open quote over U+2028 and a JSON cookie key that the cap cuts",
+    head: ['"', "Cookie: ", "'"],
+    lineBreak: "\u2028",
+    shape: "json cookie key with escaped quotes in its value",
+  },
+  {
+    name: "a quoted cookie header's open quote over U+2029 and a cookie header behind a key's value of punctuation that the cap cuts",
+    head: ['"', "Cookie: ", '"'],
+    lineBreak: "\u2029",
+    shape: "cookie header behind a key's value of punctuation in a JSON string",
   },
 ];
+// The cap ten characters into the secret of `shape`'s credential on its own line (see resolveCap).
+function tenIntoTheSecret(shape: number, body: string): number {
+  const secret = secretFor(shape, body, 0);
+  return SHAPES[shape].render(secret).indexOf(secret) + 9;
+}
 
 oracleProperty({
   id: "memory-redaction-cap-shows-only-its-own-text",
@@ -3242,6 +3299,7 @@ oracleProperty({
         enters: ["secret crossing the cap"],
         build: (generated: CapHistory): CapHistory => ({
           head: [PIECES.indexOf("password="), PIECES.indexOf('"')],
+          lineBreak: "\n",
           credential: {
             shape: shapeNamed(
               "curl cookie with a quoted segment and a word glued behind its quote"
@@ -3260,6 +3318,7 @@ oracleProperty({
         enters: ["secret crossing the cap"],
         build: (generated: CapHistory): CapHistory => ({
           head: [PIECES.indexOf("password="), PIECES.indexOf("'")],
+          lineBreak: "\n",
           credential: {
             shape: shapeNamed(CURL_COOKIE_IN_SINGLE_QUOTES_WITH_A_WORD),
             body: "BBBBBBBBBBBBBBBBBBBBBBBB",
@@ -3277,6 +3336,7 @@ oracleProperty({
         enters: ["secret crossing the cap"],
         build: (generated: CapHistory): CapHistory => ({
           head: [PIECES.indexOf("password="), PIECES.indexOf("'")],
+          lineBreak: "\n",
           credential: {
             shape: shapeNamed(KEYS_QUOTED_LIKE_THEIR_FRAMES[0]),
             body: "BBBBBBBBBBBBBBBBBBBBBBBB",
@@ -3294,6 +3354,7 @@ oracleProperty({
         enters: ["secret crossing the cap"],
         build: (generated: CapHistory): CapHistory => ({
           head: [],
+          lineBreak: "\n",
           credential: {
             shape: shapeNamed(KEYS_AT_ARGUMENT_QUOTES[2].shapes[0]),
             body: "BBBBBBBBBBBBBBBBBBBBBBBB",
@@ -3304,14 +3365,15 @@ oracleProperty({
           cut: generated.cut,
         }),
       },
-      ...OPEN_QUOTES_OVER_A_KEY.map(({ name, head, shape, cap }) => ({
+      ...VALUES_OVER_A_LINE.map(({ name, head, lineBreak, shape }) => ({
         name,
         enters: ["secret crossing the cap"],
         build: (generated: CapHistory): CapHistory => ({
           head: head.map((piece) => PIECES.indexOf(piece)),
+          lineBreak,
           credential: { shape: shapeNamed(shape), body: "BBBBBBBBBBBBBBBBBBBBBBBB", lead: 0 },
           tail: [],
-          cap,
+          cap: tenIntoTheSecret(shapeNamed(shape), "BBBBBBBBBBBBBBBBBBBBBBBB"),
           cut: generated.cut,
         }),
       })),

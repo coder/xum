@@ -355,13 +355,14 @@ describe("redactSecretLike", () => {
   // A key's quoted value that its line leaves open reads on into the next line. Read whole, it took
   // the name of a key on that line and left the key's value readable (#8356). The value goes either
   // way, and so does the rest of a multi-line value behind a line that holds a key.
+  /** The six-character runs of `secret` that `text` shows. */
+  const runsShown = (text: string, secret: string): string[] =>
+    Array.from({ length: secret.length - 5 }, (_, at) => secret.slice(at, at + 6)).filter((run) =>
+      text.includes(run)
+    );
+
   describe("a key's quoted value left open above a line that holds a key", () => {
     const SECRET = "SECRETVALUE1234567890ABCD";
-    /** The six-character runs of `secret` that `text` shows. */
-    const runsShown = (text: string, secret: string): string[] =>
-      Array.from({ length: secret.length - 5 }, (_, at) => secret.slice(at, at + 6)).filter((run) =>
-        text.includes(run)
-      );
 
     it.each([
       ["a JSON value that starts with a delimiter", `password="\n{"password": ", ${SECRET}"}`],
@@ -447,6 +448,56 @@ describe("redactSecretLike", () => {
         `open("https://example.com/?token=[redacted]");\nlog("opened");\nopen("https://example.com/?token=[redacted]`
       );
     });
+  });
+
+  // A cookie header's value runs to the end of its line. U+2028 and U+2029 end a line as `\n` does
+  // (#8684): read on over one, the value took the name of the next line's key or header, and that
+  // line's value stayed readable.
+  describe("a cookie header that ends its line before U+2028 or U+2029", () => {
+    const SECRET = "SYNTHETICxSECRETx0123456789";
+    const NOTES: Array<[string, (lineBreak: string) => string]> = [
+      [
+        "a set-cookie header's open quote over a shell value",
+        (lineBreak) => `Authorization: Bearer Set-Cookie: "${lineBreak}password=_'${SECRET}'`,
+      ],
+      [
+        "a set-cookie header's open quote over a set-cookie list",
+        (lineBreak) =>
+          `Authorization: Bearer Set-Cookie: "${lineBreak}Set-Cookie: ["a=]b", "sid=${SECRET}"]`,
+      ],
+      [
+        "a quoted cookie header's open quote over a JSON cookie key",
+        (lineBreak) =>
+          `"Cookie: '${lineBreak}{"cookie": "theme=\\"dark\\"; sid=${SECRET}", "host": "h"}`,
+      ],
+      [
+        "a quoted cookie header's open quote over a cookie header behind a key's value",
+        (lineBreak) => `"Cookie: "${lineBreak}{"output": "password=:'Cookie:\\n${SECRET}"}`,
+      ],
+    ];
+    const CASES = NOTES.flatMap(([name, note]) =>
+      [
+        ["U+2028", "\u2028"],
+        ["U+2029", "\u2029"],
+      ].map(([label, lineBreak]): [string, string, (lineBreak: string) => string] => [
+        `${name} over ${label}`,
+        lineBreak,
+        note,
+      ])
+    );
+
+    it.each(CASES)("hides the secret in %s", (_name, lineBreak, note) => {
+      expect(runsShown(redactSecretLike(note(lineBreak)), SECRET)).toEqual([]);
+    });
+
+    it.each(CASES)(
+      "redacts %s as the same note with a raw line break",
+      (_name, lineBreak, note) => {
+        expect(redactSecretLike(note(lineBreak))).toBe(
+          redactSecretLike(note("\n")).replace("\n", lineBreak)
+        );
+      }
+    );
   });
 
   // A placeholder of dots is no value to redact, but main's key read takes it, so the guard
