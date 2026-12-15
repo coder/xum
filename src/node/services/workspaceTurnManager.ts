@@ -4445,6 +4445,8 @@ export class WorkspaceTurnManager {
     ) {
       const recovered = await this.recoverTerminalWorkspaceTurnFromHistory(record);
       if (recovered != null) {
+        // Before the record, as in settleWorkspaceTurn: a reader that sees it completed sees its patch.
+        await this.startOwnerPatchGeneration(recovered);
         await this.taskHandleStore.upsertWorkspaceTurn(recovered);
         await this.cleanupDisposableWorkspaceTurn(recovered);
         const active = this.activeWorkspaceTurnHandleByWorkspaceId.get(record.workspaceId);

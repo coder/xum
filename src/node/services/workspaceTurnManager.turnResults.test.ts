@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 
+import { createMuxMessage } from "@/common/types/message";
 import { Ok, type Result } from "@/common/types/result";
 import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import {
@@ -14,6 +15,7 @@ import {
   makeWorkspaceTurnCreateMock,
   saveLocalParentWorkspace,
   stubStableIds,
+  workspaceTurnMuxMetadata,
   workspaceTurnStreamEndEvent,
 } from "@/node/services/taskService.testHarness";
 import {
@@ -86,6 +88,54 @@ describe("WorkspaceTurnManager turn results", () => {
       ).toBe(scenario === "failed" ? "error" : "completed");
       expect(patchStart).not.toHaveBeenCalled();
     }
+  });
+
+  // A turn a restart settled interrupted, whose final message history still holds, completes when
+  // it is next read. It hands back its target's patch as a turn that completed live does, and a
+  // disposable target is removed only after that patch started.
+  test("a turn a read recovers as completed after a restart starts its target's patch", async () => {
+    const { config, parentId, taskService, taskHost, historyService, workspaceMocks } =
+      await startWorkspaceTurnForTest(rootDir, { disposable: true });
+    const muxMetadata = workspaceTurnMuxMetadata(parentId);
+    const appended = await historyService.appendToHistory(
+      "childworkspace",
+      createMuxMessage("msg_done", "assistant", "Done", {
+        model: "anthropic:claude-opus-4-6",
+        agentId: "exec",
+        finishReason: "stop",
+        muxMetadata,
+      })
+    );
+    expect(appended.success).toBe(true);
+    const store = new TaskHandleStore(config);
+    const running = await store.getWorkspaceTurn(parentId, "wst_handle");
+    if (running == null) throw new Error("the turn must exist");
+    await store.upsertWorkspaceTurn({
+      ...running,
+      status: "interrupted",
+      error: "Workspace turn interrupted after restart",
+      deferredMessageIds: ["msg_done"],
+    });
+    const order: string[] = [];
+    const patchStart = spyOn(
+      taskHost,
+      "maybeStartPatchGenerationForReportedTask"
+    ).mockImplementation(() => {
+      order.push("patch");
+      return Promise.resolve();
+    });
+    workspaceMocks.remove.mockImplementation(() => {
+      order.push("remove");
+      return Promise.resolve(Ok(undefined));
+    });
+
+    const recovered = await taskService.getWorkspaceTurnSnapshot(parentId, "wst_handle");
+
+    expect(recovered?.status).toBe("completed");
+    expect(patchStart.mock.calls).toEqual([
+      ["childworkspace", { refreshForContinuation: true, ownerWorkspaceId: parentId }],
+    ]);
+    expect(order).toEqual(["patch", "remove"]);
   });
 
   test("a disposable target is removed only after its pending patch settles", async () => {
