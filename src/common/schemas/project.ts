@@ -9,6 +9,7 @@ import {
   AGENT_MESSAGE_DISPATCH_MODE_DESCRIPTION,
   AgentMessageDispatchModeSchema,
   BestOfGroupSchema,
+  CREATOR_WORKSPACE_ID_DESCRIPTION,
   MESSAGING_TAG_DESCRIPTION,
   ProjectRefSchema,
   UNRELATED_WORKSPACE_CONSENT_DESCRIPTION,
@@ -178,6 +179,9 @@ export const WorkspaceConfigSchema = z.object({
   parentWorkspaceId: z.string().optional().meta({
     description:
       "If set, this workspace is a child workspace spawned from the parent workspaceId (enables nesting in UI and backend orchestration).",
+  }),
+  creatorWorkspaceId: z.string().optional().meta({
+    description: CREATOR_WORKSPACE_ID_DESCRIPTION,
   }),
   sideChatParentWorkspaceId: z.string().optional().meta({
     description:

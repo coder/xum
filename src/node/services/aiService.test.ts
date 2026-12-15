@@ -2340,9 +2340,19 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
   // creator's workspace ID and the send that reaches it: in the tool's flat name, or as the
   // `xum tool` command a bash-only agent runs. Roots and side chats have no creator, an agent
   // that cannot call task_send_message is not told to, and task_send_message refuses a
-  // workflow-owned task (it reports through the workflow journal) and a best-of candidate.
+  // workflow-owned task (it reports through the workflow journal) and a best-of candidate. The
+  // line names the stored creator, so a sub-agent whose creator no longer exists (config load
+  // names none) is not told to message it.
   it.each([
     { kind: "flat sub-agent", parent: true, bashOnly: false, denied: false, creator: true },
+    {
+      kind: "sub-agent whose creator no longer exists",
+      parent: true,
+      creatorGone: true,
+      bashOnly: false,
+      denied: false,
+      creator: false,
+    },
     { kind: "bash-only sub-agent", parent: true, bashOnly: true, denied: false, creator: true },
     {
       kind: "sub-agent without task_send_message",
@@ -2388,6 +2398,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     using xumHome = new DisposableTempDir("ai-service-creator-line");
     const metadata = createLocalWorkspaceMetadata("creator-line-child", xumHome.path, {
       ...(row.parent ? { parentWorkspaceId: "creator-ws" } : {}),
+      ...(row.parent && row.creatorGone !== true ? { creatorWorkspaceId: "creator-ws" } : {}),
       ...(row.sideChat === true ? { sideChatParentWorkspaceId: "creator-ws" } : {}),
       ...(row.workflow === true ? { workflowTask: { runId: "run-1", stepId: "step-1" } } : {}),
       ...(row.bestOf === true ? { bestOf: { groupId: "group-1", index: 0, total: 2 } } : {}),

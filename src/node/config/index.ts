@@ -136,6 +136,7 @@ import { stripTrailingSlashes } from "@/node/utils/pathUtils";
 import { isProviderAutoRouteEligible } from "@/node/utils/providerRequirements";
 import { getContainerName as getDockerContainerName } from "@/node/runtime/DockerRuntime";
 import { deriveProjectHierarchy } from "@/common/utils/subProjects";
+import { backfillCreatorWorkspaceIds } from "./creatorWorkspaceIds";
 import { deriveSharedTaskCheckouts } from "./sharedTaskCheckouts";
 import { loadOrCreateInstallationId } from "./installationIdentity";
 import {
@@ -1020,6 +1021,16 @@ function normalizeBirthStamp(
   return rest;
 }
 
+/**
+ * Load-time repairs of task-tree links: shared checkouts follow their owner's path, and legacy rows
+ * name their creator. Returns whether any row changed, so load persists the repair.
+ */
+function deriveTaskTreeLinks(projects: Map<string, ProjectConfig>): boolean {
+  const checkoutsChanged = deriveSharedTaskCheckouts(projects);
+  const creatorsChanged = backfillCreatorWorkspaceIds(projects);
+  return checkoutsChanged || creatorsChanged;
+}
+
 const HAND_EDITABLE_STRING_PROJECT_FIELDS = [
   "customInstructions",
   "codeWorkspaceSyncPath",
@@ -1879,6 +1890,7 @@ type ConfigTreeField = {
  */
 export const CONFIG_TREE_FIELDS = [
   "parentWorkspaceId",
+  "creatorWorkspaceId",
   "agentType",
   "agentId",
   "workflowTask",
@@ -3154,7 +3166,7 @@ export class Config {
       configModified = true;
     }
 
-    if (deriveSharedTaskCheckouts(projectsMap)) {
+    if (deriveTaskTreeLinks(projectsMap)) {
       configModified = true;
     }
 
@@ -5170,6 +5182,7 @@ export class Config {
                     }
                   : undefined),
               parentWorkspaceId: workspace.parentWorkspaceId,
+              creatorWorkspaceId: workspace.creatorWorkspaceId,
               agentType: workspace.agentType,
               agentId: workspace.agentId,
               tags: workspace.tags,
@@ -5482,6 +5495,7 @@ export class Config {
                     }
                   : undefined),
               parentWorkspaceId: workspace.parentWorkspaceId,
+              creatorWorkspaceId: workspace.creatorWorkspaceId,
               agentType: workspace.agentType,
               agentId: workspace.agentId,
               tags: workspace.tags,
@@ -5567,6 +5581,7 @@ export class Config {
                   }
                 : undefined),
             parentWorkspaceId: workspace.parentWorkspaceId,
+            creatorWorkspaceId: workspace.creatorWorkspaceId,
             agentType: workspace.agentType,
             agentId: workspace.agentId,
             tags: workspace.tags,
@@ -5832,6 +5847,9 @@ export class Config {
           ...workspaceEntry,
           taskAttemptId: existing.taskAttemptId,
           taskAttemptUnproven: existing.taskAttemptUnproven,
+          // Written once at creation (CREATOR_WORKSPACE_ID_DESCRIPTION): kept from the row, so a
+          // metadata round trip can neither drop the link nor name another creator.
+          creatorWorkspaceId: existing.creatorWorkspaceId,
           // Server-owned, not part of WorkspaceMetadata (see TaskLaunchStart in taskService).
           taskPromptSendId: existing.taskPromptSendId,
           taskAttemptRetiredBy: existing.taskAttemptRetiredBy,

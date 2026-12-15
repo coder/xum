@@ -1225,9 +1225,12 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
     isSelected,
     hasError,
   });
+  // Layout: the row nests under its creator. Actions: only a sub-agent lacks Archive, the quick
+  // archive and the heartbeat, so a created workspace nested under its creator keeps them.
   const isSubAgentRow = rowRenderMeta?.rowKind === "subagent";
-  // Flat mode passes a project identity for root rows; those render the avatar layout. Sub-agent
-  // rows keep their nested connector layout.
+  const isSubAgent = metadata.parentWorkspaceId != null;
+  // Flat mode passes a project identity for root rows; those render the avatar layout. Nested
+  // rows keep their connector layout.
   const avatarName = isSubAgentRow ? undefined : props.projectBadgeName;
   const isAvatarRow = avatarName != null;
   const showsVisibleStatusDot = isStatusDotVisible(visualState, false, isSubAgentRow);
@@ -1258,17 +1261,18 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
     canToggleCompletedChildren && isCompletedChildrenExpanded && !showsVisibleStatusDot;
   // Keep one-click archive in the empty "seen" slot for regular workspaces, but leave
   // sub-agents on the existing status-dot lifecycle because parent cleanup owns them.
-  // Avatar rows have no empty slot for it; archive stays in the menu and its keybind.
+  // Avatar rows and nested rows (whose connector dot fills the slot) have no empty slot for it;
+  // archive stays in the menu and its keybind.
   const shouldShowQuickArchiveButton =
     !isAvatarRow &&
     !isDisabled &&
     !isEditing &&
-    !isSubAgentRow &&
+    !isSubAgent &&
     !showCompletedChildrenIndicator &&
     !showsVisibleStatusDot;
   const shouldShowHeartbeatFallback =
     metadata.heartbeat?.enabled === true &&
-    !isSubAgentRow &&
+    !isSubAgent &&
     !showCompletedChildrenIndicator &&
     visualState === "seen" &&
     !isDisabled;

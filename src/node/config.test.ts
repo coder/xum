@@ -7341,6 +7341,7 @@ describe("Config", () => {
         // Every field required, so a field added to the set needs a value here too.
         const rowValues: Required<Pick<Workspace, TreeField>> = {
           parentWorkspaceId: "row-parent",
+          creatorWorkspaceId: "row-creator",
           agentType: "row-agent-type",
           agentId: "row-agent",
           workflowTask: { runId: "row-run", stepId: "row-step" },
@@ -7362,6 +7363,7 @@ describe("Config", () => {
         };
         const fileValues: Required<Pick<Workspace, TreeField>> = {
           parentWorkspaceId: "file-parent",
+          creatorWorkspaceId: "file-creator",
           agentType: "file-agent-type",
           agentId: "file-agent",
           workflowTask: { runId: "file-run", stepId: "file-step" },

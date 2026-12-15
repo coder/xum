@@ -6344,6 +6344,7 @@ export class WorkspaceService
                   handleId: delegatedCreation.handleId,
                   ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
                 },
+                creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
               }
             : // #5569: born without delegation, so no workspace turn can ever target it.
               { bornWithoutDelegation: true as const }),
@@ -6840,6 +6841,8 @@ export class WorkspaceService
                     handleId: delegatedCreation.handleId,
                     ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
                   },
+                  // The creator link outlives the mark, which goes once the handle persists.
+                  creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
                 }
               : // #5569: the same birth fact as createScratch's stamp.
                 { bornWithoutDelegation: true as const }),
