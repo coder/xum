@@ -114,9 +114,14 @@ interface RowHistory {
   creator: number;
   parent: number;
   recency: number;
-  /** False for a workspace that never ran: it has no ledger. */
-  ran: boolean;
+  /**
+   * Whether the workspace ran: "idle" for one that never did (no ledger), "unreadable" for one
+   * whose history cannot be read, so its usage is unknown.
+   */
+  session: Session;
 }
+const SESSIONS = ["ran", "idle", "unreadable"] as const;
+type Session = (typeof SESSIONS)[number];
 interface History {
   rows: RowHistory[];
   /** Row indexes to remove in this order; a repeat, an index past the rows or a refused one is skipped. */
@@ -128,10 +133,24 @@ const rowArb: fc.Arbitrary<RowHistory> = fc.record({
   creator: fc.nat({ max: MAX_ROWS }),
   parent: fc.nat({ max: MAX_ROWS }),
   recency: fc.nat({ max: 40 }),
-  ran: fc.boolean(),
+  session: fc.constantFrom(...SESSIONS),
 });
 const historyArb: fc.Arbitrary<History> = fc.record({
   rows: fc.array(rowArb, { minLength: 1, maxLength: MAX_ROWS }),
+  removals: fc.array(fc.nat({ max: MAX_ROWS - 1 }), { maxLength: MAX_ROWS }),
+});
+/** Removal reads the removed workspace's ledger, so its histories leave out unreadable ones. */
+const removalHistoryArb: fc.Arbitrary<History> = fc.record({
+  rows: fc.array(
+    fc.record({
+      kind: fc.constantFrom(...ROW_KINDS),
+      creator: fc.nat({ max: MAX_ROWS }),
+      parent: fc.nat({ max: MAX_ROWS }),
+      recency: fc.nat({ max: 40 }),
+      session: fc.constantFrom("ran" as const, "idle" as const),
+    }),
+    { minLength: 1, maxLength: MAX_ROWS }
+  ),
   removals: fc.array(fc.nat({ max: MAX_ROWS - 1 }), { maxLength: MAX_ROWS }),
 });
 
@@ -149,9 +168,11 @@ interface PlanRow {
   recency: number;
   /**
    * This row's own usage: input tokens, distinct powers of two, so every sum names its rows; 0 for
-   * a row that never ran.
+   * a row that never ran or whose history cannot be read.
    */
   tokens: number;
+  /** Its chat history cannot be read (mode 000), as after a damaged or foreign-owned file. */
+  unreadable: boolean;
 }
 interface Plan {
   rows: PlanRow[];
@@ -193,7 +214,8 @@ function resolve(history: History): Plan {
       id: idOf(index),
       ...linksOf(row, history.rows.length),
       recency: row.recency,
-      tokens: row.ran ? 2 ** index : 0,
+      tokens: row.session === "ran" ? 2 ** index : 0,
+      unreadable: row.session === "unreadable",
     })
   );
   const living = new Set(rows.map((row) => row.id));
@@ -279,7 +301,9 @@ type Projection = Record<string, SubtreeUsage>;
  * The open-usage projection of `root`: per direct child, the count and the sum of the ledgers of
  * its subtree's workspaces that hold usage, leaving out one whose usage is already in its
  * creator's ledger (`rolledUp`, between a removal's rollup and its config write). A workspace with
- * an empty ledger adds nothing, as the Costs tab counts only workspaces that spent.
+ * an empty ledger adds nothing, as the Costs tab counts only workspaces that spent, and so does one
+ * whose history cannot be read: one unreadable workspace never hides its siblings' spend
+ * (sessionUsageService.ts readProjectionView).
  */
 function projectionOf(
   tree: ReadonlyMap<string, string>,
@@ -421,13 +445,15 @@ async function settleConfig(config: Config): Promise<void> {
 /** A temporary root whose config.json holds the plan's rows, each with its own usage recorded. */
 async function openRoot(plan: Plan): Promise<Root> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "oracle-creator-tree-"));
-  const workspaces = plan.rows.map(({ recency: _recency, tokens: _tokens, ...row }) => ({
-    ...row,
-    name: row.id,
-    path: path.join(dir, "src", row.id),
-    createdAt: CREATED_AT,
-    runtimeConfig: { type: "local" },
-  }));
+  const workspaces = plan.rows.map(
+    ({ recency: _recency, tokens: _tokens, unreadable: _u, ...row }) => ({
+      ...row,
+      name: row.id,
+      path: path.join(dir, "src", row.id),
+      createdAt: CREATED_AT,
+      runtimeConfig: { type: "local" },
+    })
+  );
   await fs.writeFile(
     path.join(dir, "config.json"),
     JSON.stringify({ projects: [["/oracle/project", { trusted: true, workspaces }]] })
@@ -443,6 +469,11 @@ async function openRoot(plan: Plan): Promise<Root> {
       cacheCreate: { tokens: 0 },
       reasoning: { tokens: 0 },
     });
+  }
+  for (const row of plan.rows.filter((planned) => planned.unreadable)) {
+    const sessionDir = path.join(config.sessionsDir, row.id);
+    await fs.mkdir(sessionDir, { recursive: true });
+    await fs.writeFile(path.join(sessionDir, "chat.jsonl"), "", { mode: 0o000 });
   }
   return { dir, config, usage };
 }
@@ -702,6 +733,7 @@ const STATES = {
   cycleSplit: "a cycle that a hidden sub-agent breaks in two",
   idleCreator: "a workspace that never ran above one that did",
   idleCreated: "a workspace that never ran below a creator",
+  unreadableCreated: "a workspace whose history cannot be read below a creator",
   deep: "three creator hops",
 } as const;
 const REMOVAL_STATES = {
@@ -785,6 +817,7 @@ function readerStates(plan: Plan): string[] {
         plan.rows.some((other) => other.tokens > 0 && isBelow(tree, row.id, other.id))
     ),
     [STATES.idleCreated]: plan.rows.some((row) => row.tokens === 0 && tree.has(row.id)),
+    [STATES.unreadableCreated]: plan.rows.some((row) => row.unreadable && tree.has(row.id)),
   };
   return Object.keys(holds).filter((state) => holds[state]);
 }
@@ -834,12 +867,17 @@ function removalStates(plan: Plan): string[] {
 // Constructed histories and calibrations
 
 const GONE = MAX_ROWS;
-const row = (kind: RowKind, creator = GONE, parent = GONE, ran = true): RowHistory => ({
+const row = (
+  kind: RowKind,
+  creator = GONE,
+  parent = GONE,
+  session: Session = "ran"
+): RowHistory => ({
   kind,
   creator,
   parent,
   recency: 0,
-  ran,
+  session,
 });
 /** The rows first, then the generated ones, which cannot change the rows' own links. */
 const withRows = (base: History, rows: RowHistory[]): History => ({
@@ -919,10 +957,17 @@ const READER_CONSTRUCTED = [
     enters: [STATES.created, STATES.idleCreator, STATES.idleCreated],
     build: (base: History): History =>
       withRows(base, [
-        row("user", GONE, GONE, false),
+        row("user", GONE, GONE, "idle"),
         row("created", 0),
-        row("created", 1, GONE, false),
+        row("created", 1, GONE, "idle"),
       ]),
+  },
+  {
+    // Row 1's history cannot be read: the projection leaves it out and still counts row 2.
+    name: "a workspace whose history cannot be read beside one that ran",
+    enters: [STATES.created, STATES.unreadableCreated],
+    build: (base: History): History =>
+      withRows(base, [row("user"), row("created", 0, GONE, "unreadable"), row("created", 0)]),
   },
   {
     name: "three creator hops",
@@ -1119,10 +1164,10 @@ oracleProperty({
       "For every removal order, each workspace's usage reaches its nearest living creator exactly once: removing a workspace moves its ledger (its own usage and every removal it received) into its creator in the tree, its nearest creator still there, or nowhere when it has none, and every row that named it then nests under that creator, which removal reports as moved; between the rollup and the config write, every projection counts the removed workspace's usage once, through that creator.",
     authority: `${DECISION}. ${TREE_RULES}. Removal folds usage into the creator once per child (sessionUsageService.ts rollUpUsageIntoParent's rolledUpFrom ledger); removal refuses a workspace with sub-agents (workspaceService.ts DESCENDANT_WORKSPACE_REMOVE_ERROR).`,
     limits:
-      "Removals that the sub-agent rule refuses are skipped, not driven. The steps run in removal's order without WorkspaceService.remove; timing rollup is not observed. One project key, no repeated id.",
+      "Removals that the sub-agent rule refuses are skipped, not driven. The steps run in removal's order without WorkspaceService.remove; timing rollup is not observed. One project key, no repeated id, and no workspace whose history cannot be read (removal reads the removed ledger).",
   },
   histories: {
-    arbitrary: historyArb,
+    arbitrary: removalHistoryArb,
     runs: 30,
     fixedSeeds: [1],
     bases: 2,
@@ -1219,7 +1264,7 @@ const listedHistoryArb: fc.Arbitrary<History> = fc.record({
       creator: fc.nat({ max: MAX_ROWS }),
       parent: fc.nat({ max: MAX_ROWS }),
       recency: fc.nat({ max: 40 }),
-      ran: fc.constant(true),
+      session: fc.constant("ran" as const),
     }),
     { minLength: 1, maxLength: MAX_ROWS }
   ),
@@ -1227,6 +1272,7 @@ const listedHistoryArb: fc.Arbitrary<History> = fc.record({
 });
 const LOAD_ONLY_STATES: readonly string[] = [
   STATES.malformed,
+  STATES.unreadableCreated,
   STATES.idleCreator,
   STATES.idleCreated,
 ];
