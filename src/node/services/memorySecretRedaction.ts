@@ -304,12 +304,19 @@ const QUOTE_GLUE = String.raw`(?:[^${UNQUOTED_VALUE_END}]*[^${UNQUOTED_VALUE_END
 // word that the quoted text goes on (`password=_"<value>"` assigns `_<value>`).
 const MARKUP_END = String.raw`(?:[\s,;&}\])]|\\[nrt]|$)`;
 const NOT_ONLY_MARKUP = String.raw`(?![*_~\x60>|.-]+${MARKUP_END})`;
+// The body of an escaped quoted run: it stops at a quote, at a backslash run before a quote, a
+// backslash or the letter of an escaped line break, and at `stops`. Each run in it is taken whole (a
+// run of other characters ends only before one of those, as its lookahead asks), so the body reads
+// one way and a scan of it stays linear, and a run of text is one step: read a character at a time,
+// an escaped note with a long line behind `token=abc\"` took about 9 times as long as on main.
+const escapedRunBody = (stops: string): string =>
+  String.raw`(?:[^"\\${stops}]+(?![^"\\${stops}])|\\{1,${ESCAPE_RUN_MAX}}(?![\\"nr]))*`;
 // An unquoted value is a shell word: quoted runs glued to it on its line are part of it
 // (`ab"<value>"`, `_'<value>'`), and so are escaped ones in JSON-escaped text (`_\"<value>\"`,
 // what JSON.stringify writes of `_"<value>"`), which end at an escaped line break as a raw run ends
-// at a raw one. Each piece starts with a quote or a run of backslashes, and a run inside an escaped
-// one is taken whole, so the scan stays linear.
-const ESCAPED_GLUED_RUN = String.raw`\\{1,${ESCAPE_RUN_MAX}}"(?:[^"\\\r\n]|\\{1,${ESCAPE_RUN_MAX}}(?![\\"nr]))*\\{1,${ESCAPE_RUN_MAX}}"`;
+// at a raw one. Each piece starts with a quote or a run of backslashes, and an escaped run's body
+// reads one way (see escapedRunBody), so the scan stays linear.
+const ESCAPED_GLUED_RUN = String.raw`\\{1,${ESCAPE_RUN_MAX}}"${escapedRunBody(String.raw`\r\n`)}\\{1,${ESCAPE_RUN_MAX}}"`;
 const UNQUOTED_VALUE = String.raw`[^${UNQUOTED_VALUE_END}]+(?:(?:"[^"\r\n]*"|'[^'\r\n]*'|${ESCAPED_GLUED_RUN})[^${UNQUOTED_VALUE_END}]*)*`;
 const KEY_VALUE_START = String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}`;
 const SECRET_KEY_VALUE_PATTERN = new RegExp(
@@ -459,8 +466,8 @@ const MAIN_READS = [MAIN_KEY_VALUE_PATTERN, MAIN_BEARER_PATTERN];
 // Read on, an item that its line left open closed at the next line's first escaped quote, which
 // opens an item there: the list read that item as text, and a `]` in it ended the list before the
 // line's value (`\"Cookie: [\"` over `Set-Cookie: [\"a=]b\", \"sid=<value>\"]`). Its body
-// takes a character or a whole backslash run, as ESCAPED_GLUED_RUN's does, so it stays linear.
-const ESCAPED_LIST_ITEM = String.raw`\\{1,${ESCAPE_RUN_MAX}}"(?:[^"\\${LINE_BREAK_CHARS}]|\\{1,${ESCAPE_RUN_MAX}}(?![\\"nr]))*(?:\\{1,${ESCAPE_RUN_MAX}}")?`;
+// reads one way, as ESCAPED_GLUED_RUN's does (see escapedRunBody), so it stays linear.
+const ESCAPED_LIST_ITEM = String.raw`\\{1,${ESCAPE_RUN_MAX}}"${escapedRunBody(LINE_BREAK_CHARS)}(?:\\{1,${ESCAPE_RUN_MAX}}")?`;
 const COOKIE_HEADER_PATTERN = new RegExp(
   String.raw`(?:(?<![\w-])|(?<=\\[nr]))` +
     String.raw`((?:Set-)?Cookie(?:\\{0,${ESCAPE_RUN_MAX}}["'])?[ \t]{0,${GAP_MAX}}:[ \t]{0,${GAP_MAX}})` +
