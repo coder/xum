@@ -6393,24 +6393,18 @@ export class TaskService implements AgentTaskIntegration {
     };
   }
 
-  private taskTreeRootId(workspaceId: string): string {
-    const index = this.buildAgentTaskIndex(this.config.loadConfigOrDefault());
-    let currentWorkspaceId = workspaceId;
-    const visited = new Set<string>();
-    for (let depth = 0; depth < 32; depth++) {
-      if (visited.has(currentWorkspaceId)) {
-        log.warn("Task tree lifecycle lock encountered a parent cycle", { workspaceId });
-        return workspaceId;
-      }
-      visited.add(currentWorkspaceId);
-      const parentWorkspaceId = index.parentById.get(currentWorkspaceId);
-      if (parentWorkspaceId == null) {
-        return currentWorkspaceId;
-      }
-      currentWorkspaceId = parentWorkspaceId;
-    }
-    log.warn("Task tree lifecycle lock exceeded parent traversal depth", { workspaceId });
-    return workspaceId;
+  /**
+   * The lifecycle lock's key for each workspace: its top-level creator in the creator tree
+   * (creatorTree.ts), so a sub-agent, a workspace that task(kind: "workspace") created and their
+   * creators all share one lock. Overlapping removals in a creator chain then run one at a time,
+   * so each one's rollup and move see the other's result. A creator cycle in damaged config reads
+   * as top level, so each member is its own root.
+   */
+  private taskTreeRootIds(workspaceIds: readonly string[]): string[] {
+    const tree = buildConfigCreatorTree(this.config.loadConfigOrDefault());
+    return [...new Set(workspaceIds.map((workspaceId) => creatorRootOf(tree, workspaceId)))]
+      .filter((workspaceId) => workspaceId.length > 0)
+      .sort();
   }
 
   async withTaskTreeLifecycleLock<T>(workspaceId: string, operation: () => Promise<T>): Promise<T> {
@@ -6435,15 +6429,14 @@ export class TaskService implements AgentTaskIntegration {
     for (;;) {
       const inFlight = this.inFlightFirstSendFor(workspaceIds);
       if (inFlight != null) await inFlight;
-      const rootIds = [
-        ...new Set(workspaceIds.map((workspaceId) => this.taskTreeRootId(workspaceId))),
-      ]
-        .filter((workspaceId) => workspaceId.length > 0)
-        .sort();
+      const rootIds = this.taskTreeRootIds(workspaceIds);
       const acquire = async (index: number): Promise<{ value: T } | undefined> => {
         const rootId = rootIds[index];
         if (rootId == null) {
-          return this.inFlightFirstSendFor(workspaceIds) == null
+          // A root can change while the locks were awaited: removing a top-level creator makes
+          // its workspaces roots of their own. Retry under the roots the tree has now.
+          const rootsHeld = this.taskTreeRootIds(workspaceIds).join("\0") === rootIds.join("\0");
+          return rootsHeld && this.inFlightFirstSendFor(workspaceIds) == null
             ? { value: await operation() }
             : undefined;
         }

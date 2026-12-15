@@ -8077,9 +8077,6 @@ export class WorkspaceService
       const sessionDir = path.join(this.config.sessionsDir, workspaceId);
 
       let parentWorkspaceId: string | null = null;
-      // The creator whose ledger this workspace's usage and timing fold into: a sub-agent's parent,
-      // or the workspace that task(kind: "workspace") created it from (nearest one still there).
-      let rollupCreatorId: string | undefined;
       // Memory owner resolved while the workspace was still fully registered
       // (metadata path); reused for the destructive step below.
       let verifiedSharedMemoryOwnerId: string | null = null;
@@ -8176,7 +8173,6 @@ export class WorkspaceService
           );
 
         parentWorkspaceId = metadata.parentWorkspaceId ?? null;
-        rollupCreatorId = rollupCreatorOf(configSnapshot, workspaceId);
         childTaskModelString = metadata.taskModelString;
         childTaskThinkingLevel = coerceThinkingLevel(metadata.taskThinkingLevel);
 
@@ -8550,24 +8546,34 @@ export class WorkspaceService
         // rollups keeps config + session files, and retrying removal re-runs deletion (a no-op
         // for an already-missing checkout) before rolling up, so drained spend is not lost.
         // Both producer drains above already ran, so the snapshots read here are complete.
-        if (rollupCreatorId && this.sessionTimingService) {
+        // The creator whose ledger this workspace's usage and timing fold into: a sub-agent's
+        // parent, or the workspace that task(kind: "workspace") created it from. Read again right
+        // before each rollup, never from the snapshot above: a removal of that creator in another
+        // backend (its own locks) may have moved this workspace up meanwhile.
+        const currentRollupCreator = () =>
+          rollupCreatorOf(this.config.loadConfigOrDefault(), workspaceId);
+        if (this.sessionTimingService) {
           try {
             // Flush any last timing write (e.g. from stream-abort) before reading.
             await this.sessionTimingService.waitForIdle(workspaceId);
-            await this.sessionTimingService.rollUpTimingIntoParent(rollupCreatorId, workspaceId);
+            const rollupCreatorId = currentRollupCreator();
+            if (rollupCreatorId) {
+              await this.sessionTimingService.rollUpTimingIntoParent(rollupCreatorId, workspaceId);
+            }
           } catch (error: unknown) {
             log.error("Failed to roll up child session timing into parent", {
               workspaceId,
-              rollupCreatorId,
               error: getErrorMessage(error),
             });
           }
         }
 
-        if (rollupCreatorId && this.sessionUsageService) {
+        if (this.sessionUsageService) {
+          let rollupCreatorId: string | undefined;
           try {
             const childUsage = await this.sessionUsageService.getSessionUsage(workspaceId);
-            if (childUsage && Object.keys(childUsage.byModel).length > 0) {
+            rollupCreatorId = currentRollupCreator();
+            if (rollupCreatorId && childUsage && Object.keys(childUsage.byModel).length > 0) {
               const rollup = await this.sessionUsageService.rollUpUsageIntoParent(
                 rollupCreatorId,
                 workspaceId,
@@ -8586,6 +8592,12 @@ export class WorkspaceService
                   sourceWorkspaceId: workspaceId,
                   byModelDelta: childUsage.byModel,
                   timestamp: Date.now(),
+                });
+              } else if (this.config.findWorkspace(rollupCreatorId) == null) {
+                // Refused because the creator went away after the read: this usage is lost.
+                log.warn("Removed workspace's usage was not rolled up: its creator is gone", {
+                  workspaceId,
+                  rollupCreatorId,
                 });
               }
             }
