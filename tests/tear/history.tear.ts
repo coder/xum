@@ -100,6 +100,11 @@ const BUGS = {
   "truncation-share-as-percent": [
     "a truncation removes the oldest rows up to its share and keeps the rest",
   ],
+  /**
+   * appendToHistory stores each appended row with a 400-character second part: a heavier row
+   * form, as a new field would be, that outgrows WEIGHT_RATIO.
+   */
+  "append-stores-padding": ["a truncation's rows keep WEIGHT_RATIO"],
   /** truncateAfterMessage cuts at the row before its target. */
   "edit-cuts-one-early": [
     "an edit keeps the rows before its target",
@@ -252,22 +257,24 @@ const TRUNCATION_SHARE = 0.5;
  * The weight ratio truncationBounds assumes. Under the pinned approximate tokenizer the rows this
  * test writes weigh 26 to 52 tokens, and the widest ratio within one history is 49 / 26 ≈ 1.885:
  * old data's `missing` r1 (no sequence) beside a boundary with a two-digit id and sequence.
- * The check measures every truncation's rows: when they break this ratio (a heavier row form, a
- * longer id), it judges only what holds at any ratio, and the run's exit line counts the case.
+ * The check asserts it at every truncation it judges ("a truncation's rows keep WEIGHT_RATIO").
+ * A heavier row form or a longer id that breaks it fails that check, and replays from its token:
+ * the signal to widen WEIGHT_RATIO on purpose, since the bounds no longer hold.
  */
 const WEIGHT_RATIO = 2;
 
 /**
- * The truncations the check judged, and those it judged without truncationBounds because their
- * rows broke WEIGHT_RATIO. The test's process reports them as it exits; tear shows the line with
- * --host-stderr, which scripts/test-tear.sh passes.
+ * The truncations the check judged, the ones whose rows broke the weight assumption by each
+ * cause, the widest ratio and the lightest row. The test's process reports them as it exits;
+ * tear shows the line with --host-stderr, which scripts/test-tear.sh passes.
  */
-const judgedTruncations = { bounded: 0, unbounded: 0, widestRatio: 0 };
+const judgedTruncations = { judged: 0, overRatio: 0, tooLight: 0, widestRatio: 0, lightest: 0 };
 process.on("exit", () => {
-  const { bounded, unbounded, widestRatio } = judgedTruncations;
+  const { judged, overRatio, tooLight, widestRatio, lightest } = judgedTruncations;
   process.stderr.write(
-    `history-flow: ${bounded + unbounded} truncations judged, ${unbounded} of them with rows ` +
-      `more than ${WEIGHT_RATIO} times apart (no share bounds); widest ratio ${widestRatio.toFixed(3)}\n`
+    `history-flow: ${judged} truncations judged; ${overRatio} with a weight ratio over ` +
+      `${WEIGHT_RATIO}, ${tooLight} with a row under 2 tokens; widest ratio ` +
+      `${widestRatio.toFixed(3)}, lightest row ${lightest} tokens\n`
   );
 });
 
@@ -293,22 +300,27 @@ function truncationBounds(n: number, share: number, ratio: number) {
 }
 
 /**
- * The counts the check allows a truncation of these rows: truncationBounds when the rows keep
- * its assumption, else any count, but at least one row once the share's tokens reach one, which
- * holds at any ratio. A broken assumption never fails correct code; judgedTruncations counts it.
+ * truncationBounds for these rows, once the check has asserted its assumption: every row weighs
+ * at least 2 tokens and at most WEIGHT_RATIO times another. The tokens come from the weight code
+ * the truncation itself uses, so a change there that breaks the assumption fails this check
+ * instead of turning the bounds off.
  */
-function judgedBounds(n: number, tokens: readonly number[]) {
+function weightBounds(n: number, tokens: readonly number[]) {
   const lightest = Math.min(...tokens);
-  const ratio = Math.max(...tokens) / lightest;
-  const measured = tokens.length === n && lightest > 0;
-  if (measured) judgedTruncations.widestRatio = Math.max(judgedTruncations.widestRatio, ratio);
-  if (measured && lightest >= 2 && ratio <= WEIGHT_RATIO) {
-    judgedTruncations.bounded += 1;
-    return truncationBounds(n, TRUNCATION_SHARE, WEIGHT_RATIO);
-  }
-  judgedTruncations.unbounded += 1;
-  const total = tokens.reduce((sum, each) => sum + each, 0);
-  return { min: TRUNCATION_SHARE * total >= 1 ? 1 : 0, max: n };
+  const ratio = lightest > 0 ? Math.max(...tokens) / lightest : Infinity;
+  const seen = judgedTruncations;
+  seen.lightest = seen.judged === 0 ? lightest : Math.min(seen.lightest, lightest);
+  seen.judged += 1;
+  seen.widestRatio = Math.max(seen.widestRatio, ratio);
+  if (ratio > WEIGHT_RATIO) seen.overRatio += 1;
+  if (lightest < 2) seen.tooLight += 1;
+  assert(
+    tokens.length === n && lightest >= 2 && ratio <= WEIGHT_RATIO,
+    "a truncation's rows keep WEIGHT_RATIO",
+    `rows of ${tokens.join(", ")} tokens: lightest ${lightest}, ratio ${ratio.toFixed(3)}; ` +
+      `the bounds assume at least 2 and at most ${WEIGHT_RATIO}`
+  );
+  return truncationBounds(n, TRUNCATION_SHARE, WEIGHT_RATIO);
 }
 
 /**
@@ -379,6 +391,8 @@ class PlantedHistoryService extends HistoryService {
   }
 
   override async appendToHistory(workspaceId: string, message: MuxMessage): Promise<Result<void>> {
+    if (this.bug === "append-stores-padding")
+      message.parts = [...message.parts, { type: "text", text: "x".repeat(400) }];
     const stamped =
       this.bug === "append-stamps-a-copy"
         ? { ...message, metadata: { ...message.metadata } }
@@ -931,7 +945,7 @@ export default test<Act, State, { history: typeof historyHost }>({
         if (!cut.ok || cut.before.length === 0) continue;
         const kept = cut.before.filter((id) => byId.has(id));
         const taken = cut.before.length - kept.length;
-        const { min, max } = judgedBounds(cut.before.length, cut.tokens);
+        const { min, max } = weightBounds(cut.before.length, cut.tokens);
         assert(
           kept.every((id, at) => id === cut.before[taken + at]) && taken >= min && taken <= max,
           "a truncation removes the oldest rows up to its share and keeps the rest",
