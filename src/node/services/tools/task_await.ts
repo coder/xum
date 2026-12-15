@@ -34,6 +34,8 @@ import {
 } from "./toolUtils";
 import { getErrorMessage } from "@/common/utils/errors";
 import {
+  WORKSPACE_TURN_DEFAULT_ERROR,
+  WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN,
   isActiveWorkspaceTurnTaskStatus,
   isWorkspaceTurnTaskId,
   type WorkspaceTurnTaskHandleRecord,
@@ -55,7 +57,6 @@ const DEFAULT_TASK_AWAIT_TIMEOUT_MS = 600_000;
 const WORKFLOW_AWAIT_POLL_INTERVAL_MS = 250;
 // Shared fallback used when a workspace-turn record errored without a specific message,
 // so every error-status await result path reports identical text.
-const WORKSPACE_TURN_DEFAULT_ERROR = "Workspace turn failed";
 // Root's wording: a target on the caller's checkout commits straight into it.
 const SHARED_CHECKOUT_TURN_NOTE =
   "Commits made in this turn are already in your checkout; there is no patch to apply.";
@@ -774,8 +775,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             status: "completed" as const,
             taskId,
             ...workspaceTurnIdentityFields(record.workspaceId),
-            reportMarkdown:
-              record.reportMarkdown ?? "Workspace turn completed without final text output.",
+            reportMarkdown: record.reportMarkdown ?? WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN,
             title: record.title,
             messageId: record.messageId,
             finalMessageRef: record.finalMessageRef,

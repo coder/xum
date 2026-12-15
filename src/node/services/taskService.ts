@@ -59,7 +59,10 @@ import {
   type WorkspaceTurnHost,
 } from "@/node/services/taskWorkspaceSeam";
 export type { TaskKind } from "@/node/services/taskWorkspaceSeam";
-export { ForegroundWaitBackgroundedError } from "@/node/services/taskWaiters";
+export {
+  AgentReportWaitTimeoutError,
+  ForegroundWaitBackgroundedError,
+} from "@/node/services/taskWaiters";
 import {
   ACTIVE_AGENT_TASK_STATUSES,
   buildAgentTaskIndex,
@@ -119,6 +122,7 @@ import { TaskStopLatch } from "@/node/services/taskStopLatch";
 import { StreamEndLedger } from "@/node/services/streamEndLedger";
 import { PeerSendParking } from "@/node/services/peerSendParking";
 import {
+  AgentReportWaitTimeoutError,
   TaskWaiters,
   type PendingTaskStartWaiter,
   type PendingTaskWaiter,
@@ -398,6 +402,10 @@ import { isPlainObject } from "@/common/utils/isPlainObject";
 import { bashOnlySpawnRefusal } from "@/node/services/toolMode";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import {
+  createWorkflowStepTurnHost,
+  type WorkflowStepTurnHost,
+} from "@/node/services/workflows/WorkflowStepTurns";
+import {
   collectReferencedTaskIdsFromTaskToolOutput,
   type CompletedTaskReportReceipt,
   receiptMatchesReport,
@@ -437,13 +445,6 @@ import {
   getTaskCompletionInstruction,
   resolveTaskOutputSchema,
 } from "@/node/services/taskStructuredOutput";
-
-export class AgentReportWaitTimeoutError extends Error {
-  constructor() {
-    super("Timed out waiting for agent_report");
-    this.name = "AgentReportWaitTimeoutError";
-  }
-}
 
 /**
  * Whether a task's agent_report input is its structured output: it has a schema in the subset. A
@@ -6031,6 +6032,17 @@ export class TaskService implements AgentTaskIntegration {
 
   setWorkspaceTurnManager(manager: WorkspaceTurnManager): void {
     this.workspaceTurnManager = manager;
+  }
+
+  /** The turns this backend's workflow steps can run on (WorkflowTaskServiceAdapter). */
+  workflowStepTurnHost(): WorkflowStepTurnHost | undefined {
+    if (this.workspaceTurnManager == null) return undefined;
+    return createWorkflowStepTurnHost({
+      turns: this.workspaceTurnManager,
+      config: this.config,
+      stepsRunOnTurns: () =>
+        this.workspaceService.isExperimentEnabled(EXPERIMENT_IDS.WORKFLOW_STEPS_ON_WORKSPACE_TURNS),
+    });
   }
 
   private getWorkspaceTurnManager(): WorkspaceTurnManager {

@@ -12,6 +12,14 @@ export class ForegroundWaitBackgroundedError extends Error {
   }
 }
 
+/** A report wait's bound ran out. The workflow runner reads its name as a step's soft timeout. */
+export class AgentReportWaitTimeoutError extends Error {
+  constructor() {
+    super("Timed out waiting for agent_report");
+    this.name = "AgentReportWaitTimeoutError";
+  }
+}
+
 /** The report a pending waiter resolves with. */
 export interface PendingTaskWaiterReport {
   reportMarkdown: string;

@@ -1,0 +1,354 @@
+import { createHash } from "node:crypto";
+import * as path from "node:path";
+
+import type { TaskAttemptOutcome, TaskAttemptSettlement } from "@/common/types/tasks";
+import type { ParsedThinkingInput } from "@/common/types/thinking";
+import { getErrorMessage } from "@/common/utils/errors";
+import type { Config } from "@/node/config";
+import { log } from "@/node/services/log";
+import { readSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
+import {
+  ACTIVE_WORKSPACE_TURN_TASK_STATUS_LIST,
+  WORKSPACE_TURN_DEFAULT_ERROR,
+  WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN,
+  WORKSPACE_TURN_TASK_ID_PREFIX,
+  WORKSPACE_TURN_WAIT_TIMEOUT_ERROR,
+  type WorkspaceTurnTaskHandleRecord,
+} from "@/node/services/taskHandleStore";
+import { findWorkspaceEntry } from "@/node/services/taskUtils";
+import { AgentReportWaitTimeoutError } from "@/node/services/taskWaiters";
+import {
+  WORKSPACE_TURN_HANDLE_EXISTS_ERROR,
+  type WorkspaceTurnCreateArgs,
+  type WorkspaceTurnManager,
+  type WorkspaceTurnWaitResult,
+} from "@/node/services/workspaceTurnManager";
+import type { WorkflowAgentResult, WorkflowAgentWaitOptions } from "./WorkflowRunner";
+
+/** What a workflow step's handle path drives in the turn manager. */
+export type WorkflowStepTurnManager = Pick<
+  WorkspaceTurnManager,
+  | "createWorkspaceTurnWhenSlotFree"
+  | "waitForWorkspaceTurn"
+  | "getWorkspaceTurnSnapshot"
+  | "interruptWorkspaceTurn"
+  | "tombstoneWorkspaceTurn"
+  | "listWorkspaceTurnTasks"
+  | "resolveWorkspaceTurnPatchKey"
+>;
+
+/**
+ * The turns a workflow step can run on: a workspace-turn handle (wst_) of the run's parent instead
+ * of a sub-agent. TODO(PR 7): every step runs on one, and the experiment goes.
+ */
+export interface WorkflowStepTurnHost {
+  turns: WorkflowStepTurnManager;
+  /**
+   * Whether a new attempt runs on a turn (experiment workflow-steps-on-workspace-turns). A resumed
+   * or replaced attempt follows its journaled task ID instead, so a flip never moves a started step.
+   */
+  stepsRunOnTurns(): boolean;
+  /** The structured output the owner's report store keeps for a turn whose target owed one. */
+  readTurnStructuredOutput(ownerWorkspaceId: string, handleId: string): Promise<unknown>;
+  /** The workflow run whose step a turn's target runs (its row's workflowTask). */
+  targetWorkflowRunId(targetWorkspaceId: string): string | undefined;
+}
+
+export function createWorkflowStepTurnHost(deps: {
+  turns: WorkflowStepTurnManager;
+  config: Pick<Config, "loadConfigOrDefault" | "sessionsDir">;
+  stepsRunOnTurns: () => boolean;
+}): WorkflowStepTurnHost {
+  return {
+    turns: deps.turns,
+    stepsRunOnTurns: deps.stepsRunOnTurns,
+    readTurnStructuredOutput: async (ownerWorkspaceId, handleId) => {
+      const sessionDir = path.join(deps.config.sessionsDir, ownerWorkspaceId);
+      return (await readSubagentReportArtifact(sessionDir, handleId))?.structuredOutput;
+    },
+    targetWorkflowRunId: (targetWorkspaceId) =>
+      findWorkspaceEntry(deps.config.loadConfigOrDefault(), targetWorkspaceId)?.workspace
+        .workflowTask?.runId,
+  };
+}
+
+/**
+ * The handle ID of the turn that replaces turn `priorHandleId`. It is fixed by the prior ID, and
+ * the turn manager takes a caller-chosen ID once, so two runners that retire one attempt create
+ * one replacement: the ID is the replacement's single-use claim.
+ */
+export function replacementHandleId(priorHandleId: string): string {
+  const digest = createHash("sha256").update(priorHandleId).digest("hex").slice(0, 20);
+  return `${WORKSPACE_TURN_TASK_ID_PREFIX}r${digest}`;
+}
+
+/** One step attempt's turn (the fields of WorkflowTaskServiceAdapter's create args it reads). */
+export interface WorkflowStepTurnArgs {
+  agentId: string;
+  prompt: string;
+  title: string;
+  workflowTask: NonNullable<WorkspaceTurnCreateArgs["workflowTask"]>;
+  modelString?: string;
+  thinkingLevel?: ParsedThinkingInput;
+  isolation?: "fork" | "none";
+  onRefusal?: "fail" | "fallback";
+}
+
+interface CreatedStepTurn {
+  taskId: string;
+  status: "queued" | "starting" | "running";
+}
+
+/**
+ * The handle path of one workflow run's steps (WorkflowTaskServiceAdapter). Each attempt is a turn
+ * of the run's parent in a new disposable workspace, and its record answers the runner's attempt
+ * reads as a sub-agent's row and report do.
+ */
+export class WorkflowStepTurns {
+  constructor(
+    private readonly host: WorkflowStepTurnHost,
+    private readonly ownerWorkspaceId: string,
+    private readonly workflowRunId: string
+  ) {}
+
+  newAttemptsRunOnTurns(): boolean {
+    return this.host.stepsRunOnTurns();
+  }
+
+  /**
+   * Starts one attempt's turn, waiting for a parallel slot as a sub-agent queues for one.
+   * `onReserved` journals the handle before the turn can run. A replacement of turn
+   * `retiredTaskId` takes its replacement ID. That ID taken (a record, or a creation in flight)
+   * means another runner retired the same attempt and made the same replacement, so it is
+   * returned rather than refused; a tombstoned one is refused.
+   */
+  async create(
+    args: WorkflowStepTurnArgs,
+    options: {
+      retiredTaskId?: string;
+      onReserved: (handleId: string) => Promise<void> | void;
+      abortSignal?: AbortSignal;
+    }
+  ): Promise<CreatedStepTurn> {
+    const handleId =
+      options.retiredTaskId != null ? replacementHandleId(options.retiredTaskId) : undefined;
+    const created = await this.host.turns.createWorkspaceTurnWhenSlotFree({
+      ownerWorkspaceId: this.ownerWorkspaceId,
+      prompt: args.prompt,
+      title: args.title,
+      agentId: args.agentId,
+      modelString: args.modelString,
+      thinkingLevel: args.thinkingLevel,
+      workflowTask: args.workflowTask,
+      onRefusal: args.onRefusal,
+      // "fork" and omitted both give the turn's new workspace its own checkout.
+      ...(args.isolation === "none" ? { isolation: "none" as const } : {}),
+      workspace: { mode: "new", disposable: true },
+      ...(handleId != null ? { handleId } : {}),
+      onHandleReserved: options.onReserved,
+      ...(options.abortSignal != null ? { abortSignal: options.abortSignal } : {}),
+    });
+    if (created.success) return { taskId: created.data.taskId, status: created.data.status };
+    if (handleId != null && created.error === WORKSPACE_TURN_HANDLE_EXISTS_ERROR) {
+      return { taskId: handleId, status: "running" };
+    }
+    throw new Error(`Workflow agent reservation failed: ${created.error}`);
+  }
+
+  /** The attempt's outcome, read from its record as readAttemptOutcome reads a sub-agent's. */
+  async readOutcome(handleId: string): Promise<TaskAttemptOutcome<WorkflowAgentResult>> {
+    const record = await this.readTurn(handleId);
+    if (record == null) {
+      return {
+        kind: "indeterminate",
+        reason: `workspace turn ${handleId} has no record`,
+        code: "no-record",
+      };
+    }
+    switch (record.status) {
+      case "completed":
+        return { kind: "reported", report: await this.resultOf(record) };
+      case "interrupted":
+        return { kind: "terminal-no-report", attemptId: record.handleId };
+      case "error":
+        return {
+          kind: "terminal-no-report",
+          attemptId: record.handleId,
+          failure: { errorMessage: record.error ?? WORKSPACE_TURN_DEFAULT_ERROR },
+        };
+      default:
+        return { kind: "live", executionId: record.handleId };
+    }
+  }
+
+  /** A bounded wait for the turn to settle, then its outcome; the bound running out is `timeout`. */
+  async waitForSettlement(
+    handleId: string,
+    options: { abortSignal?: AbortSignal; timeoutMs: number }
+  ): Promise<TaskAttemptSettlement<WorkflowAgentResult>> {
+    try {
+      await this.host.turns.waitForWorkspaceTurn(handleId, {
+        ...this.waitScope(),
+        timeoutMs: options.timeoutMs,
+        // A settlement wait only observes; a queued user message must not background it.
+        backgroundOnMessageQueued: false,
+        ...(options.abortSignal != null ? { abortSignal: options.abortSignal } : {}),
+      });
+    } catch (error: unknown) {
+      if (isTurnWaitTimeout(error)) return { kind: "timeout" };
+      if (options.abortSignal?.aborted === true) throw error;
+      // Any other rejection is a turn that ended (interrupted, failed or gone): its record says how.
+    }
+    return await this.readOutcome(handleId);
+  }
+
+  /**
+   * Waits for the attempt's result as waitForAgentReport waits for a sub-agent's: its bound running
+   * out is the runner's soft timeout, and an interrupted or vanished turn rejects with the runner's
+   * restart sentinels, so the step is replaced as a sub-agent's would be.
+   */
+  async waitForResult(
+    handleId: string,
+    waitOptions?: WorkflowAgentWaitOptions
+  ): Promise<WorkflowAgentResult> {
+    // A step's turn runs once created: its target is new, and its slot was claimed first.
+    await waitOptions?.onExecutionStarted?.();
+    let report: WorkspaceTurnWaitResult;
+    try {
+      report = await this.host.turns.waitForWorkspaceTurn(handleId, {
+        ...this.waitScope(),
+        ...turnWaitBounds(waitOptions),
+      });
+    } catch (error: unknown) {
+      throw await this.waitFailure(handleId, error, waitOptions?.abortSignal);
+    }
+    return await this.resultOf({ ...report, handleId });
+  }
+
+  /** Retires an ended turn: its replacement ID is the claim's nonce (see replacementHandleId). */
+  async claimRetired(
+    handleId: string,
+    attemptId: string
+  ): Promise<{ success: true; nonce: string } | { success: false; error: string }> {
+    const status = (await this.readTurn(handleId))?.status;
+    if (status !== "interrupted" && status !== "error") {
+      return { success: false, error: `workspace turn ${handleId} has not ended` };
+    }
+    if (attemptId !== handleId) {
+      return { success: false, error: `attempt ${attemptId} is not workspace turn ${handleId}` };
+    }
+    return { success: true, nonce: replacementHandleId(handleId) };
+  }
+
+  async tombstone(
+    handleId: string
+  ): Promise<{ success: true } | { success: false; error: string }> {
+    const tombstoned = await this.host.turns.tombstoneWorkspaceTurn(
+      this.ownerWorkspaceId,
+      handleId
+    );
+    return tombstoned.success ? { success: true } : { success: false, error: tombstoned.error };
+  }
+
+  /**
+   * A soft timeout's finalization request. A turn takes no finalization prompt (PR 7), so a live
+   * one runs out its grace period and is then interrupted.
+   */
+  async requestFinalReport(handleId: string): Promise<"already_reported" | "not_active"> {
+    const status = (await this.readTurn(handleId))?.status;
+    return status === "completed" ? "already_reported" : "not_active";
+  }
+
+  /** A hard timeout interrupts the turn. */
+  async failForHardTimeout(handleId: string): Promise<void> {
+    await this.interrupt(handleId);
+  }
+
+  /** Interrupts the owner's active turns that run a step of this run. */
+  async interruptRun(): Promise<void> {
+    const active = await this.host.turns.listWorkspaceTurnTasks(this.ownerWorkspaceId, {
+      statuses: ACTIVE_WORKSPACE_TURN_TASK_STATUS_LIST,
+    });
+    for (const record of active) {
+      if (this.host.targetWorkflowRunId(record.workspaceId) === this.workflowRunId) {
+        await this.interrupt(record.handleId);
+      }
+    }
+  }
+
+  /** The key the owner's patch store keeps a step's patch under: a turn's is its target's. */
+  async resolvePatchKey(taskId: string): Promise<string> {
+    return await this.host.turns.resolveWorkspaceTurnPatchKey(this.ownerWorkspaceId, taskId);
+  }
+
+  private async interrupt(handleId: string): Promise<void> {
+    const interrupted = await this.host.turns.interruptWorkspaceTurn(
+      this.ownerWorkspaceId,
+      handleId
+    );
+    if (!interrupted.success) {
+      log.warn("[workflow-step-turns] Could not interrupt a step's workspace turn", {
+        handleId,
+        error: interrupted.error,
+      });
+    }
+  }
+
+  private async readTurn(handleId: string): Promise<WorkspaceTurnTaskHandleRecord | null> {
+    return await this.host.turns.getWorkspaceTurnSnapshot(this.ownerWorkspaceId, handleId);
+  }
+
+  /** The owner waits, as a run's parent waits for its sub-agents. */
+  private waitScope(): { requestingWorkspaceId: string; ownerWorkspaceId: string } {
+    return {
+      requestingWorkspaceId: this.ownerWorkspaceId,
+      ownerWorkspaceId: this.ownerWorkspaceId,
+    };
+  }
+
+  private async resultOf(turn: {
+    handleId: string;
+    reportMarkdown?: string;
+    title?: string;
+  }): Promise<WorkflowAgentResult> {
+    const structuredOutput = await this.host.readTurnStructuredOutput(
+      this.ownerWorkspaceId,
+      turn.handleId
+    );
+    return {
+      taskId: turn.handleId,
+      reportMarkdown: turn.reportMarkdown ?? WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN,
+      ...(turn.title != null ? { title: turn.title } : {}),
+      ...(structuredOutput !== undefined ? { structuredOutput } : {}),
+    };
+  }
+
+  /** The error a step's wait rejects with, in the names WorkflowRunner reads (see waitForResult). */
+  private async waitFailure(
+    handleId: string,
+    error: unknown,
+    abortSignal: AbortSignal | undefined
+  ): Promise<unknown> {
+    if (isTurnWaitTimeout(error)) return new AgentReportWaitTimeoutError();
+    if (abortSignal?.aborted === true) return error;
+    const record = await this.readTurn(handleId);
+    if (record == null) return new Error("Task not found");
+    return record.status === "interrupted" ? new Error("Task interrupted") : error;
+  }
+}
+
+function turnWaitBounds(waitOptions: WorkflowAgentWaitOptions | undefined): {
+  timeoutMs?: number;
+  abortSignal?: AbortSignal;
+  backgroundOnMessageQueued: boolean;
+} {
+  return {
+    backgroundOnMessageQueued: waitOptions?.backgroundOnMessageQueued ?? true,
+    ...(waitOptions?.timeoutMs != null ? { timeoutMs: waitOptions.timeoutMs } : {}),
+    ...(waitOptions?.abortSignal != null ? { abortSignal: waitOptions.abortSignal } : {}),
+  };
+}
+
+function isTurnWaitTimeout(error: unknown): boolean {
+  return getErrorMessage(error) === WORKSPACE_TURN_WAIT_TIMEOUT_ERROR;
+}

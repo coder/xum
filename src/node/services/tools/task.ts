@@ -5,6 +5,7 @@ import { tool, type Tool } from "ai";
 import type { z } from "zod";
 
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
+import { WORKSPACE_TURN_WAIT_TIMEOUT_ERROR } from "@/node/services/taskHandleStore";
 import {
   TaskToolResultSchema,
   TOOL_DEFINITIONS,
@@ -1101,7 +1102,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
             );
           }
           const errorMessage = getErrorMessage(error);
-          if (errorMessage === "Timed out waiting for workspace turn") {
+          if (errorMessage === WORKSPACE_TURN_WAIT_TIMEOUT_ERROR) {
             // The foreground wait exceeded its budget but the workspace turn keeps running. Make it
             // non-blocking so the owner's stream-end does not re-force a task_await; Xum wakes the
             // owner with the terminal output instead.

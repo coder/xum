@@ -2,6 +2,7 @@ import type { TaskAttemptOutcome, TaskAttemptSettlement } from "@/common/types/t
 import type { ParsedThinkingInput } from "@/common/types/thinking";
 import assert from "@/common/utils/assert";
 import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
+import { isWorkspaceTurnTaskId } from "@/node/services/taskHandleStore";
 import type { TaskCreateResult, TaskRetiresClaim } from "@/node/services/taskService";
 import type {
   WorkflowAgentResult,
@@ -17,8 +18,20 @@ import {
   type TaskGitPatchApplyConfig,
   type TaskGitPatchEngine,
 } from "@/node/services/taskGitPatchEngine";
+import { WorkflowStepTurns, type WorkflowStepTurnHost } from "./WorkflowStepTurns";
 
 export const DEFAULT_WORKFLOW_AGENT_ID = "exec";
+
+interface CreatedAgentTask {
+  taskId: string;
+  status: "queued" | "starting" | "running";
+}
+
+interface AgentTaskLifecycle {
+  onTaskCreated?: (index: number, taskId: string) => Promise<void> | void;
+  abortSignal?: AbortSignal;
+  retires?: ReadonlyArray<TaskRetiresClaim | undefined>;
+}
 
 // Shared shape for agent task creation so the single-step `create` and the
 // batched `createMany` stay in lockstep; adding a field (e.g. onRefusal) in one
@@ -121,6 +134,11 @@ interface WorkflowTaskServiceLike {
   ): Promise<string[]>;
   withGitPatchArtifactOperationLock?<T>(taskId: string, operation: () => Promise<T>): Promise<T>;
   markWorkflowRunEnded?(workflowRunId: string): Promise<void>;
+  /**
+   * The turns a step can run on instead of a sub-agent (WorkflowStepTurns). Without it every step
+   * is a sub-agent, and a journaled turn (wst_) cannot be read or awaited.
+   */
+  workflowStepTurnHost?(): WorkflowStepTurnHost | undefined;
 }
 
 export interface WorkflowTaskServiceAdapterOptions {
@@ -174,6 +192,7 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
   private readonly patchApplyMutex = new AsyncMutex();
   private readonly modelString?: string;
   private readonly thinkingLevel?: ParsedThinkingInput;
+  private readonly stepTurns?: WorkflowStepTurns;
   // Present only when the TaskService can answer authoritatively. The runner treats an absent
   // capability as unavailable authority (indeterminate), so these must never be stubbed.
   readonly readSettledAgentResult?: (
@@ -216,65 +235,104 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
     this.getProjectTrusted = options.getProjectTrusted;
     this.modelString = options.modelString;
     this.thinkingLevel = options.thinkingLevel;
+    this.stepTurns = stepTurnsFor(options);
+    // Each capability is bound only when the TaskService has its authority (see above). A wst_
+    // task ID is a step on a turn, which the handle path answers instead.
     const taskService = options.taskService;
     if (taskService.readAttemptOutcome != null) {
-      this.readSettledAgentResult = async (taskId) => {
-        assert(taskId.length > 0, "WorkflowTaskServiceAdapter.readSettledAgentResult: taskId");
-        assert(taskService.readAttemptOutcome != null, "readAttemptOutcome capability vanished");
-        // Read on behalf of the workflow parent: reports stay addressable after the child's
-        // config entry is cleaned up, which is exactly when a resume needs them.
-        const outcome = await taskService.readAttemptOutcome(taskId, {
-          requestingWorkspaceId: this.parentWorkspaceId,
-        });
-        return this.mapAttemptOutcome(taskId, outcome);
-      };
+      this.readSettledAgentResult = (taskId) => this.readOutcome(taskId);
     }
     if (taskService.claimRetiredAttempt != null) {
-      this.claimRetiredAttempt = async (taskId, attemptId, claimant) => {
-        assert(taskId.length > 0, "WorkflowTaskServiceAdapter.claimRetiredAttempt: taskId");
-        assert(taskService.claimRetiredAttempt != null, "claimRetiredAttempt capability vanished");
-        const claimed = await taskService.claimRetiredAttempt(taskId, attemptId, {
-          runId: this.workflowRunId,
-          stepId: claimant.stepId,
-          inputHash: claimant.inputHash,
-        });
-        return claimed.success ? { success: true, nonce: claimed.data.nonce } : claimed;
-      };
+      this.claimRetiredAttempt = (taskId, attemptId, claimant) =>
+        this.claimRetired(taskId, attemptId, claimant);
     }
     if (taskService.tombstoneUnpublishedReservation != null) {
-      this.tombstoneUnpublishedTask = async (taskId) => {
-        assert(taskId.length > 0, "WorkflowTaskServiceAdapter.tombstoneUnpublishedTask: taskId");
-        assert(
-          taskService.tombstoneUnpublishedReservation != null,
-          "tombstoneUnpublishedReservation capability vanished"
-        );
-        // The run's children are always reserved under this parent, so its row carries the
-        // tombstone their publishing commit checks.
-        const tombstoned = await taskService.tombstoneUnpublishedReservation(
-          this.parentWorkspaceId,
-          taskId
-        );
-        return tombstoned.success ? { success: true } : tombstoned;
-      };
+      this.tombstoneUnpublishedTask = (taskId) => this.tombstoneUnpublished(taskId);
     }
     if (taskService.waitForAttemptSettlement != null) {
-      this.waitForAttemptSettlement = async (taskId, waitOptions) => {
-        assert(taskId.length > 0, "WorkflowTaskServiceAdapter.waitForAttemptSettlement: taskId");
-        assert(waitOptions.timeoutMs > 0, "waitForAttemptSettlement requires a positive bound");
-        assert(
-          taskService.waitForAttemptSettlement != null,
-          "waitForAttemptSettlement capability vanished"
-        );
-        const settlement = await taskService.waitForAttemptSettlement(taskId, {
-          ...(waitOptions.abortSignal != null ? { abortSignal: waitOptions.abortSignal } : {}),
-          timeoutMs: waitOptions.timeoutMs,
-          requestingWorkspaceId: this.parentWorkspaceId,
-        });
-        return settlement.kind === "timeout"
-          ? settlement
-          : this.mapAttemptOutcome(taskId, settlement);
-      };
+      this.waitForAttemptSettlement = (taskId, waitOptions) =>
+        this.waitForSettlement(taskId, waitOptions);
     }
+  }
+
+  private async readOutcome(taskId: string): Promise<TaskAttemptOutcome<WorkflowAgentResult>> {
+    assert(taskId.length > 0, "WorkflowTaskServiceAdapter.readSettledAgentResult: taskId");
+    assert(this.taskService.readAttemptOutcome != null, "readAttemptOutcome capability vanished");
+    if (isWorkspaceTurnTaskId(taskId)) return await this.requireStepTurns().readOutcome(taskId);
+    // Read on behalf of the workflow parent: reports stay addressable after the child's
+    // config entry is cleaned up, which is exactly when a resume needs them.
+    const outcome = await this.taskService.readAttemptOutcome(taskId, {
+      requestingWorkspaceId: this.parentWorkspaceId,
+    });
+    return this.mapAttemptOutcome(taskId, outcome);
+  }
+
+  private async claimRetired(
+    taskId: string,
+    attemptId: string,
+    claimant: { stepId: string; inputHash: string }
+  ): Promise<{ success: true; nonce: string } | { success: false; error: string }> {
+    assert(taskId.length > 0, "WorkflowTaskServiceAdapter.claimRetiredAttempt: taskId");
+    assert(this.taskService.claimRetiredAttempt != null, "claimRetiredAttempt capability vanished");
+    if (isWorkspaceTurnTaskId(taskId)) {
+      return await this.requireStepTurns().claimRetired(taskId, attemptId);
+    }
+    const claimed = await this.taskService.claimRetiredAttempt(taskId, attemptId, {
+      runId: this.workflowRunId,
+      stepId: claimant.stepId,
+      inputHash: claimant.inputHash,
+    });
+    return claimed.success ? { success: true, nonce: claimed.data.nonce } : claimed;
+  }
+
+  private async tombstoneUnpublished(
+    taskId: string
+  ): Promise<{ success: true } | { success: false; error: string }> {
+    assert(taskId.length > 0, "WorkflowTaskServiceAdapter.tombstoneUnpublishedTask: taskId");
+    assert(
+      this.taskService.tombstoneUnpublishedReservation != null,
+      "tombstoneUnpublishedReservation capability vanished"
+    );
+    if (isWorkspaceTurnTaskId(taskId)) return await this.requireStepTurns().tombstone(taskId);
+    // The run's children are always reserved under this parent, so its row carries the
+    // tombstone their publishing commit checks.
+    const tombstoned = await this.taskService.tombstoneUnpublishedReservation(
+      this.parentWorkspaceId,
+      taskId
+    );
+    return tombstoned.success ? { success: true } : tombstoned;
+  }
+
+  private async waitForSettlement(
+    taskId: string,
+    waitOptions: { abortSignal?: AbortSignal; timeoutMs: number }
+  ): Promise<TaskAttemptSettlement<WorkflowAgentResult>> {
+    assert(taskId.length > 0, "WorkflowTaskServiceAdapter.waitForAttemptSettlement: taskId");
+    assert(waitOptions.timeoutMs > 0, "waitForAttemptSettlement requires a positive bound");
+    assert(
+      this.taskService.waitForAttemptSettlement != null,
+      "waitForAttemptSettlement capability vanished"
+    );
+    if (isWorkspaceTurnTaskId(taskId)) {
+      return await this.requireStepTurns().waitForSettlement(taskId, waitOptions);
+    }
+    const settlement = await this.taskService.waitForAttemptSettlement(taskId, {
+      ...(waitOptions.abortSignal != null ? { abortSignal: waitOptions.abortSignal } : {}),
+      timeoutMs: waitOptions.timeoutMs,
+      requestingWorkspaceId: this.parentWorkspaceId,
+    });
+    return settlement.kind === "timeout" ? settlement : this.mapAttemptOutcome(taskId, settlement);
+  }
+
+  /**
+   * The handle path for a journaled turn (wst_). Every production task service has one; a turn
+   * journaled under one that lacks it cannot be read, which the runner treats as indeterminate.
+   */
+  private requireStepTurns(): WorkflowStepTurns {
+    if (this.stepTurns == null) {
+      throw new Error("WorkflowTaskServiceAdapter: this task service cannot run steps on turns");
+    }
+    return this.stepTurns;
   }
 
   private mapAttemptOutcome(
@@ -304,9 +362,11 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
     }
 
     await using _lock = await this.patchApplyMutex.acquire();
+    // A turn's result shows its handle ID; the patch store keeps its patch under its target.
+    const patchKey = await this.resolvePatchKey(spec.sourceTaskId);
     const apply = async (): Promise<TaskApplyGitPatchResult> => {
       const baseArgs: TaskApplyGitPatchArgs = {
-        task_id: spec.sourceTaskId,
+        task_id: patchKey,
         ...(spec.projectPath != null ? { project_path: spec.projectPath } : {}),
         ...(spec.expectedHeadSha != null ? { expected_head_sha: spec.expectedHeadSha } : {}),
         three_way: spec.threeWay,
@@ -323,20 +383,28 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
         { ...baseArgs, dry_run: true },
         engineOptions
       );
-      if (!dryRun.success) return dryRun;
-      return await this.patchEngine.applyPatch(
+      if (!dryRun.success) return { ...dryRun, taskId: spec.sourceTaskId };
+      const applied = await this.patchEngine.applyPatch(
         engineConfig,
         { ...baseArgs, dry_run: false },
         engineOptions
       );
+      return { ...applied, taskId: spec.sourceTaskId };
     };
 
     return this.taskService.withGitPatchArtifactOperationLock == null
       ? await apply()
-      : await this.taskService.withGitPatchArtifactOperationLock(spec.sourceTaskId, apply);
+      : await this.taskService.withGitPatchArtifactOperationLock(patchKey, apply);
+  }
+
+  /** The key the patch store keeps a step's patch under: a turn's is its target's. */
+  private async resolvePatchKey(taskId: string): Promise<string> {
+    return this.stepTurns == null ? taskId : await this.stepTurns.resolvePatchKey(taskId);
   }
 
   async interruptRun(options?: { onChildrenSettled?: () => Promise<void> }): Promise<void> {
+    // Turns first: onChildrenSettled runs once the sub-agents' stops released, after both.
+    await this.stepTurns?.interruptRun();
     await this.taskService.terminateAllDescendantAgentTasks?.(this.parentWorkspaceId, {
       workflowRunId: this.workflowRunId,
       ...(options?.onChildrenSettled != null ? { onStopsReleased: options.onChildrenSettled } : {}),
@@ -356,37 +424,77 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
     }
   ): Promise<Array<{ taskId: string; status: "queued" | "starting" | "running" }>> {
     assert(specs.length > 0, "WorkflowTaskServiceAdapter.createAgentTasks: specs are required");
+    const onTurns = this.attemptsRunOnTurns(specs, lifecycle?.retires);
+    return onTurns.includes(true)
+      ? await this.createAcrossPaths(specs, onTurns, lifecycle)
+      : await this.createSubagentTasks(specs, lifecycle);
+  }
+
+  /**
+   * Which attempts run on a turn. A replacement keeps the path of the attempt it retires (a wst_
+   * task ID is a turn). A new attempt follows the experiment, read here and never on resume: a
+   * resumed attempt is awaited by its journaled task ID.
+   */
+  private attemptsRunOnTurns(
+    specs: WorkflowAgentSpec[],
+    retires: ReadonlyArray<TaskRetiresClaim | undefined> | undefined
+  ): boolean[] {
+    const newAttemptsOnTurns = this.stepTurns?.newAttemptsRunOnTurns() === true;
+    return specs.map((_spec, index) => {
+      const retired = retires?.[index];
+      return retired != null ? isWorkspaceTurnTaskId(retired.taskId) : newAttemptsOnTurns;
+    });
+  }
+
+  /** A batch some of whose attempts run on turns: the sub-agents in one createMany, then the turns. */
+  private async createAcrossPaths(
+    specs: WorkflowAgentSpec[],
+    onTurns: boolean[],
+    lifecycle: AgentTaskLifecycle = {}
+  ): Promise<CreatedAgentTask[]> {
+    const created: CreatedAgentTask[] = [];
+    const subagentIndexes = onTurns.flatMap((onTurn, index) => (onTurn ? [] : [index]));
+    const subagents =
+      subagentIndexes.length > 0
+        ? await this.createSubagentTasks(
+            subagentIndexes.map((index) => specs[index]),
+            lifecycleForSubset(lifecycle, subagentIndexes)
+          )
+        : [];
+    for (const [position, task] of subagents.entries()) created[subagentIndexes[position]] = task;
+    for (const [index, spec] of specs.entries()) {
+      if (onTurns[index]) created[index] = await this.createStepTurn(spec, index, lifecycle);
+    }
+    return created;
+  }
+
+  private async createStepTurn(
+    spec: WorkflowAgentSpec,
+    index: number,
+    lifecycle: AgentTaskLifecycle
+  ): Promise<CreatedAgentTask> {
+    return await this.requireStepTurns().create(this.buildCreateArgs(spec), {
+      retiredTaskId: lifecycle.retires?.[index]?.taskId,
+      onReserved: (handleId) => lifecycle.onTaskCreated?.(index, handleId),
+      abortSignal: lifecycle.abortSignal,
+    });
+  }
+
+  private async createSubagentTasks(
+    specs: WorkflowAgentSpec[],
+    lifecycle: AgentTaskLifecycle | undefined
+  ): Promise<CreatedAgentTask[]> {
     const replaces = lifecycle?.retires?.some((claim) => claim != null) === true;
     if (this.taskService.createMany == null) {
       // A replacement is published only by createMany's single-use commit: the one-by-one create()
       // fallback cannot consume a claim, so it must never publish one.
       assert(!replaces, "WorkflowTaskServiceAdapter: a replacement requires createMany");
-      const created: Array<{ taskId: string; status: "queued" | "starting" | "running" }> = [];
-      for (const [index, spec] of specs.entries()) {
-        // Single-task creation has no cancellable admission; the signal can only stop the
-        // next reservation from starting.
-        throwIfReservationCanceled(lifecycle?.abortSignal, spec.id);
-        const createResult = await this.taskService.create(this.buildCreateArgs(spec));
-        if (!createResult.success) {
-          throw new Error(`Workflow agent reservation failed: ${createResult.error}`);
-        }
-        assert(createResult.data.taskId.length > 0, "createAgentTasks: taskId is required");
-        await lifecycle?.onTaskCreated?.(index, createResult.data.taskId);
-        created.push({ taskId: createResult.data.taskId, status: createResult.data.status });
-      }
-      return created;
+      return await this.createSubagentsOneByOne(specs, lifecycle);
     }
 
     const createResult = await this.taskService.createMany(
       specs.map((spec) => this.buildCreateArgs(spec)),
-      {
-        onTaskReserved: async (index, result) => {
-          assert(result.taskId.length > 0, "createAgentTasks: taskId is required");
-          await lifecycle?.onTaskCreated?.(index, result.taskId);
-        },
-        ...(lifecycle?.abortSignal != null ? { abortSignal: lifecycle.abortSignal } : {}),
-        ...(replaces ? { retires: lifecycle?.retires } : {}),
-      }
+      createManyOptions(lifecycle, replaces)
     );
     if (!createResult.success) {
       // Never surface the TaskService's failure text verbatim as an Error message: the runner
@@ -397,11 +505,28 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
     if (createResult.data.length !== specs.length) {
       throw new Error("WorkflowTaskServiceAdapter.createAgentTasks: result length mismatch");
     }
-
-    const created: Array<{ taskId: string; status: "queued" | "starting" | "running" }> = [];
-    for (const result of createResult.data) {
+    return createResult.data.map((result) => {
       assert(result.taskId.length > 0, "createAgentTasks: taskId is required");
-      created.push({ taskId: result.taskId, status: result.status });
+      return { taskId: result.taskId, status: result.status };
+    });
+  }
+
+  private async createSubagentsOneByOne(
+    specs: WorkflowAgentSpec[],
+    lifecycle: AgentTaskLifecycle | undefined
+  ): Promise<CreatedAgentTask[]> {
+    const created: CreatedAgentTask[] = [];
+    for (const [index, spec] of specs.entries()) {
+      // Single-task creation has no cancellable admission; the signal can only stop the
+      // next reservation from starting.
+      throwIfReservationCanceled(lifecycle?.abortSignal, spec.id);
+      const createResult = await this.taskService.create(this.buildCreateArgs(spec));
+      if (!createResult.success) {
+        throw new Error(`Workflow agent reservation failed: ${createResult.error}`);
+      }
+      assert(createResult.data.taskId.length > 0, "createAgentTasks: taskId is required");
+      await lifecycle?.onTaskCreated?.(index, createResult.data.taskId);
+      created.push({ taskId: createResult.data.taskId, status: createResult.data.status });
     }
     return created;
   }
@@ -477,6 +602,8 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
       finalInstructions?: string;
     }
   ): Promise<"prompted" | "queued" | "already_reported" | "not_active"> {
+    if (isWorkspaceTurnTaskId(taskId))
+      return await this.requireStepTurns().requestFinalReport(taskId);
     assert(
       this.taskService.requestAgentFinalReportForTimeout != null,
       "WorkflowTaskServiceAdapter requires TaskService timeout finalization support"
@@ -488,6 +615,8 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
     taskId: string,
     options: { workflowRunId: string; stepId: string; inputHash: string; reason: string }
   ): Promise<void> {
+    if (isWorkspaceTurnTaskId(taskId))
+      return await this.requireStepTurns().failForHardTimeout(taskId);
     assert(
       this.taskService.failAgentTaskForHardTimeout != null,
       "WorkflowTaskServiceAdapter requires TaskService hard timeout support"
@@ -500,6 +629,9 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
     _spec: WorkflowAgentSpec,
     waitOptions?: WorkflowAgentWaitOptions
   ): Promise<WorkflowAgentResult> {
+    if (isWorkspaceTurnTaskId(taskId)) {
+      return await this.requireStepTurns().waitForResult(taskId, waitOptions);
+    }
     const report = await this.taskService.waitForAgentReport(taskId, {
       ...(waitOptions?.abortSignal != null ? { abortSignal: waitOptions.abortSignal } : {}),
       ...(waitOptions?.timeoutMs != null ? { timeoutMs: waitOptions.timeoutMs } : {}),
@@ -521,6 +653,34 @@ function toWorkflowAgentResult(taskId: string, report: WorkflowTaskReport): Work
     ...(report.title != null ? { title: report.title } : {}),
     ...(report.planFilePath !== undefined ? { planFilePath: report.planFilePath } : {}),
     ...(report.structuredOutput !== undefined ? { structuredOutput: report.structuredOutput } : {}),
+  };
+}
+
+/** createMany's options for a batch: each reservation checkpoints, and replacements claim. */
+function createManyOptions(lifecycle: AgentTaskLifecycle | undefined, replaces: boolean) {
+  return {
+    onTaskReserved: async (index: number, result: TaskCreateResult) => {
+      assert(result.taskId.length > 0, "createAgentTasks: taskId is required");
+      await lifecycle?.onTaskCreated?.(index, result.taskId);
+    },
+    ...(lifecycle?.abortSignal != null ? { abortSignal: lifecycle.abortSignal } : {}),
+    ...(replaces ? { retires: lifecycle?.retires } : {}),
+  };
+}
+
+function stepTurnsFor(options: WorkflowTaskServiceAdapterOptions): WorkflowStepTurns | undefined {
+  const host = options.taskService.workflowStepTurnHost?.();
+  return host != null
+    ? new WorkflowStepTurns(host, options.parentWorkspaceId, options.workflowRunId)
+    : undefined;
+}
+
+/** The lifecycle of the specs at `indexes` of a batch, as a batch of their own. */
+function lifecycleForSubset(lifecycle: AgentTaskLifecycle, indexes: number[]): AgentTaskLifecycle {
+  return {
+    abortSignal: lifecycle.abortSignal,
+    retires: indexes.map((index) => lifecycle.retires?.[index]),
+    onTaskCreated: (position, taskId) => lifecycle.onTaskCreated?.(indexes[position], taskId),
   };
 }
 

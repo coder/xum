@@ -153,7 +153,9 @@ import {
 import { isSSHRuntime, isWorktreeRuntime } from "@/common/types/runtime";
 import {
   TaskHandleStore,
+  WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN,
   WORKSPACE_TURN_TASK_ID_PREFIX,
+  WORKSPACE_TURN_WAIT_TIMEOUT_ERROR,
   isActiveWorkspaceTurnTaskStatus,
   isWorkspaceTurnTaskId,
   type WorkspaceTurnFinalMessageRef,
@@ -512,6 +514,11 @@ export interface WorkspaceTurnCreateArgs {
    * the turn agent_report, and its run, not the owner, hears the turn's end.
    */
   workflowTask?: NonNullable<WorkspaceConfigEntry["workflowTask"]>;
+  /**
+   * Internal-only, mode "new": the created target's refusal policy (taskOnRefusal), which a
+   * workflow step carries as its sub-agent does: "fail" fails the turn instead of switching models.
+   */
+  onRefusal?: WorkspaceConfigEntry["taskOnRefusal"];
 }
 
 /** createWorkspaceTurn's refusal of a caller-chosen handle ID that is already taken. */
@@ -2417,7 +2424,7 @@ export class WorkspaceTurnManager {
       createdWorkspace = true;
       createdTargetBranch = createResult.data.createdBranch === true;
       if (args.workspace?.disposable !== true) this.creationConsentFinalizers.add(handleId);
-      await this.stampCreatedTarget(createResult.data.metadata, args.workflowTask);
+      await this.stampCreatedTarget(createResult.data.metadata, args);
       if (requestedAgentId != null && ownerContext != null) {
         // Post-create stage: re-validate against the TARGET checkout — project-local agent
         // definitions can diverge across branches/worktrees, so owner-path resolution is not
@@ -3098,8 +3105,7 @@ export class WorkspaceTurnManager {
       taskId: record.handleId,
       workspaceId: record.workspaceId,
       updatedAt: record.updatedAt,
-      reportMarkdown:
-        record.reportMarkdown ?? "Workspace turn completed without final text output.",
+      reportMarkdown: record.reportMarkdown ?? WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN,
       title: record.title,
       messageId: record.messageId,
       finalMessageRef: record.finalMessageRef,
@@ -4074,7 +4080,7 @@ export class WorkspaceTurnManager {
       abortListener = () => waiterEntry.reject(new Error("Interrupted"));
       options.abortSignal?.addEventListener("abort", abortListener, { once: true });
       timer = setTimeout(
-        () => waiterEntry.reject(new Error("Timed out waiting for workspace turn")),
+        () => waiterEntry.reject(new Error(WORKSPACE_TURN_WAIT_TIMEOUT_ERROR)),
         timeoutMs
       );
 
@@ -5791,19 +5797,20 @@ export class WorkspaceTurnManager {
   /**
    * Writes what a created target carries from its creation, before its first prompt: the base of
    * its running patch (taskBaseCommitSha, as a sub-agent's launch records it), and the workflow
-   * step it runs (WorkspaceTurnCreateArgs.workflowTask).
+   * step it runs with that step's refusal policy (WorkspaceTurnCreateArgs.workflowTask, onRefusal).
    */
   private async stampCreatedTarget(
     target: FrontendWorkspaceMetadata,
-    workflowTask: WorkspaceTurnCreateArgs["workflowTask"]
+    step: Pick<WorkspaceTurnCreateArgs, "workflowTask" | "onRefusal">
   ): Promise<void> {
     const base = await this.readCreatedTargetBase(target);
-    if (base == null && workflowTask == null) return;
+    if (base == null && step.workflowTask == null && step.onRefusal == null) return;
     await this.taskHost.editWorkspaceEntry(
       target.id,
       (workspace) => {
         if (base != null) workspace.taskBaseCommitSha = base;
-        if (workflowTask != null) workspace.workflowTask = workflowTask;
+        if (step.workflowTask != null) workspace.workflowTask = step.workflowTask;
+        if (step.onRefusal != null) workspace.taskOnRefusal = step.onRefusal;
       },
       { allowMissing: true }
     );
@@ -5827,8 +5834,9 @@ export class WorkspaceTurnManager {
   /** The turn's handle ID: the caller's (WorkspaceTurnCreateArgs.handleId), else a fresh one. */
   private workspaceTurnHandleId(args: WorkspaceTurnCreateArgs, mode: string): string {
     assert(
-      mode === "new" || (args.handleId == null && args.workflowTask == null),
-      "createWorkspaceTurn: a caller-chosen handle ID and a workflow step need mode new"
+      mode === "new" ||
+        (args.handleId == null && args.workflowTask == null && args.onRefusal == null),
+      "createWorkspaceTurn: a caller-chosen handle ID, a workflow step and onRefusal need mode new"
     );
     return args.handleId ?? `${WORKSPACE_TURN_TASK_ID_PREFIX}${this.config.generateStableId()}`;
   }
