@@ -2123,7 +2123,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
     // (flat recency-sorted list); full-length empty buckets preserve
     // tier-index assumptions below.
     const { recent: topVisibleRows, buckets } = ageGroupingEnabled
-      ? partitionWorkspacesByAge(workspaces, workspaceRecency)
+      ? partitionWorkspacesByAge(workspaces, workspaceRecency, allRowsForTaskGroupCoalescing)
       : {
           recent: workspaces,
           buckets: AGE_THRESHOLDS_DAYS.map((): FrontendWorkspaceMetadata[] => []),
@@ -3540,7 +3540,8 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                 );
                                 const { unsectioned, bySectionId } = partitionWorkspacesBySection(
                                   visibleWorkspacesForNormalRendering,
-                                  sections
+                                  sections,
+                                  workspacesForNormalRendering
                                 );
 
                                 // Render section with its workspaces

@@ -605,6 +605,18 @@ export class TurnEventEmitter {
       replay: true,
     });
 
+    // Whatever the cursor: a client that reconnects with the discarded parts still on screen
+    // never saw them taken back, and to any other client the window names nothing.
+    for (const rewind of streamInfo.rewinds) {
+      this.turnEvents.emitTurnEvent({
+        type: "stream-rewind",
+        workspaceId,
+        messageId: streamInfo.messageId,
+        replay: true,
+        ...rewind,
+      });
+    }
+
     // Replay accumulated parts as events using shared emission logic.
     // IMPORTANT: Snapshot the parts array up-front.
     //

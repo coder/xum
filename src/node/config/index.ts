@@ -71,6 +71,7 @@ import {
   isWorktreeRuntime,
   normalizeRuntimeEnablement,
   RUNTIME_ENABLEMENT_IDS,
+  withoutCoderWorkspaceOwnership,
   type RuntimeEnablementId,
 } from "@/common/types/runtime";
 import {
@@ -136,6 +137,11 @@ import { stripTrailingSlashes } from "@/node/utils/pathUtils";
 import { isProviderAutoRouteEligible } from "@/node/utils/providerRequirements";
 import { getContainerName as getDockerContainerName } from "@/node/runtime/DockerRuntime";
 import { deriveProjectHierarchy } from "@/common/utils/subProjects";
+import { backfillCreatorWorkspaceIds, relinkCreatedWorkspaces } from "./creatorWorkspaceIds";
+import {
+  keepIsolationOfCreatedWorkspaces,
+  normalizeInheritedMessagingIsolation,
+} from "./messagingIsolation";
 import { deriveSharedTaskCheckouts } from "./sharedTaskCheckouts";
 import { loadOrCreateInstallationId } from "./installationIdentity";
 import {
@@ -1020,6 +1026,16 @@ function normalizeBirthStamp(
   return rest;
 }
 
+/**
+ * Load-time repairs of task-tree links: shared checkouts follow their owner's path, and legacy rows
+ * name their creator. Returns whether any row changed, so load persists the repair.
+ */
+function deriveTaskTreeLinks(projects: Map<string, ProjectConfig>): boolean {
+  const checkoutsChanged = deriveSharedTaskCheckouts(projects);
+  const creatorsChanged = backfillCreatorWorkspaceIds(projects);
+  return checkoutsChanged || creatorsChanged;
+}
+
 const HAND_EDITABLE_STRING_PROJECT_FIELDS = [
   "customInstructions",
   "codeWorkspaceSyncPath",
@@ -1135,7 +1151,9 @@ function normalizeProjectRuntimeSettings(projectConfig: ProjectConfig): ProjectC
 
   const workspaces = Array.isArray(record.workspaces) ? record.workspaces : [];
   next.workspaces = workspaces.map((workspace) =>
-    normalizePersistedWorkspace(normalizeBirthStamp(workspace))
+    normalizePersistedWorkspace(
+      normalizeBirthStamp(normalizeInheritedMessagingIsolation(workspace))
+    )
   );
 
   const projectKind = normalizeProjectKind(record.projectKind);
@@ -1879,9 +1897,11 @@ type ConfigTreeField = {
  */
 export const CONFIG_TREE_FIELDS = [
   "parentWorkspaceId",
+  "creatorWorkspaceId",
   "agentType",
   "agentId",
   "workflowTask",
+  "taskOutputSchema",
   "taskStatus",
   "taskPendingGuidance",
   "taskLaunchError",
@@ -3153,7 +3173,7 @@ export class Config {
       configModified = true;
     }
 
-    if (deriveSharedTaskCheckouts(projectsMap)) {
+    if (deriveTaskTreeLinks(projectsMap)) {
       configModified = true;
     }
 
@@ -4606,6 +4626,13 @@ export class Config {
       namedWorkspacePath: workspacePath,
     };
 
+    // A sub-agent sharing its parent's checkout runs on the parent's Coder workspace and never
+    // owns it. Rows older builds wrote copied the parent's ownership; healed here, every reader
+    // (the Coder lifecycle hooks, the archive guards, removal) sees the row as non-owning.
+    if (metadata.taskIsolation === "none") {
+      result.runtimeConfig = withoutCoderWorkspaceOwnership(metadata.runtimeConfig);
+    }
+
     // Check for incompatible runtime configs (from newer xum versions)
     if (isIncompatibleRuntimeConfig(metadata.runtimeConfig)) {
       result.incompatibleRuntime =
@@ -5169,10 +5196,12 @@ export class Config {
                     }
                   : undefined),
               parentWorkspaceId: workspace.parentWorkspaceId,
+              creatorWorkspaceId: workspace.creatorWorkspaceId,
               agentType: workspace.agentType,
               agentId: workspace.agentId,
               tags: workspace.tags,
               workflowTask: workspace.workflowTask,
+              taskOutputSchema: workspace.taskOutputSchema,
               bestOf: normalizeWorkspaceBestOf(workspace.bestOf),
               taskStatus: workspace.taskStatus,
               taskPendingGuidance: workspace.taskPendingGuidance,
@@ -5480,10 +5509,12 @@ export class Config {
                     }
                   : undefined),
               parentWorkspaceId: workspace.parentWorkspaceId,
+              creatorWorkspaceId: workspace.creatorWorkspaceId,
               agentType: workspace.agentType,
               agentId: workspace.agentId,
               tags: workspace.tags,
               workflowTask: workspace.workflowTask,
+              taskOutputSchema: workspace.taskOutputSchema,
               bestOf: normalizeWorkspaceBestOf(workspace.bestOf),
               taskStatus: workspace.taskStatus,
               taskPendingGuidance: workspace.taskPendingGuidance,
@@ -5564,10 +5595,12 @@ export class Config {
                   }
                 : undefined),
             parentWorkspaceId: workspace.parentWorkspaceId,
+            creatorWorkspaceId: workspace.creatorWorkspaceId,
             agentType: workspace.agentType,
             agentId: workspace.agentId,
             tags: workspace.tags,
             workflowTask: workspace.workflowTask,
+            taskOutputSchema: workspace.taskOutputSchema,
             bestOf: workspace.bestOf,
             taskStatus: workspace.taskStatus,
             taskPendingGuidance: workspace.taskPendingGuidance,
@@ -5796,6 +5829,7 @@ export class Config {
         agentId: metadata.agentId,
         tags: metadata.tags,
         workflowTask: metadata.workflowTask,
+        taskOutputSchema: metadata.taskOutputSchema,
         bestOf: normalizeWorkspaceBestOf(metadata.bestOf),
         taskStatus: metadata.taskStatus,
         taskPendingGuidance: metadata.taskPendingGuidance,
@@ -5827,6 +5861,12 @@ export class Config {
           ...workspaceEntry,
           taskAttemptId: existing.taskAttemptId,
           taskAttemptUnproven: existing.taskAttemptUnproven,
+          // Backend-owned (CREATOR_WORKSPACE_ID_DESCRIPTION): kept from the row, so a metadata
+          // round trip can neither drop the link nor name another creator.
+          creatorWorkspaceId: existing.creatorWorkspaceId,
+          // Written only by removal and unpublished: a round trip must not lift the isolation a
+          // moved workspace kept (keepIsolationOfCreatedWorkspaces).
+          inheritedMessagingIsolation: existing.inheritedMessagingIsolation,
           // Server-owned, not part of WorkspaceMetadata (see TaskLaunchStart in taskService).
           taskPromptSendId: existing.taskPromptSendId,
           taskAttemptRetiredBy: existing.taskAttemptRetiredBy,
@@ -5868,7 +5908,13 @@ export class Config {
    *   it still carries that marker (throws otherwise), so a removal whose marker another backend
    *   took over cannot deregister the workspace under it.
    */
-  async removeWorkspace(workspaceId: string, options?: { removalId?: string }): Promise<void> {
+  /**
+   * Deregister a workspace. The workspaces it created move up to its own creator in the same
+   * write (relinkCreatedWorkspaces), keeping the messaging isolation they inherited from it
+   * (keepIsolationOfCreatedWorkspaces); returns their IDs, whose nesting the caller republishes.
+   */
+  async removeWorkspace(workspaceId: string, options?: { removalId?: string }): Promise<string[]> {
+    let moved: string[] = [];
     await this.editConfig((config) => {
       if (options?.removalId != null) {
         const row = [...config.projects.values()]
@@ -5878,6 +5924,10 @@ export class Config {
           throw new Error(`Workspace ${workspaceId} is no longer held by this removal`);
         }
       }
+      keepIsolationOfCreatedWorkspaces(config, workspaceId, (id) =>
+        this.getLegacyTaskVariantGroup(id)
+      );
+      moved = relinkCreatedWorkspaces(config.projects, workspaceId);
       let workspaceFound = false;
 
       for (const [_projectPath, project] of config.projects) {
@@ -5895,6 +5945,7 @@ export class Config {
 
       return config;
     });
+    return moved;
   }
 
   /**

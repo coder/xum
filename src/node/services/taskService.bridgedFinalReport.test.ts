@@ -46,6 +46,8 @@ function bridgedOptions(): ToolExecutionOptions<unknown> {
     messages: [],
     abortSignal: new AbortController().signal,
     context: bridgedCallContext({
+      isHeld: () => false,
+      answered: () => undefined,
       bashCall: { messageId: "msg-1", toolCallId: "bash-1" },
       started: () => Promise.resolve(),
     }),

@@ -1,5 +1,10 @@
 import { describe, it, expect } from "@jest/globals";
-import { computePinnedDropOrder, computePinnedMoveOrder, locatePinnedBlock } from "./pinnedReorder";
+import {
+  computePinnedDropOrder,
+  computePinnedMoveOrder,
+  computePinnedMoveOrderForWorkspace,
+  locatePinnedBlock,
+} from "./pinnedReorder";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import type { ProjectConfig } from "@/common/types/project";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
@@ -212,6 +217,32 @@ describe("locatePinnedBlock", () => {
 
     const block = locatePinnedBlock(s1, sorted, new Map());
     expect(block).toEqual({ fullOrder: ["s1", "s2"], blockIds: ["s1", "s2"] });
+  });
+
+  it("leaves a pinned created workspace nested under its creator out of the pinned block", () => {
+    // It renders under its unpinned creator, not among the pinned roots, so no move may swap
+    // with it.
+    const p1 = createWorkspace("p1", { pinnedAt: "2026-01-01T00:00:00.000Z" });
+    const p2 = createWorkspace("p2", { pinnedAt: "2026-01-01T00:00:01.000Z" });
+    const creator = createWorkspace("creator");
+    const nested: FrontendWorkspaceMetadata = {
+      ...createWorkspace("nested", { pinnedAt: "2026-01-01T00:00:02.000Z" }),
+      creatorWorkspaceId: "creator",
+    };
+    const sorted = new Map([[PROJECT, [p1, p2, creator, nested]]]);
+    const projects = new Map([[PROJECT, projectConfig()]]);
+
+    for (const flatMode of [false, { multiProjectEnabled: true }] as const) {
+      expect(computePinnedMoveOrderForWorkspace(p2, "down", sorted, projects, flatMode)).toBeNull();
+      expect(computePinnedMoveOrderForWorkspace(p2, "up", sorted, projects, flatMode)).toEqual([
+        "p2",
+        "p1",
+        ...(flatMode === false ? ["nested"] : []),
+      ]);
+      expect(
+        computePinnedMoveOrderForWorkspace(nested, "up", sorted, projects, flatMode)
+      ).toBeNull();
+    }
   });
 });
 

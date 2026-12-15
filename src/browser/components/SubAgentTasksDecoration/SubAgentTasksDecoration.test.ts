@@ -207,6 +207,42 @@ describe("collectDescendantAgents", () => {
     ]);
   });
 
+  test("lists the workspaces a workspace created, and what those created", () => {
+    const workspaces = [
+      workspace("creator"),
+      // A task(kind: "workspace") target: a creator and no parent.
+      workspace("target", { creatorWorkspaceId: "creator" }),
+      workspace("target-sub-agent", {
+        parentWorkspaceId: "target",
+        creatorWorkspaceId: "target",
+        taskStatus: "running",
+      }),
+      workspace("unrelated", { creatorWorkspaceId: "other" }),
+    ];
+
+    const { subAgents, descendantWorkspaceIds } = collectDescendantAgents(workspaces, "creator");
+    expect(subAgents.map(({ workspace, depth }) => ({ id: workspace.id, depth }))).toEqual([
+      { id: "target", depth: 1 },
+      { id: "target-sub-agent", depth: 2 },
+    ]);
+    expect(descendantWorkspaceIds).toEqual(["target", "target-sub-agent"]);
+  });
+
+  test("a created workspace without task state presents its live turn as running", () => {
+    // Its delegated turns live in the creator's handle records, so its row carries no status.
+    const target = workspace("target", { creatorWorkspaceId: "creator" });
+    const live = { hasActiveBashMonitor: false, hasArmedExitWake: false, isLiveActive: true };
+    const running = workspace("running", { parentWorkspaceId: "creator", taskStatus: "running" });
+
+    expect(isSubAgentActive(target, live)).toBe(true);
+    expect(getSubAgentStatusPresentation(target, live)).toEqual(
+      getSubAgentStatusPresentation(running)
+    );
+    expect(getSubAgentStatusPresentation(target)).not.toEqual(
+      getSubAgentStatusPresentation(running)
+    );
+  });
+
   test("classifies actionable base and continuation statuses as active", () => {
     expect(isSubAgentActive(workspace("queued", { taskStatus: "queued" }))).toBe(true);
     expect(isSubAgentActive(workspace("finishing", { taskStatus: "awaiting_report" }))).toBe(true);

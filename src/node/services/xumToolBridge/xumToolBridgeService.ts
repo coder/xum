@@ -45,6 +45,7 @@ import {
   type StartedWork,
 } from "./bridgeCallLog";
 import { bridgedCallContext } from "./bridgedCall";
+import { BridgedHolders } from "./bridgedHolders";
 import { BRIDGED_OPEN_WORK_MAX, BridgedOpenWork, openWorkOf } from "./bridgedOpenWork";
 import {
   bridgedTool,
@@ -71,6 +72,9 @@ export type BridgeOp = (request: {
   /** Null when this process keeps no side log (tests). */
   sideLog: BridgeCallLog | null;
   openWork: BridgedOpenWork;
+  holders: BridgedHolders;
+  /** True once Xum began to stop: a call it cuts then is left open in the side log. */
+  stopping: () => boolean;
 }) => Promise<unknown>;
 
 export class BridgeRefusal extends Error {
@@ -130,7 +134,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
     const { name, tool } = requestedTool(call, input);
     return describeBridgedTool(name, tool);
   },
-  call: async ({ call, input, signal, sideLog, openWork }) => {
+  call: async ({ call, input, signal, sideLog, openWork, holders, stopping }) => {
     const { name, tool } = requestedTool(call, input);
     if (call.resultTake.closed) refuseAfterResult(name);
     const request = input as Partial<BridgedToolCallRequest>;
@@ -151,6 +155,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
     };
     const live = liveRecord(key, parsed.value, [...call.processIds][0] ?? null);
     const release = takeOpenWork(openWork, call.workspaceId, name, parsed.value);
+    const holds = holders.open();
     // The slots stay taken until the tool settles: by then what it started reported or was stopped.
     try {
       if (blocks(name, parsed.value)) {
@@ -158,6 +163,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         call.emitLive({ ...live });
       }
       const started = async (work: StartedWork) => {
+        if (work.kind === "tasks") holds.add(work.taskIds);
         live.work = work;
         await sideLog?.spawned(key, work);
         call.emitLive({ ...live });
@@ -171,6 +177,11 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         toolCallId: key.callId,
         context: bridgedCallContext({
           started,
+          delivered: async () => {
+            await sideLog?.delivered(key);
+          },
+          isHeld: (taskId) => holders.isHeld(taskId),
+          answered: holds.drop,
           bashCall: { messageId: key.messageId, toolCallId: key.parentToolCallId },
         }),
       });
@@ -188,10 +199,14 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
       );
       // A foreground-only call that ends after bash gave its result had no effect: refused, no row.
       if (taken === undefined) refuseAfterResult(name);
+      // A call Xum's own stop cut keeps no end row: the next start finds it open and tells its
+      // workspace which children lost the call that held their output (lostBridgedHolders.ts).
+      if (signal.aborted && stopping()) return answer;
       await sideLog?.end(key, { input: parsed.value, ...ended });
       call.emitLive({ ...record });
       return withAttachedMedia(answer, attachedPlaces(record, taken ?? []));
     } finally {
+      holds.release();
       release();
     }
   },
@@ -405,6 +420,8 @@ export class XumToolBridgeService {
   private readonly ops: ReadonlyMap<string, BridgeOp>;
   readonly sideLog: BridgeCallLog | null;
   private readonly openWork = new BridgedOpenWork();
+  private readonly holders = new BridgedHolders();
+  private stopping = false;
 
   constructor(private readonly options: XumToolBridgeServiceOptions) {
     this.ops = new Map(Object.entries(options.ops ?? BRIDGE_OPS));
@@ -432,6 +449,14 @@ export class XumToolBridgeService {
 
   revokeProcess(workspaceId: string, processId: string): void {
     this.tokens.revokeProcess(workspaceId, processId);
+  }
+
+  /**
+   * Xum began to stop: the calls it cuts from now on (their CLI dies with the shell that ran it)
+   * stay open in the side log, as after a crash, and their children's holders count as lost.
+   */
+  beginShutdown(): void {
+    this.stopping = true;
   }
 
   async stop(): Promise<void> {
@@ -564,6 +589,8 @@ export class XumToolBridgeService {
       signal: AbortSignal.any([disconnected.signal, call.revoked]),
       sideLog: this.sideLog,
       openWork: this.openWork,
+      holders: this.holders,
+      stopping: () => this.stopping,
     });
     if (call.revoked.aborted) throw new BridgeRefusal(401, "the token was revoked during the call");
     return result;

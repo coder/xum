@@ -17,6 +17,7 @@ import {
 import { sliceMessagesForProviderFromLatestContextBoundary } from "@/common/utils/messages/compactionBoundary";
 import { isPlanReviewRecordMessage } from "@/common/utils/planReview/planReviewEnvelope";
 import { renderPluginHookContextForProvider } from "@/node/utils/messages/renderPluginHookContextForProvider";
+import { resolveTaskOutputSchema } from "@/node/services/taskStructuredOutput";
 import type { SessionUsageService, SessionUsageTokenStatsCacheV1 } from "./sessionUsageService";
 import { log } from "./log";
 import type { AIService } from "./aiService";
@@ -32,11 +33,10 @@ function toolAvailabilityWorkspace(
   metadata: Awaited<ReturnType<AIService["getWorkspaceMetadata"]>>
 ): Required<Omit<ToolAvailabilityContext, "workspaceId">> {
   if (!metadata.success) {
-    return { parentWorkspaceId: null, hasOutputSchema: false, scratchWorkspace: false };
+    return { hasOutputSchema: false, scratchWorkspace: false };
   }
   return {
-    parentWorkspaceId: metadata.data.parentWorkspaceId ?? null,
-    hasOutputSchema: metadata.data.workflowTask?.outputSchema != null,
+    hasOutputSchema: resolveTaskOutputSchema(metadata.data) !== undefined,
     scratchWorkspace: metadata.data.kind === "scratch",
   };
 }
@@ -124,7 +124,6 @@ export class TokenizerService {
       JSON.stringify({
         v: 1,
         partial: partial === null ? null : sha256(JSON.stringify(partial)),
-        hasParent: Boolean(workspace.parentWorkspaceId),
         scratch: workspace.scratchWorkspace,
         app: [VERSION.git_describe, VERSION.git_commit],
         approx: shouldUseApproxTokenizer(),
@@ -234,8 +233,7 @@ export class TokenizerService {
     workspaceId: string,
     messages: MuxMessage[],
     model: string,
-    providersConfig: ProvidersConfigMap | null = null,
-    parentWorkspaceId: string | null = null
+    providersConfig: ProvidersConfigMap | null = null
   ): Promise<ChatStats> {
     assert(
       typeof workspaceId === "string" && workspaceId.length > 0,
@@ -247,7 +245,7 @@ export class TokenizerService {
       messages,
       model,
       providersConfig,
-      { parentWorkspaceId }
+      {}
     );
   }
 

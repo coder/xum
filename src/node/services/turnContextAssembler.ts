@@ -1121,6 +1121,8 @@ export interface BuildStreamSystemContextOptions {
   commonXumTools?: readonly CommonXumTool[];
   /** A sub-agent that can call task_send_message: its prompt names its creator. */
   creatorReachable?: boolean;
+  /** The turn can call agent_report: its prompt says to submit the structured result with it. */
+  structuredResultRequired?: boolean;
 }
 
 /** Result of system context assembly. */
@@ -1633,6 +1635,7 @@ export async function buildStreamSystemContext(
       toolMode,
       commonXumTools: opts.commonXumTools,
       creatorReachable: opts.creatorReachable,
+      structuredResultRequired: opts.structuredResultRequired,
     }
   );
   const systemMessage = built.systemMessage;

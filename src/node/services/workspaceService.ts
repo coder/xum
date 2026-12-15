@@ -1,4 +1,5 @@
 import { humanId } from "human-id";
+import { assertParentAdmitsChild } from "@/node/services/creatorAdmission";
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
 import { removeRuntimeScratchDir } from "@/node/runtime/runtimeScratchDir";
 import type { ContextManagementService } from "./contextManagement/contextManagementService";
@@ -321,6 +322,7 @@ import {
   ASK_USER_QUESTION_NOT_WAITING_MESSAGE,
   buildAskUserQuestionSummary,
   isAsyncAskUserQuestionOutput,
+  parseAskUserQuestionAnswerMetadata,
 } from "@/common/utils/tools/askUserQuestionSummary";
 import {
   AskUserQuestionToolArgsSchema,
@@ -527,7 +529,7 @@ import {
   type WorkspaceHost,
   type WorkspaceLiveActivity,
 } from "@/node/services/taskWorkspaceSeam";
-import { findWorkspaceEntry } from "@/node/services/taskUtils";
+import { findWorkspaceEntry, rollupCreatorOf } from "@/node/services/taskUtils";
 import {
   isManualUserSupersessionMessage,
   isResetBoundaryMessage,
@@ -2726,6 +2728,24 @@ function bashMonitorWakeAdmission(owner: {
   return owner.streaming ? "wait" : "idle";
 }
 
+/**
+ * A task(kind: "workspace") target is in its creator's archive cascade (#8700), so its
+ * registration write is fenced like a sub-agent's creation (#4928, assertParentAdmitsChild): an
+ * archived, archiving or removing creator refuses it. The check runs inside the registration's
+ * config write, so either it sees the archive's marker or the archive's descendant listing sees
+ * this row. Interactive creations (no delegatedCreation) have no creator.
+ */
+function admitCreatedWorkspace(
+  config: Parameters<typeof assertParentAdmitsChild>[0],
+  delegatedCreation: { ownerWorkspaceId: string } | undefined
+): void {
+  if (delegatedCreation == null) return;
+  assertParentAdmitsChild(config, delegatedCreation.ownerWorkspaceId, {
+    requireRow: true,
+    role: "creator",
+  });
+}
+
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
 export class WorkspaceService
   extends EventEmitter
@@ -4725,6 +4745,23 @@ export class WorkspaceService
   }
 
   /**
+   * What ends before archive writes archivedAt. Borrowed desktop viewers release input before
+   * archivedAt revokes their bridge identity (a snapshot archive closed them before its capture).
+   * An archived sub-agent runs again only once it is unarchived and reawakened, so an active one
+   * ends as task_stop ends it, and whoever waits on its report hears it was interrupted. The write
+   * then finds it interrupted, so its shared-desktop settlement leaves it alone.
+   */
+  private async endActivityBeforeArchiveWrite(
+    workspaceId: string,
+    options: { desktopSessionClosed: boolean }
+  ): Promise<void> {
+    if (!options.desktopSessionClosed) {
+      await this.closeDesktopSessionBestEffort(workspaceId, "archive");
+    }
+    await this.agentTaskIntegration?.stopAgentTaskForArchiveWhileTaskTreeLocked(workspaceId);
+  }
+
+  /**
    * Setup listeners to update metadata store based on AIService events.
    * This tracks workspace recency and streaming status for VS Code extension integration.
    */
@@ -6312,6 +6349,7 @@ export class WorkspaceService
       await ensurePrivateDir(workspacePath);
 
       await this.config.editConfig((config) => {
+        admitCreatedWorkspace(config, delegatedCreation);
         const scratchProject = config.projects.get(SCRATCH_PROJECT_CONFIG_KEY) ?? {
           workspaces: [],
           projectKind: "system" as const,
@@ -6344,6 +6382,7 @@ export class WorkspaceService
                   handleId: delegatedCreation.handleId,
                   ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
                 },
+                creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
               }
             : // #5569: born without delegation, so no workspace turn can ever target it.
               { bornWithoutDelegation: true as const }),
@@ -6803,6 +6842,7 @@ export class WorkspaceService
               );
             }
           }
+          admitCreatedWorkspace(config, delegatedCreation);
           let projectConfig = config.projects.get(owningProjectPath);
           if (!projectConfig) {
             projectConfig = { workspaces: [] };
@@ -6840,6 +6880,8 @@ export class WorkspaceService
                     handleId: delegatedCreation.handleId,
                     ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
                   },
+                  // The creator link outlives the mark, which goes once the handle persists.
+                  creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
                 }
               : // #5569: the same birth fact as createScratch's stamp.
                 { bornWithoutDelegation: true as const }),
@@ -8035,6 +8077,9 @@ export class WorkspaceService
       const sessionDir = path.join(this.config.sessionsDir, workspaceId);
 
       let parentWorkspaceId: string | null = null;
+      // The creator whose ledger this workspace's usage and timing fold into: a sub-agent's parent,
+      // or the workspace that task(kind: "workspace") created it from (nearest one still there).
+      let rollupCreatorId: string | undefined;
       // Memory owner resolved while the workspace was still fully registered
       // (metadata path); reused for the destructive step below.
       let verifiedSharedMemoryOwnerId: string | null = null;
@@ -8131,6 +8176,7 @@ export class WorkspaceService
           );
 
         parentWorkspaceId = metadata.parentWorkspaceId ?? null;
+        rollupCreatorId = rollupCreatorOf(configSnapshot, workspaceId);
         childTaskModelString = metadata.taskModelString;
         childTaskThinkingLevel = coerceThinkingLevel(metadata.taskThinkingLevel);
 
@@ -8504,26 +8550,26 @@ export class WorkspaceService
         // rollups keeps config + session files, and retrying removal re-runs deletion (a no-op
         // for an already-missing checkout) before rolling up, so drained spend is not lost.
         // Both producer drains above already ran, so the snapshots read here are complete.
-        if (parentWorkspaceId && this.sessionTimingService) {
+        if (rollupCreatorId && this.sessionTimingService) {
           try {
             // Flush any last timing write (e.g. from stream-abort) before reading.
             await this.sessionTimingService.waitForIdle(workspaceId);
-            await this.sessionTimingService.rollUpTimingIntoParent(parentWorkspaceId, workspaceId);
+            await this.sessionTimingService.rollUpTimingIntoParent(rollupCreatorId, workspaceId);
           } catch (error: unknown) {
             log.error("Failed to roll up child session timing into parent", {
               workspaceId,
-              parentWorkspaceId,
+              rollupCreatorId,
               error: getErrorMessage(error),
             });
           }
         }
 
-        if (parentWorkspaceId && this.sessionUsageService) {
+        if (rollupCreatorId && this.sessionUsageService) {
           try {
             const childUsage = await this.sessionUsageService.getSessionUsage(workspaceId);
             if (childUsage && Object.keys(childUsage.byModel).length > 0) {
               const rollup = await this.sessionUsageService.rollUpUsageIntoParent(
-                parentWorkspaceId,
+                rollupCreatorId,
                 workspaceId,
                 childUsage.byModel,
                 {
@@ -8533,10 +8579,10 @@ export class WorkspaceService
               );
 
               if (rollup.didRollUp) {
-                // Live UI update (best-effort): only emit if the parent session is already active.
-                this.sessions.get(parentWorkspaceId)?.emitChatEvent({
+                // Live UI update (best-effort): only emit if the creator session is already active.
+                this.sessions.get(rollupCreatorId)?.emitChatEvent({
                   type: "session-usage-delta",
-                  workspaceId: parentWorkspaceId,
+                  workspaceId: rollupCreatorId,
                   sourceWorkspaceId: workspaceId,
                   byModelDelta: childUsage.byModel,
                   timestamp: Date.now(),
@@ -8546,7 +8592,7 @@ export class WorkspaceService
           } catch (error: unknown) {
             log.error("Failed to roll up child session usage into parent", {
               workspaceId,
-              parentWorkspaceId,
+              rollupCreatorId,
               error: getErrorMessage(error),
             });
           }
@@ -8744,9 +8790,10 @@ export class WorkspaceService
       if (removedMetadata)
         await this.deleteRuntimeScratchOfRemovedWorkspace(workspaceId, removedMetadata);
 
-      // Remove from config
+      // Remove from config. The workspaces it created move up to its creator in the same write.
+      let movedWorkspaceIds: string[];
       try {
-        await (pendingRemovalId != null
+        movedWorkspaceIds = await (pendingRemovalId != null
           ? this.config.removeWorkspace(workspaceId, { removalId: pendingRemovalId })
           : this.config.removeWorkspace(workspaceId));
       } catch (error) {
@@ -8824,6 +8871,7 @@ export class WorkspaceService
         metadata: null,
         ...(parentWorkspaceId ? { removedParentWorkspaceId: parentWorkspaceId } : {}),
       });
+      await this.publishMovedWorkspaces(movedWorkspaceIds);
 
       return {
         ...Ok(undefined),
@@ -10157,6 +10205,21 @@ export class WorkspaceService
     } catch (error) {
       const message = getErrorMessage(error);
       return Err(`Failed to set workspace goal defaults: ${message}`);
+    }
+  }
+
+  /**
+   * The workspaces a removal moved up to its creator (Config.removeWorkspace): their new nesting
+   * reaches the sidebar. Best-effort: the removal is committed.
+   */
+  private async publishMovedWorkspaces(workspaceIds: readonly string[]): Promise<void> {
+    for (const workspaceId of workspaceIds) {
+      await this.refreshAndEmitMetadata(workspaceId).catch((error: unknown) => {
+        log.warn("Failed to publish a moved workspace's creator after removal", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+      });
     }
   }
 
@@ -12033,21 +12096,14 @@ export class WorkspaceService
     }
   }
 
-  /** Unarchived sub-agents of a workspace, deepest-first: the ones its archive cascades over. */
+  /**
+   * Unarchived creator descendants of a workspace, deepest-first: the ones its archive cascades
+   * over. Sub-agents and the workspaces task(kind: "workspace") created, with theirs, read from
+   * the creator tree, where a creator cycle in damaged config reads as top level.
+   */
   private listUnarchivedDescendants(workspaceId: string): WorkspaceRemovalDescendant[] {
     const config = this.config.loadConfigOrDefault();
-    let listed: WorkspaceRemovalDescendant[];
-    try {
-      listed = this.agentTaskIntegration?.listWorkspaceRemovalDescendants(workspaceId) ?? [];
-    } catch (error) {
-      // Malformed persisted ancestry (a parentWorkspaceId cycle) must not make the workspace
-      // impossible to archive: archive it alone, as before the cascade existed.
-      log.warn("Archiving without sub-agents: their ancestry could not be read", {
-        workspaceId,
-        error: getErrorMessage(error),
-      });
-      listed = [];
-    }
+    const listed = this.agentTaskIntegration?.listArchiveCascadeDescendants(workspaceId) ?? [];
     return listed.filter((descendant) => {
       const row = findWorkspaceEntry(config, descendant.workspaceId)?.workspace;
       return row != null && !isWorkspaceArchived(row.archivedAt, row.unarchivedAt);
@@ -12774,8 +12830,9 @@ export class WorkspaceService
         capturedWorktreeSnapshot = captureResult.data;
       }
 
-      // Let borrowed viewers release input before archivedAt revokes their bridge identity.
-      if (!needsSnapshotCapture) await this.closeDesktopSessionBestEffort(workspaceId, "archive");
+      await this.endActivityBeforeArchiveWrite(workspaceId, {
+        desktopSessionClosed: needsSnapshotCapture,
+      });
 
       // Set when this archive's write interrupted a shared-desktop child task.
       let interruptedSharedDesktopTask = false;
@@ -15915,10 +15972,94 @@ export class WorkspaceService
       return Err({ type: "unknown", raw: SEND_ID_REFUSED_MESSAGE });
     }
     using _inFlightSendIds = this.sendPreflight.trackInFlightSendIds(key, sendIds);
-    return await this.sendMessageWithIds(workspaceId, message, optionsWithoutSendId, {
-      ...internal,
-      sendIdentities,
-    });
+    return await this.sendManualMessage(
+      workspaceId,
+      message,
+      optionsWithoutSendId,
+      internal,
+      sendIdentities
+    );
+  }
+
+  /**
+   * A user's send under the ids sendMessage gave it. A user's answer to the question of a
+   * sub-agent that already reported can change that report, so it runs as a late turn of the
+   * parent when it can (sendQuestionAnswerAsLateTurn); every other send takes the plain path.
+   */
+  private async sendManualMessage(
+    workspaceId: string,
+    message: string,
+    options: SendMessageOptions & { fileParts?: FilePart[] },
+    internal: SendMessageInternalOptions | undefined,
+    sendIdentities: SendIdentity[]
+  ): Promise<Result<void, SendMessageError>> {
+    const lateTurn = (await this.answersReportedTask(workspaceId, options, sendIdentities))
+      ? await this.sendQuestionAnswerAsLateTurn(workspaceId, message, options, sendIdentities)
+      : undefined;
+    return (
+      lateTurn ??
+      (await this.sendMessageWithIds(workspaceId, message, options, {
+        ...internal,
+        sendIdentities,
+      }))
+    );
+  }
+
+  /** Whether a send is a new answer to the question of a sub-agent that already reported. */
+  private async answersReportedTask(
+    workspaceId: string,
+    options: SendMessageOptions,
+    sendIdentities: readonly SendIdentity[]
+  ): Promise<boolean> {
+    if (
+      parseAskUserQuestionAnswerMetadata(options.muxMetadata) == null ||
+      this.agentTaskIntegration?.getAgentTaskStatus(workspaceId) !== "reported"
+    ) {
+      return false;
+    }
+    // A resent answer that history already holds adds nothing: the plain path settles it with no
+    // turn, while a late turn would leave a continuation that no stream ever ends.
+    const sendIds = sendIdentities.map((identity) => identity.id);
+    return (await this.acceptedSendIds(workspaceId, sendIds)).size === 0;
+  }
+
+  /**
+   * Runs the answer as a late turn of the parent (TaskService
+   * reactivateReportedAgentTaskForQuestionAnswer), whose reply reaches the parent the way a
+   * monitor wake's does. The user's own send starts that turn under the turn's correlation, and
+   * its row keeps the answer metadata the question card reads. Undefined when the reactivation
+   * refused before the send ran, so the answer takes the plain path.
+   */
+  private async sendQuestionAnswerAsLateTurn(
+    workspaceId: string,
+    message: string,
+    options: SendMessageOptions & { fileParts?: FilePart[] },
+    sendIdentities: SendIdentity[]
+  ): Promise<Result<void, SendMessageError> | undefined> {
+    let sent: Result<void, SendMessageError> | undefined;
+    await this.agentTaskIntegration?.reactivateReportedAgentTaskForQuestionAnswer(
+      workspaceId,
+      message,
+      async (targetId, prompt, turnOptions, turnInternal) => {
+        const correlation = parseWorkspaceTurnTaskCorrelation(turnOptions.muxMetadata);
+        assert(
+          targetId === workspaceId && correlation != null,
+          "a question answer's late turn must be correlated and target the answered workspace"
+        );
+        sent = await this.sendMessageWithIds(
+          workspaceId,
+          prompt,
+          {
+            ...options,
+            muxMetadata: { ...options.muxMetadata, type: "workspace-turn-task", ...correlation },
+          },
+          // The user's input: a manual send under the ids its client gave it.
+          { ...turnInternal, acceptanceOrigin: "manual", sendIdentities }
+        );
+        return sent;
+      }
+    );
+    return sent;
   }
 
   /**
@@ -18049,6 +18190,10 @@ export class WorkspaceService
     return this.sessions.get(workspaceId.trim())?.getActiveTurnGeneration();
   }
 
+  getContextMutationEpoch(workspaceId: string): number {
+    return this.contextMutationGate.epoch(workspaceId);
+  }
+
   onWorkspaceTurnSettled(
     listener: (workspaceId: string, turnGeneration: symbol) => void
   ): () => void {
@@ -18779,12 +18924,6 @@ export class WorkspaceService
     options?: {
       mode?: "destructive" | "append-compaction-boundary" | null;
       deletePlanFile?: boolean;
-      /**
-       * append-compaction-boundary only: the boundary is appended only while this returns true,
-       * checked under the history write lock right before the append (see
-       * HistoryService.appendToHistoryIf for the contract). A refusal returns Err.
-       */
-      admitsAppend?: () => boolean;
     }
   ): Promise<Result<void>> {
     // Perf harness replay mode (XUM_REPLAY_TAPES): see truncateHistory. Checked first: compaction
@@ -19013,20 +19152,9 @@ export class WorkspaceService
         }
       }
 
-      const admitsAppend = options?.admitsAppend;
-      assert(
-        admitsAppend == null || replaceMode === "append-compaction-boundary",
-        "replaceHistory: admitsAppend applies to append-compaction-boundary mode only"
-      );
-      const appendResult =
-        admitsAppend != null
-          ? await this.historyService.appendToHistoryIf(workspaceId, messageToAppend, admitsAppend)
-          : await this.historyService.appendToHistory(workspaceId, messageToAppend);
+      const appendResult = await this.historyService.appendToHistory(workspaceId, messageToAppend);
       if (!appendResult.success) {
         return Err(`Failed to append summary message: ${appendResult.error}`);
-      }
-      if (appendResult.data === "refused") {
-        return Err("History append refused: its precondition no longer holds.");
       }
 
       this.forgetPromptCachePrefix(workspaceId);

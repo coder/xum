@@ -105,3 +105,28 @@ export function findAgentReportArgsInParts(
   }
   return null;
 }
+
+/**
+ * The newest agent_report in a history, read newest message first: a message's newest call
+ * decides, and a newer failed call hides every older success, so a recovery must produce a
+ * fresh successful call rather than reuse stale output.
+ */
+export async function findLatestAgentReportInHistory(
+  messages: ReadonlyArray<{ id: string; role: string; parts: readonly unknown[] }>,
+  bridgedCalls: () => Promise<BridgedCallsByBashCall>,
+  options: { acceptSchemaShapedWorkflowReport?: boolean } = {}
+): Promise<{ reportMarkdown: string; title?: string; structuredOutput?: unknown } | null> {
+  // One search reads the bridge-call log once: each read parses the whole log, and a long
+  // bash-only history without a report would read it again for every assistant message.
+  let bridgedRead: Promise<BridgedCallsByBashCall> | undefined;
+  const bridgedOnce = () => (bridgedRead ??= bridgedCalls());
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message.role !== "assistant") continue;
+    const parts = await reportPartsOf({ messageId: message.id, parts: message.parts }, bridgedOnce);
+    const outcome = findLatestAgentReportOutcomeInParts(parts, options);
+    if (outcome?.kind === "failure") return null;
+    if (outcome?.kind === "success") return outcome.report;
+  }
+  return null;
+}

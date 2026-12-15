@@ -1,6 +1,6 @@
 import { fireEvent, userEvent, waitFor } from "storybook/test";
 import type { AppStory } from "@/browser/stories/meta.js";
-import { PIXEL_DUAL_THEME, appMeta, AppWithMocks } from "@/browser/stories/meta.js";
+import { PIXEL_DISABLED, PIXEL_DUAL_THEME, appMeta, AppWithMocks } from "@/browser/stories/meta.js";
 import {
   clearWorkspaceSelection,
   collapseRightSidebar,
@@ -158,6 +158,67 @@ export const NestedTaskGroupConnectors: AppStory = {
     await waitFor(() => {
       if (!canvasElement.querySelector('[data-testid="task-group-best-of-1"]')) {
         throw new Error("Best-of group header not found");
+      }
+    });
+  },
+};
+
+// A task(kind: "workspace") target nests under the workspace that created it, next to that
+// workspace's running sub-agent, and stays listed while idle (an idle sub-agent would be hidden).
+// No Pixel snapshot: NestedTaskGroupConnectors already captures the connector layout.
+export const CreatedWorkspaceNested: AppStory = {
+  parameters: {
+    pixel: PIXEL_DISABLED,
+  },
+  render: () => (
+    <AppWithMocks
+      setup={() => {
+        const projectName = "my-app";
+        const workspaces = [
+          createWorkspace({
+            id: "ws-owner",
+            name: "feature/release",
+            projectName,
+            title: "Coordinate the release",
+          }),
+          createWorkspace({
+            id: "sub-checks",
+            name: "task/checks",
+            projectName,
+            title: "Run release checks",
+            parentWorkspaceId: "ws-owner",
+            creatorWorkspaceId: "ws-owner",
+            taskStatus: "running",
+          }),
+          createWorkspace({
+            id: "ws-notes",
+            name: "release/notes",
+            projectName,
+            title: "Draft release notes",
+            creatorWorkspaceId: "ws-owner",
+          }),
+          createWorkspace({
+            id: "ws-other",
+            name: "feature/other",
+            projectName,
+            title: "Other work",
+          }),
+        ];
+        expandProjects([PROJECT_PATH]);
+        return createMockORPCClient({
+          projects: groupWorkspacesByProject(workspaces),
+          workspaces,
+        });
+      }}
+    />
+  ),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await waitFor(() => {
+      const connector = Array.from(
+        canvasElement.querySelectorAll('[data-testid="subagent-connector"]')
+      ).find((element) => element.parentElement?.querySelector('[data-workspace-id="ws-notes"]'));
+      if (!connector) {
+        throw new Error("Created workspace is not nested under its creator");
       }
     });
   },

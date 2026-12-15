@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 
 import type { WorkspaceMetadata } from "@/common/types/workspace";
+import { resolveTaskOutputSchema } from "@/node/services/taskStructuredOutput";
 import type { MCPServerMap } from "@/common/types/mcp";
 import type { RuntimeMode } from "@/common/types/runtime";
 import { RUNTIME_MODE, isSshSharedProjectDirRuntime } from "@/common/types/runtime";
@@ -364,10 +365,23 @@ function buildCreatorSection(
   metadata: WorkspaceMetadata,
   options: BuildSystemMessageFromSourcesOptions | undefined
 ): string {
-  const creatorId = metadata.parentWorkspaceId;
+  const creatorId = metadata.creatorWorkspaceId;
   if (creatorId == null || options?.creatorReachable !== true) return "";
   const send = CREATOR_SEND[options.toolMode ?? "flat"](creatorId);
   return `\n<creator>\nYour creator workspace: ${creatorId}. Send it interim status, findings and questions with ${send}.\n</creator>\n`;
+}
+
+/**
+ * The structured result the workspace owes: only for a turn that can call agent_report, which
+ * exists only where one was asked for (a workflow step's schema, or `xum run --output-schema`).
+ * Next to <creator>, after <environment>, for the same reason.
+ */
+function buildStructuredResultSection(
+  options: BuildSystemMessageFromSourcesOptions | undefined
+): string {
+  if (options?.structuredResultRequired !== true) return "";
+  const agentReport = promptToolName(options.toolMode ?? "flat", "agent_report");
+  return `\n<structured-result>\nYou owe a structured result: call ${agentReport} with it, as its input schema requires, before your final message.\n</structured-result>\n`;
 }
 
 /**
@@ -524,8 +538,7 @@ export function extractToolInstructionsFromSources(
     // parse cache does not key enableGitPatches.
     ...getToolAvailabilityOptions({
       workspaceId: metadata.id,
-      parentWorkspaceId: metadata.parentWorkspaceId,
-      hasOutputSchema: metadata.workflowTask?.outputSchema != null,
+      hasOutputSchema: resolveTaskOutputSchema(metadata) !== undefined,
     }),
     agentInstructions,
   });
@@ -903,6 +916,11 @@ export interface BuildSystemMessageFromSourcesOptions {
    * ancestry): its prompt names its creator.
    */
   creatorReachable?: boolean;
+  /**
+   * The turn can call agent_report (its workspace owes a structured result): its prompt
+   * says to submit the result with it before the final message.
+   */
+  structuredResultRequired?: boolean;
 }
 
 /**
@@ -995,7 +1013,9 @@ export function buildSystemMessageFromSources(
   if (!workspacePath) throw new Error("Invalid workspace path: workspacePath is required");
 
   let systemMessage =
-    buildPromptHead(metadata, workspacePath, options) + buildCreatorSection(metadata, options);
+    buildPromptHead(metadata, workspacePath, options) +
+    buildCreatorSection(metadata, options) +
+    buildStructuredResultSection(options);
 
   if (metadata.kind === "scratch") {
     systemMessage +=

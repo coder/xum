@@ -1188,6 +1188,35 @@ describe("task tool", () => {
     expect(bestOfGroups[1]?.groupId).toBe(bestOfGroups[2]?.groupId);
   });
 
+  // The task tool takes no result schema: the host would compile a model-written schema and check
+  // the child's result against it in its event loop, which no cap kept bounded (Decision by Thomas
+  // Kosiewski (GitHub ThomasK33), 2026-12-14, Option C). The strict input refuses the field before
+  // any child exists; only `xum run --output-schema`, which the user writes, asks for a result.
+  it("refuses output_schema before any child exists", async () => {
+    using tempDir = new TestTempDir("test-task-tool-refuses-output-schema");
+    const create = mock(() => spawnedChild(0));
+    const tool = createTaskTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      taskService: { create } as unknown as TaskService,
+    });
+
+    const error = await rejectionOf(
+      tool.execute!(
+        {
+          subagent_type: "explore",
+          prompt: "judge the change",
+          title: "Judge",
+          run_in_background: true,
+          output_schema: { type: "object", properties: { verdict: { type: "string" } } },
+        },
+        mockToolCallOptions
+      )
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it("keeps grouped metadata when best-of task creation fails after only one candidate", async () => {
     using tempDir = new TestTempDir("test-task-tool-best-of-single-partial-failure");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });

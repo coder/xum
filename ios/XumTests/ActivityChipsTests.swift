@@ -38,6 +38,20 @@ struct TodoLineTests {
 }
 
 struct SubAgentTrayTests {
+    @Test func aCreatedWorkspaceAndItsSubAgentsJoinTheCreatorsTray() {
+        let all = [
+            ws("C", parent: nil, ["creatorWorkspaceId": "P"]),
+            ws("CS", parent: "C", ["creatorWorkspaceId": "C", "taskStatus": "running"]),
+            ws("U", parent: nil),
+        ]
+        let tray = SubAgentTray(workspaces: all, parentId: "P", activity: ["C": activity(["streaming": true])])
+        #expect(tray.subAgents.map(\.workspace.id) == ["C", "CS"])
+        // It has no task status: its live turn reads as running, an idle one as inactive.
+        #expect(tray.status(all[0]) == .running)
+        let idle = SubAgentTray(workspaces: all, parentId: "P", activity: [:])
+        #expect(idle.status(all[0]) == .inactive)
+    }
+
     @Test func descendantsSplitIntoSubAgentsAndWorkflowRuns() {
         let all = [
             ws("A", parent: "P", ["taskStatus": "running"]),

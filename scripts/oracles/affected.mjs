@@ -1,28 +1,27 @@
 #!/usr/bin/env node
-// Picks the oracle gap checks a change needs, from the diff since a base commit, and runs them.
+// Picks the oracle gap check a change needs, from the diff since a base commit, and runs it.
 //
 // A full `make test-oracles` judges every owned mutant of every source (hours), and even a
 // `--diff-base` run reruns every oracle file twice before it judges one mutant. This script asks
-// oracle-gaps' own static analysis which oracle files own which mutants, and narrows each run to
-// the oracle files that can change a verdict (XUM_ORACLE_FILES, read by vitest.oracle.config.mts)
-// and to the sources that hold those mutants:
+// oracle-gaps' own static analysis which oracle files own which mutants, and runs one check of
+// the mutants that can change a verdict, with the oracle files that own them (XUM_ORACLE_FILES,
+// read by vitest.oracle.config.mts) and the sources that hold them:
 //
 // - Rewritten oracle: the oracle file changed, or a test-side file it reads (a driver, a model,
 //   a fixture). Every mutant it owns is judged again, on every line.
-// - A deletion-only hunk in an owned source: a deletion leaves no changed line for --diff-base to
-//   select, and can leave a mutant on an unchanged line unkilled, so the owners of the code around
-//   the deletion are rewritten oracles too.
+// - A deletion-only hunk in an owned source: a deletion leaves no changed line to select, and can
+//   leave a mutant on an unchanged line unkilled, so the owners of the code around the deletion
+//   are rewritten oracles too.
 // - Changed lines of an owned source: the mutants on those lines, as --diff-base selects them.
 // - Named: ORACLES=<name,...> (--oracles) rewrites those oracles whatever the diff says.
 // - Laws only: an oracle that reads a changed file (imports it, transitively) but judges nothing
-//   in either run runs its laws once, as `make check-oracles` does, without a gap check.
+//   in the check runs its laws once, as `make check-oracles` does, without a gap check.
 //
-// The selected mutants run as one `--only` check when their ids fit in one argument, else as two
-// checks scoped by source (every line of the rewritten oracles' sources, then --diff-base for the
-// rest). Each check's oracle files are closed over ownership: every owner of every mutant it
-// judges is in it, so no verdict loses an owner that would have killed the mutant. Each check
-// starts 4 workers (CONTEXTS). The plan is computed in a child process, whose analysis memory is
-// gone before the first check starts.
+// The check names its mutants by id (--only, split over several flags: Linux caps one argument at
+// 128 KiB) and its oracle files are closed over ownership: every owner of every mutant it judges
+// is in it, so no verdict loses an owner that would have killed the mutant. It type-checks only
+// those oracle files (a generated --tsconfig) and starts 4 workers (CONTEXTS). The plan is
+// computed in a child process, whose analysis memory is gone before the check starts.
 //
 // A change the static view cannot place (the oracle config, tsconfig, the gap check's recipe or
 // dependencies, a deleted oracle) needs the full check, which takes hours: the script names the
@@ -33,7 +32,6 @@
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isTestSupportPath } from "../lib/testSupportPaths.mjs";
@@ -43,35 +41,39 @@ const SELF = "scripts/oracles/affected.mjs";
 const ORACLE_DIR = "tests/oracles";
 const ORACLE_SUFFIX = ".oracle.ts";
 const ORACLE_CONFIG = "vitest.oracle.config.mts";
+// The TypeScript config of `make test-oracles`: the oracle files, and src/ only as they import it.
+const ORACLE_TSCONFIG = "tsconfig.oracles.json";
+// Where a check's own TypeScript config lives while it runs: --tsconfig takes a file of the package.
+const TSCONFIG_DIR = "node_modules/.cache/oracle-affected";
 export const ORACLE_FILES_ENV = "XUM_ORACLE_FILES";
 // Files whose change moves what every oracle run sees: how Vitest loads the oracles, how the
-// type checker resolves ownership, and this script.
-const GLOBAL_FILES = [ORACLE_CONFIG, "tsconfig.json", SELF];
+// type checker resolves ownership and checks the oracle files, and this script.
+const GLOBAL_FILES = [ORACLE_CONFIG, "tsconfig.json", ORACLE_TSCONFIG, SELF];
 // Dependencies that decide how the gap check runs or judges.
-const GAP_CHECK_PACKAGES = [
-  "@tanstack/oracles",
-  "vitest",
-  "fast-check",
-  "typescript-for-tanstack-oracles",
-];
-// The longest --only argument a run passes: Linux refuses one argument of 128 KiB (131,072 bytes) or more.
-const ONLY_LIMIT = 120_000;
+const GAP_CHECK_PACKAGES = ["@tanstack/oracles", "vitest", "fast-check"];
+// The most bytes one --only value holds: Linux refuses one argument of 128 KiB (131,072 bytes) or more.
+const ONLY_BYTES = 120_000;
 // Workers per gap check: oracle-gaps' default (cores - 2, up to 16) starts 16 in every workspace
 // at once on a host whose agents share one CPU quota. Last value wins, so ORACLE_GAPS_ARGS can raise it.
 const CONTEXTS = "4";
 // The exit status when only a full check can judge the change. oracle-gaps' own statuses (0, 2, 3,
 // 130, 143) pass through, so this one must differ from them.
 const FULL_CHECK_NEEDED = 4;
-// oracle-gaps options this script sets per run: from ORACLE_GAPS_ARGS they would silently replace
-// the planned scope, since oracle-gaps keeps an option's last value.
+// oracle-gaps options that pick what a run judges: from ORACLE_GAPS_ARGS they would silently change
+// the planned scope (oracle-gaps keeps an option's last value, and adds a repeated --only's values).
 const PLANNED_OPTIONS = ["--package", "--source", "--config", "--only", "--diff-base", "--sample"];
 const CODE_FILE = /\.(?:[cm]?[jt]sx?)$/;
 
 const log = (line) => console.log(`oracle-affected: ${line}`);
+/**
+ * Writes `text` to stdout and resolves once the pipe has taken all of it: process.exit drops what
+ * it has not (a plan past 146 KB).
+ */
+const flushed = (text) => new Promise((resolve) => process.stdout.write(text, resolve));
 const base = (file) => path.posix.basename(file);
 
 /**
- * The runs a change needs. Pure: every input is plain data, so tests build them by hand.
+ * The check a change needs. Pure: every input is plain data, so tests build them by hand.
  *
  * @param {object} input
  * @param {string[]} input.sources ORACLE_SOURCES, in order.
@@ -86,13 +88,11 @@ const base = (file) => path.posix.basename(file);
  *   names through `new URL(..., import.meta.url)`, transitively, itself included.
  * @param {string[]} input.globalReasons Why the full check must run, if it must.
  * @param {string[]} [input.named] Oracle files named on the command line: rewritten.
- * @param {number} [input.onlyLimit] The longest --only argument (tests force the fallback).
  */
 export function planRuns(input) {
   if (input.globalReasons.length > 0) return { full: input.globalReasons };
   const sourceSet = new Set(input.sources);
   const changed = new Set(input.changedFiles);
-  const owned = input.mutants.filter((m) => m.owners.length > 0);
 
   /** @type {Map<string, string>} oracle file -> why it is rewritten */
   const rewritten = new Map();
@@ -116,10 +116,6 @@ export function planRuns(input) {
       if (!rewritten.has(oracle))
         rewritten.set(oracle, `owns code at a deletion in ${deletion.source}:${deletion.line}`);
 
-  /** @type {{kind: "only" | "every-line" | "changed-lines", oracles: string[], sources: string[], mutants: number, ids?: string[]}[]} */
-  const runs = [];
-  /** @type {(mutants: {owners: string[]}[]) => string[]} */
-  const closeOver = (mutants) => [...new Set(mutants.flatMap((m) => m.owners))].sort();
   /** @type {(m: {source: string, line: number, endLine: number}) => boolean} */
   const onLines = (m) => {
     const lines = input.changedLines.get(m.source);
@@ -127,52 +123,25 @@ export function planRuns(input) {
     for (let at = m.line; at <= m.endLine; at += 1) if (lines.has(at)) return true;
     return false;
   };
-  /** @type {(set: Set<string>) => string[]} */
-  const inOrder = (set) => input.sources.filter((source) => set.has(source));
+  const onChangedLines = input.mutants.filter(onLines);
+  // Every mutant of the rewritten oracles and every owned mutant on a changed line, judged by
+  // every owner of each, so no verdict loses an owner that would have killed the mutant.
+  const selected = input.mutants.filter(
+    (m) => m.owners.some((o) => rewritten.has(o)) || (m.owners.length > 0 && onLines(m))
+  );
+  const held = new Set(selected.map((m) => m.source));
+  /** @type {{oracles: string[], sources: string[], ids: string[]} | null} */
+  const run =
+    selected.length === 0
+      ? null
+      : {
+          oracles: [...new Set(selected.flatMap((m) => m.owners))].sort(),
+          sources: input.sources.filter((source) => held.has(source)),
+          ids: selected.map((m) => m.id),
+        };
 
-  const allOnChangedLines = input.mutants.filter(onLines);
-  /** @type {(m: {owners: string[]}) => boolean} */
-  const rewrittenOwns = (m) => m.owners.some((o) => rewritten.has(o));
-
-  // One --only run when the ids fit in one argument (Linux caps one at 128 KiB): every mutant
-  // of the rewritten oracles and every owned mutant on a changed line, with their owners.
-  const selected = owned.filter((m) => rewrittenOwns(m) || onLines(m));
-  const idsLength = selected.reduce((sum, m) => sum + m.id.length + 1, 0);
-  if (selected.length > 0 && idsLength <= (input.onlyLimit ?? ONLY_LIMIT))
-    runs.push({
-      kind: "only",
-      oracles: closeOver(selected),
-      sources: inOrder(new Set(selected.map((m) => m.source))),
-      mutants: selected.length,
-      ids: selected.map((m) => m.id),
-    });
-
-  // Otherwise two runs scoped by source. Run 1: every mutant of the sources that hold the
-  // rewritten oracles' mutants, with every owner of every owned mutant in them.
-  let fullSources = new Set();
-  if (runs.length === 0 && rewritten.size > 0) {
-    fullSources = new Set(owned.filter(rewrittenOwns).map((m) => m.source));
-    const judged = owned.filter((m) => fullSources.has(m.source));
-    if (judged.length > 0)
-      runs.push({
-        kind: "every-line",
-        oracles: closeOver(judged),
-        sources: inOrder(fullSources),
-        mutants: judged.length,
-      });
-  }
-  // Run 2: the mutants on changed lines of the other sources (--diff-base).
-  const lineJudged = owned.filter((m) => !fullSources.has(m.source) && onLines(m));
-  if (!runs.some((run) => run.kind === "only") && lineJudged.length > 0)
-    runs.push({
-      kind: "changed-lines",
-      oracles: closeOver(lineJudged),
-      sources: inOrder(new Set(lineJudged.map((m) => m.source))),
-      mutants: lineJudged.length,
-    });
-
-  // Laws only: an oracle that reads a changed file, or was rewritten, but judges in no run.
-  const covered = new Set(runs.flatMap((run) => run.oracles));
+  // Laws only: an oracle that reads a changed file, or was rewritten, but judges nothing.
+  const covered = new Set(run?.oracles ?? []);
   /** @type {Map<string, string>} oracle file -> why its laws must run */
   const lawsOnly = new Map();
   for (const oracle of input.oracles) {
@@ -185,10 +154,28 @@ export function planRuns(input) {
   return {
     rewritten,
     lawsOnly: [...lawsOnly].sort(([a], [b]) => a.localeCompare(b)),
-    unownedOnChangedLines: allOnChangedLines.filter((m) => m.owners.length === 0).length,
+    unownedOnChangedLines: onChangedLines.filter((m) => m.owners.length === 0).length,
     changedSources: input.sources.filter((s) => input.changedLines.has(s) && sourceSet.has(s)),
-    runs,
+    run,
   };
+}
+
+/**
+ * `ids` as --only flags, each value at most `limit` bytes: oracle-gaps adds the values of a
+ * repeated --only, and Linux refuses one argument of 128 KiB or more.
+ */
+export function onlyArgs(ids, limit = ONLY_BYTES) {
+  /** @type {{ids: string[], bytes: number}[]} */
+  const values = [];
+  for (const id of ids) {
+    const bytes = Buffer.byteLength(id);
+    const value = values.at(-1);
+    if (value && value.bytes + 1 + bytes <= limit) {
+      value.ids.push(id);
+      value.bytes += 1 + bytes;
+    } else values.push({ ids: [id], bytes });
+  }
+  return values.flatMap((value) => ["--only", value.ids.join(",")]);
 }
 
 /**
@@ -305,15 +292,20 @@ function sourceChanges(commit, sources, changedFiles) {
   return { changedLines, deletionLines };
 }
 
-/** oracle-gaps' own analysis: every mutant and its owners. Internal API: fails loudly if it moves. */
-async function ownership(sources, oracles) {
-  const gapsDir = path.join(ROOT, "node_modules/@tanstack/oracles/oracle-gaps");
-  const ts = createRequire(path.join(gapsDir, "check.mjs"))("typescript-for-tanstack-oracles");
-  const { analyze } = await import(pathToFileURL(path.join(gapsDir, "analysis.mjs")).href);
-  if (typeof analyze !== "function")
+/** oracle-gaps' static analysis and the TypeScript it runs on. Internal API: fails loudly if it moves. */
+export async function loadAnalysis() {
+  const analysis = path.join(ROOT, "node_modules/@tanstack/oracles/oracle-gaps/analysis.mjs");
+  const { analyze, cliTypeScript } = await import(pathToFileURL(analysis).href);
+  if (typeof analyze !== "function" || typeof cliTypeScript !== "function")
     throw new Error(
-      "@tanstack/oracles no longer exports analyze from oracle-gaps/analysis.mjs; run `make test-oracles`"
+      "@tanstack/oracles no longer exports analyze and cliTypeScript from oracle-gaps/analysis.mjs; run `make test-oracles`"
     );
+  return { ts: cliTypeScript(), analyze };
+}
+
+/** oracle-gaps' own analysis: every mutant and its owners. */
+async function ownership(sources, oracles) {
+  const { ts, analyze } = await loadAnalysis();
   const { mutants, owned } = analyze(
     ts,
     ROOT,
@@ -496,28 +488,48 @@ function resolveNamed(names, oracles) {
   });
 }
 
-function gapCheck(args, sources, extra, oracles) {
+/** One gap check of `run.ids`, judged by `run.oracles` alone. */
+function gapCheck(run, extra) {
+  // oracle-gaps type-checks every file its --tsconfig covers, and tsconfig.json covers all of src/,
+  // so the check gets a config of its own oracle files (a few GB less for one oracle).
+  const tsconfig = path.join(ROOT, TSCONFIG_DIR, `tsconfig-${process.pid}.json`);
+  fs.mkdirSync(path.dirname(tsconfig), { recursive: true });
+  fs.writeFileSync(
+    tsconfig,
+    JSON.stringify({
+      extends: path.join(ROOT, ORACLE_TSCONFIG),
+      include: [],
+      files: run.oracles.map((oracle) => path.join(ROOT, oracle)),
+    })
+  );
   const argv = [
     "--package",
     ".",
     "--config",
     ORACLE_CONFIG,
+    "--tsconfig",
+    path.relative(ROOT, tsconfig),
     "--source",
-    sources.join(","),
+    run.sources.join(","),
     "--seed",
     "1",
     "--contexts",
     CONTEXTS,
-    ...args,
+    ...onlyArgs(run.ids),
     ...extra,
   ];
-  const env = { ...process.env, [ORACLE_FILES_ENV]: oracles.join(",") };
-  const child = spawnSync(path.join(ROOT, "node_modules/.bin/oracle-gaps"), argv, {
-    cwd: ROOT,
-    env,
-    stdio: "inherit",
-  });
-  return child.status ?? 1;
+  const env = { ...process.env, [ORACLE_FILES_ENV]: run.oracles.join(",") };
+  try {
+    const child = spawnSync(path.join(ROOT, "node_modules/.bin/oracle-gaps"), argv, {
+      cwd: ROOT,
+      env,
+      stdio: "inherit",
+    });
+    if (child.error) throw child.error;
+    return child.status ?? 1;
+  } finally {
+    fs.rmSync(tsconfig, { force: true });
+  }
 }
 
 /** The laws of `oracles`, once, as `make check-oracles` runs them: no gap check. */
@@ -538,7 +550,7 @@ async function computePlan(args, commit, sources, oracles, changedFiles) {
   const reasons = globalReasons(commit, changedFiles);
   if (reasons.length > 0 && !args.oracles) return { full: reasons };
   if (changedFiles.length === 0 && !args.oracles)
-    return { rewritten: [], changedSources: [], lawsOnly: [], unownedOnChangedLines: 0, runs: [] };
+    return { rewritten: [], changedSources: [], lawsOnly: [], unownedOnChangedLines: 0, run: null };
   const { ts, mutants, ownersAt } = await ownership(sources, oracles);
   const { changedLines, deletionLines } = sourceChanges(commit, sources, changedFiles);
   const plan = planRuns({
@@ -565,8 +577,7 @@ async function computePlan(args, commit, sources, oracles, changedFiles) {
   return "full" in plan ? plan : { ...plan, rewritten: [...plan.rewritten], overridden: reasons };
 }
 
-async function main() {
-  const args = parseCli(process.argv.slice(2));
+async function run(args) {
   const commit = git(["rev-parse", "--verify", `${args.base}^{commit}`]).trim();
   const sources = args.sources.split(",").filter(Boolean);
   const oracles = fs
@@ -576,9 +587,7 @@ async function main() {
     .sort();
   const changedFiles = changedFilesSince(commit);
   if (args.planJson) {
-    process.stdout.write(
-      JSON.stringify(await computePlan(args, commit, sources, oracles, changedFiles))
-    );
+    await flushed(JSON.stringify(await computePlan(args, commit, sources, oracles, changedFiles)));
     return 0;
   }
   log(`base ${commit.slice(0, 12)} (${args.base}), ${changedFiles.length} changed files`);
@@ -614,39 +623,39 @@ async function main() {
     log(
       `${plan.unownedOnChangedLines} mutants on changed lines have no owner (oracle-gaps reports these as warnings in a full run)`
     );
-  const steps = plan.runs.length + (plan.lawsOnly.length > 0 ? 1 : 0);
+  const { run } = plan;
+  const steps = (run ? 1 : 0) + (plan.lawsOnly.length > 0 ? 1 : 0);
   if (steps === 0) {
     log("no oracle judges or reads this change: nothing to run");
     return 0;
   }
-  plan.runs.forEach((run, i) =>
+  if (run)
     log(
-      `step ${i + 1} of ${steps}: gap check (${run.kind}) of ${run.mutants} mutants in ${run.sources.length} sources, oracles ${run.oracles.map(base).join(", ")}`
-    )
-  );
+      `step 1 of ${steps}: gap check of ${run.ids.length} mutants in ${run.sources.length} sources, oracles ${run.oracles.map(base).join(", ")}`
+    );
   if (plan.lawsOnly.length > 0)
     log(`step ${steps} of ${steps}: laws of ${plan.lawsOnly.map(([o]) => base(o)).join(", ")}`);
   if (args.dryRun) return 0;
-  let status = 0;
-  for (const run of plan.runs) {
-    const scope =
-      run.kind === "only"
-        ? ["--only", run.ids.join(",")]
-        : run.kind === "changed-lines"
-          ? ["--diff-base", commit]
-          : [];
-    status = Math.max(status, gapCheck(scope, run.sources, args.extra, run.oracles));
-  }
+  let status = run ? gapCheck(run, args.extra) : 0;
   if (plan.lawsOnly.length > 0) status = Math.max(status, laws(plan.lawsOnly.map(([o]) => o)));
   return status;
 }
 
+async function main() {
+  let args = { dryRun: false, planJson: false };
+  let status = 2;
+  try {
+    args = parseCli(process.argv.slice(2));
+    status = await run(args);
+  } catch (error) {
+    console.error(`oracle-affected: error: ${error.message}`);
+  }
+  // The last line of a run, after the gap check and the laws: oracle-gaps' own `done` line comes
+  // before the laws. A dry run prints none, and the planner child's stdout is its plan.
+  if (!args.dryRun && !args.planJson) await flushed(`oracle-affected: done ${status}\n`);
+  return status;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().then(
-    (status) => process.exit(status),
-    (error) => {
-      console.error(`oracle-affected: error: ${error.message}`);
-      process.exit(2);
-    }
-  );
+  main().then((status) => process.exit(status));
 }

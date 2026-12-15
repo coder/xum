@@ -46,8 +46,9 @@ function validationFailure(
 }
 
 /**
- * Submits the task's structured output. TaskService reads it from the call in history when the
- * task's final report is taken (resolveFinalAgentReportArgs), so the call wakes no one.
+ * Submits the task's structured output. The reader takes it from the call in history when the
+ * task's final report is taken (TaskService for a workflow step, `xum run` for its run), so the
+ * call wakes no one.
  */
 export const createAgentReportTool: ToolFactory = (config: ToolConfiguration) => {
   const outputSchema = requireOutputSchema(config);

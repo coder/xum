@@ -78,18 +78,13 @@ export function isBashOnlyWorkspace(input: BashOnlyWorkspaceInput): boolean {
 }
 
 /**
- * Headless callers (`xum run`, ACP) turn off ask_user_question because no user can answer it; no
- * user can answer a sandbox approval card there either. A sub-agent has no user either: its own
- * denial of ask_user_question is in the agent policy, not the caller's `toolPolicy`, so without
- * this its approval card waited forever (Codex review).
+ * Whether no user can answer this turn's question or approval card: its caller policy turns
+ * ask_user_question off. A headless process (`xum run`, `xum workflow`) adds that rule to every
+ * turn, children included (TurnRequestBuilderBindings.noInteractiveUser), and an ACP root adds it
+ * to its own turns. A child of an interactive process asks its user like any other workspace.
  */
-export function hasNoInteractiveUser(
-  isSubagentWorkspace: boolean,
-  toolPolicy?: ToolPolicy
-): boolean {
-  return (
-    isSubagentWorkspace || applyToolPolicyToNames(["ask_user_question"], toolPolicy).length === 0
-  );
+export function hasNoInteractiveUser(toolPolicy?: ToolPolicy): boolean {
+  return applyToolPolicyToNames(["ask_user_question"], toolPolicy).length === 0;
 }
 
 export interface ToolModeInput extends BashOnlyWorkspaceInput {

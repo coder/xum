@@ -125,7 +125,7 @@ import {
 const WATCHER_MAX_EXPIRY_HOURS = 8760;
 
 // -----------------------------------------------------------------------------
-// ask_user_question (interactive questions for top-level agents)
+// ask_user_question (interactive questions)
 // -----------------------------------------------------------------------------
 
 export { AskUserQuestionQuestionSchema, AskUserQuestionToolArgsSchema };
@@ -809,8 +809,9 @@ export const TaskAwaitToolCompletedResultSchema = z
     taskId: z.string(),
     reportMarkdown: z.string(),
     /**
-     * Set when this report came from a turn the sub-agent's own background monitor started after
-     * its final report (that report's ISO time). The parent never asked for it.
+     * Set when this report came from a turn the sub-agent's own background monitor, or the user's
+     * answer to its question, started after its final report (that report's ISO time). The parent
+     * never asked for it.
      */
     lateAfter: z.string().optional(),
     handleKind: TaskHandleKindSchema.optional(),
@@ -1050,7 +1051,7 @@ export const BashOnlyTaskSendMessageToolArgsSchema = TaskSendMessageToolArgsSche
     .boolean()
     .nullish()
     .describe(
-      "True: block until your own descendant answers this message and print the answer. Default: return once the message is delivered or queued."
+      "True: wake your own descendant if it is idle, block until it answers this message and print the answer. Default: return once the message is delivered or queued; to your own descendant only while another xum tool call holds its output, else the send is refused."
     ),
 }).strict();
 

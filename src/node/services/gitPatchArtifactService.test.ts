@@ -245,6 +245,9 @@ describe("GitPatchArtifactService coordination", () => {
       id,
       name: id,
       parentWorkspaceId: parentId,
+      // As TaskService writes a sub-agent row: without it, the next load backfills the field and
+      // persists that through a config reload of its own.
+      creatorWorkspaceId: parentId,
       agentId: "exec",
       agentType: "exec",
       taskStatus: "reported" as const,

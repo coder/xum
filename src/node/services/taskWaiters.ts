@@ -36,7 +36,7 @@ export interface CompletedAgentReportCacheEntry {
   planFilePath?: string;
   structuredOutput?: unknown;
   title?: string;
-  // Final settings the child reported with (post plan-to-exec handoff), not the launch snapshot.
+  // Final settings the child reported with, not the launch snapshot.
   model?: string;
   thinkingLevel?: ThinkingLevel;
   // Ancestor workspace IDs captured when the report was cached.

@@ -14,6 +14,7 @@ import {
 import type { BridgeCallRecord, EndedBridgeCallRecord } from "@/common/types/stream";
 import { MODEL_ONLY_TOOL_NOTIFICATIONS_FIELD } from "@/common/utils/tools/internalToolResultFields";
 import { readBridgeCalls } from "./bridgeCallLog";
+import { bridgedCallOf } from "./bridgedCall";
 import type { XumCliLaunch } from "./shim";
 import { BashCallResultTake } from "./tokenRegistry";
 import {
@@ -302,6 +303,99 @@ describe("XumToolBridgeService", () => {
         .bash.openCall("c")
     ).toBeNull();
   });
+});
+
+describe("the calls that hold a sub-agent's output", () => {
+  /**
+   * A bridge with a blocking `task` stand-in that records child c1 and runs until `finish` or its
+   * signal aborts, and a `task_send_message` stand-in that answers whether its target is held.
+   */
+  async function holdingBridge(sideLog?: { sessionsDir: string }) {
+    const home = new DisposableTempDir("xum-tool-bridge-holders");
+    tempDirs.push(home);
+    const bridge = new XumToolBridgeService({
+      xumHome: home.path,
+      cliLaunch: SOURCE_CLI,
+      ...(sideLog != null ? { sideLog } : {}),
+    });
+    services.push(bridge);
+    const recorded = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const turn = bridge.forTurn({ workspaceId: "ws-a", messageId: "m1", agentId: "exec" });
+    turn.publishTools({
+      task: tool({
+        inputSchema: z.object({ prompt: z.string() }),
+        execute: async (_input, options) => {
+          await bridgedCallOf(options)?.started({ kind: "tasks", taskIds: ["c1"] });
+          recorded.resolve();
+          const aborted = new Promise<void>((resolve) =>
+            options.abortSignal?.addEventListener("abort", () => resolve(), { once: true })
+          );
+          await Promise.race([finish.promise, aborted]);
+          return options.abortSignal?.aborted === true ? { error: "Interrupted" } : { done: true };
+        },
+      }),
+      task_send_message: tool({
+        inputSchema: z.object({ task_id: z.string() }),
+        execute: (input, options) => ({ held: bridgedCallOf(options)?.isHeld(input.task_id) }),
+      }),
+    });
+    const grant = await openCall(bridge, "ws-a", "bash-1", turn);
+    const call = (name: string, input: object) =>
+      fetch(`${grant.env[XUM_TOOL_URL_ENV]}/call`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${grant.env[XUM_TOOL_TOKEN_ENV]}` },
+        body: JSON.stringify({ name, input }),
+      }).then((answer) => answer.text());
+    const isHeld = async (taskId: string) => {
+      const answer = JSON.parse(await call("task_send_message", { task_id: taskId })) as {
+        result: { parts: Array<{ text: string }> };
+      };
+      return (JSON.parse(answer.result.parts[0]?.text ?? "{}") as { held?: boolean }).held;
+    };
+    return { bridge, call, isHeld, recorded: recorded.promise, finish };
+  }
+
+  test("a child is held from the moment its call records it until that call ends", async () => {
+    const { call, isHeld, recorded, finish } = await holdingBridge();
+    expect(await isHeld("c1")).toBe(false);
+
+    const task = call("task", { prompt: "go" });
+    await recorded;
+    expect(await isHeld("c1")).toBe(true);
+    expect(await isHeld("c2")).toBe(false);
+
+    finish.resolve();
+    await task;
+    expect(await isHeld("c1")).toBe(false);
+  });
+
+  // The next start reads the call as open, as after a crash, and tells the workspace that the
+  // children lost the call that held their output. A call the agent's own shell ends still ends.
+  test.each([
+    { stopping: true, ended: false },
+    { stopping: false, ended: true },
+  ])(
+    "a call cut while Xum is stopping ($stopping) gets an end row ($ended)",
+    async ({ stopping, ended }) => {
+      const home = new DisposableTempDir("xum-tool-bridge-holders-log");
+      tempDirs.push(home);
+      const sessionsDir = path.join(home.path, "sessions");
+      await fs.mkdir(path.join(sessionsDir, "ws-a"), { recursive: true });
+      const { bridge, call, recorded } = await holdingBridge({ sessionsDir });
+      const task = call("task", { prompt: "go" });
+      await recorded;
+
+      if (stopping) bridge.beginShutdown();
+      // As the CLI's death or Xum's stop does: the call's signal aborts while it waits.
+      bridge.revokeWorkspace("ws-a");
+      await task;
+
+      const [record] = await readBridgeCalls(path.join(sessionsDir, "ws-a"));
+      expect(record?.work).toEqual({ kind: "tasks", taskIds: ["c1"] });
+      expect(record?.result != null).toBe(ended);
+    }
+  );
 });
 
 describe("a bash call's result and its bridged calls", () => {

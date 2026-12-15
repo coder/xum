@@ -320,10 +320,23 @@ function buildCreatorSection(
   metadata: WorkspaceMetadata,
   options: BuildSystemMessageFromSourcesOptions | undefined
 ): string {
-  const creatorId = metadata.parentWorkspaceId;
+  const creatorId = metadata.creatorWorkspaceId;
   if (creatorId == null || options?.creatorReachable !== true) return "";
   const send = CREATOR_SEND[options.toolMode ?? "flat"](creatorId);
   return `\n<creator>\nYour creator workspace: ${creatorId}. Send it interim status, findings and questions with ${send}.\n</creator>\n`;
+}
+
+/**
+ * The structured result the workspace owes: only for a turn that can call agent_report, which
+ * exists only where one was asked for (a workflow step's schema, or `xum run --output-schema`).
+ * Next to <creator>, after <environment>, for the same reason.
+ */
+function buildStructuredResultSection(
+  options: BuildSystemMessageFromSourcesOptions | undefined
+): string {
+  if (options?.structuredResultRequired !== true) return "";
+  const agentReport = promptToolName(options.toolMode ?? "flat", "agent_report");
+  return `\n<structured-result>\nYou owe a structured result: call ${agentReport} with it, as its input schema requires, before your final message.\n</structured-result>\n`;
 }
 
 /**
