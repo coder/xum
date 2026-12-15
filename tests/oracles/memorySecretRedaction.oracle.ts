@@ -3490,6 +3490,19 @@ oracleProperty({
           cap: 17,
         }),
       },
+      // With cut, the window ends before a run that could start a JWT and ends the redacted text.
+      {
+        name: "a cut window over a text that ends in a run that could start a JWT",
+        enters: ["character past the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          ...generated,
+          credential: null,
+          head: [PIECES.indexOf("x"), PIECES.indexOf(" ")],
+          tail: [PIECES.indexOf("eyJhbGciOi")],
+          cap: 2,
+          cut: true,
+        }),
+      },
     ],
   },
   resolve: resolveCap,
