@@ -3324,6 +3324,34 @@ const COOKIE_HEADERS_OVER_A_SEPARATOR: readonly CapWitness[] = [
   },
 ];
 
+// #8707: a cookie header behind an escaped quote whose line leaves a key's value open (a key's
+// quote, an auth scheme) over a cookie on the credential's line. The key's value reads over the
+// line break, and the header's value read on behind it to a quote in the next line's cookie, whose
+// header name it took: the rest of that cookie stayed readable.
+const VALUES_OPEN_BEHIND_AN_ESCAPED_HEADER: readonly CapWitness[] = [
+  {
+    name: "an escaped cookie header with a key's open quote over a curl cookie that the cap cuts",
+    head: ['\\"', "Cookie: ", "x", "'", "password=", '"'],
+    shape: "curl cookie with a word glued behind its quote",
+    cap: 40,
+    lineBreak: "\n",
+  },
+  {
+    name: "an escaped cookie header with a key's open quote over a U+2028 and a curl cookie that the cap cuts",
+    head: ['\\"', "Cookie: ", "x", "'", "password=", '"'],
+    shape: "curl cookie with a word glued behind its quote",
+    cap: 40,
+    lineBreak: "\u2028",
+  },
+  {
+    name: "an escaped cookie header with an auth scheme over a JSON cookie key that the cap cuts",
+    head: ['\\"', "Cookie: ", "x", '\\"', "Authorization: Bearer "],
+    shape: COOKIE_KEY_WITH_ESCAPES,
+    cap: 40,
+    lineBreak: "\n",
+  },
+];
+
 oracleProperty({
   id: "memory-redaction-cap-shows-only-its-own-text",
   owns: ["src/node/services/memorySecretRedaction.ts#redactWithinCap"],
@@ -3429,20 +3457,22 @@ oracleProperty({
           lineBreak: "\n",
         }),
       },
-      ...[...OPEN_QUOTES_OVER_A_KEY, ...COOKIE_HEADERS_OVER_A_SEPARATOR].map(
-        ({ name, head, shape, cap, lineBreak }) => ({
-          name,
-          enters: ["secret crossing the cap"],
-          build: (generated: CapHistory): CapHistory => ({
-            head: head.map((piece) => PIECES.indexOf(piece)),
-            credential: { shape: shapeNamed(shape), body: "BBBBBBBBBBBBBBBBBBBBBBBB", lead: 0 },
-            tail: [],
-            cap,
-            cut: generated.cut,
-            lineBreak,
-          }),
-        })
-      ),
+      ...[
+        ...OPEN_QUOTES_OVER_A_KEY,
+        ...COOKIE_HEADERS_OVER_A_SEPARATOR,
+        ...VALUES_OPEN_BEHIND_AN_ESCAPED_HEADER,
+      ].map(({ name, head, shape, cap, lineBreak }) => ({
+        name,
+        enters: ["secret crossing the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          head: head.map((piece) => PIECES.indexOf(piece)),
+          credential: { shape: shapeNamed(shape), body: "BBBBBBBBBBBBBBBBBBBBBBBB", lead: 0 },
+          tail: [],
+          cap,
+          cut: generated.cut,
+          lineBreak,
+        }),
+      })),
       {
         name: "a canary right past the cap",
         enters: ["character past the cap"],
