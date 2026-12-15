@@ -450,11 +450,11 @@ const MAIN_READS = [MAIN_KEY_VALUE_PATTERN, MAIN_BEARER_PATTERN];
 // Linear: the body and the array never fail and never backtrack, as `QUOTED_VALUE` is (a run of
 // body characters is one step, and the backslash run that ends the body is tried once at each of
 // its lengths); the name, the key's quote and the gaps are bounded, and the value is read once,
-// since the match ends it.
+// since the match ends it. A line ends at U+2028 and U+2029 too (see LINE_BREAK).
 const COOKIE_HEADER_PATTERN = new RegExp(
   String.raw`(?:(?<![\w-])|(?<=\\[nr]))` +
     String.raw`((?:Set-)?Cookie(?:\\{0,${ESCAPE_RUN_MAX}}["'])?[ \t]{0,${GAP_MAX}}:[ \t]{0,${GAP_MAX}})` +
-    String.raw`(?:\[(?:(?<=[[,\s])\\{0,${ESCAPE_RUN_MAX}}(?:"[^"\r\n]*"?|'[^'\r\n]*'?)|[^\]])*\]?|((?:\\{0,${ESCAPE_RUN_MAX}}["'])?)(?:[^\r\n"'\\]+|\\+(?![\\nr"']))*)`,
+    String.raw`(?:\[(?:(?<=[[,\s])\\{0,${ESCAPE_RUN_MAX}}(?:"[^"${LINE_BREAK_CHARS}]*"?|'[^'${LINE_BREAK_CHARS}]*'?)|[^\]])*\]?|((?:\\{0,${ESCAPE_RUN_MAX}}["'])?)(?:[^${LINE_BREAK_CHARS}"'\\]+|\\+(?![\\nr"']))*)`,
   "gi"
 );
 
@@ -519,7 +519,9 @@ interface HintState {
 
 const BACKSLASH = 92;
 const QUOTE = /["']/;
-const LINE_BREAK = /[\r\n]/;
+// U+2028 and U+2029 end a raw line as `\n` does, as in the key pass: a value read on over one took
+// the next line's key or header name and left that line's value readable (#8684).
+const LINE_BREAK = new RegExp(`[${LINE_BREAK_CHARS}]`);
 const BLANK = /[ \t]/;
 const ESCAPED_BREAK = /[nr]/;
 // An escaped tab also ends the word before a name (`a\tCookie:` in JSON text).
