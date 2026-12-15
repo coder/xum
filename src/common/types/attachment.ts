@@ -4,6 +4,7 @@
  */
 
 import type { AgentSkillScope } from "@/common/types/agentSkill";
+import type { TodoItem } from "@/common/types/tools";
 
 export interface PlanFileReferenceAttachment {
   type: "plan_file_reference";
@@ -19,10 +20,7 @@ export interface EditedFileReference {
 
 export interface TodoListAttachment {
   type: "todo_list";
-  todos: Array<{
-    content: string;
-    status: "pending" | "in_progress" | "completed";
-  }>;
+  todos: TodoItem[];
 }
 
 export interface EditedFilesReferenceAttachment {
