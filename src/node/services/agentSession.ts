@@ -12840,10 +12840,7 @@ export class AgentSession {
     if (!this.workspaceGoalService) {
       return;
     }
-    const action = silentContinuationGoalAction(
-      payload,
-      hasNoInteractiveUser(false, callerToolPolicy)
-    );
+    const action = silentContinuationGoalAction(payload, hasNoInteractiveUser(callerToolPolicy));
     if (action === "none") {
       return;
     }

@@ -321,6 +321,7 @@ import {
   ASK_USER_QUESTION_NOT_WAITING_MESSAGE,
   buildAskUserQuestionSummary,
   isAsyncAskUserQuestionOutput,
+  parseAskUserQuestionAnswerMetadata,
 } from "@/common/utils/tools/askUserQuestionSummary";
 import {
   AskUserQuestionToolArgsSchema,
@@ -4722,6 +4723,23 @@ export class WorkspaceService
     // stops anything else), so it cannot outlive the checkout. Same order as removal: stream
     // stop, then cleanup. Bounded: a throw here skips the checkout deletion (#5477).
     await this.backgroundProcessManager.cleanup(workspaceId, { failClosedAfterDrainTimeout: true });
+  }
+
+  /**
+   * What ends before archive writes archivedAt. Borrowed desktop viewers release input before
+   * archivedAt revokes their bridge identity (a snapshot archive closed them before its capture).
+   * An archived sub-agent runs again only once it is unarchived and reawakened, so an active one
+   * ends as task_stop ends it, and whoever waits on its report hears it was interrupted. The write
+   * then finds it interrupted, so its shared-desktop settlement leaves it alone.
+   */
+  private async endActivityBeforeArchiveWrite(
+    workspaceId: string,
+    options: { desktopSessionClosed: boolean }
+  ): Promise<void> {
+    if (!options.desktopSessionClosed) {
+      await this.closeDesktopSessionBestEffort(workspaceId, "archive");
+    }
+    await this.agentTaskIntegration?.stopAgentTaskForArchiveWhileTaskTreeLocked(workspaceId);
   }
 
   /**
@@ -12777,8 +12795,9 @@ export class WorkspaceService
         capturedWorktreeSnapshot = captureResult.data;
       }
 
-      // Let borrowed viewers release input before archivedAt revokes their bridge identity.
-      if (!needsSnapshotCapture) await this.closeDesktopSessionBestEffort(workspaceId, "archive");
+      await this.endActivityBeforeArchiveWrite(workspaceId, {
+        desktopSessionClosed: needsSnapshotCapture,
+      });
 
       // Set when this archive's write interrupted a shared-desktop child task.
       let interruptedSharedDesktopTask = false;
@@ -15918,10 +15937,94 @@ export class WorkspaceService
       return Err({ type: "unknown", raw: SEND_ID_REFUSED_MESSAGE });
     }
     using _inFlightSendIds = this.sendPreflight.trackInFlightSendIds(key, sendIds);
-    return await this.sendMessageWithIds(workspaceId, message, optionsWithoutSendId, {
-      ...internal,
-      sendIdentities,
-    });
+    return await this.sendManualMessage(
+      workspaceId,
+      message,
+      optionsWithoutSendId,
+      internal,
+      sendIdentities
+    );
+  }
+
+  /**
+   * A user's send under the ids sendMessage gave it. A user's answer to the question of a
+   * sub-agent that already reported can change that report, so it runs as a late turn of the
+   * parent when it can (sendQuestionAnswerAsLateTurn); every other send takes the plain path.
+   */
+  private async sendManualMessage(
+    workspaceId: string,
+    message: string,
+    options: SendMessageOptions & { fileParts?: FilePart[] },
+    internal: SendMessageInternalOptions | undefined,
+    sendIdentities: SendIdentity[]
+  ): Promise<Result<void, SendMessageError>> {
+    const lateTurn = (await this.answersReportedTask(workspaceId, options, sendIdentities))
+      ? await this.sendQuestionAnswerAsLateTurn(workspaceId, message, options, sendIdentities)
+      : undefined;
+    return (
+      lateTurn ??
+      (await this.sendMessageWithIds(workspaceId, message, options, {
+        ...internal,
+        sendIdentities,
+      }))
+    );
+  }
+
+  /** Whether a send is a new answer to the question of a sub-agent that already reported. */
+  private async answersReportedTask(
+    workspaceId: string,
+    options: SendMessageOptions,
+    sendIdentities: readonly SendIdentity[]
+  ): Promise<boolean> {
+    if (
+      parseAskUserQuestionAnswerMetadata(options.muxMetadata) == null ||
+      this.agentTaskIntegration?.getAgentTaskStatus(workspaceId) !== "reported"
+    ) {
+      return false;
+    }
+    // A resent answer that history already holds adds nothing: the plain path settles it with no
+    // turn, while a late turn would leave a continuation that no stream ever ends.
+    const sendIds = sendIdentities.map((identity) => identity.id);
+    return (await this.acceptedSendIds(workspaceId, sendIds)).size === 0;
+  }
+
+  /**
+   * Runs the answer as a late turn of the parent (TaskService
+   * reactivateReportedAgentTaskForQuestionAnswer), whose reply reaches the parent the way a
+   * monitor wake's does. The user's own send starts that turn under the turn's correlation, and
+   * its row keeps the answer metadata the question card reads. Undefined when the reactivation
+   * refused before the send ran, so the answer takes the plain path.
+   */
+  private async sendQuestionAnswerAsLateTurn(
+    workspaceId: string,
+    message: string,
+    options: SendMessageOptions & { fileParts?: FilePart[] },
+    sendIdentities: SendIdentity[]
+  ): Promise<Result<void, SendMessageError> | undefined> {
+    let sent: Result<void, SendMessageError> | undefined;
+    await this.agentTaskIntegration?.reactivateReportedAgentTaskForQuestionAnswer(
+      workspaceId,
+      message,
+      async (targetId, prompt, turnOptions, turnInternal) => {
+        const correlation = parseWorkspaceTurnTaskCorrelation(turnOptions.muxMetadata);
+        assert(
+          targetId === workspaceId && correlation != null,
+          "a question answer's late turn must be correlated and target the answered workspace"
+        );
+        sent = await this.sendMessageWithIds(
+          workspaceId,
+          prompt,
+          {
+            ...options,
+            muxMetadata: { ...options.muxMetadata, type: "workspace-turn-task", ...correlation },
+          },
+          // The user's input: a manual send under the ids its client gave it.
+          { ...turnInternal, acceptanceOrigin: "manual", sendIdentities }
+        );
+        return sent;
+      }
+    );
+    return sent;
   }
 
   /**
@@ -18786,12 +18889,6 @@ export class WorkspaceService
     options?: {
       mode?: "destructive" | "append-compaction-boundary" | null;
       deletePlanFile?: boolean;
-      /**
-       * append-compaction-boundary only: the boundary is appended only while this returns true,
-       * checked under the history write lock right before the append (see
-       * HistoryService.appendToHistoryIf for the contract). A refusal returns Err.
-       */
-      admitsAppend?: () => boolean;
     }
   ): Promise<Result<void>> {
     // Perf harness replay mode (XUM_REPLAY_TAPES): see truncateHistory. Checked first: compaction
@@ -19020,20 +19117,9 @@ export class WorkspaceService
         }
       }
 
-      const admitsAppend = options?.admitsAppend;
-      assert(
-        admitsAppend == null || replaceMode === "append-compaction-boundary",
-        "replaceHistory: admitsAppend applies to append-compaction-boundary mode only"
-      );
-      const appendResult =
-        admitsAppend != null
-          ? await this.historyService.appendToHistoryIf(workspaceId, messageToAppend, admitsAppend)
-          : await this.historyService.appendToHistory(workspaceId, messageToAppend);
+      const appendResult = await this.historyService.appendToHistory(workspaceId, messageToAppend);
       if (!appendResult.success) {
         return Err(`Failed to append summary message: ${appendResult.error}`);
-      }
-      if (appendResult.data === "refused") {
-        return Err("History append refused: its precondition no longer holds.");
       }
 
       this.forgetPromptCachePrefix(workspaceId);

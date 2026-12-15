@@ -196,8 +196,8 @@ import {
   type MuxMessageMetadata,
   type WorkspaceTurnTaskCorrelation,
 } from "@/common/types/message";
+import { waitsForUserAnswer } from "@/node/services/pendingUserAnswer";
 import {
-  createCompactionSummaryMessageId,
   createTaskFailureMessageId,
   createTaskReportMessageId,
 } from "@/node/services/utils/messageIds";
@@ -221,6 +221,7 @@ import {
   isSshSharedProjectDirRuntime,
   isWorktreeRuntime,
   runtimeModeSupportsSharedTaskWorkspace,
+  withoutCoderWorkspaceOwnership,
   type RuntimeConfig,
 } from "@/common/types/runtime";
 import type {
@@ -713,6 +714,32 @@ function monitorWakeLateAfter(
       ? continuationAnsweredAt(latestContinuation)
       : undefined;
   return laterIsoTime(child.reportedAt, answeredAt);
+}
+
+/**
+ * The parent of an inactive sub-agent that a late turn reactivates
+ * (TaskService.reactivateInactiveAgentTaskForLateTurn), or null: the workspace is no sub-agent, a
+ * workflow owns it (it reports through the runner's own journal path), it is archived, or its
+ * status is not one of `statuses`.
+ */
+function lateTurnParentWorkspaceId(
+  workspace: WorkspaceConfigEntry | undefined,
+  statuses: ReadonlyArray<WorkspaceConfigEntry["taskStatus"]>
+): string | null {
+  if (
+    workspace?.parentWorkspaceId == null ||
+    workspace.workflowTask != null ||
+    isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt) ||
+    !statuses.includes(workspace.taskStatus)
+  ) {
+    return null;
+  }
+  return workspace.parentWorkspaceId;
+}
+
+/** A send refusal as text: its message, else its code. */
+function sendAgentTaskMessageErrorText(error: SendAgentTaskMessageError): string {
+  return "message" in error && error.message != null ? error.message : error.code;
 }
 
 /** The removal after the background-process check; guardLiveWriters gates the hold (#4761). */
@@ -2977,10 +3004,10 @@ function isActiveStartupTask(
 }
 
 /**
- * Whether startup recovery re-drives this row. Archived rows are not re-driven. Archiving stops a
- * task's stream but keeps its taskStatus (see isActiveAgentTaskEntry), and every send to an
- * archived workspace is refused, so a re-drive failed on every restart. An unarchive makes the row
- * an ordinary one again, and a task_send_message to it unarchives and reactivates it.
+ * Whether startup recovery re-drives this row. Archived rows are not re-driven. A row archived
+ * before archive stopped its task keeps its taskStatus (see isActiveAgentTaskEntry), and every
+ * send to an archived workspace is refused, so a re-drive failed on every restart. Unarchive
+ * makes the row an ordinary one again, and a task_send_message to it unarchives and reactivates it.
  */
 function isStartupRedriveCandidate(
   task: AgentTaskWorkspaceEntry,
@@ -4701,7 +4728,6 @@ export class TaskService implements AgentTaskIntegration {
   private readonly pendingTaskWorkspaceRemovals = new Map<string, Promise<Result<void>>>();
   private readonly gitPatchArtifactService: GitPatchArtifactService;
   private timelineRecorder: TimelineRecorder = NOOP_TIMELINE_RECORDER;
-  private readonly handoffInProgress = new Set<string>();
   /**
    * Hard-interrupted parent workspaces must not auto-resume until the next user message.
    * This closes races where descendants could report between parent interrupt and cascade cleanup.
@@ -9145,7 +9171,9 @@ export class TaskService implements AgentTaskIntegration {
           name: plan.workspaceName,
           title: plan.title,
           createdAt: plan.createdAt,
-          runtimeConfig: plan.taskRuntimeConfig,
+          // The parent's config until the launch writes the checkout's: a task runs on its
+          // parent's Coder workspace, shared or forked, and never owns it.
+          runtimeConfig: withoutCoderWorkspaceOwnership(plan.taskRuntimeConfig),
           // New rows have no legacy plan to migrate (#5174).
           remotePlanMigrated: true,
           aiSettings: { ...plan.childAiSettings },
@@ -11088,12 +11116,15 @@ export class TaskService implements AgentTaskIntegration {
     // tasks persisted with taskIsolation === "none".
     const workspacePath = plan.parentWorkspacePath;
     const trunkBranch = plan.parentBranchName ?? "main";
+    // The task runs on the parent's Coder workspace, which stays the parent's to stop or delete.
+    // The parent's own row is not touched.
+    const runtimeConfig = withoutCoderWorkspaceOwnership(plan.parentRuntimeConfig);
     // Build the runtime with the child's identity but the parent's checkout path. Worktree/SSH
     // runtimes honor this persisted path override (see *Runtime.getWorkspacePath), so cwd
     // resolution and ensureReady land in the shared parent checkout instead of a name-derived
     // directory that was never created. This mirrors the runtime rebuilt from the persisted entry.
     const runtimeForTaskWorkspace = createRuntimeForWorkspace({
-      runtimeConfig: plan.parentRuntimeConfig,
+      runtimeConfig,
       projectPath: plan.parentMeta.projectPath,
       name: plan.workspaceName,
       namedWorkspacePath: plan.parentWorkspacePath,
@@ -11104,7 +11135,7 @@ export class TaskService implements AgentTaskIntegration {
       initLogger,
       workspacePath,
       trunkBranch,
-      forkedRuntimeConfig: plan.parentRuntimeConfig,
+      forkedRuntimeConfig: runtimeConfig,
       sourceRuntimeConfigUpdate: undefined,
       runtimeForTaskWorkspace,
       forkedFromSource: false,
@@ -11800,7 +11831,9 @@ export class TaskService implements AgentTaskIntegration {
       name: plan.workspaceName,
       title: plan.args.title,
       createdAt: plan.createdAt,
-      runtimeConfig: plan.taskRuntimeConfig,
+      // The parent's config until the launch writes the checkout's: a task runs on its parent's
+      // Coder workspace, shared or forked, and never owns it.
+      runtimeConfig: withoutCoderWorkspaceOwnership(plan.taskRuntimeConfig),
       // New rows have no legacy plan to migrate (#5174).
       remotePlanMigrated: true,
       aiSettings: { ...childAiSettings },
@@ -11913,9 +11946,11 @@ export class TaskService implements AgentTaskIntegration {
      */
     stopFence: ReadonlyMap<string, number> | null;
     /**
-     * Bash-monitor wakes only: the identity CAS reads the row it claims (monitorWakeLateAfter),
-     * and a reported row makes the turn's reports reach the parent late. The modes the parent and
-     * the child ran in decide how such a late turn reaches the parent (silentLateTurnNote).
+     * Only for a turn the parent did not ask for, a bash-monitor wake or a user's answer to a
+     * reported child's question (reactivateInactiveAgentTaskForLateTurn): the identity CAS reads
+     * the row it claims (monitorWakeLateAfter), and a reported row makes the turn's reports reach
+     * the parent late. The modes the parent and the child ran in decide how such a late turn
+     * reaches the parent (silentLateTurnNote).
      */
     monitorWake?: {
       parentBashOnly: boolean;
@@ -12391,24 +12426,48 @@ export class TaskService implements AgentTaskIntegration {
     send: WorkspaceTurnHost["sendMessage"]
   ): Promise<Result<void, string> | null> {
     assert(workspaceId.length > 0, "reactivateInactiveAgentTaskFromBashMonitorWake: workspaceId");
+    return this.reactivateInactiveAgentTaskForLateTurn(workspaceId, prompt, send, [
+      "reported",
+      "interrupted",
+    ]);
+  }
+
+  /**
+   * Run a user's answer to the question of a sub-agent that already reported as a late turn, as
+   * a bash-monitor wake runs (reactivateInactiveAgentTaskFromBashMonitorWake): the answer can
+   * change that report, so the turn's reply reaches the parent as a late report. A running or
+   * interrupted child's own turn takes the answer, and its report then answers the parent.
+   */
+  async reactivateReportedAgentTaskForQuestionAnswer(
+    workspaceId: string,
+    prompt: string,
+    send: WorkspaceTurnHost["sendMessage"]
+  ): Promise<Result<void, string> | null> {
+    assert(workspaceId.length > 0, "reactivateReportedAgentTaskForQuestionAnswer: workspaceId");
+    return this.reactivateInactiveAgentTaskForLateTurn(workspaceId, prompt, send, ["reported"]);
+  }
+
+  /**
+   * A turn the parent did not ask for, aimed at an inactive sub-agent in one of `statuses`, runs
+   * as a fresh parent-owned continuation whose reports reach the parent late. Null when the
+   * workspace is not such a child, so the caller sends the turn the plain way.
+   */
+  private async reactivateInactiveAgentTaskForLateTurn(
+    workspaceId: string,
+    prompt: string,
+    send: WorkspaceTurnHost["sendMessage"],
+    statuses: ReadonlyArray<WorkspaceConfigEntry["taskStatus"]>
+  ): Promise<Result<void, string> | null> {
     // Event lock only: the wake dispatcher's removal counterpart nests task-tree -> bash-monitor
     // history locks, so taking the tree lock from a wake would invert that order. Removal and
     // archive races are caught by createWorkspaceTurn's own lifecycle admission instead.
     return this.workspaceEventLocks.withLock(workspaceId, async () => {
-      const cfg = this.config.loadConfigOrDefault();
-      const entry = findWorkspaceEntry(cfg, workspaceId);
-      const parentWorkspaceId = entry?.workspace.parentWorkspaceId;
-      if (
-        entry == null ||
-        parentWorkspaceId == null ||
-        // Workflow-owned children report through the runner's own journal path.
-        entry.workspace.workflowTask != null ||
-        isWorkspaceArchived(entry.workspace.archivedAt, entry.workspace.unarchivedAt)
-      ) {
-        return null;
-      }
-      const status = entry.workspace.taskStatus;
-      if (status !== "reported" && status !== "interrupted") {
+      const workspace = findWorkspaceEntry(
+        this.config.loadConfigOrDefault(),
+        workspaceId
+      )?.workspace;
+      const parentWorkspaceId = lateTurnParentWorkspaceId(workspace, statuses);
+      if (workspace == null || parentWorkspaceId == null) {
         return null;
       }
       const monitorWake = {
@@ -12417,11 +12476,11 @@ export class TaskService implements AgentTaskIntegration {
       };
       // A live continuation (any ancestor's) keeps owning the child's turns; the plain wake
       // continues it through history inheritance.
-      const currentExecution =
-        entry.workspace.taskExecutionId != null
-          ? (await this.getDescendantAgentTaskExecutionSnapshot(parentWorkspaceId, workspaceId))
-              ?.record
-          : undefined;
+      const currentExecution = await this.readLatestContinuation(
+        parentWorkspaceId,
+        workspaceId,
+        workspace
+      );
       if (isActiveWorkspaceTurnTaskStatus(currentExecution?.status)) {
         return null;
       }
@@ -12439,19 +12498,24 @@ export class TaskService implements AgentTaskIntegration {
         // descendant owed when the cascade latched it (#5377), and new monitor input stays
         // automatic after a Stop (AgentSession.isAutomaticSendBlocked), so a wake overlapping a
         // Stop is the wake-after-Stop order. The wake dispatcher retries a wake refused during
-        // a Stop instead of sending it plainly.
+        // a Stop instead of sending it plainly. A user's answer is the user's own input, which
+        // runs after a Stop as any manual send does; one refused during a Stop takes the plain
+        // path, which refuses it too.
         stopFence: null,
         monitorWake: { ...monitorWake, latestContinuation: currentExecution },
       });
-      if (result.success) {
-        return Ok(undefined);
-      }
-      return Err(
-        "message" in result.error && result.error.message != null
-          ? result.error.message
-          : result.error.code
-      );
+      return result.success ? Ok(undefined) : Err(sendAgentTaskMessageErrorText(result.error));
     });
+  }
+
+  /** The child's newest continuation, if it has one (taskExecutionId names it). */
+  private async readLatestContinuation(
+    parentWorkspaceId: string,
+    taskId: string,
+    workspace: WorkspaceConfigEntry
+  ): Promise<WorkspaceTurnSnapshot | undefined> {
+    if (workspace.taskExecutionId == null) return undefined;
+    return (await this.getDescendantAgentTaskExecutionSnapshot(parentWorkspaceId, taskId))?.record;
   }
 
   /**
@@ -14351,10 +14415,40 @@ export class TaskService implements AgentTaskIntegration {
     return Ok({ stoppedTaskIds: stopped.data.stoppedTaskIds });
   }
 
+  /**
+   * The archive of a sub-agent (WorkspaceService.archiveUnlocked, under its task-tree lock). An
+   * archived sub-agent runs again only once it is unarchived and reawakened, so an active one is
+   * stopped as task_stop stops it. Its waiters get the answer every wait on an interrupted task
+   * gets, so a wait from before the archive and one after it read the same. An inactive one is
+   * left alone, so a cascade (it archives only inactive sub-agents) never takes the stop's mutex
+   * under the lifecycle locks a model-facing archive holds: the order is task-tree, mutex,
+   * lifecycle.
+   */
+  async stopAgentTaskForArchiveWhileTaskTreeLocked(workspaceId: string): Promise<void> {
+    const workspace = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    if (workspace?.parentWorkspaceId == null) return;
+    const isStreaming = (id: string) => this.aiService.isStreaming(id);
+    if (!isActiveAgentTaskEntry(workspace, isStreaming) && !isStreaming(workspaceId)) return;
+    // Its own jobs hold the report it wrote (holdForOwnProcesses). The archive ended them, so the
+    // hold's resume is refused and sends that report instead (releaseHeldReport).
+    if (this.ownProcessHolds.has(workspaceId)) return;
+    const stopped = await this.stopDescendantAgentTaskUnderLifecycleLock(
+      workspace.parentWorkspaceId,
+      workspaceId,
+      true,
+      "Task interrupted"
+    );
+    if (!stopped.success) {
+      log.warn("Failed to stop an archived sub-agent", { workspaceId, error: stopped.error });
+    }
+  }
+
   private async stopDescendantAgentTaskUnderLifecycleLock(
     ancestorWorkspaceId: string,
     taskId: string,
-    drainQueue = true
+    drainQueue = true,
+    /** What the stopped tasks' report waiters reject with. */
+    waiterRejection = "Task stopped"
   ): Promise<Result<{ stoppedTaskIds: string[]; latchedTaskIds: readonly string[] }, string>> {
     const stoppedTaskIds: string[] = [];
     const metadataToEmit = new Set<string>();
@@ -14459,7 +14553,7 @@ export class TaskService implements AgentTaskIntegration {
         if (interrupted) goalPausesOwed.push(id);
         if (transitioned) {
           this.recordTaskInterrupted(id, parentWorkspaceId);
-          this.rejectWaiters(id, new Error("Task stopped"));
+          this.rejectWaiters(id, new Error(waiterRejection));
           metadataToEmit.add(id);
         }
         stoppedTaskIds.push(id);
@@ -17269,6 +17363,14 @@ export class TaskService implements AgentTaskIntegration {
     return Ok(undefined);
   }
 
+  /**
+   * Whether a workflow timeout soft-stops the task's live turn. A turn that waits for its user's
+   * answer is not slow: it keeps streaming, and the finalization prompt waits for its end (queued).
+   */
+  private cutsTimedOutTurn(taskId: string): boolean {
+    return this.aiService.isStreaming(taskId) && !waitsForUserAnswer(taskId);
+  }
+
   async requestAgentFinalReportForTimeout(
     taskId: string,
     options: {
@@ -17318,7 +17420,7 @@ export class TaskService implements AgentTaskIntegration {
     if (reservation.alreadyPrompted) {
       return "prompted";
     }
-    if (this.aiService.isStreaming(taskId)) {
+    if (this.cutsTimedOutTurn(taskId)) {
       await this.aiService.stopStream(taskId, {
         soft: true,
         abandonPartial: false,
@@ -21760,8 +21862,8 @@ export class TaskService implements AgentTaskIntegration {
    *
    * The child steps run as a chain: finalizeChildStreamEndTurn → readChildStreamEndReport →
    * settleInterruptedOrReportedChild → holdChildForBlockingDescendants →
-   * holdChildForBlockingWorkflowsAndTurns → holdChildForNonblockingWork → publishOrHandOffChild →
-   * publishChildFinalReport, or handoffPlanLikeChild → reconcileCutBeforeContinuation →
+   * holdChildForBlockingWorkflowsAndTurns → holdChildForNonblockingWork → publishChildReport →
+   * publishChildFinalReport, or publishProposedPlanOrContinue → reconcileCutBeforeContinuation →
    * handleQueueCutContinuation → deferChildStreamEndToContinuation, or
    * recoverIncompleteChildStreamEnd. Each step starts the next one in the same tick as its own
    * last await, so no collaborator call, status write or decision runs a microtask later than it
@@ -21828,8 +21930,8 @@ export class TaskService implements AgentTaskIntegration {
     // answer (the ledger can still turn that into `indeterminate`: see
     // StreamEndLedger.resolveStreamEndDecision), and it does so before the cleanup of the
     // reported task, as a plan-like task's final response always did.
-    // The answer still matters to a propose_plan result (the plan hand-off) and to a final
-    // response on any other row (a plan-like task's final response is no report).
+    // The answer still matters to a propose_plan result (a plan-like task's report) and to a
+    // final response on any other row (a plan-like task's final response is no report).
     const probeDecidesReport =
       proposePlanResult != null || (finalAgentReportArgs != null && status !== "reported");
     const isPlanLike = probeDecidesReport ? await this.isPlanLikeTaskWorkspace(entry) : false;
@@ -21873,11 +21975,11 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<"deferred" | undefined> {
     const { workspaceId, entry, streamAttemptId, taskOrigin } = state;
     // Stream-end settlement: interrupted tasks must settle all pending waiters.
-    // A workflow-owned plan step that successfully called propose_plan is already complete,
-    // even if the interruption status landed before the provider emitted stream-end.
+    // A plan-like task that successfully called propose_plan is already complete, even if the
+    // interruption status landed before the provider emitted stream-end.
     if (state.status === "interrupted") {
-      if (state.isPlanLike && state.proposePlanResult && entry.workspace.workflowTask != null) {
-        await this.handleSuccessfulWorkflowProposePlan({
+      if (state.isPlanLike && state.proposePlanResult) {
+        await this.publishProposedPlan({
           workspaceId,
           entry,
           proposePlanResult: state.proposePlanResult,
@@ -21910,10 +22012,10 @@ export class TaskService implements AgentTaskIntegration {
   private async holdChildForBlockingDescendants(
     state: ChildStreamEndState
   ): Promise<"deferred" | undefined> {
-    const { workspaceId, entry, taskIndex } = state;
+    const { workspaceId, taskIndex } = state;
     if (
       state.reportArgs == null &&
-      !(state.isPlanLike && state.proposePlanResult && entry.workspace.workflowTask != null) &&
+      !(state.isPlanLike && state.proposePlanResult) &&
       (await this.interruptTaskRecoveryForInactiveWorkflowOwner(
         workspaceId,
         state.cfg,
@@ -22011,7 +22113,7 @@ export class TaskService implements AgentTaskIntegration {
       }
       return;
     }
-    return this.publishOrHandOffChild(state);
+    return this.publishChildReport(state);
   }
 
   /**
@@ -22529,7 +22631,7 @@ export class TaskService implements AgentTaskIntegration {
     const { held } = hold;
     if (held.kind === "task-report") {
       const { reportArgs } = held.turn;
-      await this.publishOrHandOffChild(
+      await this.publishChildReport(
         reportArgs == null
           ? held.turn
           : { ...held.turn, reportArgs: withReportNotes(reportArgs, note) }
@@ -22617,10 +22719,10 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * Holds the task while parent guidance is pending, else publishes its final report or hands off
-   * its proposed plan. No await, so it returns the next step's promise, or undefined for the hold.
+   * Holds the task while parent guidance is pending, else publishes its final report or its
+   * proposed plan. No await, so it returns the next step's promise, or undefined for the hold.
    */
-  private publishOrHandOffChild(
+  private publishChildReport(
     state: ChildStreamEndState
   ): Promise<"deferred" | undefined> | undefined {
     // Parent corrections queued for the next task turn supersede any report emitted by the old
@@ -22630,7 +22732,7 @@ export class TaskService implements AgentTaskIntegration {
       return;
     }
     if (state.reportArgs) return this.publishChildFinalReport(state, state.reportArgs);
-    return this.handoffPlanLikeChild(state);
+    return this.publishProposedPlanOrContinue(state);
   }
 
   /**
@@ -22686,38 +22788,17 @@ export class TaskService implements AgentTaskIntegration {
     }
   }
 
-  /** Completes a plan-like task's successful propose_plan: a workflow step, or an exec handoff. */
-  private async handoffPlanLikeChild(state: ChildStreamEndState): Promise<"deferred" | undefined> {
-    const { workspaceId, entry, streamAttemptId, taskOrigin } = state;
+  /** A plan-like task's successful propose_plan is its report; any other end continues. */
+  private async publishProposedPlanOrContinue(
+    state: ChildStreamEndState
+  ): Promise<"deferred" | undefined> {
     if (state.isPlanLike && state.proposePlanResult) {
-      if (entry.workspace.workflowTask != null) {
-        await this.handleSuccessfulWorkflowProposePlan({
-          workspaceId,
-          entry,
-          proposePlanResult: state.proposePlanResult,
-          reportedAttempt: taskOrigin.ownedAttempt,
-          streamAttemptId,
-        });
-        return;
-      }
-      // A non-workflow plan task's propose_plan is no terminal report: the attempt continues in
-      // exec. Decide (and wake the held queue) before the handoff, as for any other non-report
-      // end above: the kickoff's admission reads a still-pending decision for its attempt as
-      // stale and would be refused, leaving the task running with no exec turn.
-      this.streamEndLedger.resolveStreamEndDecision(
-        workspaceId,
-        this.streamEndLedger.findPendingStreamEndDecision(
-          workspaceId,
-          taskOrigin.ownedAttempt,
-          taskOrigin.unownedAttemptId
-        ),
-        "nonreport"
-      );
-      await this.handleSuccessfulProposePlanAutoHandoff({
-        workspaceId,
-        entry,
+      await this.publishProposedPlan({
+        workspaceId: state.workspaceId,
+        entry: state.entry,
         proposePlanResult: state.proposePlanResult,
-        streamAttemptId,
+        reportedAttempt: state.taskOrigin.ownedAttempt,
+        streamAttemptId: state.streamAttemptId,
       });
       return;
     }
@@ -22994,7 +23075,7 @@ export class TaskService implements AgentTaskIntegration {
       return "none";
     }
     // Defense in depth (set_goal is already refused there): a child pinned to plan, compact or a
-    // plan-like agent never gets a goal turn; the caller's normal report / plan handoff applies.
+    // plan-like agent never gets a goal turn; the caller's normal report / proposed plan applies.
     if (!(await this.canChildAgentDriveGoal(workspaceId))) return "none";
     // Fail closed when the pinned agent is unavailable (#5402): pause; the normal path applies.
     const childEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
@@ -24094,7 +24175,11 @@ export class TaskService implements AgentTaskIntegration {
     }
   }
 
-  private async handleSuccessfulWorkflowProposePlan(args: {
+  /**
+   * A plan-like task's successful propose_plan: the plan file is its report. A workflow step that
+   * asked for structured output fails instead, and a missing plan file asks for propose_plan again.
+   */
+  private async publishProposedPlan(args: {
     workspaceId: string;
     entry: { projectPath: string; workspace: WorkspaceConfigEntry };
     proposePlanResult: { planPath: string };
@@ -24102,112 +24187,23 @@ export class TaskService implements AgentTaskIntegration {
     /** The ended stream's attempt: every write below is CAS'd on it (see AttemptFence). */
     streamAttemptId: AttemptFence;
   }): Promise<void> {
-    assert(
-      args.workspaceId.length > 0,
-      "handleSuccessfulWorkflowProposePlan: workspaceId must be non-empty"
-    );
+    assert(args.workspaceId.length > 0, "publishProposedPlan: workspaceId must be non-empty");
     assert(
       args.proposePlanResult.planPath.length > 0,
-      "handleSuccessfulWorkflowProposePlan: planPath must be non-empty"
+      "publishProposedPlan: planPath must be non-empty"
     );
 
     if (args.entry.workspace.workflowTask?.outputSchema !== undefined) {
-      const error = new Error(
-        "Workflow plan agents return { reportMarkdown, planFilePath }; do not provide schema/outputSchema."
-      );
-      let planFailureSuperseded = false;
-      let transitionedToInterrupted = false;
-      let parentWorkspaceId = args.entry.workspace.parentWorkspaceId;
-      await this.editWorkspaceEntry(
-        args.workspaceId,
-        (workspace) => {
-          transitionedToInterrupted = false;
-          planFailureSuperseded = rowSupersedes(workspace, args.streamAttemptId);
-          if (planFailureSuperseded) return;
-          transitionedToInterrupted = workspace.taskStatus !== "interrupted";
-          parentWorkspaceId = workspace.parentWorkspaceId;
-          workspace.taskStatus = "interrupted";
-          markChildGoalPauseOwed(workspace);
-          workspace.taskLaunchError = error.message;
-        },
-        { allowMissing: true }
-      );
-      if (transitionedToInterrupted) {
-        this.recordTaskInterrupted(args.workspaceId, parentWorkspaceId);
-      }
-      if (!planFailureSuperseded) await this.settleChildGoalPause(args.workspaceId);
-      // Waiters of a row another writer re-admitted belong to that attempt, not this failure.
-      if (!planFailureSuperseded) this.rejectWaiters(args.workspaceId, error);
-      await this.emitWorkspaceMetadata(args.workspaceId);
+      await this.failPlanStepThatAskedForOutputSchema(args);
       return;
     }
 
-    let planSummary: { content: string; path: string } | null = null;
-    try {
-      const info = await this.workspaceService.getInfo(args.workspaceId);
-      if (!info) {
-        log.error("Workflow plan completion could not read workspace metadata", {
-          workspaceId: args.workspaceId,
-        });
-      } else {
-        const runtime = createRuntimeForWorkspace(info);
-        const planResult = await readPlanFile(
-          runtime,
-          await resolvePlanFileLocation(this.config, runtime, info, this.historyService.locks)
-        );
-        if (planResult.exists && planResult.content.trim().length > 0) {
-          if (planResult.path !== args.proposePlanResult.planPath) {
-            log.debug("Workflow plan completion using canonical plan file path", {
-              workspaceId: args.workspaceId,
-              proposedPlanPath: args.proposePlanResult.planPath,
-              canonicalPlanPath: planResult.path,
-            });
-          }
-          planSummary = { content: planResult.content, path: planResult.path };
-        } else {
-          log.error("Workflow plan completion did not find non-empty plan file content", {
-            workspaceId: args.workspaceId,
-            planPath: args.proposePlanResult.planPath,
-            canonicalPlanPath: planResult.path,
-          });
-        }
-      }
-    } catch (error: unknown) {
-      log.error("Workflow plan completion failed to read plan file", {
-        workspaceId: args.workspaceId,
-        planPath: args.proposePlanResult.planPath,
-        error,
-      });
-    }
-
+    const planSummary = await this.readProposedPlanSummary(
+      args.workspaceId,
+      args.proposePlanResult.planPath
+    );
     if (planSummary == null) {
-      // No plan content: this propose_plan is no terminal report after all, so the attempt
-      // continues. Decide (and wake the held queue) before the completion prompt, as for any
-      // other non-report end: the prompt's admission reads a still-pending decision for its
-      // attempt as stale and would be refused, leaving the task awaiting a report forever.
-      this.streamEndLedger.resolveStreamEndDecision(
-        args.workspaceId,
-        this.streamEndLedger.findPendingStreamEndDecision(
-          args.workspaceId,
-          args.reportedAttempt,
-          args.reportedAttempt == null ? (args.streamAttemptId ?? undefined) : undefined
-        ),
-        "nonreport"
-      );
-      await this.editActiveWorkspaceEntry(
-        args.workspaceId,
-        (workspace) => {
-          if (rowSupersedes(workspace, args.streamAttemptId)) return;
-          workspace.taskStatus = "awaiting_report";
-          workspace.reportedAt = undefined;
-        },
-        { allowMissing: true }
-      );
-      await this.emitWorkspaceMetadata(args.workspaceId);
-      await this.promptTaskForRequiredCompletionTool(args.workspaceId, {
-        reason: "stream_end",
-        expectedAttemptId: args.streamAttemptId,
-      });
+      await this.askAgainForProposedPlan(args);
       return;
     }
 
@@ -24230,247 +24226,120 @@ export class TaskService implements AgentTaskIntegration {
     }
   }
 
-  private async handleSuccessfulProposePlanAutoHandoff(args: {
+  /** A workflow plan step that asked for structured output fails: its plan is its only result. */
+  private async failPlanStepThatAskedForOutputSchema(args: {
     workspaceId: string;
     entry: { projectPath: string; workspace: WorkspaceConfigEntry };
-    proposePlanResult: { planPath: string };
-    /** The ended stream's attempt: the handoff's writes are CAS'd on it (see AttemptFence). */
     streamAttemptId: AttemptFence;
   }): Promise<void> {
-    assert(
-      args.workspaceId.length > 0,
-      "handleSuccessfulProposePlanAutoHandoff: workspaceId must be non-empty"
+    const error = new Error(
+      "Workflow plan agents return { reportMarkdown, planFilePath }; do not provide schema/outputSchema."
     );
-    assert(
-      args.proposePlanResult.planPath.length > 0,
-      "handleSuccessfulProposePlanAutoHandoff: planPath must be non-empty"
+    let planFailureSuperseded = false;
+    let transitionedToInterrupted = false;
+    let parentWorkspaceId = args.entry.workspace.parentWorkspaceId;
+    await this.editWorkspaceEntry(
+      args.workspaceId,
+      (workspace) => {
+        transitionedToInterrupted = false;
+        planFailureSuperseded = rowSupersedes(workspace, args.streamAttemptId);
+        if (planFailureSuperseded) return;
+        transitionedToInterrupted = workspace.taskStatus !== "interrupted";
+        parentWorkspaceId = workspace.parentWorkspaceId;
+        workspace.taskStatus = "interrupted";
+        markChildGoalPauseOwed(workspace);
+        workspace.taskLaunchError = error.message;
+      },
+      { allowMissing: true }
     );
-
-    if (this.handoffInProgress.has(args.workspaceId)) {
-      log.debug("Skipping duplicate plan-task auto-handoff", { workspaceId: args.workspaceId });
-      return;
+    if (transitionedToInterrupted) {
+      this.recordTaskInterrupted(args.workspaceId, parentWorkspaceId);
     }
+    if (!planFailureSuperseded) await this.settleChildGoalPause(args.workspaceId);
+    // Waiters of a row another writer re-admitted belong to that attempt, not this failure.
+    if (!planFailureSuperseded) this.rejectWaiters(args.workspaceId, error);
+    await this.emitWorkspaceMetadata(args.workspaceId);
+  }
 
-    this.handoffInProgress.add(args.workspaceId);
-
+  /** The plan file's non-empty content and canonical path, or null when there is none to read. */
+  private async readProposedPlanSummary(
+    workspaceId: string,
+    planPath: string
+  ): Promise<{ content: string; path: string } | null> {
     try {
-      let planSummary: { content: string; path: string } | null = null;
-
-      try {
-        const info = await this.workspaceService.getInfo(args.workspaceId);
-        if (!info) {
-          log.error("Plan-task auto-handoff could not read workspace metadata", {
-            workspaceId: args.workspaceId,
-          });
-        } else {
-          const runtime = createRuntimeForWorkspace(info);
-          const planResult = await readPlanFile(
-            runtime,
-            await resolvePlanFileLocation(this.config, runtime, info, this.historyService.locks)
-          );
-          if (planResult.exists) {
-            planSummary = { content: planResult.content, path: planResult.path };
-          } else {
-            log.error("Plan-task auto-handoff did not find plan file content", {
-              workspaceId: args.workspaceId,
-              planPath: args.proposePlanResult.planPath,
+      const info = await this.workspaceService.getInfo(workspaceId);
+      if (!info) {
+        log.error("Plan completion could not read workspace metadata", {
+          workspaceId,
+        });
+      } else {
+        const runtime = createRuntimeForWorkspace(info);
+        const planResult = await readPlanFile(
+          runtime,
+          await resolvePlanFileLocation(this.config, runtime, info, this.historyService.locks)
+        );
+        if (planResult.exists && planResult.content.trim().length > 0) {
+          if (planResult.path !== planPath) {
+            log.debug("Plan completion using canonical plan file path", {
+              workspaceId,
+              proposedPlanPath: planPath,
+              canonicalPlanPath: planResult.path,
             });
           }
+          return { content: planResult.content, path: planResult.path };
         }
-      } catch (error: unknown) {
-        log.error("Plan-task auto-handoff failed to read plan file", {
-          workspaceId: args.workspaceId,
-          planPath: args.proposePlanResult.planPath,
-          error,
+        log.error("Plan completion did not find non-empty plan file content", {
+          workspaceId,
+          planPath,
+          canonicalPlanPath: planResult.path,
         });
-      }
-
-      const targetAgentId = "exec" as const;
-
-      const summaryContent = planSummary
-        ? `# Plan\n\n${planSummary.content}\n\nNote: This chat already contains the full plan; no need to re-open the plan file.\n\n---\n\n*Plan file preserved at:* \`${planSummary.path}\``
-        : `A plan was proposed at ${args.proposePlanResult.planPath}. Read the plan file and implement it.`;
-
-      const summaryMessage = createMuxMessage(
-        createCompactionSummaryMessageId(),
-        "assistant",
-        summaryContent,
-        {
-          timestamp: Date.now(),
-          compacted: "user",
-          agentId: "plan",
-        }
-      );
-
-      // The metadata and plan-file reads above awaited: another backend sharing this Xum root may
-      // have re-admitted the row meanwhile, and the compaction boundary must not land in its
-      // history (#4414). This check is only an early exit; the authoritative one is admitsAppend,
-      // which replaceHistory evaluates under the cross-process history write lock right before the
-      // append. A re-admission landing before that check refuses the boundary. One landing after
-      // it cannot write history until this append releases the lock (its reawaken CAS precedes its
-      // first row), so the boundary is ordered before every row of the successor: the same as
-      // "A finished its handoff, then B took over". The rest of the handoff is CAS'd below.
-      if (
-        rowSupersedes(
-          findWorkspaceEntry(this.config.loadConfigOrDefault(), args.workspaceId)?.workspace,
-          args.streamAttemptId
-        )
-      ) {
-        return;
-      }
-      let boundaryRefused = false;
-      const replaceHistoryResult = await this.workspaceService.replaceHistory(
-        args.workspaceId,
-        summaryMessage,
-        {
-          mode: "append-compaction-boundary",
-          deletePlanFile: false,
-          admitsAppend: () => {
-            let row: WorkspaceConfigEntry | undefined;
-            try {
-              row = findWorkspaceEntry(
-                this.config.loadConfigOrDefault({ throwOnError: true }),
-                args.workspaceId
-              )?.workspace;
-            } catch {
-              row = undefined; // Unreadable: the attempt cannot be confirmed, so fail closed.
-            }
-            boundaryRefused = row == null || rowSupersedes(row, args.streamAttemptId);
-            return !boundaryRefused;
-          },
-        }
-      );
-      if (boundaryRefused) {
-        log.info("Plan-task auto-handoff stopped: the row no longer names its attempt", {
-          workspaceId: args.workspaceId,
-        });
-        return;
-      }
-      if (!replaceHistoryResult.success) {
-        log.error("Plan-task auto-handoff failed to compact history", {
-          workspaceId: args.workspaceId,
-          error: replaceHistoryResult.error,
-        });
-      }
-
-      // Resolve a new Exec phase from this workspace, not its parent. A Plan-only
-      // PRO preference still falls through via the existing workspace fallback.
-      const { taskModelString, childAiSettings } = await this.resolveTaskAISettings({
-        cfg: this.config.loadConfigOrDefault(),
-        parentWorkspaceId: args.workspaceId,
-        parentMeta: args.entry.workspace,
-        agentId: targetAgentId,
-        parentRuntimeAiSettings: {
-          modelString: args.entry.workspace.taskModelString,
-          thinkingLevel: args.entry.workspace.taskThinkingLevel,
-        },
-      });
-
-      let handoffSuperseded = false;
-      await this.editWorkspaceEntry(args.workspaceId, (workspace) => {
-        handoffSuperseded = rowSupersedes(workspace, args.streamAttemptId);
-        if (handoffSuperseded) return;
-        workspace.agentId = targetAgentId;
-        workspace.agentType = targetAgentId;
-        workspace.aiSettings = { ...childAiSettings };
-        workspace.taskModelString = taskModelString;
-        workspace.taskThinkingLevel = childAiSettings.thinkingLevel;
-        // The handoff starts a fresh Exec phase and ignores explicit spawn arguments, so
-        // plan-phase pins end here. Keep the marker: the task stays new-style (refreshable).
-        if (workspace.taskAiPins != null) workspace.taskAiPins = {};
-        // A successful propose_plan is a successful completion-tool outcome: the
-        // exec phase starts with a fresh recovery budget rather than inheriting
-        // whatever the plan phase consumed.
-        delete workspace.taskRecoveryAttempts;
-      });
-      // Another writer re-admitted the row meanwhile: the handoff belongs to its attempt now.
-      if (handoffSuperseded) return;
-
-      // A lost status write means another writer took the row after the edit above: the kickoff
-      // is not this handoff's to send (#4414).
-      if (
-        !(await this.setTaskStatus(args.workspaceId, "running", {
-          expectedAttemptId: args.streamAttemptId,
-        }))
-      ) {
-        return;
-      }
-
-      try {
-        // Admission classification: plan→exec kickoff continues the handoff's attempt (no
-        // rotation). With a captured attempt it is bound to that attempt here, synchronously
-        // before the handoff: left to the handoff it would bind to whichever attempt holds the row
-        // then, e.g. a successor another backend admitted after the status write (#4414). Without
-        // one (pre-identity) the fence at the WorkspaceService handoff binds it as before.
-        let kickoffToken: TurnAdmissionToken | undefined;
-        if (args.streamAttemptId != null) {
-          const admission = this.admitTaskWorkspaceTurn(args.workspaceId, {
-            acceptanceOrigin: "automatic",
-            expectedAttemptId: args.streamAttemptId,
-          });
-          if (admission.kind !== "admitted") {
-            log.info("[task-attempt] plan-handoff kickoff refused: decided for a stale attempt", {
-              workspaceId: args.workspaceId,
-            });
-            return;
-          }
-          kickoffToken = admission.token;
-        }
-        const sendKickoffResult = await this.workspaceService.sendMessage(
-          args.workspaceId,
-          "Implement the plan.",
-          {
-            model: taskModelString,
-            agentId: targetAgentId,
-            thinkingLevel: childAiSettings.thinkingLevel,
-            reasoningMode: childAiSettings.reasoningMode,
-            serviceTier: childAiSettings.serviceTier,
-          },
-          {
-            acceptanceOrigin: "automatic",
-            synthetic: true,
-            agentInitiated: true,
-            ...(kickoffToken != null
-              ? {
-                  turnAdmission: kickoffToken,
-                  admissionStale: () => kickoffToken.admissionStale(),
-                }
-              : {}),
-          }
-        );
-        if (!sendKickoffResult.success) {
-          // Keep status as "running" so the restart handler in initialize() can
-          // re-attempt the kickoff on next startup, rather than moving to
-          // "awaiting_report" which could finalize the task prematurely.
-          log.error(
-            "Plan-task auto-handoff failed to send kickoff message; task stays running for retry on restart",
-            {
-              workspaceId: args.workspaceId,
-              targetAgentId,
-              error: sendKickoffResult.error,
-            }
-          );
-        }
-      } catch (error: unknown) {
-        // Same as above: leave status as "running" for restart recovery.
-        log.error(
-          "Plan-task auto-handoff failed to send kickoff message; task stays running for retry on restart",
-          {
-            workspaceId: args.workspaceId,
-            targetAgentId,
-            error,
-          }
-        );
       }
     } catch (error: unknown) {
-      log.error("Plan-task auto-handoff failed", {
-        workspaceId: args.workspaceId,
-        planPath: args.proposePlanResult.planPath,
+      log.error("Plan completion failed to read plan file", {
+        workspaceId,
+        planPath,
         error,
       });
-    } finally {
-      this.handoffInProgress.delete(args.workspaceId);
     }
+
+    return null;
+  }
+
+  /**
+   * No plan content: this propose_plan is no terminal report after all, so the attempt continues
+   * and the task is asked for propose_plan again.
+   */
+  private async askAgainForProposedPlan(args: {
+    workspaceId: string;
+    reportedAttempt: OwnedTaskAttempt | undefined;
+    streamAttemptId: AttemptFence;
+  }): Promise<void> {
+    // Decide (and wake the held queue) before the completion prompt, as for any other
+    // non-report end: the prompt's admission reads a still-pending decision for its
+    // attempt as stale and would be refused, leaving the task awaiting a report forever.
+    this.streamEndLedger.resolveStreamEndDecision(
+      args.workspaceId,
+      this.streamEndLedger.findPendingStreamEndDecision(
+        args.workspaceId,
+        args.reportedAttempt,
+        args.reportedAttempt == null ? (args.streamAttemptId ?? undefined) : undefined
+      ),
+      "nonreport"
+    );
+    await this.editActiveWorkspaceEntry(
+      args.workspaceId,
+      (workspace) => {
+        if (rowSupersedes(workspace, args.streamAttemptId)) return;
+        workspace.taskStatus = "awaiting_report";
+        workspace.reportedAt = undefined;
+      },
+      { allowMissing: true }
+    );
+    await this.emitWorkspaceMetadata(args.workspaceId);
+    await this.promptTaskForRequiredCompletionTool(args.workspaceId, {
+      reason: "stream_end",
+      expectedAttemptId: args.streamAttemptId,
+    });
   }
 
   private async finalizeTerminationPhaseForReportedTask(workspaceId: string): Promise<void> {
