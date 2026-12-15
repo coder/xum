@@ -84,11 +84,11 @@ describe("workspace turns over maxParallelAgentTasks", () => {
       cfg.taskSettings = { maxParallelAgentTasks, maxTaskNestingDepth: 3 };
       return cfg;
     });
-    return { ...(await startBackend(config, parentId, projectPath)), projectPath };
+    return { ...startBackend(config, parentId, projectPath), projectPath };
   }
 
   /** One Xum backend's task stack over a config root, as a second process on that root has. */
-  async function startBackend(
+  function startBackend(
     config: Config,
     parentId: string,
     projectPath: string,
@@ -378,12 +378,7 @@ describe("workspace turns over maxParallelAgentTasks", () => {
       });
       return cfg;
     });
-    const b = await startBackend(
-      await createTestConfig(rootDir),
-      ownerB,
-      a.projectPath,
-      "b-target"
-    );
+    const b = startBackend(await createTestConfig(rootDir), ownerB, a.projectPath, "b-target");
     const running = async () => [
       await a.manager.countActiveWorkspaceTurns(),
       await b.manager.countActiveWorkspaceTurns(),
