@@ -5,6 +5,7 @@ import * as path from "path";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { getSelfIdentity, probeProcessBirth } from "./processLiveness";
 import { acquireProcessFileLock, getProcessBirth, type ReclaimSeamPhase } from "./fileLock";
+import { lockOnWorkerThread } from "./workerThreadLock.testHarness";
 
 const FILE_LOCK_MODULE = path.join(import.meta.dir, "fileLock.ts");
 
@@ -719,4 +720,26 @@ describe("acquireProcessFileLock edges", () => {
     expect(attempts).toBe(40);
     await using _lock = await acquireProcessFileLock({ lockPath, timeoutMs: 2_000, label: "test" });
   }, 10_000);
+});
+
+// The registry of tokens this process may still write is module state, one per thread, and a token
+// with this pid that the registry lacks is a leak to reclaim: a worker thread's lock and the main
+// thread's would each reclaim the other's.
+describe("acquireProcessFileLock on a worker thread", () => {
+  test("is refused, so the main thread keeps the lock it holds", async () => {
+    using tmp = new DisposableTempDir("file-lock-test");
+    const lockPath = path.join(tmp.path, "x.lock");
+    await using lock = await acquireProcessFileLock({ lockPath, timeoutMs: 500, label: "test" });
+
+    expect((await lockOnWorkerThread({ kind: "file", lockPath })).kind).toBe("refused");
+    await lock.assertStillOwned();
+  });
+
+  test("is refused for a free lock too, and leaves no lock file", async () => {
+    using tmp = new DisposableTempDir("file-lock-test");
+    const lockPath = path.join(tmp.path, "x.lock");
+
+    expect((await lockOnWorkerThread({ kind: "file", lockPath })).kind).toBe("refused");
+    expect(await lockExists(lockPath)).toBe(false);
+  });
 });
