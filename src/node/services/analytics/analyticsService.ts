@@ -27,6 +27,13 @@ import { resolveWorkerScriptPath } from "@/node/utils/workerScriptPath";
 import type { Config } from "@/node/config";
 import { PlatformPaths } from "@/common/utils/paths";
 import { log } from "@/node/services/log";
+import { HISTORY_WRITE_LOCK_TIMEOUT_MS } from "@/constants/historyWriteLock";
+import type { HistoryPairDescriptors, HistoryService } from "@/node/services/historyService";
+import type {
+  HistoryPairGrant,
+  HistoryPairRelease,
+  HistoryPairRequest,
+} from "./historyPairMessages";
 import type { RawQueryResult } from "./queries";
 
 interface WorkerRequest {
@@ -53,6 +60,167 @@ interface WorkerErrorResponse {
 }
 
 type WorkerResponse = WorkerSuccessResponse | WorkerErrorResponse;
+
+type WorkerMessage = WorkerResponse | HistoryPairRequest | HistoryPairRelease;
+
+type HistoryPairSource = Pick<
+  HistoryService,
+  "withHistoryPairDescriptors" | "pinnedReadsReleaseLock"
+>;
+
+/**
+ * How long the worker may keep a history pair. It reads the pair as soon as it gets it, so a
+ * worker that has not given it back by then is stalled, and is replaced.
+ */
+const HISTORY_PAIR_LEASE_TIMEOUT_MS = 60_000;
+
+/**
+ * The lease where the pinned pair holds the history write lock until the worker gives it back
+ * (Windows, pinnedReadsReleaseLock false). Every write of that workspace, from this backend or
+ * another, waits for the lock and fails after HISTORY_WRITE_LOCK_TIMEOUT_MS, so a stalled worker
+ * is replaced at half of it: the waiting write still gets the lock in time.
+ */
+const LOCK_HOLDING_HISTORY_PAIR_LEASE_TIMEOUT_MS = HISTORY_WRITE_LOCK_TIMEOUT_MS / 2;
+
+/**
+ * The read speed assumed for a lock-holding lease, in bytes per ms. The worker's read and decode
+ * of a pinned pair took 1.9 ms per MB (about 500 MB/s) with the Windows rule forced on Linux at a
+ * load of 30 on 96 cores. Windows reads are unmeasured, so this assumes a fifth of that, about the
+ * sequential read of a spinning disk.
+ */
+export const ASSUMED_HISTORY_READ_BYTES_PER_MS = 100_000;
+
+/**
+ * How long the worker may keep a pair, and how large a pair it may be lent at all. A lock-holding
+ * lease that runs out replaces the worker, and a pair too large to read within it would replace
+ * it on every ingest, failing analytics for every workspace. Such a pair is not lent: the worker
+ * reads it by path under no lock, as analytics did before pairs were pinned, so only that
+ * workspace keeps the old rare double count when another backend rotates it during the read. The
+ * read gets half the lease; the other half covers the worker's wait to receive the pair and give
+ * it back.
+ */
+interface HistoryPairLeaseTerms {
+  timeoutMs: number;
+  /** null where the pin releases the lock after the open: a long read then blocks no write. */
+  maxBytes: number | null;
+}
+
+/** Why a pinned pair is too large to lend under `terms`, or null if it may be lent. */
+function oversizedPairReason(
+  workspaceId: string,
+  pair: HistoryPairDescriptors,
+  terms: HistoryPairLeaseTerms
+): string | null {
+  const bytes = (pair.archive?.size ?? 0) + (pair.chat?.size ?? 0);
+  if (terms.maxBytes === null || bytes <= terms.maxBytes) return null;
+  return `${workspaceId}'s history pair (${bytes} bytes) is over the ${terms.maxBytes} bytes the analytics worker may read while its lease holds the history write lock`;
+}
+
+/**
+ * A worker task failed because the worker kept a history pair past its lease and was replaced.
+ * The next request starts a fresh worker, so the request can be retried.
+ */
+export class AnalyticsWorkerReplacedError extends Error {
+  constructor(leaseTimeoutMs: number) {
+    super(
+      `Analytics worker kept a history pair past ${leaseTimeoutMs} ms and was replaced; retry the request`
+    );
+    this.name = "AnalyticsWorkerReplacedError";
+  }
+}
+
+function isHistoryPairMessage(
+  message: unknown
+): message is HistoryPairRequest | HistoryPairRelease {
+  return (
+    typeof message === "object" &&
+    message !== null &&
+    "type" in message &&
+    (message.type === "openHistoryPair" || message.type === "closeHistoryPair")
+  );
+}
+
+/**
+ * The history pairs lent to one analytics worker, by the pairId it chose. A lease's descriptors
+ * close when the worker gives the pair back or once the worker has exited, never while the worker
+ * may still read them: the next file this process opens would get a closed descriptor's number.
+ */
+class HistoryPairLeases {
+  private readonly leases = new Map<number, { end: () => void; closed: Promise<void> }>();
+
+  constructor(
+    private readonly worker: Worker,
+    private readonly onStalled: (timeoutMs: number) => void
+  ) {
+    worker.once("exit", () => {
+      for (const lease of this.leases.values()) lease.end();
+    });
+  }
+
+  lend(source: HistoryPairSource, request: HistoryPairRequest, terms: HistoryPairLeaseTerms): void {
+    const { pairId, workspaceId } = request;
+    const ended = Promise.withResolvers<void>();
+    let granted = false;
+    let unpinned: string | null = null;
+    const closed = source
+      .withHistoryPairDescriptors(workspaceId, async (pair) => {
+        granted = true;
+        unpinned = oversizedPairReason(workspaceId, pair, terms);
+        // Returning closes the pair and releases the lock at once. The worker never gets its
+        // descriptors and reads the pair by path, so no lease runs and no release follows.
+        if (unpinned !== null) return;
+        const { timeoutMs } = terms;
+        const stalled = setTimeout(() => this.onStalled(timeoutMs), timeoutMs);
+        stalled.unref();
+        try {
+          this.post({ type: "historyPair", pairId, pair });
+          await ended.promise;
+        } finally {
+          clearTimeout(stalled);
+        }
+      })
+      .catch((error: unknown) => {
+        if (!granted) {
+          this.refuse(pairId, getErrorMessage(error));
+          return;
+        }
+        log.warn("[AnalyticsService] Failed to close a history pair lent to the worker", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+      })
+      .finally(() => {
+        // Only now, with the pair closed and its lock released (or their failure logged): the
+        // worker opens the files by path as soon as it hears.
+        if (unpinned !== null) this.post({ type: "historyPair", pairId, unpinned });
+        this.leases.delete(pairId);
+      });
+    this.leases.set(pairId, { end: ended.resolve, closed });
+  }
+
+  refuse(pairId: number, error: string): void {
+    this.post({ type: "historyPair", pairId, error });
+  }
+
+  release(pairId: number): void {
+    this.leases.get(pairId)?.end();
+  }
+
+  /** Settles once every lease has closed its descriptors. */
+  async closed(): Promise<void> {
+    await Promise.all([...this.leases.values()].map((lease) => lease.closed));
+  }
+
+  private post(grant: HistoryPairGrant): void {
+    try {
+      this.worker.postMessage(grant);
+    } catch (error) {
+      log.warn("[AnalyticsService] Failed to post a history pair to the worker", {
+        error: getErrorMessage(error),
+      });
+    }
+  }
+}
 
 type AnalyticsQueryName =
   | "getSummary"
@@ -201,6 +369,12 @@ interface AnalyticsFilterInput {
 
 export class AnalyticsService {
   private worker: Worker | null = null;
+  private workerLeases: HistoryPairLeases | null = null;
+  /** A stalled worker on its way out: it has exited and closed its leases once this settles. */
+  private replacedWorker: Promise<void> | null = null;
+  /** Why the last worker was replaced, until the next one starts. */
+  private workerReplacement: AnalyticsWorkerReplacedError | null = null;
+  private historyPairSource: HistoryPairSource | null = null;
   private workerExited = false;
   private messageIdCounter = 0;
   private readonly pendingPromises = new Map<
@@ -213,7 +387,29 @@ export class AnalyticsService {
   private isDisposed = false;
   private _savedQueryMutex: Promise<void> = Promise.resolve();
 
-  constructor(private readonly config: Config) {}
+  constructor(
+    private readonly config: Config,
+    /** Test seams: the lease timeout, and a worker script that speaks the worker protocol. */
+    private readonly options: { historyPairLeaseTimeoutMs?: number; workerPath?: string } = {}
+  ) {}
+
+  /** The terms of a lease of a pair from `source`, by its lock rule. */
+  private historyPairLeaseTerms(source: HistoryPairSource): HistoryPairLeaseTerms {
+    const override = this.options.historyPairLeaseTimeoutMs;
+    if (source.pinnedReadsReleaseLock) {
+      return { timeoutMs: override ?? HISTORY_PAIR_LEASE_TIMEOUT_MS, maxBytes: null };
+    }
+    const timeoutMs = override ?? LOCK_HOLDING_HISTORY_PAIR_LEASE_TIMEOUT_MS;
+    return { timeoutMs, maxBytes: (timeoutMs / 2) * ASSUMED_HISTORY_READ_BYTES_PER_MS };
+  }
+
+  /**
+   * The worker reads each workspace's history through this service's pinned pairs: HistoryService
+   * is built after this service, so the desktop wiring sets it.
+   */
+  setHistoryService(historyService: HistoryPairSource): void {
+    this.historyPairSource = historyService;
+  }
 
   private rejectPending(error: Error): void {
     for (const pending of this.pendingPromises.values()) {
@@ -276,7 +472,10 @@ export class AnalyticsService {
     };
   }
 
-  private readonly onWorkerMessage = (response: WorkerResponse): void => {
+  private readonly onWorkerMessage = (message: WorkerMessage): void => {
+    // The history pair lease has its own listener (onHistoryPairMessage).
+    if ("type" in message) return;
+    const response = message;
     const pending = this.pendingPromises.get(response.messageId);
     if (!pending) {
       log.error("[AnalyticsService] No pending promise for message", {
@@ -315,8 +514,63 @@ export class AnalyticsService {
     log.error("[AnalyticsService] Worker exited unexpectedly", { code });
   };
 
+  private onHistoryPairMessage(worker: Worker, leases: HistoryPairLeases, message: unknown): void {
+    if (!isHistoryPairMessage(message)) return;
+    if (message.type === "closeHistoryPair") {
+      leases.release(message.pairId);
+      return;
+    }
+    const request = message;
+    const source = this.historyPairSource;
+    // A worker on its way out (dispose, or replaced after a stall) gets no new pairs.
+    if (this.worker !== worker || source === null) {
+      leases.refuse(request.pairId, "Analytics cannot pin history files now");
+      return;
+    }
+    if (request.sessionDir !== path.join(this.config.sessionsDir, request.workspaceId)) {
+      leases.refuse(
+        request.pairId,
+        `${request.sessionDir} is not ${request.workspaceId}'s session dir`
+      );
+      return;
+    }
+    leases.lend(source, request, this.historyPairLeaseTerms(source));
+  }
+
+  /**
+   * Terminates a worker that kept a history pair past its lease. Its tasks fail, and the next
+   * request starts a fresh worker once this one has exited and closed its leases: two workers
+   * would open the DuckDB file at once.
+   */
+  private replaceStalledWorker(
+    worker: Worker,
+    leases: HistoryPairLeases,
+    leaseTimeoutMs: number
+  ): void {
+    // Dispose waits for the worker's exit itself, and a replaced worker is already on its way out.
+    if (this.worker !== worker) return;
+    const error = new AnalyticsWorkerReplacedError(leaseTimeoutMs);
+    log.warn(`[AnalyticsService] ${error.message}`);
+    this.worker = null;
+    this.workerLeases = null;
+    this.workerReplacement = error;
+    this.initPromise = null;
+    worker.off("message", this.onWorkerMessage);
+    worker.off("error", this.onWorkerError);
+    worker.off("exit", this.onWorkerExit);
+    // An `error` with no listener is rethrown by the EventEmitter.
+    worker.on("error", (workerError: Error) => {
+      log.warn("[AnalyticsService] Replaced analytics worker failed", {
+        error: getErrorMessage(workerError),
+      });
+    });
+    this.rejectPending(error);
+    this.replacedWorker = worker.terminate().then(() => leases.closed());
+  }
+
   private async startWorker(): Promise<void> {
     assert(!this.isDisposed, "Analytics worker cannot start after service disposal");
+    await this.replacedWorker;
 
     const dbDir = path.join(this.config.rootDir, "analytics");
     await ensurePrivateDir(dbDir);
@@ -325,13 +579,22 @@ export class AnalyticsService {
       throw new Error("Analytics worker start aborted because service is disposing");
     }
 
-    const workerPath = resolveWorkerScriptPath(__filename, "analyticsWorker");
-    this.worker = new Worker(workerPath);
-    this.worker.unref();
+    const workerPath =
+      this.options.workerPath ?? resolveWorkerScriptPath(__filename, "analyticsWorker");
+    const worker = new Worker(workerPath);
+    const leases = new HistoryPairLeases(worker, (leaseTimeoutMs) =>
+      this.replaceStalledWorker(worker, leases, leaseTimeoutMs)
+    );
+    this.worker = worker;
+    this.workerLeases = leases;
+    this.workerReplacement = null;
+    this.workerExited = false;
+    worker.unref();
 
-    this.worker.on("message", this.onWorkerMessage);
-    this.worker.on("error", this.onWorkerError);
-    this.worker.on("exit", this.onWorkerExit);
+    worker.on("message", this.onWorkerMessage);
+    worker.on("message", (message: unknown) => this.onHistoryPairMessage(worker, leases, message));
+    worker.on("error", this.onWorkerError);
+    worker.on("exit", this.onWorkerExit);
 
     const dbPath = path.join(dbDir, "analytics.db");
     await this.dispatch("init", { dbPath });
@@ -378,6 +641,11 @@ export class AnalyticsService {
     }
 
     const worker = this.worker;
+    // Replaced after this request started it, e.g. by a stalled lease in its startup sync, which
+    // startWorker survives: the next request starts a fresh worker.
+    if (worker === null && this.workerReplacement !== null) {
+      return Promise.reject(this.workerReplacement);
+    }
     assert(worker, `Analytics worker is unavailable for task '${taskName}'`);
 
     const request: WorkerRequest = {
@@ -837,18 +1105,26 @@ export class AnalyticsService {
 
     this.rejectPending(disposedError);
 
+    // The worker's history pairs close once it has exited (HistoryPairLeases): dispose returns
+    // after they have.
+    await this.replacedWorker;
     const worker = this.worker;
+    const leases = this.workerLeases;
     if (worker == null) {
       return;
     }
 
     this.worker = null;
+    this.workerLeases = null;
+    // The history pair listener stays until the worker exits: it takes back the pairs the
+    // worker's last tasks release, and refuses new ones.
     worker.off("message", this.onWorkerMessage);
     worker.off("error", this.onWorkerError);
     worker.off("exit", this.onWorkerExit);
 
     // A worker that already exited (crash or clean stop) has nothing left to close.
     if (this.workerExited) {
+      await leases?.closed();
       return;
     }
 
@@ -879,6 +1155,7 @@ export class AnalyticsService {
       return;
     }
     await exited;
+    await leases?.closed();
   }
 
   clearWorkspace(

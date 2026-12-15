@@ -1002,9 +1002,25 @@ async function withVerifiedHistorySnapshot<T>(
   }
 }
 
+/**
+ * `read` on a pair opened under the history write lock (HistoryService.withHistoryPair) as it is,
+ * since its reads stop at the sizes it captured, or on a verified snapshot of the paths. A pair's
+ * files carry the limits they were opened with; `limits` applies to a snapshot of the paths.
+ */
+function withHistoryFiles<T>(
+  history: Record<HistoryArtifact, string> | OpenHistorySnapshot["files"],
+  sessionFiles: SessionFiles,
+  limits: HistoryScanLimits,
+  read: (files: OpenHistorySnapshot["files"]) => Promise<T>
+): Promise<T> {
+  return "get" in history
+    ? read(history)
+    : withVerifiedHistorySnapshot(history, sessionFiles, limits, read);
+}
+
 /** Keep raw location and projected tail reads on one verified snapshot, without write-lock re-entry. */
 async function readHistoryProjectionFromLatestBoundary<Row>(
-  paths: Record<HistoryArtifact, string>,
+  history: Record<HistoryArtifact, string> | OpenHistorySnapshot["files"],
   sessionFiles: SessionFiles,
   skip: number,
   project?: (value: unknown) => Row | null,
@@ -1014,7 +1030,7 @@ async function readHistoryProjectionFromLatestBoundary<Row>(
   limits: HistoryScanLimits = DEFAULT_HISTORY_SCAN_LIMITS
 ): Promise<{ messages: Row[]; boundary: PendingBoundary; boundaryPublicationId?: string }> {
   assert(Number.isSafeInteger(skip) && skip >= 0, "provider boundary skip must be non-negative");
-  return withVerifiedHistorySnapshot(paths, sessionFiles, limits, async (files) => {
+  return withHistoryFiles(history, sessionFiles, limits, async (files) => {
     const locate = async (
       artifact: HistoryArtifact,
       skipCount: number
@@ -1092,7 +1108,7 @@ async function readHistoryProjectionFromLatestBoundary<Row>(
 }
 
 export function readProviderHistoryFromLatestBoundary(
-  paths: Record<HistoryArtifact, string>,
+  history: Record<HistoryArtifact, string> | OpenHistorySnapshot["files"],
   skip: number,
   options?: {
     /** Mutation classification needs the excluded floor itself; provider requests leave this off. */
@@ -1104,7 +1120,7 @@ export function readProviderHistoryFromLatestBoundary(
   limits: HistoryScanLimits = DEFAULT_HISTORY_SCAN_LIMITS
 ): Promise<MuxMessage[]> {
   return readHistoryProjectionFromLatestBoundary(
-    paths,
+    history,
     sessionFiles,
     skip,
     (value) => (isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null),
