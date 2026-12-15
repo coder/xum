@@ -50,7 +50,6 @@ import {
   partitionArchivedHistoryRows,
   sumKnownCosts,
 } from "./archivedHistoryRows";
-import { getCreatorWorkspaceId } from "@/browser/utils/ui/workspaceFiltering";
 
 type SessionUsageFile = z.infer<typeof SessionUsageFileSchema>;
 
@@ -131,9 +130,12 @@ function flattenGrouped(
 }
 
 /**
- * Preserve selection order among peers while ensuring descendants are deleted before parents.
- * This keeps bulk deletion deterministic and prevents the backend's orphan guard from turning a
- * single subtree deletion into a partial operation that needs a second attempt.
+ * Preserve selection order among peers while deleting each workspace before the listed
+ * workspaces it comes from: its parent, and its creator. The backend refuses to remove a parent
+ * with sub-agents, and a workspace whose checkout a shared workspace (a task(kind: "workspace")
+ * target with isolation "none", linked to it only as its creator) works in. This keeps bulk
+ * deletion deterministic and prevents those refusals from turning one deletion into a partial
+ * operation that needs a second attempt.
  */
 function sortWorkspaceIdsDeepestFirst(
   workspaceIds: readonly string[],
@@ -148,16 +150,16 @@ function sortWorkspaceIdsDeepestFirst(
     if (visiting.has(workspaceId)) return 0;
 
     const workspace = workspaceById.get(workspaceId);
-    // The creator tree: a workspace that task(kind: "workspace") created is removed before its
-    // creator too, so its usage rolls into a creator that is still there.
-    const creatorWorkspaceId = workspace == null ? undefined : getCreatorWorkspaceId(workspace);
-    if (creatorWorkspaceId == null || !workspaceById.has(creatorWorkspaceId)) {
+    const sourceIds = [workspace?.parentWorkspaceId, workspace?.creatorWorkspaceId].filter(
+      (id): id is string => id != null && id !== workspaceId && workspaceById.has(id)
+    );
+    if (sourceIds.length === 0) {
       depthById.set(workspaceId, 0);
       return 0;
     }
 
     visiting.add(workspaceId);
-    const depth = Math.min(getDepth(creatorWorkspaceId, visiting) + 1, 32);
+    const depth = Math.min(Math.max(...sourceIds.map((id) => getDepth(id, visiting))) + 1, 32);
     visiting.delete(workspaceId);
     depthById.set(workspaceId, depth);
     return depth;

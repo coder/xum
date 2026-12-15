@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
-import type { Config } from "@/node/config";
+import { configFilePath, type Config, type Workspace } from "@/node/config";
 import * as runtimeFactory from "@/node/runtime/runtimeFactory";
 import { Ok, type Result } from "@/common/types/result";
 import {
@@ -300,7 +300,7 @@ describe("task(kind: workspace) with isolation none", () => {
     expect(existsSync(path.join(ownerPath, "README.md"))).toBe(true);
   });
 
-  test("archiving the shared workspace of a dedicated Coder workspace neither stops nor deletes it", async () => {
+  test("archiving the shared workspace of a dedicated Coder workspace neither stops nor deletes it, read as this build or an older one reads it", async () => {
     stubStableIds(config, ["coderhandle", "coderturn", "codertarget"]);
     const coderOwnerId = "coder-owner";
     await config.editConfig((cfg) => {
@@ -342,14 +342,32 @@ describe("task(kind: workspace) with isolation none", () => {
     });
     const targetMetadata = await config.getWorkspaceMetadataById(created.data.workspaceId);
     if (targetMetadata == null) throw new Error("shared target is missing from config");
+    // Builds before #8688 (v0.32.5 among them) read the row's runtime as config.json stores it,
+    // without the heal this build applies to every shared row, so the stored row must not own
+    // the Coder workspace either.
+    const stored = JSON.parse(
+      await fsPromises.readFile(configFilePath(config.rootDir), "utf-8")
+    ) as {
+      projects: Array<[string, { workspaces: Workspace[] }]>;
+    };
+    const storedRow = stored.projects
+      .flatMap(([, project]) => project.workspaces)
+      .find((row) => row.id === created.data.workspaceId);
+    if (storedRow?.runtimeConfig == null)
+      throw new Error("shared target is missing from config.json");
 
-    for (const behavior of ["stop", "delete"] as const) {
-      const archived = await archiveHook({
-        workspaceId: created.data.workspaceId,
-        workspaceMetadata: targetMetadata,
-        coderWorkspaceArchiveBehavior: behavior,
-      });
-      expect(archived.success).toBe(true);
+    for (const workspaceMetadata of [
+      targetMetadata,
+      { ...targetMetadata, runtimeConfig: storedRow.runtimeConfig },
+    ]) {
+      for (const behavior of ["stop", "delete"] as const) {
+        const archived = await archiveHook({
+          workspaceId: created.data.workspaceId,
+          workspaceMetadata,
+          coderWorkspaceArchiveBehavior: behavior,
+        });
+        expect(archived.success).toBe(true);
+      }
     }
 
     expect(deleteWorkspace).not.toHaveBeenCalled();
