@@ -6,6 +6,8 @@ import * as path from "node:path";
 import { createMuxMessage } from "@/common/types/message";
 import { Config } from "@/node/config";
 import { HistoryService } from "@/node/services/historyService";
+import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles";
+import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import {
   backend,
   boundary,
@@ -15,7 +17,11 @@ import {
 import { historyWriteLockPath } from "@/node/services/workspaceRemoval";
 import * as fileLock from "@/node/utils/concurrency/fileLock";
 import type { ProviderCacheHitModelRow } from "@/common/orpc/schemas/analytics";
-import { AnalyticsService, aggregateProviderCacheHitRows } from "./analyticsService";
+import {
+  AnalyticsService,
+  AnalyticsWorkerReplacedError,
+  aggregateProviderCacheHitRows,
+} from "./analyticsService";
 import { crashingWorkspaceId, readAfterCloseFile } from "./stalledReaderWorker.testHarness";
 
 describe("aggregateProviderCacheHitRows", () => {
@@ -259,6 +265,7 @@ describe("AnalyticsService history reads on its worker", () => {
     const history = new HistoryService(config);
     const leases = { open: 0, mostOpen: 0, lent: 0 };
     service.setHistoryService({
+      pinnedReadsReleaseLock: history.pinnedReadsReleaseLock,
       withHistoryPairDescriptors: (id, read) =>
         history.withHistoryPairDescriptors(id, async (pair) => {
           leases.open += 1;
@@ -278,19 +285,26 @@ describe("AnalyticsService history reads on its worker", () => {
     expect(leases).toEqual({ open: 0, mostOpen: 1, lent: 3 });
   });
 
-  /** A service whose worker stalls in the read of the first pair it gets (or crashes on it). */
-  function stallingService() {
+  /**
+   * A service whose worker stalls in the read of the first pair it gets (or crashes on it), with a
+   * 200 ms lease unless `leaseTimeoutMs` is null (the lease the lock rule of `history` gives).
+   */
+  function stallingService(
+    options: { history?: HistoryService; leaseTimeoutMs?: number | null } = {}
+  ) {
+    const leaseTimeoutMs = options.leaseTimeoutMs === undefined ? 200 : options.leaseTimeoutMs;
     service = new AnalyticsService(config, {
-      historyPairLeaseTimeoutMs: 200,
+      ...(leaseTimeoutMs === null ? {} : { historyPairLeaseTimeoutMs: leaseTimeoutMs }),
       workerPath: path.join(import.meta.dir, "stalledReaderWorker.testHarness.ts"),
     });
-    const history = new HistoryService(config);
+    const history = options.history ?? new HistoryService(config);
     const lease = {
       lent: Promise.withResolvers<void>(),
       closed: Promise.withResolvers<void>(),
       isClosed: false,
     };
     service.setHistoryService({
+      pinnedReadsReleaseLock: history.pinnedReadsReleaseLock,
       withHistoryPairDescriptors: (id, read) =>
         history
           .withHistoryPairDescriptors(id, (pair) => {
@@ -362,5 +376,48 @@ describe("AnalyticsService history reads on its worker", () => {
         () => "failed"
       )
     ).toBe("failed");
+  });
+
+  // On Windows the pinned pair holds the history write lock until the worker gives it back, and
+  // every append of the workspace, from either backend, fails once it has waited
+  // HISTORY_WRITE_LOCK_TIMEOUT_MS for that lock.
+  test("with the lock held for the whole lease, a stalled worker is replaced before another backend's append times out", async () => {
+    const { lease, threadOf, readAfterClose } = stallingService({
+      history: new HistoryService(config, nodeSessionFiles, nodeSessionLocks, {
+        pinnedReadsReleaseLock: false,
+      }),
+      leaseTimeoutMs: null,
+    });
+    await threadOf();
+    service.ingestWorkspace(workspaceId, sessionDir);
+    await lease.lent.promise;
+
+    const appended = await other.appendToHistory(
+      workspaceId,
+      createMuxMessage("u3", "user", "third")
+    );
+    expect(appended.success ? "appended" : appended.error).toBe("appended");
+    // It got the lock only once the stalled worker's pair had closed.
+    expect(lease.isClosed).toBe(true);
+    expect(await readAfterClose()).toBe("none");
+  }, 20_000);
+
+  // A lease that runs out in a new worker's startup sync replaces that worker while startWorker
+  // waits on the sync, which it survives: the request that started it then finds no worker.
+  test("a request whose new worker is replaced in its startup sync gets a retryable error", async () => {
+    service = new AnalyticsService(config, { historyPairLeaseTimeoutMs: 1 });
+    service.setHistoryService(new HistoryService(config));
+    // A sparse 64 MB at the end of chat.jsonl, which the worker reads for longer than the lease.
+    await fs.promises.truncate(path.join(sessionDir, "chat.jsonl"), 64 * 1024 * 1024);
+
+    const failed = await service.executeRawQuery("SELECT 1").then(
+      () => null,
+      (error: unknown) => error
+    );
+    expect(failed).toBeInstanceOf(AnalyticsWorkerReplacedError);
+
+    // With no history left to read, the retry runs on a fresh worker.
+    await fs.promises.rm(sessionDir, { recursive: true, force: true });
+    expect((await service.executeRawQuery("SELECT 1 AS one")).rowCount).toBe(1);
   });
 });

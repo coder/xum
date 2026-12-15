@@ -27,6 +27,7 @@ import { resolveWorkerScriptPath } from "@/node/utils/workerScriptPath";
 import type { Config } from "@/node/config";
 import { PlatformPaths } from "@/common/utils/paths";
 import { log } from "@/node/services/log";
+import { HISTORY_WRITE_LOCK_TIMEOUT_MS } from "@/constants/historyWriteLock";
 import type { HistoryService } from "@/node/services/historyService";
 import type {
   HistoryPairGrant,
@@ -62,13 +63,37 @@ type WorkerResponse = WorkerSuccessResponse | WorkerErrorResponse;
 
 type WorkerMessage = WorkerResponse | HistoryPairRequest | HistoryPairRelease;
 
-type HistoryPairSource = Pick<HistoryService, "withHistoryPairDescriptors">;
+type HistoryPairSource = Pick<
+  HistoryService,
+  "withHistoryPairDescriptors" | "pinnedReadsReleaseLock"
+>;
 
 /**
  * How long the worker may keep a history pair. It reads the pair as soon as it gets it, so a
  * worker that has not given it back by then is stalled, and is replaced.
  */
 const HISTORY_PAIR_LEASE_TIMEOUT_MS = 60_000;
+
+/**
+ * The lease where the pinned pair holds the history write lock until the worker gives it back
+ * (Windows, pinnedReadsReleaseLock false). Every write of that workspace, from this backend or
+ * another, waits for the lock and fails after HISTORY_WRITE_LOCK_TIMEOUT_MS, so a stalled worker
+ * is replaced at half of it: the waiting write still gets the lock in time.
+ */
+const LOCK_HOLDING_HISTORY_PAIR_LEASE_TIMEOUT_MS = HISTORY_WRITE_LOCK_TIMEOUT_MS / 2;
+
+/**
+ * A worker task failed because the worker kept a history pair past its lease and was replaced.
+ * The next request starts a fresh worker, so the request can be retried.
+ */
+export class AnalyticsWorkerReplacedError extends Error {
+  constructor(leaseTimeoutMs: number) {
+    super(
+      `Analytics worker kept a history pair past ${leaseTimeoutMs} ms and was replaced; retry the request`
+    );
+    this.name = "AnalyticsWorkerReplacedError";
+  }
+}
 
 function isHistoryPairMessage(
   message: unknown
@@ -91,22 +116,21 @@ class HistoryPairLeases {
 
   constructor(
     private readonly worker: Worker,
-    private readonly timeoutMs: number,
-    private readonly onStalled: () => void
+    private readonly onStalled: (timeoutMs: number) => void
   ) {
     worker.once("exit", () => {
       for (const lease of this.leases.values()) lease.end();
     });
   }
 
-  lend(source: HistoryPairSource, request: HistoryPairRequest): void {
+  lend(source: HistoryPairSource, request: HistoryPairRequest, timeoutMs: number): void {
     const { pairId, workspaceId } = request;
     const ended = Promise.withResolvers<void>();
     let granted = false;
     const closed = source
       .withHistoryPairDescriptors(workspaceId, async (pair) => {
         granted = true;
-        const stalled = setTimeout(this.onStalled, this.timeoutMs);
+        const stalled = setTimeout(() => this.onStalled(timeoutMs), timeoutMs);
         stalled.unref();
         try {
           this.post({ type: "historyPair", pairId, pair });
@@ -303,6 +327,8 @@ export class AnalyticsService {
   private workerLeases: HistoryPairLeases | null = null;
   /** A stalled worker on its way out: it has exited and closed its leases once this settles. */
   private replacedWorker: Promise<void> | null = null;
+  /** Why the last worker was replaced, until the next one starts. */
+  private workerReplacement: AnalyticsWorkerReplacedError | null = null;
   private historyPairSource: HistoryPairSource | null = null;
   private workerExited = false;
   private messageIdCounter = 0;
@@ -322,8 +348,14 @@ export class AnalyticsService {
     private readonly options: { historyPairLeaseTimeoutMs?: number; workerPath?: string } = {}
   ) {}
 
-  private get historyPairLeaseTimeoutMs(): number {
-    return this.options.historyPairLeaseTimeoutMs ?? HISTORY_PAIR_LEASE_TIMEOUT_MS;
+  /** How long the worker may keep a pair from `source` before it counts as stalled. */
+  private historyPairLeaseTimeoutMs(source: HistoryPairSource): number {
+    if (this.options.historyPairLeaseTimeoutMs !== undefined) {
+      return this.options.historyPairLeaseTimeoutMs;
+    }
+    return source.pinnedReadsReleaseLock
+      ? HISTORY_PAIR_LEASE_TIMEOUT_MS
+      : LOCK_HOLDING_HISTORY_PAIR_LEASE_TIMEOUT_MS;
   }
 
   /**
@@ -457,7 +489,7 @@ export class AnalyticsService {
       );
       return;
     }
-    leases.lend(source, request);
+    leases.lend(source, request, this.historyPairLeaseTimeoutMs(source));
   }
 
   /**
@@ -465,15 +497,18 @@ export class AnalyticsService {
    * request starts a fresh worker once this one has exited and closed its leases: two workers
    * would open the DuckDB file at once.
    */
-  private replaceStalledWorker(worker: Worker, leases: HistoryPairLeases): void {
+  private replaceStalledWorker(
+    worker: Worker,
+    leases: HistoryPairLeases,
+    leaseTimeoutMs: number
+  ): void {
     // Dispose waits for the worker's exit itself, and a replaced worker is already on its way out.
     if (this.worker !== worker) return;
-    const error = new Error(
-      `Analytics worker kept a history pair past ${this.historyPairLeaseTimeoutMs} ms; it is replaced`
-    );
+    const error = new AnalyticsWorkerReplacedError(leaseTimeoutMs);
     log.warn(`[AnalyticsService] ${error.message}`);
     this.worker = null;
     this.workerLeases = null;
+    this.workerReplacement = error;
     this.initPromise = null;
     worker.off("message", this.onWorkerMessage);
     worker.off("error", this.onWorkerError);
@@ -502,11 +537,12 @@ export class AnalyticsService {
     const workerPath =
       this.options.workerPath ?? resolveWorkerScriptPath(__filename, "analyticsWorker");
     const worker = new Worker(workerPath);
-    const leases = new HistoryPairLeases(worker, this.historyPairLeaseTimeoutMs, () =>
-      this.replaceStalledWorker(worker, leases)
+    const leases = new HistoryPairLeases(worker, (leaseTimeoutMs) =>
+      this.replaceStalledWorker(worker, leases, leaseTimeoutMs)
     );
     this.worker = worker;
     this.workerLeases = leases;
+    this.workerReplacement = null;
     this.workerExited = false;
     worker.unref();
 
@@ -560,6 +596,11 @@ export class AnalyticsService {
     }
 
     const worker = this.worker;
+    // Replaced after this request started it, e.g. by a stalled lease in its startup sync, which
+    // startWorker survives: the next request starts a fresh worker.
+    if (worker === null && this.workerReplacement !== null) {
+      return Promise.reject(this.workerReplacement);
+    }
     assert(worker, `Analytics worker is unavailable for task '${taskName}'`);
 
     const request: WorkerRequest = {
