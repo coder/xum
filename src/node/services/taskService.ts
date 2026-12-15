@@ -1145,19 +1145,15 @@ function buildCompletedWorkspaceTurnPrompt(handleIds: string[]): string {
 /**
  * Tool-end wake for sub-agent reports/failures that landed in a busy owner's history (see
  * cutBusyOwnerTurnForSubagentAttention). The reports themselves are already durable rows above
- * this prompt, so it only points at them and explains the backgrounded waits.
+ * this prompt, so it only points at them. A foreground wait the cut sent to the background says
+ * so in its own tool result; the wake cannot know whether one ran, since it is written before
+ * the cut.
  */
-function buildBusyOwnerSubagentAttentionPrompt(allFailed: boolean, bashOnly: boolean): string {
+function buildBusyOwnerSubagentAttentionPrompt(allFailed: boolean): string {
   const opening = allFailed
     ? BACKGROUND_WORK_WAKE_OPENINGS.subagentsFailed
     : BACKGROUND_WORK_WAKE_OPENINGS.subagentsCompleted;
-  const pointer = `${opening} Their ${allFailed ? "failures are" : "reports are"} in the conversation above; review them now.`;
-  // A bash-only turn has no task_await, and its `xum tool` calls are never sent to the background.
-  if (bashOnly) return pointer;
-  return (
-    `${pointer} Any task_await you were running was sent to the background and its tasks ` +
-    "keep running; call task_await again when you need their results."
-  );
+  return `${opening} Their ${allFailed ? "failures are" : "reports are"} in the conversation above; review them now.`;
 }
 
 /** Units JSON.stringify escapes in two characters: quote, backslash, \b, \t, \n, \f and \r. */
@@ -16379,8 +16375,7 @@ export class TaskService implements AgentTaskIntegration {
       // must keep the conversation's caller restrictions exactly like the idle drain's wake.
       // Throws on unreadable history, which fails closed (no cut) via the catch below.
       const restrictions = await this.resolveTerminalWakeCallerSendRestrictions(ownerWorkspaceId);
-      const bashOnly = await this.ranBashOnly(ownerWorkspaceId);
-      // Those history reads awaited: the turn may have ended or input may have been queued since.
+      // That history read awaited: the turn may have ended or input may have been queued since.
       if (
         !liveTurnStillCuttable() ||
         this.workspaceService.getActiveTurnGeneration(ownerWorkspaceId) !== liveTurn
@@ -16391,8 +16386,7 @@ export class TaskService implements AgentTaskIntegration {
         parentWorkspaceId: ownerWorkspaceId,
         parentEntry: ownerEntry,
         content: buildBusyOwnerSubagentAttentionPrompt(
-          fresh.every((notification) => notification.terminalOutcome !== "completed"),
-          bashOnly
+          fresh.every((notification) => notification.terminalOutcome !== "completed")
         ),
         jobTaskIds: fresh.map((notification) => notification.sourceId),
         sendRestrictions: restrictions,
