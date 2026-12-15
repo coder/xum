@@ -1055,11 +1055,26 @@ type KeyAt = (at: number) => Span | undefined;
  */
 function readThroughKeys(text: string, keyAt: KeyAt, end: number, frame: Frame): number {
   let at = end;
+  let lineFrame = frame;
   for (;;) {
     const key = keyAt(at);
     if (key === undefined || at >= key.at + key.removed) return at;
-    at = shellValueEnd(text, readToFrameEnd(text, key.at + key.removed, frame), frame);
+    const keyEnd = key.at + key.removed;
+    // A shell argument goes on over a raw line break, and an escaped string does not: no layer of
+    // escaping writes one raw. So behind a key's value that reads over one, the value of a header
+    // in an escaped string goes on in raw text, to the end of that line, and a quote there is that
+    // line's own (`\"Cookie: x'password="` over `curl -H "Cookie: sid=x",<value>`, #8707).
+    if (lineFrame !== null && lineFrame.run > 0 && crossesRawLine(text, at, keyEnd)) {
+      lineFrame = null;
+    }
+    at = shellValueEnd(text, readToFrameEnd(text, keyEnd, lineFrame), lineFrame);
   }
+}
+
+/** True when `[start, end)` of `text` holds a raw line break. */
+function crossesRawLine(text: string, start: number, end: number): boolean {
+  for (let pos = start; pos < end; pos++) if (LINE_BREAK.test(text.charAt(pos))) return true;
+  return false;
 }
 
 const KEY_NAME = new RegExp(SECRET_NAME, "i");
