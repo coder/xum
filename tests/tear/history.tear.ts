@@ -15,8 +15,8 @@
  * (truncateAfterMessage) that succeeds removes its target and every row after it, and keeps the
  * rows before it when it is the round's only removal.
  *
- * Run it with `make test-tear`. Each planted bug (BUGS) fails the invariant it names, the proof
- * that the invariant can fail: `tear test tests/tear/history.tear.ts --bug-name <name>`.
+ * Run it with `make test-tear`. Each planted bug (BUGS) fails the invariants it lists, the proof
+ * that they can fail: `tear test tests/tear/history.tear.ts --bug-name <name>`.
  */
 import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
 import * as fs from "node:fs/promises";
@@ -43,25 +43,45 @@ const WS = "ws";
 const MAX = Number.MAX_SAFE_INTEGER;
 
 /**
- * The planted bugs that run from this file (`--bug-name <name>`; `--plant-bug` plants BUG), each
- * with the invariant that catches it. The other invariants fail under mutants of
- * historyService.ts instead.
+ * The planted bugs (`--bug-name <name>`; `--plant-bug` plants BUG), each with the invariants that
+ * catch it: every invariant below fails under at least one of them.
  */
 const BUGS = {
   /** The floor file's write is lost, so a removal reserves nothing. */
-  "floor-write-lost": "sequences are fresh",
+  "floor-write-lost": ["sequences are fresh"],
+  /** The cross-process write lock is skipped, so both backends write at once. */
+  "no-write-lock": [
+    "sequences are never reissued",
+    "an append reads back",
+    "a removed row stays removed",
+  ],
+  /** A plain append counts an unsafe sequence (2^53, 1e300) as the newest, so it is refused. */
+  "unsafe-sequence-counts": ["no brick"],
+  /** Every rewrite of chat.jsonl (removal, edit, rotation) is lost after it reports success. */
+  "chat-rewrite-lost": ["no row twice"],
+  /** deleteMessage reports its row removed and leaves it in place. */
+  "delete-reports-without-removing": ["a removed row stays removed"],
+  /** deleteMessage does not find the newest row, so it fails and leaves the row in place. */
+  "delete-misses-newest": ["a removal of a row removes it"],
+  /** truncateAfterMessage cuts at the newest row instead of its target. */
+  "edit-cuts-at-newest": ["an edit removes the rows after its target"],
+  /** Each backend caches its full read and drops the cache only on its own appends. */
+  "full-read-cached": ["backends read alike"],
   /** The full read opens chat-archive.jsonl without tolerating its absence. */
-  "archive-required": "reads never fail",
+  "archive-required": ["reads never fail"],
   /** A refused append no longer says which sequence it refused. */
-  "refusal-without-sequence": "a refusal names its sequence",
+  "refusal-without-sequence": ["a refusal names its sequence"],
   /** The append stamps its sequence on a copy, so the caller's message carries none. */
-  "append-stamps-a-copy": "sequences are safe",
+  "append-stamps-a-copy": ["sequences are safe"],
   /** The last-rows read stops one row short of the end. */
-  "last-read-skips-newest": "the last rows are the full read's",
+  "last-read-skips-newest": ["the last rows are the full read's"],
   /** The provider read stops one row short of the end. */
-  "provider-read-drops-newest": "the provider read is the full read's tail",
+  "provider-read-drops-newest": ["the provider read is the full read's tail"],
   /** truncateAfterMessage cuts at the row before its target. */
-  "edit-cuts-one-early": "an edit keeps the rows before its target",
+  "edit-cuts-one-early": [
+    "an edit keeps the rows before its target",
+    "a removal of a row removes it",
+  ],
 } as const;
 type Bug = keyof typeof BUGS;
 const BUG: Bug = "floor-write-lost";
@@ -201,19 +221,44 @@ interface Workspace {
 
 const LAST = 3;
 
-/** The SessionFiles of the planted bug: the floor file's write does nothing. */
-function floorWriteLost(files: SessionFiles): SessionFiles {
-  return {
-    ...files,
-    writeFileAtomic: (target, data, options) =>
-      path.basename(target) === HISTORY_SEQUENCE_FLOOR_FILE_NAME
-        ? Promise.resolve()
-        : files.writeFileAtomic(target, data, options),
-  };
+/** The SessionFiles of the planted bugs that live in the file writes (BUGS). */
+function plantedFiles(files: SessionFiles, bug: Bug | undefined): SessionFiles {
+  if (bug === "floor-write-lost")
+    return {
+      ...files,
+      writeFileAtomic: (target, data, options) =>
+        path.basename(target) === HISTORY_SEQUENCE_FLOOR_FILE_NAME
+          ? Promise.resolve()
+          : files.writeFileAtomic(target, data, options),
+    };
+  if (bug === "chat-rewrite-lost")
+    return {
+      ...files,
+      renameSync: (from, to) => {
+        if (path.basename(String(to)) !== CHAT_FILE_NAME) files.renameSync(from, to);
+      },
+    };
+  return files;
+}
+
+/** The SessionLocks of the planted bugs that live in the write lock (BUGS). */
+function plantedLocks(bug: Bug | undefined): Partial<SessionLocks> {
+  if (bug === "no-write-lock")
+    return {
+      acquireProcessFileLock: () =>
+        Promise.resolve({
+          assertStillOwned: () => Promise.resolve(),
+          [Symbol.asyncDispose]: () => Promise.resolve(),
+        }),
+    };
+  return {};
 }
 
 /** The HistoryService of the planted bugs that live in the service's results (BUGS). */
 class PlantedHistoryService extends HistoryService {
+  /** full-read-cached: this backend's last full read. */
+  private cachedFull: MuxMessage[] | undefined;
+
   constructor(
     private readonly bug: Bug,
     private readonly location: Workspace["location"],
@@ -228,6 +273,19 @@ class PlantedHistoryService extends HistoryService {
       this.bug === "append-stamps-a-copy"
         ? { ...message, metadata: { ...message.metadata } }
         : message;
+    this.cachedFull = undefined;
+    if (this.bug === "unsafe-sequence-counts" && message.metadata?.historySequence === undefined) {
+      const held: number[] = [];
+      await super.iterateFullHistory(workspaceId, "forward", (messages) => {
+        for (const each of messages) {
+          const sequence = each.metadata?.historySequence;
+          if (typeof sequence === "number" && sequence >= 0) held.push(sequence);
+        }
+      });
+      const next = Math.max(-1, ...held) + 1;
+      if (!Number.isSafeInteger(next))
+        return Err(`Refusing to append historySequence ${next}; it is not a safe integer`);
+    }
     const result = await super.appendToHistory(workspaceId, stamped);
     if (this.bug === "refusal-without-sequence" && !result.success)
       return Err("Refusing to append");
@@ -245,7 +303,28 @@ class PlantedHistoryService extends HistoryService {
       );
       if (!present) return Err(`Failed to iterate history: no ${CHAT_ARCHIVE_FILE_NAME}`);
     }
-    return super.iterateFullHistory(...args);
+    if (this.bug !== "full-read-cached") return super.iterateFullHistory(...args);
+    const [workspaceId, direction, visitor] = args;
+    if (this.cachedFull === undefined) {
+      const rows: MuxMessage[] = [];
+      const read = await super.iterateFullHistory(workspaceId, "forward", (messages) => {
+        rows.push(...messages);
+      });
+      if (!read.success) return read;
+      this.cachedFull = rows;
+    }
+    await visitor(direction === "forward" ? this.cachedFull : [...this.cachedFull].reverse());
+    return Ok(undefined);
+  }
+
+  override async deleteMessage(workspaceId: string, messageId: string): Promise<Result<void>> {
+    if (this.bug === "delete-reports-without-removing") return Ok(undefined);
+    if (this.bug === "delete-misses-newest") {
+      const active = await super.getHistoryFromLatestBoundary(workspaceId);
+      if (active.success && active.data.at(-1)?.id === messageId)
+        return Err(`Message ${messageId} not found`);
+    }
+    return super.deleteMessage(workspaceId, messageId);
   }
 
   override async getLastMessages(workspaceId: string, n: number): Promise<Result<MuxMessage[]>> {
@@ -267,18 +346,24 @@ class PlantedHistoryService extends HistoryService {
     ...args: Parameters<HistoryService["truncateAfterMessage"]>
   ): ReturnType<HistoryService["truncateAfterMessage"]> {
     const [workspaceId, messageId, ...rest] = args;
-    if (this.bug !== "edit-cuts-one-early") return super.truncateAfterMessage(...args);
+    if (this.bug !== "edit-cuts-one-early" && this.bug !== "edit-cuts-at-newest")
+      return super.truncateAfterMessage(...args);
     const active = await super.getHistoryFromLatestBoundary(workspaceId);
     const ids = active.success ? active.data.map((each) => each.id) : [];
     const at = ids.indexOf(messageId);
-    return super.truncateAfterMessage(workspaceId, at > 0 ? ids[at - 1] : messageId, ...rest);
+    const cut = this.bug === "edit-cuts-at-newest" ? ids.at(-1) : at > 0 ? ids[at - 1] : messageId;
+    return super.truncateAfterMessage(workspaceId, cut ?? messageId, ...rest);
   }
 }
 
 function start(workspace: Workspace, on: Backend): HistoryService {
-  const locks = { ...nodeSessionLocks, workspaceFiles: workspace.mutexes[on] };
-  // The fixed runs and floor-write-lost (a SessionFiles bug) run the real class.
-  return workspace.bug === undefined || workspace.bug === "floor-write-lost"
+  const locks = {
+    ...nodeSessionLocks,
+    workspaceFiles: workspace.mutexes[on],
+    ...plantedLocks(workspace.bug),
+  };
+  // The fixed runs run the real class; the subclass only adds the bugs of BUGS.
+  return workspace.bug === undefined
     ? new HistoryService(workspace.location, workspace.files, locks)
     : new PlantedHistoryService(workspace.bug, workspace.location, workspace.files, locks);
 }
@@ -403,7 +488,7 @@ const historyHost = host<Workspace, Act, Reply, Record<Backend, Reads | { err: s
     if (ctx.bug !== undefined && !(ctx.bug in BUGS))
       throw new Error(`no planted bug ${ctx.bug}; the bugs are ${Object.keys(BUGS).join(", ")}`);
     const bug = ctx.bug as Bug | undefined;
-    const files = bug === "floor-write-lost" ? floorWriteLost(nodeSessionFiles) : nodeSessionFiles;
+    const files = plantedFiles(nodeSessionFiles, bug);
     const workspace: Workspace = {
       root,
       location,
