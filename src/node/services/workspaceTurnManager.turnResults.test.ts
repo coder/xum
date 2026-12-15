@@ -310,6 +310,67 @@ describe("WorkspaceTurnManager turn results", () => {
     expect(findWorkspaceInConfig(config, "childworkspace")?.taskBaseCommitSha).toBe(checkoutHead);
   });
 
+  // Codex's ordering on SSH and Docker: the init create() started makes the checkout and calls
+  // endInit (not awaited) before the turn registers its base read. A step accepted earlier holds
+  // endInit open, so the turn registers while endInit runs and the init still reads as running.
+  // The base is read before the prompt either way: on the runtime-setup path, where nothing would
+  // start a step accepted then, and on the hook-phase path, where nothing would await it.
+  for (const phase of ["runtime setup", "hook phase"] as const) {
+    test(`a target whose init is ending in its ${phase} when the turn registers records its HEAD before the prompt`, async () => {
+      const config = await createTestConfig(rootDir);
+      stubStableIds(config, ["handle", "turn"]);
+      const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+      const initStateManager = new InitStateManager(config);
+      const targetPath = path.join(projectPath, "workspace-turn");
+      const earlierStep = Promise.withResolvers<void>();
+      let earlierStepAccepted = false;
+      let checkoutHead = "";
+      let ending: Promise<void> | undefined;
+      const createRow = makeWorkspaceTurnCreateMock(config, projectPath);
+      const create = mock(async (...args: Parameters<WorkspaceHost["create"]>) => {
+        const created = await createRow(...args);
+        await moveTargetToOwnCheckout(config);
+        initStateManager.startInit("childworkspace", "");
+        earlierStepAccepted = initStateManager.runWhenCheckoutReady(
+          "childworkspace",
+          () => earlierStep.promise
+        );
+        if (phase === "hook phase") initStateManager.enterHookPhase("childworkspace");
+        await fsPromises.mkdir(targetPath, { recursive: true });
+        gitIn(targetPath, "init", "-q");
+        gitIn(targetPath, "commit", "--allow-empty", "-qm", "checkout");
+        checkoutHead = gitIn(targetPath, "rev-parse", "HEAD");
+        ending = initStateManager.endInit("childworkspace", 0);
+        return created;
+      });
+      const baseAtSend: Array<string | undefined> = [];
+      const sendMessage = mock((): Promise<Result<void>> => {
+        baseAtSend.push(findWorkspaceInConfig(config, "childworkspace")?.taskBaseCommitSha);
+        return Promise.resolve(Ok(undefined));
+      });
+      const { taskService } = createWorkspaceTurnManagerHarness(config, {
+        aiService: createAIServiceMocks(config).aiService,
+        workspaceService: createWorkspaceServiceMocks({ create, sendMessage }).workspaceService,
+        initStateManager,
+      });
+
+      const created = await taskService.createWorkspaceTurn({
+        ownerWorkspaceId: parentId,
+        prompt: "Change something",
+        title: "Workspace turn",
+        workspace: { mode: "new" },
+      });
+
+      expect(created.success).toBe(true);
+      expect(earlierStepAccepted).toBe(true);
+      expect(initStateManager.getInitState("childworkspace")?.status).toBe("running");
+      expect(baseAtSend).toEqual([checkoutHead]);
+      earlierStep.resolve();
+      await ending;
+      expect(initStateManager.getInitState("childworkspace")?.status).toBe("success");
+    });
+  }
+
   // An init that ends before it made the checkout, or one a removal or archive cancels, leaves the
   // target with no base: its patch then fails (GitPatchArtifactService, "fails the patch of a
   // workspace turn's target that has no base"), and no prompt waits on the read.
