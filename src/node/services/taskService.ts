@@ -20791,8 +20791,9 @@ export class TaskService implements AgentTaskIntegration {
     return true;
   }
 
-  async waitForStoredPatchGenerations(workspaceId: string): Promise<void> {
+  async waitForPatchJobsOf(workspaceId: string): Promise<void> {
     try {
+      await this.gitPatchArtifactService.waitForGeneration(workspaceId);
       const store = await readSubagentGitPatchArtifactsFile(
         path.join(this.config.sessionsDir, workspaceId)
       );

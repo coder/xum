@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fsPromises from "fs/promises";
 import path from "path";
 import type { SubagentGitPatchArtifact } from "@/common/utils/tools/toolDefinitions";
+import * as runtimeFactory from "@/node/runtime/runtimeFactory";
 import {
   getSubagentGitPatchArtifactsFilePath,
   getSubagentGitPatchMboxPath,
@@ -128,7 +129,7 @@ describe("WorkspaceService remove rolls child patch artifacts into the parent", 
     ]);
     harness.service.setAgentTaskIntegration(
       makeAgentTaskIntegrationFake({
-        waitForStoredPatchGenerations: async (workspaceId: string) => {
+        waitForPatchJobsOf: async (workspaceId: string) => {
           if (workspaceId !== childId) return;
           // The job settles: it writes its patch and its ready entry into the store.
           await writeMbox(getSubagentGitPatchMboxPath(childDir, "turn-target", storageKey), "turn");
@@ -149,6 +150,33 @@ describe("WorkspaceService remove rolls child patch artifacts into the parent", 
         "utf8"
       )
     ).toBe("turn");
+  });
+
+  // A workspace turn's target keeps no patch of its own, its owner's store does: removing the
+  // target while that patch is generating would delete the checkout the job reads.
+  test("waits for the patch jobs before it deletes the checkout", async () => {
+    const order: string[] = [];
+    const createRuntime = spyOn(runtimeFactory, "createRuntime").mockReturnValue({
+      deleteWorkspace: () => {
+        order.push("delete checkout");
+        return Promise.resolve({ success: true as const, deletedPath: "" });
+      },
+    } as unknown as ReturnType<typeof runtimeFactory.createRuntime>);
+    harness.service.setAgentTaskIntegration(
+      makeAgentTaskIntegrationFake({
+        waitForPatchJobsOf: (workspaceId: string) => {
+          if (workspaceId === childId) order.push("patch jobs settled");
+          return Promise.resolve();
+        },
+      })
+    );
+    try {
+      await removeChild();
+    } finally {
+      createRuntime.mockRestore();
+    }
+
+    expect(order).toEqual(["patch jobs settled", "delete checkout"]);
   });
 
   test("keeps a newer parent entry and replaces an older one", async () => {

@@ -932,10 +932,11 @@ export interface AgentTaskIntegration {
   /** The workspace left the config: drop the task's in-memory marks (#5028). */
   noteWorkspaceRemoved(workspaceId: string): void;
   /**
-   * Resolves once every patch job of this process that writes into the workspace's patch store
-   * settled: its own workspace turns' targets keep their patches there. Never throws.
+   * Resolves once this process's patch jobs that need the workspace settled: its own patch (a
+   * workspace turn's target's, kept in its owner's store) and the patches generating into its
+   * store (its own workspace turns' targets'). Never throws.
    */
-  waitForStoredPatchGenerations(workspaceId: string): Promise<void>;
+  waitForPatchJobsOf(workspaceId: string): Promise<void>;
   backgroundForegroundWaitsForWorkspace(workspaceId: string): number;
   markInterruptedTaskRunning(workspaceId: string): Promise<boolean>;
   /**
