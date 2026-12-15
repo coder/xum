@@ -3,27 +3,27 @@
 // law from an oracle to a tear test: the law may go only once its tear test catches every mutant of
 // its parity bar.
 //
-// Each mutant of the report is placed in the tree as it is now, applied to a scratch copy of the
-// tree (never the working tree), and judged by `tear test <file> --runs N --seed S --json`. The gate
-// decides whether a law may go, so every doubt counts against a catch:
+// Each selected mutant is applied to a scratch copy of the tree (never the working tree), and
+// judged by `tear test <file> --runs N --seed S --json`. The gate decides whether a law may go, so
+// every doubt counts against a catch:
 //
-// - caught: an invariant failed (`assert:<name>`), and its token replays --replays times each way:
-//   the same failure on the mutated tree, and a pass on the unchanged tree. The row names the
+// - caught: an invariant failed (`assert:<name>`, any of the test's invariants), and its token
+//   replays --replays times each way: on the mutated tree as `--replay --twice`, the same failure
+//   and two identical traces each time, and a pass on the unchanged tree. The row names the
 //   invariant and the token.
 // - missed: every trial passed.
-// - ambiguous: sites fit the mutant (its function, operator, text and statement), but the evidence
-//   does not settle one. gone: none fits. Neither is run: a guess would judge another mutant.
 // - error: the mutant does not parse or build, tear itself fails (exit 2 or 3), the run passes
-//   --timeout, a catch does not replay every time, or the failure is no invariant's: the host threw,
-//   exited or hung (`error:act`, `error:open`, ...), which oracle-gaps files as `crashed`, a gap.
-//   An error is never a catch.
+//   --timeout, a catch does not replay the same every time, or the failure is no invariant's: the
+//   host threw, exited or hung (`error:act`, `error:open`, ...), which oracle-gaps files as
+//   `crashed`, a gap. An error is never a catch.
 //
-// Positions in a report hold only for the tree it ran on (--commit), and a report from another
-// commit is common (the positions of a #8709 report match 8 of 464 mutants on main). So a mutant is
-// placed among oracle-gaps' own mutants of the source as it is now: at its own id and position, or
-// by its key (function, operator, statement and rank among identical statements), as `--gaps-of`
-// follows gaps across commits. Both trees must hold as many statements with that key, and
-// `git diff <commit>` must put the report's line where the site is.
+// The report must come from the tree under test. --commit names the commit it ran on: every row of
+// the report must be the mutant of its id there, and each selected mutant's source must be byte
+// for byte the same there and in the tree under test. Otherwise the run stops (exit 2) and asks for
+// a fresh report. A mutant runs at its recorded position, where its original text must sit. The
+// tool never places a mutant on another tree: every placement rule tried (by key, by twin count,
+// by `git diff`) had a refactor that put a mutant on the wrong statement, and so a false catch.
+// The approved migration plan measures each bar on a fresh scoped report of the migration branch.
 //
 // Every scratch copy is the working tree's tracked and untracked files (git ls-files), so an
 // uncommitted tear file is the one judged, with node_modules linked. Each job owns one copy and
@@ -33,11 +33,11 @@
 //
 // The table goes to stdout, every row to the --out JSON file for later diffs. Exit 0 only when every
 // mutant is caught, 1 when one is not, 2 when the run cannot judge (usage, an unreadable report, a
-// tear file that fails on the unchanged tree).
+// report of another tree, a tear file that fails on the unchanged tree in either baseline run).
 //
 // Usage: node scripts/tear-parity.mjs --report <results.json|results.jsonl> --commit <rev>
 //          (--ids <id,...> | --outcome <outcome> [--source <file>] [--function <name>] [--by <prefix>])
-//          [--runs 200] [--seed 1] [--replays 3] [--jobs 4] [--timeout <seconds>] [--out <file.json>]
+//          [--runs 200] [--seed 1] [--replays 5] [--jobs 4] [--timeout <seconds>] [--out <file.json>]
 //          <file.tear.ts>...
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -48,7 +48,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ORACLE_GAPS = path.join(ROOT, "node_modules/@tanstack/oracles/oracle-gaps");
-const DEFAULTS = { runs: 200, seed: "1", jobs: 4, replays: 3 };
+const DEFAULTS = { runs: 200, seed: "1", jobs: 4, replays: 5 };
+// Baseline runs before any mutant: a test that fails on the unchanged tree, even once, stops the run.
+const BASELINES = 2;
 // A run longer than this many baselines is a hang (an infinite loop, a lock that never frees): a
 // missed mutant runs the baseline's trials, and a catch stops at its first failing trial.
 const TIMEOUT_BASELINES = 5;
@@ -58,8 +60,8 @@ const USAGE = 2;
 const log = (line) => console.log(`tear-parity: ${line}`);
 
 /**
- * A mutant as oracle-gaps generates it, and as a gap report keeps it (`function` and `key` are
- * the report's; `sitesOf` adds them to a site, and `rank` to an optional-chain site).
+ * A mutant as oracle-gaps generates it, and as a gap report keeps it (`sitesOf` adds `rank` to an
+ * optional-chain site).
  *
  * @typedef {{id: string, source: string, line: number, endLine: number, position: number,
  *   operator: string, original: string, replacement: string, anchor: string, function?: string,
@@ -69,8 +71,8 @@ const log = (line) => console.log(`tear-parity: ${line}`);
  */
 
 /**
- * oracle-gaps' mutant generator, the names and keys it gives each mutant, and the TypeScript it
- * parses with. Internal API: fails loudly if it moves.
+ * oracle-gaps' mutant generator and the TypeScript it parses with. Internal API: fails loudly if
+ * it moves.
  *
  * @returns {Promise<{ts: TypeScript, sitesOf: (text: string, source: string) => Site[]}>}
  */
@@ -78,140 +80,76 @@ export async function loadInstrument() {
   const load = async (file) => import(pathToFileURL(path.join(ORACLE_GAPS, file)).href);
   const { cliTypeScript } = await load("analysis.mjs");
   const { instrument } = await load("schemata.mjs");
-  const { functionsIn } = await load("owners.mjs");
-  const { assignKeys } = await load("report.mjs");
-  if ([cliTypeScript, instrument, functionsIn, assignKeys].some((f) => typeof f !== "function"))
+  if ([cliTypeScript, instrument].some((f) => typeof f !== "function"))
     throw new Error(
-      "@tanstack/oracles moved cliTypeScript, instrument, functionsIn or assignKeys (oracle-gaps/analysis.mjs, schemata.mjs, owners.mjs, report.mjs)"
+      "@tanstack/oracles moved cliTypeScript or instrument (oracle-gaps/analysis.mjs, schemata.mjs)"
     );
   const ts = cliTypeScript();
   return {
     ts,
     /**
-     * Every mutant site oracle-gaps generates for `text`, the source `source` as it is now, with
-     * the function and key a report gives it (analysis.mjs names the innermost unit that holds
-     * the site). An optional-chain site sits at its whole access (`a?.b?.c` holds two, outer
-     * first), so each carries its `rank` among the sites at its position.
+     * Every mutant site oracle-gaps generates for `text`, the source `source`. An optional-chain
+     * site sits at its whole access (`a?.b?.c` holds two, outer first), so each carries its
+     * `rank` among the sites at its position.
      */
     sitesOf(text, source) {
-      const file = path.join(ROOT, source);
       /** @type {Site[]} */
-      const sites = instrument(ts, file, text, source).mutants;
-      const units = functionsIn(ts, ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true));
+      const sites = instrument(ts, path.join(ROOT, source), text, source).mutants;
       const ranks = new Map();
-      for (const site of sites) {
-        let unit;
-        for (const fn of units)
-          if (
-            fn.start <= site.position &&
-            site.position < fn.end &&
-            (!unit || fn.start > unit.start)
-          )
-            unit = fn;
-        site.function = unit?.name ?? "<module>";
-        if (site.operator !== "optional-chain") continue;
+      for (const site of sites.filter((s) => s.operator === "optional-chain")) {
         site.rank = ranks.get(site.position) ?? 0;
         ranks.set(site.position, site.rank + 1);
       }
-      assignKeys(sites);
       return sites;
     },
   };
 }
 
-/**
- * Where each line of a file moved, from `git diff -U0 <old> <new>`: a line outside every hunk
- * shifts by the lines added and removed above it, and a line inside a hunk may be any line of the
- * hunk's new side (none, when the hunk only deletes). Pure.
- *
- * @param {string} diff
- * @returns {(line: number) => {from: number, to: number}}
- */
-export function lineMap(diff) {
-  const hunks = [...diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)].map((m) => ({
-    oldStart: Number(m[1]),
-    oldCount: Number(m[2] ?? 1),
-    newStart: Number(m[3]),
-    newCount: Number(m[4] ?? 1),
-  }));
-  return (line) => {
-    let shift = 0;
-    for (const hunk of hunks) {
-      // A hunk that only adds lines sits after its oldStart.
-      const oldEnd = hunk.oldCount === 0 ? hunk.oldStart : hunk.oldStart + hunk.oldCount - 1;
-      if (line > oldEnd) shift += hunk.newCount - hunk.oldCount;
-      else if (hunk.oldCount > 0 && line >= hunk.oldStart)
-        return { from: hunk.newStart, to: hunk.newStart + hunk.newCount - 1 };
-      else break;
-    }
-    return { from: line + shift, to: line + shift };
-  };
-}
+/** The fields that name a mutant's site: a report row and oracle-gaps' site agree on all of them. */
+const SITE_FIELDS = ["position", "line", "operator", "original", "replacement", "anchor"];
 
 /**
- * The `git diff` flags of a line map. `-w`: an anchor is a statement's tokens, so a statement that
- * was only reindented is the same statement, and a diff that saw whitespace would call it rewritten.
- */
-export const DIFF_FLAGS = ["-U0", "-w", "--no-color", "--no-ext-diff"];
-
-/** A key without its rank among identical statements (`~n`, oracle-gaps' report.mjs). */
-const keyBase = (key) => key?.replace(/~\d+$/, "");
-
-/**
- * Where a report's mutant sits in the source as it is now, among `sites` (oracle-gaps' mutants of
- * that source). `before` holds the same source's sites in the report's tree, and `mapLine` maps a
- * line of that tree to this one (lineMap). Pure.
+ * The site of each selected mutant, after two checks that stop the run (they throw). Every row of
+ * the report is the mutant of its id in the tree of --commit: the report ran on that commit. And
+ * each selected mutant's source is byte for byte the same in the tree under test: a mutant is
+ * judged only where the report found it, never placed on another tree. Each refactor shape that a
+ * cross-tree placement survives (a moved twin, a moved guard) opens the next one that it does not,
+ * and a gate that decides whether a law may go must not guess. Pure: `atCommit(source)` and
+ * `now(source)` give the source's bytes at --commit and in the tree under test (undefined when
+ * there is none).
  *
- * Found only on evidence, three pieces of it. Both trees hold as many statements with the
- * mutant's key (function, operator, statement, and rank among that function's identical
- * statements). The site is the report's own (same id, position and line) or holds the same key.
- * And `git diff` puts the report's line where the site is: an identical statement that moved past
- * its twin takes the twin's rank, and only the diff tells them apart. Anything else that fits is
- * ambiguous, and nothing that fits is gone.
- *
- * @param {ReportMutant} mutant
- * @param {Site[]} sites
- * @param {Site[]} before
- * @param {(line: number) => {from: number, to: number}} mapLine
- * @returns {{kind: "found", site: Site, how: "position" | "key"}
- *   | {kind: "ambiguous", lines: number[], reason: string} | {kind: "gone", reason: string}}
+ * @param {ReportMutant[]} rows
+ * @param {ReportMutant[]} selected
+ * @param {(text: string, source: string) => Site[]} sitesOf
+ * @param {(source: string) => Buffer | undefined} atCommit
+ * @param {(source: string) => Buffer | undefined} now
+ * @returns {Site[]}
  */
-export function locate(mutant, sites, before, mapLine) {
-  if (!sites.some((site) => site.function === mutant.function))
-    return { kind: "gone", reason: `its function ${mutant.function} is gone` };
-  const fits = sites.filter(
-    (site) =>
-      site.function === mutant.function &&
-      site.operator === mutant.operator &&
-      site.original === mutant.original &&
-      site.replacement === mutant.replacement &&
-      site.anchor === mutant.anchor
-  );
-  if (fits.length === 0) return { kind: "gone", reason: "its statement changed" };
-  const ambiguous = (reason) => ({ kind: "ambiguous", lines: fits.map((s) => s.line), reason });
-  const base = keyBase(mutant.key);
-  const count = (list) => list.filter((m) => keyBase(m.key) === base).length;
-  if (count(sites) !== count(before))
-    return ambiguous(
-      `${count(before)} statements hold its key in the report's tree, ${count(sites)} now`
-    );
-  const unmoved = fits.find(
-    (site) =>
-      site.id === mutant.id && site.position === mutant.position && site.line === mutant.line
-  );
-  const keyed = fits.find((site) => site.key === mutant.key);
-  const placed = unmoved
-    ? { site: unmoved, how: /** @type {const} */ ("position") }
-    : keyed && { site: keyed, how: /** @type {const} */ ("key") };
-  if (!placed) return ambiguous("no site holds its key");
-  const { from, to } = mapLine(mutant.line);
-  if (placed.site.line < from || placed.site.line > to)
-    return ambiguous(
-      to < from
-        ? `git diff deletes its line ${mutant.line}`
-        : `git diff puts its line ${mutant.line} at ${from === to ? from : `${from}-${to}`}, not ${placed.site.line}`
-    );
-  return { kind: "found", ...placed };
+export function placeMutants(rows, selected, sitesOf, atCommit, now) {
+  /** @type {Map<string, Map<string, Site>>} */
+  const sitesBySource = new Map();
+  for (const source of new Set(rows.map((row) => row.source))) {
+    const bytes = atCommit(source);
+    if (bytes === undefined) throw new Error(`${source} of the report is not in --commit`);
+    const sites = sitesOf(bytes.toString("utf8"), source);
+    sitesBySource.set(source, new Map(sites.map((site) => [site.id, site])));
+  }
+  for (const row of rows) {
+    const site = sitesBySource.get(row.source)?.get(row.id);
+    const differs = SITE_FIELDS.find((field) => site?.[field] !== row[field]);
+    if (differs)
+      throw new Error(
+        `${row.id} is not the report's mutant at --commit (its ${differs} differs): name the commit the report ran on`
+      );
+  }
+  for (const source of new Set(selected.map((row) => row.source))) {
+    const bytes = now(source);
+    if (!bytes?.equals(/** @type {Buffer} */ (atCommit(source))))
+      throw new Error(
+        `${source} differs between --commit and the tree under test: make a fresh report of this tree, and name its commit`
+      );
+  }
+  return selected.map((row) => /** @type {Site} */ (sitesBySource.get(row.source)?.get(row.id)));
 }
 
 /**
@@ -327,7 +265,8 @@ export function syntaxError(ts, text, source) {
  * What one `tear test --json` run says about a mutant. Pure.
  *
  * @param {{status: number | null, timedOut: boolean, stdout: string, stderr: string}} run
- * @returns {{kind: "caught", invariant: string, message: string, replay: string, test: string, trials: number}
+ * @returns {{kind: "caught", invariant: string, message: string, replay: string, test: string,
+ *     trials: number, identical?: boolean}
  *   | {kind: "missed", trials: number} | {kind: "error", reason: string}}
  */
 export function classify(run) {
@@ -361,6 +300,8 @@ export function classify(run) {
       replay: failure.replayToken,
       test: failed.testId,
       trials: failed.runs,
+      // A `--replay --twice` run: whether its two replays matched exchange for exchange.
+      ...(typeof failed.identical === "boolean" && { identical: failed.identical }),
     };
   }
   if (run.status === 0 && reports.every((report) => report?.verdict === "pass"))
@@ -530,12 +471,14 @@ const trialsOf = (file, args) => [
 ];
 
 /**
- * Judges one placed mutant in the copy `dir`, where `tear(argv)` runs `tear` (runTear): each tear
- * file in turn, until one catches it. A catch counts only when its token replays `replays` times
- * each way: the failure again on the mutated tree, the same identity each time, and a pass on the
- * unchanged tree (the failure is the mutant's). A test that fails at random in half its processes
- * passes all of that once in 2^(2 * replays + 1) mutants. The gate decides whether a law may go,
- * so a false catch costs coverage, and a false error only costs a look.
+ * Judges one mutant in the copy `dir`, where `tear(argv)` runs `tear` (runTear): each tear file in
+ * turn, until one catches it. A catch counts only when its token replays `replays` times each way:
+ * on the mutated tree as `--replay --twice`, each time the same invariant, the same message and two
+ * identical traces, and on the unchanged tree a pass (the failure is the mutant's). Any difference
+ * is a nondeterministic catch, an error. A failure that comes and goes between processes cannot be
+ * ruled out by any number of runs; each replay halves its chance of passing, to 2^-(2 * replays + 1)
+ * for one that fails in half the processes. The gate decides whether a law may go, so a false
+ * catch costs coverage, and a false error only costs a look.
  *
  * @param {{dir: string, ts: TypeScript, site: Site, pristine: string, replays: number,
  *   tearFiles: string[], runs: number, seed: string,
@@ -558,23 +501,27 @@ export async function judge(job) {
     seconds += run.seconds;
     return classify(run);
   };
-  const replay = (verdict) => [
+  const replay = (verdict, ...more) => [
     "test",
     verdict.file,
     "--test",
     verdict.test,
     "--replay",
     verdict.replay,
+    ...more,
   ];
-  /** The first of `job.replays` replays of `verdict` that `holds` rejects. */
-  const firstBreak = async (verdict, holds) => {
+  /** The first of `job.replays` replays (`argv`) that `holds` rejects. */
+  const firstBreak = async (argv, holds) => {
     for (let i = 0; i < job.replays; i += 1) {
-      const again = await tear(replay(verdict));
+      const again = await tear(argv);
       if (!holds(again)) return again;
     }
     return undefined;
   };
-  const what = (v) => v.invariant ?? v.reason ?? v.kind;
+  const what = (v) =>
+    v.kind === "caught"
+      ? `${v.invariant}${v.identical === false ? ", traces differ" : ""}`
+      : (v.reason ?? v.kind);
   let verdict;
   try {
     fs.writeFileSync(target, mutated);
@@ -583,21 +530,22 @@ export async function judge(job) {
       if (verdict.kind !== "missed") break;
     }
     if (verdict.kind === "caught") {
+      const caught = verdict;
       const again = await firstBreak(
-        verdict,
-        (v) => v.kind === "caught" && v.invariant === verdict.invariant
+        replay(caught, "--twice"),
+        (v) =>
+          v.kind === "caught" &&
+          v.invariant === caught.invariant &&
+          v.message === caught.message &&
+          v.identical === true
       );
-      if (again)
-        verdict = {
-          kind: "error",
-          reason: `its failure does not replay every time (${what(again)})`,
-        };
+      if (again) verdict = { kind: "error", reason: `nondeterministic catch (${what(again)})` };
     }
   } finally {
     fs.writeFileSync(target, job.pristine);
   }
   if (verdict.kind === "caught") {
-    const unchanged = await firstBreak(verdict, (v) => v.kind === "missed");
+    const unchanged = await firstBreak(replay(verdict), (v) => v.kind === "missed");
     if (unchanged)
       verdict = {
         kind: "error",
@@ -605,6 +553,33 @@ export async function judge(job) {
       };
   }
   return { ...verdict, seconds };
+}
+
+/**
+ * Runs each tear file `times` times on the unchanged copy, as `tear(argv)` (runTear) runs it, and
+ * stops the run (throws) when any run does not pass: on a test that fails without a mutant, no
+ * verdict means anything. Returns the longest run, in seconds.
+ *
+ * @param {{tearFiles: string[], runs: number, seed: string, times: number,
+ *   tear: (argv: string[]) => Promise<{status: number | null, timedOut: boolean, stdout: string,
+ *     stderr: string, seconds: number}>}} job
+ */
+export async function checkBaseline(job) {
+  let longest = 0;
+  for (const file of job.tearFiles)
+    for (let i = 1; i <= job.times; i += 1) {
+      const run = await job.tear(trialsOf(file, job));
+      const verdict = classify(run);
+      if (verdict.kind !== "missed")
+        throw new Error(
+          `${file} does not pass on the unchanged tree, run ${i} of ${job.times} (${verdict.kind}: ${verdict.invariant ?? verdict.reason}); fix it before judging mutants`
+        );
+      longest = Math.max(longest, run.seconds);
+      log(
+        `baseline ${file} ${i}/${job.times}: ${verdict.trials} trials pass in ${run.seconds.toFixed(1)}s`
+      );
+    }
+  return longest;
 }
 
 const shorten = (text, max) => {
@@ -615,15 +590,17 @@ const shorten = (text, max) => {
 /** The result table, one row per mutant in report order. */
 function renderTable(rows) {
   const lines = rows.map((row) => {
-    const where = row.at ? `${row.line}→${row.at.line}` : `${row.line}`;
-    const what =
-      row.result === "caught"
-        ? `${row.invariant}  ${row.replay}`
-        : row.result === "ambiguous"
-          ? `lines ${row.lines.join(", ")}`
-          : (row.reason ?? "");
+    const what = row.result === "caught" ? `${row.invariant}  ${row.replay}` : (row.reason ?? "");
     const seconds = row.seconds === undefined ? "" : `${row.seconds.toFixed(1)}s`;
-    return [row.result, row.id, where, row.operator, shorten(row.original, 40), seconds, what];
+    return [
+      row.result,
+      row.id,
+      `${row.line}`,
+      row.operator,
+      shorten(row.original, 40),
+      seconds,
+      what,
+    ];
   });
   const header = ["result", "mutant", "line", "operator", "original", "time", "invariant / reason"];
   const widths = header.map((h, c) => Math.max(h.length, ...lines.map((l) => l[c].length)));
@@ -639,7 +616,7 @@ function renderTable(rows) {
 
 /** Counts by result, and the time per judged mutant. */
 function summarize(rows) {
-  const counts = { caught: 0, missed: 0, ambiguous: 0, gone: 0, error: 0 };
+  const counts = { caught: 0, missed: 0, error: 0 };
   for (const row of rows) counts[row.result] += 1;
   const timed = (result) => rows.filter((r) => r.result === result && r.seconds !== undefined);
   const mean = (list) =>
@@ -658,24 +635,24 @@ function git(args) {
   return execFileSync("git", args, { cwd: ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 }
 
-/** A source as it is now, beside its sites in the tree of `commit` and the lines that moved since. */
-function sourceAt(sitesOf, commit, source, text) {
-  return {
-    text,
-    sites: sitesOf(text, source),
-    before: sitesOf(git(["show", `${commit}:${source}`]), source),
-    // The working tree, not HEAD: the copies hold the working tree's files.
-    mapLine: lineMap(git(["diff", ...DIFF_FLAGS, commit, "--", source])),
-  };
+/** A file's bytes at `commit`, or undefined when the commit has none. */
+function showAt(commit, source) {
+  try {
+    return execFileSync("git", ["show", `${commit}:${source}`], {
+      cwd: ROOT,
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch {
+    return undefined;
+  }
 }
 
-/** Whether `site` of the report's tree is the report's `mutant`: the check that --commit is that tree. */
-const isReported = (site, mutant) =>
-  site !== undefined &&
-  ["position", "line", "operator", "original", "replacement", "anchor"].every(
-    (field) => site[field] === mutant[field]
-  ) &&
-  (mutant.key === undefined || site.key === mutant.key);
+/** A file's bytes in the tree under test, or undefined when it has none. */
+const readNow = (source) => {
+  const file = path.join(ROOT, source);
+  return fs.existsSync(file) ? fs.readFileSync(file) : undefined;
+};
 
 async function run(args, children, scratch) {
   const report = path.resolve(args.report);
@@ -687,32 +664,16 @@ async function run(args, children, scratch) {
   const { ts, sitesOf } = await loadInstrument();
 
   const commit = git(["rev-parse", "--verify", `${args.commit}^{commit}`]).trim();
-  /**
-   * @type {Map<string, {text: string, sites: Site[], before: Site[],
-   *   mapLine: (line: number) => {from: number, to: number}} | null>}
-   */
-  const sources = new Map();
-  const rows = selected.map((m) => {
-    if (!sources.has(m.source)) {
-      const file = path.join(ROOT, m.source);
-      const text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
-      sources.set(m.source, text === null ? null : sourceAt(sitesOf, commit, m.source, text));
-    }
-    const source = sources.get(m.source);
-    if (
-      source &&
-      !isReported(
-        source.before.find((site) => site.id === m.id),
-        m
-      )
-    )
-      throw new Error(
-        `${m.id} of the report is not the mutant of that id at ${args.commit}: --commit must name the commit the report ran on`
-      );
-    const location = source
-      ? locate(m, source.sites, source.before, source.mapLine)
-      : { kind: "gone", reason: "the source is gone" };
-    const row = {
+  const sites = placeMutants(
+    mutants,
+    selected,
+    sitesOf,
+    (source) => showAt(commit, source),
+    readNow
+  );
+  const rows = selected.map((m, i) => ({
+    site: sites[i],
+    row: {
       id: m.id,
       key: m.key,
       source: m.source,
@@ -721,26 +682,21 @@ async function run(args, children, scratch) {
       original: m.original,
       replacement: m.replacement,
       reportOutcome: m.outcome,
-      result: location.kind === "found" ? "pending" : location.kind,
-    };
-    if (location.kind === "found")
-      row.at = { id: location.site.id, line: location.site.line, how: location.how };
-    if (location.kind === "ambiguous")
-      Object.assign(row, { lines: location.lines, reason: location.reason });
-    if (location.kind === "gone") row.reason = location.reason;
-    return { row, site: location.kind === "found" ? location.site : undefined };
-  });
-  const located = rows.filter((r) => r.site);
+      result: "pending",
+    },
+  }));
+  /** @type {Map<string, string>} */
+  const texts = new Map(
+    [...new Set(selected.map((m) => m.source))].map((source) => [source, String(readNow(source))])
+  );
   log(
-    `${selected.length} mutants from ${report}: ${located.length} placed, ` +
-      `${rows.filter((r) => r.row.result === "ambiguous").length} ambiguous, ` +
-      `${rows.filter((r) => r.row.result === "gone").length} gone`
+    `${selected.length} mutants from ${report}; its ${mutants.length} rows are the mutants of ${commit.slice(0, 11)}, and the tree under test holds their sources unchanged`
   );
 
   const files = git(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
     .split("\0")
     .filter((file) => file && file !== "node_modules" && !file.startsWith("node_modules/"));
-  const jobs = Math.min(args.jobs, located.length);
+  const jobs = Math.min(args.jobs, rows.length);
   const copies = [];
   for (let i = 0; i < jobs; i += 1) {
     const dir = path.join(scratch, `copy-${i}`);
@@ -749,27 +705,15 @@ async function run(args, children, scratch) {
   }
   if (jobs > 0) log(`${jobs} scratch copies of ${files.length} files in ${scratch}`);
 
-  // The baseline: every tear file passes on the unchanged copy, or no verdict means anything.
-  let baseline = 0;
-  for (const file of jobs > 0 ? args.tearFiles : []) {
-    const result = await runTear(
-      copies[0],
-      trialsOf(file, args),
-      (args.timeout ?? 3600) * 1000,
-      children
-    );
-    const verdict = classify(result);
-    if (verdict.kind !== "missed")
-      throw new Error(
-        `${file} does not pass on the unchanged tree (${verdict.kind}: ${verdict.invariant ?? verdict.reason}); fix it before judging mutants`
-      );
-    baseline = Math.max(baseline, result.seconds);
-    log(`baseline ${file}: ${verdict.trials} trials pass in ${result.seconds.toFixed(1)}s`);
-  }
+  const baseline = await checkBaseline({
+    ...args,
+    times: BASELINES,
+    tear: (argv) => runTear(copies[0], argv, (args.timeout ?? 3600) * 1000, children),
+  });
   const timeoutSeconds =
     args.timeout ?? Math.max(MIN_TIMEOUT_SECONDS, Math.ceil(TIMEOUT_BASELINES * baseline));
 
-  const queue = [...located];
+  const queue = [...rows];
   let done = 0;
   const started = performance.now();
   await Promise.all(
@@ -780,14 +724,14 @@ async function run(args, children, scratch) {
           dir,
           ts,
           site: job.site,
-          pristine: sources.get(job.site.source).text,
+          pristine: /** @type {string} */ (texts.get(job.site.source)),
           tear: (argv) => runTear(dir, argv, timeoutSeconds * 1000, children),
         });
         Object.assign(job.row, verdict, { result: kind });
         done += 1;
         const detail = kind === "caught" ? verdict.invariant : (verdict.reason ?? "");
         log(
-          `[${done}/${located.length}] ${kind} ${job.row.id} ${verdict.seconds.toFixed(1)}s ${detail}`.trimEnd()
+          `[${done}/${rows.length}] ${kind} ${job.row.id} ${verdict.seconds.toFixed(1)}s ${detail}`.trimEnd()
         );
       }
     })
@@ -828,8 +772,8 @@ async function run(args, children, scratch) {
   const { counts, meanSeconds } = summary;
   const per = (s) => (s === null ? "-" : `${s.toFixed(1)}s`);
   log(
-    `${table.length} mutants: ${counts.caught} caught, ${counts.missed} missed, ${counts.ambiguous} ambiguous, ` +
-      `${counts.gone} gone, ${counts.error} error; mean per mutant ${per(meanSeconds.caught)} caught, ` +
+    `${table.length} mutants: ${counts.caught} caught, ${counts.missed} missed, ` +
+      `${counts.error} error; mean per mutant ${per(meanSeconds.caught)} caught, ` +
       `${per(meanSeconds.missed)} missed; ${wallSeconds.toFixed(0)}s wall on ${jobs} jobs`
   );
   log(`rows in ${out}`);

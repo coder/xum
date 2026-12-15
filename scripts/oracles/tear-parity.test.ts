@@ -1,23 +1,20 @@
-// Cases for scripts/tear-parity.mjs: where a gap report's mutant sits in the tree as it is now,
-// what the applied mutant does, and what a `tear test --json` run says about it.
+// Cases for scripts/tear-parity.mjs: which reports it accepts, what an applied mutant does, what a
+// `tear test --json` run says about it, and when a catch counts.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
-  DIFF_FLAGS,
   applyMutant,
+  checkBaseline,
   classify,
   judge,
-  lineMap,
   loadInstrument,
-  locate,
+  placeMutants,
   syntaxError,
 } from "../tear-parity.mjs";
 
 type Instrument = Awaited<ReturnType<typeof loadInstrument>>;
-type Site = ReturnType<Instrument["sitesOf"]>[number];
 let ts: Instrument["ts"];
 let sitesOf: Instrument["sitesOf"];
 let scratch: string;
@@ -28,38 +25,6 @@ beforeAll(async () => {
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 const SOURCE = "src/sample.ts";
-// Two functions that hold the same statement, so its text alone places neither.
-const sample = (names = ["sum", "same"]) => `export function ${names[0]}(a: number, b: number) {
-  if (a === b) return a + 1;
-  return a + b;
-}
-export function ${names[1]}(a: number, b: number) {
-  if (a === b) return a + 1;
-  return 0;
-}
-`;
-const MOVED = "// one\n// two\n// three\n";
-
-/** The `===` swap in the first function, as a report on `text` holds it. */
-function swapInFirst(text: string): Site {
-  const site = sitesOf(text, SOURCE).find((s) => s.operator === "binary-swap");
-  if (!site) throw new Error("the sample has no === site");
-  return site;
-}
-
-/** Where each line of `before` went in `after`, by a real `git diff -U0`. */
-function mapOf(before: string, after: string) {
-  const [a, b] = ["before.ts", "after.ts"].map((name) => path.join(scratch, name));
-  fs.writeFileSync(a, before);
-  fs.writeFileSync(b, after);
-  return lineMap(
-    spawnSync("git", ["diff", "--no-index", ...DIFF_FLAGS, a, b], { encoding: "utf8" }).stdout
-  );
-}
-
-/** Where `mutant`, reported on `before`, sits in `after`. */
-const place = (mutant: Site, before: string, after: string) =>
-  locate(mutant, sitesOf(after, SOURCE), sitesOf(before, SOURCE), mapOf(before, after));
 
 let modules = 0;
 /** The function `name` that `text` exports, run as Bun runs a source file. */
@@ -78,111 +43,79 @@ function mutated(text: string, operator: string, original: string, rank = 0): st
   return applyMutant(ts, text, site);
 }
 
-describe("lineMap", () => {
-  test("a line moves by the lines added and removed above it, and lands in its rewritten hunk", () => {
-    const before = ["a", "b", "c", "d", "e", "f"].join("\n") + "\n";
-    // b removed, x added after c, e rewritten as y and z.
-    const after = ["a", "c", "x", "d", "y", "z", "f"].join("\n") + "\n";
-    const map = mapOf(before, after);
-    expect([1, 3, 4, 6].map(map)).toEqual([
-      { from: 1, to: 1 },
-      { from: 2, to: 2 },
-      { from: 4, to: 4 },
-      { from: 7, to: 7 },
-    ]);
-    expect(map(5)).toEqual({ from: 5, to: 6 });
-    // A deleted line maps to no line.
-    const { from, to } = map(2);
-    expect(to).toBeLessThan(from);
-  });
-});
+describe("placeMutants", () => {
+  const OTHER_SOURCE = "src/other.ts";
+  /** Every mutant of `text`, as a report on it holds them. */
+  const rowsOf = (text: string, source = SOURCE) =>
+    sitesOf(text, source).map((site) => ({ ...site, outcome: "killed" }));
+  /** The sources' bytes, as --commit or the tree under test holds them. */
+  const tree = (files: Record<string, string>) => (source: string) =>
+    source in files ? Buffer.from(files[source]) : undefined;
 
-describe("locate", () => {
-  test("a report from the same tree places each mutant at its own position", () => {
-    const text = sample();
-    for (const mutant of sitesOf(text, SOURCE)) {
-      const where = place(mutant, text, text);
-      expect(where).toMatchObject({ kind: "found", how: "position" });
-      if (where.kind === "found") expect(where.site.id).toBe(mutant.id);
+  // The verifier's two refactors of #8739: each keeps the function's output for every input, and
+  // each put a cross-tree placement on the wrong twin.
+  const GUARD_BEFORE = `export function twin(p: number, log: string[]): void {
+  log.push("x");
+  if (p > 0) return;
+  log.push("x");
+}
+`;
+  const GUARD_AFTER = `export function twin(p: number, log: string[]): void {
+  if (p <= 0) {
+    log.push("x");
+  }
+  log.push("x");
+}
+`;
+  const TWIN = "if (a === b) return 1;";
+  const twins = (statements: string[]) =>
+    `export function f(a: number, b: number) {\n${statements.map((x) => `  ${x}\n`).join("")}  return 0;\n}\n`;
+
+  test("a report of the tree under test runs each mutant at its recorded site", () => {
+    const rows = rowsOf(GUARD_BEFORE);
+    const same = tree({ [SOURCE]: GUARD_BEFORE });
+    const sites = placeMutants(rows, rows, sitesOf, same, same);
+    expect(sites.map((site) => [site.id, site.position])).toEqual(
+      rows.map((row) => [row.id, row.position])
+    );
+    for (const site of sites)
+      expect(GUARD_BEFORE.slice(site.position, site.position + site.original.length)).toBe(
+        site.original
+      );
+  });
+
+  test("a source that changed since --commit stops the run, however little moved", () => {
+    const changes = [
+      [GUARD_BEFORE, GUARD_AFTER],
+      [twins([TWIN, "const c = a;", TWIN]), twins(["const c = a;", TWIN, TWIN])],
+      [GUARD_BEFORE, `${GUARD_BEFORE}\n`],
+    ];
+    for (const [before, after] of changes) {
+      const rows = rowsOf(before);
+      expect(() =>
+        placeMutants(
+          rows,
+          rows.slice(-1),
+          sitesOf,
+          tree({ [SOURCE]: before }),
+          tree({ [SOURCE]: after })
+        )
+      ).toThrow(/src\/sample\.ts differs between --commit and the tree under test/);
     }
   });
 
-  test("a mutant moved by lines above it is placed in its own function by its key", () => {
-    const mutant = swapInFirst(sample());
-    const where = place(mutant, sample(), MOVED + sample());
-    expect(where).toMatchObject({ kind: "found", how: "key" });
-    if (where.kind !== "found") return;
-    expect(where.site.line).toBe(mutant.line + 3);
-    const lines = applyMutant(ts, MOVED + sample(), where.site).split("\n");
-    expect(lines[mutant.line + 2]).toBe("  if (a !== b) return a + 1;");
-    expect(lines[mutant.line + 6]).toBe("  if (a === b) return a + 1;");
-  });
-
-  // Twins: one function that holds a statement twice, so only a key's rank tells them apart.
-  const twins = (statements: string[]) =>
-    `export function f(a: number, b: number) {\n${statements.map((x) => `  ${x}\n`).join("")}  return 0;\n}\n`;
-  const TWIN = "if (a === b) return 1;";
-  const OTHER = "const c = a;";
-  const swaps = (text: string) =>
-    sitesOf(text, SOURCE).filter((s) => s.operator === "binary-swap" && s.original === "===");
-
-  test("an identical statement inserted beside the mutant's leaves it ambiguous", () => {
-    const before = twins([TWIN]);
-    const mutant = swapInFirst(before);
-    expect(place(mutant, before, twins([OTHER, TWIN, TWIN]))).toMatchObject({
-      kind: "ambiguous",
-      lines: [mutant.line + 1, mutant.line + 2],
-    });
-  });
-
-  test("the twin that took the removed statement's place, id and line is not the mutant", () => {
-    const before = twins([TWIN, TWIN]);
-    const mutant = swapInFirst(before);
-    const after = twins([TWIN]);
-    const survivor = swapInFirst(after);
-    expect([survivor.id, survivor.position, survivor.line]).toEqual([
-      mutant.id,
-      mutant.position,
-      mutant.line,
-    ]);
-    expect(place(mutant, before, after)).toMatchObject({ kind: "ambiguous" });
-  });
-
-  test("the twin left after the mutant's own statement was removed is not the mutant", () => {
-    const before = twins([TWIN, TWIN]);
-    expect(place(swapInFirst(before), before, twins([OTHER, TWIN]))).toMatchObject({
-      kind: "ambiguous",
-    });
-  });
-
-  test("a twin that moved past other code takes its twin's rank, and neither is placed", () => {
-    // The first twin moves below OTHER: the key's rank now names the other statement.
-    const before = twins([TWIN, OTHER, TWIN]);
-    const after = twins([OTHER, TWIN, TWIN]);
-    for (const mutant of swaps(before))
-      expect(place(mutant, before, after)).toMatchObject({ kind: "ambiguous" });
-    // Moved together, below a new line, both stay placed.
-    for (const mutant of swaps(before))
-      expect(place(mutant, before, `// x\n${before}`)).toMatchObject({ kind: "found" });
-  });
-
-  test("a statement that was only reindented is still placed", () => {
-    // Wrapped in a block, one level deeper. A diff that saw whitespace would pair the loop's `}`
-    // with the block's and call the statement deleted, as it did for M1369 of a real report.
-    const body = (lines: string[], indent: string) => lines.map((x) => `${indent}${x}\n`).join("");
-    const loop = ["for (const x of [a]) {", "  b += x;", "}", TWIN];
-    const before = `export function f(a: number, b: number) {\n${body(loop, "  ")}  return 0;\n}\n`;
-    const after = `export function f(a: number, b: number) {\n  {\n${body(loop, "    ")}  }\n  return 0;\n}\n`;
-    const [mutant] = swaps(before);
-    expect(place(mutant, before, after)).toMatchObject({ kind: "found", how: "key" });
-  });
-
-  test("a mutant whose statement changed, or whose function is gone, is gone", () => {
-    const mutant = swapInFirst(sample());
-    const edited = sample().replace("if (a === b) return a + 1;", "if (a === b + 2) return a;");
-    expect(place(mutant, sample(), edited)).toMatchObject({ kind: "gone" });
-    // `same` still holds the identical statement, and it is another mutant.
-    expect(place(mutant, sample(), sample(["total", "same"]))).toMatchObject({ kind: "gone" });
+  test("a row that is not the mutant of its id at --commit stops the run, selected or not", () => {
+    const rows = [...rowsOf(GUARD_BEFORE), ...rowsOf(TWIN, OTHER_SOURCE)];
+    const selected = rows.filter((row) => row.source === SOURCE);
+    // --commit holds another version of the source no mutant is selected from.
+    const atCommit = tree({ [SOURCE]: GUARD_BEFORE, [OTHER_SOURCE]: `// moved\n${TWIN}` });
+    const now = tree({ [SOURCE]: GUARD_BEFORE, [OTHER_SOURCE]: TWIN });
+    expect(() => placeMutants(rows, selected, sitesOf, atCommit, now)).toThrow(
+      /other\.ts:M1 is not the report's mutant at --commit/
+    );
+    expect(() =>
+      placeMutants(rows, selected, sitesOf, tree({ [SOURCE]: GUARD_BEFORE }), now)
+    ).toThrow(/src\/other\.ts of the report is not in --commit/);
   });
 });
 
@@ -356,31 +289,39 @@ describe("classify", () => {
 
 describe("judge", () => {
   const SAMPLE = "export const f = (a: number) => a + 1;\n";
-  /** A tear run: a pass, or a failure of `identity`, in tear's --json form. */
-  const tearRun = (fails: boolean, identity = "assert:adds one") => ({
-    status: fails ? 1 : 0,
+  /** A tear run in its --json form: a pass, or a failure; a `--twice` replay says `identical`. */
+  const tearRun = (failure?: { identity?: string; message?: string; identical?: boolean }) => ({
+    status: failure ? 1 : 0,
     timedOut: false,
     stderr: "",
     seconds: 1,
     stdout: JSON.stringify({
       testId: "t",
-      runs: fails ? 3 : 200,
-      verdict: fails ? "fail" : "pass",
-      failure: fails
+      runs: failure ? 3 : 200,
+      verdict: failure ? "fail" : "pass",
+      ...(failure?.identical !== undefined && { identical: failure.identical }),
+      failure: failure
         ? {
-            kind: { kind: "assert", message: "m" },
-            origin: { operator: identity },
+            kind: { kind: "assert", message: failure.message ?? "m" },
+            origin: { operator: failure.identity ?? "assert:adds one" },
             replayToken: "tpbt1_T",
           }
         : null,
     }),
   });
 
+  type Script = (run: {
+    mutated: boolean;
+    call: number;
+    twice: boolean;
+  }) => { identity?: string; message?: string; identical?: boolean } | undefined;
+
   /**
-   * Judges the sample's `+` swap with a scripted tear: `script(mutated, call)` says whether the
-   * call-th run on the mutated (or unchanged) tree fails. Returns the verdict and the runs made.
+   * Judges the sample's `+` swap with a scripted tear: `script` gives the failure of the call-th
+   * run on the mutated (or unchanged) tree, or undefined for a pass. Returns the verdict and the
+   * runs made.
    */
-  async function judged(script: (mutated: boolean, call: number) => boolean, replays?: number) {
+  async function judged(script: Script, replays = 5) {
     const dir = fs.mkdtempSync(path.join(scratch, "copy-"));
     fs.mkdirSync(path.join(dir, "src"));
     fs.writeFileSync(path.join(dir, SOURCE), SAMPLE);
@@ -395,35 +336,103 @@ describe("judge", () => {
       tearFiles: ["t.tear.ts"],
       runs: 200,
       seed: "1",
-      replays: replays ?? 3,
-      tear: () => {
+      replays,
+      tear: (argv) => {
         const mutated = fs.readFileSync(path.join(dir, SOURCE), "utf8") !== SAMPLE;
         const call = (calls[mutated ? "mutated" : "unchanged"] += 1);
-        return Promise.resolve(tearRun(script(mutated, call)));
+        const twice = argv.includes("--twice");
+        const failure = script({ mutated, call, twice });
+        return Promise.resolve(
+          tearRun(failure && { ...failure, ...(twice && { identical: failure.identical ?? true }) })
+        );
       },
     });
     expect(fs.readFileSync(path.join(dir, SOURCE), "utf8")).toBe(SAMPLE);
     return { verdict, calls };
   }
+  const deterministic: Script = ({ mutated }) => (mutated ? {} : undefined);
 
-  test("a catch that replays three times each way is caught", async () => {
-    const { verdict, calls } = await judged((mutated) => mutated);
+  test("a catch that replays the same five times each way is caught", async () => {
+    const { verdict, calls } = await judged(deterministic);
     expect(verdict).toMatchObject({ kind: "caught", invariant: "assert:adds one" });
-    expect(calls).toEqual({ mutated: 4, unchanged: 3 });
+    expect(calls).toEqual({ mutated: 6, unchanged: 5 });
   });
 
-  test("a flaky failure that replays once but not three times is an error", async () => {
+  test("a flaky failure that replays once but not every time is an error", async () => {
     // It fails on the trials and the first replay, then passes: a test that fails at random.
-    expect((await judged((mutated, call) => mutated && call <= 2)).verdict).toMatchObject({
-      kind: "error",
-    });
+    const flaky: Script = ({ mutated, call }) => (mutated && call <= 2 ? {} : undefined);
+    expect((await judged(flaky)).verdict).toMatchObject({ kind: "error" });
     // The unchanged tree fails on its third replay.
-    expect((await judged((mutated, call) => mutated || call === 3)).verdict).toMatchObject({
-      kind: "error",
-    });
+    expect(
+      (await judged(({ mutated, call }) => (mutated || call === 3 ? {} : undefined))).verdict
+    ).toMatchObject({ kind: "error" });
     // One replay each way, as --replays 1 asks, lets the first flake through.
-    expect((await judged((mutated, call) => mutated && call <= 2, 1)).verdict).toMatchObject({
+    expect((await judged(flaky, 1)).verdict).toMatchObject({ kind: "caught" });
+  });
+
+  test("a replay whose two traces differ, or that fails another way, is a nondeterministic catch", async () => {
+    const variants: Script[] = [
+      ({ mutated, call }) => (mutated ? { identical: call !== 3 } : undefined),
+      ({ mutated, call }) => (mutated ? { message: call === 4 ? "m2" : "m" } : undefined),
+      ({ mutated, call }) =>
+        mutated ? { identity: call === 2 ? "assert:other" : undefined } : undefined,
+    ];
+    for (const script of variants) {
+      const { verdict } = await judged(script);
+      expect(verdict.kind).toBe("error");
+      expect((verdict as { reason?: string }).reason).toStartWith("nondeterministic catch");
+    }
+  });
+
+  test("a catch through another invariant than the one a law names still counts", async () => {
+    const other: Script = ({ mutated }) =>
+      mutated ? { identity: "assert:no row twice" } : undefined;
+    expect((await judged(other)).verdict).toMatchObject({
       kind: "caught",
+      invariant: "assert:no row twice",
     });
+  });
+});
+
+describe("checkBaseline", () => {
+  const pass = { status: 0, timedOut: false, stderr: "", seconds: 2 };
+  const passing = {
+    ...pass,
+    stdout: JSON.stringify({ runs: 200, verdict: "pass", failure: null }),
+  };
+  const failing = {
+    ...pass,
+    status: 1,
+    stdout: JSON.stringify({
+      testId: "t",
+      runs: 7,
+      verdict: "fail",
+      failure: {
+        kind: { kind: "assert" },
+        origin: { operator: "assert:x" },
+        replayToken: "tpbt1_T",
+      },
+    }),
+  };
+  const baseline = (runs: (typeof passing)[]) => {
+    let call = 0;
+    return checkBaseline({
+      tearFiles: ["t.tear.ts"],
+      runs: 200,
+      seed: "1",
+      times: 2,
+      tear: () => Promise.resolve(runs[call++]),
+    });
+  };
+
+  test("a tear test that passes both baseline runs is judged", async () => {
+    expect(await baseline([passing, passing])).toBe(2);
+  });
+
+  test("a tear test that fails either baseline run stops the run", async () => {
+    const stopped = (runs: (typeof passing)[]) =>
+      baseline(runs).then(String, (error: Error) => error.message);
+    expect(await stopped([passing, failing])).toMatch(/run 2 of 2/);
+    expect(await stopped([failing, passing])).toMatch(/run 1 of 2/);
   });
 });
