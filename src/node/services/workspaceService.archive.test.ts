@@ -1769,6 +1769,49 @@ describe("WorkspaceService archive snapshots", () => {
     expect(stopServers).not.toHaveBeenCalled();
   });
 
+  // A sub-agent that shares its parent's checkout (isolation "none") owns no checkout: a snapshot
+  // would capture the parent's, and its unarchive would try to restore into the parent's path.
+  test("archive() of a sub-agent sharing its parent's checkout snapshots nothing, and its unarchive succeeds", async () => {
+    await saveWorkspaces(
+      harness.config,
+      projectPath,
+      [
+        {
+          ...workspaceEntry,
+          id: "ws-parent",
+          name: "ws-parent",
+        },
+        {
+          ...workspaceEntry,
+          parentWorkspaceId: "ws-parent",
+          taskIsolation: "none" as const,
+          taskStatus: "reported" as const,
+        },
+      ],
+      { worktreeArchiveBehavior: "snapshot" }
+    );
+    const snapshotService = {
+      preflightSnapshotForArchive: mock(() => Promise.resolve(Ok(undefined))),
+      captureSnapshotForArchive: mock(() => Promise.resolve(Err("should not run"))),
+      // As the real service answers a row with no snapshot.
+      restoreSnapshotAfterUnarchive: mock(() => Promise.resolve(Ok("skipped" as const))),
+      getUnsupportedUntrackedPaths: mock(() => Promise.resolve(Ok(["parent-only.txt"]))),
+    };
+    workspaceService.setWorktreeArchiveSnapshotService(snapshotService);
+
+    expect(await workspaceService.archive(workspaceId)).toEqual(Ok({ kind: "archived" }));
+    const archived = harness.config
+      .loadConfigOrDefault()
+      .projects.get(projectPath)
+      ?.workspaces.find((w) => w.id === workspaceId);
+    expect(archived?.archivedAt).toBeTruthy();
+    expect(archived?.worktreeArchiveSnapshot).toBeUndefined();
+    expect(await workspaceService.unarchive(workspaceId)).toEqual(Ok(undefined));
+
+    expect(snapshotService.getUnsupportedUntrackedPaths).not.toHaveBeenCalled();
+    expect(snapshotService.captureSnapshotForArchive).not.toHaveBeenCalled();
+  });
+
   test("archive() skips snapshot capture for multi-project workspaces", async () => {
     const captureSnapshotForArchive = mock(() => Promise.resolve(Err("should not run")));
     workspaceService.setWorktreeArchiveSnapshotService({
