@@ -17,6 +17,7 @@ import { createBashTool } from "@/node/services/tools/bash";
 import { createTestToolConfig } from "@/node/services/tools/testHelpers";
 import { createTodoReadTool, createTodoWriteTool } from "@/node/services/tools/todo";
 import { main } from "./tool";
+import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
 import type { XumCliLaunch } from "@/node/services/xumToolBridge/shim";
 import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 
@@ -101,6 +102,20 @@ const goal = tool({
   execute: () => ({ success: true, status: "active" }),
 });
 
+/** Waits in line for a slot, telling its CLI each place, until the test lets it start. */
+const queued = Promise.withResolvers<void>();
+const waitsInLine = tool({
+  description: "Waits in line, then starts.",
+  inputSchema: z.object({}),
+  execute: async (_input, options) => {
+    const call = bridgedCallOf(options);
+    call?.notice?.("2nd in line");
+    call?.notice?.("1st in line");
+    await queued.promise;
+    return { success: true, started: true };
+  },
+});
+
 const throwing = tool({
   description: "Always throws.",
   inputSchema: z.object({}),
@@ -156,6 +171,7 @@ beforeAll(async () => {
     archive,
     goal,
     throwing,
+    waits_in_line: waitsInLine,
     ...mcpTools,
   };
   bridge = new XumToolBridgeService({ xumHome: home.path, cliLaunch: SOURCE_CLI });
@@ -232,6 +248,7 @@ describe("xum tool", () => {
       "throwing",
       "todo_read",
       "todo_write",
+      "waits_in_line",
     ]);
     expect(run.stdout).toContain("Search the fixture notes.");
     expect(run.stdout).not.toContain("Answers with the arguments");
@@ -383,6 +400,27 @@ describe("xum tool", () => {
       expect(kept.stderr).toContain(ARCHIVE_STATUSES[notDone]);
     }
     expect(await xum(["goal"])).toMatchObject({ code: 0, stderr: "" });
+  });
+
+  test("a call's notices print on stderr while it still runs, then its answer on stdout", async () => {
+    const stderr: string[] = [];
+    let stdout = "";
+    const exit = main(["waits_in_line"], env, {
+      stdout: { write: (text: string) => ((stdout += text), true) },
+      stderr: { write: (text: string) => (stderr.push(text), true) },
+      stdin: [],
+    });
+    for (let tries = 0; stderr.length < 2 && tries < 300; tries++) await Bun.sleep(10);
+    const whileWaiting = { stderr: [...stderr], stdout };
+    queued.resolve();
+
+    expect(await exit).toBe(0);
+    expect(whileWaiting).toEqual({
+      stderr: ["xum tool waits_in_line: 2nd in line\n", "xum tool waits_in_line: 1st in line\n"],
+      stdout: "",
+    });
+    expect(stdout).toContain("started");
+    expect(stderr).toHaveLength(2);
   });
 
   test("media parts are saved to files and their paths printed; --output json prints what the model sees", async () => {
