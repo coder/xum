@@ -212,6 +212,32 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     expect(sentPrompts()).toEqual(["First", "Third"]);
   });
 
+  test("a call interrupted after it was woken does not start once it is admitted", async () => {
+    const { config, taskService, manager, startTurn, sentPrompts, createdTitles, settle } =
+      await setUp(1);
+    await startTurn("First");
+    const interrupt = new AbortController();
+    const second = track(startTurn("Second", { abortSignal: interrupt.signal }));
+    await settle();
+
+    // Woken while another creation holds the task-creation lock, then interrupted before its
+    // retry gets that lock and claims the slot.
+    {
+      await using _creation = await taskService.acquireTaskCreationLock();
+      await config.editConfig((cfg) => {
+        cfg.taskSettings = { maxParallelAgentTasks: 2, maxTaskNestingDepth: 3 };
+        return cfg;
+      });
+      await manager.wakeParallelSlotWaiters();
+      interrupt.abort();
+    }
+
+    const secondResult = await second.promise;
+    expect(secondResult.success ? "" : secondResult.error).toContain("no workspace was created");
+    expect(createdTitles()).toEqual(["First"]);
+    expect(sentPrompts()).toEqual(["First"]);
+  });
+
   test("a call that is already interrupted when it would wait returns at once", async () => {
     const { startTurn, createdTitles } = await setUp(1);
     await startTurn("First");
