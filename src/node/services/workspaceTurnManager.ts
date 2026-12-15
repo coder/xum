@@ -97,11 +97,17 @@ import {
   RUNTIME_MODE,
   runtimeModeSupportsSharedTaskWorkspace,
   type RuntimeConfig,
+  type RuntimeMode,
 } from "@/common/types/runtime";
 import type { TaskIsolation } from "@/common/utils/tools/toolDefinitions";
-import { getRuntimeType } from "@/node/runtime/initHook";
+import { findInitHookRelativePath, getRuntimeType } from "@/node/runtime/initHook";
+import { listLocalBranches } from "@/node/git";
 import { countActiveAgentTasks } from "@/node/services/agentTaskIndex";
-import type { FrontendWorkspaceMetadata, WorkspaceMetadata } from "@/common/types/workspace";
+import type {
+  FrontendWorkspaceMetadata,
+  WorkspaceMetadata,
+  WorkspaceRemoveWarning,
+} from "@/common/types/workspace";
 import type { ProjectsConfig } from "@/common/types/project";
 import { AgentIdSchema } from "@/common/orpc/schemas";
 import type { AgentDefinitionScope } from "@/common/types/agentDefinition";
@@ -321,7 +327,10 @@ interface WorkspaceTurnTargetAgentCheck {
   workspaceId: string;
   target: WorkspaceTurnAgentContext;
   owner: WorkspaceTurnAgentContext;
-  /** Whether the target workspace's init hook is still running (see validateInReachableTarget). */
+  /**
+   * Whether the target's init may still change its agent definitions, sampled before they are read
+   * (see validateInReachableTarget; createdTargetInitPending for a target this call created).
+   */
   targetInitPending: boolean;
   /**
    * Whether the owner's checkout is a sound predictor of the target's agent
@@ -341,13 +350,40 @@ interface WorkspaceTurnTargetAgent extends WorkspaceTurnAgentProvenance {
 }
 
 /**
- * Why a turn's target refuses the agent. `final` when the target's own definition of it refuses
- * it (hidden from selection, or disabled), which no retry of the same turn can change.
+ * Why a turn's target refuses the agent. `finalReason` is set when the target's own definition of
+ * it refuses it (not selectable, or disabled) and its init can no longer change that definition:
+ * no retry of the same turn can then succeed until the user changes the definition or settings.
  */
 interface WorkspaceTurnTargetAgentRefusal {
   message: string;
-  final: boolean;
+  finalReason: WorkspaceTurnAgentRefusalReason | null;
 }
+
+/**
+ * What a new turn target's background init can still write into its checkout once its creation
+ * resolved (see createdTargetInitPending): nothing (a scratch chat and a shared checkout run no
+ * init, and a local checkout whose hook the turn skips only ends it), only the .xum/init hook (a
+ * local checkout, which create() materialized), or the runtime's own setup too (sync, provisioning).
+ */
+type CreatedTargetInitWrites = "nothing" | "hook" | "setup";
+
+/** Runtimes whose checkout create() materializes, so that afterwards only the init hook writes it. */
+const HOOK_ONLY_INIT_RUNTIME_MODES: readonly RuntimeMode[] = [
+  RUNTIME_MODE.WORKTREE,
+  RUNTIME_MODE.LOCAL,
+];
+
+/**
+ * Runtimes whose checkouts are git worktrees of the local project, so their branches live in its
+ * repository. Other runtimes keep a branch inside their checkout.
+ */
+const LOCAL_BRANCH_RUNTIME_MODES: readonly RuntimeMode[] = [
+  RUNTIME_MODE.WORKTREE,
+  RUNTIME_MODE.DEVCONTAINER,
+];
+
+/** The outcome of removing the workspace a failed creation made (removeFailedCreationTarget). */
+type CreatedTargetRemoval = Result<void, string> & { warnings?: readonly WorkspaceRemoveWarning[] };
 
 /** Agent-discovery context for a workspace involved in a workspace turn. */
 interface WorkspaceTurnAgentContext {
@@ -1094,23 +1130,60 @@ function agentReadFailure(error: unknown, agentId: string): string {
 type ResolvedAgentFrontmatter = Awaited<ReturnType<typeof resolveAgentFrontmatter>>;
 
 /**
- * The caller's error when a new turn's target refuses its agent. A final refusal never invites a
- * retry: the workspace was created only for this turn, so the creation removes it (as every exit
- * before the turn's record does). Another refusal keeps it, owned by the caller, for a retry with
- * workspace.mode="existing" once the target is ready; a disposable one goes in the settlement's
- * best-effort cleanup, so the wording does not promise its removal.
+ * The caller's error when a new turn's target refuses its agent, not finally: the created
+ * workspace stays, owned by the caller, for a retry with workspace.mode="existing" once the target
+ * is ready. A disposable one goes in the settlement's best-effort cleanup, so the wording does not
+ * promise its removal.
  */
 function createdTargetAgentRefusalError(
-  refusal: WorkspaceTurnTargetAgentRefusal,
+  message: string,
   disposable: boolean,
   targetWorkspaceId: string
 ): string {
-  if (refusal.final) {
-    return `${refusal.message} — the created workspace's own agent definitions refuse it, so the same turn cannot succeed later: no turn was dispatched, and the workspace created for it is removed`;
-  }
   return disposable
-    ? `${refusal.message} — no turn was dispatched; automatic cleanup of the disposable workspace (${targetWorkspaceId}) was scheduled (if cleanup fails, it remains owned by this caller and retryable via workspace.mode="existing")`
-    : `${refusal.message} — no turn was dispatched; the created workspace (${targetWorkspaceId}) is owned by this caller and can be retried via workspace.mode="existing" once ready`;
+    ? `${message} — no turn was dispatched; automatic cleanup of the disposable workspace (${targetWorkspaceId}) was scheduled (if cleanup fails, it remains owned by this caller and retryable via workspace.mode="existing")`
+    : `${message} — no turn was dispatched; the created workspace (${targetWorkspaceId}) is owned by this caller and can be retried via workspace.mode="existing" once ready`;
+}
+
+/** What the removal of a finally refused target left behind (removeFinallyRefusedTarget). */
+function createdTargetRemovalOutcome(removal: CreatedTargetRemoval, checkoutPath: string): string {
+  if (!removal.success) {
+    return `could not be removed (${removal.error}): it may remain at ${checkoutPath}.`;
+  }
+  const leftovers = (removal.warnings ?? []).map((warning) => warning.description);
+  return leftovers.length > 0 ? `was only partly removed: ${leftovers.join(" ")}` : "was removed.";
+}
+
+/**
+ * A branch a removed creation made that the local project repository still lists. A listing that
+ * fails cannot show the branch is gone, so it is named. On other runtimes the branch lives in the
+ * checkout, which the removal outcome names if it remains.
+ */
+async function remainingCreatedBranch(
+  metadata: FrontendWorkspaceMetadata,
+  branchName: string | undefined
+): Promise<string | undefined> {
+  const runtimeMode = getRuntimeType(metadata.runtimeConfig);
+  if (branchName == null || !LOCAL_BRANCH_RUNTIME_MODES.includes(runtimeMode)) return undefined;
+  const branches = await listLocalBranches(metadata.projectPath).catch(() => [branchName]);
+  return branches.includes(branchName) ? branchName : undefined;
+}
+
+/** A new turn target's creation result, with what its init can still write (see the type). */
+function withInitWrites<T extends object>(
+  result: Result<T, string>,
+  initWrites: CreatedTargetInitWrites
+): Result<T & { initWrites: CreatedTargetInitWrites }, string> {
+  return result.success ? Ok({ ...result.data, initWrites }) : result;
+}
+
+/** What a new checkout's init can still write once create() resolved (CreatedTargetInitWrites). */
+function newCheckoutInitWrites(
+  runtimeConfig: RuntimeConfig | undefined,
+  skipInitHook: boolean
+): CreatedTargetInitWrites {
+  if (!HOOK_ONLY_INIT_RUNTIME_MODES.includes(getRuntimeType(runtimeConfig))) return "setup";
+  return skipInitHook ? "nothing" : "hook";
 }
 
 /** An owner-side agent verdict that post-create validation of the target decides instead. */
@@ -1126,18 +1199,66 @@ function deferAgentCheckToTarget(
   return Ok({ skipInitHook });
 }
 
+/** Why a workspace turn may not use an agent whose definition it read. */
+type WorkspaceTurnAgentRefusalReason = "not-selectable" | "disabled";
+
+/**
+ * Each refusal's text, and what the user can do once it is final in a turn's created workspace.
+ * The settings override wins over a definition's own `disabled`, so enabling it there is enough.
+ */
+const WORKSPACE_TURN_AGENT_REFUSALS: Record<
+  WorkspaceTurnAgentRefusalReason,
+  { text: (agentId: string) => string; remedy: string }
+> = {
+  "not-selectable": {
+    text: (agentId) =>
+      `Task.createWorkspaceTurn: agentId is not selectable for workspace turns (${agentId})`,
+    remedy: "it cannot be selected for this turn",
+  },
+  disabled: {
+    text: (agentId) => `Task.createWorkspaceTurn: agentId is disabled (${agentId})`,
+    remedy: "enable it in settings and run the turn again",
+  },
+};
+
+function workspaceTurnAgentRefusalReason(
+  cfg: ReturnType<Config["loadConfigOrDefault"]>,
+  agentId: string,
+  frontmatter: ResolvedAgentFrontmatter
+): WorkspaceTurnAgentRefusalReason | null {
+  if (!resolveAgentVisibility(frontmatter.ui).selectable) return "not-selectable";
+  return isAgentEffectivelyDisabled({ cfg, agentId, resolvedFrontmatter: frontmatter })
+    ? "disabled"
+    : null;
+}
+
 /** Why a workspace turn may not use an agent whose definition it read; null when it may. */
 function workspaceTurnAgentRefusal(
   cfg: ReturnType<Config["loadConfigOrDefault"]>,
   agentId: string,
   frontmatter: ResolvedAgentFrontmatter
 ): string | null {
-  if (!resolveAgentVisibility(frontmatter.ui).selectable) {
-    return `Task.createWorkspaceTurn: agentId is not selectable for workspace turns (${agentId})`;
-  }
-  return isAgentEffectivelyDisabled({ cfg, agentId, resolvedFrontmatter: frontmatter })
-    ? `Task.createWorkspaceTurn: agentId is disabled (${agentId})`
-    : null;
+  const reason = workspaceTurnAgentRefusalReason(cfg, agentId, frontmatter);
+  return reason == null ? null : WORKSPACE_TURN_AGENT_REFUSALS[reason].text(agentId);
+}
+
+/**
+ * A failed agent check in a reachable target. While the target's init may still change its agent
+ * definitions, no verdict there is trustworthy, a refusal included: the hook may still be
+ * installing or rewriting them, so the failure is explicitly transient instead of definitive.
+ */
+function targetAgentRefusal(
+  agentId: string,
+  failure: string,
+  reason: WorkspaceTurnAgentRefusalReason | null,
+  targetInitPending: boolean
+): WorkspaceTurnTargetAgentRefusal {
+  return targetInitPending
+    ? {
+        message: `Task.createWorkspaceTurn: the target workspace is still initializing, so agentId (${agentId}) could not be verified yet (${failure})`,
+        finalReason: null,
+      }
+    : { message: failure, finalReason: reason };
 }
 
 /**
@@ -1872,8 +1993,8 @@ export class WorkspaceTurnManager {
    * targets that are not reachable yet (deferred provisioning, stopped containers)
    * without permitting a silent exec fallback later:
    * - reachable checkout: strict validation against the target (validateInReachableTarget).
-   *   A definition there that refuses the agent is final; any other failure while the
-   *   target's init hook still runs fails with an explicitly transient error;
+   *   While the target's init may still change its agent definitions, every failure there is
+   *   an explicitly transient error; afterwards a definition that refuses the agent is final;
    * - unreachable checkout: resolve the definition via the OWNER's context, but only
    *   when the owner and target run agent discovery on the same host filesystem
    *   (runtimeConfigsShareAgentHost) — cross-host (Coder per-workspace hosts, per-
@@ -1897,33 +2018,101 @@ export class WorkspaceTurnManager {
       return await this.validateInReachableTarget(params);
     }
     const throughOwner = await this.validateUnreachableTargetInOwner(params);
-    return throughOwner.success ? throughOwner : Err({ message: throughOwner.error, final: false });
+    return throughOwner.success
+      ? throughOwner
+      : Err({ message: throughOwner.error, finalReason: null });
   }
 
   /**
-   * The agent check in a reachable target checkout. A definition there that refuses the agent
-   * (hidden, disabled) is final, even while the target's init still runs. Any other failure
-   * then (an unknown id) is not trustworthy: the init hook may still be installing agent
-   * definitions, so the launch fails with an explicitly transient error instead of a definitive
-   * "unknown agentId".
+   * The agent check in a reachable target checkout. While the target's init may still change its
+   * agent definitions (targetInitPending), any failure is transient (targetAgentRefusal): a hook
+   * that installs or rewrites them can still turn an unknown, hidden or disabled agent usable.
+   * Afterwards a definition that refuses the agent (not selectable, disabled) is final.
    */
   private async validateInReachableTarget(
     params: WorkspaceTurnTargetAgentCheck
   ): Promise<Result<WorkspaceTurnTargetAgent, WorkspaceTurnTargetAgentRefusal>> {
-    const { cfg, agentId, workspaceId, target } = params;
+    const { cfg, agentId, workspaceId, target, targetInitPending } = params;
     const resolved = await this.resolveWorkspaceTurnAgent({ cfg, agentId, workspaceId, ...target });
-    if (resolved.success) {
-      const refusal = workspaceTurnAgentRefusal(cfg, agentId, resolved.data.frontmatter);
-      return refusal == null
-        ? Ok({ validatedContext: target, ...resolved.data.provenance })
-        : Err({ message: refusal, final: true });
+    if (!resolved.success) {
+      return Err(targetAgentRefusal(agentId, resolved.error, null, targetInitPending));
     }
-    return Err({
-      message: params.targetInitPending
-        ? `Task.createWorkspaceTurn: the target workspace is still initializing, so agentId (${agentId}) could not be verified yet (${resolved.error})`
-        : resolved.error,
-      final: false,
-    });
+    const reason = workspaceTurnAgentRefusalReason(cfg, agentId, resolved.data.frontmatter);
+    if (reason == null) return Ok({ validatedContext: target, ...resolved.data.provenance });
+    const refusal = WORKSPACE_TURN_AGENT_REFUSALS[reason].text(agentId);
+    return Err(targetAgentRefusal(agentId, refusal, reason, targetInitPending));
+  }
+
+  /**
+   * Whether a created target's init may still change its agent definitions (targetInitPending).
+   * The caller samples it before the definitions are read: an init that ends after that read may
+   * have changed them. A local checkout without an executable hook is settled even while its init
+   * still reports running, which it does when create() resolves.
+   */
+  private async createdTargetInitPending(
+    workspaceId: string,
+    runtime: Runtime,
+    checkoutPath: string,
+    initWrites: CreatedTargetInitWrites
+  ): Promise<boolean> {
+    if (initWrites === "nothing") return false;
+    if (this.initStateManager.getInitState(workspaceId)?.status !== "running") return false;
+    if (initWrites === "setup") return true;
+    // A lookup that fails cannot rule a hook out.
+    const hook = await findInitHookRelativePath(runtime, checkoutPath).catch(() => "unknown");
+    return hook != null;
+  }
+
+  /**
+   * Removes the workspace a failed creation made (#4819), keeping a branch it only reused, then
+   * clears its pending default. A failure is logged; the outcome names what the removal left.
+   */
+  private async removeFailedCreationTarget(
+    ownerWorkspaceId: string,
+    targetWorkspaceId: string,
+    keepBranch: boolean
+  ): Promise<CreatedTargetRemoval> {
+    // Forced removal runs `branch -D`: keepBranch keeps a branch this creation only reused.
+    const removal: CreatedTargetRemoval = await this.workspaceService
+      .removeWhileTaskTreeLocked(targetWorkspaceId, true, undefined, { keepBranch })
+      .catch((error: unknown) => Err(getErrorMessage(error)));
+    if (!removal.success) {
+      log.error("createWorkspaceTurn: failed to remove the workspace of a failed creation", {
+        ownerWorkspaceId,
+        targetWorkspaceId,
+        error: removal.error,
+      });
+    }
+    // A no-op once the row is gone; fails closed if the removal did not complete.
+    await this.workspaceService.clearPendingDefaultUnrelatedConsent(targetWorkspaceId);
+    return removal;
+  }
+
+  /**
+   * The error of a turn whose created target finally refuses its agent. The workspace was made
+   * only for this turn, so it is removed first; the error says what the user can do and what the
+   * removal left behind (the checkout, the branch), since a removal can stop partway.
+   */
+  private async removeFinallyRefusedTarget(
+    message: string,
+    reason: WorkspaceTurnAgentRefusalReason,
+    ownerWorkspaceId: string,
+    created: { metadata: FrontendWorkspaceMetadata; createdBranch?: boolean; branchName?: string }
+  ): Promise<string> {
+    const { metadata } = created;
+    const createdBranch = created.createdBranch === true;
+    const removal = await this.removeFailedCreationTarget(
+      ownerWorkspaceId,
+      metadata.id,
+      !createdBranch
+    );
+    const branch = await remainingCreatedBranch(
+      metadata,
+      createdBranch ? created.branchName : undefined
+    );
+    const outcome = createdTargetRemovalOutcome(removal, metadata.namedWorkspacePath);
+    const branchNote = branch == null ? "" : ` Its branch ${branch} remains.`;
+    return `${message} — ${WORKSPACE_TURN_AGENT_REFUSALS[reason].remedy}; no turn was dispatched, and the workspace created for it (${metadata.id}) ${outcome}${branchNote}`;
   }
 
   /** The agent check for a target checkout that is not reachable yet (see the doc above). */
@@ -2275,21 +2464,11 @@ export class WorkspaceTurnManager {
         if (persistedHandle) return;
         this.creationConsentFinalizers.delete(handleId);
         if (createdWorkspace) {
-          // Forced removal runs `branch -D`: keep a branch this creation only reused.
-          const cleanup = await this.workspaceService
-            .removeWhileTaskTreeLocked(targetWorkspaceId, true, undefined, {
-              keepBranch: !createdTargetBranch,
-            })
-            .catch((error: unknown) => Err(getErrorMessage(error)));
-          if (!cleanup.success) {
-            log.error("createWorkspaceTurn: failed to remove the workspace of a failed creation", {
-              ownerWorkspaceId,
-              targetWorkspaceId,
-              error: cleanup.error,
-            });
-          }
-          // A no-op once the row is gone; fails closed if the removal did not complete.
-          await this.workspaceService.clearPendingDefaultUnrelatedConsent(targetWorkspaceId);
+          await this.removeFailedCreationTarget(
+            ownerWorkspaceId,
+            targetWorkspaceId,
+            !createdTargetBranch
+          );
         }
         await this.releaseTurnOwnerLock(handleId);
       },
@@ -2546,12 +2725,12 @@ export class WorkspaceTurnManager {
       if (requestedAgentId != null && ownerContext != null) {
         // Post-create stage: re-validate against the TARGET checkout — project-local agent
         // definitions can diverge across branches/worktrees, so owner-path resolution is not
-        // an invariant. A final refusal (the target's own definition refuses the agent) returns
-        // before the workspace-turn record exists, so _creationFinalizer removes the workspace
-        // made only for this turn. Any other failure waits for the record: it marks the created
-        // workspace as owner-owned, so a mode="existing" retry (once the checkout is ready)
-        // passes the ownership check instead of hitting invalid_scope, and the failure settles
-        // through the normal handle machinery below.
+        // an invariant. A final refusal (the target's own definition refuses the agent, and its
+        // init can no longer change that) removes the workspace made only for this turn and
+        // returns before the workspace-turn record exists. Any other failure waits for the
+        // record: it marks the created workspace as owner-owned, so a mode="existing" retry
+        // (once the checkout is ready) passes the ownership check instead of hitting
+        // invalid_scope, and the failure settles through the normal handle machinery below.
         const createdMeta = createResult.data.metadata;
         const targetContext = buildWorkspaceAgentContext(
           {
@@ -2569,21 +2748,36 @@ export class WorkspaceTurnManager {
           workspaceId: targetWorkspaceId,
           target: targetContext,
           owner: ownerContext,
-          // create() starts runBackgroundInit asynchronously; a reachable checkout whose
-          // init hook is still running may not have its final agent definitions yet.
-          targetInitPending:
-            this.initStateManager.getInitState(targetWorkspaceId)?.status === "running",
+          // create() starts its init in the background: sampled before the target's
+          // definitions are read (see createdTargetInitPending).
+          targetInitPending: await this.createdTargetInitPending(
+            targetWorkspaceId,
+            targetContext.runtime,
+            createdMeta.namedWorkspacePath,
+            createResult.data.initWrites
+          ),
           ownerResolutionPredictsTarget: ownerVouchesForTargetBase,
         });
         if (!validation.success) {
+          const { message, finalReason } = validation.error;
+          if (finalReason != null) {
+            // Removed here rather than by _creationFinalizer, so the error can say what the
+            // removal left behind.
+            createdWorkspace = false;
+            return Err(
+              await this.removeFinallyRefusedTarget(
+                message,
+                finalReason,
+                ownerWorkspaceId,
+                createResult.data
+              )
+            );
+          }
           agentValidationError = createdTargetAgentRefusalError(
-            validation.error,
+            message,
             args.workspace?.disposable === true,
             targetWorkspaceId
           );
-          // Final: return before the record exists, so _creationFinalizer removes the target
-          // (keeping a branch it only reused) instead of keeping it for a retry.
-          if (validation.error.final) return Err(agentValidationError);
         } else {
           validatedAgentProvenance = {
             scope: validation.data.scope,
@@ -5801,7 +5995,10 @@ export class WorkspaceTurnManager {
     return { count: await this.countActiveWorkspaceTurns(scan.records), complete: scan.complete };
   }
 
-  /** A new turn's workspace: a scratch chat, the owner's checkout (isolation "none") or a new one. */
+  /**
+   * A new turn's workspace: a scratch chat, the owner's checkout (isolation "none") or a new one,
+   * with what its init can still write into its checkout (CreatedTargetInitWrites).
+   */
   private async createWorkspaceTurnTarget(params: {
     ownerWorkspaceId: string;
     owner: WorkspaceMetadata;
@@ -5818,14 +6015,25 @@ export class WorkspaceTurnManager {
      * runs the hook: a shared checkout and a scratch chat never run one.
      */
     skipInitHook: boolean;
-  }): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }, string>> {
+  }): Promise<
+    Result<
+      {
+        metadata: FrontendWorkspaceMetadata;
+        createdBranch?: boolean;
+        branchName?: string;
+        initWrites: CreatedTargetInitWrites;
+      },
+      string
+    >
+  > {
     const { owner, title, tags, trunkBranch, defaultUnrelatedConsent, delegatedCreation } = params;
     if (params.ownerIsScratch) {
       // A scratch chat is materialized once createScratch resolves (plain directory, no init).
-      return await this.workspaceService.createScratch(title, tags, {
+      const scratch = await this.workspaceService.createScratch(title, tags, {
         defaultUnrelatedConsent,
         delegatedCreation,
       });
+      return withInitWrites(scratch, "nothing");
     }
     // Shared where a sub-agent's isolation "none" is: worktree and SSH owners (multi-project
     // owners were refused). Elsewhere the default applies, as for a sub-agent.
@@ -5833,15 +6041,16 @@ export class WorkspaceTurnManager {
       params.isolation === "none" &&
       runtimeModeSupportsSharedTaskWorkspace(getRuntimeType(owner.runtimeConfig))
     ) {
-      return await this.workspaceService.createSharedCheckout(params.ownerWorkspaceId, {
+      const shared = await this.workspaceService.createSharedCheckout(params.ownerWorkspaceId, {
         title,
         tags,
         trunkBranch,
         defaultUnrelatedConsent,
         delegatedCreation,
       });
+      return withInitWrites(shared, "nothing");
     }
-    return await this.workspaceService.create(
+    const created = await this.workspaceService.create(
       owner.projectPath,
       params.branchName ?? undefined,
       trunkBranch,
@@ -5861,6 +6070,7 @@ export class WorkspaceTurnManager {
         skipInitHook: params.skipInitHook,
       }
     );
+    return withInitWrites(created, newCheckoutInitWrites(owner.runtimeConfig, params.skipInitHook));
   }
 
   async countActiveWorkspaceTurns(

@@ -835,7 +835,9 @@ export interface WorkspaceProvisioningHost {
       /** Run no .xum/init hook (the turn's agent sets subagent.skip_init_hook). */
       skipInitHook?: boolean;
     }
-  ): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }>>;
+  ): Promise<
+    Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean; branchName?: string }>
+  >;
   /** Project-less create for scratch owners; same consent/crash-binding options as create(). */
   createScratch(
     title?: string,
