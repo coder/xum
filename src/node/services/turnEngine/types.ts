@@ -33,6 +33,7 @@ import type {
   StreamAbortReason,
   StreamDeltaEvent,
   StreamEndEvent,
+  StreamRewindEvent,
   StreamStartEvent,
   ToolCallDeltaEvent,
   ToolCallEndEvent,
@@ -59,6 +60,7 @@ export type TurnEngineEvent =
   | StreamDeltaEvent
   | StreamEndEvent
   | StreamAbortEvent
+  | StreamRewindEvent
   | ErrorEvent
   | UsageDeltaEvent
   | ToolCallStartEvent
@@ -193,9 +195,10 @@ export interface PreparedModelFallback {
 
 export interface ModelFallbackPrepareOptions {
   /**
-   * In-memory partial assistant turn to include when continuing after a
-   * mid-turn refusal. This must be cloned from the stream state before prepare()
-   * receives it so provider-message preparation cannot mutate live UI parts.
+   * The turn's tool calls that a mid-turn refusal kept, as one assistant
+   * message; absent when the refused response is discarded whole. This must be
+   * cloned from the stream state before prepare() receives it so
+   * provider-message preparation cannot mutate live UI parts.
    */
   continuation?: { assistantMessage: MuxMessage };
   /**

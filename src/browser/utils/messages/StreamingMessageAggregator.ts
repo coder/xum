@@ -25,6 +25,7 @@ import {
   type UsageDeltaEvent,
   type StreamEndEvent,
   type StreamAbortEvent,
+  type StreamRewindEvent,
   type StreamAbortReasonSnapshot,
   type ToolCallExecutionStartEvent,
   type ToolCallStartEvent,
@@ -2432,6 +2433,38 @@ export class StreamingMessageAggregator {
     // Track delta for token counting and TPS calculation
     this.trackDelta(data.messageId, data.tokens, data.timestamp, "text");
 
+    this.markMessageDirty(data.messageId);
+  }
+
+  /**
+   * Takes back the parts stamped inside the event's window: a refused response's output,
+   * discarded before the turn retried on a fallback model.
+   */
+  handleStreamRewind(data: StreamRewindEvent): void {
+    const message = this.messages.get(data.messageId);
+    if (!message) return;
+
+    const context = this.activeStreams.get(data.messageId);
+    if (context) {
+      this.updateStreamClock(context, data.timestamp);
+    }
+
+    const kept: MuxMessage["parts"] = [];
+    for (const part of message.parts) {
+      const takenBack =
+        "timestamp" in part &&
+        part.timestamp != null &&
+        part.timestamp >= data.fromTimestamp &&
+        part.timestamp < data.timestamp;
+      if (!takenBack) {
+        kept.push(part);
+      } else if (part.type === "dynamic-tool") {
+        context?.pendingToolStarts.delete(part.toolCallId);
+      }
+    }
+    if (kept.length === message.parts.length) return;
+
+    message.parts = kept;
     this.markMessageDirty(data.messageId);
   }
 

@@ -11,6 +11,7 @@ import {
   DEFAULT_MODEL_FALLBACKS,
   resolveModelFallbackChain,
 } from "@/common/utils/ai/modelFallbacks";
+import { nodeClock } from "@/node/utils/hostClock";
 import type { ModelFallbackOptions, StreamManager } from "./streamManager";
 import { attachLanguageModelCleanup } from "./languageModelCleanup";
 import type { SessionUsageService } from "./sessionUsageService";
@@ -782,6 +783,47 @@ describe("StreamManager - fallback swap edges", () => {
     expect(partialAtFallbackStart).toBeNull();
   });
 
+  test("a swap after a refused step leaves only the kept tool call in the partial", async () => {
+    // A crash while the fallback starts must not recover the refused model's output.
+    const { chain, prepare } = preparedFallback();
+    const workspaceId = "fallback-edges-partial-rewind";
+    let clockSkewMs = 0;
+    let partialAtFallbackStart: Awaited<ReturnType<typeof historyService.readPartial>> | undefined;
+    const streamManager = createStreamManagerForTests(historyService, {
+      hostClock: { ...nodeClock, nowMs: () => Date.now() + clockSkewMs },
+      streamText: scriptedStreamText([
+        {
+          chunks: [
+            { type: "tool-call", toolCallId: "call-1", toolName: "bash", input: {} },
+            { type: "tool-result", toolCallId: "call-1", toolName: "bash", output: "ok" },
+            finishStep(NO_USAGE),
+            // Past the partial write throttle: the refused text reaches the disk as it streams.
+            () => (clockSkewMs += 60_000),
+            { type: "text-delta", text: "refused text" },
+            finishStep(NO_USAGE),
+            REFUSAL_FINISH,
+          ],
+          usage: NO_USAGE,
+        },
+        {
+          chunks: [
+            async () => {
+              partialAtFallbackStart = await historyService.readPartial(workspaceId);
+            },
+            ...answered.chunks,
+          ],
+          usage: NO_USAGE,
+        },
+      ]),
+    });
+    const { completion } = await runTurnForTests(streamManager, {
+      workspaceId,
+      modelFallback: { chain, prepare },
+    });
+    expect(completion.status).toBe("completed");
+    expect(partialAtFallbackStart?.parts.map((part) => part.type)).toEqual(["dynamic-tool"]);
+  });
+
   test("an interrupt while prepare() runs ends the turn as aborted, not as a refusal", async () => {
     const workspaceId = "fallback-edges-abort-in-prepare";
     let stopping: Promise<unknown> | undefined;
@@ -885,17 +927,19 @@ describe("StreamManager - fallback swap edges", () => {
 
   test("a receipt strip of the fallback's messages moves the receipt to the fallback's first step", async () => {
     // A thinking-replay receipt is in force (here from the caller's metadata), so the swap strips
-    // the prepared messages' Anthropic thinking. The fallback's first step is row step 2.
+    // the prepared messages' Anthropic thinking. The refused step is discarded, so the fallback's
+    // first step is row step 1, after the kept tool call's step.
     const workspaceId = "fallback-edges-replay-point";
     const streamManager = createStreamManagerForTests(historyService, {
       streamText: scriptedStreamText([
         {
           chunks: [
             { type: "start-step" },
-            { type: "text-delta", text: "step one" },
+            { type: "tool-call", toolCallId: "call-1", toolName: "bash", input: {} },
+            { type: "tool-result", toolCallId: "call-1", toolName: "bash", output: "ok" },
             { type: "finish-step", usage: NO_USAGE },
             { type: "start-step" },
-            { type: "text-delta", text: "step two" },
+            { type: "text-delta", text: "refused step" },
             REFUSAL_FINISH,
           ],
           usage: NO_USAGE,
@@ -933,7 +977,7 @@ describe("StreamManager - fallback swap edges", () => {
                       text: "signed thinking",
                       providerOptions: { anthropic: { signature: "sig" } },
                     },
-                    { type: "text", text: "step one" },
+                    { type: "text", text: "earlier answer" },
                   ],
                 },
               ],
@@ -947,9 +991,9 @@ describe("StreamManager - fallback swap edges", () => {
     if (!history.success) throw new Error(history.error);
     const row = history.data.find((message) => message.id === messageId);
     expect(completion.status).toBe("completed");
-    expect(row?.metadata?.stepStartPartIndices).toEqual([0, 1, 2]);
+    expect(row?.metadata?.stepStartPartIndices).toEqual([0, 1]);
     expect(row?.metadata?.anthropicThinkingReplay).toBe("off");
-    expect(row?.metadata?.anthropicThinkingReplayFromStep).toBe(2);
+    expect(row?.metadata?.anthropicThinkingReplayFromStep).toBe(1);
   });
 
   test("the swap points the live token tracker at the fallback model", async () => {

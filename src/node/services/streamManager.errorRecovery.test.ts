@@ -1325,6 +1325,17 @@ describe("StreamManager - Anthropic thinking signature recovery", () => {
         'messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block". That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header. The `system` prompt and the `tools` list both differ from when this block was created.',
     },
   });
+  // Verbatim from a Fable 5.2 route: a row stored while a refusal fallback still kept the refused
+  // response's output replays that response's thinking and the fallback's as one assistant
+  // message, on every later turn.
+  const modifiedRejectionBody = JSON.stringify({
+    type: "error",
+    error: {
+      type: "invalid_request_error",
+      message:
+        "messages.17.content.1: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.",
+    },
+  });
   const successEvents = [
     {
       type: "message_start",
@@ -1367,11 +1378,9 @@ describe("StreamManager - Anthropic thinking signature recovery", () => {
     })("claude-opus-5-5");
     return { model, requestBlockTypes };
   }
-  const rejection = () =>
-    new Response(bindingRejectionBody, {
-      status: 400,
-      headers: { "content-type": "application/json" },
-    });
+  const rejectionOf = (body: string) => () =>
+    new Response(body, { status: 400, headers: { "content-type": "application/json" } });
+  const rejection = rejectionOf(bindingRejectionBody);
   const success = () =>
     new Response(successEvents.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
       headers: { "content-type": "text/event-stream" },
@@ -1398,9 +1407,9 @@ describe("StreamManager - Anthropic thinking signature recovery", () => {
     toolName: "bash",
     input: { script: "pwd" },
   };
-  const messages = (): ModelMessage[] => [
+  const messages = (thinking = [staleThinking]): ModelMessage[] => [
     { role: "user", content: "earlier" },
-    { role: "assistant", content: [staleThinking, toolCall] },
+    { role: "assistant", content: [...thinking, toolCall] },
     {
       role: "tool",
       content: [
@@ -1414,32 +1423,57 @@ describe("StreamManager - Anthropic thinking signature recovery", () => {
     },
     { role: "user", content: "now" },
   ];
-  test("strips replayed thinking once and keeps the tool loop", async () => {
-    const harness = createRecoveryHarness();
-    const { model, requestBlockTypes } = scriptedAnthropicModel([rejection, success]);
-
-    const { calls, messageId } = await harness.run({
+  for (const rejected of [
+    {
+      name: "a thinking block bound to another prefix",
       workspaceId: "anthropic-binding-repair",
-      model,
-      modelString: "coder:claude-aws-us-east-2/claude-opus-5-5",
+      body: bindingRejectionBody,
       messages: messages(),
-      attempts: [realSdkAttempt, realSdkAttempt],
-    });
+    },
+    {
+      name: "a refused response's thinking merged with its fallback's",
+      workspaceId: "anthropic-modified-thinking-repair",
+      body: modifiedRejectionBody,
+      messages: messages([
+        staleThinking,
+        {
+          type: "reasoning" as const,
+          text: "fallback thinking",
+          providerOptions: { anthropic: { signature: "sig-fallback" } },
+        },
+      ]),
+    },
+  ]) {
+    test(`strips replayed thinking once and keeps the tool loop after ${rejected.name}`, async () => {
+      const harness = createRecoveryHarness();
+      const { model, requestBlockTypes } = scriptedAnthropicModel([
+        rejectionOf(rejected.body),
+        success,
+      ]);
 
-    expect(calls).toHaveLength(2);
-    expect(requestBlockTypes[0]).toContain("thinking");
-    expect(requestBlockTypes[1]).not.toContain("thinking");
-    expect(requestBlockTypes[1]).toContain("tool_use");
-    expect(requestBlockTypes[1]).toContain("tool_result");
-    expect(harness.errors()).toEqual([]);
-    expect(harness.streamEnds()).toHaveLength(1);
-    // The committed row carries the receipt, so later turns keep thinking out.
-    const history = await historyService.getHistoryFromLatestBoundary("anthropic-binding-repair");
-    if (!history.success) throw new Error(history.error);
-    expect(
-      history.data.find((message) => message.id === messageId)?.metadata?.anthropicThinkingReplay
-    ).toBe("off");
-  });
+      const { calls, messageId } = await harness.run({
+        workspaceId: rejected.workspaceId,
+        model,
+        modelString: "coder:claude-aws-us-east-2/claude-opus-5-5",
+        messages: rejected.messages,
+        attempts: [realSdkAttempt, realSdkAttempt],
+      });
+
+      expect(calls).toHaveLength(2);
+      expect(requestBlockTypes[0]).toContain("thinking");
+      expect(requestBlockTypes[1]).not.toContain("thinking");
+      expect(requestBlockTypes[1]).toContain("tool_use");
+      expect(requestBlockTypes[1]).toContain("tool_result");
+      expect(harness.errors()).toEqual([]);
+      expect(harness.streamEnds()).toHaveLength(1);
+      // The committed row carries the receipt, so later turns keep thinking out.
+      const history = await historyService.getHistoryFromLatestBoundary(rejected.workspaceId);
+      if (!history.success) throw new Error(history.error);
+      expect(
+        history.data.find((message) => message.id === messageId)?.metadata?.anthropicThinkingReplay
+      ).toBe("off");
+    });
+  }
 
   test("persists the receipt before the retry request goes out", async () => {
     const workspaceId = "anthropic-binding-receipt-first";

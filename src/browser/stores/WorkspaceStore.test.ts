@@ -5096,6 +5096,43 @@ describe("WorkspaceStore", () => {
       );
     });
 
+    it("takes back a refused response's output when the rewind arrives while the history loads", async () => {
+      const workspaceId = "rewind-during-replay";
+      const stream = { workspaceId, messageId: "stream-message" };
+      const send = openChat(workspaceId);
+      createAndAddWorkspace(store, workspaceId);
+
+      await send({
+        type: "stream-start",
+        ...stream,
+        historySequence: 1,
+        model: TEST_MODEL,
+        startTime: 1,
+      });
+      await send({
+        type: "stream-delta",
+        ...stream,
+        delta: "refused text",
+        tokens: 1,
+        timestamp: 2,
+      });
+      await send({ type: "stream-rewind", ...stream, fromTimestamp: 2, timestamp: 3 });
+      await send({
+        type: "stream-delta",
+        ...stream,
+        delta: "fallback answer",
+        tokens: 1,
+        timestamp: 4,
+      });
+      await send(caughtUpEvent());
+
+      const shown = store
+        .getAggregator(workspaceId)!
+        .getDisplayedMessages()
+        .flatMap((message) => (message.type === "assistant" ? [message.content] : []));
+      expect(shown).toEqual(["fallback answer"]);
+    });
+
     it("keeps split tool and text rows distinct on fine-grained updates", async () => {
       const workspaceId = "split-streaming-rows";
       const messageId = "stream-message";

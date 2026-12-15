@@ -247,6 +247,7 @@ export function createStreamInfo(
     currentStepStartIndex: 0,
     stepStartIndices: [0],
     streamStepOrdinals: [],
+    rewinds: [],
     request,
     historySequence,
     parts: [], // Initialize empty parts array

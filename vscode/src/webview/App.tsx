@@ -252,6 +252,7 @@ function shouldBufferUntilCaughtUp(event: WorkspaceChatMessage): boolean {
     case "stream-delta":
     case "stream-end":
     case "stream-abort":
+    case "stream-rewind":
     case "tool-call-start":
     case "tool-call-delta":
     case "tool-call-end":

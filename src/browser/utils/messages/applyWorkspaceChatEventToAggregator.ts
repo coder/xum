@@ -28,6 +28,7 @@ import {
   isStreamDelta,
   isStreamEnd,
   isStreamError,
+  isStreamRewind,
   isStreamStart,
   isToolCallDelta,
   isToolCallEnd,
@@ -41,6 +42,7 @@ import type {
   StreamAbortEvent,
   StreamDeltaEvent,
   StreamEndEvent,
+  StreamRewindEvent,
   StreamStartEvent,
   ToolCallDeltaEvent,
   ToolCallEndEvent,
@@ -73,6 +75,7 @@ export interface WorkspaceChatEventAggregator {
   handleStreamDelta(data: StreamDeltaEvent): void;
   handleStreamEnd(data: StreamEndEvent): void;
   handleStreamAbort(data: StreamAbortEvent): void;
+  handleStreamRewind(data: StreamRewindEvent): void;
   handleStreamError(data: StreamErrorMessage): void;
 
   handleToolCallStart(data: ToolCallStartEvent): void;
@@ -178,6 +181,11 @@ export function applyWorkspaceChatEventToAggregator(
     // so a subsequent stream isn't influenced by leaked TPS/token state from
     // the errored one.
     aggregator.clearTokenState(event.messageId);
+    return "immediate";
+  }
+
+  if (isStreamRewind(event)) {
+    aggregator.handleStreamRewind(event);
     return "immediate";
   }
 

@@ -11,6 +11,7 @@ import type {
   StreamDeltaEvent,
   StreamEndEvent,
   StreamAbortEvent,
+  StreamRewindEvent,
   ToolCallStartEvent,
   ToolCallExecutionStartEvent,
   ToolCallDeltaEvent,
@@ -104,6 +105,10 @@ export function isStreamEnd(msg: WorkspaceChatMessage): msg is StreamEndEvent {
 
 export function isStreamAbort(msg: WorkspaceChatMessage): msg is StreamAbortEvent {
   return (msg as { type?: string }).type === "stream-abort";
+}
+
+export function isStreamRewind(msg: WorkspaceChatMessage): msg is StreamRewindEvent {
+  return (msg as { type?: string }).type === "stream-rewind";
 }
 
 export function isToolCallStart(msg: WorkspaceChatMessage): msg is ToolCallStartEvent {

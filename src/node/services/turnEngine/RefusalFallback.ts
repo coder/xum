@@ -1,7 +1,8 @@
 /**
  * RefusalFallback swaps a refused turn onto the next model of its refusal-fallback
  * chain, inside the running attempt loop. It records the refused attempt's usage,
- * prepares and starts the fallback request, and points the live stream at it.
+ * prepares and starts the fallback request, discards the refused response's output
+ * (resolveNextFallbackModel), and points the live stream at it.
  * StreamManager's attempt loop (recoverRefusedAttempt) calls
  * tryModelFallbackAfterRefusal and continues on the swapped stream.
  */
@@ -29,6 +30,7 @@ import type { HistoryService } from "@/node/services/historyService";
 import { runLanguageModelCleanup } from "@/node/services/languageModelCleanup";
 import type { Logger } from "@/node/services/log";
 import type { ActiveTurnThinkingOverride } from "@/node/services/thinkingOverride";
+import { isNativeServerToolPart } from "@/node/utils/messages/anthropicServerToolReplay";
 import type { AnthropicThinkingReplayPoint } from "@/node/utils/messages/anthropicThinkingReplay";
 import { ProviderRequest, type StreamRequestConfig } from "./ProviderRequest";
 import { StepApply } from "./StepApply";
@@ -69,14 +71,21 @@ export function withModelFallbackRecord(
 }
 
 /**
- * Picks the chain's next model after the latest refusal, or the terminal note
- * when the chain is exhausted or the refused partial output cannot continue.
+ * Picks the chain's next model after the latest refusal and how many of the turn's leading
+ * parts it keeps, or the terminal note when the chain is exhausted or a kept tool call has
+ * no result.
+ *
+ * The kept parts are those up to the turn's last client tool call. A refused response is
+ * incomplete and its output is discarded (Anthropic's refusal guidance), but a tool call that
+ * ran stays. The kept row is then empty or ends with a client tool call, where a step ends:
+ * the fallback request needs no [CONTINUE], and the finished row rebuilds to it on later turns.
  */
 export function resolveNextFallbackModel(
   fallbackState: Pick<ModelFallbackState, "options" | "refusedModels">,
-  preserveParts: boolean,
   parts: CompletedMessagePart[]
-): { kind: "next"; modelString: string } | { kind: "terminal"; terminalNote: string } {
+):
+  | { kind: "next"; modelString: string; keptPartCount: number }
+  | { kind: "terminal"; terminalNote: string } {
   const nextModelString = fallbackState.options.chain[fallbackState.refusedModels.length - 1];
   if (nextModelString === undefined) {
     return {
@@ -85,14 +94,17 @@ export function resolveNextFallbackModel(
     };
   }
 
-  if (preserveParts && hasIncompleteToolCallPart(parts)) {
+  const keptPartCount =
+    parts.findLastIndex((part) => part.type === "dynamic-tool" && !isNativeServerToolPart(part)) +
+    1;
+  if (hasIncompleteToolCallPart(parts.slice(0, keptPartCount))) {
     return {
       kind: "terminal",
       terminalNote:
         "Model fallback was skipped because the refused partial response had an incomplete tool call.",
     };
   }
-  return { kind: "next", modelString: nextModelString };
+  return { kind: "next", modelString: nextModelString, keptPartCount };
 }
 
 /**
@@ -185,8 +197,9 @@ interface RefusalFallbackSwap {
   /** Canonical refusing model (the display list and chain bookkeeping). */
   refusedModel: string;
   refusalFinishReason: string;
-  preserveParts: boolean;
-  /** Cloned partial assistant turn when continuing after partial output. */
+  /** How many of the turn's leading parts stay (resolveNextFallbackModel). */
+  keptPartCount: number;
+  /** The turn's row with its kept parts, or undefined when none are kept. */
   continuationMessage: MuxMessage | undefined;
 }
 
@@ -241,6 +254,10 @@ export interface RefusalFallbackDeps {
     streamInfo: WorkspaceStreamInfo,
     options?: { metadata?: Partial<MuxMetadata>; parts?: MuxMessage["parts"] }
   ) => MuxMessage;
+  readonly flushPartialWrite: (
+    workspaceId: WorkspaceId,
+    streamInfo: WorkspaceStreamInfo
+  ) => Promise<void>;
 }
 
 export class RefusalFallback {
@@ -268,7 +285,7 @@ export class RefusalFallback {
     // Refused attempts never reach the normal stream-end path, so backfill
     // provider-omitted reasoningTokens before snapshotting usage for the
     // refusing model. reasoningBackfillStartIndex excludes earlier refused hops
-    // when a later fallback also refuses after preserved parts.
+    // when a later fallback also refuses after kept parts.
     await this.deps.backfillReasoningTokensFromParts(streamInfo, usage);
 
     providerMetadata =
@@ -313,20 +330,27 @@ export class RefusalFallback {
     );
   }
 
-  private buildPartialRefusalContinuationMessage(
+  /**
+   * The turn's row with its kept parts, for the fallback request to continue after, or
+   * undefined when none are kept. Not partial: it ends where a step ends, so the request
+   * needs no [CONTINUE] and is the one the finished row rebuilds to on later turns.
+   */
+  private buildContinuationMessage(
     streamInfo: WorkspaceStreamInfo,
-    refusalFinishReason: string
-  ): Result<MuxMessage, string> {
+    keptPartCount: number
+  ): Result<MuxMessage | undefined, string> {
+    if (keptPartCount === 0) {
+      return Ok(undefined);
+    }
     try {
-      const parts = structuredClone(streamInfo.parts) as MuxMessage["parts"];
+      const parts = structuredClone(
+        streamInfo.parts.slice(0, keptPartCount)
+      ) as MuxMessage["parts"];
       return Ok(
-        this.deps.buildPartialAssistantMessage(streamInfo, {
-          metadata: { finishReason: refusalFinishReason },
-          parts,
-        })
+        this.deps.buildPartialAssistantMessage(streamInfo, { metadata: { partial: false }, parts })
       );
     } catch (error) {
-      return Err(`cloning partial assistant output failed: ${getErrorMessage(error)}`);
+      return Err(`cloning the turn's kept tool calls failed: ${getErrorMessage(error)}`);
     }
   }
 
@@ -346,11 +370,9 @@ export class RefusalFallback {
   async tryModelFallbackAfterRefusal(
     workspaceId: WorkspaceId,
     streamInfo: WorkspaceStreamInfo,
-    refusalFinishReason: string,
-    options?: { preserveParts?: boolean }
+    refusalFinishReason: string
   ): Promise<RefusalFallbackOutcome> {
     const fallbackState = streamInfo.modelFallback;
-    const preserveParts = options?.preserveParts === true;
     const refusedModel = normalizeToCanonical(streamInfo.model);
     // Usage attribution keeps the RAW identity: canonicalization rewrites a
     // cross-typed Coder instance (coder:openai/<claude>, type anthropic) to
@@ -391,16 +413,12 @@ export class RefusalFallback {
       };
     }
 
-    const next = resolveNextFallbackModel(fallbackState, preserveParts, streamInfo.parts);
+    const next = resolveNextFallbackModel(fallbackState, streamInfo.parts);
     if (next.kind === "terminal") {
       return next;
     }
 
-    const continuation = this.buildRefusalContinuation(
-      streamInfo,
-      preserveParts,
-      refusalFinishReason
-    );
+    const continuation = this.buildContinuationMessage(streamInfo, next.keptPartCount);
     if (!continuation.success) {
       return {
         kind: "terminal",
@@ -415,20 +433,9 @@ export class RefusalFallback {
       nextModelString: next.modelString,
       refusedModel,
       refusalFinishReason,
-      preserveParts,
+      keptPartCount: next.keptPartCount,
       continuationMessage: continuation.data,
     });
-  }
-
-  /** The cloned partial turn to continue from, or undefined when parts are not preserved. */
-  private buildRefusalContinuation(
-    streamInfo: WorkspaceStreamInfo,
-    preserveParts: boolean,
-    refusalFinishReason: string
-  ): Result<MuxMessage | undefined, string> {
-    return preserveParts
-      ? this.buildPartialRefusalContinuationMessage(streamInfo, refusalFinishReason)
-      : Ok(undefined);
   }
 
   /** Prepares, builds and starts the fallback request, then commits the swap. */
@@ -652,7 +659,7 @@ export class RefusalFallback {
       workspaceLog: Logger;
     }
   ): Promise<void> {
-    const { workspaceId, streamInfo, fallbackState, preserveParts } = swap;
+    const { workspaceId, streamInfo, fallbackState, keptPartCount } = swap;
     const { prepared, workspaceLog } = started;
 
     // Before any await: the stream may already be preparing its first step, and a step-0
@@ -667,31 +674,37 @@ export class RefusalFallback {
     // request identity (superseding turn envelope) may be recorded.
     await prepared.onStreamConstructed?.();
 
-    workspaceLog.warn(
-      preserveParts
-        ? "Model refused after partial output; continuing on configured fallback model"
-        : "Model refused with no output; retrying on configured fallback model",
-      {
-        messageId: streamInfo.messageId,
-        refusedModel: swap.refusedModel,
-        nextModel: prepared.modelString,
-        refusalFinishReason: swap.refusalFinishReason,
-        chain: fallbackState.options.chain,
-        preservedPartCount: preserveParts ? streamInfo.parts.length : 0,
-      }
-    );
+    workspaceLog.warn("Model refused; retrying on configured fallback model", {
+      messageId: streamInfo.messageId,
+      refusedModel: swap.refusedModel,
+      nextModel: prepared.modelString,
+      refusalFinishReason: swap.refusalFinishReason,
+      chain: fallbackState.options.chain,
+      keptPartCount,
+      discardedPartCount: streamInfo.parts.length - keptPartCount,
+    });
 
+    const rewind = StepApply.rewindParts(streamInfo, keptPartCount);
+    if (rewind) {
+      this.deps.turnEvents.emitTurnEvent({
+        type: "stream-rewind",
+        workspaceId,
+        messageId: streamInfo.messageId,
+        ...rewind,
+      });
+    }
     // The refused attempt's usage was recorded above, BEFORE the reset wipes
     // cumulative counters (cross-model usage must not be priced under the
     // fallback model).
     await this.deps.resetStreamStateForRetry(workspaceId, streamInfo, {
-      preserveParts,
+      preserveParts: keptPartCount > 0,
       workspaceLog,
     });
-    StepApply.setReasoningBackfillStart(
-      streamInfo,
-      preserveParts ? streamInfo.parts.length : undefined
-    );
+    if (keptPartCount > 0) {
+      // The partial on disk may still hold the discarded output.
+      await this.deps.flushPartialWrite(workspaceId, streamInfo);
+    }
+    StepApply.setReasoningBackfillStart(streamInfo, keptPartCount > 0 ? keptPartCount : undefined);
     // The receipt strip also removed this row's preserved thinking, so the receipt's point
     // moves to the fallback's first step. It rides on the fallback's first partial write.
     if (started.fallbackMessages !== prepared.messages) {

@@ -76,6 +76,9 @@ export interface TurnState {
   // usage was already attributed separately; stream-end backfill must not bill
   // them again under the answering model.
   reasoningBackfillStartIndex?: number;
+  // The stream-rewind windows of this turn, for reconnect replay: a client that saw the parts
+  // a refusal fallback discarded must still drop them.
+  rewinds: Array<{ fromTimestamp: number; timestamp: number }>;
 }
 
 /**

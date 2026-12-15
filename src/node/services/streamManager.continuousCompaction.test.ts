@@ -1563,7 +1563,6 @@ describe("continuous prefix prepareStep and journal", () => {
         input: {},
         output: { success: true },
       },
-      { type: "text", text: "refused response after swap" },
     ];
     const { deferLoadingToolNames: _deferred, ...preparation } = swap.journal.preparation;
     const payload = await assemblePromptPayload({
@@ -1768,7 +1767,6 @@ describe("continuous prefix prepareStep and journal", () => {
             input: {},
             output: { success: true },
           },
-          { type: "text", text: "refused response after swap" },
         ];
         const obsolete = createMuxMessage("obsolete-assistant", "assistant", "");
         obsolete.parts = [
@@ -1916,8 +1914,12 @@ describe("continuous prefix prepareStep and journal", () => {
         expect(turn.calls).toHaveLength(2);
         // The refused step's pending swap is dropped before the fallback is prepared.
         expect(hop.prepareState).toBe(consumed ? "consumed" : "none");
-        // Only the invalidation is emitted during the hop, after the fallback committed.
-        expect(hop.events).toEqual(invalidates ? ["prefix-swap-invalidated"] : []);
+        // The hop takes back the refused output, and emits the invalidation only after the
+        // fallback committed.
+        expect(hop.events).toEqual([
+          "stream-rewind",
+          ...(invalidates ? ["prefix-swap-invalidated"] : []),
+        ]);
         if (invalidates) expect(hop.eventModel).toBe(nextModel);
         const sent = turn.calls[1];
         assert(sent, "Expected the fallback request");

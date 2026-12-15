@@ -12,6 +12,7 @@ import type {
   StreamStartEvent,
   ToolCallDeltaEvent,
   ToolCallEndEvent,
+  StreamRewindEvent,
   ToolCallExecutionStartEvent,
   ToolCallStartEvent,
   UsageDeltaEvent,
@@ -54,6 +55,10 @@ class StubAggregator implements WorkspaceChatEventAggregator {
 
   handleToolCallExecutionStart(data: ToolCallExecutionStartEvent): void {
     this.calls.push(`handleToolCallExecutionStart:${data.toolCallId}`);
+  }
+
+  handleStreamRewind(data: StreamRewindEvent): void {
+    this.calls.push(`handleStreamRewind:${data.messageId}`);
   }
 
   handleToolCallDelta(data: ToolCallDeltaEvent): void {
