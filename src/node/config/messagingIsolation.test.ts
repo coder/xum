@@ -88,4 +88,41 @@ describe("messaging isolation across removals", () => {
     await config.addWorkspace(PROJECT, metadata);
     expect(isolationOf(config)).toEqual({ kept: "workflow" });
   });
+
+  // Workflow ownership is the stronger isolation wherever the two meet: the refusal names the
+  // workflow journal, which a best-of creator or a later best-of removal must not replace.
+  it("keeps a kept workflow isolation through the removal of a best-of creator", async () => {
+    writeRows([
+      row("root"),
+      row("candidate", { parentWorkspaceId: "root", ...BEST_OF }),
+      row("made", { creatorWorkspaceId: "candidate", inheritedMessagingIsolation: "workflow" }),
+    ]);
+    const config = new Config(tempDir);
+    expect(isolationOf(config)).toEqual({ candidate: "best-of", made: "workflow" });
+
+    expect(await config.removeWorkspace("candidate")).toEqual(["made"]);
+    expect(isolationOf(config)).toEqual({ made: "workflow" });
+    const rows = config.loadConfigOrDefault().projects.get(PROJECT)?.workspaces ?? [];
+    expect(rows.find((workspace) => workspace.id === "made")?.inheritedMessagingIsolation).toBe(
+      "workflow"
+    );
+  });
+
+  it("reads a workflow task under a best-of candidate, and a candidate that kept workflow, as workflow", () => {
+    writeRows([
+      row("root"),
+      row("candidate", { parentWorkspaceId: "root", ...BEST_OF }),
+      row("worker", { parentWorkspaceId: "candidate", ...WORKFLOW }),
+      row("kept-candidate", {
+        parentWorkspaceId: "root",
+        ...BEST_OF,
+        inheritedMessagingIsolation: "workflow",
+      }),
+    ]);
+    expect(isolationOf(new Config(tempDir))).toEqual({
+      candidate: "best-of",
+      worker: "workflow",
+      "kept-candidate": "workflow",
+    });
+  });
 });

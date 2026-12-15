@@ -45,7 +45,8 @@ function placeInCreatorTree(
   // top-level row or a dropped one; each row is decided once.
   const place = (workspace: FrontendWorkspaceMetadata): void => {
     if (creatorById.has(workspace.id) || dropped.has(workspace.id)) return;
-    const creator = byId.get(listedCreatorIds.get(workspace.id) ?? "");
+    const creatorId = listedCreatorIds.get(workspace.id);
+    const creator = creatorId != null ? byId.get(creatorId) : undefined;
     if (creator != null) place(creator);
     if (creator != null && creatorById.has(creator.id)) {
       creatorById.set(workspace.id, creator.id);
@@ -421,11 +422,14 @@ function nearestKeptCreatorId(
   keptIds: ReadonlySet<string>
 ): string | undefined {
   const seen = new Set([workspace.id]);
-  let current = byId.get(getCreatorWorkspaceId(workspace) ?? "");
-  while (current != null && !seen.has(current.id)) {
+  const creatorOf = (row: FrontendWorkspaceMetadata) => {
+    const creatorId = getCreatorWorkspaceId(row);
+    return creatorId != null ? byId.get(creatorId) : undefined;
+  };
+  for (let current = creatorOf(workspace); current != null; current = creatorOf(current)) {
+    if (seen.has(current.id)) return undefined;
     if (keptIds.has(current.id)) return current.id;
     seen.add(current.id);
-    current = byId.get(getCreatorWorkspaceId(current) ?? "");
   }
   return undefined;
 }
