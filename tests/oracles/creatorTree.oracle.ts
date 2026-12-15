@@ -528,7 +528,8 @@ async function driveRemovals(root: Root, plan: Plan, observe: (c: string, v: unk
     observe(`removal ${step}: rolled up`, rolledUp);
     if (threw(rolledUp)) return;
     living = living.filter((id) => id !== removed);
-    let moved: unknown;
+    // A mutant can make removal return something else; the check compares whatever it returned.
+    let moved: string[] | undefined;
     const removedFromConfig = await settle(async () => {
       moved = await root.config.removeWorkspace(removed);
       await fs.rm(path.join(root.config.sessionsDir, removed), { recursive: true, force: true });
