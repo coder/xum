@@ -3381,14 +3381,16 @@ oracleProperty({
             : observation
         ),
     },
-    // A refusal whose text holds an owed sequence only as a digit of 1e+300, as the pre-#8690
-    // counter's "next sequence is 1e+300" did (DECISION_WHOLE_NUMBER).
+    // A refusal whose text holds an owed sequence only inside a wrong number: a digit of 1e+300,
+    // as the pre-#8690 counter's "next sequence is 1e+300" did, or the prefix of a longer next
+    // sequence (DECISION_WHOLE_NUMBER).
     ...[
-      { owed: 1, rows: "a row at 0", err: "stale historySequence 0; next sequence is 1e+300" },
-      { owed: 0, rows: "a row at 0", err: "stale historySequence 1e+300; next sequence is 1" },
-      { owed: 3, rows: "rows at 0 to 2", err: "stale historySequence 2; next sequence is 1e+300" },
-    ].map(({ owed, rows, err }) => ({
-      name: `a refusal names 1e+300 where ${owed} is owed`,
+      { owed: 1, wrong: "1e+300", rows: "a row at 0", err: "0; next sequence is 1e+300" },
+      { owed: 0, wrong: "1e+300", rows: "a row at 0", err: "1e+300; next sequence is 1" },
+      { owed: 3, wrong: "1e+300", rows: "rows at 0 to 2", err: "2; next sequence is 1e+300" },
+      { owed: 3, wrong: "31", rows: "rows at 0 to 2", err: "2; next sequence is 31" },
+    ].map(({ owed, wrong, rows, err }) => ({
+      name: `a refusal names ${wrong} where ${owed} is owed`,
       law: "sequences are fresh",
       difference: `does not name ${owed}:`,
       history: { constructed: `${rows}, then a stale append` },
@@ -3399,7 +3401,7 @@ oracleProperty({
                 ...observation,
                 value: {
                   ...(observation.value as AppendRecord),
-                  outcome: { err: `Refusing to append ${err}` },
+                  outcome: { err: `Refusing to append stale historySequence ${err}` },
                 },
               }
             : observation
