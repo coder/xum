@@ -7,7 +7,11 @@ import * as devcontainerCli from "./devcontainerCli";
 import { DevcontainerRuntime } from "./DevcontainerRuntime";
 import type { ToolExecutionOptions } from "ai";
 import type { ExecOptions, ExecStream } from "./Runtime";
-import { MISSING_CWD_COMMANDS, MULTI_LINE_COMMAND_CASES } from "./testRemoteRuntime";
+import {
+  MISSING_CWD_COMMANDS,
+  MULTI_LINE_COMMAND_CASES,
+  writeMvWrapper,
+} from "./testRemoteRuntime";
 import { execBuffered, writeFileString } from "@/node/utils/runtime/helpers";
 import { createFileEditInsertTool } from "@/node/services/tools/file_edit_insert";
 import { createFileReadTool } from "@/node/services/tools/file_read";
@@ -373,6 +377,30 @@ describe("DevcontainerRuntime.writeFile in the container", () => {
           failed,
           container: await fs.readdir(container),
           folder: await fs.readdir(path.join(container, "folder")),
+        }).toEqual({ failed: true, container: ["folder"], folder: [] });
+      } finally {
+        await fs.rm(container, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "fails on a folder made outside the mounted workspace after the folder check, and leaves it as it was",
+    async () => {
+      const container = await fs.mkdtemp(path.join(os.tmpdir(), "devcontainer-unmounted-"));
+      try {
+        const folder = path.join(container, "folder");
+        // A concurrent mkdir that lands after the command checked the path and before it moves.
+        await writeMvWrapper(binDir, [`mkdir -p '${folder}'`]);
+        const runtime = createRuntime({ currentWorkspacePath: binDir });
+        const failed = await writeFileString(runtime, folder, "text").then(
+          () => false,
+          () => true
+        );
+        expect({
+          failed,
+          container: await fs.readdir(container),
+          folder: await fs.readdir(folder),
         }).toEqual({ failed: true, container: ["folder"], folder: [] });
       } finally {
         await fs.rm(container, { recursive: true, force: true });

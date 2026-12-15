@@ -63,14 +63,16 @@ export const HELD_REPORT_TURN_NOTE =
  * can still do. The nudged turn keeps the turn's tools, so it can continue normally.
  *
  * The "Do not start" sentence exists because a transcript audit (2026-10-25) found nudged turns
- * that started a step their own previous message said waits on a review or a merge.
+ * that started a step their own previous message said waits on a review or a merge. An item that
+ * stays open on purpose records why in waitingOn rather than in a sentence: needsTodoTurnEndNudge
+ * skips a list whose open items all give a wait reason, so the next turn end stays quiet.
  *
  * The prompt is constant on purpose: the todo text is model-written (a prompt injection can put
  * instructions there), so it must not come back as a user row. The model already sees its own
  * todo_write calls in context.
  */
 const todoTurnEndNudge = (bashOnly: boolean) => `<notification>
-You ended your turn, but your TODO list still has pending or in-progress items. First finish the open items that are still in scope and that you can do now. Do not start an item that you said waits on something. Then update the list with ${toolMention("todo_write", bashOnly)} so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and say why in one sentence.
+You ended your turn, but your TODO list still has pending or in-progress items that do not say what they wait on. First finish the open items that are still in scope and that you can do now. Do not start an item that waits on something. Then update the list with ${toolMention("todo_write", bashOnly)} so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and set its waitingOn to what it waits on.
 </notification>`;
 export const TODO_TURN_END_NUDGE = todoTurnEndNudge(false);
 /** The TODO nudge of a bash-only turn, which runs todo_write as a `xum tool` command. */
@@ -81,6 +83,12 @@ export const BASH_ONLY_TODO_TURN_END_NUDGE = todoTurnEndNudge(true);
  * so the transcript keeps rendering those rows as the compact "current" nudge row.
  */
 const EARLIER_TODO_TURN_END_NUDGES: readonly string[] = [
+  // #7503 (flat) and #8554 (bash-only)
+  ...["todo_write", "`xum tool todo_write`"].map(
+    (todoWrite) => `<notification>
+You ended your turn, but your TODO list still has pending or in-progress items. First finish the open items that are still in scope and that you can do now. Do not start an item that you said waits on something. Then update the list with ${todoWrite} so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and say why in one sentence.
+</notification>`
+  ),
   // #7027
   `<notification>
 You ended your turn, but your TODO list still has pending or in-progress items. First finish the open items that are still in scope and that you can do now. Then update the list with todo_write so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and say why in one sentence.
