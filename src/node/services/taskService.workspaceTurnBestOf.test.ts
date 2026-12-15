@@ -1869,6 +1869,8 @@ describe("every way a group's results are taken", () => {
     archived: number | null;
   }
 
+  // An order takes 0.1 to 0.4 s. On a loaded host one has run past bun's 5 s default.
+  const GENERATED_ORDER_TIMEOUT_MS = 30_000;
   // Short enough to keep the generated orders fast. A slow host can move a "during" settle after
   // the wait ran out, which is another valid order: the rule holds for every order.
   const RUNS_OUT_MS = 100;
@@ -2071,33 +2073,37 @@ describe("every way a group's results are taken", () => {
     [...singleWaiterOrders, ...sampledTwoWaiterOrders].map(
       (order) => [describeOrder(order), order] as const
     )
-  )("%s", async (_name, order) => {
-    const { wakes, takes, candidates } = await play(order);
-    const groupWakes = wakes.filter((wake) => candidates.some((c) => wake.includes(c.handleId)));
-    expect(groupWakes.length).toBeLessThanOrEqual(1);
-    for (const candidate of candidates) {
-      const wakeIndexes = wakes.flatMap((wake, index) =>
-        wake.includes(candidate.handleId) ? [index] : []
-      );
-      const returnedBy = takes.filter((take) => take.taskIds.has(candidate.handleId));
-      // Reached: a wait returned its result, or the group's wake named it.
-      expect({
-        candidate: candidate.handleId,
-        reached: returnedBy.length > 0 || wakeIndexes.length > 0,
-      }).toEqual({
-        candidate: candidate.handleId,
-        reached: true,
-      });
-      // Once: no wake names it after a wait already returned it.
-      const repeated = returnedBy.some((take) =>
-        wakeIndexes.some((index) => index >= take.wakesBefore)
-      );
-      expect({ candidate: candidate.handleId, repeated }).toEqual({
-        candidate: candidate.handleId,
-        repeated: false,
-      });
-    }
-  });
+  )(
+    "%s",
+    async (_name, order) => {
+      const { wakes, takes, candidates } = await play(order);
+      const groupWakes = wakes.filter((wake) => candidates.some((c) => wake.includes(c.handleId)));
+      expect(groupWakes.length).toBeLessThanOrEqual(1);
+      for (const candidate of candidates) {
+        const wakeIndexes = wakes.flatMap((wake, index) =>
+          wake.includes(candidate.handleId) ? [index] : []
+        );
+        const returnedBy = takes.filter((take) => take.taskIds.has(candidate.handleId));
+        // Reached: a wait returned its result, or the group's wake named it.
+        expect({
+          candidate: candidate.handleId,
+          reached: returnedBy.length > 0 || wakeIndexes.length > 0,
+        }).toEqual({
+          candidate: candidate.handleId,
+          reached: true,
+        });
+        // Once: no wake names it after a wait already returned it.
+        const repeated = returnedBy.some((take) =>
+          wakeIndexes.some((index) => index >= take.wakesBefore)
+        );
+        expect({ candidate: candidate.handleId, repeated }).toEqual({
+          candidate: candidate.handleId,
+          repeated: false,
+        });
+      }
+    },
+    GENERATED_ORDER_TIMEOUT_MS
+  );
 
   test("the generated orders cover every waiter and every phase", () => {
     const orders = [...singleWaiterOrders, ...sampledTwoWaiterOrders];
