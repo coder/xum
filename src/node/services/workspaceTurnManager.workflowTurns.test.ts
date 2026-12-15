@@ -186,20 +186,6 @@ describe("workspace turns for workflow steps", () => {
     expect(refused.success ? "" : refused.error).toContain("not selectable");
   });
 
-  // Today's task(kind: "workspace"): only a workflow step's turn reads skip_init_hook (PR 7).
-  test("a plain workspace turn whose agent sets skip_init_hook has the init hook run", async () => {
-    const { projectPath, create, startTurn } = await setUp();
-    await writeOwnerAgent(projectPath, "quick", [
-      "subagent:",
-      "  runnable: true",
-      "  skip_init_hook: true",
-    ]);
-
-    expect((await startTurn({ agentId: "quick" })).success).toBe(true);
-    expect(create).toHaveBeenCalledTimes(1);
-    expect(skipInitHookOf(create)).toBe(false);
-  });
-
   test("a turn takes a caller-chosen handle ID once", async () => {
     const { config, parentId, events, startTurn } = await setUp();
 

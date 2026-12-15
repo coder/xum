@@ -2790,6 +2790,14 @@ function admitCreatedWorkspace(
   });
 }
 
+/** A created workspace's tags: each key non-empty, each value a string. */
+function assertWorkspaceTags(tags: Record<string, string> | undefined): void {
+  for (const [tagKey, tagValue] of Object.entries(tags ?? {})) {
+    assert(tagKey.trim().length > 0, "Workspace tag keys must be non-empty");
+    assert(typeof tagValue === "string", "Workspace tag values must be strings");
+  }
+}
+
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
 export class WorkspaceService
   extends EventEmitter
@@ -6377,12 +6385,7 @@ export class WorkspaceService
         (delegatedCreation.handleId.length > 0 && delegatedCreation.ownerWorkspaceId.length > 0),
       "createScratch: a delegated creation names its handle and owner"
     );
-    if (tags != null) {
-      for (const [tagKey, tagValue] of Object.entries(tags)) {
-        assert(tagKey.trim().length > 0, "Workspace tag keys must be non-empty");
-        assert(typeof tagValue === "string", "Workspace tag values must be strings");
-      }
-    }
+    assertWorkspaceTags(tags);
     const workspaceId = this.config.generateStableId();
     const workspaceName = `scratch-${workspaceId}`;
     const workspacePath = this.getScratchWorkdir(workspaceId);
@@ -6489,7 +6492,7 @@ export class WorkspaceService
     subProjectPath?: string,
     pendingAutoTitle?: boolean,
     tags?: Record<string, string>,
-    options: {
+    options?: {
       /**
        * Resolve only once the checkout's files exist. By default a local worktree is
        * announced first so its checkout progress streams to the creation card; callers that
@@ -6515,15 +6518,15 @@ export class WorkspaceService
        */
       nameGeneration?: WorkspaceNameGenerationRequest;
       /**
-       * Skip the project's .xum/init hook (provisioning still runs), as a sub-agent whose agent
-       * sets subagent.skip_init_hook does. Internal only; never from the API.
+       * Run no .xum/init hook: the delegated turn's agent asks for none (subagent.skip_init_hook),
+       * as a sub-agent's does. Provisioning still runs. Internal only; never from the API.
        */
       skipInitHook?: boolean;
-    } = {}
+    }
   ): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }>> {
-    const defaultConsent = options.defaultUnrelatedConsent ?? "after-setup";
-    const delegatedCreation = options.delegatedCreation;
-    const nameGeneration = options.nameGeneration;
+    const defaultConsent = options?.defaultUnrelatedConsent ?? "after-setup";
+    const delegatedCreation = options?.delegatedCreation;
+    const nameGeneration = options?.nameGeneration;
     assert(
       delegatedCreation == null ||
         (delegatedCreation.handleId.length > 0 && delegatedCreation.ownerWorkspaceId.length > 0),
@@ -6531,15 +6534,10 @@ export class WorkspaceService
     );
     // A deferred checkout grants from materializeDeferredCheckout, which would bypass the caller.
     assert(
-      defaultConsent !== "caller-finalizes" || options.awaitMaterialization === true,
+      defaultConsent !== "caller-finalizes" || options?.awaitMaterialization === true,
       'create: defaultUnrelatedConsent "caller-finalizes" requires awaitMaterialization'
     );
-    if (tags != null) {
-      for (const [tagKey, tagValue] of Object.entries(tags)) {
-        assert(tagKey.trim().length > 0, "Workspace tag keys must be non-empty");
-        assert(typeof tagValue === "string", "Workspace tag values must be strings");
-      }
-    }
+    assertWorkspaceTags(tags);
     const configSnapshot = this.config.loadConfigOrDefault();
     const requestedProjectPath = stripTrailingSlashes(projectPath);
     const requestedProjectConfig = configSnapshot.projects.get(requestedProjectPath);
@@ -6753,7 +6751,7 @@ export class WorkspaceService
           env: createEnv,
           trusted: projectConfig.trusted ?? false,
           deferMaterialization:
-            options.awaitMaterialization !== true && runtime.materializeWorkspace !== undefined,
+            options?.awaitMaterialization !== true && runtime.materializeWorkspace !== undefined,
         });
         createdBranch = createResult.createdBranch === true;
 
@@ -7030,7 +7028,7 @@ export class WorkspaceService
           initLogger,
           env: createEnv,
           abortSignal: initAbortController.signal,
-          skipInitHook: options.skipInitHook,
+          skipInitHook: options?.skipInitHook,
           // SSH+None: the host directory is not the local project, so it needs its own trust too.
           trusted: isInitHookTrusted(
             this.config,
