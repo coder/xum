@@ -2,6 +2,7 @@ import { tool } from "ai";
 import { nodeClock } from "@/node/utils/hostClock";
 
 import { getErrorMessage } from "@/common/utils/errors";
+import { capWorkflowResultForModel } from "@/common/utils/workflowRunMessages";
 import type {
   ToolConfiguration,
   ToolFactory,
@@ -233,7 +234,7 @@ export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration)
           {
             status: "completed",
             runId,
-            result: getLatestWorkflowResult(run),
+            result: capWorkflowResultForModel(runId, getLatestWorkflowResult(run)),
             mode,
             note: "Workflow run had already completed; returning its existing result without re-running.",
             run,
@@ -311,7 +312,7 @@ export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration)
         {
           status: dispatched.status,
           runId: dispatched.runId,
-          result: dispatched.result,
+          result: capWorkflowResultForModel(dispatched.runId, dispatched.result),
           mode,
           ...(refreshedRun != null && !refreshedRunIsStale ? { run: refreshedRun } : {}),
         },

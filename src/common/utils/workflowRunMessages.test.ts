@@ -71,7 +71,7 @@ describe("workflowRunMessages", () => {
     );
   });
 
-  test("an oversized structuredOutput or result is replaced by its size and fetch call", () => {
+  test("an oversized structuredOutput or result is replaced by its size", () => {
     const big = { rows: "x".repeat(TOOL_TEXT_PAGE_MAX_CHARS) };
     const message = resultMessage({ reportMarkdown: "done", structuredOutput: big, extra: big });
     const payload = parsePayload(message);
@@ -84,9 +84,13 @@ describe("workflowRunMessages", () => {
       omitted: true,
       chars: JSON.stringify({ extra: big }).length,
     });
+    // task_await and workflow_resume cap a structured value at the same size, so no note sends
+    // the model to a call that would return it whole.
     const notes = [payload.structuredOutput, payload.result] as Array<{ note: string }>;
-    expect(notes[0].note).toContain(`task_await(task_ids: ["${run.id}"], timeout_secs: 0)`);
-    expect(notes[1].note).toContain(`workflow_resume(run_id: "${run.id}")`);
+    for (const { note } of notes) {
+      expect(note).not.toContain("task_await");
+      expect(note).not.toContain("workflow_resume");
+    }
     expect(textContainsWorkflowResultPayload(message, run.id)).toBe(true);
   });
 
