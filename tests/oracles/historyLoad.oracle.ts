@@ -50,11 +50,12 @@
  * and sets m's sequence, and every later read, on the same service and after a restart, returns the
  * earlier rows then m with the workspace id, never merged with torn bytes before it ("append
  * round-trips"). Each new sequence is a safe integer above every safe sequence held, no two equal,
- * also after this build's removals and a restart, and an append without a sequence after a removal
+ * also after this build's removals and a restart, and an append after a removal that is not refused
  * returns Ok; an explicit sequence below the next one, or unsafe, and an append whose next sequence
  * would pass Number.MAX_SAFE_INTEGER are refused with the files unchanged and an Err that names the
  * refused sequence as a whole number, so "1e+300" names no 1, 3 or 0 ("sequences are fresh"). No
- * read and no append of a valid message throws or returns Err, but for that refusal ("no brick").
+ * read, no append of a valid message and no removal throws or returns Err, but for that refusal and
+ * a removal's Err that names a row it did not find ("no brick").
  * After a service's first getHistoryFromLatestBoundary and after every accepted boundary append,
  * chat.jsonl holds no row before its latest durable boundary, and the archive gains every sealed
  * row it did not already hold, exactly once; it already holds a byte-for-byte copy of one of its
@@ -63,7 +64,8 @@
  * can hold it ("rotation"). An accepted append that is no boundary adds exactly one line to
  * chat.jsonl, after a newline that ends a torn last line ("one line"). A live service never issues
  * a sequence it issued before, even after an older build removed its newest rows without raising
- * the floor ("live counter"). No call acquires a lock its caller holds ("no lock re-entry"), and
+ * the floor, and no service issues one that a service accepted before it ran this build's removal
+ * ("live counter"). No call acquires a lock its caller holds ("no lock re-entry"), and
  * every read and append closes every file handle it opens ("handles close"). A row reads back as
  * written, but for the documented normalizations: `cmuxMetadata` becomes `muxMetadata`,
  * `idleCompacted` becomes `compacted: "idle"`, and a tool payload nested deeper than the bound
@@ -84,7 +86,7 @@
  * newest sequence in other bytes, and an archive whose last line has no newline; the sequences
  * law adds this build's removals (deleteMessages and truncateAfterMessage of chat.jsonl's newest
  * row, truncateHistory at 1.0); the live-counter law adds an older build that removes chat.jsonl's
- * newest row.
+ * newest row and this build's deleteMessages.
  * Constructed histories put the rotated BOM boundary, every non-message JSON value, sequences at
  * 2^53 - 2, 2^53 and 1e300 in a row, the floor file and the input, a floor that leaves just the
  * room the appends need, one at Number.MAX_SAFE_INTEGER and one of exactly 2^53, each removal of
@@ -172,6 +174,10 @@ const DECISION_WHOLE_NUMBER =
   'Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (#8690 follow-up): a refusal names each sequence it owes as a whole number of its text, never as digits inside another number, so "next sequence is 1e+300" names no 1, 3 or 0.';
 const DECISION_PLAIN_AFTER_REMOVAL =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (#8690 follow-up): a plain append (one that provides no sequence) after one of this build's removals must succeed with a fresh safe sequence.";
+const DECISION_P1 =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (P1): this build's removals never brick: no removal throws or returns Err but for a row it did not find, every read right after one returns Ok, and every append after one that the sequences law does not refuse returns Ok.";
+const DECISION_Q3 =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (Q3): once this build's removal runs on a service, no service accepts an append, after a restart too, at a sequence that service accepted before the removal.";
 const DECISION_SEAL_AT_MAX =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-11 (#8543 follow-up D1 A): rotation leaves both files unchanged when the rows before the latest boundary hold Number.MAX_SAFE_INTEGER ahead of a lower safe sequence, since no floor can hold it.";
 
@@ -2323,6 +2329,7 @@ function explicitSequence(op: AppendOp, held: number): number | undefined {
 interface Drive {
   /** The reads at load and after each op; none, no read at all. */
   reads: readonly Read[];
+  afterRemovalsOnly?: boolean;
   /** Each file's line tokens at load and after each op (`<label>: files`). */
   files?: boolean;
   /** At the end, the calls that re-entered a lock or left a handle open. */
@@ -2336,8 +2343,8 @@ async function driveOps(
   drive: Drive
 ): Promise<void> {
   const root = await openRoot(plan);
-  const after = async (service: HistoryService, label: string) => {
-    if (drive.reads.length > 0)
+  const after = async (service: HistoryService, label: string, removal = false) => {
+    if (drive.reads.length > 0 && (!drive.afterRemovalsOnly || removal))
       await observeReads(root, service, label, plan, observe, drive.reads);
     if (drive.files) {
       const files = await readFiles(root);
@@ -2403,7 +2410,7 @@ async function driveOps(
         if ("ok" in outcome && Number.isSafeInteger(assigned))
           held = Math.max(held, assigned as number);
       }
-      await after(service, `op ${index}`);
+      await after(service, `op ${index}`, op.kind === "removal");
     }
   } finally {
     if (drive.audits) {
@@ -2518,6 +2525,11 @@ const plainAfterRemoval = (plan: OpsPlan, index: number): boolean => {
     plan.ops.slice(0, index).some((earlier) => earlier.kind === "removal")
   );
 };
+
+/** Op `index` is an append after one of this build's removals (DECISION_P1). */
+const afterRemoval = (plan: OpsPlan, index: number): boolean =>
+  plan.ops[index].kind === "append" &&
+  plan.ops.slice(0, index).some((earlier) => earlier.kind === "removal");
 
 /** An append on one backend between two on the other, whose counter is then stale. */
 function staleCounter(plan: OpsPlan): boolean {
@@ -3081,10 +3093,10 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every file of the grammar and every sequence of appends, restarts and this build's removals (deleteMessages and truncateAfterMessage of chat.jsonl's newest row, truncateHistory at 1.0), each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1, where a next of exactly 2^53 holds Number.MAX_SAFE_INTEGER) held and every earlier append took, so no two are equal, and an append with none after one of those removals returns Ok with such a sequence; an explicit sequence below the next one (at most the newest held), one that is no safe non-negative integer, and any append once Number.MAX_SAFE_INTEGER is held are refused with chat.jsonl and the archive unchanged and an Err that names the refused sequence (and, for one below the next, the next) as a whole number of its text, so \"next sequence is 1e+300\" names no 1, 3 or 0.",
-    authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE} ${DECISION_EXHAUSTED} ${DECISION_FLOOR_AT_MAX} ${DECISION_WHOLE_NUMBER} ${DECISION_PLAIN_AFTER_REMOVAL}`,
+      'For every file of the grammar and every sequence of appends, restarts and this build\'s removals (deleteMessages and truncateAfterMessage of chat.jsonl\'s newest row, truncateHistory at 1.0), each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1, where a next of exactly 2^53 holds Number.MAX_SAFE_INTEGER) held and every earlier append took, so no two are equal, and after one of those removals an append with none returns Ok with such a sequence and an explicit one that is not refused returns Ok; no removal throws or returns Err, but for an Err that names a row it did not find, and every read right after a removal returns Ok ("no brick"); an explicit sequence below the next one (at most the newest held), one that is no safe non-negative integer, and any append once Number.MAX_SAFE_INTEGER is held are refused with chat.jsonl and the archive unchanged and an Err that names the refused sequence (and, for one below the next, the next) as a whole number of its text, so "next sequence is 1e+300" names no 1, 3 or 0.',
+    authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE} ${DECISION_EXHAUSTED} ${DECISION_FLOOR_AT_MAX} ${DECISION_WHOLE_NUMBER} ${DECISION_PLAIN_AFTER_REMOVAL} ${DECISION_P1} ${AGENTS}`,
     limits:
-      "Safe sequences in the archive a history starts with increase in file order and stay below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the sequences it seals in the floor file). No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc; the live-counter law judges that case). Of the appends that are owed no refusal, this law judges a refusal only of a plain append after a removal; the round-trip and no-brick laws judge the others over histories without removals. Of the owned removals, no history calls deleteMessage, truncateAfterMessage of an archived row or truncateHistory below 1.0, so their own branches go unjudged.",
+      "Safe sequences in the archive a history starts with increase in file order and stay below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the sequences it seals in the floor file). No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc; the live-counter law judges that case). Of the appends that are owed no refusal, this law judges a refusal only after a removal; the round-trip and no-brick laws judge the others over histories without removals. The reads run only right after a removal, so a read that fails only after a later append goes unjudged. Of the owned removals, no history calls deleteMessage, truncateAfterMessage of an archived row or truncateHistory below 1.0, so their own branches go unjudged.",
   },
   histories: {
     arbitrary: freshOpsHistory,
@@ -3109,6 +3121,19 @@ oracleProperty({
           ],
           base: 0,
           floor: floorNamed("absent"),
+        }),
+      },
+      {
+        name: "deleteMessages, then an append at the next sequence",
+        enters: ["plain append after a removal"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("deleteMessages"), op("append", 0, "next"), op("append")),
+          archive: [],
+          noChat: false,
+          chat: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT })],
+          tornEnd: false,
+          floor: floorNamed("absent"),
+          base: 0,
         }),
       },
       ...(["deleteMessages", "truncateAfterMessage"] as const).map((method) => ({
@@ -3288,10 +3313,32 @@ oracleProperty({
   resolve: resolveOps,
   reached: opsReached,
   model: opsModel,
-  driver: (plan, observe) => driveOps(plan, observe, { reads: [] }),
+  driver: (plan, observe) => driveOps(plan, observe, { reads: READS, afterRemovalsOnly: true }),
   check: (plan, observations, model) => {
     const states = appendStates(plan, observations);
     for (const [index, op] of plan.ops.entries()) {
+      if (op.kind === "removal") {
+        const checkpoint = `op ${index}: ${op.method}`;
+        const outcome = observed(observations, checkpoint) as Outcome<null> | undefined;
+        if (!outcome) return violation(checkpoint, "the driver recorded no removal", "no brick");
+        if ("threw" in outcome)
+          return violation(checkpoint, `the removal threw ${outcome.threw}`, "no brick");
+        if ("hung" in outcome) return violation(checkpoint, outcome.hung, "no brick");
+        if ("err" in outcome && !/not found/i.test(outcome.err))
+          return violation(checkpoint, `the removal returned Err ${outcome.err}`, "no brick");
+        for (const read of READS) {
+          const at = `op ${index}: ${read}`;
+          const got = observed(observations, at) as Outcome<unknown> | undefined;
+          if (!got) return violation(at, "the driver recorded no read", "no brick");
+          if (!("ok" in got))
+            return violation(
+              at,
+              `the read after the removal failed: ${JSON.stringify(got)}`,
+              "no brick"
+            );
+        }
+        continue;
+      }
       if (op.kind !== "append") continue;
       const checkpoint = `op ${index}: append`;
       const record = recordAt(observations, index);
@@ -3310,7 +3357,7 @@ oracleProperty({
       }
       if ("err" in record.outcome || typeof record.assigned !== "number") {
         // Any other append the round trip owes but production refused judges no sequence here.
-        if (!plainAfterRemoval(plan, index)) continue;
+        if (!afterRemoval(plan, index)) continue;
         return violation(
           checkpoint,
           "err" in record.outcome
@@ -3331,6 +3378,51 @@ oracleProperty({
     return pass;
   },
   calibrations: [
+    {
+      name: "a removal returns Err",
+      law: "no brick",
+      history: {
+        constructed: "deleteMessages keeps a row at 1e300, then a stale and a new append",
+      },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "op 0: deleteMessages"
+            ? { ...observation, value: { err: "Failed to delete messages: EIO: i/o error" } }
+            : observation
+        ),
+    },
+    {
+      name: "a read after a removal returns Err",
+      law: "no brick",
+      history: {
+        constructed: "deleteMessages keeps a row at 1e300, then a stale and a new append",
+      },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "op 0: provider"
+            ? { ...observation, value: { err: "Failed to read history: EIO: i/o error" } }
+            : observation
+        ),
+    },
+    {
+      name: "an append at the next sequence after a removal returns Err",
+      law: "sequences are fresh",
+      history: { constructed: "deleteMessages, then an append at the next sequence" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "op 1: append"
+            ? {
+                ...observation,
+                value: {
+                  ...(observation.value as AppendRecord),
+                  outcome: { err: "Failed to append history: EIO: i/o error" },
+                  filesChanged: false,
+                  chatAdded: [],
+                },
+              }
+            : observation
+        ),
+    },
     {
       name: "two appends take one sequence",
       law: "sequences are fresh",
@@ -4171,10 +4263,12 @@ oracleProperty({
 // "live counter"
 // ---------------------------------------------------------------------------------------------
 
-const MAX_LIVE_OPS = 4;
+const MAX_LIVE_OPS = 5;
 const liveOpsHistory: fc.Arbitrary<OpsHistory> = fc.record({
   ...fileFields,
-  ops: fc.array(fc.record({ kind: fc.nat({ max: REMOVE_NEWEST }), ...opFields }), {
+  // Kinds through FIRST_REMOVAL: appends, restarts, a second backend, an older build's removal
+  // and this build's deleteMessages.
+  ops: fc.array(fc.record({ kind: fc.nat({ max: FIRST_REMOVAL }), ...opFields }), {
     minLength: 1,
     maxLength: MAX_LIVE_OPS,
   }),
@@ -4191,10 +4285,10 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every file of the grammar and every sequence of appends, restarts, a second backend's appends and an older build's removal of chat.jsonl's newest row (the floor left as it was), no live HistoryService accepts an append at a sequence it accepted before.",
-    authority: `${DECISION_LAWS} historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace"; an older build may remove rows without raising the floor) and of refreshSequenceCounterUnderWriteLock ("Advance-only").`,
+      "For every file of the grammar and every sequence of appends, restarts, a second backend's appends, an older build's removal of chat.jsonl's newest row (the floor left as it was) and this build's deleteMessages of chat.jsonl's newest row, no live HistoryService accepts an append at a sequence it accepted before, and once this build's removal runs on a service, no service accepts an append, after a restart too, at a sequence that service accepted before the removal.",
+    authority: `${DECISION_LAWS} historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace"; an older build may remove rows without raising the floor) and of refreshSequenceCounterUnderWriteLock ("Advance-only"). ${DECISION_Q3}`,
     limits:
-      "Per service: after a restart, or on another backend, a sequence an older build removed may be issued again (the sequences law's limit). No lock contention and no file system failure.",
+      "Per service: after a restart, or on another backend, a sequence an older build removed may be issued again (the sequences law's limit), unless the service that accepted it later ran this build's removal. No lock contention and no file system failure.",
   },
   histories: {
     arbitrary: liveOpsHistory,
@@ -4204,6 +4298,26 @@ oracleProperty({
     states: LIVE_STATES,
     measured: OPS_MEASURED.filter((state) => !LIVE_STATES.includes(state)),
     constructed: [
+      {
+        name: "an append takes N, an older build removes N's row, deleteMessages removes the newest row left, a restart, an append",
+        enters: ["append after an older build removed the newest row"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(
+            generated,
+            op("append"),
+            op("remove newest"),
+            op("deleteMessages"),
+            op("restart"),
+            op("append")
+          ),
+          archive: [],
+          noChat: false,
+          chat: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT })],
+          tornEnd: false,
+          floor: floorNamed("absent"),
+          base: 0,
+        }),
+      },
       {
         name: "an older build removes the newest row between two appends",
         enters: ["append after an older build removed the newest row"],
@@ -4244,7 +4358,13 @@ oracleProperty({
   driver: (plan, observe) => driveOps(plan, observe, { reads: [] }),
   check: (plan, observations) => {
     const issued = new Map<string, Map<number, number>>();
+    const reserved = new Map<number, number>();
+    let restarts = 0;
     for (const [index, op] of plan.ops.entries()) {
+      if (op.kind === "restart") restarts++;
+      if (op.kind === "removal")
+        for (const [sequence] of issued.get(`service ${restarts}`) ?? new Map<number, number>())
+          if (!reserved.has(sequence)) reserved.set(sequence, index);
       if (op.kind !== "append") continue;
       const checkpoint = `op ${index}: append`;
       const record = recordAt(observations, index);
@@ -4253,6 +4373,13 @@ oracleProperty({
         return violation(checkpoint, `the append threw ${record.outcome.threw}`, "no brick");
       if ("hung" in record.outcome) return violation(checkpoint, record.outcome.hung, "no brick");
       if (!("ok" in record.outcome) || typeof record.assigned !== "number") continue;
+      const removedAt = reserved.get(record.assigned);
+      if (removedAt !== undefined)
+        return violation(
+          checkpoint,
+          `${record.service} accepted sequence ${record.assigned}, which the removal at op ${removedAt} reserved`,
+          "live counter"
+        );
       const mine = issued.get(record.service) ?? new Map<number, number>();
       const earlier = mine.get(record.assigned);
       if (earlier !== undefined)
@@ -4267,6 +4394,25 @@ oracleProperty({
     return pass;
   },
   calibrations: [
+    {
+      name: "a restart reissues the sequence this build's removal reserved",
+      law: "live counter",
+      history: {
+        constructed:
+          "an append takes N, an older build removes N's row, deleteMessages removes the newest row left, a restart, an append",
+      },
+      corrupt: (trace) => {
+        const first = observed(trace, "op 0: append") as AppendRecord;
+        return trace.map((observation) =>
+          observation.checkpoint === "op 4: append"
+            ? {
+                ...observation,
+                value: { ...(observation.value as AppendRecord), assigned: first.assigned },
+              }
+            : observation
+        );
+      },
+    },
     {
       name: "the live service takes the removed sequence again",
       law: "live counter",
