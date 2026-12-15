@@ -510,6 +510,7 @@ verify-docker-runtime-artifacts: build-docker-runtime ## Verify required Docker 
 	@test -f dist/runtime/mcpIconDecode.js
 	@test -f dist/runtime/analyticsWorker.js
 	@test -f dist/runtime/historyIndexWorker.js
+	@test -f dist/runtime/emscripten-module.wasm
 	@test -f dist/workers/staticRowTree.worker.js
 	@test -f dist/static/splash.html
 
