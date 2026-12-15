@@ -458,17 +458,21 @@ describe("a best-of 3 of workspace turns", () => {
 });
 
 describe("a best-of group over the parallel limit", () => {
-  // maxParallelAgentTasks 3 with one running sub-agent leaves 2 slots for 3 candidates: the
-  // third create waits, persisting nothing, and runs once a candidate's settlement frees a slot.
+  // maxParallelAgentTasks 3 with another workspace's running sub-agent leaves 2 slots for 3
+  // candidates: the third create waits, persisting nothing, and runs once a candidate's
+  // settlement frees a slot. (A running sub-agent of the creator itself would hold its wakes.)
   test.each([{ background: true }, { background: false }])(
     "starts the candidates that fit, the rest as slots free, and reports once (background: $background)",
     async ({ background }) => {
       const s = await setUp();
       await s.config.editConfig((cfg) => {
         cfg.taskSettings = testTaskSettings(3);
-        cfg.projects
-          .get(s.projectPath)
-          ?.workspaces.push(subAgent(s.projectPath, "busy-sub-agent", s.creator));
+        cfg.projects.get(s.projectPath)?.workspaces.push(
+          projectWorkspace(s.projectPath, "other-root", "other-root", {
+            runtimeConfig: { type: "local" },
+          }),
+          subAgent(s.projectPath, "busy-sub-agent", "other-root")
+        );
         return cfg;
       });
       // Only a settlement may wake the waiting create here, never the periodic recheck.
@@ -481,7 +485,8 @@ describe("a best-of group over the parallel limit", () => {
 
       await s.finish(first, "answer 0");
       const all = await createdCandidates(s, 3, call);
-      const third = all.find((record) => ![first, second].includes(record));
+      const fitted = [first.handleId, second.handleId];
+      const third = all.find((record) => !fitted.includes(record.handleId));
       if (third == null) throw new Error("the third candidate was not created");
       expect(s.wakes()).toEqual([]);
       if (background) {
