@@ -1201,13 +1201,15 @@ oracleProperty({
  * The Config-backed property reads and writes config.json, and a test that held I/O open is no
  * test the work bound judges. The sidebar's shortcuts (its placement and depth memos, the cycle
  * walk) change no result, only work, so this property reads the sidebar alone, on metadata built
- * in memory in the form Config lists it: a load names a legacy or malformed row's creator, so
- * those kinds stay with the Config-backed property.
+ * in memory in the form a server lists it. A legacy sub-agent names only its parent, as a server
+ * from before #8687 lists every sub-agent (the VS Code dock reads this tree from any server
+ * version). A malformed creator never reaches metadata, since a load drops it.
  */
 const LISTED_KINDS = [
   "user",
   "created",
   "sub-agent",
+  "legacy sub-agent",
   "apart",
 ] as const satisfies readonly RowKind[];
 const listedHistoryArb: fc.Arbitrary<History> = fc.record({
@@ -1224,7 +1226,6 @@ const listedHistoryArb: fc.Arbitrary<History> = fc.record({
   removals: fc.constant([]),
 });
 const LOAD_ONLY_STATES: readonly string[] = [
-  STATES.legacy,
   STATES.malformed,
   STATES.idleCreator,
   STATES.idleCreated,
@@ -1263,7 +1264,7 @@ oracleProperty({
     statement: ONE_TREE_STATEMENT,
     authority: `${DECISION}. ${TREE_RULES}.`,
     limits:
-      "The sidebar alone, on metadata built in memory in the form Config lists it, so its shortcuts are judged by the work bound: no legacy or malformed rows (a load names their creators), one project key, no repeated id and no side chat. Sibling order in the sidebar is not judged.",
+      "The sidebar alone, on metadata built in memory in the form a server lists it, so its shortcuts are judged by the work bound: legacy sub-agents as a server from before #8687 lists them, no malformed creator (a load drops it), one project key, no repeated id and no side chat. Sibling order in the sidebar is not judged.",
   },
   // Every shortcut in the sidebar keeps its saving: a change that only adds work is rejected.
   work: { ratio: 1 },
