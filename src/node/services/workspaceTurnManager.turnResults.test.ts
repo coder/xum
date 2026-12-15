@@ -889,6 +889,102 @@ describe("a workspace turn's patch, end to end", () => {
     );
   }
 
+  /** A real exec turn on a new target of its own that committed one file, and its handle's file. */
+  async function finishedTurnWithFile(s: Awaited<ReturnType<typeof setUpTurnStack>>) {
+    await initOwnerCheckout(s);
+    const checkoutOf = giveNewTargetsOwnCheckouts(s, rootDir);
+    const { taskId } = await s.runTask({
+      agentId: "exec",
+      workspace: { mode: "new" },
+      run_in_background: true,
+    });
+    const target = await turnTarget(s, taskId);
+    await commitFile(checkoutOf(target), "turn.txt");
+    await s.finish(taskId);
+    const handles = path.join(s.config.sessionsDir, s.owner, "task-handles");
+    return { taskId, target, handles, handleFile: path.join(handles, `${taskId}.json`) };
+  }
+
+  /** The owner's checkout holds only its base commit, with nothing applied. */
+  function expectOwnerCheckoutUnchanged(s: Awaited<ReturnType<typeof setUpTurnStack>>) {
+    expect(gitIn(s.projectPath, "log", "--format=%s")).toBe("base");
+    expect(gitIn(s.projectPath, "status", "--porcelain")).toBe("");
+  }
+
+  // An apply never reads a handle on main, so a handle it cannot read refuses there as a handle
+  // with no patch does. It must refuse the same here, never throw the read's error.
+  for (const [unreadable, breakHandle] of [
+    [
+      "a directory in its handle file's place",
+      async (handleFile: string) => {
+        await fsPromises.rm(handleFile);
+        await fsPromises.mkdir(handleFile);
+      },
+    ],
+    ["a handle file it may not read", (handleFile: string) => fsPromises.chmod(handleFile, 0o000)],
+  ] as const) {
+    // Root reads a mode-000 file, so there the file is no unreadable handle.
+    const testUnlessRoot =
+      unreadable === "a handle file it may not read" && isRoot ? test.skip : test;
+    testUnlessRoot(
+      `task_apply_git_patch refuses a turn with ${unreadable}, as main does`,
+      async () => {
+        const s = await setUpTurnStack(rootDir, () => []);
+        const { taskId, handleFile } = await finishedTurnWithFile(s);
+        await breakHandle(handleFile);
+
+        for (const dryRun of [true, false]) {
+          expect(await s.applyPatch(taskId, { dryRun })).toMatchObject({
+            success: false,
+            error: "No git patch artifact found for this taskId.",
+          });
+        }
+        expectOwnerCheckoutUnchanged(s);
+      }
+    );
+  }
+
+  (isRoot ? test.skip : test)(
+    "task_apply_git_patch refuses a turn whose owner's handle directory it may not enter",
+    async () => {
+      const s = await setUpTurnStack(rootDir, () => []);
+      const { taskId, handles } = await finishedTurnWithFile(s);
+      await fsPromises.chmod(handles, 0o000);
+      try {
+        expect(await s.applyPatch(taskId)).toMatchObject({
+          success: false,
+          error: "No git patch artifact found for this taskId.",
+        });
+      } finally {
+        await fsPromises.chmod(handles, 0o700);
+      }
+      expectOwnerCheckoutUnchanged(s);
+    }
+  );
+
+  // A directory it may enter but not list: the turn's own record reads, but the count of the
+  // owner's turns cannot, so the turn fails closed to the note and applies nothing.
+  (isRoot ? test.skip : test)(
+    "a turn whose owner's handle directory it may not list hands back the note and applies nothing",
+    async () => {
+      const s = await setUpTurnStack(rootDir, () => []);
+      const { taskId, target, handles } = await finishedTurnWithFile(s);
+      await fsPromises.chmod(handles, 0o300);
+      try {
+        const refused = await s.applyPatch(taskId);
+        expect(refused.success).toBe(false);
+        expect(refused.note).toContain(`task_id "${target}"`);
+        const result = await s.taskAwait(taskId);
+        expect(result?.status).toBe("completed");
+        expect(handedBackPatch(result)).toBeUndefined();
+        expect(result?.note).toContain(`task_id "${target}"`);
+      } finally {
+        await fsPromises.chmod(handles, 0o700);
+      }
+      expectOwnerCheckoutUnchanged(s);
+    }
+  );
+
   test("task_apply_git_patch with a target's workspace ID applies the commits of every turn on it", async () => {
     const s = await setUpTurnStack(rootDir, () => []);
     await initOwnerCheckout(s);

@@ -4164,8 +4164,9 @@ export class WorkspaceTurnManager {
    * turn's alone. It counts the owner's records: the owner rule admits a turn on a parentless
    * target only when the owner's record of its creating turn exists, so another owner's turn never
    * runs there, and no record is ever pruned while its owner lives. A record file the store cannot
-   * read may be another turn there, so one fails the check closed. A target with a parent (a
-   * sub-agent a turn continued) has had its own runs.
+   * read, or a listing of the owner's records that fails, may hide another turn there, so either
+   * fails the check closed. A target with a parent (a sub-agent a turn continued) has had its own
+   * runs.
    */
   async workspaceTurnTargetHadOneTurn(
     workspaceId: string,
@@ -4173,7 +4174,16 @@ export class WorkspaceTurnManager {
   ): Promise<boolean> {
     const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
     if (target?.parentWorkspaceId != null) return false;
-    const turns = await this.taskHandleStore.scanWorkspaceTurns(ownerWorkspaceId);
+    const turns = await this.taskHandleStore
+      .scanWorkspaceTurns(ownerWorkspaceId)
+      .catch((error: unknown) => {
+        log.warn("Counting a turn target's turns failed; it hands back no patch", {
+          ownerWorkspaceId,
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+        return { records: [], complete: false };
+      });
     return (
       turns.complete &&
       turns.records.filter((turn) => turn.workspaceId === workspaceId).length === 1
@@ -4240,14 +4250,24 @@ export class WorkspaceTurnManager {
    * under its target workspace, so the handle ID a turn's result shows applies as given, but only
    * when that patch is the turn's alone (workspaceTurnTargetHadOneTurn), as task_await hands it
    * back; else the handle names its target, whose ID applies the patch. Any other ID (and a handle
-   * this owner does not own) names itself.
+   * this owner does not own) names itself. So does a handle whose record cannot be read: as on
+   * main, where an apply never reads it, no patch is kept under that ID, so the apply refuses.
    */
   async resolveWorkspaceTurnPatchKey(
     ownerWorkspaceId: string,
     taskId: string
   ): Promise<{ patchKey: string } | { sharedTargetWorkspaceId: string }> {
     if (!isWorkspaceTurnTaskId(taskId)) return { patchKey: taskId };
-    const record = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, taskId);
+    const record = await this.taskHandleStore
+      .getWorkspaceTurn(ownerWorkspaceId, taskId)
+      .catch((error: unknown) => {
+        log.warn("Reading a workspace turn handle to apply its patch failed", {
+          ownerWorkspaceId,
+          taskId,
+          error: getErrorMessage(error),
+        });
+        return null;
+      });
     if (record == null) return { patchKey: taskId };
     return (await this.workspaceTurnTargetHadOneTurn(record.workspaceId, ownerWorkspaceId))
       ? { patchKey: record.workspaceId }
