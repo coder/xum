@@ -57,6 +57,7 @@ import { isWorkspaceProjectTrustedIn } from "@/node/utils/projectTrust";
 import {
   createRuntimeContextForWorkspace,
   createRuntimeForWorkspace,
+  type WorkspaceMetadataForRuntime,
 } from "@/node/runtime/runtimeHelpers";
 import {
   formatRuntimeUnreachableError,
@@ -1246,6 +1247,26 @@ function remoteBoxDeletionRefusal(
     return 'Coder workspace archive behavior is set to "Delete", which would permanently delete the dedicated remote Coder workspace without user confirmation (unarchive cannot recreate it). Ask the user to archive this workspace manually or change the Coder archive behavior to "Keep" or "Stop".';
   }
   return undefined;
+}
+
+/**
+ * The runtime and checkout a turn target's base is read through: its config row's, on the runtime
+ * create() returned when the turn made it (a later edit of the row does not redirect the read).
+ */
+function baseReadTarget(
+  row: NonNullable<ReturnType<typeof findWorkspaceEntry>>,
+  createdRuntimeConfig: RuntimeConfig | undefined
+): (WorkspaceMetadataForRuntime & { namedWorkspacePath: string }) | undefined {
+  const name = coerceNonEmptyString(row.workspace.name);
+  const namedWorkspacePath = coerceNonEmptyString(row.workspace.path);
+  if (name == null || namedWorkspacePath == null) return undefined;
+  return {
+    id: row.workspace.id,
+    runtimeConfig: createdRuntimeConfig ?? row.workspace.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG,
+    projectPath: row.projectPath,
+    name,
+    namedWorkspacePath,
+  };
 }
 
 /**
@@ -2720,7 +2741,7 @@ export class WorkspaceTurnManager {
       createdWorkspace = true;
       createdTargetBranch = createResult.data.createdBranch === true;
       if (args.workspace?.disposable !== true) this.creationConsentFinalizers.add(handleId);
-      await this.recordTargetBase(targetWorkspaceId);
+      await this.recordTargetBase(targetWorkspaceId, createResult.data.metadata);
       if (requestedAgentId != null && ownerContext != null) {
         // Post-create stage: re-validate against the TARGET checkout — project-local agent
         // definitions can diverge across branches/worktrees, so owner-path resolution is not
@@ -6440,9 +6461,12 @@ export class WorkspaceTurnManager {
    * read that fails records nothing, and a target with no base makes no patch. One on its owner's
    * checkout has no patch, and a scratch chat no HEAD.
    */
-  private async recordTargetBase(targetWorkspaceId: string): Promise<void> {
+  private async recordTargetBase(
+    targetWorkspaceId: string,
+    created?: FrontendWorkspaceMetadata
+  ): Promise<void> {
     if (!this.targetLacksBase(targetWorkspaceId)) return;
-    const readBase = () => this.readTargetBase(targetWorkspaceId);
+    const readBase = () => this.readTargetBase(targetWorkspaceId, created);
     if (!this.initStateManager.runWhenCheckoutReady(targetWorkspaceId, readBase)) await readBase();
   }
 
@@ -6457,20 +6481,17 @@ export class WorkspaceTurnManager {
     );
   }
 
-  private async readTargetBase(targetWorkspaceId: string): Promise<void> {
-    const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), targetWorkspaceId);
-    if (entry == null) return;
-    const workspacePath = coerceNonEmptyString(entry.workspace.path);
-    const name = coerceNonEmptyString(entry.workspace.name);
-    if (workspacePath == null || name == null) return;
-    const runtime = createRuntimeForWorkspace({
-      id: targetWorkspaceId,
-      runtimeConfig: entry.workspace.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG,
-      projectPath: entry.projectPath,
-      name,
-      namedWorkspacePath: workspacePath,
-    });
-    const base = await tryReadGitHeadCommitSha(runtime, workspacePath);
+  private async readTargetBase(
+    targetWorkspaceId: string,
+    created: FrontendWorkspaceMetadata | undefined
+  ): Promise<void> {
+    const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), targetWorkspaceId);
+    const target = row != null ? baseReadTarget(row, created?.runtimeConfig) : undefined;
+    if (target == null) return;
+    const base = await tryReadGitHeadCommitSha(
+      createRuntimeForWorkspace(target),
+      target.namedWorkspacePath
+    );
     if (base == null) return;
     await this.taskHost.editWorkspaceEntry(
       targetWorkspaceId,
