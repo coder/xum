@@ -391,6 +391,66 @@ describe("task tool", () => {
     });
   });
 
+  it("asks a workspace turn to wait over the parallel limit and forwards its isolation", async () => {
+    using tempDir = new TestTempDir("test-task-tool-workspace-turn-isolation");
+    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const createWorkspaceTurn = mock(() =>
+      Promise.resolve(
+        Ok({
+          taskId: "wst_child-turn",
+          kind: "workspace_turn" as const,
+          status: "queued" as const,
+          workspaceId: "child-workspace",
+        })
+      )
+    );
+    const tool = createTaskTool({
+      ...baseConfig,
+      xumEnv: { MUX_RUNTIME: "worktree" },
+      taskService: unusedTaskService,
+      workspaceTurnManager: createFakeWorkspaceTurnManager({ createWorkspaceTurn }),
+    });
+
+    const result: unknown = await Promise.resolve(
+      tool.execute!(
+        {
+          kind: "workspace",
+          isolation: "none",
+          prompt: "read the draft",
+          title: "Reader",
+          run_in_background: true,
+        },
+        mockToolCallOptions
+      )
+    );
+
+    expect(createWorkspaceTurn.mock.calls[0] as unknown[]).toMatchObject([
+      { isolation: "none", overParallelLimit: "queue", workspace: { mode: "new" } },
+    ]);
+    expect(result).toMatchObject({ status: "queued", taskId: "wst_child-turn" });
+  });
+
+  it.each([
+    { isolation: "fork", workspace: { mode: "existing", workspaceId: "child-workspace" } },
+    { isolation: "none", workspace: { branchName: "feature" } },
+    { isolation: "none", workspace: { trunkBranch: "main" } },
+  ])("refuses workspace isolation that cannot apply: %j", (args) => {
+    using tempDir = new TestTempDir("test-task-tool-workspace-isolation-schema");
+    const tool = createTaskTool({
+      ...createTestToolConfig(tempDir.path),
+      xumEnv: { MUX_RUNTIME: "worktree" },
+    });
+
+    const parsed = zodInputSchemaOf(tool).safeParse({
+      kind: "workspace",
+      prompt: "read the draft",
+      title: "Reader",
+      ...args,
+    });
+
+    expect(parsed.success).toBe(false);
+  });
+
   it("forwards workspace turn queue dispatch mode", async () => {
     using tempDir = new TestTempDir("test-task-tool-workspace-turn-queue-mode");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
