@@ -161,3 +161,68 @@ describe("creatorWorkspaceId backfill on load", () => {
     ).toBe(false);
   });
 });
+
+describe("removing a creator", () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "xum-creator-relink-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  async function configWith(rows: DiskRow[]): Promise<Config> {
+    fs.writeFileSync(
+      path.join(tempDir, "config.json"),
+      JSON.stringify({ projects: [[PROJECT, { workspaces: rows }]] })
+    );
+    const config = new Config(tempDir);
+    await config.editConfig((cfg) => cfg);
+    return config;
+  }
+
+  function creatorsOf(config: Config): Record<string, string | undefined> {
+    return Object.fromEntries(
+      [...config.loadConfigOrDefault().projects.values()]
+        .flatMap((project) => project.workspaces)
+        .map((row) => [row.id, row.creatorWorkspaceId])
+    );
+  }
+
+  const row = (id: string, fields: Record<string, unknown> = {}): DiskRow => ({
+    id,
+    name: id,
+    path: path.join("/tmp/src/project", id),
+    ...fields,
+  });
+
+  it("moves the workspaces it created to its own creator, which still exists", async () => {
+    const config = await configWith([
+      row("root000001"),
+      row("middle0001", { creatorWorkspaceId: "root000001" }),
+      row("created001", { creatorWorkspaceId: "middle0001" }),
+      row("sub0000001", { parentWorkspaceId: "created001", creatorWorkspaceId: "created001" }),
+    ]);
+
+    const moved = await config.removeWorkspace("middle0001");
+
+    expect(moved).toEqual(["created001"]);
+    expect(creatorsOf(config)).toEqual({
+      root000001: undefined,
+      created001: "root000001",
+      sub0000001: "created001",
+    });
+  });
+
+  it("leaves the workspaces a top-level creator made at top level", async () => {
+    const config = await configWith([
+      row("root000001"),
+      row("created001", { creatorWorkspaceId: "root000001" }),
+    ]);
+
+    expect(await config.removeWorkspace("root000001")).toEqual(["created001"]);
+    expect(creatorsOf(config)).toEqual({ created001: undefined });
+  });
+});

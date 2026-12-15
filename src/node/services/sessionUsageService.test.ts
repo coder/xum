@@ -1014,6 +1014,26 @@ describe("SessionUsageService", () => {
       expect(getTotalCost(usage)).toBeCloseTo(0.1 + 0.2 + 0.5 + 0.5 + 0.3 + 0.4, 10);
     });
 
+    it("counts a workspace a task created, and its sub-agents, under its creator", async () => {
+      await addWorkspace("root");
+      await addWorkspace("created");
+      await addWorkspace("created-child", "created");
+      // A task(kind: "workspace") target names its creator without a parent.
+      await config.editConfig((cfg) => {
+        const row = cfg.projects.get(projectPath)?.workspaces.find((w) => w.id === "created");
+        if (row != null) row.creatorWorkspaceId = "root";
+        return cfg;
+      });
+      await service.recordUsage("created", model, createUsageWithCosts(10, 1, 0.1, 0.2));
+      await service.recordUsage("created-child", model, createUsageWithCosts(20, 2, 0.3, 0.4));
+
+      const result = await service.getOpenSubagentUsage("root");
+
+      expect(Object.keys(result.children)).toEqual(["created"]);
+      expect(result.children.created.workspaceCount).toBe(2);
+      expect(result.children.created.byModel[model].input.tokens).toBe(30);
+    });
+
     it("drops only the malformed entries of a sub-agent ledger", async () => {
       await addWorkspace("root");
       await addWorkspace("broken", "root");

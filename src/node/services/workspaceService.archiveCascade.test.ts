@@ -367,3 +367,65 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     }
   });
 });
+
+describe("archiving a creator cascades over the workspaces its tasks created", () => {
+  const creatorId = "creator-archive";
+  const createdId = "created-archive";
+  const createdChildId = "created-child-archive";
+  const otherId = "other-archive";
+  let cleanupFixture: () => Promise<void>;
+  let backend: Backend;
+  const checkoutsById = new Map<string, string>();
+
+  beforeEach(async () => {
+    const fixture = await createTestHistoryService();
+    cleanupFixture = fixture.cleanup;
+    const projectPath = await createTestProject(fixture.tempDir, "repo");
+    const srcBaseDir = path.join(fixture.tempDir, "src");
+    const row = (id: string, extra: Partial<WorkspaceConfigEntry> = {}): WorkspaceConfigEntry => {
+      const checkout = path.join(srcBaseDir, "repo", id);
+      execFileSync("git", ["worktree", "add", "-q", "-b", id, checkout], { cwd: projectPath });
+      checkoutsById.set(id, checkout);
+      return { id, name: id, path: checkout, runtimeConfig: { type: "worktree", srcBaseDir }, ...extra };
+    };
+    await saveWorkspaces(
+      fixture.config,
+      projectPath,
+      [
+        row(creatorId),
+        // A task(kind: "workspace") target names its creator without a parent.
+        row(createdId, { creatorWorkspaceId: creatorId }),
+        row(createdChildId, {
+          parentWorkspaceId: createdId,
+          creatorWorkspaceId: createdId,
+          agentType: "explore",
+          agentId: "explore",
+          taskStatus: "reported",
+          taskModelString: "openai:gpt-5.2",
+        }),
+        row(otherId),
+      ],
+      testTaskSettings()
+    );
+    backend = createBackend(fixture.config, fixture.historyService);
+  });
+
+  afterEach(async () => {
+    checkoutsById.clear();
+    mock.restore();
+    await cleanupFixture();
+  });
+
+  test("a keep-mode archive archives the created workspace and its sub-agent, nothing else", async () => {
+    await backend.config.editConfig((config) => ({ ...config, worktreeArchiveBehavior: "keep" }));
+
+    const result = await backend.workspaceService.archive(creatorId);
+
+    expect(result).toEqual({ success: true, data: { kind: "archived" } });
+    for (const id of [creatorId, createdId, createdChildId]) {
+      expect(findWorkspaceInConfig(backend.config, id)?.archivedAt).toBeDefined();
+      expect(await exists(checkoutsById.get(id)!)).toBe(true);
+    }
+    expect(findWorkspaceInConfig(backend.config, otherId)?.archivedAt).toBeUndefined();
+  });
+});
