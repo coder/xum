@@ -1046,9 +1046,13 @@ describe("WorkspaceTurnManager", () => {
     // Reachable checkout whose init hook is still running: the hook may still be
     // installing/rewriting agent definitions, so a strict-validation miss is not a
     // trustworthy "unknown agentId" verdict — the launch must fail with a transient
-    // error instead of a definitive one (and never dispatch an unverified id).
+    // error instead of a definitive one (and never dispatch an unverified id). A local checkout's
+    // only init writer is that hook, so the checkout has one.
     const initializingCheckout = path.join(rootDir, "initializing-checkout");
-    await fsPromises.mkdir(initializingCheckout, { recursive: true });
+    await fsPromises.mkdir(path.join(initializingCheckout, ".xum"), { recursive: true });
+    await fsPromises.writeFile(path.join(initializingCheckout, ".xum", "init"), "#!/bin/sh\n", {
+      mode: 0o755,
+    });
 
     const initializingMetadata: WorkspaceMetadata & { namedWorkspacePath: string } = {
       ...createWorkspaceTurnMetadata(projectPath),
