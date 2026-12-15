@@ -97,32 +97,42 @@ export function buildMessagingIsolation(
   config: ProjectsConfig,
   legacyBestOfGroup: (workspaceId: string) => unknown
 ): ReadonlyMap<string, MessagingIsolation> {
-  // The first row of a repeated id, as the creator tree and findWorkspaceEntry read it (#4550).
-  const rowById = new Map<string, WorkspaceConfigEntry>();
-  for (const project of config.projects.values()) {
-    for (const workspace of project.workspaces) {
-      if (workspace.id && !rowById.has(workspace.id)) rowById.set(workspace.id, workspace);
-    }
-  }
-  const ownIsolation = (id: string): MessagingIsolation | undefined => {
-    const row = rowById.get(id);
-    if (row?.workflowTask != null) return "workflow";
-    return (row?.bestOf ?? legacyBestOfGroup(id)) != null ? "best-of" : undefined;
-  };
+  const rowById = firstRowById(config);
   const tree = buildCreatorTree(rowById.values());
   const isolation = new Map<string, MessagingIsolation>();
+  const place = (id: string, inherited: MessagingIsolation | undefined) => {
+    const own = ownMessagingIsolation(rowById.get(id), legacyBestOfGroup(id));
+    // Workflow ownership wins, then the workspace's own isolation, then its creator's.
+    const kind = inherited === "workflow" ? inherited : (own ?? inherited);
+    if (kind != null) isolation.set(id, kind);
+  };
   for (const topId of rowById.keys()) {
     if (tree.creatorById.has(topId)) continue;
-    const top = ownIsolation(topId);
-    if (top != null) isolation.set(topId, top);
+    place(topId, undefined);
     // Breadth first, each after its creator, so a creator's isolation is known before its own.
     for (const { id, creatorId } of listCreatorDescendants(tree, topId)) {
-      const inherited = isolation.get(creatorId);
-      const kind = inherited === "workflow" ? inherited : (ownIsolation(id) ?? inherited);
-      if (kind != null) isolation.set(id, kind);
+      place(id, isolation.get(creatorId));
     }
   }
   return isolation;
+}
+
+/** The first row of each id, as the creator tree and findWorkspaceEntry read it (#4550). */
+function firstRowById(config: ProjectsConfig): Map<string, WorkspaceConfigEntry> {
+  const rowById = new Map<string, WorkspaceConfigEntry>();
+  for (const workspace of [...config.projects.values()].flatMap((project) => project.workspaces)) {
+    if (workspace.id && !rowById.has(workspace.id)) rowById.set(workspace.id, workspace);
+  }
+  return rowById;
+}
+
+/** The isolation a row's own metadata asks for. */
+function ownMessagingIsolation(
+  row: WorkspaceConfigEntry | undefined,
+  legacyBestOfGroup: unknown
+): MessagingIsolation | undefined {
+  if (row?.workflowTask != null) return "workflow";
+  return (row?.bestOf ?? legacyBestOfGroup) != null ? "best-of" : undefined;
 }
 
 export function isDescendantAgentTaskUsingParentById(
