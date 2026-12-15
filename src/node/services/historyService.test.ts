@@ -3404,13 +3404,13 @@ describe("HistoryService", () => {
         markScanStarted = resolve;
       });
       const internal = service as unknown as {
-        iterateFullHistoryUnlocked: HistoryService["iterateFullHistory"];
+        iterateFullHistoryUnlocked: (...args: unknown[]) => Promise<unknown>;
       };
       const originalIterateFullHistory = internal.iterateFullHistoryUnlocked.bind(service);
-      internal.iterateFullHistoryUnlocked = async (workspaceIdArg, direction, visitor) => {
+      internal.iterateFullHistoryUnlocked = async (...args) => {
         markScanStarted();
         await scanReleased;
-        return originalIterateFullHistory(workspaceIdArg, direction, visitor);
+        return originalIterateFullHistory(...args);
       };
 
       const scan = service.getMessagesForCompactionEpoch(workspaceId, {
