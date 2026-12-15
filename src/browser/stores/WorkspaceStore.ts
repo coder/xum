@@ -91,6 +91,8 @@ import {
   type BashSandboxApprovalEvent,
   type BridgeCallEvent,
   type BridgeCallRecord,
+  type ParallelSlotWait,
+  type ParallelSlotWaitEvent,
   type TaskCreatedEvent,
 } from "@/common/types/stream";
 import { isBridgeCallId } from "@/common/utils/tools/bridgeCalls";
@@ -594,6 +596,8 @@ interface WorkspaceChatTransientState {
   /** Bash calls that wait for the user to let them run outside the sandbox, by toolCallId. */
   sandboxApprovals: Map<string, BashSandboxApprovalView>;
   liveTaskIds: Map<string, string[]>;
+  /** Task calls that wait for a parallel slot, by toolCallId: their latest place in line. */
+  parallelSlotWaits: Map<string, ParallelSlotWait>;
   liveWorkflowRuns: Map<string, WorkflowToolLiveRunState>;
   autoRetryStatus: AutoRetryStatus | null;
 }
@@ -817,6 +821,7 @@ function createInitialChatTransientState(): WorkspaceChatTransientState {
     liveBashOutput: new Map(),
     sandboxApprovals: new Map(),
     liveTaskIds: new Map(),
+    parallelSlotWaits: new Map(),
     liveWorkflowRuns: new Map(),
     autoRetryStatus: null,
   };
@@ -861,9 +866,11 @@ function clearStaleLiveToolState(
     transient.liveWorkflowRuns.clear();
     transient.liveTaskIds.clear();
   }
-  // Every replay re-sends the approvals still pending, buffered until after this reset, so a
-  // card answered while disconnected cannot linger.
+  // Every replay re-sends the approvals still pending and the task calls still waiting for a
+  // parallel slot, buffered until after this reset, so a card answered or a call that stopped
+  // waiting while disconnected cannot linger.
   transient.sandboxApprovals.clear();
+  transient.parallelSlotWaits.clear();
 }
 
 /**
@@ -1533,6 +1540,13 @@ export class WorkspaceStore {
     "bash-sandbox-approval": (workspaceId, _aggregator, data) => {
       if (isBashSandboxApprovalEvent(data)) this.applySandboxApproval(workspaceId, data);
     },
+    "parallel-slot-wait": (workspaceId, _aggregator, data) => {
+      const { toolCallId, wait } = data as ParallelSlotWaitEvent;
+      const waits = this.assertChatTransientState(workspaceId).parallelSlotWaits;
+      if (wait !== null) waits.set(toolCallId, wait);
+      else if (!waits.delete(toolCallId)) return;
+      this.states.bump(workspaceId);
+    },
     "tool-call-end": (workspaceId, aggregator, data) => {
       const toolCallEnd = data as Extract<WorkspaceChatMessage, { type: "tool-call-end" }>;
       const transient = this.chatTransientState.get(workspaceId);
@@ -1549,6 +1563,7 @@ export class WorkspaceStore {
 
       if (toolCallEnd.toolName === "task") {
         transient?.liveTaskIds.delete(toolCallEnd.toolCallId);
+        transient?.parallelSlotWaits.delete(toolCallEnd.toolCallId);
       }
       if (isWorkflowRunEmittingToolName(toolCallEnd.toolName)) {
         const result =
@@ -2930,6 +2945,10 @@ export class WorkspaceStore {
       }
     }
     return latest?.toolCallId ?? null;
+  }
+
+  getTaskToolParallelSlotWait(workspaceId: string, toolCallId: string): ParallelSlotWait | null {
+    return this.chatTransientState.get(workspaceId)?.parallelSlotWaits.get(toolCallId) ?? null;
   }
 
   getTaskToolLiveTaskIds(workspaceId: string, toolCallId: string): string[] | null {
@@ -6338,6 +6357,19 @@ export function useTaskToolLiveTaskIds(
       if (!workspaceId || !toolCallId) return null;
       return store.getTaskToolLiveTaskIds(workspaceId, toolCallId);
     }
+  );
+}
+
+/** The place in line of a task call that waits for a parallel slot; null when it does not wait. */
+export function useTaskToolParallelSlotWait(
+  workspaceId: string | undefined,
+  toolCallId: string | undefined
+): ParallelSlotWait | null {
+  const store = getStoreInstance();
+  return useSyncExternalStore(
+    (listener) => (workspaceId ? store.subscribeKey(workspaceId, listener) : () => undefined),
+    () =>
+      workspaceId && toolCallId ? store.getTaskToolParallelSlotWait(workspaceId, toolCallId) : null
   );
 }
 

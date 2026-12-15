@@ -8970,6 +8970,95 @@ describe("WorkspaceStore", () => {
     });
   });
 
+  describe("parallel-slot-wait events", () => {
+    const slotWaitEvent = (
+      workspaceId: string,
+      toolCallId: string,
+      place: number | null,
+      timestamp: number
+    ): WorkspaceChatMessage => ({
+      type: "parallel-slot-wait",
+      workspaceId,
+      toolCallId,
+      wait: place === null ? null : { place, running: 8, maxParallel: 8 },
+      timestamp,
+    });
+
+    it("shows a waiting task call's latest place until it stops waiting or ends", async () => {
+      const workspaceId = "slot-wait-workspace-1";
+
+      mockChatScript([
+        caughtUpEvent(),
+        Promise.resolve(),
+        slotWaitEvent(workspaceId, "call-moving", 2, 1),
+        slotWaitEvent(workspaceId, "call-moving", 1, 2),
+        slotWaitEvent(workspaceId, "call-started", 3, 3),
+        slotWaitEvent(workspaceId, "call-started", null, 4),
+        slotWaitEvent(workspaceId, "call-ended", 4, 5),
+        toolCallEndEvent(workspaceId, "call-ended", "task", { status: "running", taskId: "t" }),
+      ]);
+
+      createAndAddWorkspace(store, workspaceId);
+      await tick(10);
+
+      expect(store.getTaskToolParallelSlotWait(workspaceId, "call-moving")).toEqual({
+        place: 1,
+        running: 8,
+        maxParallel: 8,
+      });
+      expect(store.getTaskToolParallelSlotWait(workspaceId, "call-started")).toBeNull();
+      expect(store.getTaskToolParallelSlotWait(workspaceId, "call-ended")).toBeNull();
+    });
+
+    // Every replay re-sends the calls still waiting before caught-up, so a reconnect shows their
+    // current place; a call that stopped waiting while disconnected sends nothing.
+    const waitAfterReconnect = async (workspaceId: string, replayed: WorkspaceChatMessage[]) => {
+      const firstSubscription = createReleaseGate();
+      const subscriptions = mockChatReconnectScript((attempt, signal) =>
+        attempt === 1
+          ? [
+              createHistoryMessageEvent("history-1", 1),
+              fullCaughtUpEvent(),
+              Promise.resolve(),
+              streamStartEvent(workspaceId, "msg-slot", {
+                historySequence: 2,
+                startTime: 1_000,
+                model: "claude-3-5-sonnet-20241022",
+              }),
+              slotWaitEvent(workspaceId, "call-wait", 3, 1_001),
+              firstSubscription.wait,
+            ]
+          : [
+              createHistoryMessageEvent("history-1", 1),
+              ...replayed,
+              fullCaughtUpEvent(1, "history-1", { messageId: "msg-slot", lastTimestamp: 1_001 }),
+              Promise.resolve(),
+              () => waitForAbortSignal(signal),
+            ]
+      );
+      createAndAddWorkspace(store, workspaceId);
+      expect(
+        await waitUntil(() => store.getTaskToolParallelSlotWait(workspaceId, "call-wait") !== null)
+      ).toBe(true);
+      firstSubscription.release();
+      expect(await waitUntil(() => subscriptions() === 2)).toBe(true);
+      await tick(10);
+      return store.getTaskToolParallelSlotWait(workspaceId, "call-wait");
+    };
+
+    it("shows the place a replay re-sends", async () => {
+      const workspaceId = "slot-wait-workspace-2";
+      const wait = await waitAfterReconnect(workspaceId, [
+        slotWaitEvent(workspaceId, "call-wait", 1, 1_002),
+      ]);
+      expect(wait?.place).toBe(1);
+    });
+
+    it("drops a wait that a replay no longer re-sends", async () => {
+      expect(await waitAfterReconnect("slot-wait-workspace-3", [])).toBeNull();
+    });
+  });
+
   describe("task-created events", () => {
     it("exposes live taskId while the task tool is running", async () => {
       const workspaceId = "task-created-workspace-1";

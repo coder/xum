@@ -12,6 +12,9 @@ import * as RealWorkspaceContextModule from "@/browser/contexts/WorkspaceContext
 import * as RealSubagentTranscriptDialogModule from "@/browser/features/Tools/SubagentTranscriptDialog";
 import * as RealElapsedTimeDisplayModule from "@/browser/features/Tools/Shared/ElapsedTimeDisplay";
 import * as RealProvidersConfigModule from "@/browser/hooks/useProvidersConfig";
+import * as RealWorkspaceStoreModule from "@/browser/stores/WorkspaceStore";
+import type { ParallelSlotWait } from "@/common/types/stream";
+import { formatParallelSlotWait } from "@/common/utils/tools/parallelSlotWait";
 import { createMappedAliasProvidersConfig, MAPPED_ALIAS_MODEL } from "@/browser/testUtils";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import { restoreModulesAfterSuite } from "../../../../tests/ui/moduleMocks";
@@ -21,7 +24,9 @@ let workspaceContextMock: {
   setSelectedWorkspace?: (selection: unknown) => void;
 } | null = null;
 let providersConfigMock: ProvidersConfigMap | null = null;
+let parallelSlotWaitMock: ParallelSlotWait | null = null;
 const realProvidersConfigModule = { ...RealProvidersConfigModule };
+const realWorkspaceStoreModule = { ...RealWorkspaceStoreModule };
 
 // Restore the real modules after this suite so the partial stubs cannot leak into later
 // suites that render the real components (e.g. AgentContext.test uses the real provider).
@@ -30,7 +35,13 @@ restoreModulesAfterSuite([
   ["@/browser/features/Tools/SubagentTranscriptDialog", { ...RealSubagentTranscriptDialogModule }],
   ["@/browser/features/Tools/Shared/ElapsedTimeDisplay", { ...RealElapsedTimeDisplayModule }],
   ["@/browser/hooks/useProvidersConfig", realProvidersConfigModule],
+  ["@/browser/stores/WorkspaceStore", { ...realWorkspaceStoreModule }],
 ]);
+// The waiting call's place comes from its workspace's live chat state.
+void mock.module("@/browser/stores/WorkspaceStore", () => ({
+  ...realWorkspaceStoreModule,
+  useTaskToolParallelSlotWait: () => parallelSlotWaitMock,
+}));
 void mock.module("@/browser/contexts/WorkspaceContext", () => ({
   useOptionalWorkspaceContext: () => workspaceContextMock,
   toWorkspaceSelection: (workspace: FrontendWorkspaceMetadata) => workspace,
@@ -143,6 +154,7 @@ describe("TaskToolCall", () => {
   afterEach(() => {
     workspaceContextMock = null;
     providersConfigMock = null;
+    parallelSlotWaitMock = null;
     cleanup();
     mock.restore();
     globalThis.window = originalWindow;
@@ -198,6 +210,28 @@ describe("TaskToolCall", () => {
 
     expect(setSelectedWorkspace).toHaveBeenCalledTimes(1);
     expect(setSelectedWorkspace.mock.calls[0][0]).toEqual(workspace);
+  });
+
+  test("shows a workspace task that waits for a parallel slot its place, until it stops waiting", () => {
+    const wait = { place: 2, running: 32, maxParallel: 32 };
+    const card = () => (
+      <TooltipProvider>
+        <TaskToolCall
+          workspaceId="workspace-1"
+          toolCallId="call-1"
+          args={workspaceTaskArgs}
+          status="executing"
+        />
+      </TooltipProvider>
+    );
+    parallelSlotWaitMock = wait;
+    const view = render(card());
+
+    expect(view.container.textContent).toContain(formatParallelSlotWait(wait));
+
+    parallelSlotWaitMock = null;
+    view.rerender(card());
+    expect(view.container.textContent).not.toContain(formatParallelSlotWait(wait));
   });
 
   test("prefers live workspace settings over the result snapshot", () => {

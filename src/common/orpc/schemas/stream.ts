@@ -533,6 +533,19 @@ export const ParallelSlotWaitSchema = z.object({
   maxParallel: z.number().int().positive(),
 });
 
+/**
+ * UI-only state of a task(kind: "workspace") call that waits for a parallel slot
+ * (maxParallelAgentTasks). Sent when the wait starts and each time its place changes, then with
+ * `wait: null` once it stops waiting (it started, failed or was interrupted).
+ */
+export const ParallelSlotWaitEventSchema = z.object({
+  type: z.literal("parallel-slot-wait"),
+  workspaceId: z.string(),
+  toolCallId: z.string(),
+  wait: ParallelSlotWaitSchema.nullable(),
+  timestamp: z.number().meta({ description: "When the state changed (Date.now())" }),
+});
+
 /** What a blocking `xum tool` call started (bash-only experiment). */
 export const BridgeCallStartedWorkSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("tasks"), taskIds: z.array(z.string().min(1)).min(1) }),
@@ -937,6 +950,7 @@ export const WorkspaceChatMessageSchema = z.discriminatedUnion("type", [
   LegacyAdvisorReasoningOutputEventSchema,
   LegacyAdvisorPhaseEventSchema,
   TaskCreatedEventSchema,
+  ParallelSlotWaitEventSchema,
   WorkflowRunAttachedEventSchema,
   BridgeCallEventSchema,
   // Reasoning events
