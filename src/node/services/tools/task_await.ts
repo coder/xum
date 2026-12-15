@@ -348,8 +348,10 @@ function isSettledCandidateResult(result: { status: string } | undefined): boole
 class AwaitedWorkspaceTurnGroups {
   /** Groups found not whole at refresh: still creating, or with a member not awaited. */
   private readonly incompleteGroupIds = new Set<string>();
-  /** Settled candidates whose results this call held back (heldResult). */
+  /** Candidates whose results this call held back (heldResult). */
   private readonly heldTaskIds = new Set<string>();
+  /** Whether the user interrupted this call: what it returns then reaches nobody. */
+  private interrupted = false;
 
   private constructor(
     /** The awaited IDs; a group's members keep candidate order, at the first one asked for. */
@@ -414,9 +416,15 @@ class AwaitedWorkspaceTurnGroups {
   /**
    * Re-reads the groups once every awaited result is in. A group that still creates a candidate,
    * or has a member this call did not await (created after it began), returns nothing yet: its
-   * results go out once, with the whole group.
+   * results go out once, with the whole group. So does every group of an interrupted call. Its
+   * waits end as "error", which reads as settled, but its return reaches nobody.
    */
-  async refresh(manager: WorkspaceTurnManager, ownerWorkspaceId: string): Promise<void> {
+  async refresh(
+    manager: WorkspaceTurnManager,
+    ownerWorkspaceId: string,
+    abortSignal: AbortSignal | undefined
+  ): Promise<void> {
+    this.interrupted = abortSignal?.aborted === true;
     const groups = new Map([...this.groupByTaskId.values()].map((group) => [group.groupId, group]));
     for (const group of groups.values()) {
       const current = await manager.getWorkspaceTurnGroup?.(
@@ -433,30 +441,44 @@ class AwaitedWorkspaceTurnGroups {
     }
   }
 
-  /** The result a settled candidate shows while another candidate of its group still runs. */
+  /**
+   * The result a candidate shows while its group's results are held: a settled one while another
+   * candidate of its group still runs, and every one after an interrupt. The group's wake brings
+   * them instead (rearmHeldWakes).
+   */
   heldResult(taskId: string, results: ReadonlyMap<string, { status: string }>) {
     const group = this.groupByTaskId.get(taskId);
-    if (group == null || !isSettledCandidateResult(results.get(taskId))) return null;
-    if (
-      !this.incompleteGroupIds.has(group.groupId) &&
-      group.members.every((member) => isSettledCandidateResult(results.get(member.handleId)))
-    ) {
-      return null;
-    }
+    if (group == null) return null;
+    if (!this.interrupted && !this.withholds(group, taskId, results)) return null;
     this.heldTaskIds.add(taskId);
     return {
       status: "running" as const,
       taskId,
       handleKind: "workspace_turn" as const,
       workspaceId: group.members.find((member) => member.handleId === taskId)?.workspaceId,
-      note: `Finished; held until every candidate of its best-of group settles (${group.total} candidates).`,
+      note: this.interrupted
+        ? `Interrupted; its result comes with its best-of group's wake (${group.total} candidates).`
+        : `Finished; held until every candidate of its best-of group settles (${group.total} candidates).`,
     };
   }
 
+  /** Whether a settled candidate's result waits for another candidate of its group. */
+  private withholds(
+    group: WorkspaceTurnGroup,
+    taskId: string,
+    results: ReadonlyMap<string, { status: string }>
+  ): boolean {
+    if (!isSettledCandidateResult(results.get(taskId))) return false;
+    return (
+      this.incompleteGroupIds.has(group.groupId) ||
+      !group.members.every((member) => isSettledCandidateResult(results.get(member.handleId)))
+    );
+  }
+
   /**
-   * Owes a wake for each settled candidate this call held back. One that settled during this
-   * call's wait owed none, because its result went to the wait, so without this its group would
-   * wait for that wake forever. The group sends it with the others once every candidate settled.
+   * Owes a wake for each candidate this call held back. One that settled during this call's wait
+   * owed none, because its result went to the wait, so without this its group would wait for that
+   * wake forever. The group sends it with the others once every candidate settled.
    */
   async rearmHeldWakes(taskService: TaskService, ownerWorkspaceId: string): Promise<void> {
     for (const taskId of this.heldTaskIds) {
@@ -1250,7 +1272,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       // those to land so every awaited task has a result before assembling the ordered array.
       await Promise.all(taskPromises);
 
-      await awaitedGroups.refresh(workspaceTurnManager, workspaceId);
+      await awaitedGroups.refresh(workspaceTurnManager, workspaceId, abortSignal);
       const results = uniqueTaskIds.map((taskId) => {
         const result = resultsByTaskId.get(taskId);
         assert(result != null, "every awaited task has a result once all promises settled");
