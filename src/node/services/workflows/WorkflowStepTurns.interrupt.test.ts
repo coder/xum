@@ -20,10 +20,10 @@ import { WorkflowTaskServiceAdapter } from "./WorkflowTaskServiceAdapter";
 
 const RUN_ID = "wfr_interrupt";
 
-// Stopping a run stops every agent it started: a step on a turn and the sub-agents that step's
-// agent started in its target, as stopping a sub-agent step stops its subtree. A step's target has
-// no parent, so the run's parent does not reach those sub-agents through its own descendants.
-describe("stopping a run whose step runs on a turn", () => {
+// Stopping a step stops every agent it started: its turn and the sub-agents that step's agent
+// started in its target, as stopping a sub-agent step stops its subtree. A step's target has no
+// parent, so the run's parent does not reach those sub-agents through its own descendants.
+describe("stopping a step that runs on a turn", () => {
   let rootDir: string;
 
   beforeEach(async () => {
@@ -34,7 +34,8 @@ describe("stopping a run whose step runs on a turn", () => {
     await fsPromises.rm(rootDir, { recursive: true, force: true });
   });
 
-  test("stops the sub-agents of the step's target before the run's children read as settled", async () => {
+  /** A running step on a turn whose agent started a sub-agent, stepchild01, in its target. */
+  async function setUpRunningStep() {
     const config = await createTestConfig(rootDir);
     stubStableIds(config, ["handle", "turn"]);
     const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
@@ -60,7 +61,6 @@ describe("stopping a run whose step runs on a turn", () => {
     await expect(
       adapter.waitForAgentTask("wst_handle", step, { timeoutMs: 1 })
     ).rejects.toBeInstanceOf(AgentReportWaitTimeoutError);
-    // The step's agent started a sub-agent in its target, which still runs.
     await config.editConfig((cfg) => {
       const project = cfg.projects.get(projectPath);
       if (project == null) throw new Error("test project must exist");
@@ -74,16 +74,37 @@ describe("stopping a run whose step runs on a turn", () => {
       });
       return cfg;
     });
+    const stepChildStatus = () => findWorkspaceInConfig(config, "stepchild01")?.taskStatus;
+    const turnStatus = async () => (await workspaceTurnSnapshot(taskService, parentId))?.status;
+    return { adapter, stepChildStatus, turnStatus };
+  }
+
+  test("stopping the run stops the target's sub-agents before its children read as settled", async () => {
+    const { adapter, stepChildStatus, turnStatus } = await setUpRunningStep();
 
     const atSettled: unknown[] = [];
     await adapter.interruptRun({
       onChildrenSettled: () => {
-        atSettled.push(findWorkspaceInConfig(config, "stepchild01")?.taskStatus);
+        atSettled.push(stepChildStatus());
         return Promise.resolve();
       },
     });
 
     expect(atSettled).toEqual(["interrupted"]);
-    expect((await workspaceTurnSnapshot(taskService, parentId))?.status).toBe("interrupted");
+    expect(await turnStatus()).toBe("interrupted");
+  });
+
+  test("a hard timeout stops the target's sub-agents, then the turn", async () => {
+    const { adapter, stepChildStatus, turnStatus } = await setUpRunningStep();
+
+    await adapter.failAgentTaskForHardTimeout("wst_handle", {
+      workflowRunId: RUN_ID,
+      stepId: "step",
+      inputHash: "hash",
+      reason: "hard timeout",
+    });
+
+    expect(stepChildStatus()).toBe("interrupted");
+    expect(await turnStatus()).toBe("interrupted");
   });
 });

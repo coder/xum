@@ -435,6 +435,7 @@ describe("workflow steps on workspace turns", () => {
       reason: "hard timeout",
     });
     expect(fake.interrupted).toEqual([timedOut.taskId]);
+    expect(fake.stoppedTargets).toEqual([`target-${timedOut.taskId}`]);
     expect(taskService.failAgentTaskForHardTimeout).not.toHaveBeenCalled();
     expect(
       await adapter.requestAgentFinalReportForTimeout(mine.taskId, {
@@ -449,7 +450,7 @@ describe("workflow steps on workspace turns", () => {
     await adapter.interruptRun({ onChildrenSettled: settled });
     expect(fake.interrupted).toEqual([timedOut.taskId, mine.taskId]);
     // Each target of this run has its sub-agents stopped, an ended turn's included.
-    expect(fake.stoppedTargets).toEqual([
+    expect(fake.stoppedTargets.slice(1)).toEqual([
       `target-${mine.taskId}`,
       `target-${timedOut.taskId}`,
       "target-wst_ended",

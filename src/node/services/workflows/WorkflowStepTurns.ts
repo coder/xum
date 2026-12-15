@@ -326,8 +326,14 @@ export class WorkflowStepTurns {
     return status === "completed" ? "already_reported" : "not_active";
   }
 
-  /** A hard timeout interrupts the turn. */
+  /**
+   * A hard timeout stops the step as a sub-agent step's stops its subtree: its target's
+   * sub-agents first, then its turn. A turn that already reported keeps its report.
+   */
   async failForHardTimeout(handleId: string): Promise<void> {
+    const record = await this.readTurn(handleId);
+    if (record == null || record.status === "completed") return;
+    await this.host.stopTargetDescendants(record.workspaceId);
     await this.interrupt(handleId);
   }
 
