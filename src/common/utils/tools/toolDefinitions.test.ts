@@ -131,14 +131,22 @@ describe("TOOL_DEFINITIONS", () => {
     }
   });
 
-  it("rejects workspace task fanout until workspace handles support it", () => {
+  it("accepts a best-of of new workspaces, and refuses one that would share a workspace or branch", () => {
+    const fanout = {
+      kind: "workspace",
+      prompt: "Summarize this repository",
+      title: "Repository summary",
+      n: 2,
+    };
+    expect(TaskToolArgsSchema.safeParse(fanout).success).toBe(true);
     expect(
       TaskToolArgsSchema.safeParse({
-        kind: "workspace",
-        prompt: "Summarize this repository",
-        title: "Repository summary",
-        n: 2,
+        ...fanout,
+        workspace: { mode: "existing", workspaceId: "created-workspace" },
       }).success
+    ).toBe(false);
+    expect(
+      TaskToolArgsSchema.safeParse({ ...fanout, workspace: { branchName: "one-branch" } }).success
     ).toBe(false);
   });
 
