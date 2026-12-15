@@ -1,4 +1,5 @@
 import { humanId } from "human-id";
+import { assertParentAdmitsChild } from "@/node/services/creatorAdmission";
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
 import { removeRuntimeScratchDir } from "@/node/runtime/runtimeScratchDir";
 import type { ContextManagementService } from "./contextManagement/contextManagementService";
@@ -2725,6 +2726,24 @@ function bashMonitorWakeAdmission(owner: {
   if (owner.atSettledStep && owner.streaming && !owner.pendingTurn) return "successor";
   if (owner.pendingTurn || owner.turnBusy) return "after-idle";
   return owner.streaming ? "wait" : "idle";
+}
+
+/**
+ * A task(kind: "workspace") target is in its creator's archive cascade (#8700), so its
+ * registration write is fenced like a sub-agent's creation (#4928, assertParentAdmitsChild): an
+ * archived, archiving or removing creator refuses it. The check runs inside the registration's
+ * config write, so either it sees the archive's marker or the archive's descendant listing sees
+ * this row. Interactive creations (no delegatedCreation) have no creator.
+ */
+function admitCreatedWorkspace(
+  config: Parameters<typeof assertParentAdmitsChild>[0],
+  delegatedCreation: { ownerWorkspaceId: string } | undefined
+): void {
+  if (delegatedCreation == null) return;
+  assertParentAdmitsChild(config, delegatedCreation.ownerWorkspaceId, {
+    requireRow: true,
+    role: "creator",
+  });
 }
 
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
@@ -6330,6 +6349,7 @@ export class WorkspaceService
       await ensurePrivateDir(workspacePath);
 
       await this.config.editConfig((config) => {
+        admitCreatedWorkspace(config, delegatedCreation);
         const scratchProject = config.projects.get(SCRATCH_PROJECT_CONFIG_KEY) ?? {
           workspaces: [],
           projectKind: "system" as const,
@@ -6822,6 +6842,7 @@ export class WorkspaceService
               );
             }
           }
+          admitCreatedWorkspace(config, delegatedCreation);
           let projectConfig = config.projects.get(owningProjectPath);
           if (!projectConfig) {
             projectConfig = { workspaces: [] };
