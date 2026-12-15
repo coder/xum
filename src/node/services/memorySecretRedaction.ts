@@ -1520,14 +1520,15 @@ function readEscape(text: string, at: number): JsonEscape {
   const escape = text.charAt(at + 1);
   const length = escape === "u" ? 2 + UNICODE_ESCAPE_DIGITS : 2;
   const digits = text.slice(at + 2, at + length);
+  // An escape that the end cuts is cut where what is left of it could still be one.
+  if (at + length > text.length) return HEX_DIGITS.test(digits) ? "cut" : "invalid";
   const meaning =
     escape !== "u"
       ? JSON_ESCAPES.get(escape)
-      : digits.length === UNICODE_ESCAPE_DIGITS && HEX_DIGITS.test(digits)
+      : HEX_DIGITS.test(digits)
         ? String.fromCharCode(Number.parseInt(digits, 16))
         : undefined;
-  if (meaning !== undefined) return { meaning, length };
-  return at + length > text.length && HEX_DIGITS.test(digits) ? "cut" : "invalid";
+  return meaning === undefined ? "invalid" : { meaning, length };
 }
 
 /** A JSON string read from its content's start: its text, or null where it breaks the grammar. */
