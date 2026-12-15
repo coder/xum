@@ -72,6 +72,8 @@ import {
   type AgentTaskIndex,
   type AgentTaskWorkspaceEntry,
 } from "@/node/services/agentTaskIndex";
+import { buildMessagingIsolation } from "@/node/config/messagingIsolation";
+import type { MessagingIsolation } from "@/common/schemas/project";
 import type { SubagentAttemptSettlementSource } from "@/node/services/subagentAttemptSettlements";
 import { isTaskAttemptId, newTaskAttemptId } from "@/node/utils/taskAttemptId";
 import type { HistoryService } from "@/node/services/historyService";
@@ -167,7 +169,10 @@ import {
 import { readPlanFile } from "@/node/utils/runtime/helpers";
 import { resolvePlanFileLocation } from "@/node/utils/runtime/planLocation";
 import {
+  buildConfigCreatorTree,
   coerceNonEmptyString,
+  getTaskDepthFromConfig,
+  listArchiveCascadeOrder,
   readTaskParentBranch,
   tryReadGitHeadCommitSha,
   findWorkspaceEntry,
@@ -322,11 +327,10 @@ import {
   AgentPeerMessageBroker,
   type AgentMessageRouteRelation,
   type AgentPeerMessageAdmissionError,
-  type PeerPathRelation,
 } from "@/node/services/agentPeerMessageBroker";
 
 /** Cross-tree senders are untrusted: their refusal reasons carry no path/runtime detail. */
-const OPAQUE_CHECKOUT_RELATIONS: ReadonlySet<PeerPathRelation> = new Set([
+const OPAQUE_CHECKOUT_RELATIONS: ReadonlySet<AgentMessageRouteRelation> = new Set([
   "target_unrelated",
   "target_tagged",
 ]);
@@ -358,8 +362,14 @@ import { isDurableCompactedMarker } from "@/common/utils/messages/compactionBoun
 import type { SendMessageError, StreamErrorType } from "@/common/types/errors";
 import { hasCompletedAgentReport } from "@/common/utils/agentTaskCompletion";
 import { isWorkspaceArchived } from "@/common/utils/archive";
+import {
+  creatorClaimOf,
+  creatorRootOf,
+  isCreatorDescendant,
+  type CreatorTree,
+} from "@/common/utils/creatorTree";
 import type { StartupRecoveryState } from "@/node/services/startupRecovery";
-import { judgeLifecycleMarkerOwner } from "@/node/services/lifecycleMarkerOwners";
+import { assertParentAdmitsChild, type LegacyParentRow } from "@/node/services/creatorAdmission";
 import { LegacyTodoNudgePolicyTrace, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import { bridgeCallsByBashCall } from "@/common/utils/tools/bridgeCalls";
 import {
@@ -2223,76 +2233,6 @@ export interface TaskRetiresClaim {
   nonce: string;
 }
 
-/**
- * #4914: an upgraded parent whose config row is still id-less resolves only through its session
- * metadata (Config.findWorkspace). Its stable identity (config project key + workspace path) lets
- * a task-creation commit find that row again, so a removal of it refuses the child as well.
- */
-interface LegacyParentRow {
-  projectPath: string;
-  workspacePath: string;
-}
-
-/**
- * #4782: a child committed under a parent that another backend is removing (or has removed) would
- * outlive it as an orphaned row. Checked inside every task-creation config write; the removal
- * checks for descendants after its marker claim (WorkspaceService.removeUnlocked), so either the
- * child's write sees the marker or the removal sees the child. `requireRow` refuses a parent row
- * that disappeared since preparation found it by id; `legacyRow` finds (and requires) an id-less
- * row that preparation resolved through session metadata, unless its id was persisted meanwhile.
- */
-function assertParentAdmitsChild(
-  config: Parameters<typeof findWorkspaceEntry>[0],
-  parentWorkspaceId: string,
-  options: { requireRow: boolean; legacyRow?: LegacyParentRow }
-): void {
-  const legacyRow = options.legacyRow;
-  const parent =
-    findWorkspaceEntry(config, parentWorkspaceId)?.workspace ??
-    (legacyRow == null
-      ? undefined
-      : config.projects
-          .get(legacyRow.projectPath)
-          ?.workspaces.find((row) => !row.id && row.path === legacyRow.workspacePath));
-  if (parent == null) {
-    if (options.requireRow || legacyRow != null) {
-      throw new Error(`Task.create: parent workspace ${parentWorkspaceId} was removed`);
-    }
-    return;
-  }
-  if (parent.pendingRemoval != null) {
-    throw new Error(
-      `Task.create: parent workspace ${parentWorkspaceId} is being removed (by Xum process ${parent.pendingRemoval.pid})`
-    );
-  }
-  // #4928: another backend's archive checked for (active) sub-agents before its archivedAt commit
-  // and cannot see this creation, so the creation sees that archive instead. Its pendingArchive
-  // marker is written before it lists the sub-agents it cascades over, and this check runs inside
-  // the same cross-process config lock: either this write sees the marker (or the archived row),
-  // or the archive's listing sees this child. The marker of an ancestor fences this parent too,
-  // since that archive cascades over it. The walk follows ids only: an archive never marks an
-  // id-less (#4914) row (WorkspaceService.claimPendingArchive refuses to archive one), and every
-  // row between the parent and a marked ancestor is one of its sub-agents, which task creation
-  // always writes with an id. A marker whose owner process died does not refuse.
-  if (isWorkspaceArchived(parent.archivedAt, parent.unarchivedAt)) {
-    throw new Error(`Task.create: parent workspace ${parentWorkspaceId} is archived`);
-  }
-  const visited = new Set<string>();
-  let row: typeof parent | undefined = parent;
-  while (row != null) {
-    const marker = row.pendingArchive;
-    if (marker != null && !judgeLifecycleMarkerOwner(marker).dead) {
-      throw new Error(
-        `Task.create: parent workspace ${parentWorkspaceId} is being archived (by Xum process ${marker.pid})`
-      );
-    }
-    const nextId: string | undefined = row.parentWorkspaceId;
-    if (nextId == null || visited.has(nextId)) break;
-    visited.add(nextId);
-    row = findWorkspaceEntry(config, nextId)?.workspace;
-  }
-}
-
 /** Last stage a reservation entered; carried into abort/timeout diagnostics and the stall warning. */
 type TaskReservationStage =
   | "tree-lock"
@@ -2530,10 +2470,10 @@ export type SendAgentTaskMessageError =
   | { code: "send_failed"; message: string };
 
 /**
- * The target's place relative to the sender. Every relation gets the same untrusted agent
+ * The target's place relative to the sender, in the creator tree (a sub-agent and a workspace that
+ * task(kind: "workspace") created are both members). Every relation gets the same untrusted agent
  * envelope; the relation decides only lifecycle (a sender may reawaken its own sub-agent) and
- * consent (unrelated and @tag links). Workspace-turn ownership is a separate graph and grants no
- * message authority.
+ * consent (unrelated and @tag links).
  */
 export type AgentTreeTargetRelation =
   | "target_descendant"
@@ -2647,7 +2587,7 @@ export type TreeMessageSpec =
       senderWorkspaceId: string;
       targetId: string;
       message: string;
-      targetRelation: Exclude<AgentTreeTargetRelation, "target_descendant">;
+      targetRelation: AgentTreeTargetRelation;
       queueDispatchMode?: TaskMessageQueueDispatchMode;
       /** Set on the retry of a message that waited for a delegated turn (#4997). */
       awaitedDelegatedTurn?: PeerDelegatedTurnWait;
@@ -2753,6 +2693,7 @@ interface PeerSendRequest {
 /** A peer send's facts, read once under the target's admission lock (see sendTreeMessage). */
 interface PeerSendRoute extends PeerSendRequest {
   readonly index: AgentTaskIndex;
+  readonly isolation: ReadonlyMap<string, MessagingIsolation>;
   readonly targetEntry: NonNullable<ReturnType<typeof findWorkspaceEntry>>;
   readonly senderEntry: NonNullable<ReturnType<typeof findWorkspaceEntry>>;
   readonly unrelatedConsent: string | undefined;
@@ -13210,19 +13151,24 @@ export class TaskService implements AgentTaskIntegration {
     assert(trimmedMessage.length > 0, "sendAgentTreeMessage: message must be non-empty");
 
     const cfg = this.config.loadConfigOrDefault();
-    const relation = this.resolveAgentTreeTargetRelation(
-      cfg,
-      this.buildAgentTaskIndex(cfg).parentById,
-      senderWorkspaceId,
-      targetId
-    );
+    const relation = this.resolveAgentTreeTargetRelation(cfg, senderWorkspaceId, targetId);
     if (relation == null) {
       // Private side chats must look like unknown IDs to anyone outside their direct link.
       // Only self-sends reveal an invalid scope; discovery does not advertise private chats.
       return Err({ code: senderWorkspaceId === targetId ? "invalid_scope" : "not_found" });
     }
 
-    if (relation === "target_descendant") {
+    // The creator's lifecycle path (amend, reawaken, hold the report) needs a sub-agent's task
+    // state. A workspace that task(kind: "workspace") created has none: the creator reaches it on
+    // the peer path, still as its descendant.
+    if (
+      relation === "target_descendant" &&
+      this.isDescendantAgentTaskUsingParentById(
+        this.buildAgentTaskIndex(cfg).parentById,
+        senderWorkspaceId,
+        targetId
+      )
+    ) {
       const result = await this.sendTreeMessage({
         relation: "descendant",
         senderWorkspaceId,
@@ -13388,10 +13334,7 @@ export class TaskService implements AgentTaskIntegration {
     const index = this.buildAgentTaskIndex(cfg);
 
     // Re-verify under the target's event lock: tree membership may have changed since routing.
-    if (
-      this.resolveAgentTreeTargetRelation(cfg, index.parentById, senderWorkspaceId, targetId) !==
-      relation
-    ) {
+    if (this.resolveAgentTreeTargetRelation(cfg, senderWorkspaceId, targetId) !== relation) {
       return Err({ code: "invalid_scope" as const });
     }
 
@@ -13422,6 +13365,7 @@ export class TaskService implements AgentTaskIntegration {
     return Ok({
       ...request,
       index,
+      isolation: this.buildMessagingIsolation(cfg),
       targetEntry,
       senderEntry,
       unrelatedConsent,
@@ -13460,13 +13404,14 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   private refusePeerSendByIsolation(route: PeerSendRoute): SendAgentTreeMessageError | null {
-    const { senderWorkspaceId, targetId, index } = route;
+    const { senderWorkspaceId, targetId, relation, isolation } = route;
+    // A creator guides the workspaces below it, as the lifecycle path lets it guide a sub-agent:
+    // the target is then inside the sender's isolation, or the sender is above it.
+    if (relation === "target_descendant") return null;
+    const isolations = [isolation.get(senderWorkspaceId), isolation.get(targetId)];
     // Workflow-owned endpoints exchange I/O through WorkflowRunner's journal; peer messages
     // would break durable replay.
-    if (
-      this.isWorkflowOwnedTaskUsingIndex(index, senderWorkspaceId) ||
-      this.isWorkflowOwnedTaskUsingIndex(index, targetId)
-    ) {
+    if (isolations.includes("workflow")) {
       return {
         code: "refused" as const,
         reason: "Workflow-owned tasks cannot send or receive peer messages.",
@@ -13475,11 +13420,8 @@ export class TaskService implements AgentTaskIntegration {
 
     // Best-of candidates (and their subtrees) must stay independent: sibling↔candidate would
     // break candidate independence and candidate→ancestor would lobby the selecting parent
-    // mid-run. Only the existing ancestor→candidate guidance path is allowed.
-    if (
-      this.isBestOfChainUsingIndex(index, senderWorkspaceId) ||
-      this.isBestOfChainUsingIndex(index, targetId)
-    ) {
+    // mid-run. Only guidance from above is allowed.
+    if (isolations.includes("best-of")) {
       return {
         code: "refused" as const,
         reason: "Best-of candidates cannot send or receive peer messages.",
@@ -13718,9 +13660,18 @@ export class TaskService implements AgentTaskIntegration {
     return null;
   }
 
-  /** Builds the peer envelope, its payload row metadata and the trigger's attribution. */
+  /**
+   * Builds the peer envelope, its payload row metadata and the trigger's attribution. The trigger
+   * calls the sender the recipient's creator when the recipient names it so, as its <creator>
+   * prompt line does (a workspace that task(kind: "workspace") created).
+   */
   private preparePeerSendEnvelope(admission: PeerSendAdmission): PeerSendEnvelope {
-    return this.prepareAgentMessageEnvelope(admission);
+    return this.prepareAgentMessageEnvelope({
+      ...admission,
+      senderIsCreator:
+        admission.relation === "target_descendant" &&
+        creatorClaimOf(admission.targetEntry.workspace) === admission.senderWorkspaceId,
+    });
   }
 
   /** An agent message's envelope, payload metadata and fixed trigger, for any relation. */
@@ -14236,14 +14187,7 @@ export class TaskService implements AgentTaskIntegration {
     const { senderWorkspaceId, targetId, relation, tagGenerations, unrelatedConsent } = admission;
     // Chat links and @tags authorize only the currently linked pair/group, not a
     // permanent cross-runtime grant. Recheck after preparation and at queued dispatch.
-    if (
-      this.resolveAgentTreeTargetRelation(
-        freshCfg,
-        this.buildAgentTaskIndex(freshCfg).parentById,
-        senderWorkspaceId,
-        targetId
-      ) !== relation
-    ) {
+    if (this.resolveAgentTreeTargetRelation(freshCfg, senderWorkspaceId, targetId) !== relation) {
       attempt.admissionRefusal = { code: "invalid_scope" as const };
       return true;
     }
@@ -18730,6 +18674,40 @@ export class TaskService implements AgentTaskIntegration {
     });
   }
 
+  listArchiveCascadeDescendants(workspaceId: string): WorkspaceRemovalDescendant[] {
+    const config = this.config.loadConfigOrDefault();
+    return listArchiveCascadeOrder(config, workspaceId).flatMap((id) => {
+      const entry = findWorkspaceEntry(config, id);
+      if (entry == null) return [];
+      const row = entry.workspace;
+      return [
+        {
+          workspaceId: id,
+          title: coerceNonEmptyString(row.title) ?? row.name ?? id,
+          active: this.isArchiveCascadeDescendantActive(id, {
+            ...row,
+            projectPath: entry.projectPath,
+          }),
+        },
+      ];
+    });
+  }
+
+  /**
+   * A sub-agent is active by its task state, as for removal. A workspace that task(kind:
+   * "workspace") created has no task state of its own: it is active while it streams or runs a
+   * delegated turn (its mirrored execution status).
+   */
+  private isArchiveCascadeDescendantActive(
+    workspaceId: string,
+    entry: AgentTaskWorkspaceEntry
+  ): boolean {
+    if (this.aiService.isStreaming(workspaceId)) return true;
+    return entry.parentWorkspaceId != null
+      ? this.isActiveAgentTaskEntry(entry)
+      : isActiveWorkspaceTurnTaskStatus(entry.taskExecutionStatus);
+  }
+
   async removeAcknowledgedDescendantsWhileTaskTreeLocked(
     workspaceId: string,
     acknowledgedIds: string[],
@@ -19262,17 +19240,20 @@ export class TaskService implements AgentTaskIntegration {
     return tag != null && tag === getValidMessagingTag(target.messagingTag);
   }
 
-  /** Relation for messaging only; chat links and tags never enter the task ownership graph. */
+  /**
+   * Relation for messaging only, read from the creator tree (one read of config); chat links and
+   * tags never enter it.
+   */
   private resolveAgentTreeTargetRelation(
     cfg: ProjectsConfig,
-    parentById: Map<string, string>,
     senderWorkspaceId: string,
     targetId: string
   ): AgentTreeTargetRelation | null {
+    const tree = buildConfigCreatorTree(cfg);
     const sender = findWorkspaceEntry(cfg, senderWorkspaceId);
     const target = findWorkspaceEntry(cfg, targetId);
     if (sender == null || target == null) {
-      return this.resolveTaskAncestryRelation(parentById, senderWorkspaceId, targetId);
+      return this.resolveTaskAncestryRelation(tree, senderWorkspaceId, targetId);
     }
     if (
       sender.workspace.sideChatParentWorkspaceId == null &&
@@ -19281,7 +19262,7 @@ export class TaskService implements AgentTaskIntegration {
       return this.resolveNonSideChatRelation(
         sender.workspace,
         target.workspace,
-        parentById,
+        tree,
         senderWorkspaceId,
         targetId
       );
@@ -19291,7 +19272,7 @@ export class TaskService implements AgentTaskIntegration {
 
   /** A retry needs the consent grant it was first admitted under (off/on is a new grant). */
   private unrelatedConsentRevoked(
-    relation: PeerPathRelation,
+    relation: AgentMessageRouteRelation,
     unrelatedConsent: string | undefined,
     awaitedDelegatedTurn: PeerDelegatedTurnWait | undefined
   ): boolean {
@@ -19305,7 +19286,7 @@ export class TaskService implements AgentTaskIntegration {
 
   /** True when a tagged send's endpoint generations differ from its admission baseline. */
   private tagGenerationMismatch(
-    relation: PeerPathRelation,
+    relation: AgentMessageRouteRelation,
     expected: { sender: string | undefined; target: string | undefined } | undefined,
     actual: { sender: string | undefined; target: string | undefined }
   ): boolean {
@@ -19338,41 +19319,33 @@ export class TaskService implements AgentTaskIntegration {
   private resolveNonSideChatRelation(
     sender: WorkspaceConfigEntry,
     target: WorkspaceConfigEntry,
-    parentById: Map<string, string>,
+    tree: CreatorTree,
     senderWorkspaceId: string,
     targetId: string
   ): AgentTreeTargetRelation | null {
-    const ancestry = this.resolveTaskAncestryRelation(parentById, senderWorkspaceId, targetId);
+    const ancestry = this.resolveTaskAncestryRelation(tree, senderWorkspaceId, targetId);
     return ancestry === "target_unrelated" && this.sharesMessagingTag(sender, target)
       ? "target_tagged"
       : ancestry;
   }
 
-  /** Only task parent chains grant ancestry; chat links and workspace-turn ownership do not. */
+  /**
+   * Only the creator tree grants ancestry: a sub-agent and a workspace that task(kind:
+   * "workspace") created are both members of their creator's tree. Chat links do not.
+   */
   private resolveTaskAncestryRelation(
-    parentById: Map<string, string>,
+    tree: CreatorTree,
     senderWorkspaceId: string,
     targetId: string
   ): AgentTreeTargetRelation | null {
     if (senderWorkspaceId === targetId) return null;
-    if (this.isDescendantAgentTaskUsingParentById(parentById, senderWorkspaceId, targetId)) {
-      return "target_descendant";
-    }
-    if (this.isDescendantAgentTaskUsingParentById(parentById, targetId, senderWorkspaceId)) {
-      return "target_ancestor";
-    }
+    if (isCreatorDescendant(tree, senderWorkspaceId, targetId)) return "target_descendant";
+    if (isCreatorDescendant(tree, targetId, senderWorkspaceId)) return "target_ancestor";
     // Ancestor/descendant is already ruled out, so a shared root means sibling/cousin. Distinct
     // roots (including two unrelated plain workspaces, each its own root) are cross-tree.
-    const senderRoot = this.resolveRootWorkspaceIdUsingParentById(parentById, senderWorkspaceId);
-    const targetRoot = this.resolveRootWorkspaceIdUsingParentById(parentById, targetId);
-    const relation = senderRoot === targetRoot ? "peer" : "target_unrelated";
-    assert(relation !== "target_unrelated" || senderRoot !== targetRoot);
-    return relation;
-  }
-
-  /** True when the workspace or any agent-task ancestor carries best-of candidate metadata. */
-  private isBestOfChainUsingIndex(index: AgentTaskIndex, workspaceId: string): boolean {
-    return this.findNearestBestOfGroupUsingIndex(index, workspaceId) != null;
+    return creatorRootOf(tree, senderWorkspaceId) === creatorRootOf(tree, targetId)
+      ? "peer"
+      : "target_unrelated";
   }
 
   /** Nearest best-of candidate metadata on the workspace or any agent-task ancestor. */
@@ -19413,18 +19386,15 @@ export class TaskService implements AgentTaskIntegration {
     if (caller == null || !this.isUnrelatedMessagingEndpoint(caller.workspace)) {
       return { rows: [], totalMatching: 0, callerPeerMessagingRestricted: true };
     }
-    const index = this.buildAgentTaskIndex(cfg);
-    if (
-      this.isWorkflowOwnedTaskUsingIndex(index, callerWorkspaceId) ||
-      this.isBestOfChainUsingIndex(index, callerWorkspaceId)
-    ) {
+    const isolation = this.buildMessagingIsolation(cfg);
+    if (isolation.has(callerWorkspaceId)) {
       return { rows: [], totalMatching: 0, callerPeerMessagingRestricted: true };
     }
     const callerRoot = this.resolveRootWorkspaceIdUsingParentById(
-      index.parentById,
+      this.buildAgentTaskIndex(cfg).parentById,
       callerWorkspaceId
     );
-    const candidates = this.collectInstanceDiscoveryCandidates(cfg, index, page.query, {
+    const candidates = this.collectInstanceDiscoveryCandidates(cfg, isolation, page.query, {
       workspaceId: callerWorkspaceId,
       root: callerRoot,
     });
@@ -19455,26 +19425,25 @@ export class TaskService implements AgentTaskIntegration {
     return id;
   }
 
-  /**
-   * The last five visibility terms, in memory only. Not isPeerMessagingRestricted: it runs the two
-   * index predicates in the reverse order, and their ancestry walks throw on a parent cycle.
-   */
-  private isInstanceRootBusyOrRestricted(index: AgentTaskIndex, id: string): boolean {
+  /** The last five visibility terms, in memory only. */
+  private isInstanceRootBusyOrRestricted(
+    isolation: ReadonlyMap<string, MessagingIsolation>,
+    id: string
+  ): boolean {
     return (
       this.interruptedParentWorkspaceIds.has(id) ||
       this.isWorkspaceStopInProgress(id) ||
       this.getWorkspaceTurnManager().getLiveWorkspaceTurnRegistration(id) != null ||
-      // Match peer-path predicates, not a new raw-tag rule. The current index contains
-      // only task children, so ordinary roots cannot match these task restrictions.
-      this.isWorkflowOwnedTaskUsingIndex(index, id) ||
-      this.isBestOfChainUsingIndex(index, id)
+      // The peer path's isolation, not a new raw-tag rule: a workspace that task(kind:
+      // "workspace") created below an isolated task has no parent, so it reaches this list.
+      isolation.has(id)
     );
   }
 
   /** Visible roots that match the query, in config order. Probes no activity. */
   private collectInstanceDiscoveryCandidates(
     cfg: ProjectsConfig,
-    index: AgentTaskIndex,
+    isolation: ReadonlyMap<string, MessagingIsolation>,
     query: string,
     caller: InstanceDiscoveryCaller
   ): InstanceDiscoveryCandidate[] {
@@ -19483,7 +19452,7 @@ export class TaskService implements AgentTaskIntegration {
       for (const workspace of project.workspaces) {
         // The 11 visibility terms run in order and stop at the first that hides the row.
         const id = this.discoverableInstanceRootId(workspace, caller.root);
-        if (id == null || this.isInstanceRootBusyOrRestricted(index, id)) continue;
+        if (id == null || this.isInstanceRootBusyOrRestricted(isolation, id)) continue;
         const projectPath = instanceRowProjectPath(workspace, projectConfigPath);
         if (!instanceRowMatchesQuery(query, id, workspace, projectPath)) continue;
         candidates.push(toInstanceDiscoveryCandidate(id, workspace, projectPath, caller));
@@ -19533,7 +19502,8 @@ export class TaskService implements AgentTaskIntegration {
     // chain — advertising root/sibling/ancestor rows to such a caller would direct it at
     // targets it can never message. Descendant guidance stays valid, so those rows survive.
     const callerWorkflowOwned = this.isWorkflowOwnedTaskUsingIndex(index, workspaceId);
-    const callerRestricted = this.isPeerMessagingRestricted(index, workspaceId);
+    const isolation = this.buildMessagingIsolation(cfg);
+    const callerRestricted = isolation.has(workspaceId);
     const rootWorkspaceId = this.resolveRootWorkspaceIdUsingParentById(
       index.parentById,
       workspaceId
@@ -19571,8 +19541,8 @@ export class TaskService implements AgentTaskIntegration {
                   )
                 ? "ancestor"
                 : "sibling";
-        // the peer relation leg refuses a candidate's ENTIRE subtree (isBestOfChainUsingIndex walks
-        // ancestors), so discovery must mark nested children of a candidate too: inherit the
+        // the peer relation leg refuses a candidate's ENTIRE subtree (buildMessagingIsolation walks
+        // creators), so discovery must mark nested children of a candidate too: inherit the
         // nearest ancestor's candidate metadata when the row carries none of its own, keeping the
         // tree note's "bestOf metadata ⇒ not peer-addressable" rule aligned with refusal behavior.
         const bestOf = task.bestOf ?? this.findNearestBestOfGroupUsingIndex(index, task.taskId);
@@ -19624,7 +19594,7 @@ export class TaskService implements AgentTaskIntegration {
       rootEntry != null &&
       isWorkspaceArchived(rootEntry.workspace.archivedAt, rootEntry.workspace.unarchivedAt);
 
-    const relatedChats = this.listRelatedChats(cfg, index, workspaceId);
+    const relatedChats = this.listRelatedChats(cfg, isolation, workspaceId);
 
     return {
       rootWorkspaceId,
@@ -19678,11 +19648,9 @@ export class TaskService implements AgentTaskIntegration {
     return !endedNormally;
   }
 
-  private isPeerMessagingRestricted(index: AgentTaskIndex, workspaceId: string): boolean {
-    return (
-      this.isBestOfChainUsingIndex(index, workspaceId) ||
-      this.isWorkflowOwnedTaskUsingIndex(index, workspaceId)
-    );
+  /** The isolation the peer path refuses by (buildMessagingIsolation), for one config read. */
+  private buildMessagingIsolation(cfg: ProjectsConfig): ReadonlyMap<string, MessagingIsolation> {
+    return buildMessagingIsolation(cfg, (id) => this.config.getLegacyTaskVariantGroup(id));
   }
 
   private relatedChatRelationship(
@@ -19713,20 +19681,17 @@ export class TaskService implements AgentTaskIntegration {
   /** Discover direct chat links only, without joining task ownership or instance discovery. */
   private listRelatedChats(
     cfg: ProjectsConfig,
-    index: AgentTaskIndex,
+    isolation: ReadonlyMap<string, MessagingIsolation>,
     workspaceId: string
   ): NonNullable<TaskTreeAgentsResult["relatedChats"]> {
     const caller = findWorkspaceEntry(cfg, workspaceId)?.workspace;
     if (caller == null) return [];
-    if (
-      this.isInactivePeerMessagingEndpoint(caller, workspaceId) ||
-      this.isPeerMessagingRestricted(index, workspaceId)
-    )
+    if (this.isInactivePeerMessagingEndpoint(caller, workspaceId) || isolation.has(workspaceId))
       return [];
     const candidates = Array.from(cfg.projects.values()).flatMap((project) => project.workspaces);
     return candidates.flatMap((candidate) => {
       const info = this.getRelatedChatInfo(caller, candidate);
-      if (info == null || !this.isDiscoverableRelatedChat(index, candidate, info.workspaceId)) {
+      if (info == null || !this.isDiscoverableRelatedChat(isolation, candidate, info.workspaceId)) {
         return [];
       }
       return [info];
@@ -19738,13 +19703,13 @@ export class TaskService implements AgentTaskIntegration {
    * sendTreeMessage refuses a stopped target chain regardless of relationship.
    */
   private isDiscoverableRelatedChat(
-    index: AgentTaskIndex,
+    isolation: ReadonlyMap<string, MessagingIsolation>,
     candidate: WorkspaceConfigEntry,
     workspaceId: string
   ): boolean {
     return !(
       this.isInactivePeerMessagingEndpoint(candidate, workspaceId) ||
-      this.isPeerMessagingRestricted(index, workspaceId) ||
+      isolation.has(workspaceId) ||
       this.interruptedParentWorkspaceIds.has(workspaceId) ||
       this.isWorkspaceStopInProgress(workspaceId)
     );
@@ -20047,10 +20012,8 @@ export class TaskService implements AgentTaskIntegration {
   ): number {
     assert(workspaceId.length > 0, "getTaskDepth: workspaceId must be non-empty");
 
-    return this.getTaskDepthFromParentById(
-      this.buildAgentTaskIndex(config).parentById,
-      workspaceId
-    );
+    // The creator chain (R7): a workspace that task(kind: "workspace") created counts too.
+    return getTaskDepthFromConfig(config, workspaceId);
   }
 
   private getTaskDepthFromParentById(parentById: Map<string, string>, workspaceId: string): number {
