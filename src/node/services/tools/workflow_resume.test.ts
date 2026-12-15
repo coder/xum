@@ -11,6 +11,8 @@ import {
 } from "@/common/utils/workflowRetryEligibility";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
 import type { TaskService } from "@/node/services/taskService";
+import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
+import { stripWorkflowRunRecordForModel } from "@/common/utils/workflowRunMessages";
 import type { WorkflowRunAttachedEvent } from "@/common/types/stream";
 
 const mockToolCallOptions: ToolExecutionOptions<unknown> = {
@@ -248,6 +250,50 @@ describe("workflow_resume tool", () => {
       mode: "resume",
       note: expect.stringContaining("already completed"),
     });
+  });
+
+  // A tool result reaches the model whole: a result past the page size is shown as its size.
+  test("returns a completed run's result past the page size as its size", async () => {
+    using tempDir = new TestTempDir("test-workflow-resume-capped");
+    const big = { rows: "x".repeat(TOOL_TEXT_PAGE_MAX_CHARS) };
+    const completedRun = buildRun({
+      status: "completed",
+      events: [
+        { sequence: 1, type: "status", at: "2026-05-29T00:00:00.000Z", status: "running" },
+        {
+          sequence: 2,
+          type: "result",
+          at: "2026-05-29T00:00:01.000Z",
+          result: { reportMarkdown: "already done", structuredOutput: big },
+        },
+        { sequence: 3, type: "status", at: "2026-05-29T00:00:01.000Z", status: "completed" },
+      ],
+    });
+    const workflowService = buildWorkflowService({ getRun: mock(async () => completedRun) });
+    const tool = createWorkflowResumeTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      trusted: true,
+      workflowService,
+    });
+
+    const result = await tool.execute!(
+      { run_id: "wfr_resume_me", run_in_background: false, mode: null },
+      mockToolCallOptions
+    );
+
+    expect(result).toMatchObject({
+      status: "completed",
+      result: {
+        omitted: true,
+        chars: JSON.stringify({ reportMarkdown: "already done", structuredOutput: big }).length,
+      },
+    });
+    // The report is still readable: task_await pages a workflow run's reportMarkdown.
+    expect((result as { result: { note: string } }).result.note).toContain(
+      'task_await(task_ids: ["wfr_resume_me"], timeout_secs: 0)'
+    );
+    const modelFacing = stripWorkflowRunRecordForModel("workflow_resume", result);
+    expect(JSON.stringify(modelFacing).length).toBeLessThan(TOOL_TEXT_PAGE_MAX_CHARS);
   });
 
   test("marks terminal attention settled when returning an already-completed run's result", async () => {
