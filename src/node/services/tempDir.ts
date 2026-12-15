@@ -11,10 +11,9 @@ export class DisposableTempDir implements Disposable {
   public readonly path: string;
 
   constructor(prefix = "xum-temp") {
-    // Create unique temp directory
-    const id = Math.random().toString(16).substring(2, 10);
-    this.path = path.join(os.tmpdir(), `${prefix}-${id}`);
-    fs.mkdirSync(this.path, { recursive: true, mode: 0o700 });
+    // mkdtemp (mode 0o700), never a name from Math.random(): a seeded Math.random (the oracle
+    // gap check seeds it per test) repeats the name, and a recursive mkdir would share the path.
+    this.path = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
   }
 
   [Symbol.dispose](): void {
