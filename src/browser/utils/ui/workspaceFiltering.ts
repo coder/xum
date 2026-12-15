@@ -66,18 +66,34 @@ function placeInCreatorTree(
   return creatorById;
 }
 
+/**
+ * A top-level row whose stored creator is a listed row (a creator cycle, or a creator the sidebar
+ * dropped) as a view copy without that link. Callers place the rows they get again (the depth map,
+ * the filter that hides sub-agents), and once a hidden member of a cycle is gone, the cycle's
+ * other stored links read as a chain. Only this sidebar view's copy changes.
+ */
+function asTopLevelRow(
+  workspace: FrontendWorkspaceMetadata,
+  listedIds: ReadonlySet<string>
+): FrontendWorkspaceMetadata {
+  const creatorId = getCreatorWorkspaceId(workspace);
+  if (creatorId == null || !listedIds.has(creatorId)) return workspace;
+  return { ...workspace, creatorWorkspaceId: undefined };
+}
+
 /** Each workspace directly under its creator, input order kept for roots and siblings. */
 function flattenWorkspaceTree(
   workspaces: FrontendWorkspaceMetadata[]
 ): FrontendWorkspaceMetadata[] {
   const creatorById = placeInCreatorTree(workspaces);
+  const listedIds = new Set(workspaces.map((workspace) => workspace.id));
   const childrenByCreator = new Map<string, FrontendWorkspaceMetadata[]>();
   const roots: FrontendWorkspaceMetadata[] = [];
   for (const workspace of workspaces) {
     if (!creatorById.has(workspace.id)) continue;
     const creatorId = creatorById.get(workspace.id);
     if (creatorId == null) {
-      roots.push(workspace);
+      roots.push(asTopLevelRow(workspace, listedIds));
       continue;
     }
     const children = childrenByCreator.get(creatorId) ?? [];
