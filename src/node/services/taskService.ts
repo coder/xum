@@ -24194,102 +24194,16 @@ export class TaskService implements AgentTaskIntegration {
     );
 
     if (args.entry.workspace.workflowTask?.outputSchema !== undefined) {
-      const error = new Error(
-        "Workflow plan agents return { reportMarkdown, planFilePath }; do not provide schema/outputSchema."
-      );
-      let planFailureSuperseded = false;
-      let transitionedToInterrupted = false;
-      let parentWorkspaceId = args.entry.workspace.parentWorkspaceId;
-      await this.editWorkspaceEntry(
-        args.workspaceId,
-        (workspace) => {
-          transitionedToInterrupted = false;
-          planFailureSuperseded = rowSupersedes(workspace, args.streamAttemptId);
-          if (planFailureSuperseded) return;
-          transitionedToInterrupted = workspace.taskStatus !== "interrupted";
-          parentWorkspaceId = workspace.parentWorkspaceId;
-          workspace.taskStatus = "interrupted";
-          markChildGoalPauseOwed(workspace);
-          workspace.taskLaunchError = error.message;
-        },
-        { allowMissing: true }
-      );
-      if (transitionedToInterrupted) {
-        this.recordTaskInterrupted(args.workspaceId, parentWorkspaceId);
-      }
-      if (!planFailureSuperseded) await this.settleChildGoalPause(args.workspaceId);
-      // Waiters of a row another writer re-admitted belong to that attempt, not this failure.
-      if (!planFailureSuperseded) this.rejectWaiters(args.workspaceId, error);
-      await this.emitWorkspaceMetadata(args.workspaceId);
+      await this.failPlanStepThatAskedForOutputSchema(args);
       return;
     }
 
-    let planSummary: { content: string; path: string } | null = null;
-    try {
-      const info = await this.workspaceService.getInfo(args.workspaceId);
-      if (!info) {
-        log.error("Plan completion could not read workspace metadata", {
-          workspaceId: args.workspaceId,
-        });
-      } else {
-        const runtime = createRuntimeForWorkspace(info);
-        const planResult = await readPlanFile(
-          runtime,
-          await resolvePlanFileLocation(this.config, runtime, info, this.historyService.locks)
-        );
-        if (planResult.exists && planResult.content.trim().length > 0) {
-          if (planResult.path !== args.proposePlanResult.planPath) {
-            log.debug("Plan completion using canonical plan file path", {
-              workspaceId: args.workspaceId,
-              proposedPlanPath: args.proposePlanResult.planPath,
-              canonicalPlanPath: planResult.path,
-            });
-          }
-          planSummary = { content: planResult.content, path: planResult.path };
-        } else {
-          log.error("Plan completion did not find non-empty plan file content", {
-            workspaceId: args.workspaceId,
-            planPath: args.proposePlanResult.planPath,
-            canonicalPlanPath: planResult.path,
-          });
-        }
-      }
-    } catch (error: unknown) {
-      log.error("Plan completion failed to read plan file", {
-        workspaceId: args.workspaceId,
-        planPath: args.proposePlanResult.planPath,
-        error,
-      });
-    }
-
+    const planSummary = await this.readProposedPlanSummary(
+      args.workspaceId,
+      args.proposePlanResult.planPath
+    );
     if (planSummary == null) {
-      // No plan content: this propose_plan is no terminal report after all, so the attempt
-      // continues. Decide (and wake the held queue) before the completion prompt, as for any
-      // other non-report end: the prompt's admission reads a still-pending decision for its
-      // attempt as stale and would be refused, leaving the task awaiting a report forever.
-      this.streamEndLedger.resolveStreamEndDecision(
-        args.workspaceId,
-        this.streamEndLedger.findPendingStreamEndDecision(
-          args.workspaceId,
-          args.reportedAttempt,
-          args.reportedAttempt == null ? (args.streamAttemptId ?? undefined) : undefined
-        ),
-        "nonreport"
-      );
-      await this.editActiveWorkspaceEntry(
-        args.workspaceId,
-        (workspace) => {
-          if (rowSupersedes(workspace, args.streamAttemptId)) return;
-          workspace.taskStatus = "awaiting_report";
-          workspace.reportedAt = undefined;
-        },
-        { allowMissing: true }
-      );
-      await this.emitWorkspaceMetadata(args.workspaceId);
-      await this.promptTaskForRequiredCompletionTool(args.workspaceId, {
-        reason: "stream_end",
-        expectedAttemptId: args.streamAttemptId,
-      });
+      await this.askAgainForProposedPlan(args);
       return;
     }
 
@@ -24310,6 +24224,122 @@ export class TaskService implements AgentTaskIntegration {
       // A superseded report leaves the stable-id waiters to the attempt that owns the row now.
       this.rejectWaiters(args.workspaceId, new Error(finalization.message));
     }
+  }
+
+  /** A workflow plan step that asked for structured output fails: its plan is its only result. */
+  private async failPlanStepThatAskedForOutputSchema(args: {
+    workspaceId: string;
+    entry: { projectPath: string; workspace: WorkspaceConfigEntry };
+    streamAttemptId: AttemptFence;
+  }): Promise<void> {
+    const error = new Error(
+      "Workflow plan agents return { reportMarkdown, planFilePath }; do not provide schema/outputSchema."
+    );
+    let planFailureSuperseded = false;
+    let transitionedToInterrupted = false;
+    let parentWorkspaceId = args.entry.workspace.parentWorkspaceId;
+    await this.editWorkspaceEntry(
+      args.workspaceId,
+      (workspace) => {
+        transitionedToInterrupted = false;
+        planFailureSuperseded = rowSupersedes(workspace, args.streamAttemptId);
+        if (planFailureSuperseded) return;
+        transitionedToInterrupted = workspace.taskStatus !== "interrupted";
+        parentWorkspaceId = workspace.parentWorkspaceId;
+        workspace.taskStatus = "interrupted";
+        markChildGoalPauseOwed(workspace);
+        workspace.taskLaunchError = error.message;
+      },
+      { allowMissing: true }
+    );
+    if (transitionedToInterrupted) {
+      this.recordTaskInterrupted(args.workspaceId, parentWorkspaceId);
+    }
+    if (!planFailureSuperseded) await this.settleChildGoalPause(args.workspaceId);
+    // Waiters of a row another writer re-admitted belong to that attempt, not this failure.
+    if (!planFailureSuperseded) this.rejectWaiters(args.workspaceId, error);
+    await this.emitWorkspaceMetadata(args.workspaceId);
+  }
+
+  /** The plan file's non-empty content and canonical path, or null when there is none to read. */
+  private async readProposedPlanSummary(
+    workspaceId: string,
+    planPath: string
+  ): Promise<{ content: string; path: string } | null> {
+    try {
+      const info = await this.workspaceService.getInfo(workspaceId);
+      if (!info) {
+        log.error("Plan completion could not read workspace metadata", {
+          workspaceId,
+        });
+      } else {
+        const runtime = createRuntimeForWorkspace(info);
+        const planResult = await readPlanFile(
+          runtime,
+          await resolvePlanFileLocation(this.config, runtime, info, this.historyService.locks)
+        );
+        if (planResult.exists && planResult.content.trim().length > 0) {
+          if (planResult.path !== planPath) {
+            log.debug("Plan completion using canonical plan file path", {
+              workspaceId,
+              proposedPlanPath: planPath,
+              canonicalPlanPath: planResult.path,
+            });
+          }
+          return { content: planResult.content, path: planResult.path };
+        }
+        log.error("Plan completion did not find non-empty plan file content", {
+          workspaceId,
+          planPath,
+          canonicalPlanPath: planResult.path,
+        });
+      }
+    } catch (error: unknown) {
+      log.error("Plan completion failed to read plan file", {
+        workspaceId,
+        planPath,
+        error,
+      });
+    }
+
+    return null;
+  }
+
+  /**
+   * No plan content: this propose_plan is no terminal report after all, so the attempt continues
+   * and the task is asked for propose_plan again.
+   */
+  private async askAgainForProposedPlan(args: {
+    workspaceId: string;
+    reportedAttempt: OwnedTaskAttempt | undefined;
+    streamAttemptId: AttemptFence;
+  }): Promise<void> {
+    // Decide (and wake the held queue) before the completion prompt, as for any other
+    // non-report end: the prompt's admission reads a still-pending decision for its
+    // attempt as stale and would be refused, leaving the task awaiting a report forever.
+    this.streamEndLedger.resolveStreamEndDecision(
+      args.workspaceId,
+      this.streamEndLedger.findPendingStreamEndDecision(
+        args.workspaceId,
+        args.reportedAttempt,
+        args.reportedAttempt == null ? (args.streamAttemptId ?? undefined) : undefined
+      ),
+      "nonreport"
+    );
+    await this.editActiveWorkspaceEntry(
+      args.workspaceId,
+      (workspace) => {
+        if (rowSupersedes(workspace, args.streamAttemptId)) return;
+        workspace.taskStatus = "awaiting_report";
+        workspace.reportedAt = undefined;
+      },
+      { allowMissing: true }
+    );
+    await this.emitWorkspaceMetadata(args.workspaceId);
+    await this.promptTaskForRequiredCompletionTool(args.workspaceId, {
+      reason: "stream_end",
+      expectedAttemptId: args.streamAttemptId,
+    });
   }
 
   private async finalizeTerminationPhaseForReportedTask(workspaceId: string): Promise<void> {

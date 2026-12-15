@@ -163,16 +163,19 @@ const WAITING_FOR_USER_NOTE =
  */
 function withUserWaitNote<T extends { status: string; taskId: string }>(result: T): T {
   if (result.status !== "running" && result.status !== "awaiting_report") return result;
-  const workspaceId =
-    "workspaceId" in result && typeof result.workspaceId === "string"
-      ? result.workspaceId
-      : result.taskId;
-  if (!waitsForUserAnswer(workspaceId)) return result;
+  if (!waitsForUserAnswer(resultWorkspaceId(result))) return result;
   const note = "note" in result && typeof result.note === "string" ? result.note : undefined;
   return {
     ...result,
     note: note == null ? WAITING_FOR_USER_NOTE : `${note} ${WAITING_FOR_USER_NOTE}`,
   };
+}
+
+/** The workspace an await result runs in: a workspace turn names it, an agent task is it. */
+function resultWorkspaceId(result: { taskId: string }): string {
+  return "workspaceId" in result && typeof result.workspaceId === "string"
+    ? result.workspaceId
+    : result.taskId;
 }
 
 /** A completed, non-bash result with a string report: the results report paging applies to. */
