@@ -4801,6 +4801,21 @@ oracleProperty({
         build: (generated: ReclaimHistory) => reclaimAt(generated, 12, op("truncateHistory")),
       },
       {
+        name: "deleteMessages reclaimed after its compaction fence, before its rewrite",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => reclaimAt(generated, 26, op("deleteMessages")),
+      },
+      {
+        name: "truncateAfterMessage reclaimed after its compaction fence, before its rewrite",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => reclaimAt(generated, 23, op("truncateAfterMessage")),
+      },
+      {
+        name: "truncateHistory reclaimed after its compaction fence, before its rewrite",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => reclaimAt(generated, 23, op("truncateHistory")),
+      },
+      {
         name: "a boundary append reclaimed before its rotation writes the floor",
         enters: ["boundary append reclaimed after it changed the files"],
         build: (generated: ReclaimHistory) =>
