@@ -30,10 +30,10 @@ import {
 
 /**
  * A task(kind: "workspace") target with isolation "none" lives in its owner's checkout. Removing
- * the owner is refused while the target exists, archived or not. An archive or a worktree
- * deletion that would delete the checkout is refused while the target lives. Each refusal names
- * the target. Real git worktrees, a real TaskService for the sub-agent cascades, and the archive
- * hook production registers.
+ * the owner, or deleting its archived worktree, is refused while the target exists, archived or
+ * not. An archive that would delete the checkout is refused while the target lives. Each refusal
+ * names the target. Real git worktrees, a real TaskService for the sub-agent cascades, and the
+ * archive hook production registers.
  */
 
 const LENDER_ID = "lender";
@@ -181,6 +181,19 @@ describe("the owner of a living shared workspace", () => {
     const archived = await workspaceService.archive(LENDER_ID);
 
     expect(archived.success).toBe(true);
+    expectCheckoutIntact(LENDER_ID);
+  });
+
+  test("deleting the checkout of the archived owner is refused while its shared workspace is archived too", async () => {
+    await setArchiveBehavior("keep");
+    const borrowerId = await lendCheckout(LENDER_ID);
+    expect((await workspaceService.archive(borrowerId)).success).toBe(true);
+    expect((await workspaceService.archive(LENDER_ID)).success).toBe(true);
+
+    const deleted = await workspaceService.deleteWorktree(LENDER_ID);
+
+    expect(deleted.success).toBe(false);
+    expect(deleted.success ? "" : deleted.error).toContain(borrowerId);
     expectCheckoutIntact(LENDER_ID);
   });
 
