@@ -13,7 +13,11 @@ export class DisposableTempDir implements Disposable {
   constructor(prefix = "xum-temp") {
     // mkdtemp (mode 0o700), never a name from Math.random(): a seeded Math.random (the oracle
     // gap check seeds it per test) repeats the name, and a recursive mkdir would share the path.
-    this.path = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
+    // The temp folder itself is made first, as the recursive mkdir did: xum run, xum workflow and
+    // the IPC bash call make their roots here, and a TMPDIR may name a folder not made yet.
+    const tmp = os.tmpdir();
+    fs.mkdirSync(tmp, { recursive: true });
+    this.path = fs.mkdtempSync(path.join(tmp, `${prefix}-`));
   }
 
   [Symbol.dispose](): void {
