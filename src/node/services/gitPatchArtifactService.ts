@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { isChildWorkspaceAndParentDirTrustedIn } from "@/node/utils/projectTrust";
 import assert from "node:assert/strict";
 
-import type { Config, ProjectsConfig } from "@/node/config";
+import type { Config, ProjectsConfig, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import type {
   SubagentGitPatchArtifact,
   SubagentGitProjectPatchArtifact,
@@ -149,6 +149,24 @@ async function resolveAgentEditingCapability(args: {
         editingCapable: isExecLikeEditingCapableInResolvedChain(fallbackChain),
         projectScoped: false,
       };
+}
+
+/**
+ * The trunk a patch with no recorded base falls back to (its merge-base with HEAD). A sub-agent
+ * falls back to where it branched from its trunk. A workspace turn's target (no parent; its
+ * owner's store keeps its patch) has no trunk of its own, and its owner's branch says nothing
+ * about where it began, so it gets none and its patch fails closed.
+ */
+function mergeBaseFallbackTrunk(
+  cfg: ProjectsConfig,
+  ws: WorkspaceConfigEntry,
+  parentWorkspaceId: string
+): string | undefined {
+  if (ws.parentWorkspaceId !== parentWorkspaceId) return undefined;
+  return (
+    coerceNonEmptyString(ws.taskTrunkBranch) ??
+    coerceNonEmptyString(findWorkspaceEntry(cfg, parentWorkspaceId)?.workspace.name)
+  );
 }
 
 export function buildTaskBaseCommitShaByProjectPath(params: {
@@ -781,14 +799,7 @@ export class GitPatchArtifactService {
             coerceNonEmptyString(pendingProjectArtifact?.baseCommitSha) ??
             coerceNonEmptyString(taskBaseCommitShaByProjectPath[projectRepo.projectPath]);
           if (!baseCommitSha) {
-            // A sub-agent falls back to where it branched from its trunk. A workspace turn's
-            // target (no parent; its owner's store keeps its patch) has no trunk of its own, and
-            // its owner's branch says nothing about where it began, so its patch fails closed.
-            const trunkBranch =
-              ws.parentWorkspaceId === parentWorkspaceId
-                ? (coerceNonEmptyString(ws.taskTrunkBranch) ??
-                  coerceNonEmptyString(findWorkspaceEntry(cfg, parentWorkspaceId)?.workspace.name))
-                : undefined;
+            const trunkBranch = mergeBaseFallbackTrunk(cfg, ws, parentWorkspaceId);
 
             if (!trunkBranch) {
               await ensureProjectArtifact({

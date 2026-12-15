@@ -2592,13 +2592,7 @@ export class WorkspaceTurnManager {
       }
       // A target created before turns recorded their base: without one its patch would reach back
       // to where it branched, past work its owner already took. Its HEAD now is this turn's base.
-      if (
-        targetEntry != null &&
-        targetEntry.workspace.parentWorkspaceId == null &&
-        coerceNonEmptyString(targetEntry.workspace.taskBaseCommitSha) == null
-      ) {
-        await this.recordTargetBase(existingWorkspaceId);
-      }
+      await this.recordTargetBase(existingWorkspaceId);
     } else {
       let ownerContext: WorkspaceTurnAgentContext | undefined;
       // The requested agent's subagent.skip_init_hook (checkWorkspaceTurnAgentInOwner).
@@ -6413,30 +6407,44 @@ export class WorkspaceTurnManager {
    * checkout has no patch, and a scratch chat no HEAD.
    */
   private async recordTargetBase(targetWorkspaceId: string): Promise<void> {
-    if (this.workspaceTurnTargetSharesOwnerCheckout(targetWorkspaceId)) return;
-    const readBase = async () => {
-      const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), targetWorkspaceId);
-      const workspacePath = coerceNonEmptyString(entry?.workspace.path);
-      const name = coerceNonEmptyString(entry?.workspace.name);
-      if (entry == null || workspacePath == null || name == null) return;
-      const runtime = createRuntimeForWorkspace({
-        id: targetWorkspaceId,
-        runtimeConfig: entry.workspace.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG,
-        projectPath: entry.projectPath,
-        name,
-        namedWorkspacePath: workspacePath,
-      });
-      const base = await tryReadGitHeadCommitSha(runtime, workspacePath);
-      if (base == null) return;
-      await this.taskHost.editWorkspaceEntry(
-        targetWorkspaceId,
-        (workspace) => {
-          workspace.taskBaseCommitSha = base;
-        },
-        { allowMissing: true }
-      );
-    };
+    if (!this.targetLacksBase(targetWorkspaceId)) return;
+    const readBase = () => this.readTargetBase(targetWorkspaceId);
     if (!this.initStateManager.runWhenCheckoutReady(targetWorkspaceId, readBase)) await readBase();
+  }
+
+  /** A turn's own target (no parent) off its owner's checkout, with no base recorded yet. */
+  private targetLacksBase(targetWorkspaceId: string): boolean {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), targetWorkspaceId);
+    return (
+      target != null &&
+      target.workspace.parentWorkspaceId == null &&
+      coerceNonEmptyString(target.workspace.taskBaseCommitSha) == null &&
+      !this.workspaceTurnTargetSharesOwnerCheckout(targetWorkspaceId)
+    );
+  }
+
+  private async readTargetBase(targetWorkspaceId: string): Promise<void> {
+    const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), targetWorkspaceId);
+    if (entry == null) return;
+    const workspacePath = coerceNonEmptyString(entry.workspace.path);
+    const name = coerceNonEmptyString(entry.workspace.name);
+    if (workspacePath == null || name == null) return;
+    const runtime = createRuntimeForWorkspace({
+      id: targetWorkspaceId,
+      runtimeConfig: entry.workspace.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG,
+      projectPath: entry.projectPath,
+      name,
+      namedWorkspacePath: workspacePath,
+    });
+    const base = await tryReadGitHeadCommitSha(runtime, workspacePath);
+    if (base == null) return;
+    await this.taskHost.editWorkspaceEntry(
+      targetWorkspaceId,
+      (workspace) => {
+        workspace.taskBaseCommitSha = base;
+      },
+      { allowMissing: true }
+    );
   }
 
   async countActiveWorkspaceTurns(
