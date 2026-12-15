@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import { isWorkspaceArchived } from "@/common/utils/archive";
-import { buildCreatorTree, listCreatorDescendants } from "@/common/utils/creatorTree";
 import { normalizeAgentId } from "@/common/utils/agentIds";
 import {
   isActiveWorkspaceTurnTaskStatus,
@@ -78,61 +77,6 @@ export function buildAgentTaskIndex(config: ProjectsConfig): AgentTaskIndex {
   }
 
   return { byId, childrenByParent, parentById };
-}
-
-/** Why task_send_message isolates a workspace (buildMessagingIsolation). */
-export type MessagingIsolation = "workflow" | "best-of";
-
-/**
- * Each isolated workspace and why: it or one of its creators in the creator tree (creatorTree.ts)
- * is workflow-owned or a best-of candidate. task_send_message refuses such a sender and such a
- * target unless the target is the sender's own descendant, whom a creator may always guide
- * (TaskService.refusePeerSendByIsolation): workflow tasks hand results to the workflow journal,
- * and candidates stay independent of the parent that picks among them. The walk follows creators,
- * not parentWorkspaceId, so a workspace that task(kind: "workspace") created below such a task is
- * isolated with it, as a sub-agent of it is. Workflow ownership wins where both apply. So the
- * prompt of an isolated sub-agent names no creator to message, and discovery offers it nothing.
- */
-export function buildMessagingIsolation(
-  config: ProjectsConfig,
-  legacyBestOfGroup: (workspaceId: string) => unknown
-): ReadonlyMap<string, MessagingIsolation> {
-  const rowById = firstRowById(config);
-  const tree = buildCreatorTree(rowById.values());
-  const isolation = new Map<string, MessagingIsolation>();
-  const place = (id: string, inherited: MessagingIsolation | undefined) => {
-    const own = ownMessagingIsolation(rowById.get(id), legacyBestOfGroup(id));
-    // Workflow ownership wins, then the workspace's own isolation, then its creator's.
-    const kind = inherited === "workflow" ? inherited : (own ?? inherited);
-    if (kind != null) isolation.set(id, kind);
-  };
-  for (const topId of rowById.keys()) {
-    if (tree.creatorById.has(topId)) continue;
-    place(topId, undefined);
-    // Breadth first, each after its creator, so a creator's isolation is known before its own.
-    for (const { id, creatorId } of listCreatorDescendants(tree, topId)) {
-      place(id, isolation.get(creatorId));
-    }
-  }
-  return isolation;
-}
-
-/** The first row of each id, as the creator tree and findWorkspaceEntry read it (#4550). */
-function firstRowById(config: ProjectsConfig): Map<string, WorkspaceConfigEntry> {
-  const rowById = new Map<string, WorkspaceConfigEntry>();
-  for (const workspace of [...config.projects.values()].flatMap((project) => project.workspaces)) {
-    if (workspace.id && !rowById.has(workspace.id)) rowById.set(workspace.id, workspace);
-  }
-  return rowById;
-}
-
-/** The isolation a row's own metadata asks for. */
-function ownMessagingIsolation(
-  row: WorkspaceConfigEntry | undefined,
-  legacyBestOfGroup: unknown
-): MessagingIsolation | undefined {
-  if (row?.workflowTask != null) return "workflow";
-  return (row?.bestOf ?? legacyBestOfGroup) != null ? "best-of" : undefined;
 }
 
 export function isDescendantAgentTaskUsingParentById(

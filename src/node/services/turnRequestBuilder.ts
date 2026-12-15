@@ -1,6 +1,6 @@
 import { lazyFileToolSandboxGate } from "@/node/services/agentSandbox/fileToolSandbox";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
-import { buildMessagingIsolation } from "@/node/services/agentTaskIndex";
+import { buildMessagingIsolation } from "@/node/config/messagingIsolation";
 import { withExecutionScope } from "./tools/withExecutionScope";
 import { resolveTaskOutputSchema } from "@/node/services/taskStructuredOutput";
 import { getArtifactShelfRoot } from "@/node/services/artifactShelf";

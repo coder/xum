@@ -138,6 +138,10 @@ import { isProviderAutoRouteEligible } from "@/node/utils/providerRequirements";
 import { getContainerName as getDockerContainerName } from "@/node/runtime/DockerRuntime";
 import { deriveProjectHierarchy } from "@/common/utils/subProjects";
 import { backfillCreatorWorkspaceIds, relinkCreatedWorkspaces } from "./creatorWorkspaceIds";
+import {
+  keepIsolationOfCreatedWorkspaces,
+  normalizeInheritedMessagingIsolation,
+} from "./messagingIsolation";
 import { deriveSharedTaskCheckouts } from "./sharedTaskCheckouts";
 import { loadOrCreateInstallationId } from "./installationIdentity";
 import {
@@ -1147,7 +1151,9 @@ function normalizeProjectRuntimeSettings(projectConfig: ProjectConfig): ProjectC
 
   const workspaces = Array.isArray(record.workspaces) ? record.workspaces : [];
   next.workspaces = workspaces.map((workspace) =>
-    normalizePersistedWorkspace(normalizeBirthStamp(workspace))
+    normalizePersistedWorkspace(
+      normalizeBirthStamp(normalizeInheritedMessagingIsolation(workspace))
+    )
   );
 
   const projectKind = normalizeProjectKind(record.projectKind);
@@ -5901,7 +5907,8 @@ export class Config {
    */
   /**
    * Deregister a workspace. The workspaces it created move up to its own creator in the same
-   * write (relinkCreatedWorkspaces); returns their IDs, whose nesting the caller republishes.
+   * write (relinkCreatedWorkspaces), keeping the messaging isolation they inherited from it
+   * (keepIsolationOfCreatedWorkspaces); returns their IDs, whose nesting the caller republishes.
    */
   async removeWorkspace(workspaceId: string, options?: { removalId?: string }): Promise<string[]> {
     let moved: string[] = [];
@@ -5914,6 +5921,9 @@ export class Config {
           throw new Error(`Workspace ${workspaceId} is no longer held by this removal`);
         }
       }
+      keepIsolationOfCreatedWorkspaces(config, workspaceId, (id) =>
+        this.getLegacyTaskVariantGroup(id)
+      );
       moved = relinkCreatedWorkspaces(config.projects, workspaceId);
       let workspaceFound = false;
 

@@ -207,7 +207,10 @@ describe("TaskService messaging in the creator tree", () => {
       const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
       const { taskService } = createTaskServiceHarness(config, { workspaceService });
 
+      // Each check sends its guidance with new text: the peer path drops a repeated message.
+      let check = 0;
       async function expectIsolated(id: string): Promise<void> {
+        check += 1;
         expect(taskService.listTaskTreeAgents(id).callerPeerMessagingRestricted).toBe(true);
         for (const [sender, target] of [
           [id, "root"],
@@ -219,9 +222,9 @@ describe("TaskService messaging in the creator tree", () => {
           );
         }
         expect(sendMessage).not.toHaveBeenCalled();
-        expect(await taskService.sendAgentTreeMessage("root", id, "Guidance")).toMatchObject(
-          Ok({ relation: "target_descendant" })
-        );
+        expect(
+          await taskService.sendAgentTreeMessage("root", id, `Guidance ${check}`)
+        ).toMatchObject(Ok({ relation: "target_descendant" }));
         sendMessage.mockClear();
       }
 

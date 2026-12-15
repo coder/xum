@@ -13,7 +13,7 @@ import {
   testTaskSettings,
 } from "@/node/services/taskService.testHarness";
 import { AgentPeerMessageBroker } from "@/node/services/agentPeerMessageBroker";
-import { buildMessagingIsolation } from "@/node/services/agentTaskIndex";
+import { buildMessagingIsolation } from "@/node/config/messagingIsolation";
 import {
   collectFullHistory,
   createTaskServiceHarness,

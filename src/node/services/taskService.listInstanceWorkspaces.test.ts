@@ -1,7 +1,7 @@
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
-import type { MessagingIsolation } from "@/node/services/agentTaskIndex";
+import type { MessagingIsolation } from "@/common/schemas/project";
 import {
   createAIServiceMocks,
   createTestConfig,

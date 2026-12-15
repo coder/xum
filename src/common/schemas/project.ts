@@ -102,6 +102,13 @@ export const DelegatedCreationMarkSchema = z.object({
   interruptedAt: z.string().min(1).optional(),
 });
 
+/**
+ * Why task_send_message isolates a workspace: it or one of its creators is a workflow task
+ * ("workflow") or a best-of candidate ("best-of"). See buildMessagingIsolation.
+ */
+export const MessagingIsolationSchema = z.enum(["workflow", "best-of"]);
+export type MessagingIsolation = z.infer<typeof MessagingIsolationSchema>;
+
 export const WorkspaceConfigSchema = z.object({
   path: z.string().meta({
     description: "Absolute path to workspace directory - REQUIRED for backward compatibility",
@@ -186,6 +193,10 @@ export const WorkspaceConfigSchema = z.object({
   sideChatParentWorkspaceId: z.string().optional().meta({
     description:
       'If set, this workspace is an ephemeral /side chat forked from the given workspace: its `path` points at that workspace\'s checkout (with taskIsolation "none"), and it is discarded when the user leaves it or the backend restarts.',
+  }),
+  inheritedMessagingIsolation: MessagingIsolationSchema.optional().meta({
+    description:
+      'Messaging isolation this workspace kept when the isolated task that created it, or one of that task\'s creators, was removed: a workflow task ("workflow") or a best-of candidate ("best-of"). Removal moves the workspace up to its creator\'s own creator, which carries no workflowTask or bestOf, so the isolation is written here in the same config write. task_send_message then refuses its peer messages as before. Set only by workspace removal.',
   }),
   memoryOwnerWorkspaceId: z.string().optional().meta({
     description:

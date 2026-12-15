@@ -62,7 +62,6 @@ export { ForegroundWaitBackgroundedError } from "@/node/services/taskWaiters";
 import {
   ACTIVE_AGENT_TASK_STATUSES,
   buildAgentTaskIndex,
-  buildMessagingIsolation,
   countActiveAgentTasks,
   hasActiveDescendantAgentTasksUsingIndex,
   isActiveAgentTaskEntry,
@@ -72,8 +71,9 @@ import {
   resolveWorkspaceAISettings,
   type AgentTaskIndex,
   type AgentTaskWorkspaceEntry,
-  type MessagingIsolation,
 } from "@/node/services/agentTaskIndex";
+import { buildMessagingIsolation } from "@/node/config/messagingIsolation";
+import type { MessagingIsolation } from "@/common/schemas/project";
 import type { SubagentAttemptSettlementSource } from "@/node/services/subagentAttemptSettlements";
 import { isTaskAttemptId, newTaskAttemptId } from "@/node/utils/taskAttemptId";
 import type { HistoryService } from "@/node/services/historyService";
