@@ -13,7 +13,9 @@
  * Do not add a pass that rewrites redaction output after the existing passes: an output change
  * after a context-dependent pass (URL userinfo bounds, cookie frames) can make inputs that redact
  * stably redact differently on a second pass (#8126). Whether position-tracked removal is allowed
- * is open in #8143.
+ * is open in #8143. The one exception is the reading of a note's JSON strings (see `decodedTexts`,
+ * decided on 2026-12-15): its markers go over spans of the note, and a text that it adds to is read
+ * again until it stays (see `redactSecretLike`).
  */
 
 import assert from "@/common/utils/assert";
@@ -36,23 +38,31 @@ interface Edit extends Span {
 }
 
 /**
+ * Where each of the ascending `places` of the text before a pass is in the text after it, or -1
+ * where an edit replaced it (and where it already was -1).
+ */
+function followPlaces(places: readonly number[], edits: readonly Edit[]): number[] {
+  const followed: number[] = [];
+  let shift = 0;
+  let next = 0;
+  for (const place of places) {
+    while (place !== -1 && next < edits.length && edits[next].at + edits[next].removed <= place) {
+      shift += edits[next].added - edits[next].removed;
+      next++;
+    }
+    const replaced = place === -1 || (next < edits.length && edits[next].at <= place);
+    followed.push(replaced ? -1 : place + shift);
+  }
+  return followed;
+}
+
+/**
  * Where positions of the text before a pass are in the text after it. Both lists are ascending. A
  * position that an edit replaced is gone.
  */
 function followPositions(positions: number[], edits: Edit[]): number[] {
-  const followed: number[] = [];
-  let shift = 0;
-  let next = 0;
-  for (const position of positions) {
-    while (next < edits.length && edits[next].at + edits[next].removed <= position) {
-      shift += edits[next].added - edits[next].removed;
-      next++;
-    }
-    // mutation-equivalent: no edit starts at a tracked `]`, a marker's head comes before it
-    if (next < edits.length && edits[next].at <= position) continue;
-    followed.push(position + shift);
-  }
-  return followed;
+  // mutation-equivalent: no edit starts at a tracked `]`, a marker's head comes before it
+  return followPlaces(positions, edits).filter((place) => place !== -1);
 }
 
 /**
@@ -1236,24 +1246,29 @@ function readsBehindKeys(
 
 /**
  * Which passes took a value out: main's regex passes, the reader that runs before the key pass, or
- * main's key and `Bearer` reads (`MAIN_READS`, only for the guards). The write guard compares each
- * apart, so its verdict on the regex passes' values is main's own: a value the reader takes out of
- * the previous text never excuses one the regex takes out of the new.
+ * main's key and `Bearer` reads (`MAIN_READS`, only for the guards), each on the note itself, or any
+ * of them on a text that one of the note's JSON strings holds (`decoded`, see `decodedTexts`). The
+ * write guard compares each apart, so its verdict on the regex passes' values is main's own: a value
+ * the reader takes out of the previous text never excuses one the regex takes out of the new.
  */
-type RemovalSource = "regex" | "reader" | "main";
+type RemovalSource = "regex" | "reader" | "main" | "decoded";
+
+/** What the passes wrote, and every edit they made on the way, pass by pass, for `placesAfter`. */
+interface Passes {
+  text: string;
+  artifacts: number[];
+  edits: Edit[][];
+}
 
 /**
- * The standalone patterns, in order, and where each `]` that the signed-URL pattern added ended up in
- * the result. The edits of a pass are logged only once a `]` is tracked: a text without one costs
- * what it cost before.
+ * The standalone patterns, in order, where each `]` that the signed-URL pattern added ended up in
+ * the result, and the edits of each pattern.
  */
-function redactStandalone(
-  text: string,
-  fromRegex: (removed: string) => void
-): { text: string; artifacts: number[] } {
+function redactStandalone(text: string, fromRegex: (removed: string) => void): Passes {
   let redacted = text;
   let artifacts: number[] = [];
-  let edits: Edit[] | null = null;
+  const passes: Edit[][] = [];
+  let edits: Edit[] = [];
   let added: number[] | null = null;
   // mutation-equivalent: every pattern starts its own count at 0 below
   let shift = 0;
@@ -1262,21 +1277,23 @@ function redactStandalone(
     if (MARKER_HEAD.test(match) && whole.charAt(offset + match.length) === "]") {
       (added ??= []).push(offset + shift + REDACTED.length - 1);
     }
-    edits?.push({ at: offset, removed: match.length, added: REDACTED.length });
+    edits.push({ at: offset, removed: match.length, added: REDACTED.length });
     shift += REDACTED.length - match.length;
     return REDACTED;
   };
   for (const pattern of STANDALONE_SECRET_PATTERNS) {
-    edits = artifacts.length === 0 ? null : [];
+    edits = [];
     added = null;
     shift = 0;
     redacted = redacted.replace(pattern, replaceStandalone);
-    if (edits !== null) artifacts = followPositions(artifacts, edits);
+    // mutation-equivalent: with nothing tracked, following moves nothing
+    if (artifacts.length > 0) artifacts = followPositions(artifacts, edits);
     // Only the signed-URL pattern adds, and no pattern before it tracked anything, so the two lists
     // are never both in play and the result stays ascending. `removeAt` asserts it.
     if (added !== null) artifacts = [...artifacts, ...added];
+    passes.push(edits);
   }
-  return { text: redacted, artifacts };
+  return { text: redacted, artifacts, edits: passes };
 }
 
 /**
@@ -1295,20 +1312,27 @@ function runRedactionPasses(
   text: string,
   onRemoved: (removed: string, source: RemovalSource) => void,
   readsMain = false
-): { text: string; artifacts: number[] } {
+): Passes {
   const fromRegex = (removed: string): void => onRemoved(removed, "regex");
   // First, while the value is still whole: a standalone pattern that redacts the head of a cookie
   // would end the value there and leave its tail readable.
+  const cookieEdits: Edit[] = [];
   const afterCookies = text.replace(
     COOKIE_HEADER_PATTERN,
-    (match: string, prefix: string, opener: string | undefined) => {
+    (match: string, prefix: string, opener: string | undefined, offset: number) => {
       // mutation-equivalent: `opener` is undefined or a string, and "" or undefined both add nothing
       const kept = `${prefix}${opener ?? ""}`;
       fromRegex(match.slice(kept.length));
+      cookieEdits.push({
+        at: offset + kept.length,
+        removed: match.length - kept.length,
+        added: REDACTED.length,
+      });
       return `${kept}${REDACTED}`;
     }
   );
-  const { text: redacted, artifacts } = redactStandalone(afterCookies, fromRegex);
+  const standalone = redactStandalone(afterCookies, fromRegex);
+  const { text: redacted, artifacts } = standalone;
   // On the text the key pass and the reader read, as main's key read read main's.
   if (readsMain) {
     for (const pattern of MAIN_READS) {
@@ -1345,13 +1369,351 @@ function runRedactionPasses(
     keys.edits,
     reads.flatMap((read) => read.edits)
   );
-  return { text: marked.text, artifacts: followPositions(artifacts, marked.edits) };
+  return {
+    text: marked.text,
+    artifacts: followPositions(artifacts, marked.edits),
+    edits: [cookieEdits, ...standalone.edits, marked.edits],
+  };
 }
 
-/** Replaces common credential shapes with `[redacted]`. */
+/**
+ * Where each of the ascending `positions` of the text that `passes` read stands in what
+ * `redactSecretLike` returns of it (their text without the artifacts), or -1 where a marker took
+ * the character.
+ */
+function placesAfter(positions: readonly number[], passes: Passes): number[] {
+  let places = positions;
+  // mutation-equivalent: a pass with no edits moves no place
+  for (const edits of passes.edits) if (edits.length > 0) places = followPlaces(places, edits);
+  // An artifact is a `]` that a marker added, so no character of the text stands at one.
+  return places.map((place) =>
+    place === -1 ? -1 : place - (lastAtOrBefore(passes.artifacts, place) + 1)
+  );
+}
+
+/**
+ * The ascending, apart `spans` of the text that `edits` wrote as spans of the text before them: an
+ * end inside a marker goes to that end of what the marker replaced. One pass over both lists.
+ */
+function spansBeforeEdits(spans: readonly Span[], edits: readonly Edit[]): Span[] {
+  const before: Span[] = [];
+  // The first edit whose marker the start (or the end) is not past yet, and the shift before it.
+  let startNext = 0;
+  let startShift = 0;
+  let endNext = 0;
+  let endShift = 0;
+  const written = (index: number, shift: number): number => edits[index].at + shift;
+  for (const span of spans) {
+    const end = span.at + span.removed;
+    while (
+      startNext < edits.length &&
+      written(startNext, startShift) + edits[startNext].added <= span.at
+    ) {
+      startShift += edits[startNext].added - edits[startNext].removed;
+      startNext++;
+    }
+    while (endNext < edits.length && written(endNext, endShift) + edits[endNext].added < end) {
+      endShift += edits[endNext].added - edits[endNext].removed;
+      endNext++;
+    }
+    const at =
+      startNext < edits.length && written(startNext, startShift) <= span.at
+        ? edits[startNext].at
+        : span.at - startShift;
+    const to =
+      endNext < edits.length && written(endNext, endShift) < end
+        ? edits[endNext].at + edits[endNext].removed
+        : end - endShift;
+    before.push({ at, removed: to - at });
+  }
+  return before;
+}
+
+/** `spans` in order, with those that overlap or touch as one. */
+function mergeSpans(spans: Span[]): Span[] {
+  const merged: Span[] = [];
+  for (const span of spans.sort((a, b) => a.at - b.at)) {
+    const last = merged.at(-1);
+    if (last !== undefined && span.at <= last.at + last.removed) {
+      last.removed = Math.max(last.removed, span.at + span.removed - last.at);
+    } else merged.push({ ...span });
+  }
+  return merged;
+}
+
+/** The spans of the text that `passes` read whose characters their output does not show. */
+function takenSpans(passes: Passes): Span[] {
+  const spans: Span[] = [];
+  passes.edits.forEach((edits, pass) => {
+    let before: Span[] = edits;
+    // mutation-equivalent: a pass with no edits moves no span, and no span moves none
+    for (let earlier = pass - 1; earlier >= 0 && before.length > 0; earlier--) {
+      if (passes.edits[earlier].length > 0)
+        before = spansBeforeEdits(before, passes.edits[earlier]);
+    }
+    spans.push(...before);
+  });
+  return mergeSpans(spans);
+}
+
+// A note is often JSON, or holds it: the memory harvest writes a tool result as JSON
+// (memoryToolText.ts serializeToolValue), and a tool's output can hold JSON of its own. The passes
+// read such a text as it stands, so a run of backslashes has to tell them how deep a quote or a line
+// break sits, and it does not: a Windows path (`C:\new`) reads like an escaped line break, and an
+// item of a list of strings reads on into the next. So every JSON string of the note is decoded, and
+// so is every JSON string that a decoded text holds, down to `JSON_LAYERS_MAX` layers, and the passes
+// read each decoded text as raw text. The note's own reading stays, and the output takes the union:
+// what any reading takes. A note escaped once or twice then hides what its raw text hides, and a text
+// that only looks escaped (a quoted Windows path in a shell command) loses nothing that the note's
+// own reading takes. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15, Option A on PR 8699.
+
+/** Notes escaped once or twice (the laws' domain), and one layer more. */
+const JSON_LAYERS_MAX = 3;
+/** What the character after a backslash in a JSON string stands for, but `u` and its four hex digits. */
+const JSON_ESCAPES: ReadonlyMap<string, string> = new Map([
+  ['"', '"'],
+  ["\\", "\\"],
+  ["/", "/"],
+  ["b", "\b"],
+  ["f", "\f"],
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+]);
+const HEX_DIGITS = /^[0-9a-fA-F]*$/;
+const UNICODE_ESCAPE_DIGITS = 4;
+/** What a JSON string's characters stop at: its close, an escape, or a character it cannot hold. */
+// eslint-disable-next-line no-control-regex -- a JSON string holds no control character raw
+const STRING_STOP = /["\\\x00-\x1f]/g;
+
+/**
+ * A text that a JSON string of the note holds, and where its characters stand in the note: the
+ * character at `i` came from `origin(i)` up to `origin(i + 1)` (an escape is all of its sequence).
+ */
+interface DecodedText {
+  text: string;
+  origin: (position: number) => number;
+}
+
+/** The first `"` at or after `from` that no backslash right before it escapes, or -1. */
+function nextOpeningQuote(text: string, from: number): number {
+  let open = text.indexOf('"', from);
+  while (open > 0 && text.charCodeAt(open - 1) === BACKSLASH) open = text.indexOf('"', open + 1);
+  return open;
+}
+
+/**
+ * The text of the JSON string whose content starts at `start` and holds an escape at `escapeAt`, and
+ * where it ends (its close, or where the end of the text cuts it), or null where it breaks the
+ * grammar, with the position it broke at.
+ */
+function decodeEscapes(
+  text: string,
+  start: number,
+  escapeAt: number,
+  origin: (position: number) => number
+): { decoded: DecodedText | null; end: number } {
+  const chars: string[] = [];
+  const starts: number[] = [];
+  for (let at = start; at < escapeAt; at++) {
+    chars.push(text.charAt(at));
+    starts.push(origin(at));
+  }
+  let at = escapeAt;
+  for (;;) {
+    const char = text.charAt(at);
+    if (at === text.length || char === '"') break;
+    if (char < " ") return { decoded: null, end: at };
+    if (char !== "\\") {
+      chars.push(char);
+      starts.push(origin(at));
+      at++;
+      continue;
+    }
+    const escape = text.charAt(at + 1);
+    const length = escape === "u" ? 2 + UNICODE_ESCAPE_DIGITS : 2;
+    const digits = text.slice(at + 2, at + length);
+    const meaning =
+      escape !== "u"
+        ? JSON_ESCAPES.get(escape)
+        : digits.length === UNICODE_ESCAPE_DIGITS && HEX_DIGITS.test(digits)
+          ? String.fromCharCode(Number.parseInt(digits, 16))
+          : undefined;
+    if (meaning === undefined) {
+      // An escape that the end of the text cuts ends the string before it.
+      if (at + length > text.length && HEX_DIGITS.test(digits)) break;
+      return { decoded: null, end: at };
+    }
+    chars.push(meaning);
+    starts.push(origin(at));
+    at += length;
+  }
+  const end = origin(at);
+  return {
+    decoded: { text: chars.join(""), origin: (position) => starts[position] ?? end },
+    end: at,
+  };
+}
+
+/**
+ * The texts that the JSON strings of `text` hold, with `origin` mapping a position of `text` to the
+ * note. A string opens at a `"` that no backslash escapes: behind one, the quote belongs to a string
+ * escaped once more, whose text around it is only a fragment here. A string is that `"`, then
+ * characters of which none is below U+0020, a backslash before one of `"\/bfnrt`, or `\u` and four
+ * hex digits, then a `"`, or the end of the text, which a cap may cut it at. Where a string breaks
+ * that grammar there is none, and the scan goes on from where it broke: a `"` before that point would
+ * have closed the string, so no string starts in between. Each character is read once.
+ */
+function decodeJsonStrings(text: string, origin: (position: number) => number): DecodedText[] {
+  const decoded: DecodedText[] = [];
+  let open = nextOpeningQuote(text, 0);
+  while (open !== -1) {
+    const start = open + 1;
+    STRING_STOP.lastIndex = start;
+    const stop = STRING_STOP.exec(text);
+    let end = stop?.index ?? text.length;
+    if (stop !== null && stop[0] === "\\") {
+      const string = decodeEscapes(text, start, end, origin);
+      end = string.end;
+      if (string.decoded === null) {
+        open = nextOpeningQuote(text, end);
+        continue;
+      }
+      decoded.push(string.decoded);
+    } else if (stop !== null && stop[0] !== '"') {
+      open = nextOpeningQuote(text, end);
+      continue;
+    } else if (end > start) {
+      decoded.push({
+        text: text.slice(start, end),
+        origin: (position) => origin(start + position),
+      });
+    }
+    open = end >= text.length ? -1 : nextOpeningQuote(text, end + 1);
+  }
+  return decoded;
+}
+
+/** The texts that the JSON strings of `text` hold, and those their own strings hold, by layer. */
+function decodedTexts(text: string): DecodedText[] {
+  const all: DecodedText[] = [];
+  let layer = decodeJsonStrings(text, (position) => position);
+  for (let depth = 1; layer.length > 0; depth++) {
+    for (const decoded of layer) all.push(decoded);
+    if (depth === JSON_LAYERS_MAX) break;
+    layer = layer.flatMap((outer) => decodeJsonStrings(outer.text, outer.origin));
+  }
+  return all;
+}
+
+/**
+ * What the passes take out of each decoded text read so far, by its text. A note's strings repeat
+ * (the keys of a list of JSON objects), and so do those of the next round's text, so each distinct
+ * text is read once.
+ */
+type TakenByText = Map<string, readonly Span[]>;
+
+/** The spans of `text` whose characters the passes take. */
+function takenFromDecodedText(text: string): Span[] {
+  // A marker that the passes take and write back as it was (`?sig=[redacted]`) takes nothing.
+  return takenSpans(runRedactionPasses(text, () => undefined)).filter((span) => {
+    const end = span.at + span.removed;
+    return !MARKER_HEAD.test(text.slice(span.at, end)) || text.charAt(end) !== "]";
+  });
+}
+
+/** The spans of the note whose characters the passes take out of some decoded text. */
+function takenFromDecodedTexts(decoded: readonly DecodedText[], known: TakenByText): Span[] {
+  const taken: Span[] = [];
+  for (const { text, origin } of decoded) {
+    let spans = known.get(text);
+    // mutation-equivalent: reading a text again takes the spans it took
+    if (spans === undefined) {
+      spans = takenFromDecodedText(text);
+      known.set(text, spans);
+    }
+    for (const span of spans) {
+      const at = origin(span.at);
+      taken.push({ at, removed: origin(span.at + span.removed) - at });
+    }
+  }
+  return mergeSpans(taken);
+}
+
+/** What of the ascending, apart `spans` lies outside the ascending, apart `taken`. */
+function spansOutside(spans: readonly Span[], taken: readonly Span[]): Span[] {
+  const outside: Span[] = [];
+  let next = 0;
+  for (const span of spans) {
+    let at = span.at;
+    const end = span.at + span.removed;
+    while (next < taken.length && taken[next].at + taken[next].removed <= at) next++;
+    for (let index = next; at < end && index < taken.length && taken[index].at < end; index++) {
+      if (taken[index].at > at) outside.push({ at, removed: taken[index].at - at });
+      at = Math.max(at, taken[index].at + taken[index].removed);
+    }
+    if (at < end) outside.push({ at, removed: end - at });
+  }
+  return outside;
+}
+
+/**
+ * The passes over `text`, with a marker over each character that the reading of a text that its JSON
+ * strings hold takes (see `decodedTexts`), and whether such a reading took one that the passes left.
+ */
+function redactOnce(text: string, known: TakenByText): { text: string; decodedTook: boolean } {
+  const passes = runRedactionPasses(text, () => undefined);
+  const redacted = removeAt(passes.text, passes.artifacts);
+  const taken = takenFromDecodedTexts(decodedTexts(text), known);
+  // mutation-equivalent: with nothing taken out of a decoded text, nothing below is left of it
+  if (taken.length === 0) return { text: redacted, decodedTook: false };
+  // What a decoded text's reading takes and the text's own reading left, as spans of its output.
+  const left = spansOutside(taken, takenSpans(passes));
+  // mutation-equivalent: with no span left, the markers below are none and the next round writes the
+  // same text
+  if (left.length === 0) return { text: redacted, decodedTook: false };
+  const places = placesAfter(
+    left.map((span) => span.at),
+    passes
+  );
+  const spans = left.map((span, index) => ({ at: places[index], removed: span.removed }));
+  // A marker that one of them touches is its own: one marker goes over both.
+  for (const span of spans) {
+    if (redacted.startsWith(REDACTED, span.at + span.removed)) span.removed += REDACTED.length;
+    if (span.at >= REDACTED.length && redacted.startsWith(REDACTED, span.at - REDACTED.length)) {
+      span.at -= REDACTED.length;
+      span.removed += REDACTED.length;
+    }
+  }
+  return { text: writeMarkers(redacted, spans, []).text, decodedTook: true };
+}
+
+/**
+ * How many times `redactSecretLike` reads a text, at most, once a decoded text's reading took a
+ * character that the passes left.
+ */
+const REDACTION_ROUNDS_MAX = 4;
+
+/**
+ * Replaces common credential shapes with `[redacted]`, in the text and in every text that its JSON
+ * strings hold (see `decodedTexts`): the marker goes over each character that a reading takes.
+ *
+ * A marker that a decoded text's reading writes can join what a frame kept apart (a line, a quoted
+ * argument), and the passes then read the output on past it. So once such a reading took something,
+ * the output is read again until it stays as it is: what a second redaction would take, the first
+ * already took (#8126). A text that no decoded reading adds to comes out of one round, as on main.
+ */
 export function redactSecretLike(text: string): string {
-  const { text: redacted, artifacts } = runRedactionPasses(text, () => undefined);
-  return removeAt(redacted, artifacts);
+  const known: TakenByText = new Map();
+  let round = redactOnce(text, known);
+  if (!round.decodedTook) return round.text;
+  for (let rounds = 1; rounds < REDACTION_ROUNDS_MAX; rounds++) {
+    const again = redactOnce(round.text, known);
+    // mutation-equivalent: a text that stays as it is stays so in every later round
+    if (again.text === round.text) break;
+    round = again;
+  }
+  return round.text;
 }
 
 // A value can go on after a marker. A pass that redacts part of a value leaves the marker inside it
@@ -1466,6 +1828,49 @@ function holdsNewTail(held: string[], now: string[]): boolean {
 // 8228: each rule that accepted a cookie header's marker left a way to glue a value onto it (a word
 // or a second quoted segment behind its closing quote, which the shell joins onto the header).
 
+/** A marker, or its head, that a pattern reads as a value and writes back as it was. */
+const MARKER_READ_AS_VALUE = /^\[redacted\]?$/i;
+
+/** What the guards' passes take out of each decoded text read so far, by its text (see `TakenByText`). */
+type ValuesByText = Map<string, readonly string[]>;
+
+/**
+ * The passes over `text` with main's reads, for the guards, after `onRemoved` heard what they took
+ * out of it and, as `decoded`, what they take out of every text that its JSON strings hold.
+ */
+function readForGuards(
+  text: string,
+  onRemoved: (removed: string, source: RemovalSource) => void,
+  known: ValuesByText
+): Passes {
+  const passes = runRedactionPasses(text, onRemoved, true);
+  for (const { text: decoded } of decodedTexts(text)) {
+    for (const removed of valuesOfDecodedText(decoded, known)) onRemoved(removed, "decoded");
+  }
+  return passes;
+}
+
+/**
+ * What the passes with main's reads take out of a decoded text, read once per distinct text. A
+ * marker that they take is no value: the reading of the note itself already counts the markers that
+ * main's guard counts (`Cookie: [redacted]`).
+ */
+function valuesOfDecodedText(text: string, known: ValuesByText): readonly string[] {
+  const held = known.get(text);
+  // mutation-equivalent: reading a text again takes the values it took
+  if (held !== undefined) return held;
+  const values: string[] = [];
+  runRedactionPasses(
+    text,
+    (removed) => {
+      if (!MARKER_READ_AS_VALUE.test(removed)) values.push(removed);
+    },
+    true
+  );
+  known.set(text, values);
+  return values;
+}
+
 /**
  * True when `updated` holds a credential shape `previous` did not: the values redaction takes out
  * of `updated` are not all among (as a multiset) those it takes out of `previous`. Comparing values,
@@ -1481,17 +1886,20 @@ export function addsSecretLike(previous: string, updated: string): boolean {
     regex: new Map(),
     reader: new Map(),
     main: new Map(),
+    decoded: new Map(),
   };
-  const previousPasses = runRedactionPasses(
+  // An edit keeps most of a note's strings, so the two notes share their reads.
+  const known: ValuesByText = new Map();
+  const previousPasses = readForGuards(
     previous,
     (removed, source) => {
       // mutation-equivalent: a held count only grows here, so it is undefined or at least 1
       held[source].set(removed, (held[source].get(removed) ?? 0) + 1);
     },
-    true
+    known
   );
   let added = false;
-  const updatedPasses = runRedactionPasses(
+  const updatedPasses = readForGuards(
     updated,
     (removed, source) => {
       // mutation-equivalent: a count of 0 and a missing one both read as 0
@@ -1499,7 +1907,7 @@ export function addsSecretLike(previous: string, updated: string): boolean {
       if (left === 0) added = true;
       else held[source].set(removed, left - 1);
     },
-    true
+    known
   );
   if (added) return true;
   const tails = markerTails(removeAt(updatedPasses.text, updatedPasses.artifacts));
@@ -1571,5 +1979,7 @@ export function containsSecretLike(text: string): boolean {
   );
   // Every change the passes make takes a value out, so a text they take nothing out of comes back
   // as it is, with no added `]`: it is its own output.
-  return removes || markerTails(text).length > 0;
+  if (removes || markerTails(text).length > 0) return true;
+  const known: ValuesByText = new Map();
+  return decodedTexts(text).some((decoded) => valuesOfDecodedText(decoded.text, known).length > 0);
 }

@@ -105,6 +105,14 @@ const repeated =
   (fraction) =>
     `${ends.head ?? ""}${unit.repeat(Math.round(count * fraction))}${ends.tail ?? ""}`;
 
+/** `count` JSON strings, each a key with a value of its own, each behind a comma. */
+function keyStrings(count: number): string {
+  return Array.from(
+    { length: Math.round(count) },
+    (_, index) => `"token: ${index.toString(36)}", `
+  ).join("");
+}
+
 /** The CPU time of the whole text, and the median growth of the cost per character per doubling. */
 function measureScan(
   scan: (text: string) => unknown,
@@ -768,6 +776,20 @@ describe("redactSecretLike", () => {
 
       expect(redactSecretLike(redacted)).toBe(redacted);
       expect(containsSecretLike(redacted)).toBe(false);
+    });
+
+    // The marker over what a JSON string's reading takes can join what a frame kept apart (a curl
+    // argument's segments, a line), and the note's own reading of the output then reads on past it.
+    // The guards refuse both outputs, as main's do: `Cookie: [redacted]` reads as a cookie's value.
+    it.each([
+      JSON.stringify(
+        String.raw`curl -H 'Cookie: a=b; \r\ncurl -H 'Cookie:''auth_token='\\n'' ${SECRET} and more`
+      ),
+      String.raw`curl -H "Cookie: sid=a"b", -H "Cookie: x"Authorization: Bearer\r\ncurl -H 'Cookie: auth_token=${SECRET}' https://x.test`,
+    ])("redacts %s once and for all where its marker joins two frames", (note) => {
+      const redacted = redactSecretLike(note);
+
+      expect(redactSecretLike(redacted)).toBe(redacted);
     });
   });
 
@@ -2809,14 +2831,23 @@ describe("redactSecretLike", () => {
       "a marker and a tail of 50 Ki astral letters",
       repeated("𝒜", 50 * 1024, { head: "password=[redacted]" }),
     ],
-    // Every JSON string is a text of its own, read once per layer of escaping.
-    ["short JSON strings that each hold a key", repeated('"token: a", ', 10_000, { head: "[" })],
+    // Every JSON string is a text of its own, read once per layer of escaping, and each holds a
+    // value of its own: a string that repeats is read once.
+    [
+      "short JSON strings that each hold a key",
+      (fraction: number) => `[${keyStrings(5_000 * fraction)}`,
+    ],
     [
       "short key strings escaped three times",
       (fraction: number) =>
-        JSON.stringify(
-          JSON.stringify(JSON.stringify(`[${'"token: a", '.repeat(Math.round(4_000 * fraction))}]`))
-        ),
+        JSON.stringify(JSON.stringify(JSON.stringify(`[${keyStrings(2_000 * fraction)}]`))),
+    ],
+    [
+      "short key strings, each escaped three times",
+      (fraction: number) =>
+        `[${Array.from({ length: Math.round(2_500 * fraction) }, (_, index) =>
+          JSON.stringify(JSON.stringify(JSON.stringify(`token: ${index.toString(36)}`)))
+        ).join(", ")}]`,
     ],
     ["a JSON string of backslashes", repeated("\\\\", 50_000, { head: '"', tail: '"' })],
     ["a JSON string of escaped quotes", repeated('\\"', 50_000, { head: '"' })],
