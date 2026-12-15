@@ -52,8 +52,6 @@ enum ExperimentSettings {
                    description: "Stop forcing chat history and other session files to disk (fsync) after each write, and leave flushing to the operating system. On a file system with slow fsync (ZFS, network or busy disks) this keeps the backend from pausing on every message you send. If the machine running the Xum backend crashes or loses power, the last few seconds of chat may be lost; quitting Xum normally loses nothing. Applies at once"),
         Definition(id: "bash-only", name: "Bash-only mode", showInSettings: true,
                    description: "The model's tools are bash and attach_file, without the provider's web search; every other Xum tool and MCP server is a `xum tool` command it runs from bash. Applies to local and worktree workspaces with the agent sandbox off; other chats keep the full toolset. A Xum server not started as the desktop app or the `xum` command, such as the Docker image, keeps the full toolset in every chat. Plan agents cannot be picked in a bash-only chat."),
-        Definition(id: "workflow-steps-on-workspace-turns", name: "Workflow steps on workspace turns", showInSettings: false,
-                   description: "Run each new workflow agent step as a workspace turn in a disposable workspace instead of a sub-agent."),
     ]
 
     /// SUB_EXPERIMENT_PARENTS in settingsRegistry.tsx: each renders under its parent while the

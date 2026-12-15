@@ -6,11 +6,6 @@ export const TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS = 20 * 1000;
  */
 export const TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS =
   2 * TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS;
-/**
- * How long a wait for a delegated agent's report lasts when its caller names no bound: a
- * sub-agent's (TaskService.waitForAgentReport) and a workflow step's on a workspace turn.
- */
-export const AGENT_REPORT_WAIT_DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 /** Bounds cancellable reservation stages, not entered checkpoint/config writes. */
 export const WORKFLOW_AGENT_RESERVATION_TIMEOUT_MS = 10 * 60 * 1000;
 /** Report a stalled reservation's stage once without adding a polling scheduler. */

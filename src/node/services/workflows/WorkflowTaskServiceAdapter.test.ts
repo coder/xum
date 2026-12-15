@@ -326,7 +326,7 @@ describe("WorkflowTaskServiceAdapter", () => {
     );
     expect(createMany.mock.calls[0]?.[1]).toMatchObject({ retires: [claim] });
 
-    // Without createMany there is no single-use commit: the adapter refuses before creating.
+    // Without createMany there is no single-use commit: the fallback refuses before creating.
     const fallback = adapterFor({ create, waitForAgentReport });
     let caught: unknown;
     try {

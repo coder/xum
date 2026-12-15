@@ -27,8 +27,6 @@ export const EXPERIMENT_IDS = {
   PERF_FLIGHT_RECORDER: "perfFlightRecorder",
   RELAXED_SESSION_DURABILITY: "relaxedSessionDurability",
   BASH_ONLY: "bash-only",
-  // TODO(PR 7): delete once every workflow step runs on a workspace-turn handle.
-  WORKFLOW_STEPS_ON_WORKSPACE_TURNS: "workflow-steps-on-workspace-turns",
 } as const;
 
 export type ExperimentId = (typeof EXPERIMENT_IDS)[keyof typeof EXPERIMENT_IDS];
@@ -235,16 +233,6 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     platformRestriction: ["darwin", "linux"],
     showInSettings: true,
   },
-  // TODO(PR 7): delete once every workflow step runs on a workspace-turn handle. A new step attempt
-  // reads it; a resumed step follows its journaled task ID instead.
-  [EXPERIMENT_IDS.WORKFLOW_STEPS_ON_WORKSPACE_TURNS]: {
-    id: EXPERIMENT_IDS.WORKFLOW_STEPS_ON_WORKSPACE_TURNS,
-    name: "Workflow steps on workspace turns",
-    description:
-      "Run each new workflow agent step as a workspace turn in a disposable workspace instead of a sub-agent.",
-    enabledByDefault: false,
-    showInSettings: false,
-  },
 };
 
 function getPlatformDisplayName(platform: NodeJS.Platform): string {
@@ -303,8 +291,6 @@ export const EXPERIMENT_WINDOW_POLICY: Record<ExperimentId, "frozen" | "revocabl
   [EXPERIMENT_IDS.PERF_FLIGHT_RECORDER]: "frozen",
   [EXPERIMENT_IDS.RELAXED_SESSION_DURABILITY]: "live",
   [EXPERIMENT_IDS.BASH_ONLY]: "live",
-  // Read by the workflow adapter for each new step attempt, never through a chat's window set.
-  [EXPERIMENT_IDS.WORKFLOW_STEPS_ON_WORKSPACE_TURNS]: "live",
 };
 
 /** A chat's experiments: its window's set, with EXPERIMENT_WINDOW_POLICY applied to the live flags. */

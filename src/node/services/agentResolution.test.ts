@@ -569,17 +569,13 @@ describe("resolveAgentForStream agent identity", () => {
 });
 
 describe("resolveAgentForStream strict resolution", () => {
-  function createTopLevelMetadata(
-    projectPath: string,
-    workflowTask?: WorkspaceMetadata["workflowTask"]
-  ): WorkspaceMetadata {
+  function createTopLevelMetadata(projectPath: string): WorkspaceMetadata {
     return {
       id: PARENT_WORKSPACE_ID,
       name: PARENT_WORKSPACE_ID,
       projectName: path.basename(projectPath),
       projectPath,
       runtimeConfig: DEFAULT_RUNTIME_CONFIG,
-      ...(workflowTask != null ? { workflowTask } : {}),
     };
   }
 
@@ -599,8 +595,6 @@ describe("resolveAgentForStream strict resolution", () => {
         };
     agentAiDefaults?: ProjectsConfig["agentAiDefaults"];
     onError?: (event: { errorType?: string }) => void;
-    /** The workflow step a step turn's target carries (it has no parent). */
-    workflowTask?: WorkspaceMetadata["workflowTask"];
   }) {
     const cfg: ProjectsConfig = {
       projects: new Map([
@@ -619,7 +613,7 @@ describe("resolveAgentForStream strict resolution", () => {
     return await resolveAgentForStream({
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: PARENT_WORKSPACE_ID,
-      metadata: createTopLevelMetadata(params.projectPath, params.workflowTask),
+      metadata: createTopLevelMetadata(params.projectPath),
       runtime: new LocalRuntime(params.projectPath),
       workspacePath: params.projectPath,
       requestedAgentId: params.agentId,
@@ -700,110 +694,6 @@ describe("resolveAgentForStream strict resolution", () => {
     });
     expect(lenient.success).toBe(true);
     if (lenient.success) expect(lenient.data.effectiveAgentId).toBe("custom");
-  });
-
-  // A workflow step's turn runs in a target that carries its step and has no parent. Its launch
-  // took the agents a workflow-owned sub-agent may run, hidden ones such as explore included, so
-  // its strict send streams them too; a disabled agent, one no workflow child may run, and a
-  // definition other than the one launch validation saw are still refused.
-  const STEP = { runId: "wfr_run", stepId: "step" };
-  test.each([
-    { label: "a step's target streams hidden explore", workflowTask: STEP, agentId: "explore" },
-    {
-      label: "a plain turn's target refuses hidden explore",
-      workflowTask: undefined,
-      agentId: "explore",
-      refused: true,
-    },
-    {
-      label: "a step's target refuses a disabled agent",
-      workflowTask: STEP,
-      agentId: "off",
-      refused: true,
-    },
-    {
-      label: "a step's target refuses an agent no workflow child may run",
-      workflowTask: STEP,
-      agentId: "chatonly",
-      refused: true,
-    },
-    {
-      label: "a step's target refuses another definition than its launch saw",
-      workflowTask: STEP,
-      agentId: "explore",
-      strictAgentResolution: { expectedScope: "project" as const },
-      refused: true,
-    },
-  ])("$label", async (params) => {
-    using tempDir = new DisposableTempDir("agent-resolution-strict-step");
-    const projectPath = path.join(tempDir.path, "project");
-    const agentsDir = path.join(projectPath, ".mux", "agents");
-    await fs.mkdir(agentsDir, { recursive: true });
-    const agent = (name: string, lines: string[]) =>
-      fs.writeFile(
-        path.join(agentsDir, `${name}.md`),
-        ["---", `name: ${name}`, "base: exec", ...lines, "---", "Body."].join("\n")
-      );
-    await agent("off", ["disabled: true"]);
-    await agent("chatonly", ["ui:", "  hidden: true", "subagent:", "  runnable: false"]);
-
-    const resolved = await resolveTopLevel({
-      projectPath,
-      agentId: params.agentId,
-      strictAgentResolution: params.strictAgentResolution ?? true,
-      workflowTask: params.workflowTask,
-    });
-    expect(resolved.success ? resolved.data.effectiveAgentId : "refused").toBe(
-      params.refused === true ? "refused" : params.agentId
-    );
-  });
-
-  // A workflow step's turn replaces a workflow-owned sub-agent, whose agent is fixed for its
-  // workspace: it switches to no other agent, so even a selectable agent's tool block carries
-  // only its own policy, and it takes its agent's sub-agent prompt.
-  test.each([
-    { label: "a step's target", workflowTask: STEP, delegated: true },
-    { label: "a plain top-level workspace", workflowTask: undefined, delegated: false },
-  ])("$label streams its agent as delegated: $delegated", async ({ workflowTask, delegated }) => {
-    using tempDir = new DisposableTempDir("agent-resolution-step-delegated");
-    const projectPath = path.join(tempDir.path, "project");
-    await fs.mkdir(projectPath, { recursive: true });
-    const resolve = async (agentId: string) => {
-      const resolved = await resolveTopLevel({
-        projectPath,
-        agentId,
-        strictAgentResolution: workflowTask != null,
-        workflowTask,
-      });
-      if (!resolved.success) throw new Error(`${agentId} must resolve`);
-      return resolved.data;
-    };
-
-    const exec = await resolve("exec");
-    const switchable = exec.switchableAgents?.map((agent) => agent.id) ?? [];
-    expect(switchable.length > 1).toBe(!delegated);
-
-    const explore = await resolve("explore");
-    const metadata = createTopLevelMetadata(projectPath, workflowTask);
-    const context = await buildStreamSystemContext({
-      runtime: new LocalRuntime(projectPath),
-      metadata,
-      workspacePath: projectPath,
-      workspaceId: metadata.id,
-      agentDefinition: explore.agentDefinition,
-      effectiveMode: explore.effectiveMode,
-      agentDiscoveryRuntime: explore.agentDiscoveryRuntime,
-      agentDiscoveryPath: explore.agentDiscoveryPath,
-      isSubagentWorkspace: explore.isSubagentWorkspace,
-      delegatedAgent: explore.delegatedAgent,
-      effectiveAdditionalInstructions: undefined,
-      modelString: "openai:gpt-5.2",
-      cfg: { projects: new Map() },
-      providersConfig: null,
-      runtimeFactory: nodeRuntimeFactory,
-    });
-    // explore's subagent.append_prompt opens with this line.
-    expect(context.systemMessage.includes("You are an Explore sub-agent")).toBe(delegated);
   });
 
   test("hidden exec shadow fails loudly in strict mode instead of running the shadow", async () => {
@@ -1080,7 +970,6 @@ describe("resolveAgentForStream per-request agent definition cache", () => {
       agentDiscoveryRuntime: agent.agentDiscoveryRuntime,
       agentDiscoveryPath: agent.agentDiscoveryPath,
       isSubagentWorkspace: false,
-      delegatedAgent: false,
       effectiveAdditionalInstructions: undefined,
       modelString: "openai:gpt-5.2",
       cfg: params.cfg,

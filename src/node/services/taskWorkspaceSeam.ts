@@ -54,10 +54,7 @@ import type {
   TaskIsolation,
   TaskWorkspaceLifecycleToolTargetResultSchema,
 } from "@/common/utils/tools/toolDefinitions";
-import type {
-  WorkspaceTurnTaskHandleRecord,
-  WorkspaceTurnTaskStatus,
-} from "@/node/services/taskHandleStore";
+import type { WorkspaceTurnTaskStatus } from "@/node/services/taskHandleStore";
 
 /**
  * One-directional service ports keep task and workspace orchestration from depending on each
@@ -1057,17 +1054,6 @@ export interface AgentTaskIntegration {
   ): Promise<Result<void, string> | null>;
 }
 
-/**
- * What recordWorkspaceTurnStructuredOutput did with a completed turn's structured output: stored
- * it, stored none (the target owes none, or the turn's report is missing or invalid), or could not
- * check it because no schema-check worker could start (#8698). That last is no verdict on the
- * report: the turn fails with `message`, which names the worker's cause.
- */
-export type WorkspaceTurnStructuredOutputCapture =
-  | { kind: "recorded" }
-  | { kind: "none" }
-  | { kind: "unchecked"; message: string };
-
 export interface WorkspaceTurnTaskHost {
   acquireTaskCreationLock(): Promise<AsyncDisposable>;
   backgroundForegroundWaitIfQueued(
@@ -1151,30 +1137,6 @@ export interface WorkspaceTurnTaskHost {
   ): Promise<void>;
   /** Resolves once the workspace's patch generation in this process settled (none: at once). */
   waitForPatchGeneration(workspaceId: string): Promise<void>;
-  /**
-   * Records a completed turn's structured output, when its target owes one (a workflow step on a
-   * handle), in the owner's report store under the handle ID, and says what it did. Never throws.
-   */
-  recordWorkspaceTurnStructuredOutput(
-    record: WorkspaceTurnTaskHandleRecord
-  ): Promise<WorkspaceTurnStructuredOutputCapture>;
-  /**
-   * A workflow step's agent, decided as its sub-agent step's reservation decides it
-   * (TaskService.createMany), from the owner's checkout before any slot or target exists: the
-   * sub-agent step's refusal, or whether the step's target skips its init hook.
-   */
-  checkWorkflowStepAgent(params: {
-    cfg: ReturnType<Config["loadConfigOrDefault"]>;
-    owner: WorkspaceMetadata;
-    agentId: string;
-    workflowTask: NonNullable<TaskCreateArgs["workflowTask"]>;
-  }): Promise<Result<{ skipInitHook: boolean }, string>>;
-  /**
-   * Charges a completed workflow step's turn (its cost and one used turn) to its owner's goal, as
-   * a workflow-owned sub-agent's report charges its parent's. Other turns are not charged. Never
-   * throws.
-   */
-  attributeWorkflowStepTurnToOwnerGoal(record: WorkspaceTurnTaskHandleRecord): Promise<void>;
   registerBackgroundableForegroundWaiter(
     workspaceId: string,
     waiter: BackgroundableForegroundWaiter

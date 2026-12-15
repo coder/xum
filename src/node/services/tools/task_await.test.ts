@@ -16,8 +16,6 @@ import { sandboxApprovalManager } from "@/node/services/agentSandbox/sandboxAppr
 import { TestTempDir, createFakeWorkspaceTurnManager, createTestToolConfig } from "./testHelpers";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import { getSubagentGitPatchArtifactsFilePath } from "@/node/services/subagentGitPatchArtifacts";
-import { upsertSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
-import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import {
   ForegroundWaitBackgroundedError,
   type AgentTaskReport,
@@ -2686,43 +2684,6 @@ describe("task_await on a completed workspace turn", () => {
     }
   });
 
-  it("returns the turn's structured output, capped as any structured value a model reads", async () => {
-    using tempDir = new TestTempDir("test-task-await-turn-structured");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: ownerWorkspaceId });
-    const workspaceSessionDir = baseConfig.workspaceSessionDir;
-    if (workspaceSessionDir == null) throw new Error("test tool config has a session dir");
-    const awaitWithOutput = async (structuredOutput: unknown) => {
-      await upsertSubagentReportArtifact({
-        locks: nodeSessionLocks,
-        workspaceId: ownerWorkspaceId,
-        workspaceSessionDir,
-        childTaskId: completedTurn.handleId,
-        parentWorkspaceId: ownerWorkspaceId,
-        ancestorWorkspaceIds: [ownerWorkspaceId],
-        reportMarkdown: "Done",
-        structuredOutput,
-      });
-      const taskServices = createFakeTaskServices({
-        listWorkspaceTurnTasks: mock(() => Promise.resolve([])),
-        markWorkspaceTurnTerminalAttentionConsumed: mock(() => Promise.resolve()),
-        getWorkspaceTurnSnapshot: mock(() => Promise.resolve(completedTurn)),
-      });
-      const tool = createTaskAwaitTool({ ...baseConfig, ...taskServices });
-      const result = (await Promise.resolve(
-        tool.execute!({ task_ids: [completedTurn.handleId], timeout_secs: 0 }, mockToolCallOptions)
-      )) as { results: Array<Record<string, unknown>> };
-      return result.results[0]?.structuredOutput;
-    };
-
-    expect(await awaitWithOutput({ answer: "42" })).toEqual({ answer: "42" });
-    const capped = (await awaitWithOutput({ answer: "x".repeat(60_000) })) as {
-      omitted?: unknown;
-      chars?: unknown;
-    };
-    expect(capped.omitted).toBe(true);
-    expect(capped.chars).toBeGreaterThan(50_000);
-  });
-
   it("returns a continued sub-agent's refreshed patch, keyed by the child, in its own shape", async () => {
     using tempDir = new TestTempDir("test-task-await-continued-agent-patch");
     const childTaskId = "child-task";
@@ -2735,17 +2696,6 @@ describe("task_await on a completed workspace turn", () => {
       getSubagentGitPatchArtifactsFilePath(workspaceSessionDir),
       JSON.stringify({ version: 2, artifactsByChildTaskId: { [childTaskId]: childPatch } })
     );
-    // A report entry under the continuation's handle: a sub-agent's result does not read it.
-    await upsertSubagentReportArtifact({
-      locks: nodeSessionLocks,
-      workspaceId: ownerWorkspaceId,
-      workspaceSessionDir,
-      childTaskId: "wst_continued",
-      parentWorkspaceId: ownerWorkspaceId,
-      ancestorWorkspaceIds: [ownerWorkspaceId],
-      reportMarkdown: "Done",
-      structuredOutput: { answer: "42" },
-    });
     const continuation: WorkspaceTurnTaskHandleRecord = {
       ...completedTurn,
       handleId: "wst_continued",
@@ -2795,7 +2745,6 @@ describe("task_await on a completed workspace turn", () => {
         artifacts: { gitFormatPatch: childPatch },
         note: COMPLETED_REPORT_REFETCH_NOTE,
       });
-      expect(result.structuredOutput).toBeUndefined();
       expect(result.handleKind).toBeUndefined();
     }
   });

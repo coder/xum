@@ -20,7 +20,6 @@ import { Err, Ok } from "@/common/types/result";
 import type { ErrorEvent } from "@/common/types/stream";
 import { DEFAULT_TASK_SETTINGS } from "@/common/types/tasks";
 import type { ProjectsConfig, Workspace as WorkspaceConfigEntry } from "@/common/types/project";
-import type { AgentDefinitionFrontmatter } from "@/common/types/agentDefinition";
 import type { WorkspaceMetadata } from "@/common/types/workspace";
 import { isPlanLikeInResolvedChain } from "@/common/utils/agentTools";
 import { resolvePersistedAgentIdCandidates } from "@/common/utils/agentIds";
@@ -40,10 +39,7 @@ import {
   type AgentDefinitionRequestCache,
 } from "@/node/services/agentDefinitions/agentDefinitionsService";
 import { isAgentEffectivelyDisabled } from "@/node/services/agentDefinitions/agentEnablement";
-import {
-  isAgentRunnableAsChild,
-  resolveAgentVisibility,
-} from "@/node/services/agentDefinitions/agentVisibility";
+import { resolveAgentVisibility } from "@/node/services/agentDefinitions/agentVisibility";
 import { resolveAgentInheritanceChain } from "@/node/services/agentDefinitions/resolveAgentInheritanceChain";
 import { resolveAgentAiSettingsChain } from "@/node/services/agentDefinitions/resolveNodeAgentAiSettings";
 import { resolveToolPolicyForAgent } from "@/node/services/agentDefinitions/resolveToolPolicy";
@@ -108,12 +104,6 @@ export interface AgentResolutionResult {
   /** Path used for agent discovery (workspace path or project path if agents disabled). */
   agentDiscoveryPath: string;
   isSubagentWorkspace: boolean;
-  /**
-   * The workspace runs a delegated agent, fixed for it (runsDelegatedAgent): a sub-agent's, or a
-   * workflow step's on a workspace turn. Its turns take the agent's sub-agent profile and prompt
-   * and switch to no other agent.
-   */
-  delegatedAgent: boolean;
   /** Resolved inheritance chain in child → base order for capability checks. */
   agentInheritanceChain: Awaited<ReturnType<typeof resolveAgentInheritanceChain>>;
   /** The chain the agent's AI settings resolve over (ai.settingsBase applied); see resolveAgentAiSettingsChain. */
@@ -279,39 +269,6 @@ function createCallerPolicyComposers(callerToolPolicy: ToolPolicy | undefined) {
       ...callerRequireRules,
     ],
   };
-}
-
-/**
- * Whether a workspace runs a delegated agent fixed for it: a sub-agent's (it has a parent), or a
- * workflow step's on a workspace turn, whose target carries its step and has no parent. The step
- * replaces a workflow-owned sub-agent, so its turns stream as that sub-agent's would.
- */
-export function runsDelegatedAgent(
-  metadata: Pick<WorkspaceMetadata, "parentWorkspaceId" | "workflowTask">
-): boolean {
-  return Boolean(metadata.parentWorkspaceId) || metadata.workflowTask != null;
-}
-
-/**
- * Why a strict top-level send may not stream an agent, or null. A workflow step's turn runs in a
- * target that carries its step and has no parent: its launch took the agents a workflow-owned
- * sub-agent may run (decideReservationAgent), hidden ones such as explore included, and so does
- * its stream. Any other strict send keeps the workspace-task contract, which excludes internal
- * (ui.hidden) agents.
- */
-function strictAgentRefusal(
-  agentId: string,
-  frontmatter: AgentDefinitionFrontmatter,
-  metadata: WorkspaceMetadata
-): string | null {
-  if (metadata.workflowTask != null) {
-    return isAgentRunnableAsChild(frontmatter, { workflowOwned: true })
-      ? null
-      : `Agent '${agentId}' is not runnable as a workflow step.`;
-  }
-  return resolveAgentVisibility(frontmatter.ui).selectable
-    ? null
-    : `Agent '${agentId}' is not selectable for explicit agent requests.`;
 }
 
 export async function resolveAgentForStream(
@@ -508,21 +465,20 @@ export async function resolveAgentForStream(
       );
 
       // Strict explicit-agent sends must also reject definitions that are no longer
-      // eligible: an init hook or concurrent edit could change the definition between
+      // selectable: the workspace-task contract excludes internal (ui.hidden) agents,
+      // and an init hook or concurrent edit could hide the definition between
       // launch-time validation and this stream. Sub-agent workspaces legitimately run
       // hidden agents (explore, compact), so only strict top-level sends are gated.
-      const strictRefusal = strictTopLevel
-        ? strictAgentRefusal(agentDefinition.id, resolvedFrontmatter, metadata)
-        : null;
-      if (strictRefusal != null) {
+      if (strictTopLevel && !resolveAgentVisibility(resolvedFrontmatter.ui).selectable) {
+        const errorMessage = `Agent '${agentDefinition.id}' is not selectable for explicit agent requests.`;
         emitError(
           createErrorEvent(workspaceId, {
             messageId: createAssistantMessageId(),
-            error: strictRefusal,
+            error: errorMessage,
             errorType: "agent_resolution",
           })
         );
-        return Err({ type: "unknown", raw: strictRefusal });
+        return Err({ type: "unknown", raw: errorMessage });
       }
 
       const effectivelyDisabled = isAgentEffectivelyDisabled({
@@ -669,9 +625,8 @@ export async function resolveAgentForStream(
   let switchableAgents: SwitchableAgent[] | undefined;
   // Visibility can be inherited from a base, so check the resolved frontmatter
   // like the mode picker does.
-  const delegatedAgent = runsDelegatedAgent(metadata);
   const activeSelectable =
-    !delegatedAgent &&
+    !isSubagentWorkspace &&
     effectiveToolPolicy !== undefined &&
     resolveAgentVisibility(
       (
@@ -781,7 +736,6 @@ export async function resolveAgentForStream(
     agentDiscoveryRuntime,
     agentDiscoveryPath,
     isSubagentWorkspace,
-    delegatedAgent,
     agentInheritanceChain: agentsForInheritance,
     agentAiSettingsChain,
     agentIsPlanLike,

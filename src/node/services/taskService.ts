@@ -11,7 +11,6 @@ import * as path from "node:path";
 import * as fsPromises from "fs/promises";
 import type { z } from "zod";
 import {
-  AGENT_REPORT_WAIT_DEFAULT_TIMEOUT_MS,
   TASK_CREATE_WAIT_WARNING_MS,
   TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS,
   TASK_TERMINATION_WORKSPACE_REMOVE_TIMEOUT_MS,
@@ -27,7 +26,6 @@ import {
   type Workspace as WorkspaceConfigEntry,
 } from "@/node/config";
 import type { AIService } from "@/node/services/aiService";
-import { STRUCTURED_WORKFLOW_REPORT_PLACEHOLDER_MARKDOWN } from "@/common/constants/workflowReports";
 import {
   buildWorkspaceAgentContext,
   workspaceTurnTerminalAttentionSuppressed,
@@ -58,13 +56,9 @@ import {
   type WorkspaceHost,
   type WorkspaceLifecycleResult,
   type WorkspaceTurnHost,
-  type WorkspaceTurnStructuredOutputCapture,
 } from "@/node/services/taskWorkspaceSeam";
 export type { TaskKind } from "@/node/services/taskWorkspaceSeam";
-export {
-  AgentReportWaitTimeoutError,
-  ForegroundWaitBackgroundedError,
-} from "@/node/services/taskWaiters";
+export { ForegroundWaitBackgroundedError } from "@/node/services/taskWaiters";
 import {
   ACTIVE_AGENT_TASK_STATUSES,
   buildAgentTaskIndex,
@@ -128,7 +122,6 @@ import { TaskStopLatch } from "@/node/services/taskStopLatch";
 import { StreamEndLedger } from "@/node/services/streamEndLedger";
 import { PeerSendParking } from "@/node/services/peerSendParking";
 import {
-  AgentReportWaitTimeoutError,
   TaskWaiters,
   type PendingTaskStartWaiter,
   type PendingTaskWaiter,
@@ -153,7 +146,6 @@ import {
 } from "@/node/services/agentDefinitions/pluginAgentRefusal";
 import { resolveAgentInheritanceChain } from "@/node/services/agentDefinitions/resolveAgentInheritanceChain";
 import { isAgentEffectivelyDisabled } from "@/node/services/agentDefinitions/agentEnablement";
-import { isAgentRunnableAsChild } from "@/node/services/agentDefinitions/agentVisibility";
 import { orchestrateFork } from "@/node/services/utils/forkOrchestrator";
 import {
   createRuntimeContextForWorkspace,
@@ -290,26 +282,29 @@ import { getTotalCost, sumUsageHistory } from "@/common/utils/tokens/usageAggreg
 import {
   coerceOpenAIReasoningMode,
   type OpenAIReasoningMode,
+  type ParsedThinkingInput,
   type ThinkingLevel,
 } from "@/common/types/thinking";
 import {
   targetWorkspaceBucketToLayer,
+  delegatedServiceTier,
   type AgentAiSettingsLayerValues,
+  type ResolvedAgentAiSettings,
   type TaskAiPins,
 } from "@/common/types/agentAiSettings";
 import {
   buildParentAiSettingsFallbacks,
   buildReawakenContextKey,
   planReawakenAi,
-  resolveDelegatedTaskAiSettings,
+  resolveParentWorkspaceExecSettings,
   type AgentTaskTurnAi,
   type PreparedReawakenAi,
-  type TaskChildAiSettings,
 } from "@/node/services/agentTaskReawakenAi";
 import { InvalidExplicitAiSettingError } from "@/common/utils/ai/resolveAgentAiSettings";
 import {
   loadAgentDefinitionAiLayers,
   resolveNodeAgentAiSettings,
+  type NodeAgentDefinitionContext,
 } from "@/node/services/agentDefinitions/resolveNodeAgentAiSettings";
 import type { ErrorEvent, StreamAbortEvent, StreamEndEvent } from "@/common/types/stream";
 import type { StreamStopCause } from "@/common/types/streamStopCause";
@@ -407,10 +402,6 @@ import { isPlainObject } from "@/common/utils/isPlainObject";
 import { bashOnlySpawnRefusal } from "@/node/services/toolMode";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import {
-  createWorkflowStepTurnHost,
-  type WorkflowStepTurnHost,
-} from "@/node/services/workflows/WorkflowStepTurns";
-import {
   collectReferencedTaskIdsFromTaskToolOutput,
   type CompletedTaskReportReceipt,
   receiptMatchesReport,
@@ -451,7 +442,12 @@ import {
   resolveTaskOutputSchema,
 } from "@/node/services/taskStructuredOutput";
 
-const NO_WORKSPACE_TURN_OUTPUT: WorkspaceTurnStructuredOutputCapture = { kind: "none" };
+export class AgentReportWaitTimeoutError extends Error {
+  constructor() {
+    super("Timed out waiting for agent_report");
+    this.name = "AgentReportWaitTimeoutError";
+  }
+}
 
 /**
  * Whether a task's agent_report input is its structured output: it has a schema in the subset. A
@@ -634,12 +630,12 @@ interface ReportWaitSession {
   executionStartNotified: boolean;
 }
 
-/** The request of one waitForAgentReport call: the timeout (or the default) and requester. */
+/** The request of one waitForAgentReport call: the timeout (default 10 minutes) and requester. */
 function buildReportWaitRequest(
   taskId: string,
   options: AgentReportWaitOptions | undefined
 ): ReportWaitRequest {
-  const timeoutMs = options?.timeoutMs ?? AGENT_REPORT_WAIT_DEFAULT_TIMEOUT_MS;
+  const timeoutMs = options?.timeoutMs ?? 10 * 60 * 1000; // 10 minutes
   assert(Number.isFinite(timeoutMs) && timeoutMs > 0, "waitForAgentReport: timeoutMs invalid");
 
   const requestingWorkspaceId = coerceNonEmptyString(options?.requestingWorkspaceId);
@@ -1389,6 +1385,16 @@ function continuationEntryIdOfStopCause(
   return undefined;
 }
 
+function isAgentRunnableAsChild(
+  frontmatter: { subagent?: { runnable?: boolean; workflow_runnable?: boolean } },
+  params: { workflowOwned: boolean }
+): boolean {
+  if (frontmatter.subagent?.runnable === true) {
+    return true;
+  }
+  return params.workflowOwned && frontmatter.subagent?.workflow_runnable === true;
+}
+
 /** Task.create refused at its gate: the spawning call was aborted, or the parent's stop latch is held. */
 export const TASK_CREATE_STOPPED_ERROR =
   "Task.create: refused because the spawning call was aborted or the parent workspace is being stopped";
@@ -1726,6 +1732,27 @@ export interface StreamEndDecision {
    * settled). Rebound on supersession like a stop record's captured turns.
    */
   turn: symbol | undefined;
+}
+
+/**
+ * A new child's persisted aiSettings (canonical model, effective thinking level, selected
+ * reasoning mode and speed), built once by resolveTaskAISettings. Every creation site persists
+ * this object and the child's first send reads its thinking, reasoning and speed from it.
+ */
+type TaskChildAiSettings = NonNullable<WorkspaceConfigEntry["aiSettings"]>;
+
+/** The fields explicit task arguments set: pinned, so an ancestor's later reawakening keeps them. */
+function explicitTaskAiPins(resolved: ResolvedAgentAiSettings): TaskAiPins {
+  const { selected, sources } = resolved;
+  // The resolver reports a source only for a field it resolved, so an explicit source has a value.
+  return {
+    ...(sources.model.tier === "explicit" ? { model: selected.model } : {}),
+    ...(sources.thinkingLevel.tier === "explicit" ? { thinkingLevel: selected.thinkingLevel } : {}),
+    ...(sources.reasoningMode?.tier === "explicit"
+      ? { reasoningMode: selected.reasoningMode }
+      : {}),
+    ...(sources.serviceTier?.tier === "explicit" ? { serviceTier: selected.serviceTier } : {}),
+  };
 }
 
 interface TaskLaunchPlan {
@@ -2362,20 +2389,6 @@ interface ReservationPlacement
     ReservationParent,
     ReservationParentRuntime,
     Readonly<Pick<PreparedTaskReservation, "sharedWorkspacePath" | "parentBranchName">> {}
-
-/**
- * What a sub-agent's agent is decided from (decideReservationAgent): the parent's checkout, and
- * the two facts of the request the rule reads. A reservation and a workflow step's turn are both.
- */
-type ReservationAgentCheck = Readonly<
-  Pick<
-    ReservationPlacement,
-    "cfg" | "agentId" | "runtime" | "parentWorkspacePath" | "projectPluginsTrusted"
-  >
-> & {
-  readonly parentWorkspaceId: string;
-  readonly args: Pick<TaskCreateArgs, "workflowTask" | "spawnedFromBashOnly">;
-};
 
 /** The placement plus the facts read from the agent definition. */
 interface ReservationAgentDefinition
@@ -6217,23 +6230,6 @@ export class TaskService implements AgentTaskIntegration {
     this.workspaceTurnManager = manager;
   }
 
-  /** The turns this backend's workflow steps can run on (WorkflowTaskServiceAdapter). */
-  workflowStepTurnHost(): WorkflowStepTurnHost | undefined {
-    if (this.workspaceTurnManager == null) return undefined;
-    return createWorkflowStepTurnHost({
-      turns: this.workspaceTurnManager,
-      config: this.config,
-      stepsRunOnTurns: () =>
-        this.workspaceService.isExperimentEnabled(EXPERIMENT_IDS.WORKFLOW_STEPS_ON_WORKSPACE_TURNS),
-      // The stop-release hook makes the call wait until the stopped sub-agents settled.
-      stopTargetDescendants: async (targetWorkspaceId) => {
-        await this.terminateAllDescendantAgentTasks(targetWorkspaceId, {
-          onStopsReleased: () => Promise.resolve(),
-        });
-      },
-    });
-  }
-
   private getWorkspaceTurnManager(): WorkspaceTurnManager {
     assert(this.workspaceTurnManager, "WorkspaceTurnManager is not configured");
     return this.workspaceTurnManager;
@@ -6272,14 +6268,70 @@ export class TaskService implements AgentTaskIntegration {
     return buildParentAiSettingsFallbacks(parentMeta, targetAgentId);
   }
 
-  /** A new child's AI settings (resolveDelegatedTaskAiSettings, with this backend's providers). */
-  private async resolveTaskAISettings(
-    params: Omit<Parameters<typeof resolveDelegatedTaskAiSettings>[0], "providersConfig">
-  ): ReturnType<typeof resolveDelegatedTaskAiSettings> {
-    return await resolveDelegatedTaskAiSettings({
-      ...params,
+  /**
+   * Delegated-run AI settings for a spawned task via the unified resolver
+   * (profile "subagent"). Persistence and send options use selected values so
+   * a pro preference survives temporarily non-pro models (the send path
+   * re-gates per model/route); thinking uses the effective clamped level.
+   * Model normalization stays gateway-preserving (see resolveAgentAiSettings):
+   * the value is persisted into child workspace aiSettings and drives queued
+   * follow-ups and plan->exec continuations.
+   *
+   * Throws InvalidExplicitAiSettingError for an invalid explicit model; call
+   * sites convert it to their Err surface instead of silently running a
+   * fallback model.
+   */
+  private async resolveTaskAISettings(params: {
+    cfg: ReturnType<Config["loadConfigOrDefault"]>;
+    parentWorkspaceId: string;
+    parentMeta: TaskParentAiMeta;
+    agentId: string;
+    modelString?: string;
+    thinkingLevel?: ParsedThinkingInput;
+    serviceTier?: ServiceTier;
+    parentRuntimeAiSettings?: { modelString?: string; thinkingLevel?: ThinkingLevel };
+    /** Checkout for definition/base-chain tiers; omit to use the implicit fallback chain. */
+    definitionContext?: NodeAgentDefinitionContext;
+  }): Promise<{
+    taskModelString: string;
+    childAiSettings: TaskChildAiSettings;
+    /** Fields set by explicit arguments; persisted as taskAiPins (always an object). */
+    pins: TaskAiPins;
+  }> {
+    const parent = findWorkspaceEntry(params.cfg, params.parentWorkspaceId)?.workspace;
+    const resolved = await resolveNodeAgentAiSettings({
+      agentId: params.agentId,
+      profile: "subagent",
+      cfg: params.cfg,
       providersConfig: this.aiService.getProvidersConfig(),
+      explicit: {
+        model: coerceNonEmptyString(params.modelString) ?? undefined,
+        thinkingLevel: params.thinkingLevel ?? undefined,
+        serviceTier: params.serviceTier,
+      },
+      parentWorkspaceExecSettings: resolveParentWorkspaceExecSettings(parent),
+      parentRuntime: params.parentRuntimeAiSettings
+        ? {
+            model: coerceNonEmptyString(params.parentRuntimeAiSettings.modelString) ?? undefined,
+            thinkingLevel: params.parentRuntimeAiSettings.thinkingLevel,
+          }
+        : undefined,
+      fallbacks: this.buildParentAiSettingsFallbacks(params.parentMeta, params.agentId),
+      definitionContext: params.definitionContext,
     });
+
+    return {
+      taskModelString: resolved.selected.model,
+      // Saved on the child, so a Fast choice inherited from the parent or Settings survives
+      // queueing, restarts and resumes, which rebuild send options from the row.
+      childAiSettings: {
+        model: resolved.effective.model,
+        thinkingLevel: resolved.effective.thinkingLevel,
+        reasoningMode: resolved.selected.reasoningMode,
+        serviceTier: delegatedServiceTier(resolved),
+      },
+      pins: explicitTaskAiPins(resolved),
+    };
   }
 
   /**
@@ -8487,7 +8539,7 @@ export class TaskService implements AgentTaskIntegration {
    * The runnable agentIds for a refusal message. Only the refusal paths of
    * readReservationAgentDefinition call it.
    */
-  private async describeRunnableAgents(reservation: ReservationAgentCheck): Promise<string> {
+  private async describeRunnableAgents(reservation: ReservationPlacement): Promise<string> {
     const { args, cfg, runtime, parentWorkspacePath, projectPluginsTrusted } = reservation;
     try {
       const allAgents = await discoverAgentDefinitions(runtime, parentWorkspacePath, {
@@ -8538,117 +8590,67 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * Decides the agent (cancellable), then reads the AI settings. A canceled read refuses with the
-   * reservation's interrupted error.
+   * Reads the agent definition (cancellable) and refuses an agent that cannot run as this
+   * sub-agent, then reads the AI settings.
    */
   private async readReservationAgentDefinition(
     reservation: ReservationPlacement,
     progress: TaskReservationProgress,
     signal: AbortSignal | undefined
   ): Promise<Result<PreparedTaskReservation, string>> {
-    const decided = await this.readCancellable(this.decideReservationAgent(reservation), signal);
-    if (decided.kind !== "ok") return Err(progress.interruptedError());
-    if (!decided.value.success) return decided.value;
+    const { args, cfg, agentId, runtime, parentWorkspacePath, projectPluginsTrusted } = reservation;
+    let skipInitHook = false;
+    let definitionSource: string | undefined;
+    let frontmatterJson: string;
+    try {
+      const definitionRead = await this.readCancellable(
+        resolveAgentDefinition(runtime, parentWorkspacePath, agentId, {
+          projectPluginsTrusted,
+          runtimeFactory: nodeRuntimeFactory,
+          refuseUnreachablePluginFolder: true,
+        }),
+        signal
+      );
+      if (definitionRead.kind !== "ok") return Err(progress.interruptedError());
+      const definition = definitionRead.value;
+      const frontmatter = definition.frontmatter;
+      if (!isAgentRunnableAsChild(frontmatter, { workflowOwned: args.workflowTask != null })) {
+        const hint = await this.describeRunnableAgents(reservation);
+        return Err(`Task.createMany: agentId is not runnable as a sub-agent (${agentId}). ${hint}`);
+      }
+      if (isAgentEffectivelyDisabled({ cfg, agentId, resolvedFrontmatter: frontmatter })) {
+        const hint = await this.describeRunnableAgents(reservation);
+        return Err(`Task.createMany: agentId is disabled (${agentId}). ${hint}`);
+      }
+      const bashOnlyRefusal = await this.bashOnlySpawnRefusal(reservation);
+      if (bashOnlyRefusal != null) {
+        return Err(`Task.createMany: ${bashOnlyRefusal}`);
+      }
+      skipInitHook = frontmatter.subagent?.skip_init_hook === true;
+      definitionSource = definition.source;
+      frontmatterJson = JSON.stringify(frontmatter);
+    } catch (error) {
+      // An unreachable host is not an unknown agent (#4831): say it can be retried.
+      if (isRuntimeTransportError(error)) {
+        return Err(
+          formatRuntimeUnreachableError(
+            `Task.createMany: could not verify agentId (${agentId})`,
+            error
+          )
+        );
+      }
+      if (error instanceof PluginAgentRefusalError) {
+        return Err(`Task.createMany: ${formatPluginAgentRefusal(error)}`);
+      }
+      const hint = await this.describeRunnableAgents(reservation);
+      return Err(`Task.createMany: unknown agentId (${agentId}). ${hint}`);
+    }
+
     return this.readReservationAiSettings(
-      { ...reservation, ...decided.value.data },
+      { ...reservation, skipInitHook, definitionSource, frontmatter: frontmatterJson },
       progress,
       signal
     );
-  }
-
-  /**
-   * Reads the agent's definition from the parent's checkout and refuses one that cannot run as
-   * this sub-agent: unknown or unreadable (a broken definition, a refused plugin agent, an
-   * unreachable plugin folder or host), not runnable as a child, disabled, or one a bash-only
-   * spawn may not run. Else the facts the reservation pins. A workflow step's turn is decided
-   * here too (checkWorkflowStepAgent), so both paths of a step refuse the same agents.
-   */
-  private async decideReservationAgent(
-    check: ReservationAgentCheck
-  ): Promise<
-    Result<
-      Pick<ReservationAgentDefinition, "skipInitHook" | "definitionSource" | "frontmatter">,
-      string
-    >
-  > {
-    const { args, cfg, agentId, runtime, parentWorkspacePath, projectPluginsTrusted } = check;
-    let definition: Awaited<ReturnType<typeof resolveAgentDefinition>>;
-    try {
-      definition = await resolveAgentDefinition(runtime, parentWorkspacePath, agentId, {
-        projectPluginsTrusted,
-        runtimeFactory: nodeRuntimeFactory,
-        refuseUnreachablePluginFolder: true,
-      });
-    } catch (error) {
-      return Err(await this.reservationAgentReadFailure(check, error));
-    }
-    const frontmatter = definition.frontmatter;
-    if (!isAgentRunnableAsChild(frontmatter, { workflowOwned: args.workflowTask != null })) {
-      const hint = await this.describeRunnableAgents(check);
-      return Err(`Task.createMany: agentId is not runnable as a sub-agent (${agentId}). ${hint}`);
-    }
-    if (isAgentEffectivelyDisabled({ cfg, agentId, resolvedFrontmatter: frontmatter })) {
-      const hint = await this.describeRunnableAgents(check);
-      return Err(`Task.createMany: agentId is disabled (${agentId}). ${hint}`);
-    }
-    const bashOnlyRefusal = await this.bashOnlySpawnRefusal(check);
-    if (bashOnlyRefusal != null) {
-      return Err(`Task.createMany: ${bashOnlyRefusal}`);
-    }
-    return Ok({
-      skipInitHook: frontmatter.subagent?.skip_init_hook === true,
-      definitionSource: definition.source,
-      frontmatter: JSON.stringify(frontmatter),
-    });
-  }
-
-  /** Why a sub-agent's agent definition could not be read (decideReservationAgent). */
-  private async reservationAgentReadFailure(
-    check: ReservationAgentCheck,
-    error: unknown
-  ): Promise<string> {
-    // An unreachable host is not an unknown agent (#4831): say it can be retried.
-    if (isRuntimeTransportError(error)) {
-      return formatRuntimeUnreachableError(
-        `Task.createMany: could not verify agentId (${check.agentId})`,
-        error
-      );
-    }
-    if (error instanceof PluginAgentRefusalError) {
-      return `Task.createMany: ${formatPluginAgentRefusal(error)}`;
-    }
-    const hint = await this.describeRunnableAgents(check);
-    return `Task.createMany: unknown agentId (${check.agentId}). ${hint}`;
-  }
-
-  /**
-   * A workflow step's agent on a workspace turn, decided as its sub-agent step's reservation
-   * decides it (decideReservationAgent): from the owner's checkout, before any slot or target
-   * exists. The step's refusal is the sub-agent step's.
-   */
-  async checkWorkflowStepAgent(params: {
-    cfg: ProjectsConfig;
-    owner: WorkspaceMetadata;
-    agentId: string;
-    workflowTask: NonNullable<TaskCreateArgs["workflowTask"]>;
-  }): Promise<Result<{ skipInitHook: boolean }, string>> {
-    const { cfg, owner } = params;
-    const agentId = AgentIdSchema.safeParse(params.agentId);
-    if (!agentId.success) return Err(`Task.createMany: invalid agentId (${params.agentId})`);
-    const { runtime, parentWorkspacePath } = this.resolveParentRuntime(
-      owner,
-      findWorkspaceEntry(cfg, owner.id)
-    );
-    const decided = await this.decideReservationAgent({
-      cfg,
-      agentId: agentId.data,
-      runtime,
-      parentWorkspacePath,
-      projectPluginsTrusted: isWorkspaceProjectTrustedIn(cfg.projects, owner),
-      parentWorkspaceId: owner.id,
-      args: { workflowTask: params.workflowTask },
-    });
-    return decided.success ? Ok({ skipInitHook: decided.data.skipInitHook }) : decided;
   }
 
   /** Resolves the task's AI settings (cancellable) and builds the prepared reservation. */
@@ -10954,11 +10956,8 @@ export class TaskService implements AgentTaskIntegration {
   private async bashOnlySpawnRefusal(
     target: Pick<
       TaskCreatePlacement,
-      "agentId" | "runtime" | "parentWorkspacePath" | "projectPluginsTrusted"
-    > & {
-      readonly parentWorkspaceId: string;
-      readonly args: Pick<TaskCreateArgs, "spawnedFromBashOnly">;
-    }
+      "args" | "agentId" | "runtime" | "parentWorkspacePath" | "projectPluginsTrusted"
+    > & { readonly parentWorkspaceId: string }
   ): Promise<string | null> {
     if (target.args.spawnedFromBashOnly !== true) return null;
     const readOptions = {
@@ -24526,128 +24525,6 @@ export class TaskService implements AgentTaskIntegration {
         error,
       });
     }
-  }
-
-  async attributeWorkflowStepTurnToOwnerGoal(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
-    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
-    if (target?.workspace.workflowTask == null) return;
-    // Informational, as for a sub-agent's report: a failure is logged and the turn settles.
-    try {
-      await this.attributeChildReportToParentGoal(record.ownerWorkspaceId, record.workspaceId);
-    } catch (error: unknown) {
-      log.error("Failed to attribute a workflow step's turn to its owner's goal", {
-        ownerWorkspaceId: record.ownerWorkspaceId,
-        targetWorkspaceId: record.workspaceId,
-        error: getErrorMessage(error),
-      });
-    }
-  }
-
-  /**
-   * A completed workspace turn's structured output, for a target that owes one (a workflow step on
-   * a handle): the latest successful agent_report of the turn, checked against the target's schema
-   * in the schema-check worker. A conforming one goes into the owner's report store under the
-   * handle ID, with no attempt ID, so no attempt reader settles an attempt from it. A missing or
-   * failing one stores nothing, and the workflow runner's own check refuses the step's result.
-   */
-  async recordWorkspaceTurnStructuredOutput(
-    record: WorkspaceTurnTaskHandleRecord
-  ): Promise<WorkspaceTurnStructuredOutputCapture> {
-    try {
-      const cfg = this.config.loadConfigOrDefault();
-      const target = findWorkspaceEntry(cfg, record.workspaceId);
-      if (target == null) return NO_WORKSPACE_TURN_OUTPUT;
-      const schema = resolveTaskOutputSchema(target.workspace);
-      if (schema === undefined) return NO_WORKSPACE_TURN_OUTPUT;
-      const report = await this.findWorkspaceTurnAgentReport(record, schema);
-      if (report?.structuredOutput === undefined) return NO_WORKSPACE_TURN_OUTPUT;
-      const checked = await checkReportStructuredOutput(
-        target.workspace,
-        report,
-        false,
-        jsonSchemaChecker()
-      );
-      if (checked.validationMessage != null) {
-        log.warn("Workspace turn structured output failed its schema", {
-          handleId: record.handleId,
-          workspaceId: record.workspaceId,
-          message: checked.validationMessage,
-        });
-        // A check that never ran is no verdict: the turn fails with its cause (#8698).
-        return checked.unchecked
-          ? { kind: "unchecked", message: checked.validationMessage }
-          : NO_WORKSPACE_TURN_OUTPUT;
-      }
-      await this.upsertWorkspaceTurnReportEntry(
-        record,
-        target.workspace,
-        checked.reportArgs.structuredOutput,
-        cfg
-      );
-      return { kind: "recorded" };
-    } catch (error: unknown) {
-      log.error("Failed to record a workspace turn's structured output", {
-        handleId: record.handleId,
-        error: getErrorMessage(error),
-      });
-      return NO_WORKSPACE_TURN_OUTPUT;
-    }
-  }
-
-  /** The owner's report entry for a turn whose target owed structured output (keyed by handle). */
-  private async upsertWorkspaceTurnReportEntry(
-    record: WorkspaceTurnTaskHandleRecord,
-    target: WorkspaceConfigEntry,
-    structuredOutput: unknown,
-    cfg: ProjectsConfig
-  ): Promise<void> {
-    const owner = record.ownerWorkspaceId;
-    const ancestorWorkspaceIds = [
-      owner,
-      ...this.listAncestorWorkspaceIdsUsingParentById(
-        this.buildAgentTaskIndex(cfg).parentById,
-        owner
-      ),
-    ];
-    await upsertSubagentReportArtifact({
-      locks: this.historyService.locks,
-      workspaceId: owner,
-      workspaceSessionDir: path.join(this.config.sessionsDir, owner),
-      childTaskId: record.handleId,
-      parentWorkspaceId: owner,
-      ancestorWorkspaceIds,
-      // A workflow step's turn reaches every ancestor through its run's report, as a
-      // workflow-owned sub-agent's does, so none lists it among its own completed reports.
-      ...(target.workflowTask != null
-        ? { workflowOwnedAncestorWorkspaceIds: ancestorWorkspaceIds }
-        : {}),
-      reportMarkdown:
-        coerceNonEmptyString(record.reportMarkdown) ??
-        STRUCTURED_WORKFLOW_REPORT_PLACEHOLDER_MARKDOWN,
-      title: record.title,
-      structuredOutput,
-    });
-  }
-
-  /** The latest agent_report of a turn, read from its target's history (none if a newer one failed). */
-  private async findWorkspaceTurnAgentReport(
-    record: WorkspaceTurnTaskHandleRecord,
-    schema: unknown
-  ): Promise<{ reportMarkdown: string; title?: string; structuredOutput?: unknown } | null> {
-    const history = await this.historyService.getHistoryFromLatestBoundary(record.workspaceId);
-    if (!history.success) {
-      log.warn("Failed to read a workspace turn's history for its structured output", {
-        handleId: record.handleId,
-        error: history.error,
-      });
-      return null;
-    }
-    let bridgedCallsRead: Promise<BridgedCallsByBashCall> | undefined;
-    return await findLatestAgentReportInHistory(
-      this.getWorkspaceTurnManager().messagesOfWorkspaceTurn(history.data, record),
-      () => (bridgedCallsRead ??= this.readBridgedCallsByBashCall(record.workspaceId)),
-      { acceptSchemaShapedWorkflowReport: await acceptsSchemaShapedWorkflowReport(schema) }
-    );
   }
 
   async waitForPatchGeneration(workspaceId: string): Promise<void> {

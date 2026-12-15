@@ -51,7 +51,6 @@ import {
 import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import { upsertSubagentGitPatchArtifact } from "@/node/services/subagentGitPatchArtifacts";
-import { upsertSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
 
 let rootDir: string;
 beforeEach(async () => {
@@ -173,7 +172,7 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
     config,
     creator,
     projectPath,
-    /** The creator's session dir, whose stores task_await reads a turn's patch and output from. */
+    /** The creator's session dir, whose patch store task_await reads a turn's patch from. */
     sessionDir: toolConfig.workspaceSessionDir ?? "",
     historyService,
     workspaceService,
@@ -427,10 +426,9 @@ describe("a best-of 3 of workspace turns", () => {
     expect(s.wakes()).toEqual([]);
   });
 
-  // A candidate hands back what is its own, as a lone turn does: the patch the creator's store
-  // keeps under its target workspace and the structured output under its handle, also once a
-  // snapshot held its result for the group.
-  test("task_await returns each candidate's own patch and structured output, a held one's too", async () => {
+  // A candidate hands back its own patch, as a lone turn does: the one the creator's store keeps
+  // under its target workspace, also once a snapshot held its result for the group.
+  test("task_await returns each candidate's own patch, a held one's too", async () => {
     const s = await setUp();
     await s.runTask({ ...BEST_OF_3, run_in_background: true });
     const candidates = await s.candidates();
@@ -452,16 +450,6 @@ describe("a best-of 3 of workspace turns", () => {
           totalCommitCount: index + 1,
         }),
       });
-      await upsertSubagentReportArtifact({
-        locks: nodeSessionLocks,
-        workspaceId: s.creator,
-        workspaceSessionDir: s.sessionDir,
-        childTaskId: record.handleId,
-        parentWorkspaceId: s.creator,
-        ancestorWorkspaceIds: [s.creator],
-        reportMarkdown: `answer ${index}`,
-        structuredOutput: { candidate: index },
-      });
     }
     const [first, second, third] = candidates;
 
@@ -478,11 +466,9 @@ describe("a best-of 3 of workspace turns", () => {
     const handedBack = (await awaited).map((result) => {
       const patch = (result.artifacts as { gitFormatPatch?: { childTaskId: string } } | undefined)
         ?.gitFormatPatch;
-      return [result.taskId, patch?.childTaskId, result.structuredOutput];
+      return [result.taskId, patch?.childTaskId];
     });
-    expect(handedBack).toEqual(
-      candidates.map((record, index) => [record.handleId, record.workspaceId, { candidate: index }])
-    );
+    expect(handedBack).toEqual(candidates.map((record) => [record.handleId, record.workspaceId]));
   });
 
   test("a task_await that times out after one candidate finished leaves the group's one wake naming all three", async () => {

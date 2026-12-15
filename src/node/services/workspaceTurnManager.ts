@@ -51,10 +51,7 @@ import {
 } from "@/node/services/agentDefinitions/pluginAgentRefusal";
 import { resolveAgentInheritanceChain } from "@/node/services/agentDefinitions/resolveAgentInheritanceChain";
 import { isAgentEffectivelyDisabled } from "@/node/services/agentDefinitions/agentEnablement";
-import {
-  isAgentRunnableAsChild,
-  resolveAgentVisibility,
-} from "@/node/services/agentDefinitions/agentVisibility";
+import { resolveAgentVisibility } from "@/node/services/agentDefinitions/agentVisibility";
 import { isWorkspaceProjectTrustedIn } from "@/node/utils/projectTrust";
 import {
   createRuntimeContextForWorkspace,
@@ -132,7 +129,6 @@ import {
   applyAgentTaskTurnAiSnapshot,
   buildReawakenContextKey,
   computeReawakenInputsKey,
-  resolveDelegatedTaskAiSettings,
   type AgentTaskTurnAi,
 } from "@/node/services/agentTaskReawakenAi";
 import { formatReawakenChangedMessage } from "@/constants/taskMessages";
@@ -157,10 +153,7 @@ import {
 import { isSSHRuntime, isWorktreeRuntime } from "@/common/types/runtime";
 import {
   TaskHandleStore,
-  WORKSPACE_TURN_DEFAULT_ERROR,
-  WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN,
   WORKSPACE_TURN_TASK_ID_PREFIX,
-  WORKSPACE_TURN_WAIT_TIMEOUT_ERROR,
   isActiveWorkspaceTurnTaskStatus,
   isWorkspaceTurnTaskId,
   type WorkspaceTurnFinalMessageRef,
@@ -187,7 +180,6 @@ type WorkspaceTurnSettlementCause =
         | "creation-validation-failure"
         | "launch-canceled"
         | "send-failure"
-        | "pre-stream-failure"
         | "stale-history-recovery"
         | "stale-restart"
         | "correlated-stream-end"
@@ -212,7 +204,6 @@ const WORKSPACE_TURN_SETTLEMENT_CAUSES: Record<WorkspaceTurnSettlementCause["kin
   "creation-validation-failure": true,
   "launch-canceled": true,
   "send-failure": true,
-  "pre-stream-failure": true,
   "stale-history-recovery": true,
   "stale-restart": true,
   "correlated-stream-end": true,
@@ -224,20 +215,6 @@ const WORKSPACE_TURN_SETTLEMENT_CAUSES: Record<WorkspaceTurnSettlementCause["kin
   "manual-supersession": true,
   "uncorrelated-conservative-fallback": true,
 };
-
-/**
- * Settlements that run inside a callback of the target's own send: its acceptance or cancel, its
- * failure before the stream starts, or its continuation's failure. That send's preparation still
- * holds the target session's physical lease, and removing the session joins it, so the disposable
- * target is removed after the callback returns (deferWorkspaceCleanup), never inside it: a removal
- * there would wait on itself, and the turn's creation, with every step waiting on it, would never
- * end (#5029).
- */
-const SETTLED_INSIDE_TARGET_SEND: ReadonlySet<WorkspaceTurnSettlementCause["kind"]> = new Set([
-  "launch-canceled",
-  "pre-stream-failure",
-  "continuation-failure",
-]);
 
 interface WorkspaceLifecycleTarget {
   taskId?: string;
@@ -545,52 +522,7 @@ export interface WorkspaceTurnCreateArgs {
    * child sends its creator with task_send_message reach it, and the child's prompt says so.
    */
   silentLate?: true;
-  /**
-   * Internal-only (a workflow step on a handle, mode "new"): the turn's handle ID, chosen by the
-   * caller. Creation is exclusive: it is refused while a record or another backend's live creation
-   * holds the ID (WORKSPACE_TURN_HANDLE_EXISTS_ERROR), or after the owner tombstoned it
-   * (tombstoneWorkspaceTurn, WORKSPACE_TURN_HANDLE_TOMBSTONED_ERROR).
-   */
-  handleId?: string;
-  /**
-   * Internal-only, mode "new": the workflow step the created target runs. Its output schema gives
-   * the turn agent_report, and its run, not the owner, hears the turn's end.
-   */
-  workflowTask?: NonNullable<WorkspaceConfigEntry["workflowTask"]>;
-  /**
-   * Internal-only, mode "new": the created target's refusal policy (taskOnRefusal), which a
-   * workflow step carries as its sub-agent does: "fail" fails the turn instead of switching models.
-   */
-  onRefusal?: WorkspaceConfigEntry["taskOnRefusal"];
 }
-
-/** What a turn's AI settings are resolved from (WorkspaceTurnManager.resolveWorkspaceTurnAi). */
-interface WorkspaceTurnAiInput {
-  args: WorkspaceTurnCreateArgs;
-  cfg: ReturnType<Config["loadConfigOrDefault"]>;
-  ownerWorkspaceId: string;
-  parentMeta: WorkspaceMetadata;
-  agentId: string;
-  /** The target's own settings (mode "existing"), for the interactive profile. */
-  targetLayer: AgentAiSettingsLayerValues | undefined;
-  /** The checkout the explicit agent was validated against. */
-  definitionContext: NodeAgentDefinitionContext | undefined;
-}
-
-/** The AI settings a turn's send runs with. */
-interface WorkspaceTurnAi {
-  model: string;
-  thinkingLevel: ThinkingLevel;
-  reasoningMode: OpenAIReasoningMode | undefined;
-  serviceTier: ServiceTier | undefined;
-}
-
-/** createWorkspaceTurn's refusal of a caller-chosen handle ID that is already taken. */
-export const WORKSPACE_TURN_HANDLE_EXISTS_ERROR =
-  "Task.createWorkspaceTurn: the workspace turn's handle ID is already taken";
-/** createWorkspaceTurn's refusal of a caller-chosen handle ID its owner tombstoned. */
-export const WORKSPACE_TURN_HANDLE_TOMBSTONED_ERROR =
-  "Task.createWorkspaceTurn: the workspace turn's handle ID was tombstoned";
 
 /**
  * The send ids of a workspace turn's prompt, and whether its send skips on-send compaction:
@@ -818,11 +750,6 @@ export interface WorkspaceTurnWaitResult {
   finalMessageRef?: WorkspaceTurnFinalMessageRef;
   lateAfter?: string;
 }
-
-/** How a turn's settlement resolves the callers waiting for it (waitForWorkspaceTurn). */
-type WorkspaceTurnWaiterSettlement =
-  | { status: "completed"; result: WorkspaceTurnWaitResult }
-  | { status: "error"; error: Error };
 
 type WorkspaceTurnMuxMetadata = Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
 
@@ -1170,30 +1097,6 @@ type QueueCutSupersedeEvidence =
   | null;
 
 /**
- * A completed turn settled as failed: no worker could check its output (`message` says why). Like
- * any failed turn it stays self-heal eligible: while its target's history is there, a read that
- * repairs it from that history checks the output again (persistRepairedSettledWorkspaceTurn).
- */
-function failTurnWithUncheckedOutput(record: WorkspaceTurnTaskHandleRecord, message: string): void {
-  record.status = "error";
-  record.error = message;
-  delete record.reportMarkdown;
-}
-
-/**
- * The waiters' settlement of `record`: a completed one that recordCompletedTurnResults failed
- * rejects them with its error, as a turn that settled failed does.
- */
-function waiterSettlementForRecord(
-  record: WorkspaceTurnTaskHandleRecord,
-  settlement: WorkspaceTurnWaiterSettlement
-): WorkspaceTurnWaiterSettlement {
-  return settlement.status === "completed" && record.status === "error"
-    ? { status: "error", error: new Error(record.error ?? WORKSPACE_TURN_DEFAULT_ERROR) }
-    : settlement;
-}
-
-/**
  * Settled workspace-turn records eligible for self-heal correction (resettle from a
  * correlated stream-end, or read-time repair/revive): transient stream-error settlements
  * (status "error"), stale restart-recovery interrupts, and queue-cut supersedes (late
@@ -1329,48 +1232,6 @@ function remoteBoxDeletionRefusal(
 }
 
 /**
- * Why a turn may not run an agent, or undefined. A workflow step's turn replaces a sub-agent step,
- * so it takes the agents a workflow-owned sub-agent may run; any other turn takes the agents a
- * user can select. Neither takes a disabled agent.
- */
-function workspaceTurnAgentRefusal(params: {
-  cfg: ReturnType<Config["loadConfigOrDefault"]>;
-  agentId: string;
-  frontmatter: Awaited<ReturnType<typeof resolveAgentFrontmatter>>;
-  workflowStep: boolean;
-}): string | undefined {
-  const { cfg, agentId, frontmatter } = params;
-  const rule = params.workflowStep
-    ? {
-        allows: isAgentRunnableAsChild(frontmatter, { workflowOwned: true }),
-        refusal: "is not runnable as a sub-agent",
-      }
-    : {
-        allows: resolveAgentVisibility(frontmatter.ui).selectable,
-        refusal: "is not selectable for workspace turns",
-      };
-  if (!rule.allows) return `Task.createWorkspaceTurn: agentId ${rule.refusal} (${agentId})`;
-  return isAgentEffectivelyDisabled({ cfg, agentId, resolvedFrontmatter: frontmatter })
-    ? `Task.createWorkspaceTurn: agentId is disabled (${agentId})`
-    : undefined;
-}
-
-/** A turn's post-create agent refusal, with what became of the workspace created for it. */
-function createdTargetAgentRefusal(
-  error: string,
-  targetWorkspaceId: string,
-  workspace: WorkspaceTurnCreateArgs["workspace"]
-): string {
-  // Disposable workspaces are removed by the settlement's disposable cleanup. That cleanup is
-  // best-effort (failures are logged and swallowed), so the wording must not assert completed
-  // removal; if cleanup fails the workspace stays owner-owned and a mode="existing" retry still
-  // passes ownership.
-  return workspace?.disposable === true
-    ? `${error} — no turn was dispatched; automatic cleanup of the disposable workspace (${targetWorkspaceId}) was scheduled (if cleanup fails, it remains owned by this caller and retryable via workspace.mode="existing")`
-    : `${error} — no turn was dispatched; the created workspace (${targetWorkspaceId}) is owned by this caller and can be retried via workspace.mode="existing" once ready`;
-}
-
-/**
  * A plugin agent that Xum loads but refuses is not an unknown agent (RFC A4): its reason is named.
  */
 function agentLookupFailure(error: unknown, agentId: string): string {
@@ -1402,6 +1263,20 @@ function deferAgentCheckToTarget(
     { agentId, error }
   );
   return Ok({ skipInitHook });
+}
+
+/** Why a workspace turn may not use an agent whose definition it read; null when it may. */
+function workspaceTurnAgentRefusal(
+  cfg: ReturnType<Config["loadConfigOrDefault"]>,
+  agentId: string,
+  frontmatter: ResolvedAgentFrontmatter
+): string | null {
+  if (!resolveAgentVisibility(frontmatter.ui).selectable) {
+    return `Task.createWorkspaceTurn: agentId is not selectable for workspace turns (${agentId})`;
+  }
+  return isAgentEffectivelyDisabled({ cfg, agentId, resolvedFrontmatter: frontmatter })
+    ? `Task.createWorkspaceTurn: agentId is disabled (${agentId})`
+    : null;
 }
 
 /**
@@ -1849,11 +1724,20 @@ export class WorkspaceTurnManager {
         terminalOutcome: TerminalAttentionOutcome;
       } | null> => {
         const current = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, taskId);
-        // A workflow step's run hears its end, as a workflow-owned sub-agent's report reaches
-        // only its run: a backgrounded wait for it never wakes the owner.
-        if (current == null || this.runsWorkflowStep(current)) return null;
+        if (current == null) return null;
 
-        const updatedRecord = this.withNotifyOnTerminal(current);
+        const updatedRecord: WorkspaceTurnTaskHandleRecord =
+          current.attentionPolicy === "notify_on_terminal"
+            ? current
+            : {
+                ...current,
+                attentionPolicy: "notify_on_terminal",
+                // Policy-only writes after settlement must not mint a new terminal outcome
+                // generation or invalidate direct-parent delivery keyed by status + updatedAt.
+                ...(this.isTerminalWorkspaceTurnStatus(current.status)
+                  ? {}
+                  : { updatedAt: getIsoNow() }),
+              };
         if (updatedRecord !== current) {
           await this.taskHandleStore.upsertWorkspaceTurn(updatedRecord);
         }
@@ -1893,20 +1777,6 @@ export class WorkspaceTurnManager {
         }
       });
     }
-  }
-
-  /** `record` with the notify-on-terminal policy (itself when it has it already). */
-  private withNotifyOnTerminal(
-    record: WorkspaceTurnTaskHandleRecord
-  ): WorkspaceTurnTaskHandleRecord {
-    if (record.attentionPolicy === "notify_on_terminal") return record;
-    return {
-      ...record,
-      attentionPolicy: "notify_on_terminal",
-      // Policy-only writes after settlement must not mint a new terminal outcome generation or
-      // invalidate direct-parent delivery keyed by status + updatedAt.
-      ...(this.isTerminalWorkspaceTurnStatus(record.status) ? {} : { updatedAt: getIsoNow() }),
-    };
   }
 
   async listAllWorkspaceTurns(options?: {
@@ -2016,17 +1886,15 @@ export class WorkspaceTurnManager {
    * user-visible agents pass without a hardcoded allowlist.
    */
   private async validateWorkspaceTurnAgentId(
-    params: WorkspaceTurnAgentLookup & {
-      /** The turn runs a workflow step (see workspaceTurnAgentRefusal). */
-      workflowStep: boolean;
-    }
+    params: WorkspaceTurnAgentLookup
   ): Promise<Result<WorkspaceTurnAgentProvenance, string>> {
     const resolved = await this.resolveWorkspaceTurnAgent(params);
     if (!resolved.success) return resolved;
-    const refusal = workspaceTurnAgentRefusal({
-      ...params,
-      frontmatter: resolved.data.frontmatter,
-    });
+    const refusal = workspaceTurnAgentRefusal(
+      params.cfg,
+      params.agentId,
+      resolved.data.frontmatter
+    );
     return refusal != null ? Err(refusal) : Ok(resolved.data.provenance);
   }
 
@@ -2106,37 +1974,17 @@ export class WorkspaceTurnManager {
    * vouch (another base, uncommitted agent changes) may read another definition than the target.
    * The agent's subagent.skip_init_hook decides whether the new workspace runs the hook, read
    * from the owner's checkout as a sub-agent reads it from its parent's.
-   *
-   * A workflow step's turn replaces a sub-agent step, so that step's own check decides its agent
-   * (checkWorkflowStepAgent), and nothing is deferred: an agent it cannot read is refused here.
    */
   private async checkWorkspaceTurnAgentInOwner(params: {
     cfg: ReturnType<Config["loadConfigOrDefault"]>;
     agentId: string;
     ownerWorkspaceId: string;
     owner: WorkspaceTurnAgentContext;
-    ownerMetadata: WorkspaceMetadata;
     ownerPredictsTarget: boolean;
-    workflowTask: WorkspaceTurnCreateArgs["workflowTask"];
   }): Promise<
     Result<{ agentDefinitionContext?: NodeAgentDefinitionContext; skipInitHook: boolean }, string>
   > {
-    const { cfg, agentId, ownerWorkspaceId, owner, workflowTask } = params;
-    const agentDefinitionContext = {
-      ...owner,
-      workspaceId: ownerWorkspaceId,
-      runtimeFactory: nodeRuntimeFactory,
-    };
-    if (workflowTask != null) {
-      const decided = await this.taskHost.checkWorkflowStepAgent({
-        cfg,
-        owner: params.ownerMetadata,
-        agentId,
-        workflowTask,
-      });
-      if (!decided.success) return decided;
-      return Ok({ agentDefinitionContext, skipInitHook: decided.data.skipInitHook });
-    }
+    const { cfg, agentId, ownerWorkspaceId, owner } = params;
     const resolved = await this.resolveWorkspaceTurnAgent({
       cfg,
       agentId,
@@ -2146,8 +1994,17 @@ export class WorkspaceTurnManager {
     if (!resolved.success) return deferAgentCheckToTarget(agentId, resolved.error, false);
     const { frontmatter } = resolved.data;
     const skipInitHook = frontmatter.subagent?.skip_init_hook === true;
-    const refusal = workspaceTurnAgentRefusal({ cfg, agentId, frontmatter, workflowStep: false });
-    if (refusal == null) return Ok({ agentDefinitionContext, skipInitHook });
+    const refusal = workspaceTurnAgentRefusal(cfg, agentId, frontmatter);
+    if (refusal == null) {
+      return Ok({
+        agentDefinitionContext: {
+          ...owner,
+          workspaceId: ownerWorkspaceId,
+          runtimeFactory: nodeRuntimeFactory,
+        },
+        skipInitHook,
+      });
+    }
     return params.ownerPredictsTarget
       ? Err(refusal)
       : deferAgentCheckToTarget(agentId, refusal, skipInitHook);
@@ -2186,8 +2043,6 @@ export class WorkspaceTurnManager {
     owner: WorkspaceTurnAgentContext;
     /** Whether the target workspace's init hook is still running (see doc above). */
     targetInitPending: boolean;
-    /** The turn runs a workflow step (see workspaceTurnAgentRefusal). */
-    workflowStep: boolean;
     /**
      * Whether the owner's checkout is a sound predictor of the target's agent
      * definitions. Only true for workspaces this call just created from the branch
@@ -2215,7 +2070,6 @@ export class WorkspaceTurnManager {
         cfg: params.cfg,
         agentId: params.agentId,
         workspaceId: params.workspaceId,
-        workflowStep: params.workflowStep,
         ...params.target,
       });
       if (validation.success) {
@@ -2281,7 +2135,6 @@ export class WorkspaceTurnManager {
       cfg: params.cfg,
       agentId: params.agentId,
       workspaceId: params.workspaceId,
-      workflowStep: params.workflowStep,
       ...ownerCheckoutContext,
     });
     return validation.success
@@ -2533,7 +2386,7 @@ export class WorkspaceTurnManager {
         args.parallelSlotWaiter
       );
 
-    const handleId = this.workspaceTurnHandleId(args, mode);
+    const handleId = this.mintWorkspaceTurnHandleId(args.wakeHold);
     const turnId = this.config.generateStableId();
     const createdAt = this.nextWorkspaceTurnCreatedAt();
     // New workspace turns use exec. Follow-ups in a persistent agent-task workspace preserve that
@@ -2566,9 +2419,6 @@ export class WorkspaceTurnManager {
     let queuedForExistingWorkspace = false;
     let maySupersedeTaskId: string | undefined;
     let persistedHandle = false;
-    // Whether the live-owner lock was this process's before this call (a caller-chosen ID that
-    // another turn holds): a refusal then must not release it (see reserveWorkspaceTurnHandle).
-    const ownerLock = { heldBefore: false };
     // Until the handle record persists, this call owns the created target's pending default
     // (#4453, see afterHandleWrite): every earlier exit clears it and releases the lock.
     // It also owns the target itself (#4819): no record means the parent never learns its id and a
@@ -2598,7 +2448,7 @@ export class WorkspaceTurnManager {
           // A no-op once the row is gone; fails closed if the removal did not complete.
           await this.workspaceService.clearPendingDefaultUnrelatedConsent(targetWorkspaceId);
         }
-        await this.releaseCreationOwnerLock(handleId, ownerLock);
+        await this.releaseTurnOwnerLock(handleId);
       },
     };
 
@@ -2678,8 +2528,6 @@ export class WorkspaceTurnManager {
           // shadows), so an unreachable checkout fails closed rather than trusting the
           // owner's resolution. Omitting agentId still works (default identity).
           ownerResolutionPredictsTarget: false,
-          // A workflow step's turn always creates its target (workspaceTurnHandleId).
-          workflowStep: false,
         });
         if (!validation.success) return Err(validation.error);
         workspaceTurnAgentId = requestedAgentId;
@@ -2809,9 +2657,7 @@ export class WorkspaceTurnManager {
           agentId: requestedAgentId,
           ownerWorkspaceId,
           owner: ownerContext,
-          ownerMetadata: parentMeta,
           ownerPredictsTarget: ownerVouchesForTargetBase,
-          workflowTask: args.workflowTask,
         });
         if (!ownerCheck.success) return ownerCheck;
         agentDefinitionContext = ownerCheck.data.agentDefinitionContext;
@@ -2819,13 +2665,11 @@ export class WorkspaceTurnManager {
       }
       const slot = await ensureParallelSlot();
       if (!slot.success) return Err(slot.error);
-      const reserved = await this.reserveWorkspaceTurnHandle(
-        ownerWorkspaceId,
-        handleId,
-        args,
-        ownerLock
-      );
-      if (!reserved.success) return reserved;
+      // Held from before the row exists, so no other backend can settle this handle while its
+      // target carries the pending mark. The id is fresh: only an unreadable lock state refuses.
+      if ((await this.acquireTurnOwnerLock(handleId)) !== "held") {
+        return Err("Task.createWorkspaceTurn: could not take the workspace turn's live-owner lock");
+      }
       const tags = {
         [WORKSPACE_TURN_TASK_TAGS.handle]: handleId,
         [WORKSPACE_TURN_TASK_TAGS.ownerWorkspaceId]: ownerWorkspaceId,
@@ -2856,7 +2700,7 @@ export class WorkspaceTurnManager {
       createdWorkspace = true;
       createdTargetBranch = createResult.data.createdBranch === true;
       if (args.workspace?.disposable !== true) this.creationConsentFinalizers.add(handleId);
-      await this.stampCreatedTarget(createResult.data.metadata, args);
+      await this.recordCreatedTargetBase(createResult.data.metadata);
       if (requestedAgentId != null && ownerContext != null) {
         // Post-create stage: re-validate against the TARGET checkout — project-local agent
         // definitions can diverge across branches/worktrees, so owner-path resolution is not
@@ -2887,14 +2731,16 @@ export class WorkspaceTurnManager {
           targetInitPending:
             this.initStateManager.getInitState(targetWorkspaceId)?.status === "running",
           ownerResolutionPredictsTarget: ownerVouchesForTargetBase,
-          workflowStep: args.workflowTask != null,
         });
         if (!validation.success) {
-          agentValidationError = createdTargetAgentRefusal(
-            validation.error,
-            targetWorkspaceId,
-            args.workspace
-          );
+          // Disposable workspaces are removed by the settlement's disposable cleanup.
+          // That cleanup is best-effort (failures are logged and swallowed), so the
+          // wording must not assert completed removal; if cleanup fails the workspace
+          // stays owner-owned and a mode="existing" retry still passes ownership.
+          agentValidationError =
+            args.workspace?.disposable === true
+              ? `${validation.error} — no turn was dispatched; automatic cleanup of the disposable workspace (${targetWorkspaceId}) was scheduled (if cleanup fails, it remains owned by this caller and retryable via workspace.mode="existing")`
+              : `${validation.error} — no turn was dispatched; the created workspace (${targetWorkspaceId}) is owned by this caller and can be retried via workspace.mode="existing" once ready`;
         } else {
           validatedAgentProvenance = {
             scope: validation.data.scope,
@@ -2931,7 +2777,11 @@ export class WorkspaceTurnManager {
       }
     }
 
-    // The target's own settings, a tier of the interactive profile (interactiveWorkspaceTurnAi).
+    // Unified per-field precedence (see resolveAgentAiSettings): explicit
+    // per-launch override → target workspace's own persisted settings
+    // (mode="existing" follow-ups, plus task-frozen settings for resumed agent
+    // workspaces) → configured agent defaults → owner's live runtime settings
+    // → owner's persisted settings → app default.
     const targetLayer: AgentAiSettingsLayerValues | undefined =
       targetAiSettings != null
         ? {
@@ -2943,17 +2793,66 @@ export class WorkspaceTurnManager {
         : targetTaskModelString != null || targetTaskThinkingLevel != null
           ? { model: targetTaskModelString, thinkingLevel: targetTaskThinkingLevel }
           : undefined;
-    const ai = await this.resolveWorkspaceTurnAi({
-      args,
-      cfg,
-      ownerWorkspaceId,
-      parentMeta,
-      agentId: workspaceTurnAgentId,
-      targetLayer,
-      definitionContext: agentDefinitionContext,
-    });
-    if (!ai.success) return ai;
-    const { model, thinkingLevel, reasoningMode, serviceTier } = ai.data;
+    let model: string;
+    let thinkingLevel: ThinkingLevel;
+    let reasoningMode: OpenAIReasoningMode | undefined;
+    let serviceTier: ServiceTier | undefined;
+    try {
+      if (agentTaskAi != null) {
+        // Reawakening: TaskService resolved current defaults + pins; do not re-freeze here.
+        model = agentTaskAi.snapshot.taskModelString;
+        thinkingLevel = agentTaskAi.snapshot.thinkingLevel;
+        reasoningMode = agentTaskAi.snapshot.reasoningMode;
+        serviceTier = agentTaskAi.snapshot.serviceTier;
+      } else {
+        const resolved = await resolveNodeAgentAiSettings({
+          agentId: workspaceTurnAgentId,
+          profile: "interactive",
+          cfg,
+          providersConfig: this.aiService.getProvidersConfig(),
+          explicit: {
+            model: coerceNonEmptyString(args.modelString) ?? undefined,
+            thinkingLevel: args.thinkingLevel ?? undefined,
+            serviceTier: args.serviceTier,
+          },
+          targetWorkspaceSettings: targetLayer,
+          parentRuntime: args.parentRuntimeAiSettings
+            ? {
+                model: coerceNonEmptyString(args.parentRuntimeAiSettings.modelString) ?? undefined,
+                thinkingLevel: args.parentRuntimeAiSettings.thinkingLevel,
+              }
+            : undefined,
+          fallbacks: this.taskHost.buildParentAiSettingsFallbacks(parentMeta, workspaceTurnAgentId),
+          // Explicit agent overrides resolve the agent's own frontmatter `ai` defaults from the
+          // checkout they were validated against (mirrors resolveTaskAISettings' definitionContext).
+          // Known tradeoff: these launch AI defaults are a snapshot — an init hook that later
+          // rewrites the agent's `ai` frontmatter does not retroactively change the model/thinking
+          // already selected here (waiting for init is not an option under the service-wide mutex).
+          // This is bounded to convenience defaults: callers wanting determinism pass explicit
+          // model/thinking, the send path re-clamps thinking and re-gates reasoning per model at
+          // request time, and the authoritative prompt/tool policy is always resolved at stream
+          // time (after init) with strictAgentResolution guarding agent identity.
+          ...(agentDefinitionContext != null ? { definitionContext: agentDefinitionContext } : {}),
+        });
+        // Selected (not effective) values: sendMessage persists what it
+        // receives, and the send path re-clamps thinking and re-gates reasoning
+        // per model/route at request time.
+        model = resolved.selected.model;
+        thinkingLevel = resolved.selected.thinkingLevel;
+        reasoningMode = resolved.selected.reasoningMode;
+        serviceTier = resolved.selected.serviceTier;
+      }
+    } catch (error) {
+      if (error instanceof InvalidExplicitAiSettingError) {
+        return Err(`Task.createWorkspaceTurn: ${error.message}`);
+      }
+      // The agent's definition defaults could not be read (#4829): fail retryably
+      // instead of dispatching with default AI settings.
+      if (isRuntimeTransportError(error)) {
+        return Err(formatRuntimeUnreachableError("Task.createWorkspaceTurn", error));
+      }
+      throw error;
+    }
 
     const record: WorkspaceTurnTaskHandleRecord = {
       kind: "workspace_turn",
@@ -3306,7 +3205,7 @@ export class WorkspaceTurnManager {
             error,
           };
           await this.settleWorkspaceTurn({
-            cause: { kind: "pre-stream-failure" },
+            cause: { kind: "send-failure" },
             record: current,
             next,
             waiterSettlement: { status: "error", error: new Error(error) },
@@ -3501,7 +3400,8 @@ export class WorkspaceTurnManager {
       taskId: record.handleId,
       workspaceId: record.workspaceId,
       updatedAt: record.updatedAt,
-      reportMarkdown: record.reportMarkdown ?? WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN,
+      reportMarkdown:
+        record.reportMarkdown ?? "Workspace turn completed without final text output.",
       title: record.title,
       messageId: record.messageId,
       finalMessageRef: record.finalMessageRef,
@@ -3978,30 +3878,13 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * What a completed turn hands back besides its report, recorded before its terminal record is
-   * written, so a reader that sees the turn completed also sees them: its structured output, when
-   * its target owes one, and its target's running patch (startOwnerPatchGeneration). A turn whose
-   * output no schema-check worker could check fails instead, with the worker's cause (#8698): it
-   * did not complete with no output, so a workflow step on it fails rather than retries.
-   */
-  private async recordCompletedTurnResults(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
-    if (record.status !== "completed") return;
-    const output = await this.taskHost.recordWorkspaceTurnStructuredOutput(record);
-    if (output.kind === "unchecked") {
-      failTurnWithUncheckedOutput(record, output.message);
-      return;
-    }
-    await this.startOwnerPatchGeneration(record);
-    // Before the disposable target, and the usage the charge reads, is removed.
-    await this.taskHost.attributeWorkflowStepTurnToOwnerGoal(record);
-  }
-
-  /**
    * A completed turn on a target with no parent (one a workspace turn created) refreshes that
    * target's running patch in its owner's store, as a sub-agent's continuation refreshes its patch
-   * in its parent's (markDirectParentDeliveryOwed).
+   * in its parent's (markDirectParentDeliveryOwed). Called before the terminal record is written,
+   * so a reader that sees the turn completed also sees the patch, pending or settled.
    */
   private async startOwnerPatchGeneration(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    if (record.status !== "completed") return;
     const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
     if (
       target == null ||
@@ -4230,10 +4113,8 @@ export class WorkspaceTurnManager {
           // in memory, so for it this marker is what keeps startup recovery quiet.
           nextRecord.terminalAttentionNotifiedAt ??= getIsoNow();
         }
-        // First: a completed turn whose output no worker could check settles as an error, and the
-        // direct-parent mark and patch below must see that status.
-        await this.recordCompletedTurnResults(nextRecord);
         await this.markDirectParentDeliveryOwed(nextRecord, current, resettleStaleTerminal);
+        await this.startOwnerPatchGeneration(nextRecord);
         await using _publishing = this.deferTurnOwnerLockRelease(nextRecord.handleId);
         await this.taskHandleStore.upsertWorkspaceTurn(nextRecord);
         await this.updateAgentTaskExecutionState(
@@ -4251,14 +4132,15 @@ export class WorkspaceTurnManager {
         await params.releaseRecoveryLock?.();
         const foregroundWaiterWorkspaceIds = this.settleWorkspaceTurnWaiters(
           params.record.handleId,
-          waiterSettlementForRecord(nextRecord, params.waiterSettlement)
+          params.waiterSettlement
         );
         const ownerHadForegroundWaiter = foregroundWaiterWorkspaceIds.has(
           params.record.ownerWorkspaceId
         );
         this.taskHost.markTaskForegroundRelevant(params.record.handleId);
-        // See SETTLED_INSIDE_TARGET_SEND: such a settlement removes the target after the lock.
-        if (!SETTLED_INSIDE_TARGET_SEND.has(params.cause.kind)) {
+        // A preparation/queue failure callback still owns the target session's physical
+        // lease. Removing that session here would join this very callback under the lock.
+        if (params.cause.kind !== "continuation-failure") {
           await this.cleanupDisposableWorkspaceTurn(nextRecord);
         }
         this.taskHost.scheduleMaybeStartQueuedTasks();
@@ -4379,52 +4261,11 @@ export class WorkspaceTurnManager {
     } finally {
       // Register after lock release even when notification bookkeeping throws. The service
       // owns the original job independently; cleanup rechecks live successor ownership.
-      if (SETTLED_INSIDE_TARGET_SEND.has(params.cause.kind) && settledRecord?.disposableWorkspace) {
+      if (params.cause.kind === "continuation-failure" && settledRecord?.disposableWorkspace) {
         this.workspaceService.deferWorkspaceCleanup(() =>
           this.cleanupDisposableWorkspaceTurn(settledRecord)
         );
       }
-    }
-  }
-
-  /**
-   * Waits for `creation`, the creation of turn `handleId`, as the requester's foreground wait, as a
-   * queued sub-agent's report wait is one before the sub-agent runs: it holds the requester in the
-   * foreground, and unless `backgroundOnMessageQueued` is false a message queued for the requester
-   * backgrounds it (ForegroundWaitBackgroundedError). It has no bound of its own: the creation's
-   * refusal or abort ends it, and a wait for the turn's end starts once the turn exists.
-   */
-  async waitForWorkspaceTurnCreation<T>(
-    handleId: string,
-    creation: Promise<T>,
-    options: { requestingWorkspaceId: string; backgroundOnMessageQueued: boolean }
-  ): Promise<T> {
-    const { requestingWorkspaceId, backgroundOnMessageQueued } = options;
-    const backgrounded = Promise.withResolvers<never>();
-    const waiter: BackgroundableForegroundWaiter = {
-      taskId: handleId,
-      requestingWorkspaceId,
-      backgroundOnMessageQueued,
-      reject: (error) => backgrounded.reject(error),
-      cleanup: () => undefined,
-    };
-    const stopBlockingRequester = this.taskHost.startForegroundAwait(requestingWorkspaceId);
-    // A requester waiting in the foreground holds no slot, which a call waiting for one can take.
-    this.taskHost.scheduleMaybeStartQueuedTasks();
-    if (backgroundOnMessageQueued) {
-      this.taskHost.registerBackgroundableForegroundWaiter(requestingWorkspaceId, waiter);
-    }
-    try {
-      const settled = Promise.race([creation, backgrounded.promise]);
-      // A message already queued backgrounds the wait at once.
-      this.taskHost.backgroundForegroundWaitIfQueued(
-        backgroundOnMessageQueued,
-        requestingWorkspaceId
-      );
-      return await settled;
-    } finally {
-      this.taskHost.unregisterBackgroundableForegroundWaiter(requestingWorkspaceId, waiter);
-      stopBlockingRequester();
     }
   }
 
@@ -4526,7 +4367,7 @@ export class WorkspaceTurnManager {
       abortListener = () => waiterEntry.reject(new Error("Interrupted"));
       options.abortSignal?.addEventListener("abort", abortListener, { once: true });
       timer = setTimeout(
-        () => waiterEntry.reject(new Error(WORKSPACE_TURN_WAIT_TIMEOUT_ERROR)),
+        () => waiterEntry.reject(new Error("Timed out waiting for workspace turn")),
         timeoutMs
       );
 
@@ -4819,8 +4660,6 @@ export class WorkspaceTurnManager {
           options.consumingWorkspaceId
         );
       }
-      // First, as in settleWorkspaceTurn: the patch refresh below must see a failed check's error.
-      await this.recordCompletedTurnResults(recovered);
       if (this.owesDirectParentDelivery(recovered)) {
         await this.deletePersistentChildWorkspaceTurnAttention(current);
         recovered.directParentResultDeliveryRequiredAt = getIsoNow();
@@ -4846,6 +4685,7 @@ export class WorkspaceTurnManager {
           refreshForContinuation: true,
         });
       }
+      await this.startOwnerPatchGeneration(recovered);
       log.debug("Workspace turn repaired from self-healed child history", {
         handleId: record.handleId,
         workspaceId: record.workspaceId,
@@ -6477,116 +6317,6 @@ export class WorkspaceTurnManager {
     return { count: await this.countActiveWorkspaceTurns(scan.records), complete: scan.complete };
   }
 
-  /**
-   * The AI settings a turn runs with, or a retryable refusal: an invalid explicit model, or an
-   * agent definition whose defaults could not be read (#4829) instead of dispatching with
-   * default settings.
-   */
-  private async resolveWorkspaceTurnAi(
-    input: WorkspaceTurnAiInput
-  ): Promise<Result<WorkspaceTurnAi, string>> {
-    try {
-      return Ok(await this.workspaceTurnAi(input));
-    } catch (error) {
-      if (error instanceof InvalidExplicitAiSettingError) {
-        return Err(`Task.createWorkspaceTurn: ${error.message}`);
-      }
-      if (isRuntimeTransportError(error)) {
-        return Err(formatRuntimeUnreachableError("Task.createWorkspaceTurn", error));
-      }
-      throw error;
-    }
-  }
-
-  private async workspaceTurnAi(input: WorkspaceTurnAiInput): Promise<WorkspaceTurnAi> {
-    const snapshot = input.args.agentTaskAi?.snapshot;
-    if (snapshot != null) {
-      // Reawakening: TaskService resolved current defaults + pins; do not re-freeze here.
-      return {
-        model: snapshot.taskModelString,
-        thinkingLevel: snapshot.thinkingLevel,
-        reasoningMode: snapshot.reasoningMode,
-        serviceTier: snapshot.serviceTier,
-      };
-    }
-    // A workflow step's turn replaces a sub-agent step, so it runs with the settings that
-    // sub-agent would: the delegated profile and the owner's Exec settings, resolved as
-    // TaskService resolves a child's. Other turns keep the interactive profile.
-    return input.args.workflowTask != null
-      ? await this.delegatedWorkspaceTurnAi(input)
-      : await this.interactiveWorkspaceTurnAi(input);
-  }
-
-  /** A workflow step's turn: what its first send reads, as a sub-agent's reads its child row. */
-  private async delegatedWorkspaceTurnAi(input: WorkspaceTurnAiInput): Promise<WorkspaceTurnAi> {
-    const { args } = input;
-    const { taskModelString, childAiSettings } = await resolveDelegatedTaskAiSettings({
-      cfg: input.cfg,
-      providersConfig: this.aiService.getProvidersConfig(),
-      parentWorkspaceId: input.ownerWorkspaceId,
-      parentMeta: input.parentMeta,
-      agentId: input.agentId,
-      modelString: args.modelString,
-      thinkingLevel: args.thinkingLevel,
-      serviceTier: args.serviceTier,
-      parentRuntimeAiSettings: args.parentRuntimeAiSettings,
-      definitionContext: input.definitionContext,
-    });
-    return {
-      model: taskModelString,
-      thinkingLevel: childAiSettings.thinkingLevel,
-      reasoningMode: childAiSettings.reasoningMode,
-      serviceTier: childAiSettings.serviceTier,
-    };
-  }
-
-  /**
-   * Unified per-field precedence (see resolveAgentAiSettings): explicit per-launch override →
-   * target workspace's own persisted settings (mode="existing" follow-ups, plus task-frozen
-   * settings for resumed agent workspaces) → configured agent defaults → owner's live runtime
-   * settings → owner's persisted settings → app default.
-   */
-  private async interactiveWorkspaceTurnAi(input: WorkspaceTurnAiInput): Promise<WorkspaceTurnAi> {
-    const { args } = input;
-    const resolved = await resolveNodeAgentAiSettings({
-      agentId: input.agentId,
-      profile: "interactive",
-      cfg: input.cfg,
-      providersConfig: this.aiService.getProvidersConfig(),
-      explicit: {
-        model: coerceNonEmptyString(args.modelString) ?? undefined,
-        thinkingLevel: args.thinkingLevel ?? undefined,
-        serviceTier: args.serviceTier,
-      },
-      targetWorkspaceSettings: input.targetLayer,
-      parentRuntime: args.parentRuntimeAiSettings
-        ? {
-            model: coerceNonEmptyString(args.parentRuntimeAiSettings.modelString) ?? undefined,
-            thinkingLevel: args.parentRuntimeAiSettings.thinkingLevel,
-          }
-        : undefined,
-      fallbacks: this.taskHost.buildParentAiSettingsFallbacks(input.parentMeta, input.agentId),
-      // Explicit agent overrides resolve the agent's own frontmatter `ai` defaults from the
-      // checkout they were validated against (mirrors resolveTaskAISettings' definitionContext).
-      // Known tradeoff: these launch AI defaults are a snapshot — an init hook that later
-      // rewrites the agent's `ai` frontmatter does not retroactively change the model/thinking
-      // already selected here (waiting for init is not an option under the service-wide mutex).
-      // This is bounded to convenience defaults: callers wanting determinism pass explicit
-      // model/thinking, the send path re-clamps thinking and re-gates reasoning per model at
-      // request time, and the authoritative prompt/tool policy is always resolved at stream
-      // time (after init) with strictAgentResolution guarding agent identity.
-      ...(input.definitionContext != null ? { definitionContext: input.definitionContext } : {}),
-    });
-    // Selected (not effective) values: sendMessage persists what it receives, and the send path
-    // re-clamps thinking and re-gates reasoning per model/route at request time.
-    return {
-      model: resolved.selected.model,
-      thinkingLevel: resolved.selected.thinkingLevel,
-      reasoningMode: resolved.selected.reasoningMode,
-      serviceTier: resolved.selected.serviceTier,
-    };
-  }
-
   /** A new turn's workspace: a scratch chat, the owner's checkout (isolation "none") or a new one. */
   private async createWorkspaceTurnTarget(params: {
     ownerWorkspaceId: string;
@@ -6650,146 +6380,25 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * Writes what a created target carries from its creation, before its first prompt: the base of
-   * its running patch (taskBaseCommitSha, as a sub-agent's launch records it), and the workflow
-   * step it runs with that step's refusal policy (WorkspaceTurnCreateArgs.workflowTask, onRefusal).
+   * Records a created target's HEAD as the base of its running patch (taskBaseCommitSha, as a
+   * sub-agent's launch records it), before its first prompt can commit. Read through the runtime
+   * create() returned. One on its owner's checkout has no patch, and a scratch chat no HEAD.
    */
-  private async stampCreatedTarget(
-    target: FrontendWorkspaceMetadata,
-    step: Pick<WorkspaceTurnCreateArgs, "workflowTask" | "onRefusal">
-  ): Promise<void> {
-    const base = await this.readCreatedTargetBase(target);
-    if (base == null && step.workflowTask == null && step.onRefusal == null) return;
-    await this.taskHost.editWorkspaceEntry(
-      target.id,
-      (workspace) => {
-        if (base != null) workspace.taskBaseCommitSha = base;
-        if (step.workflowTask != null) workspace.workflowTask = step.workflowTask;
-        if (step.onRefusal != null) workspace.taskOnRefusal = step.onRefusal;
-      },
-      { allowMissing: true }
-    );
-  }
-
-  /**
-   * A created target's HEAD, read through the runtime create() returned. One on its owner's
-   * checkout has no patch, and a scratch chat no HEAD.
-   */
-  private async readCreatedTargetBase(
-    target: FrontendWorkspaceMetadata
-  ): Promise<string | undefined> {
-    if (this.workspaceTurnTargetSharesOwnerCheckout(target.id)) return undefined;
+  private async recordCreatedTargetBase(target: FrontendWorkspaceMetadata): Promise<void> {
+    if (this.workspaceTurnTargetSharesOwnerCheckout(target.id)) return;
     const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), target.id)?.workspace;
     const workspacePath =
       coerceNonEmptyString(target.namedWorkspacePath) ?? coerceNonEmptyString(row?.path);
-    if (workspacePath == null) return undefined;
-    return await tryReadGitHeadCommitSha(createRuntimeForWorkspace(target), workspacePath);
-  }
-
-  /**
-   * The turn's handle ID: the caller's (WorkspaceTurnCreateArgs.handleId), else a fresh one joined
-   * to the creating call's wake hold (mintWorkspaceTurnHandleId). A caller-chosen ID never comes
-   * with a hold: it can name a turn another call made (a duplicate is refused), whose wake this
-   * call must not hold. Only a workflow step chooses its ID, and only the task tool holds wakes.
-   */
-  private workspaceTurnHandleId(args: WorkspaceTurnCreateArgs, mode: string): string {
-    assert(
-      mode === "new" ||
-        (args.handleId == null && args.workflowTask == null && args.onRefusal == null),
-      "createWorkspaceTurn: a caller-chosen handle ID, a workflow step and onRefusal need mode new"
+    if (workspacePath == null) return;
+    const base = await tryReadGitHeadCommitSha(createRuntimeForWorkspace(target), workspacePath);
+    if (base == null) return;
+    await this.taskHost.editWorkspaceEntry(
+      target.id,
+      (workspace) => {
+        workspace.taskBaseCommitSha = base;
+      },
+      { allowMissing: true }
     );
-    if (args.handleId == null) return this.mintWorkspaceTurnHandleId(args.wakeHold);
-    assert(
-      args.wakeHold == null,
-      "createWorkspaceTurn: a caller-chosen handle ID takes no wake hold"
-    );
-    return args.handleId;
-  }
-
-  /**
-   * Takes a new turn's handle before its target exists: the live-owner lock (#4446), held from
-   * before the row exists so no other backend can settle the handle while its target carries the
-   * pending mark. A fresh ID can only be refused for an unreadable lock state. A caller-chosen ID
-   * is also refused while it is taken (another backend's live creation holds its lock, or a record
-   * exists) or tombstoned. tombstoneWorkspaceTurn takes the same locks, so the two exclude each
-   * other. The lock is reentrant in this process, so `ownerLock` records whether this process
-   * held it already: then another turn of this process holds the ID, and the creation's exit
-   * must leave that turn's lock alone.
-   */
-  private async reserveWorkspaceTurnHandle(
-    ownerWorkspaceId: string,
-    handleId: string,
-    args: Pick<WorkspaceTurnCreateArgs, "handleId">,
-    ownerLock: { heldBefore: boolean }
-  ): Promise<Result<void, string>> {
-    ownerLock.heldBefore = this.turnOwnerLocks.has(handleId);
-    if (ownerLock.heldBefore) return Err(WORKSPACE_TURN_HANDLE_EXISTS_ERROR);
-    if ((await this.acquireTurnOwnerLock(handleId)) !== "held") {
-      return Err(
-        args.handleId != null
-          ? WORKSPACE_TURN_HANDLE_EXISTS_ERROR
-          : "Task.createWorkspaceTurn: could not take the workspace turn's live-owner lock"
-      );
-    }
-    const refusal = await this.refuseTakenHandle(ownerWorkspaceId, handleId);
-    return args.handleId != null && refusal != null ? Err(refusal) : Ok(undefined);
-  }
-
-  /** A creation's exit releases the live-owner lock only if the creation took it. */
-  private async releaseCreationOwnerLock(
-    handleId: string,
-    ownerLock: { heldBefore: boolean }
-  ): Promise<void> {
-    if (!ownerLock.heldBefore) await this.releaseTurnOwnerLock(handleId);
-  }
-
-  /** Why a handle ID cannot be taken (a record or the owner's tombstone holds it), or null. */
-  private async refuseTakenHandle(
-    ownerWorkspaceId: string,
-    handleId: string
-  ): Promise<string | null> {
-    if (await this.taskHandleStore.hasWorkspaceTurnFile(ownerWorkspaceId, handleId)) {
-      return WORKSPACE_TURN_HANDLE_EXISTS_ERROR;
-    }
-    const owner = findWorkspaceEntry(this.config.loadConfigOrDefault(), ownerWorkspaceId);
-    return owner?.workspace.taskReservationTombstones?.includes(handleId) === true
-      ? WORKSPACE_TURN_HANDLE_TOMBSTONED_ERROR
-      : null;
-  }
-
-  /**
-   * Makes sure a caller-chosen handle ID whose turn was never published can never be: adds it to
-   * the owner's taskReservationTombstones, which a later creation refuses. Fails with "published"
-   * when a record exists or another backend's live turn holds the ID. It takes the task-creation
-   * lock, which every creation in this process holds throughout, and the live-owner lock, which a
-   * creation in another backend holds from its reservation on, so no creation is in flight.
-   */
-  async tombstoneWorkspaceTurn(
-    ownerWorkspaceId: string,
-    handleId: string
-  ): Promise<Result<void, string>> {
-    assert(isWorkspaceTurnTaskId(handleId), "tombstoneWorkspaceTurn requires a workspace turn ID");
-    await using _creationLock = await this.taskHost.acquireTaskCreationLock();
-    const lockHeldBefore = this.turnOwnerLocks.has(handleId);
-    if ((await this.acquireTurnOwnerLock(handleId)) !== "held") return Err("published");
-    try {
-      if (await this.taskHandleStore.hasWorkspaceTurnFile(ownerWorkspaceId, handleId)) {
-        return Err("published");
-      }
-      const found = await this.taskHost.editWorkspaceEntry(
-        ownerWorkspaceId,
-        (owner) => {
-          const tombstones = owner.taskReservationTombstones ?? [];
-          if (!tombstones.includes(handleId)) {
-            owner.taskReservationTombstones = [...tombstones, handleId];
-          }
-        },
-        { allowMissing: true }
-      );
-      return found ? Ok(undefined) : Err("owner workspace not found");
-    } finally {
-      if (!lockHeldBefore) await this.releaseTurnOwnerLock(handleId);
-    }
   }
 
   async countActiveWorkspaceTurns(
@@ -6830,11 +6439,6 @@ export class WorkspaceTurnManager {
     return count;
   }
 
-  /**
-   * The owner's active turns. A workflow step's turn is left out: its run, not the owner, reports
-   * it (as excludeWorkflowTasks leaves out a workflow-owned sub-agent), so it never blocks or
-   * resumes the owner's turn.
-   */
   async listActiveWorkspaceTurnTaskIdsForOwner(ownerWorkspaceId: string): Promise<string[]> {
     const records = await this.taskHandleStore.listWorkspaceTurns(ownerWorkspaceId);
     const taskIds: string[] = [];
@@ -6865,27 +6469,7 @@ export class WorkspaceTurnManager {
         }
       }
     }
-    return await this.withoutWorkflowStepTurns(ownerWorkspaceId, taskIds);
-  }
-
-  /** These handles of the owner without the turns workflow steps run on (see the caller). */
-  private async withoutWorkflowStepTurns(
-    ownerWorkspaceId: string,
-    handleIds: string[]
-  ): Promise<string[]> {
-    if (handleIds.length === 0) return handleIds;
-    const kept: string[] = [];
-    for (const handleId of handleIds) {
-      const record = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
-      if (record == null || !this.runsWorkflowStep(record)) kept.push(handleId);
-    }
-    return kept;
-  }
-
-  /** Whether a turn's target runs a workflow step (its row's workflowTask). */
-  private runsWorkflowStep(record: Pick<WorkspaceTurnTaskHandleRecord, "workspaceId">): boolean {
-    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
-    return target?.workspace.workflowTask != null;
+    return taskIds;
   }
 
   /**
@@ -7197,7 +6781,7 @@ export class WorkspaceTurnManager {
 
   private isWorkspaceTurnAnchorForRecord(
     record: WorkspaceTurnTaskHandleRecord,
-    message: { metadata?: { muxMetadata?: unknown } }
+    message: HistoryControlRow
   ): boolean {
     const muxMetadata = message.metadata?.muxMetadata;
     if (!isPlainObject(muxMetadata)) return false;
@@ -7220,25 +6804,6 @@ export class WorkspaceTurnManager {
       );
     }
     return false;
-  }
-
-  /**
-   * The rows of a turn in its target's history (read from the latest boundary): those after the
-   * row that started it, through its final message (the record's messageId). Its replies carry its
-   * correlation too, so only a user row is its anchor. With no anchor the boundary fell inside the
-   * turn, so its rows start at the boundary. Rows after its final are a later interaction on the
-   * target, and with no final in view the turn has no rows here.
-   */
-  messagesOfWorkspaceTurn<
-    T extends { id: string; role: string; metadata?: { muxMetadata?: unknown } },
-  >(history: readonly T[], record: WorkspaceTurnTaskHandleRecord): T[] {
-    const anchorIndex = history.findLastIndex(
-      (message) => message.role === "user" && this.isWorkspaceTurnAnchorForRecord(record, message)
-    );
-    const finalIndex = history.findIndex(
-      (message, index) => index > anchorIndex && message.id === record.messageId
-    );
-    return finalIndex < 0 ? [] : history.slice(anchorIndex + 1, finalIndex + 1);
   }
 
   private async interruptWorkspaceTurnFromUncorrelatedStreamEnd(

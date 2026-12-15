@@ -26,13 +26,6 @@ import type { SessionLocks } from "@/node/services/sessionLocks/sessionLocks";
 export type { WorkspaceTurnFinalMessageRef };
 
 export const WORKSPACE_TURN_TASK_ID_PREFIX = "wst_";
-/** WorkspaceTurnManager.waitForWorkspaceTurn's rejection once its bound runs out. */
-export const WORKSPACE_TURN_WAIT_TIMEOUT_ERROR = "Timed out waiting for workspace turn";
-/** A failed workspace turn's error when its record names none. */
-export const WORKSPACE_TURN_DEFAULT_ERROR = "Workspace turn failed";
-/** What a completed workspace turn reports when its record has no reportMarkdown (no final text). */
-export const WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN =
-  "Workspace turn completed without final text output.";
 const TASK_HANDLES_DIR = "task-handles";
 /**
  * A hold covers one handle read and write, plus the owner's mirror claim, a config edit that can

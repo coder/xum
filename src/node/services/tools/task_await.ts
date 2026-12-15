@@ -5,7 +5,6 @@ import { tool } from "ai";
 
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import { readSubagentGitPatchArtifact } from "@/node/services/subagentGitPatchArtifacts";
-import { readSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
 import { WorkflowRunRecordSchema } from "@/common/orpc/schemas";
 import {
   COMPLETED_REPORT_REFETCH_NOTE,
@@ -34,8 +33,6 @@ import {
 } from "./toolUtils";
 import { getErrorMessage } from "@/common/utils/errors";
 import {
-  WORKSPACE_TURN_DEFAULT_ERROR,
-  WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN,
   isActiveWorkspaceTurnTaskStatus,
   isWorkspaceTurnTaskId,
   type WorkspaceTurnTaskHandleRecord,
@@ -59,6 +56,7 @@ const DEFAULT_TASK_AWAIT_TIMEOUT_MS = 600_000;
 const WORKFLOW_AWAIT_POLL_INTERVAL_MS = 250;
 // Shared fallback used when a workspace-turn record errored without a specific message,
 // so every error-status await result path reports identical text.
+const WORKSPACE_TURN_DEFAULT_ERROR = "Workspace turn failed";
 // Root's wording: a target on the caller's checkout commits straight into it.
 const SHARED_CHECKOUT_TURN_NOTE =
   "Commits made in this turn are already in your checkout; there is no patch to apply.";
@@ -135,23 +133,14 @@ function completedWorkspaceTurnNoteFields(
 async function workspaceTurnHandBack(
   workspaceTurnManager: Pick<WorkspaceTurnManager, "workspaceTurnTargetSharesOwnerCheckout">,
   workspaceSessionDir: string | undefined,
-  turn: { handleId: string; targetWorkspaceId: string; lateAfter: string | undefined }
+  turn: { targetWorkspaceId: string; lateAfter: string | undefined }
 ) {
   const noteFields = completedWorkspaceTurnNoteFields(turn.lateAfter);
-  const outputFields = await readTurnStructuredOutputFields(workspaceSessionDir, turn.handleId);
   if (workspaceTurnManager.workspaceTurnTargetSharesOwnerCheckout(turn.targetWorkspaceId)) {
-    return {
-      ...outputFields,
-      ...noteFields,
-      note: `${noteFields.note} ${SHARED_CHECKOUT_TURN_NOTE}`,
-    };
+    return { ...noteFields, note: `${noteFields.note} ${SHARED_CHECKOUT_TURN_NOTE}` };
   }
   const gitFormatPatch = await readCallerPatch(workspaceSessionDir, turn.targetWorkspaceId);
-  return {
-    ...outputFields,
-    ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}),
-    ...noteFields,
-  };
+  return { ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}), ...noteFields };
 }
 
 /**
@@ -169,21 +158,6 @@ async function continuedAgentHandBack(
     ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}),
     ...completedWorkspaceTurnNoteFields(lateAfter),
   };
-}
-
-/**
- * A turn's structured output, which the caller's report store keeps under the handle ID when the
- * turn's target owed one. Paging caps it (withCappedStructuredOutput), as a sub-agent's.
- */
-async function readTurnStructuredOutputFields(
-  workspaceSessionDir: string | undefined,
-  handleId: string
-): Promise<{ structuredOutput?: unknown }> {
-  if (!workspaceSessionDir) return {};
-  const report = await readSubagentReportArtifact(workspaceSessionDir, handleId);
-  return report?.structuredOutput !== undefined
-    ? { structuredOutput: report.structuredOutput }
-    : {};
 }
 
 /** The patch the caller's store keeps under `key`, or null (none, or no session dir to read). */
@@ -955,7 +929,6 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             isAgentContinuation
               ? continuedAgentHandBack(config.workspaceSessionDir, taskId, lateAfter)
               : workspaceTurnHandBack(workspaceTurnManager, config.workspaceSessionDir, {
-                  handleId: workspaceTurnTaskId,
                   targetWorkspaceId,
                   lateAfter,
                 });
@@ -967,7 +940,8 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             status: "completed" as const,
             taskId,
             ...workspaceTurnIdentityFields(record.workspaceId),
-            reportMarkdown: record.reportMarkdown ?? WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN,
+            reportMarkdown:
+              record.reportMarkdown ?? "Workspace turn completed without final text output.",
             title: record.title,
             messageId: record.messageId,
             finalMessageRef: record.finalMessageRef,
