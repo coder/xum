@@ -4879,6 +4879,22 @@ oracleProperty({
         }),
       },
       {
+        name: "an append whose floor stat fails under a full floor",
+        enters: ["a failed append returned Err"],
+        build: (generated: FaultHistory) => ({
+          ...faultAt(generated, "append", "fail", 20),
+          floor: floorNamed("2^53"),
+        }),
+      },
+      {
+        name: "an append whose floor read fails after its open under a full floor",
+        enters: ["a failed append returned Err"],
+        build: (generated: FaultHistory) => ({
+          ...faultAt(generated, "append", "fail", 21),
+          floor: floorNamed("2^53"),
+        }),
+      },
+      {
         name: "an append whose receipt write fails",
         enters: ["a failed append returned its result"],
         build: (generated: FaultHistory) => faultAt(generated, "append", "fail", 7),
