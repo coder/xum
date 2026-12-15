@@ -402,6 +402,40 @@ describe("AnalyticsService history reads on its worker", () => {
     expect(await readAfterClose()).toBe("none");
   }, 20_000);
 
+  // A lock-holding lease that runs out replaces the worker, so a pair too large to read within
+  // its lease would replace the worker on every ingest and fail analytics for every workspace.
+  test("with the lock held for the whole lease, a pair too large to read in time is skipped and the rest of a rebuild ingests", async () => {
+    const small = "ws-history-pair-small";
+    const appended = await new HistoryService(config).appendToHistory(
+      small,
+      createMuxMessage(`${small}-a`, "assistant", "reply", {
+        model: "anthropic:claude-sonnet-4-20250514",
+        usage: { inputTokens: 7, outputTokens: 5, totalTokens: 12 },
+      })
+    );
+    expect(appended.success).toBe(true);
+    // A 1 s lease reads at most 50 MB; a sparse 256 MB at the end of chat.jsonl is far over it,
+    // while the rows before it would still ingest if the worker read it.
+    await fs.promises.truncate(path.join(sessionDir, "chat.jsonl"), 256 * 1024 * 1024);
+    service = new AnalyticsService(config, { historyPairLeaseTimeoutMs: 1_000 });
+    service.setHistoryService(
+      new HistoryService(config, nodeSessionFiles, nodeSessionLocks, {
+        pinnedReadsReleaseLock: false,
+      })
+    );
+
+    // A replaced worker would fail the rebuild.
+    expect(await service.rebuildAll()).toEqual({ success: true, workspacesIngested: 1 });
+    const tokensOf = async (id: string) =>
+      (
+        await service.executeRawQuery(
+          `SELECT input_tokens FROM events WHERE workspace_id = '${id}' ORDER BY input_tokens`
+        )
+      ).rows.map((row) => Number(row.input_tokens));
+    expect(await tokensOf(small)).toEqual([7]);
+    expect(await tokensOf(workspaceId)).toEqual([]);
+  });
+
   // A lease that runs out in a new worker's startup sync replaces that worker while startWorker
   // waits on the sync, which it survives: the request that started it then finds no worker.
   test("a request whose new worker is replaced in its startup sync gets a retryable error", async () => {

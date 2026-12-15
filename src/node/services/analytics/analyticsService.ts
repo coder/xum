@@ -28,7 +28,7 @@ import type { Config } from "@/node/config";
 import { PlatformPaths } from "@/common/utils/paths";
 import { log } from "@/node/services/log";
 import { HISTORY_WRITE_LOCK_TIMEOUT_MS } from "@/constants/historyWriteLock";
-import type { HistoryService } from "@/node/services/historyService";
+import type { HistoryPairDescriptors, HistoryService } from "@/node/services/historyService";
 import type {
   HistoryPairGrant,
   HistoryPairRelease,
@@ -83,6 +83,38 @@ const HISTORY_PAIR_LEASE_TIMEOUT_MS = 60_000;
 const LOCK_HOLDING_HISTORY_PAIR_LEASE_TIMEOUT_MS = HISTORY_WRITE_LOCK_TIMEOUT_MS / 2;
 
 /**
+ * The read speed assumed for a lock-holding lease, in bytes per ms. The worker's read and decode
+ * of a pinned pair took 1.9 ms per MB (about 500 MB/s) with the Windows rule forced on Linux at a
+ * load of 30 on 96 cores. Windows reads are unmeasured, so this assumes a fifth of that, about the
+ * sequential read of a spinning disk.
+ */
+const ASSUMED_HISTORY_READ_BYTES_PER_MS = 100_000;
+
+/**
+ * How long the worker may keep a pair, and how large a pair it may be lent at all. A lock-holding
+ * lease that runs out replaces the worker, and a pair too large to read within it would replace
+ * it on every ingest, failing analytics for every workspace: such a pair is not lent, and only
+ * its workspace's analytics go stale. Its read gets half the lease; the other half covers the
+ * worker's wait to receive the pair and give it back.
+ */
+interface HistoryPairLeaseTerms {
+  timeoutMs: number;
+  /** null where the pin releases the lock after the open: a long read then blocks no write. */
+  maxBytes: number | null;
+}
+
+/** Why a pinned pair is too large to lend under `terms`, or null if it may be lent. */
+function oversizedPairError(
+  workspaceId: string,
+  pair: HistoryPairDescriptors,
+  terms: HistoryPairLeaseTerms
+): string | null {
+  const bytes = (pair.archive?.size ?? 0) + (pair.chat?.size ?? 0);
+  if (terms.maxBytes === null || bytes <= terms.maxBytes) return null;
+  return `${workspaceId}'s history pair (${bytes} bytes) is over the ${terms.maxBytes} bytes the analytics worker may read while its lease holds the history write lock; its analytics stay stale`;
+}
+
+/**
  * A worker task failed because the worker kept a history pair past its lease and was replaced.
  * The next request starts a fresh worker, so the request can be retried.
  */
@@ -123,13 +155,22 @@ class HistoryPairLeases {
     });
   }
 
-  lend(source: HistoryPairSource, request: HistoryPairRequest, timeoutMs: number): void {
+  lend(source: HistoryPairSource, request: HistoryPairRequest, terms: HistoryPairLeaseTerms): void {
     const { pairId, workspaceId } = request;
     const ended = Promise.withResolvers<void>();
     let granted = false;
     const closed = source
       .withHistoryPairDescriptors(workspaceId, async (pair) => {
         granted = true;
+        const oversized = oversizedPairError(workspaceId, pair, terms);
+        if (oversized !== null) {
+          // Returning closes the pair and releases the lock at once. The worker never gets its
+          // descriptors, so no lease runs and no release follows.
+          log.warn(`[AnalyticsService] ${oversized}`);
+          this.refuse(pairId, oversized);
+          return;
+        }
+        const { timeoutMs } = terms;
         const stalled = setTimeout(() => this.onStalled(timeoutMs), timeoutMs);
         stalled.unref();
         try {
@@ -348,14 +389,14 @@ export class AnalyticsService {
     private readonly options: { historyPairLeaseTimeoutMs?: number; workerPath?: string } = {}
   ) {}
 
-  /** How long the worker may keep a pair from `source` before it counts as stalled. */
-  private historyPairLeaseTimeoutMs(source: HistoryPairSource): number {
-    if (this.options.historyPairLeaseTimeoutMs !== undefined) {
-      return this.options.historyPairLeaseTimeoutMs;
+  /** The terms of a lease of a pair from `source`, by its lock rule. */
+  private historyPairLeaseTerms(source: HistoryPairSource): HistoryPairLeaseTerms {
+    const override = this.options.historyPairLeaseTimeoutMs;
+    if (source.pinnedReadsReleaseLock) {
+      return { timeoutMs: override ?? HISTORY_PAIR_LEASE_TIMEOUT_MS, maxBytes: null };
     }
-    return source.pinnedReadsReleaseLock
-      ? HISTORY_PAIR_LEASE_TIMEOUT_MS
-      : LOCK_HOLDING_HISTORY_PAIR_LEASE_TIMEOUT_MS;
+    const timeoutMs = override ?? LOCK_HOLDING_HISTORY_PAIR_LEASE_TIMEOUT_MS;
+    return { timeoutMs, maxBytes: (timeoutMs / 2) * ASSUMED_HISTORY_READ_BYTES_PER_MS };
   }
 
   /**
@@ -489,7 +530,7 @@ export class AnalyticsService {
       );
       return;
     }
-    leases.lend(source, request, this.historyPairLeaseTimeoutMs(source));
+    leases.lend(source, request, this.historyPairLeaseTerms(source));
   }
 
   /**
