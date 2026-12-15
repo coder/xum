@@ -444,16 +444,23 @@ describe("a best-of 3 of workspace turns", () => {
       }
       return cfg;
     });
-    for (const [index, record] of candidates.entries()) {
+    // Each candidate's settlement generates its patch into the creator's store, keyed by its target.
+    const patchStarts = spyOn(
+      s.taskService,
+      "maybeStartPatchGenerationForReportedTask"
+    ).mockImplementation(async (workspaceId, options) => {
+      const index = candidates.findIndex((record) => record.workspaceId === workspaceId);
+      if (index < 0 || options?.ownerWorkspaceId !== s.creator) return;
       await upsertSubagentGitPatchArtifact({
         locks: nodeSessionLocks,
         workspaceId: s.creator,
         workspaceSessionDir: s.sessionDir,
-        childTaskId: record.workspaceId,
+        childTaskId: workspaceId,
         updater: () => ({
-          childTaskId: record.workspaceId,
+          childTaskId: workspaceId,
           parentWorkspaceId: s.creator,
           createdAtMs: 1,
+          updatedAtMs: Date.now(),
           status: "ready",
           projectArtifacts: [],
           readyProjectCount: 0,
@@ -462,7 +469,7 @@ describe("a best-of 3 of workspace turns", () => {
           totalCommitCount: index + 1,
         }),
       });
-    }
+    });
     const [first, second, third] = candidates;
 
     await s.finish(first, "answer 0");
@@ -481,6 +488,7 @@ describe("a best-of 3 of workspace turns", () => {
       return [result.taskId, patch?.childTaskId];
     });
     expect(handedBack).toEqual(candidates.map((record) => [record.handleId, record.workspaceId]));
+    patchStarts.mockRestore();
   });
 
   test("a task_await that times out after one candidate finished leaves the group's one wake naming all three", async () => {

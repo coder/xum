@@ -569,6 +569,37 @@ describe("a workspace turn's patch, end to end", () => {
     expect(handedBackPatch(result)).toBeUndefined();
   });
 
+  // A turn hands back only a patch it made: a plan turn after an exec turn made none, so the
+  // exec turn's patch, still in the owner's store under the same target, is not its own.
+  test("a plan turn after an exec turn on its target hands back no earlier turn's patch", async () => {
+    const s = await setUpTurnStack(rootDir, (projectPath) => [
+      worktreeTarget(rootDir, projectPath, "target", "exec"),
+    ]);
+    const targetPath = await existingTarget(s, "target");
+    const edit = await s.runTask({
+      agentId: "exec",
+      workspace: { mode: "existing", workspaceId: "target" },
+      run_in_background: true,
+    });
+    gitIn(targetPath, "commit", "--allow-empty", "-qm", "exec turn");
+    await s.finish(edit.taskId);
+
+    const review = await s.runTask({
+      agentId: "plan",
+      workspace: { mode: "existing", workspaceId: "target" },
+      run_in_background: true,
+    });
+    await s.finish(review.taskId);
+
+    const reviewed = await s.taskAwait(review.taskId);
+    expect(reviewed?.status).toBe("completed");
+    expect(handedBackPatch(reviewed)).toBeUndefined();
+    expect(handedBackPatch(await s.taskAwait(edit.taskId))).toMatchObject({
+      status: "ready",
+      totalCommitCount: 1,
+    });
+  });
+
   for (const scenario of ["kept", "gone"] as const) {
     test(`startup ${scenario === "kept" ? "makes" : "fails"} a completed turn's pending patch when its target is ${scenario}`, async () => {
       const s = await setUpTurnStack(rootDir, (projectPath) =>

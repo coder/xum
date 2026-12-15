@@ -133,7 +133,12 @@ function completedWorkspaceTurnNoteFields(
 async function workspaceTurnHandBack(
   workspaceTurnManager: Pick<WorkspaceTurnManager, "workspaceTurnTargetSharesOwnerCheckout">,
   workspaceSessionDir: string | undefined,
-  turn: { targetWorkspaceId: string; ownerWorkspaceId: string; lateAfter: string | undefined }
+  turn: {
+    targetWorkspaceId: string;
+    ownerWorkspaceId: string;
+    lateAfter: string | undefined;
+    endedAt: string;
+  }
 ) {
   const noteFields = completedWorkspaceTurnNoteFields(turn.lateAfter);
   if (
@@ -144,7 +149,7 @@ async function workspaceTurnHandBack(
   ) {
     return { ...noteFields, note: `${noteFields.note} ${SHARED_CHECKOUT_TURN_NOTE}` };
   }
-  const gitFormatPatch = await readCallerPatch(workspaceSessionDir, turn.targetWorkspaceId);
+  const gitFormatPatch = await readTurnPatch(workspaceSessionDir, turn.targetWorkspaceId, turn);
   return { ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}), ...noteFields };
 }
 
@@ -156,13 +161,35 @@ async function workspaceTurnHandBack(
 async function continuedAgentHandBack(
   workspaceSessionDir: string | undefined,
   childTaskId: string,
-  lateAfter: string | undefined
+  turn: { lateAfter: string | undefined; endedAt: string }
 ) {
-  const gitFormatPatch = await readCallerPatch(workspaceSessionDir, childTaskId);
+  const gitFormatPatch = await readTurnPatch(workspaceSessionDir, childTaskId, turn);
   return {
     ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}),
-    ...completedWorkspaceTurnNoteFields(lateAfter),
+    ...completedWorkspaceTurnNoteFields(turn.lateAfter),
   };
+}
+
+/**
+ * The patch a completed turn made, from the caller's store under `key`: one written once the turn
+ * ended (its settlement starts or refreshes it after setting the turn's end), and last written by
+ * a generation, not by an apply. Else null: the store's patch is an earlier turn's (this one made
+ * none, e.g. a plan turn, or a workflow step its run owns), or the owner already applied it. The
+ * entry can carry no turn ID of its own: an older build would refuse the whole entry.
+ */
+async function readTurnPatch(
+  workspaceSessionDir: string | undefined,
+  key: string,
+  turn: { endedAt: string }
+) {
+  const patch = await readCallerPatch(workspaceSessionDir, key);
+  const writtenAtMs = patch?.updatedAtMs ?? 0;
+  const appliedLast = patch?.projectArtifacts.some(
+    (project) => project.appliedAtMs === writtenAtMs
+  );
+  return patch != null && writtenAtMs >= Date.parse(turn.endedAt) && appliedLast !== true
+    ? patch
+    : null;
 }
 
 /** The patch the caller's store keeps under `key`, or null (none, or no session dir to read). */
@@ -927,16 +954,21 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               updatedAt: record.updatedAt,
             });
           };
-          const completedWorkspaceTurnHandBack = (
-            targetWorkspaceId: string,
-            lateAfter: string | undefined
-          ) =>
+          const completedWorkspaceTurnHandBack = (turn: {
+            workspaceId: string;
+            lateAfter?: string;
+            updatedAt: string;
+          }) =>
             isAgentContinuation
-              ? continuedAgentHandBack(config.workspaceSessionDir, taskId, lateAfter)
+              ? continuedAgentHandBack(config.workspaceSessionDir, taskId, {
+                  lateAfter: turn.lateAfter,
+                  endedAt: turn.updatedAt,
+                })
               : workspaceTurnHandBack(workspaceTurnManager, config.workspaceSessionDir, {
-                  targetWorkspaceId,
+                  targetWorkspaceId: turn.workspaceId,
                   ownerWorkspaceId: workspaceTurnOwnerId,
-                  lateAfter,
+                  lateAfter: turn.lateAfter,
+                  endedAt: turn.updatedAt,
                 });
           // task_await returns the terminal "completed" workspace-turn result from
           // several await paths (immediate snapshot, task-signal abort race, timeout
@@ -951,7 +983,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             title: record.title,
             messageId: record.messageId,
             finalMessageRef: record.finalMessageRef,
-            ...(await completedWorkspaceTurnHandBack(record.workspaceId, record.lateAfter)),
+            ...(await completedWorkspaceTurnHandBack(record)),
           });
           // Interrupted handles persist a human-readable reason (e.g. "superseded by
           // new input in the target workspace") that lets the owner distinguish
@@ -1011,7 +1043,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               title: report.title,
               messageId: report.messageId,
               finalMessageRef: report.finalMessageRef,
-              ...(await completedWorkspaceTurnHandBack(report.workspaceId, report.lateAfter)),
+              ...(await completedWorkspaceTurnHandBack(report)),
             };
           } catch (error: unknown) {
             const message = getErrorMessage(error);

@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 import { createMuxMessage } from "@/common/types/message";
 import { Ok } from "@/common/types/result";
 import * as boundedJsonSchemaCheck from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
+import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import { upsertSubagentGitPatchArtifact } from "@/node/services/subagentGitPatchArtifacts";
 import { readSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
 import {
   createTaskServiceHarness,
@@ -115,6 +117,51 @@ async function withUnstartableWorker(body: () => Promise<void>): Promise<void> {
 // on the step's own row, which owes the step's schema. That turn hands back what any sub-agent's
 // continuation does: its output reaches the run through the sub-agent's report, so the turn
 // stores none of its own, and no schema check of the turn can fail it.
+/** Sends the parent's message to CHILD and ends the reawakening turn; its wst_ ID. */
+async function reawakenAndFinish(s: Awaited<ReturnType<typeof setUp>>): Promise<string> {
+  const { config, historyService, taskService, toolConfig } = s;
+  const sent: unknown = await Promise.resolve(
+    createTaskSendMessageTool(toolConfig).execute!(
+      { task_id: CHILD, message: "Answer again" },
+      mockToolCallOptions
+    )
+  );
+  expect(sent).toMatchObject({ status: "reactivated", taskId: CHILD });
+  const handleId = findWorkspaceInConfig(config, CHILD)?.taskExecutionId;
+  if (handleId == null) throw new Error("the message must reawaken the child on a turn");
+  const turn = await workspaceTurnSnapshot(taskService, PARENT, handleId);
+  if (turn == null) throw new Error("the reawakening turn must exist");
+  const muxMetadata = workspaceTurnMuxMetadata(PARENT, handleId, turn.turnId);
+  const metadata = { model: MODEL, agentId: "exec", finishReason: "stop" as const, muxMetadata };
+  const parts = [
+    {
+      type: "dynamic-tool" as const,
+      toolCallId: "call_report",
+      toolName: "agent_report",
+      // A step's report is its schema's shape (the agent_report a workflow step submits).
+      input: { answer: "42" },
+      state: "output-available" as const,
+      output: { success: true },
+    },
+    { type: "text" as const, text: "Done" },
+  ];
+  for (const row of [
+    createMuxMessage("msg_prompt", "user", "Answer again", { muxMetadata }),
+    createMuxMessage("msg_final", "assistant", "", metadata, parts),
+  ]) {
+    expect((await historyService.appendToHistory(CHILD, row)).success).toBe(true);
+  }
+  await streamEnd(taskService, {
+    type: "stream-end",
+    workspaceId: CHILD,
+    messageId: "msg_final",
+    metadata,
+    parts,
+  });
+  await flushTerminalAttentionDrains(taskService);
+  return handleId;
+}
+
 describe("a workflow step sub-agent reawakened by its parent's message", () => {
   test.each([
     { label: "a schema-check worker that runs", run: (body: () => Promise<void>) => body() },
@@ -182,5 +229,52 @@ describe("a workflow step sub-agent reawakened by its parent's message", () => {
       ]);
       expect(await readSubagentReportArtifact(toolConfig.workspaceSessionDir, handleId)).toBeNull();
     });
+  });
+
+  // The turn refreshes no patch of a workflow step (its run owns the step's patch and replays it),
+  // so the patch its step reported earlier is no hand-back of this turn.
+  test("its turn hands back no patch its step made earlier", async () => {
+    const s = await setUp();
+    await upsertSubagentGitPatchArtifact({
+      locks: nodeSessionLocks,
+      workspaceId: PARENT,
+      workspaceSessionDir: s.toolConfig.workspaceSessionDir,
+      childTaskId: CHILD,
+      updater: () => ({
+        childTaskId: CHILD,
+        parentWorkspaceId: PARENT,
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        status: "ready",
+        projectArtifacts: [
+          {
+            projectPath: "/repo",
+            projectName: "repo",
+            storageKey: "repo",
+            status: "ready",
+            commitCount: 1,
+          },
+        ],
+        readyProjectCount: 1,
+        failedProjectCount: 0,
+        skippedProjectCount: 0,
+        totalCommitCount: 1,
+      }),
+    });
+
+    const handleId = await reawakenAndFinish(s);
+
+    const awaited = (await Promise.resolve(
+      createTaskAwaitTool(s.toolConfig).execute!(
+        { task_ids: [CHILD, handleId], timeout_secs: 0 },
+        mockToolCallOptions
+      )
+    )) as { results: Array<Record<string, unknown>> };
+    expect(
+      awaited.results.map((result) => [result.taskId, result.status, result.artifacts])
+    ).toEqual([
+      [CHILD, "completed", undefined],
+      [handleId, "completed", undefined],
+    ]);
   });
 });
