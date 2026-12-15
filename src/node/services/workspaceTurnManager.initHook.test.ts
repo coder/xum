@@ -341,6 +341,33 @@ describe("a workspace turn's new workspace and the project's init hook", () => {
       expect(await fs.readdir(path.join(rootDir, "src", "repo"))).toEqual(["owner"]);
     });
 
+    // The checkout has the hook, but this turn's agent skips it, so nothing can change the verdict.
+    test("of an agent that skips the init hook says so and removes that workspace", async () => {
+      const { config, workspaceTurnManager, ownerCheckout, hookLog } = await setUp();
+      await commitToOwner(ownerCheckout, {
+        ".mux/agents/late.md": agentDefinition([
+          "ui:",
+          "  hidden: true",
+          "subagent:",
+          "  skip_init_hook: true",
+        ]),
+      });
+
+      const created = await workspaceTurnManager.createWorkspaceTurn({
+        ownerWorkspaceId: OWNER_ID,
+        agentId: "late",
+        prompt: "go",
+        title: "Turn for late",
+        workspace: { mode: "new", branchName: "turn-branch" },
+      });
+
+      const error = created.success ? "" : created.error;
+      expect(error).toContain("not selectable");
+      expect(error).not.toContain("could not be verified yet");
+      expect(workspaceIds(config)).toEqual([OWNER_ID]);
+      expect(await hookRuns(hookLog)).toEqual([]);
+    });
+
     test("keeps a branch the workspace only reused", async () => {
       const { config, workspaceTurnManager, projectPath, ownerCheckout } = await setUp();
       await commitToOwner(ownerCheckout, { ".xum/init": null });
