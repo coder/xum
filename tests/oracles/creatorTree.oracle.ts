@@ -455,22 +455,38 @@ async function sidebarOf(root: Root, plan: Plan): Promise<Readers["sidebar"]> {
   return sidebar;
 }
 
+/**
+ * A reader's result, or the error it threw. The model predicts a result for every config and
+ * removal, so a reader that throws differs from it at that checkpoint.
+ */
+type Outcome<T> = T | { threw: string };
+async function settle<T>(read: () => T | Promise<T>): Promise<Outcome<T>> {
+  try {
+    return await read();
+  } catch (error) {
+    return { threw: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
+  }
+}
+const threw = (outcome: unknown): outcome is { threw: string } =>
+  typeof outcome === "object" && outcome != null && "threw" in outcome;
+
 async function observeReaders(root: Root, plan: Plan, observe: (c: string, v: unknown) => void) {
   const cfg = root.config.loadConfigOrDefault();
   const ids = plan.rows.map((row) => row.id);
-  observe("sidebar", await sidebarOf(root, plan));
-  observe("depth", Object.fromEntries(ids.map((id) => [id, getTaskDepthFromConfig(cfg, id)])));
+  const eachRow = <T>(read: (id: string) => T) =>
+    Object.fromEntries(ids.map((id) => [id, read(id)]));
+  observe("sidebar", await settle(() => sidebarOf(root, plan)));
+  observe("depth", await settle(() => eachRow((id) => getTaskDepthFromConfig(cfg, id))));
+  observe("archive cascade", await settle(() => eachRow((id) => listArchiveCascadeOrder(cfg, id))));
+  observe("rollup creator", await settle(() => eachRow((id) => rollupCreatorOf(cfg, id) ?? null)));
   observe(
-    "archive cascade",
-    Object.fromEntries(ids.map((id) => [id, listArchiveCascadeOrder(cfg, id)]))
+    "usage",
+    await settle(async () => {
+      const usage: Record<string, Projection> = {};
+      for (const id of ids) usage[id] = await projectionFor(root, id);
+      return usage;
+    })
   );
-  observe(
-    "rollup creator",
-    Object.fromEntries(ids.map((id) => [id, rollupCreatorOf(cfg, id) ?? null]))
-  );
-  const usage: Record<string, Projection> = {};
-  for (const id of ids) usage[id] = await projectionFor(root, id);
-  observe("usage", usage);
 }
 
 async function snapshotOf(root: Root, living: readonly string[]): Promise<Snapshot> {
@@ -482,20 +498,31 @@ async function snapshotOf(root: Root, living: readonly string[]): Promise<Snapsh
   return snapshot;
 }
 
-/** Removal's usage steps in removal's order (workspaceService.ts removeSingleWorkspaceUnlocked). */
+/**
+ * Removal's usage steps in removal's order (workspaceService.ts removeSingleWorkspaceUnlocked).
+ * A step that throws is the last one observed: the root's state after it is not removal's.
+ */
 async function driveRemovals(root: Root, plan: Plan, observe: (c: string, v: unknown) => void) {
-  const living = plan.rows.map((row) => row.id);
+  let living = plan.rows.map((row) => row.id);
   for (const [step, removed] of plan.removals.entries()) {
-    const creator = rollupCreatorOf(root.config.loadConfigOrDefault(), removed);
-    if (creator != null) {
-      const ledger = await root.usage.getSessionUsage(removed);
-      await root.usage.rollUpUsageIntoParent(creator, removed, ledger?.byModel ?? {});
-    }
-    observe(`removal ${step}: rolled up`, await snapshotOf(root, living));
-    await root.config.removeWorkspace(removed);
-    await fs.rm(path.join(root.config.sessionsDir, removed), { recursive: true, force: true });
-    living.splice(living.indexOf(removed), 1);
-    observe(`removal ${step}: removed from config`, await snapshotOf(root, living));
+    const rolledUp = await settle(async () => {
+      const creator = rollupCreatorOf(root.config.loadConfigOrDefault(), removed);
+      if (creator != null) {
+        const ledger = await root.usage.getSessionUsage(removed);
+        await root.usage.rollUpUsageIntoParent(creator, removed, ledger?.byModel ?? {});
+      }
+      return snapshotOf(root, living);
+    });
+    observe(`removal ${step}: rolled up`, rolledUp);
+    if (threw(rolledUp)) return;
+    living = living.filter((id) => id !== removed);
+    const removedFromConfig = await settle(async () => {
+      await root.config.removeWorkspace(removed);
+      await fs.rm(path.join(root.config.sessionsDir, removed), { recursive: true, force: true });
+      return snapshotOf(root, living);
+    });
+    observe(`removal ${step}: removed from config`, removedFromConfig);
+    if (threw(removedFromConfig)) return;
   }
 }
 
@@ -530,11 +557,22 @@ function cascadeOrderBreak(plan: Plan, cascade: Record<string, string[]>): strin
 }
 
 function checkReaders(plan: Plan, observations: readonly Observation[], expected: Readers) {
-  const cascade = (observed(observations, "archive cascade") ?? {}) as Record<string, string[]>;
-  const sortedCascade = Object.fromEntries(
-    Object.entries(cascade).map(([id, order]) => [id, [...order].sort()])
-  );
-  const orderBreak = cascadeOrderBreak(plan, cascade);
+  const cascade = observed(observations, "archive cascade") as
+    | Outcome<Record<string, string[]>>
+    | undefined;
+  // A thrown cascade, or an entry that is not a list, is compared as it is, so it differs from
+  // every predicted set; the order is read only once the sets agree.
+  const order = cascade == null || threw(cascade) ? undefined : cascade;
+  const sortedCascade =
+    order == null
+      ? cascade
+      : Object.fromEntries(
+          Object.entries(order).map(([id, ids]) => [id, Array.isArray(ids) ? [...ids].sort() : ids])
+        );
+  const orderViolation = () => {
+    const broken = order == null ? undefined : cascadeOrderBreak(plan, order);
+    return broken == null ? undefined : violation("archive cascade", broken, ONE_TREE);
+  };
   return (
     differs(
       "sidebar",
@@ -557,7 +595,7 @@ function checkReaders(plan: Plan, observations: readonly Observation[], expected
       expected.cascade,
       "an archive cascades over other rows than the creator descendants"
     ) ??
-    (orderBreak != null ? violation("archive cascade", orderBreak, ONE_TREE) : undefined) ??
+    orderViolation() ??
     differs(
       "rollup creator",
       ONE_TREE,
@@ -894,6 +932,8 @@ oracleProperty({
     limits:
       "One project key, no repeated id and no side chat. Sibling order in the sidebar is not judged. The cascade's active check and the archive itself are not driven; only the order it walks.",
   },
+  // Every shortcut in the readers keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
   histories: {
     arbitrary: historyArb,
     runs: 30,
@@ -953,6 +993,13 @@ oracleProperty({
         replaced(trace, "rollup creator", (value) => ({ ...(value as object), [CREATED]: null })),
     },
     {
+      name: "a depth reader that throws",
+      law: ONE_TREE,
+      history: { constructed: "a created workspace under its creator" },
+      corrupt: (trace) =>
+        replaced(trace, "depth", () => ({ threw: "TypeError: claims is undefined" })),
+    },
+    {
       name: "a sidebar that nests a cycle member",
       law: ONE_TREE,
       history: { constructed: "a cycle with a row under it" },
@@ -993,6 +1040,8 @@ oracleProperty({
     limits:
       "Removals that the sub-agent rule refuses are skipped, not driven. The steps run in removal's order without WorkspaceService.remove; timing rollup is not observed. One project key, no repeated id.",
   },
+  // Every shortcut in the readers keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
   histories: {
     arbitrary: historyArb,
     runs: 30,
@@ -1046,6 +1095,15 @@ oracleProperty({
             },
           };
         }),
+    },
+    {
+      name: "a removal whose config write throws",
+      law: REACHES,
+      history: { constructed: "a creator removed first" },
+      corrupt: (trace) =>
+        replaced(trace, "removal 0: removed from config", () => ({
+          threw: "Error: the config write failed",
+        })),
     },
   ],
 });
