@@ -6438,17 +6438,21 @@ export class WorkspaceTurnManager {
 
   /**
    * The rows of a turn in its target's history (read from the latest boundary): those after the
-   * row that started it. Its replies carry its correlation too, so only a user row is its anchor.
-   * With no anchor the boundary fell inside the turn, so every row is the turn's.
+   * row that started it, through its final message (the record's messageId). Its replies carry its
+   * correlation too, so only a user row is its anchor. With no anchor the boundary fell inside the
+   * turn, so its rows start at the boundary. Rows after its final are a later interaction on the
+   * target, and with no final in view the turn has no rows here.
    */
-  messagesOfWorkspaceTurn<T extends { role: string; metadata?: { muxMetadata?: unknown } }>(
-    history: readonly T[],
-    record: WorkspaceTurnTaskHandleRecord
-  ): T[] {
+  messagesOfWorkspaceTurn<
+    T extends { id: string; role: string; metadata?: { muxMetadata?: unknown } },
+  >(history: readonly T[], record: WorkspaceTurnTaskHandleRecord): T[] {
     const anchorIndex = history.findLastIndex(
       (message) => message.role === "user" && this.isWorkspaceTurnAnchorForRecord(record, message)
     );
-    return history.slice(anchorIndex + 1);
+    const finalIndex = history.findIndex(
+      (message, index) => index > anchorIndex && message.id === record.messageId
+    );
+    return finalIndex < 0 ? [] : history.slice(anchorIndex + 1, finalIndex + 1);
   }
 
   private async interruptWorkspaceTurnFromUncorrelatedStreamEnd(

@@ -49,6 +49,8 @@ async function prepareStepTurn(options: {
   dir: string;
   finalParts: StreamEndEvent["parts"];
   earlier?: Array<ReturnType<typeof createMuxMessage>>;
+  /** Rows after the turn's final message: a later interaction on the same target. */
+  later?: Array<ReturnType<typeof createMuxMessage>>;
 }) {
   await fsPromises.mkdir(options.dir);
   const started = await startWorkspaceTurnForTest(options.dir);
@@ -72,6 +74,7 @@ async function prepareStepTurn(options: {
     ...(options.earlier ?? []),
     createMuxMessage("msg_prompt", "user", "Answer", { muxMetadata }),
     createMuxMessage("msg_final", "assistant", "", metadata, options.finalParts),
+    ...(options.later ?? []),
   ]) {
     expect((await historyService.appendToHistory("childworkspace", row)).success).toBe(true);
   }
@@ -148,6 +151,31 @@ describe("a workspace turn's structured output", () => {
     expect(missing.stored).toBeNull();
   });
 
+  test("a later interaction's agent_report after the turn's final message is not the turn's", async () => {
+    // The user talks to the target after the turn ended; its reply calls agent_report again.
+    const later = () => [
+      createMuxMessage("msg_later_prompt", "user", "One more thing"),
+      createMuxMessage("msg_later", "assistant", "", {}, [
+        agentReportPart({ answer: "later" }, "call_later"),
+        { type: "text", text: "Later" },
+      ]),
+    ];
+    const own = await runStepTurn({
+      dir: path.join(rootDir, "own-report"),
+      finalParts: [agentReportPart({ answer: "42" }), { type: "text", text: "Done" }],
+      later: later(),
+    });
+    expect(own.stored?.structuredOutput).toEqual({ answer: "42" });
+
+    const none = await runStepTurn({
+      dir: path.join(rootDir, "no-own-report"),
+      finalParts: [{ type: "text", text: "Done" }],
+      later: later(),
+    });
+    expect(none.snapshot?.status).toBe("completed");
+    expect(none.stored).toBeNull();
+  });
+
   test("a step turn's stored output is its run's: the owner's completed-report index skips it", async () => {
     const { config, parentId, stored } = await runStepTurn({
       dir: path.join(rootDir, "index"),
@@ -212,6 +240,7 @@ describe("a workspace turn's structured output when the schema-check worker cann
       const capture = await taskService.recordWorkspaceTurnStructuredOutput({
         ...running,
         status: "completed",
+        messageId: "msg_final",
         reportMarkdown: "Done",
       });
       expect(capture.kind).toBe("unchecked");
@@ -246,7 +275,11 @@ describe("a workspace turn's structured output when the schema-check worker cann
       const running = await workspaceTurnSnapshot(taskService, parentId);
       if (running == null) throw new Error("the turn must exist");
       expect(
-        await taskService.recordWorkspaceTurnStructuredOutput({ ...running, status: "completed" })
+        await taskService.recordWorkspaceTurnStructuredOutput({
+          ...running,
+          status: "completed",
+          messageId: "msg_final",
+        })
       ).toEqual({ kind: "none" });
     } finally {
       checker.mockRestore();
