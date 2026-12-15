@@ -15,7 +15,12 @@ import { TelemetryService } from "@/node/services/telemetryService";
  * ephemeral config root, so memories under the user's Xum home would be
  * invisible and new writes deleted on process exit.
  */
-const HEADLESS_EXPERIMENT_IDS: readonly ExperimentId[] = [EXPERIMENT_IDS.BASH_ONLY];
+const HEADLESS_EXPERIMENT_IDS: readonly ExperimentId[] = [
+  EXPERIMENT_IDS.BASH_ONLY,
+  // Hidden, but a headless run is where workflow steps on workspace turns get tried before PR 7
+  // makes them the only path (and deletes the experiment).
+  EXPERIMENT_IDS.WORKFLOW_STEPS_ON_WORKSPACE_TURNS,
+];
 
 export function collectHeadlessExperiments(
   value: string,
