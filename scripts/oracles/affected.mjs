@@ -201,6 +201,17 @@ export function makefileOracleParts(text) {
   return { sources: sources ? sources.split(",") : [], recipe };
 }
 
+/** The gap-check packages a change of package.json or bun.lock, from `before` to `now`, touches. */
+export function gapCheckPackageChanges(before, now) {
+  const was = new Set(before.split("\n"));
+  const is = new Set(now.split("\n"));
+  const edited = [
+    ...before.split("\n").filter((line) => !is.has(line)),
+    ...now.split("\n").filter((line) => !was.has(line)),
+  ];
+  return GAP_CHECK_PACKAGES.filter((name) => edited.some((line) => line.includes(`"${name}`)));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Reading the repository
 // ---------------------------------------------------------------------------------------------
@@ -235,9 +246,9 @@ function globalReasons(commit, changedFiles) {
       reasons.push(`oracle ${file} was deleted`);
   for (const file of ["package.json", "bun.lock"]) {
     if (!changed.has(file)) continue;
-    const diff = git(["diff", "-U0", commit, "--", file]);
-    const touched = GAP_CHECK_PACKAGES.filter((name) =>
-      diff.split("\n").some((line) => /^[+-][^+-]/.test(line) && line.includes(`"${name}`))
+    const touched = gapCheckPackageChanges(
+      git(["show", `${commit}:${file}`], { allowFail: true }) ?? "",
+      fs.readFileSync(path.join(ROOT, file), "utf8")
     );
     if (touched.length > 0) reasons.push(`${file} changes ${touched.join(", ")}`);
   }
