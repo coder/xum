@@ -7,12 +7,12 @@
  * allocation, the removals that move it (`deleteMessage`, `deleteMessages`,
  * `truncateAfterMessage`, `truncateHistory`) and sealed-history rotation in
  * `src/node/services/historyService.ts`, the provider
- * scanner in `historyScanner.ts`, `lineAppendBytes`' torn-tail newline and `appendChat`'s file
- * mode in `historyAppendProvenance.ts`, and the two boundary predicates in `compactionBoundary.ts`. Out of
- * scope, each for a later oracle (Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06,
+ * scanner in `historyScanner.ts`, `lineAppendBytes`' torn-tail newline and `appendChat`'s file mode
+ * in `historyAppendProvenance.ts`, and the two boundary predicates in `compactionBoundary.ts`. Out
+ * of scope, each for a later oracle (Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06,
  * HL-S A): the scanner's reset-evidence probes and plain-row fast path, the append receipts and
- * their certification, truncate-transaction recovery and context-reset fencing (the last three
- * are the HistoryServiceParts a test may replace), and the page, since and status reads.
+ * their certification, truncate-transaction recovery and context-reset fencing (the last three are
+ * the HistoryServiceParts a test may replace), and the page, since and status reads.
  *
  * ```ts
  * getHistoryFromLatestBoundary(ws) // → the rows from the latest boundary on, archive first
