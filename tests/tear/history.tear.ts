@@ -55,7 +55,7 @@ const BUGS = {
     "an append reads back",
     "a removed row stays removed",
   ],
-  /** A plain append counts an unsafe sequence (2^53, 1e300) as the newest, so it is refused. */
+  /** A plain append counts a sequence that is no safe integer (2.5, 2^53) as the newest. */
   "unsafe-sequence-counts": ["no brick"],
   /** Every rewrite of chat.jsonl (removal, edit, rotation) is lost after it reports success. */
   "chat-rewrite-lost": ["no row twice"],
