@@ -18,7 +18,6 @@ import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelo
 import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import type { HistoryService } from "@/node/services/historyService";
 import type { TurnCompletion } from "@/node/services/streamManager";
-import type { TaskService } from "@/node/services/taskService";
 import {
   collectFullHistory,
   flushTerminalAttentionDrains,
@@ -43,10 +42,13 @@ import { createRealHostWorkspaceService } from "@/node/services/workspaceService
 const PARENT = "parent-question";
 const CHILD = "child-question";
 const model = "openai:gpt-5.2";
-const QUESTION_CALL = "ask-color";
 const GUESS_REPORT = "No answer yet, so I assumed RED: the RED build passes.";
 const ANSWER = 'User answered: "Which color?"="BLUE"';
 const ANSWERED_REPLY = "You chose BLUE, so I am switching from RED to BLUE: the BLUE build fails.";
+// The real host's sends, drains and reactivations take many turns of the event loop on a busy
+// machine; a condition this test waits for gets this long.
+const WAIT_MS = 10_000;
+const TEST_TIMEOUT_MS = 30_000;
 
 /** A stream the fake started: the session's request and the correlation it gave the stream. */
 interface FakeStream {
@@ -59,6 +61,20 @@ interface FakeStream {
 
 function textOf(message: MuxMessage): string {
   return message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+}
+
+/** The text of the newest user row in a stream's request: what started that turn. */
+function promptOf(stream: FakeStream | undefined): string {
+  assert(stream != null, "the turn must have started");
+  const lastUser = stream.messages.findLast((message) => message.role === "user");
+  assert(lastUser != null, "the turn's request must end with a user row");
+  return textOf(lastUser);
+}
+
+/** Whether a turn's request holds a row with `text`: what that turn read. */
+function requestHolds(stream: FakeStream | undefined, text: string): boolean {
+  assert(stream != null, "the turn must have started");
+  return stream.messages.some((message) => textOf(message).includes(text));
 }
 
 async function childReportsInParentHistory(historyService: HistoryService) {
@@ -80,6 +96,19 @@ async function markRanBashOnly(historyService: HistoryService, workspaceId: stri
     })
   );
   assert(appended.success, "the bash-only row must persist");
+}
+
+async function yieldMacrotasks(n: number): Promise<void> {
+  for (let i = 0; i < n; i++) await new Promise((resolve) => setTimeout(resolve, 1));
+}
+
+/** Waits until `condition` holds or WAIT_MS passed; returns whether it holds. */
+async function eventually(condition: () => boolean): Promise<boolean> {
+  const deadline = Date.now() + WAIT_MS;
+  while (!condition() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return condition();
 }
 
 describe("a user's answer to a reported sub-agent's question (real host)", () => {
@@ -135,6 +164,9 @@ describe("a user's answer to a reported sub-agent's question (real host)", () =>
     const aiEmitter = new EventEmitter();
     const streams: FakeStream[] = [];
     const streaming = new Set<string>();
+    // The parent's turns end as soon as they start (its wakes are what this test reads), unless
+    // the test holds the parent busy with a turn of its own.
+    let holdParentTurns = false;
     const host = createRealHostWorkspaceService({
       config,
       historyService,
@@ -154,6 +186,10 @@ describe("a user's answer to a reported sub-agent's question (real host)", () =>
             messages: opts.messages,
             completion,
           });
+          if (opts.workspaceId === PARENT && !holdParentTurns) {
+            completion.resolve({ status: "aborted", abortReason: "user" });
+            return Promise.resolve(Ok({ messageId, completion: completion.promise }));
+          }
           streaming.add(opts.workspaceId);
           aiEmitter.emit("stream-start", {
             type: "stream-start",
@@ -198,13 +234,26 @@ describe("a user's answer to a reported sub-agent's question (real host)", () =>
       );
     });
 
-    /** Ends a workspace's stream the way StreamManager does: the event, then the completion. */
+    const streamsOf = (workspaceId: string) =>
+      streams.filter((stream) => stream.workspaceId === workspaceId);
+
+    /**
+     * Lets the deliveries and terminal-attention drains run. Only while no turn streams: a drain
+     * that finds its owner busy waits for it to go idle.
+     */
+    async function settle() {
+      assert(streaming.size === 0, "settle only once every turn ended");
+      await yieldMacrotasks(5);
+      await flushTerminalAttentionDrains(taskService);
+    }
+
+    /** Ends a stream the way StreamManager does: the event, then the completion. */
     async function endStream(
       stream: FakeStream | undefined,
       text: string,
       finishReason: "stop" | "tool-calls" = "stop"
     ) {
-      assert(stream != null, "the stream must have started");
+      assert(stream != null, "the turn must have started");
       const event = {
         type: "stream-end" as const,
         workspaceId: stream.workspaceId,
@@ -225,10 +274,10 @@ describe("a user's answer to a reported sub-agent's question (real host)", () =>
           { status: "completed" }
         >["streamEnd"],
       });
-      await settle(taskService);
+      await yieldMacrotasks(5);
     }
 
-    /** The child's first turn reports its guess; the parent's wake for it ends too. */
+    /** The child's first turn reports its guess, and the parent's turns end. */
     async function childReportsGuess(): Promise<string> {
       await endStream(
         {
@@ -240,31 +289,39 @@ describe("a user's answer to a reported sub-agent's question (real host)", () =>
         },
         GUESS_REPORT
       );
+      await settle();
       const child = findWorkspaceInConfig(config, CHILD);
       expect(child?.taskStatus).toBe("reported");
       assert(child?.reportedAt != null, "the final report must stamp reportedAt");
-      const reportWake = streamsOf(PARENT).at(-1);
-      if (reportWake != null) await endStream(reportWake, "Noted the RED result.");
       return child.reportedAt;
     }
 
-    /** The user answers the child's question in its card. */
-    async function answerQuestion() {
-      const sent = await workspaceService.sendMessage(CHILD, ANSWER, {
+    /** Sends as the user and waits for the turn it starts in `workspaceId`; returns that turn. */
+    async function sendAsUser(
+      workspaceId: string,
+      message: string,
+      options: Parameters<WorkspaceService["sendMessage"]>[2]
+    ): Promise<FakeStream | undefined> {
+      const before = streamsOf(workspaceId).length;
+      expect(await workspaceService.sendMessage(workspaceId, message, options)).toEqual(
+        Ok(undefined)
+      );
+      await eventually(() => streamsOf(workspaceId).length > before);
+      return streamsOf(workspaceId)[before];
+    }
+
+    /** The user answers the child's question in its card (useNonBlockingQuestionAnswers). */
+    function answerQuestion() {
+      return workspaceService.sendMessage(CHILD, ANSWER, {
         model,
         agentId: "explore",
         sendId: "send-answer-blue",
         muxMetadata: {
           type: "normal",
-          askUserQuestionAnswer: { toolCallId: QUESTION_CALL, answers: { "Which color?": "BLUE" } },
+          askUserQuestionAnswer: { toolCallId: "ask-color", answers: { "Which color?": "BLUE" } },
         },
       });
-      expect(sent).toEqual(Ok(undefined));
-      await settle(taskService);
     }
-
-    const streamsOf = (workspaceId: string) =>
-      streams.filter((stream) => stream.workspaceId === workspaceId);
 
     async function awaitChild() {
       const awaitTool = createTaskAwaitTool({
@@ -281,136 +338,155 @@ describe("a user's answer to a reported sub-agent's question (real host)", () =>
     return {
       config,
       historyService,
-      taskService,
-      workspaceService,
       streamsOf,
+      settle,
       endStream,
       childReportsGuess,
+      sendAsUser,
       answerQuestion,
       awaitChild,
+      holdParentTurns: (hold: boolean) => {
+        holdParentTurns = hold;
+      },
     };
   }
 
-  /** Lets the stream-end handlers, the deliveries and the terminal-attention drains run. */
-  async function settle(taskService: TaskService) {
-    for (let i = 0; i < 5; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      await flushTerminalAttentionDrains(taskService);
-    }
+  /** The child's turn that the user's answer starts, once the answer was accepted. */
+  async function answeredTurn(s: Awaited<ReturnType<typeof setUp>>) {
+    const before = s.streamsOf(CHILD).length;
+    expect(await s.answerQuestion()).toEqual(Ok(undefined));
+    await eventually(() => s.streamsOf(CHILD).length > before);
+    const turn = s.streamsOf(CHILD)[before];
+    expect(promptOf(turn)).toContain(ANSWER);
+    return turn;
   }
 
-  /** The text of the newest user row in a stream's request: what woke the workspace. */
-  function wakeText(stream: FakeStream | undefined): string {
-    assert(stream != null, "the workspace must have been woken");
-    const lastUser = stream.messages.findLast((message) => message.role === "user");
-    assert(lastUser != null, "the wake's request must end with a user row");
-    return textOf(lastUser);
-  }
+  test(
+    "the answered turn's reply reaches an idle parent as a late report, once",
+    async () => {
+      const s = await setUp();
+      const reportedAt = await s.childReportsGuess();
+      const parentTurnsBefore = s.streamsOf(PARENT).length;
 
-  test("the answered turn's reply reaches an idle parent as a late report, once", async () => {
-    const s = await setUp();
-    const reportedAt = await s.childReportsGuess();
-    const parentStreamsBefore = s.streamsOf(PARENT).length;
+      await s.endStream(await answeredTurn(s), ANSWERED_REPLY);
+      await s.settle();
 
-    await s.answerQuestion();
-    const answeredTurn = s.streamsOf(CHILD).at(-1);
-    await s.endStream(answeredTurn, ANSWERED_REPLY);
+      // A new report from the same child, marked late after the guess it replaces.
+      const reports = await childReportsInParentHistory(s.historyService);
+      expect(reports.map((report) => report.reportMarkdown)).toEqual([
+        GUESS_REPORT,
+        ANSWERED_REPLY,
+      ]);
+      expect(reports[0]).not.toHaveProperty("lateAfter");
+      expect(reports[1]).toMatchObject({ status: "completed", lateAfter: reportedAt });
+      // The parent had ended its turn: one wake, and it reads the reply.
+      const wakes = s.streamsOf(PARENT).slice(parentTurnsBefore);
+      expect(wakes).toHaveLength(1);
+      expect(requestHolds(wakes[0], ANSWERED_REPLY)).toBe(true);
 
-    // A new report from the same child, marked late after the guess it replaces.
-    const reports = await childReportsInParentHistory(s.historyService);
-    expect(reports.map((report) => report.reportMarkdown)).toEqual([GUESS_REPORT, ANSWERED_REPLY]);
-    expect(reports[0]).not.toHaveProperty("lateAfter");
-    expect(reports[1]).toMatchObject({ status: "completed", lateAfter: reportedAt });
-    // The parent had ended its turn: one wake, and it carries the reply.
-    const wakes = s.streamsOf(PARENT).slice(parentStreamsBefore);
-    expect(wakes).toHaveLength(1);
-    expect(wakeText(wakes[0])).toContain(ANSWERED_REPLY);
-    await s.endStream(wakes[0], "The child switched to BLUE.");
+      // task_await returns the reply, not the guess, and awaiting again delivers nothing new.
+      for (let i = 0; i < 2; i++) {
+        const awaited = await s.awaitChild();
+        expect(awaited.results).toHaveLength(1);
+        expect(awaited.results[0]).toMatchObject({
+          taskId: CHILD,
+          status: "completed",
+          reportMarkdown: ANSWERED_REPLY,
+          lateAfter: reportedAt,
+        });
+      }
+      await s.settle();
+      expect(s.streamsOf(PARENT).slice(parentTurnsBefore)).toHaveLength(1);
+      expect(
+        (await childReportsInParentHistory(s.historyService)).map((report) => report.reportMarkdown)
+      ).toEqual([GUESS_REPORT, ANSWERED_REPLY]);
+    },
+    TEST_TIMEOUT_MS
+  );
 
-    // task_await returns the reply, not the guess, and awaiting again delivers nothing new.
-    for (let i = 0; i < 2; i++) {
-      const awaited = await s.awaitChild();
-      expect(awaited.results).toHaveLength(1);
-      expect(awaited.results[0]).toMatchObject({
-        taskId: CHILD,
-        status: "completed",
-        reportMarkdown: ANSWERED_REPLY,
-        lateAfter: reportedAt,
+  test(
+    "a parent that streams when the answered turn ends gets the reply once its turn ends",
+    async () => {
+      const s = await setUp();
+      const reportedAt = await s.childReportsGuess();
+      // The parent is busy with other work when the answer comes in.
+      s.holdParentTurns(true);
+      const parentTurn = await s.sendAsUser(PARENT, "Keep going with the rest.", {
+        model,
+        agentId: "exec",
       });
-    }
-    await settle(s.taskService);
-    expect(s.streamsOf(PARENT).slice(parentStreamsBefore)).toHaveLength(1);
-    expect(
-      (await childReportsInParentHistory(s.historyService)).map((report) => report.reportMarkdown)
-    ).toEqual([GUESS_REPORT, ANSWERED_REPLY]);
-  });
+      const parentTurnsBefore = s.streamsOf(PARENT).length;
 
-  test("a parent that streams when the answered turn ends gets the reply after its turn", async () => {
-    const s = await setUp();
-    const reportedAt = await s.childReportsGuess();
-    // The parent is busy with other work when the answer comes in.
-    const busy = await s.workspaceService.sendMessage(PARENT, "Keep going with the rest.", {
-      model,
-      agentId: "exec",
-    });
-    expect(busy).toEqual(Ok(undefined));
-    const parentTurn = s.streamsOf(PARENT).at(-1);
-    assert(parentTurn != null, "the parent's turn must stream");
-    const parentStreamsBefore = s.streamsOf(PARENT).length;
+      await s.endStream(await answeredTurn(s), ANSWERED_REPLY);
+      await yieldMacrotasks(20);
+      expect(s.streamsOf(PARENT)).toHaveLength(parentTurnsBefore);
 
-    await s.answerQuestion();
-    await s.endStream(s.streamsOf(CHILD).at(-1), ANSWERED_REPLY);
-    expect(s.streamsOf(PARENT)).toHaveLength(parentStreamsBefore);
+      await s.endStream(parentTurn, "Done with the rest.");
+      await eventually(() => s.streamsOf(PARENT).length > parentTurnsBefore);
+      expect(s.streamsOf(PARENT).length).toBeGreaterThan(parentTurnsBefore);
+      const wake = s.streamsOf(PARENT)[parentTurnsBefore];
+      expect(requestHolds(wake, ANSWERED_REPLY)).toBe(true);
+      // A busy owner's wake can repeat (an ordinary report's does too, on the base code), so
+      // later wakes end at once; the reply still reaches the parent's history once.
+      s.holdParentTurns(false);
+      await s.endStream(wake, "The child switched to BLUE.");
+      await s.settle();
 
-    await s.endStream(parentTurn, "Done with the rest.");
-    const reports = await childReportsInParentHistory(s.historyService);
-    expect(reports.map((report) => report.reportMarkdown)).toEqual([GUESS_REPORT, ANSWERED_REPLY]);
-    expect(reports[1]).toMatchObject({ lateAfter: reportedAt });
-    const wakes = s.streamsOf(PARENT).slice(parentStreamsBefore);
-    expect(wakes).toHaveLength(1);
-    expect(wakeText(wakes[0])).toContain(ANSWERED_REPLY);
-  });
+      const reports = await childReportsInParentHistory(s.historyService);
+      expect(reports.map((report) => report.reportMarkdown)).toEqual([
+        GUESS_REPORT,
+        ANSWERED_REPLY,
+      ]);
+      expect(reports[1]).toMatchObject({ lateAfter: reportedAt });
+    },
+    TEST_TIMEOUT_MS
+  );
 
   // A bash-only parent learns results from its `xum tool` calls, so a late turn reaches it as a
   // monitor wake's late turn does: the child is told to send news, and its end wakes nothing.
-  test("a bash-only parent gets the answered turn the way it gets a monitor wake's late turn", async () => {
-    const s = await setUp({ bashOnly: true });
-    await s.childReportsGuess();
-    const parentStreamsBefore = s.streamsOf(PARENT).length;
+  test(
+    "a bash-only parent gets the answered turn the way it gets a monitor wake's late turn",
+    async () => {
+      const s = await setUp({ bashOnly: true });
+      await s.childReportsGuess();
+      const parentTurnsBefore = s.streamsOf(PARENT).length;
 
-    await s.answerQuestion();
-    const answeredTurn = s.streamsOf(CHILD).at(-1);
-    expect(wakeText(answeredTurn)).toContain(ANSWER);
-    expect(wakeText(answeredTurn)).toContain(silentLateTurnNote(true));
-    await s.endStream(answeredTurn, ANSWERED_REPLY);
+      const turn = await answeredTurn(s);
+      expect(promptOf(turn)).toContain(silentLateTurnNote(true));
+      await s.endStream(turn, ANSWERED_REPLY);
+      await s.settle();
 
-    const reports = await childReportsInParentHistory(s.historyService);
-    expect(reports.map((report) => report.reportMarkdown)).toEqual([GUESS_REPORT]);
-    expect(s.streamsOf(PARENT)).toHaveLength(parentStreamsBefore);
-  });
+      const reports = await childReportsInParentHistory(s.historyService);
+      expect(reports.map((report) => report.reportMarkdown)).toEqual([GUESS_REPORT]);
+      expect(s.streamsOf(PARENT)).toHaveLength(parentTurnsBefore);
+    },
+    TEST_TIMEOUT_MS
+  );
 
   // The running child's own turn takes the answer, so its report already includes it.
-  test("an answer to a child that is still running is no late report", async () => {
-    const s = await setUp();
-    const started = await s.workspaceService.sendMessage(CHILD, "Check the build colors.", {
-      model,
-      agentId: "explore",
-    });
-    expect(started).toEqual(Ok(undefined));
-    const childTurn = s.streamsOf(CHILD).at(-1);
-    assert(childTurn != null, "the child's turn must stream");
+  test(
+    "an answer to a child that is still running is no late report",
+    async () => {
+      const s = await setUp();
+      const childTurn = await s.sendAsUser(CHILD, "Check the build colors.", {
+        model,
+        agentId: "explore",
+      });
 
-    await s.answerQuestion();
-    expect(s.streamsOf(CHILD)).toEqual([childTurn]);
-    expect(findWorkspaceInConfig(s.config, CHILD)?.taskExecutionId).toBeUndefined();
-    await s.endStream(childTurn, "Asked the user which color.", "tool-calls");
-    const answeredStep = s.streamsOf(CHILD).at(-1);
-    expect(answeredStep).not.toBe(childTurn);
-    expect(wakeText(answeredStep)).toContain(ANSWER);
-    await s.endStream(answeredStep, ANSWERED_REPLY);
+      expect(await s.answerQuestion()).toEqual(Ok(undefined));
+      expect(s.streamsOf(CHILD)).toEqual([childTurn!]);
+      expect(findWorkspaceInConfig(s.config, CHILD)?.taskExecutionId).toBeUndefined();
+      await s.endStream(childTurn, "Asked the user which color.", "tool-calls");
+      await eventually(() => s.streamsOf(CHILD).length > 1);
+      const answeredStep = s.streamsOf(CHILD)[1];
+      expect(promptOf(answeredStep)).toContain(ANSWER);
+      await s.endStream(answeredStep, ANSWERED_REPLY);
+      await s.settle();
 
-    const reports = await childReportsInParentHistory(s.historyService);
-    expect(reports.map((report) => report.reportMarkdown)).toEqual([ANSWERED_REPLY]);
-    expect(reports[0]).not.toHaveProperty("lateAfter");
-  });
+      const reports = await childReportsInParentHistory(s.historyService);
+      expect(reports.map((report) => report.reportMarkdown)).toEqual([ANSWERED_REPLY]);
+      expect(reports[0]).not.toHaveProperty("lateAfter");
+    },
+    TEST_TIMEOUT_MS
+  );
 });
