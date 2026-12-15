@@ -40,6 +40,7 @@ import assert from "@/common/utils/assert";
 import { AsyncSemaphore } from "@/node/utils/concurrency/asyncSemaphore";
 import { DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR } from "@/common/config/worktreeArchiveBehavior";
 import type { WorktreeArchiveBehavior } from "@/common/config/worktreeArchiveBehavior";
+import { listCheckoutBorrowers } from "@/node/config/sharedTaskCheckouts";
 import type { CoderWorkspaceArchiveBehavior } from "@/common/config/coderArchiveBehavior";
 import { DEFAULT_CODER_ARCHIVE_BEHAVIOR } from "@/common/config/coderArchiveBehavior";
 import type { WorktreeArchiveSnapshot } from "@/common/schemas/project";
@@ -7972,9 +7973,8 @@ export class WorkspaceService
       // #4782: after the claim, so a child that another backend commits under this workspace
       // either lands before the marker (seen here; the finally releases the marker) or sees the
       // marker and refuses (TaskService's assertParentAdmitsChild).
-      if (this.agentTaskIntegration?.hasDescendantAgentTasks(workspaceId) === true) {
-        return Err(DESCENDANT_WORKSPACE_REMOVE_ERROR);
-      }
+      const treeRefusal = this.removalTreeRefusal(workspaceId);
+      if (treeRefusal != null) return Err(treeRefusal);
       // If this workspace is mid-init, cancel the fire-and-forget init work (postCreateSetup,
       // sync/checkout, .xum/init hook, etc.) so removal doesn't leave orphaned background work.
       // Only now that nothing above can refuse the removal (#5397): nothing reruns an aborted
@@ -12613,11 +12613,14 @@ export class WorkspaceService
         beforeArchiveMetadata,
         coderWorkspaceArchiveBehavior
       );
-      if (options?.forbidCoderWorkspaceDeletion === true && remoteBoxBehavior === "delete") {
-        return Err(
-          'Coder workspace archive behavior is set to "Delete", which would permanently delete the dedicated remote Coder workspace without user confirmation (unarchive cannot recreate it). Ask the user to archive this workspace manually or change the Coder archive behavior.'
-        );
-      }
+      const deletionRefusal = this.archiveDeletionRefusal({
+        workspaceId,
+        metadata: beforeArchiveMetadata,
+        worktreeArchiveBehavior,
+        remoteBoxBehavior,
+        forbidCoderWorkspaceDeletion: options?.forbidCoderWorkspaceDeletion === true,
+      });
+      if (deletionRefusal != null) return Err(deletionRefusal);
 
       const canSnapshotManagedWorktree =
         snapshotBehaviorEnabled &&
@@ -13264,6 +13267,62 @@ export class WorkspaceService
     }
   }
 
+  /**
+   * Why deleting this workspace's checkout would delete another workspace's: a living
+   * task(kind: "workspace") target with isolation "none" lives in it. Removal and every archive
+   * that deletes the checkout refuse until that target is removed or archived, so no forced or
+   * cascading removal, and no startup cleanup, deletes a checkout a workspace still runs in.
+   */
+  private lentCheckoutRefusal(workspaceId: string, action: string): string | undefined {
+    const borrowers = listCheckoutBorrowers(
+      this.config.loadConfigOrDefault().projects,
+      workspaceId
+    );
+    if (borrowers.length === 0) return undefined;
+    const names = borrowers.map((row) => `"${row.title ?? row.name}" (${row.id})`).join(", ");
+    return `Cannot ${action}: ${names} works in its checkout (isolation "none") and would lose it. Remove or archive that workspace first.`;
+  }
+
+  /** A removal's refusals that depend on the workspaces around it, after its pendingRemoval claim. */
+  private removalTreeRefusal(workspaceId: string): string | undefined {
+    if (this.agentTaskIntegration?.hasDescendantAgentTasks(workspaceId) === true) {
+      return DESCENDANT_WORKSPACE_REMOVE_ERROR;
+    }
+    return this.lentCheckoutRefusal(workspaceId, "remove this workspace");
+  }
+
+  /** An archive that would delete what it must not: a lent checkout, or a forbidden Coder box. */
+  private archiveDeletionRefusal(archive: {
+    workspaceId: string;
+    metadata: WorkspaceMetadata | undefined;
+    worktreeArchiveBehavior: WorktreeArchiveBehavior;
+    remoteBoxBehavior: CoderWorkspaceArchiveBehavior;
+    forbidCoderWorkspaceDeletion: boolean;
+  }): string | undefined {
+    if (archive.forbidCoderWorkspaceDeletion && archive.remoteBoxBehavior === "delete") {
+      return 'Coder workspace archive behavior is set to "Delete", which would permanently delete the dedicated remote Coder workspace without user confirmation (unarchive cannot recreate it). Ask the user to archive this workspace manually or change the Coder archive behavior.';
+    }
+    // Without metadata no lifecycle hook runs, so nothing is deleted.
+    const deletesCheckout =
+      archive.metadata != null &&
+      (archiveDeletesManagedWorktree(archive.metadata, archive.worktreeArchiveBehavior) ||
+        archive.remoteBoxBehavior === "delete");
+    return deletesCheckout
+      ? this.lentCheckoutRefusal(
+          archive.workspaceId,
+          "archive this workspace and delete its checkout"
+        )
+      : undefined;
+  }
+
+  /** Why an archived workspace's managed worktree must stay: it is borrowed, or it is lent. */
+  private managedWorktreeDeletionRefusal(metadata: WorkspaceMetadata): string | undefined {
+    if (metadata.taskIsolation === "none") {
+      return "Shared-checkout sub-agents do not own a managed worktree";
+    }
+    return this.lentCheckoutRefusal(metadata.id, "delete this workspace's checkout");
+  }
+
   async deleteWorktree(workspaceId: string): Promise<Result<void>> {
     let releaseMutationGate: (() => Promise<void>) | undefined;
     try {
@@ -13286,9 +13345,8 @@ export class WorkspaceService
         return Err("Only archived workspaces can delete their managed worktree");
       }
 
-      if (workspaceMetadata.taskIsolation === "none") {
-        return Err("Shared-checkout sub-agents do not own a managed worktree");
-      }
+      const checkoutRefusal = this.managedWorktreeDeletionRefusal(workspaceMetadata);
+      if (checkoutRefusal != null) return Err(checkoutRefusal);
 
       if (!isWorktreeRuntime(workspaceMetadata.runtimeConfig)) {
         return Err("Deleting a managed worktree is only supported for worktree runtimes");

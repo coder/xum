@@ -1,4 +1,5 @@
 import type { ProjectConfig, Workspace } from "@/common/types/project";
+import { isWorkspaceArchived } from "@/common/utils/archive";
 
 /**
  * Shared tasks borrow their nearest non-shared ancestor's checkout, so their path follows the
@@ -55,4 +56,32 @@ function findCheckoutOwner(
 
 function checkoutLenderId(workspace: Workspace): string | undefined {
   return workspace.parentWorkspaceId ?? workspace.creatorWorkspaceId;
+}
+
+/**
+ * The task(kind: "workspace") targets that live in this workspace's checkout (isolation "none"
+ * without a parent), archived ones excluded: deleting the checkout would delete theirs. Sub-agents
+ * and side chats are left out, since their parent's removal and archive cover them (the
+ * descendant refusal and cascade, and the side-chat discard).
+ */
+export function listCheckoutBorrowers(
+  projects: Map<string, ProjectConfig>,
+  workspaceId: string
+): Workspace[] {
+  const workspaces = [...projects.values()].flatMap((project) => project.workspaces);
+  const lender = workspaces.find((workspace) => workspace.id === workspaceId);
+  // A workspace that itself borrows its checkout never deletes it.
+  if (lender == null || lender.taskIsolation === "none") return [];
+  return workspaces.filter((workspace) => borrowsCheckoutOf(workspace, lender));
+}
+
+function borrowsCheckoutOf(workspace: Workspace, lender: Workspace): boolean {
+  return (
+    workspace !== lender &&
+    workspace.taskIsolation === "none" &&
+    workspace.parentWorkspaceId == null &&
+    workspace.sideChatParentWorkspaceId == null &&
+    workspace.path === lender.path &&
+    !isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)
+  );
 }
