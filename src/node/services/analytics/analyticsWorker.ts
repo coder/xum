@@ -27,7 +27,7 @@ import {
   CREATE_INGEST_META_TABLE_SQL,
   CREATE_WATERMARK_TABLE_SQL,
 } from "./schemaSql";
-import { discoverAllWorkspaces } from "./workspaceDiscovery";
+import { discoverAllWorkspaces, type DiscoveredWorkspace } from "./workspaceDiscovery";
 import { executeNamedQuery, executeRawQuery, type RawQueryResult } from "./queries";
 import type {
   HistoryPairGrant,
@@ -501,10 +501,7 @@ async function handleSyncCheck(data: SyncCheckData): Promise<SyncCheckResult> {
         workspaceId,
         discoveredWorkspace.sessionDir,
         workspaceMeta,
-        // An archived sub-agent transcript has no HistoryService writing it.
-        discoveredWorkspace.parentWorkspaceId === undefined
-          ? mainThreadHistoryPairs
-          : historyPairsByPath
+        historyPairsOf(discoveredWorkspace)
       );
       workspacesIngested += 1;
     } catch (error) {
@@ -556,6 +553,11 @@ function isWorkerTaskRequest(message: unknown): message is WorkerTaskRequest {
 
 function isWorkerShutdownRequest(message: unknown): message is WorkerShutdownRequest {
   return isRecord(message) && message.type === "shutdown";
+}
+
+/** An archived sub-agent transcript has no HistoryService writing it. */
+function historyPairsOf(workspace: DiscoveredWorkspace): HistoryPairs {
+  return workspace.parentWorkspaceId === undefined ? mainThreadHistoryPairs : historyPairsByPath;
 }
 
 function isHistoryPairGrant(message: unknown): message is HistoryPairGrant {
