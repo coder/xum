@@ -18,6 +18,7 @@ import { historyWriteLockPath } from "@/node/services/workspaceRemoval";
 import * as fileLock from "@/node/utils/concurrency/fileLock";
 import type { ProviderCacheHitModelRow } from "@/common/orpc/schemas/analytics";
 import {
+  ASSUMED_HISTORY_READ_BYTES_PER_MS,
   AnalyticsService,
   AnalyticsWorkerReplacedError,
   aggregateProviderCacheHitRows,
@@ -404,7 +405,7 @@ describe("AnalyticsService history reads on its worker", () => {
 
   // A lock-holding lease that runs out replaces the worker, so a pair too large to read within
   // its lease would replace the worker on every ingest and fail analytics for every workspace.
-  test("with the lock held for the whole lease, a pair too large to read in time is skipped and the rest of a rebuild ingests", async () => {
+  test("with the lock held for the whole lease, a pair too large to read in half the lease is read by path, and the rest of a rebuild reads pinned pairs", async () => {
     const small = "ws-history-pair-small";
     const appended = await new HistoryService(config).appendToHistory(
       small,
@@ -414,18 +415,47 @@ describe("AnalyticsService history reads on its worker", () => {
       })
     );
     expect(appended.success).toBe(true);
-    // A 1 s lease reads at most 50 MB; a sparse 256 MB at the end of chat.jsonl is far over it,
-    // while the rows before it would still ingest if the worker read it.
-    await fs.promises.truncate(path.join(sessionDir, "chat.jsonl"), 256 * 1024 * 1024);
-    service = new AnalyticsService(config, { historyPairLeaseTimeoutMs: 1_000 });
-    service.setHistoryService(
-      new HistoryService(config, nodeSessionFiles, nodeSessionLocks, {
-        pinnedReadsReleaseLock: false,
-      })
+    // Once a pair is pinned, its chat.jsonl is replaced on disk by a copy whose assistant row
+    // counts other input tokens: a pinned read still sees the old file, a read by path the new one.
+    const swaps = new Map<string, () => Promise<void>>();
+    const swapOnPin = async (id: string, from: number, to: number) => {
+      const chatPath = path.join(config.sessionsDir, id, "chat.jsonl");
+      const text = await fs.promises.readFile(chatPath, "utf-8");
+      const swapped = text.replace(`"inputTokens":${from},`, `"inputTokens":${to},`);
+      expect(swapped).not.toBe(text);
+      return async () => {
+        await fs.promises.writeFile(`${chatPath}.swap`, swapped);
+        await fs.promises.rename(`${chatPath}.swap`, chatPath);
+      };
+    };
+    const leaseTimeoutMs = 400;
+    const swapSmall = await swapOnPin(small, 7, 99);
+    const swapLarge = await swapOnPin(workspaceId, 33, 55);
+    // Over the bytes half the lease reads at the assumed speed, under those the whole lease reads.
+    await fs.promises.truncate(
+      path.join(sessionDir, "chat.jsonl"),
+      0.75 * leaseTimeoutMs * ASSUMED_HISTORY_READ_BYTES_PER_MS
     );
+    service = new AnalyticsService(config, { historyPairLeaseTimeoutMs: leaseTimeoutMs });
+    const history = new HistoryService(config, nodeSessionFiles, nodeSessionLocks, {
+      pinnedReadsReleaseLock: false,
+    });
+    service.setHistoryService({
+      pinnedReadsReleaseLock: history.pinnedReadsReleaseLock,
+      withHistoryPairDescriptors: (id, read) =>
+        history.withHistoryPairDescriptors(id, async (pair) => {
+          const swap = swaps.get(id);
+          swaps.delete(id);
+          await swap?.();
+          return read(pair);
+        }),
+    });
+    await service.executeRawQuery("SELECT 1");
+    swaps.set(small, swapSmall);
+    swaps.set(workspaceId, swapLarge);
 
     // A replaced worker would fail the rebuild.
-    expect(await service.rebuildAll()).toEqual({ success: true, workspacesIngested: 1 });
+    expect(await service.rebuildAll()).toEqual({ success: true, workspacesIngested: 2 });
     const tokensOf = async (id: string) =>
       (
         await service.executeRawQuery(
@@ -433,7 +463,7 @@ describe("AnalyticsService history reads on its worker", () => {
         )
       ).rows.map((row) => Number(row.input_tokens));
     expect(await tokensOf(small)).toEqual([7]);
-    expect(await tokensOf(workspaceId)).toEqual([]);
+    expect(await tokensOf(workspaceId)).toEqual([11, 55]);
   });
 
   // A lease that runs out in a new worker's startup sync replaces that worker while startWorker

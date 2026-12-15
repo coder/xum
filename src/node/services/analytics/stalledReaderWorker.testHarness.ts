@@ -29,7 +29,7 @@ const fstat = promisify(fs.fstat);
 
 /** Reads the pair's first byte until the read fails. */
 async function stallInRead(grant: HistoryPairGrant, sessionDir: string): Promise<void> {
-  if ("error" in grant || grant.pair.chat === null) return;
+  if (!("pair" in grant) || grant.pair.chat === null) return;
   const { fd, dev, ino } = grant.pair.chat;
   const byte = Buffer.alloc(1);
   for (;;) {

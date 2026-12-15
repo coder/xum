@@ -699,10 +699,7 @@ async function processMessage(message: WorkerTaskRequest): Promise<void> {
 }
 
 /** The grants this worker waits for, by pairId. */
-const pendingHistoryPairs = new Map<
-  number,
-  { resolve: (pair: HistoryPairDescriptors) => void; reject: (error: Error) => void }
->();
+const pendingHistoryPairs = new Map<number, (grant: HistoryPairGrant) => void>();
 let nextHistoryPairId = 0;
 
 /**
@@ -715,17 +712,24 @@ async function leaseHistoryPair<T>(
   read: (pair: HistoryPairDescriptors) => Promise<T>
 ): Promise<T> {
   const pairId = nextHistoryPairId++;
-  const granted = Promise.withResolvers<HistoryPairDescriptors>();
-  pendingHistoryPairs.set(pairId, granted);
+  const granted = Promise.withResolvers<HistoryPairGrant>();
+  pendingHistoryPairs.set(pairId, granted.resolve);
   workerParentPort.postMessage({
     type: "openHistoryPair",
     pairId,
     workspaceId,
     sessionDir,
   } satisfies HistoryPairRequest);
-  const pair = await granted.promise;
+  const grant = await granted.promise;
+  if ("error" in grant) throw new Error(grant.error);
+  if ("unpinned" in grant) {
+    log.warn(
+      `[analytics-worker] ${grant.unpinned}; reading it by path, unpinned: a rotation by another backend during the read can count a row twice`
+    );
+    return historyPairsByPath(workspaceId, sessionDir, read);
+  }
   try {
-    return await read(pair);
+    return await read(grant.pair);
   } finally {
     workerParentPort.postMessage({ type: "closeHistoryPair", pairId } satisfies HistoryPairRelease);
   }
@@ -753,10 +757,8 @@ let messageQueue: Promise<void> = Promise.resolve();
 workerParentPort.on("message", (message: WorkerRequest) => {
   // A grant answers a task that is running, so it never waits in the task queue.
   if (isHistoryPairGrant(message)) {
-    const granted = pendingHistoryPairs.get(message.pairId);
+    pendingHistoryPairs.get(message.pairId)?.(message);
     pendingHistoryPairs.delete(message.pairId);
-    if ("error" in message) granted?.reject(new Error(message.error));
-    else granted?.resolve(message.pair);
     return;
   }
 

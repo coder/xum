@@ -14,9 +14,15 @@ export interface HistoryPairRequest {
   sessionDir: string;
 }
 
-/** The pinned pair, or why the main thread could not pin it (then no release follows). */
+/**
+ * The pinned pair; or `unpinned`, why the pair is too large to read within a lease that holds the
+ * history write lock (the main thread has closed it, and the worker reads it by path under no lock,
+ * as analytics did before pairs were pinned); or why the main thread could not pin it. No release
+ * follows `unpinned` or `error`.
+ */
 export type HistoryPairGrant =
   | { type: "historyPair"; pairId: number; pair: HistoryPairDescriptors }
+  | { type: "historyPair"; pairId: number; unpinned: string }
   | { type: "historyPair"; pairId: number; error: string };
 
 /** The worker no longer reads the pair, so its descriptors may close. */

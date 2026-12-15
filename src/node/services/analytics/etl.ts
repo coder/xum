@@ -96,9 +96,10 @@ export type HistoryPairs = <T>(
 
 /**
  * The pair opened by path under no lock, for a session dir that no HistoryService writes (an
- * archived sub-agent transcript). A live session dir's pair is the one HistoryService pins under
- * the history write lock (withHistoryPairDescriptors), which the analytics worker gets from the
- * main thread.
+ * archived sub-agent transcript), or for a live pair too large to read within a lease that holds
+ * the history write lock (historyPairMessages.ts). Any other live session dir's pair is the one
+ * HistoryService pins under the history write lock (withHistoryPairDescriptors), which the
+ * analytics worker gets from the main thread.
  */
 export const historyPairsByPath: HistoryPairs = async (_workspaceId, sessionDir, read) => {
   const handles: fs.FileHandle[] = [];

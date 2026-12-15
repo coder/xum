@@ -88,14 +88,16 @@ const LOCK_HOLDING_HISTORY_PAIR_LEASE_TIMEOUT_MS = HISTORY_WRITE_LOCK_TIMEOUT_MS
  * load of 30 on 96 cores. Windows reads are unmeasured, so this assumes a fifth of that, about the
  * sequential read of a spinning disk.
  */
-const ASSUMED_HISTORY_READ_BYTES_PER_MS = 100_000;
+export const ASSUMED_HISTORY_READ_BYTES_PER_MS = 100_000;
 
 /**
  * How long the worker may keep a pair, and how large a pair it may be lent at all. A lock-holding
  * lease that runs out replaces the worker, and a pair too large to read within it would replace
- * it on every ingest, failing analytics for every workspace: such a pair is not lent, and only
- * its workspace's analytics go stale. Its read gets half the lease; the other half covers the
- * worker's wait to receive the pair and give it back.
+ * it on every ingest, failing analytics for every workspace. Such a pair is not lent: the worker
+ * reads it by path under no lock, as analytics did before pairs were pinned, so only that
+ * workspace keeps the old rare double count when another backend rotates it during the read. The
+ * read gets half the lease; the other half covers the worker's wait to receive the pair and give
+ * it back.
  */
 interface HistoryPairLeaseTerms {
   timeoutMs: number;
@@ -104,14 +106,14 @@ interface HistoryPairLeaseTerms {
 }
 
 /** Why a pinned pair is too large to lend under `terms`, or null if it may be lent. */
-function oversizedPairError(
+function oversizedPairReason(
   workspaceId: string,
   pair: HistoryPairDescriptors,
   terms: HistoryPairLeaseTerms
 ): string | null {
   const bytes = (pair.archive?.size ?? 0) + (pair.chat?.size ?? 0);
   if (terms.maxBytes === null || bytes <= terms.maxBytes) return null;
-  return `${workspaceId}'s history pair (${bytes} bytes) is over the ${terms.maxBytes} bytes the analytics worker may read while its lease holds the history write lock; its analytics stay stale`;
+  return `${workspaceId}'s history pair (${bytes} bytes) is over the ${terms.maxBytes} bytes the analytics worker may read while its lease holds the history write lock`;
 }
 
 /**
@@ -162,12 +164,11 @@ class HistoryPairLeases {
     const closed = source
       .withHistoryPairDescriptors(workspaceId, async (pair) => {
         granted = true;
-        const oversized = oversizedPairError(workspaceId, pair, terms);
-        if (oversized !== null) {
+        const unpinned = oversizedPairReason(workspaceId, pair, terms);
+        if (unpinned !== null) {
           // Returning closes the pair and releases the lock at once. The worker never gets its
-          // descriptors, so no lease runs and no release follows.
-          log.warn(`[AnalyticsService] ${oversized}`);
-          this.refuse(pairId, oversized);
+          // descriptors and reads the pair by path, so no lease runs and no release follows.
+          this.post({ type: "historyPair", pairId, unpinned });
           return;
         }
         const { timeoutMs } = terms;
