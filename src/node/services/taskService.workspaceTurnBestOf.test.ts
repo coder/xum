@@ -700,6 +700,34 @@ function gate() {
   };
 }
 
+/**
+ * Holds candidate 2's create at a gate, so candidates 0 and 1 are created and may settle while it
+ * runs. With `fails`, that create fails once the gate opens.
+ */
+function holdLastCreate(s: Harness, fails = false) {
+  const create = s.manager.createWorkspaceTurn.bind(s.manager);
+  const creatingLast = gate();
+  const othersCreated = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  spyOn(s.manager, "createWorkspaceTurn").mockImplementation(async (createArgs) => {
+    const index = createArgs.bestOf?.index ?? -1;
+    if (index === 2) {
+      await creatingLast.pass();
+      if (fails) return Err("Task.createWorkspaceTurn: provisioning failed");
+    }
+    const created = await create(createArgs);
+    othersCreated[index]?.resolve();
+    return created;
+  });
+  return {
+    open: creatingLast.open,
+    /** Once candidate 2's create waits at the gate and the other two are created. */
+    othersCreated: async () => {
+      await creatingLast.reached;
+      await Promise.all(othersCreated.map((created) => created.promise));
+    },
+  };
+}
+
 describe("each settled turn reaches its creator once, whatever the order", () => {
   // A bash-only call prints its turns' results itself, so no wake may name them. Here each turn
   // settles before the call waits on it (the call stops in `started`), and a drain runs while the
@@ -953,22 +981,9 @@ describe("each settled turn reaches its creator once, whatever the order", () =>
     "a background group holds while one candidate's create runs, and when it %s the group reports once",
     async (_label, createFails) => {
       const s = await setUp();
-      const create = s.manager.createWorkspaceTurn.bind(s.manager);
-      const creatingLast = gate();
-      const othersCreated = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
-      spyOn(s.manager, "createWorkspaceTurn").mockImplementation(async (createArgs) => {
-        const index = createArgs.bestOf?.index ?? -1;
-        if (index === 2) {
-          await creatingLast.pass();
-          if (createFails) return Err("Task.createWorkspaceTurn: provisioning failed");
-        }
-        const created = await create(createArgs);
-        othersCreated[index]?.resolve();
-        return created;
-      });
+      const lastCreate = holdLastCreate(s, createFails);
       const call = s.runTask({ ...BEST_OF_3, run_in_background: true });
-      await creatingLast.reached;
-      await Promise.all(othersCreated.map((created) => created.promise));
+      await lastCreate.othersCreated();
       const [first, second] = await s.candidates();
       await s.finish(first, "answer 0");
       await s.finish(second, "answer 1");
@@ -980,7 +995,7 @@ describe("each settled turn reaches its creator once, whatever the order", () =>
       ]);
       expect(early.some((result) => "reportMarkdown" in result)).toBe(false);
 
-      creatingLast.open();
+      lastCreate.open();
       expect(await settles(call)).toBe(true);
       await flushTerminalAttentionDrains(s.taskService);
       const records = await s.candidates();
@@ -997,6 +1012,45 @@ describe("each settled turn reaches its creator once, whatever the order", () =>
       s.taskService.scheduleTerminalAttentionDrain(s.creator);
       await flushTerminalAttentionDrains(s.taskService);
       expect(s.wakes()).toHaveLength(1);
+    }
+  );
+
+  // The shapes that print their own result wait only once every create settled, so a candidate
+  // that settles while a sibling's create runs reaches the call's one result and no wake.
+  test.each([
+    ["foreground", false],
+    ["bash-only", true],
+  ] as const)(
+    "a %s call returns its group once when a candidate settles while a sibling's create runs",
+    async (_shape, bashOnly) => {
+      const s = await setUp();
+      const lastCreate = holdLastCreate(s);
+      const call = bashOnly
+        ? s.runBridgedTask(BEST_OF_3, new AbortController())
+        : s.runTask(BEST_OF_3);
+      await lastCreate.othersCreated();
+      const [first, second] = await s.candidates();
+      await s.finish(first, "answer 0");
+      await s.finish(second, "answer 1");
+      expect(s.wakes()).toEqual([]);
+      expect(await isPending(call)).toBe(true);
+
+      lastCreate.open();
+      const third = (await createdCandidates(s, 3, call))[2];
+      expect(await isPending(call)).toBe(true);
+      await s.finish(third, "answer 2");
+      expect(await call).toMatchObject({
+        status: "completed",
+        taskIds: [first.handleId, second.handleId, third.handleId],
+        reports: [
+          { taskId: first.handleId, reportMarkdown: "answer 0" },
+          { taskId: second.handleId, reportMarkdown: "answer 1" },
+          { taskId: third.handleId, reportMarkdown: "answer 2" },
+        ],
+      });
+      s.taskService.scheduleTerminalAttentionDrain(s.creator);
+      await flushTerminalAttentionDrains(s.taskService);
+      expect(s.wakes()).toEqual([]);
     }
   );
 
