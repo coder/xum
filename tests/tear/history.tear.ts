@@ -1,0 +1,529 @@
+/**
+ * The chat history flow of one workspace, as a user reaches it: messages appended (plain, with
+ * the sequence a recovered partial brings, and compaction boundaries), the app restarted over the
+ * same files, messages deleted and history truncated, and reads, on one workspace whose
+ * chat.jsonl, chat-archive.jsonl and sequence floor an older build may have left in any state the
+ * historyLoad oracle's grammar names. Two backends share the files, as two Xum processes on one
+ * home do: each has its own in-process mutex, and only the history write lock file is shared.
+ *
+ * The promises it checks are the user-visible ones of the historyLoad oracle's laws: a plain
+ * append is never refused while a safe sequence is left (no brick); every sequence it takes is a
+ * safe integer above every safe one the workspace held, and none is issued twice (sequences are
+ * fresh); an appended message reads back with its text and sequence until a removal reports it
+ * removed, and no removed message comes back (append round trips); and every read, on either
+ * backend, agrees with the full read (reads agree).
+ *
+ *   bun x tear test tests/tear/history.tear.ts --runs 200
+ */
+import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import {
+  CHAT_ARCHIVE_FILE_NAME,
+  CHAT_FILE_NAME,
+  HISTORY_SEQUENCE_FLOOR_FILE_NAME,
+} from "@/common/constants/paths";
+import type { MuxMessage } from "@/common/types/message";
+import { HistoryService } from "@/node/services/historyService";
+import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles";
+import type { SessionFiles } from "@/node/services/sessionFiles/sessionFiles";
+import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import { MutexMap } from "@/node/utils/concurrency/mutexMap";
+
+// tear test loads no preload (tests/setup.ts): truncateHistory counts tokens, and the real
+// tokenizer's WASM start takes seconds.
+process.env.XUM_APPROX_TOKENIZER ??= "1";
+
+const WS = "ws";
+const MAX = Number.MAX_SAFE_INTEGER;
+
+/** The planted bug (--plant-bug): the floor file's write is lost, so a removal reserves nothing. */
+const BUG = "floor-write-lost";
+
+type Backend = "a" | "b";
+const BACKENDS: readonly Backend[] = ["a", "b"];
+
+/**
+ * What an older build may have left on disk, after the oracle's grammar: chat.jsonl rows r0, r1,
+ * r2 at sequences 0, `odd`, 2, where `odd` is one of the grammar's sequence forms, or one of the
+ * other states it names.
+ */
+const ODD_SEQUENCES = {
+  "out of order": 5,
+  missing: undefined,
+  string: "7",
+  negative: -1,
+  fraction: 2.5,
+  "2^53": 2 ** 53,
+  "1e300": 1e300,
+  null: null,
+} as const;
+type OddSequence = keyof typeof ODD_SEQUENCES;
+const OTHER_STATES = [
+  "no files",
+  "rows in order",
+  "a torn last line",
+  "a floor file ahead of the rows",
+  "a sealed epoch in the archive",
+  "a row one below the maximum",
+] as const;
+type OldData = OddSequence | (typeof OTHER_STATES)[number];
+const OLD_DATA: readonly OldData[] = [
+  ...(Object.keys(ODD_SEQUENCES) as OddSequence[]),
+  ...OTHER_STATES,
+];
+
+interface Files {
+  chat?: string[];
+  archive?: string[];
+  tornTail?: string;
+  floorNext?: number;
+}
+
+const rowLine = (id: string, sequence: unknown, metadata: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    id,
+    role: "user",
+    parts: [{ type: "text", text: `text ${id}` }],
+    metadata: sequence === undefined ? metadata : { ...metadata, historySequence: sequence },
+    workspaceId: WS,
+  });
+const boundaryMetadata = (epoch: number) => ({
+  compactionBoundary: true,
+  compacted: "user",
+  compactionEpoch: epoch,
+});
+
+function filesOf(form: OldData): Files {
+  if (form in ODD_SEQUENCES) {
+    const odd = ODD_SEQUENCES[form as OddSequence];
+    return { chat: [rowLine("r0", 0), rowLine("r1", odd), rowLine("r2", 2)] };
+  }
+  switch (form as (typeof OTHER_STATES)[number]) {
+    case "no files":
+      return {};
+    case "rows in order":
+      return { chat: [rowLine("r0", 0), rowLine("r1", 1), rowLine("r2", 2)] };
+    case "a torn last line":
+      return { chat: [rowLine("r0", 0), rowLine("r1", 1)], tornTail: rowLine("r2", 2).slice(0, 40) };
+    case "a floor file ahead of the rows":
+      return { chat: [rowLine("r0", 0), rowLine("r1", 1)], floorNext: 10 };
+    case "a sealed epoch in the archive":
+      return {
+        archive: [rowLine("r0", 0)],
+        chat: [rowLine("r1", 1, boundaryMetadata(1)), rowLine("r2", 2)],
+        floorNext: 1,
+      };
+    case "a row one below the maximum":
+      return { chat: [rowLine("r0", 0), rowLine("r1", MAX - 1)] };
+  }
+}
+
+/** The highest safe non-negative sequence the old data holds, rows and floor (next - 1). */
+function highestHeld(files: Files): number {
+  const sequences = [...(files.archive ?? []), ...(files.chat ?? [])].map(
+    (line) => (JSON.parse(line) as { metadata?: { historySequence?: unknown } }).metadata
+  );
+  const safe = sequences
+    .map((metadata) => metadata?.historySequence)
+    .filter((sequence): sequence is number => Number.isSafeInteger(sequence) && Number(sequence) >= 0);
+  return Math.max(-1, ...safe, (files.floorNext ?? 0) - 1);
+}
+
+type Act =
+  | { op: "load"; form: OldData }
+  | { op: "append"; on: Backend; boundary: boolean; id?: string }
+  | { op: "append with sequence"; on: Backend; sequence: number; id?: string }
+  | { op: "restart"; on: Backend }
+  | { op: "deleteMessage"; on: Backend; id: string }
+  | { op: "deleteMessages"; on: Backend; ids: string[] }
+  | { op: "truncateAfterMessage"; on: Backend; id: string }
+  | { op: "truncateHistory"; on: Backend; percentage: number }
+  | { op: "read"; on: Backend };
+
+/** A row as a read returns it: enough to tell rows apart and check a round trip. */
+interface Row {
+  id: string;
+  sequence: unknown;
+  text: string;
+  workspaceId: unknown;
+}
+interface Reads {
+  full: Row[];
+  provider: string[];
+  last: string[];
+}
+type Reply =
+  | { ok: true; sequence?: unknown; removedIds?: string[]; removedSequences?: number[] }
+  | { ok: true; reads: Reads }
+  | { err: string };
+
+interface Workspace {
+  root: string;
+  location: { rootDir: string; getSessionDir: (workspaceId: string) => string };
+  files: SessionFiles;
+  /** Each backend's in-process mutex, as its own process would have. */
+  mutexes: Record<Backend, MutexMap<string>>;
+  services: Record<Backend, HistoryService>;
+}
+
+const LAST = 3;
+
+/** The SessionFiles of the planted bug: the floor file's write does nothing. */
+function floorWriteLost(files: SessionFiles): SessionFiles {
+  return {
+    ...files,
+    writeFileAtomic: (target, data, options) =>
+      path.basename(target) === HISTORY_SEQUENCE_FLOOR_FILE_NAME
+        ? Promise.resolve()
+        : files.writeFileAtomic(target, data, options),
+  };
+}
+
+function start(workspace: Workspace, on: Backend): HistoryService {
+  return new HistoryService(workspace.location, workspace.files, {
+    ...nodeSessionLocks,
+    workspaceFiles: workspace.mutexes[on],
+  });
+}
+
+const scrub = (text: string, root: string) => text.split(root).join("<root>");
+
+const rowOf = (message: MuxMessage): Row => {
+  const part = message.parts[0];
+  return {
+    id: message.id,
+    sequence: message.metadata?.historySequence ?? null,
+    text: part?.type === "text" ? part.text : "",
+    workspaceId: (message as MuxMessage & { workspaceId?: unknown }).workspaceId ?? null,
+  };
+};
+
+async function readAll(service: HistoryService): Promise<Reads | { err: string }> {
+  const full: Row[] = [];
+  const iterated = await service.iterateFullHistory(WS, "forward", (messages) => {
+    full.push(...messages.map(rowOf));
+  });
+  if (!iterated.success) return { err: `full read: ${iterated.error}` };
+  const provider = await service.getHistoryFromLatestBoundary(WS);
+  if (!provider.success) return { err: `provider read: ${provider.error}` };
+  const last = await service.getLastMessages(WS, LAST);
+  if (!last.success) return { err: `last read: ${last.error}` };
+  return {
+    full,
+    provider: provider.data.map((message) => message.id),
+    last: last.data.map((message) => message.id),
+  };
+}
+
+async function writeOldData(workspace: Workspace, files: Files): Promise<void> {
+  const dir = workspace.location.getSessionDir(WS);
+  if (!files.chat && !files.archive && files.floorNext === undefined) return;
+  await fs.mkdir(dir, { recursive: true });
+  const joined = (lines: string[]) => lines.map((line) => `${line}\n`).join("");
+  if (files.archive) await fs.writeFile(path.join(dir, CHAT_ARCHIVE_FILE_NAME), joined(files.archive));
+  if (files.chat)
+    await fs.writeFile(path.join(dir, CHAT_FILE_NAME), joined(files.chat) + (files.tornTail ?? ""));
+  if (files.floorNext !== undefined)
+    await fs.writeFile(
+      path.join(dir, HISTORY_SEQUENCE_FLOOR_FILE_NAME),
+      JSON.stringify({ next: files.floorNext })
+    );
+}
+
+const message = (id: string, metadata?: Record<string, unknown>): MuxMessage => ({
+  id,
+  role: metadata?.compactionBoundary === true ? "assistant" : "user",
+  parts: [{ type: "text", text: `text ${id}` }],
+  ...(metadata ? { metadata } : {}),
+});
+
+const outcome = <T>(
+  result: { success: true; data: T } | { success: false; error: string },
+  root: string,
+  ok: (data: T) => Reply
+): Reply => (result.success ? ok(result.data) : { err: scrub(result.error, root) });
+
+async function perform(workspace: Workspace, action: Act): Promise<Reply> {
+  if (action.op === "load") {
+    await writeOldData(workspace, filesOf(action.form));
+    for (const on of BACKENDS) workspace.services[on] = start(workspace, on);
+    return { ok: true };
+  }
+  const service = workspace.services[action.on];
+  const root = workspace.root;
+  switch (action.op) {
+    case "append":
+    case "append with sequence": {
+      const id = action.id ?? "missing-id";
+      const sent =
+        action.op === "append"
+          ? message(id, action.boundary ? boundaryMetadata(2) : undefined)
+          : message(id, { historySequence: action.sequence });
+      return outcome(await service.appendToHistory(WS, sent), root, () => ({
+        ok: true,
+        sequence: sent.metadata?.historySequence ?? null,
+      }));
+    }
+    case "restart":
+      workspace.services[action.on] = start(workspace, action.on);
+      return { ok: true };
+    case "deleteMessage":
+      return outcome(await service.deleteMessage(WS, action.id), root, () => ({
+        ok: true,
+        removedIds: [action.id],
+      }));
+    case "deleteMessages":
+      return outcome(await service.deleteMessages(WS, action.ids), root, () => ({
+        ok: true,
+        removedIds: action.ids,
+      }));
+    case "truncateAfterMessage":
+      return outcome(await service.truncateAfterMessage(WS, action.id), root, (data) => ({
+        ok: true,
+        removedIds: data.removedMessages.map((removed) => removed.id),
+      }));
+    case "truncateHistory":
+      return outcome(await service.truncateHistory(WS, action.percentage), root, (data) => ({
+        ok: true,
+        removedSequences: data,
+      }));
+    case "read": {
+      const reads = await readAll(service);
+      return "err" in reads ? { err: scrub(reads.err, root) } : { ok: true, reads };
+    }
+  }
+}
+
+const historyHost = host<Workspace, Act, Reply, Record<Backend, Reads | { err: string }>>({
+  async open(ctx) {
+    const root = await fs.mkdtemp(path.join(ctx.dataDir, "history-"));
+    const location = {
+      rootDir: root,
+      getSessionDir: (workspaceId: string) => path.join(root, "sessions", workspaceId),
+    };
+    const files = ctx.bug === BUG ? floorWriteLost(nodeSessionFiles) : nodeSessionFiles;
+    const workspace: Workspace = {
+      root,
+      location,
+      files,
+      mutexes: { a: new MutexMap<string>(), b: new MutexMap<string>() },
+      services: {} as Record<Backend, HistoryService>,
+    };
+    for (const on of BACKENDS) workspace.services[on] = start(workspace, on);
+    return workspace;
+  },
+  act: (workspace, action) => perform(workspace, action),
+  async observe(workspace) {
+    return { a: await readAll(workspace.services.a), b: await readAll(workspace.services.b) };
+  },
+  async close(workspace) {
+    await fs.rm(workspace.root, { recursive: true, force: true });
+  },
+});
+
+interface State {
+  loaded: boolean;
+  appended: number;
+  /** The highest safe sequence the workspace ever held, as far as the test has seen. */
+  highest: number;
+  /** Every sequence an append took, in reply order. */
+  issued: number[];
+  /** The appended messages, by id: the sequence each took. */
+  appendedIds: Record<string, number>;
+  removedIds: string[];
+  removedSequences: number[];
+  /** Ids a full read returned, and those of them a later full read did not. */
+  seen: string[];
+  gone: string[];
+  /** The ids the last round appended, which a rollback (deleteMessages) may remove. */
+  justAppended: string[];
+  roundAppended: string[];
+  /** The ids this round's removals failed to remove: each must be gone when the round ends. */
+  unremoved: string[];
+  /** The step the round started in, and the highest sequence held before it. */
+  roundStep: number;
+  highestBeforeRound: number;
+}
+
+const full = (reads: Reads | { err: string }): Row[] => ("err" in reads ? [] : reads.full);
+
+export default test<Act, State, { history: typeof historyHost }>({
+  id: "history-flow",
+  description: "appends, restarts, removals and reads on one workspace from two backends",
+  maxSteps: 12,
+  concurrency: 2,
+  bug: BUG,
+  hosts: { history: historyHost },
+  state: () => ({
+    loaded: false,
+    appended: 0,
+    highest: -1,
+    issued: [],
+    appendedIds: {},
+    removedIds: [],
+    removedSequences: [],
+    seen: [],
+    gone: [],
+    justAppended: [],
+    roundAppended: [],
+    unremoved: [],
+    roundStep: 0,
+    highestBeforeRound: -1,
+  }),
+
+  choices(w): Choice<Act>[] {
+    if (!w.state.loaded) return OLD_DATA.map((form) => choice<Act>({ op: "load", form }));
+    // The removals act on the active epoch, the rows the provider read returns: a row that
+    // rotation sealed into the archive is no longer theirs to remove.
+    const reads = w.snapshots.history.a;
+    const targets = "err" in reads ? [] : reads.provider.slice(-3);
+    const next = w.state.highest + 1;
+    return BACKENDS.flatMap((on): Choice<Act>[] => [
+      choice<Act>({ op: "append", on, boundary: false }, 8),
+      choice<Act>({ op: "append", on, boundary: true }),
+      ...(next <= MAX ? [choice<Act>({ op: "append with sequence", on, sequence: next })] : []),
+      ...(w.state.highest >= 0
+        ? [choice<Act>({ op: "append with sequence", on, sequence: w.state.highest })]
+        : []),
+      choice<Act>({ op: "append with sequence", on, sequence: 1e300 }),
+      choice<Act>({ op: "restart", on }),
+      ...targets.map((id) => choice<Act>({ op: "deleteMessage", on, id })),
+      // The app removes several rows at once only to roll back the rows it just appended.
+      ...(w.state.justAppended.length > 0
+        ? [choice<Act>({ op: "deleteMessages", on, ids: w.state.justAppended })]
+        : []),
+      ...targets.map((id) => choice<Act>({ op: "truncateAfterMessage", on, id })),
+      choice<Act>({ op: "truncateHistory", on, percentage: 0.5 }),
+      choice<Act>({ op: "read", on }),
+    ]);
+  },
+
+  act(w, action) {
+    if (w.state.roundStep !== w.step) {
+      w.state.roundStep = w.step;
+      w.state.unremoved = [];
+      w.state.justAppended = w.state.roundAppended;
+      w.state.roundAppended = [];
+      w.state.highestBeforeRound = w.state.highest;
+      const current = new Set(full(w.snapshots.history.a).map((row) => row.id));
+      for (const id of w.state.seen)
+        if (!current.has(id) && !w.state.gone.includes(id)) w.state.gone.push(id);
+      for (const id of current) if (!w.state.seen.includes(id)) w.state.seen.push(id);
+    }
+    if (action.op === "load") {
+      // Until the old data is on disk every choice is a load, so a round may draw two: the
+      // first one wins.
+      if (w.state.loaded) return;
+      w.state.loaded = true;
+      w.state.highest = highestHeld(filesOf(action.form));
+      w.state.highestBeforeRound = w.state.highest;
+    }
+    if (action.op === "append" || action.op === "append with sequence") {
+      w.state.appended += 1;
+      w.hosts.history.send({ ...action, id: `m${w.state.appended}` });
+      return;
+    }
+    w.hosts.history.send(action);
+  },
+
+  reply(w, sent, raw) {
+    const action = sent.action as Act;
+    const reply = raw as Reply;
+    if (action.op === "load" || action.op === "restart") {
+      expect(reply, "starts").toEqual({ ok: true });
+      return;
+    }
+    if (action.op === "read") {
+      assert(!("err" in reply), "reads never fail", "err" in reply ? reply.err : "");
+      return;
+    }
+    if (action.op === "append" || action.op === "append with sequence") {
+      const id = action.id ?? "";
+      const exhausted = w.state.highest >= MAX;
+      if ("err" in reply) {
+        // An explicit sequence is refused when it is unsafe, or not above the highest one held
+        // when its append took the lock. Another append of the round that took it first held
+        // the lock first, so its reply came first and w.state.highest counts it.
+        const explicit = action.op === "append with sequence" ? action.sequence : undefined;
+        const justified =
+          exhausted ||
+          (explicit !== undefined &&
+            (!Number.isSafeInteger(explicit) || explicit <= w.state.highest));
+        assert(justified, "no brick", `the append of ${id} was refused: ${reply.err}`);
+        if (explicit !== undefined && !exhausted)
+          assert(
+            reply.err.includes(`historySequence ${String(explicit)}`),
+            "a refusal names its sequence",
+            reply.err
+          );
+        return;
+      }
+      const sequence = (reply as { sequence?: unknown }).sequence;
+      assert(
+        typeof sequence === "number" && Number.isSafeInteger(sequence) && sequence >= 0,
+        "sequences are safe",
+        `${id} took ${String(sequence)}`
+      );
+      assert(
+        sequence > w.state.highestBeforeRound,
+        "sequences are fresh",
+        `${id} took ${sequence}, but the workspace already held ${w.state.highestBeforeRound}`
+      );
+      assert(
+        !w.state.issued.includes(sequence),
+        "sequences are never reissued",
+        `${id} took ${sequence}, which an earlier append took`
+      );
+      w.state.issued.push(sequence);
+      w.state.appendedIds[id] = sequence;
+      w.state.roundAppended.push(id);
+      w.state.highest = Math.max(w.state.highest, sequence);
+      return;
+    }
+    if ("err" in reply) {
+      // Another removal of the round may have taken the target first; check judges the rest.
+      // deleteMessages removes only rows of the active file (its rollback callers remove rows
+      // they just appended), so a row rotation sealed in the meantime may refuse it.
+      if (action.op === "deleteMessage" || action.op === "truncateAfterMessage")
+        w.state.unremoved.push(action.id);
+      return;
+    }
+    const removed = reply as { removedIds?: string[]; removedSequences?: number[] };
+    w.state.removedIds.push(...(removed.removedIds ?? []));
+    w.state.removedSequences.push(...(removed.removedSequences ?? []));
+  },
+
+  check(w) {
+    const { a, b } = w.snapshots.history;
+    assert(!("err" in a), "reads never fail", "err" in a ? a.err : "");
+    assert(!("err" in b), "reads never fail", "err" in b ? b.err : "");
+    expect(b, "backends read alike").toEqual(a);
+    const ids = a.full.map((row) => row.id);
+    expect(ids.length, "no row twice").toEqual(new Set(ids).size);
+    expect(a.last, "the last rows are the full read's").toEqual(ids.slice(-LAST));
+    expect(a.provider, "the provider read is the full read's tail").toEqual(
+      ids.slice(ids.length - a.provider.length)
+    );
+    const byId = new Map(a.full.map((row) => [row.id, row]));
+    for (const [id, sequence] of Object.entries(w.state.appendedIds)) {
+      const removed =
+        w.state.removedIds.includes(id) || w.state.removedSequences.includes(sequence);
+      const row = byId.get(id);
+      if (removed) {
+        assert(row === undefined, "a removed row stays removed", `${id} still reads back`);
+        continue;
+      }
+      expect(row, "an append reads back").toEqual({
+        id,
+        sequence,
+        text: `text ${id}`,
+        workspaceId: WS,
+      });
+    }
+    for (const id of w.state.gone)
+      assert(!byId.has(id), "a removed row stays removed", `${id} came back`);
+    for (const id of w.state.unremoved)
+      assert(!byId.has(id), "a removal of a row removes it", `the removal of ${id} failed`);
+  },
+});
