@@ -249,6 +249,18 @@ function createdWorkspaceRows(
   }));
 }
 
+/**
+ * Peer admission decides what a row the caller reaches on the peer path can receive: a sibling,
+ * an ancestor, or a descendant below a workspace that task(kind:"workspace") created.
+ */
+function isPeerRow(task: TaskTreeAgentsResult["tasks"][number]): boolean {
+  return (
+    task.relationship === "sibling" ||
+    task.relationship === "ancestor" ||
+    task.reachedOnPeerPath === true
+  );
+}
+
 /** Direct links are plain messaging addresses, not owned tasks or execution handles. */
 function relatedChatRows(
   tree: TaskTreeAgentsResult,
@@ -312,35 +324,33 @@ async function executeTreeScope(
   for (const task of tree.tasks) {
     let status: TaskListStatus = task.status;
     let executionStatus = task.executionStatus;
-    // The live execution overlay is ancestor-scoped; non-descendant rows fall back to the
-    // persisted execution status, which is close enough for peer discovery.
+    const peerRow = isPeerRow(task);
+    // The live execution overlay is ancestor-scoped; peer rows fall back to the persisted
+    // execution status, which is close enough for peer discovery.
     if (
       task.executionTaskId != null &&
       task.relationship === "descendant" &&
+      !peerRow &&
       resolveAgentExecution != null
     ) {
       const resolvedExecution = await resolveAgentExecution(workspaceId, task.taskId);
       executionStatus = resolvedExecution?.record?.status ?? executionStatus;
     }
     // Peer admission accepts only a RUNNING execution mirror: overlaying a queued/starting
-    // reawakening onto a sibling/ancestor row would advertise a target task_send_message always
-    // refuses. Those rows keep their stable terminal status, which the note already marks
-    // unaddressable. Descendant/self rows keep the full overlay (guidance may target any state).
+    // reawakening onto a peer row would advertise a target task_send_message always refuses.
+    // Those rows keep their stable terminal status, which the note already marks unaddressable.
+    // Rows on the lifecycle path keep the full overlay (guidance may target any state).
     const hideUnadmittedReawakening =
-      (task.relationship === "sibling" || task.relationship === "ancestor") &&
-      (executionStatus === "queued" || executionStatus === "starting");
+      peerRow && (executionStatus === "queued" || executionStatus === "starting");
     if (executionStatus != null && !hideUnadmittedReawakening) {
       status = taskListStatusFromExecution(executionStatus);
     }
     // Initially queued/starting peers (waiting for launch capacity — no execution overlay, the
     // STABLE status is nonterminal) are also unaddressable: sendAgentPeerMessage refuses those
     // statuses outright because only the parent may edit a queued launch prompt. Hide the row
-    // so the note's "nonterminal ⇒ addressable" claim stays true; descendant/self rows keep
-    // every state (guidance may target them).
-    if (
-      (task.relationship === "sibling" || task.relationship === "ancestor") &&
-      (status === "queued" || status === "starting")
-    ) {
+    // so the note's "nonterminal ⇒ addressable" claim stays true; rows on the lifecycle path
+    // keep every state (guidance may target them).
+    if (peerRow && (status === "queued" || status === "starting")) {
       continue;
     }
     if (!statusFilter.has(status)) {
@@ -349,6 +359,7 @@ async function executeTreeScope(
     const {
       executionTaskId: _executionTaskId,
       executionStatus: _executionStatus,
+      reachedOnPeerPath: _reachedOnPeerPath,
       ...publicTask
     } = task;
     tasks.push({ ...publicTask, status });

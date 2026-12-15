@@ -2783,6 +2783,12 @@ export type TreeAgentRelationship = "self" | "ancestor" | "sibling" | "descendan
 
 export interface TreeAgentTaskInfo extends DescendantAgentTaskInfo {
   relationship: TreeAgentRelationship;
+  /**
+   * The caller reaches this row on the peer path, so peer admission's rules decide what it can
+   * receive: every row but the caller itself and its sub-agents and theirs. A sub-agent of a
+   * workspace that the caller's task(kind: "workspace") created is such a descendant.
+   */
+  reachedOnPeerPath?: true;
 }
 
 export interface TaskTreeAgentsResult {
@@ -19705,8 +19711,9 @@ export class TaskService implements AgentTaskIntegration {
           ...(bestOf != null ? { bestOf } : {}),
           relationship,
         };
-        if (!view.onLifecyclePath(task.taskId)) this.dropUnbackedExecutionMirror(info);
-        return info;
+        if (view.onLifecyclePath(task.taskId)) return info;
+        this.dropUnbackedExecutionMirror(info);
+        return { ...info, reachedOnPeerPath: true };
       });
   }
 
