@@ -145,6 +145,9 @@ ESBUILD_ANALYTICS_WORKER_FLAGS := --bundle --platform=node --target=node22 --for
 # createRequire, so the bundle has no native dependency. jsonc-parser takes the server bundle's
 # ESM alias: its UMD build requires ./impl/* at run time, which a bundle does not ship.
 ESBUILD_HISTORY_INDEX_WORKER_FLAGS := --bundle --platform=node --target=node22 --format=cjs --outfile=dist/runtime/historyIndexWorker.js --external:electron --alias:jsonc-parser=jsonc-parser/lib/esm/main.js --minify
+# The schema-check worker runs the host's JSON Schema checks (Ajv) off the event loop; it has no
+# native dependency.
+ESBUILD_JSON_SCHEMA_CHECK_WORKER_FLAGS := --bundle --platform=node --target=node22 --format=cjs --outfile=dist/runtime/jsonSchemaCheckWorker.js --minify
 
 # Include formatting rules
 include fmt.mk
@@ -497,7 +500,7 @@ build-static: ## Copy static assets to dist
 	@# Not public/service-worker.js: build-renderer's Vite copy is stamped with the build (#6867).
 	@find public -mindepth 1 -maxdepth 1 ! -name service-worker.js -exec cp -r {} dist/ \;
 
-build-docker-runtime: build-main build-renderer build-static dist/runtime/server-bundle.js dist/runtime/tokenizer.worker.js dist/runtime/mcpIconDecode.js dist/runtime/analyticsWorker.js dist/runtime/historyIndexWorker.js dist/static/.copied ## Build Docker runtime artifacts
+build-docker-runtime: build-main build-renderer build-static dist/runtime/server-bundle.js dist/runtime/tokenizer.worker.js dist/runtime/mcpIconDecode.js dist/runtime/analyticsWorker.js dist/runtime/historyIndexWorker.js dist/runtime/jsonSchemaCheckWorker.js dist/static/.copied ## Build Docker runtime artifacts
 
 verify-docker-runtime-artifacts: build-docker-runtime ## Verify required Docker runtime artifacts exist
 	@$(SERVICE_WORKER_STAMP_CHECK)
@@ -510,6 +513,7 @@ verify-docker-runtime-artifacts: build-docker-runtime ## Verify required Docker 
 	@test -f dist/runtime/mcpIconDecode.js
 	@test -f dist/runtime/analyticsWorker.js
 	@test -f dist/runtime/historyIndexWorker.js
+	@test -f dist/runtime/jsonSchemaCheckWorker.js
 	@test -f dist/workers/staticRowTree.worker.js
 	@test -f dist/static/splash.html
 
@@ -554,6 +558,13 @@ dist/runtime/historyIndexWorker.js: build-main
 	@test -f dist/node/services/historyIndex/historyIndexWorker.js
 	@mkdir -p dist/runtime
 	@$(ESBUILD_BIN) dist/node/services/historyIndex/historyIndexWorker.js $(ESBUILD_HISTORY_INDEX_WORKER_FLAGS)
+
+# BoundedJsonSchemaChecker starts its worker beside the running server bundle too.
+dist/runtime/jsonSchemaCheckWorker.js: build-main
+	@echo "Bundling schema-check worker for Docker..."
+	@test -f dist/node/services/jsonSchemaCheck/jsonSchemaCheckWorker.js
+	@mkdir -p dist/runtime
+	@$(ESBUILD_BIN) dist/node/services/jsonSchemaCheck/jsonSchemaCheckWorker.js $(ESBUILD_JSON_SCHEMA_CHECK_WORKER_FLAGS)
 
 .PHONY: test-mcp-icon-electron
 test-mcp-icon-electron: dist/runtime/mcpIconDecode.js ## Verify emitted and bundled icon workers with Electron's executable
