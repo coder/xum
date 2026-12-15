@@ -116,7 +116,16 @@ describe("workspace turns over maxParallelAgentTasks", () => {
       await taskService.maybeStartQueuedTasks();
       await Bun.sleep(50);
     };
-    return { config, parentId, taskService, manager, startTurn, sentPrompts, createdTitles, settle };
+    return {
+      config,
+      parentId,
+      taskService,
+      manager,
+      startTurn,
+      sentPrompts,
+      createdTitles,
+      settle,
+    };
   }
 
   /** Ends the turn's stream, then waits for the queue drain its settlement schedules. */
@@ -184,8 +193,7 @@ describe("workspace turns over maxParallelAgentTasks", () => {
   });
 
   test("an interrupted waiting call creates nothing, and the slot goes to the next call", async () => {
-    const { parentId, taskService, startTurn, sentPrompts, createdTitles, settle } =
-      await setUp(1);
+    const { parentId, taskService, startTurn, sentPrompts, createdTitles, settle } = await setUp(1);
     const first = await startTurn("First");
     const interrupt = new AbortController();
     const second = track(startTurn("Second", { abortSignal: interrupt.signal }));
@@ -233,7 +241,8 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     await config.editConfig((cfg) => {
       for (const project of cfg.projects.values()) {
         for (const workspace of project.workspaces) {
-          if (workspace.id === first.data.workspaceId) workspace.archivedAt = "2026-12-15T01:00:00Z";
+          if (workspace.id === first.data.workspaceId)
+            workspace.archivedAt = "2026-12-15T01:00:00Z";
         }
       }
       cfg.taskSettings = { maxParallelAgentTasks: 2, maxTaskNestingDepth: 3 };

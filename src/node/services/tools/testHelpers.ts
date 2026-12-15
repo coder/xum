@@ -438,12 +438,13 @@ export function createFakeWorkspaceTurnManager(
 ): WorkspaceTurnManager {
   // The task tool creates through createWorkspaceTurnWhenSlotFree; a fake that only stubs
   // createWorkspaceTurn stands for a call that found a free slot.
-  return {
+  const fake: Partial<WorkspaceTurnManager> = {
     ...(methods.createWorkspaceTurn != null
       ? { createWorkspaceTurnWhenSlotFree: methods.createWorkspaceTurn }
       : {}),
     ...methods,
-  } as WorkspaceTurnManager;
+  };
+  return fake as WorkspaceTurnManager;
 }
 
 /**
