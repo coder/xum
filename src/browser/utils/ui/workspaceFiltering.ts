@@ -40,22 +40,20 @@ function placeInCreatorTree(
   const creatorById = new Map<string, string | undefined>();
   const dropped = new Set<string>();
 
-  // Returns whether the workspace is placed. The creator links are acyclic, so the recursion ends
-  // at a top-level row or a dropped one.
-  const place = (workspace: FrontendWorkspaceMetadata): boolean => {
-    if (creatorById.has(workspace.id)) return true;
-    if (dropped.has(workspace.id)) return false;
+  // Places the workspace after its creator: under it once the creator is placed, else at top
+  // level or, for a sub-agent, dropped. The creator links are acyclic, so the recursion ends at a
+  // top-level row or a dropped one; each row is decided once.
+  const place = (workspace: FrontendWorkspaceMetadata): void => {
+    if (creatorById.has(workspace.id) || dropped.has(workspace.id)) return;
     const creator = byId.get(listedCreatorIds.get(workspace.id) ?? "");
-    if (creator != null && place(creator)) {
+    if (creator != null) place(creator);
+    if (creator != null && creatorById.has(creator.id)) {
       creatorById.set(workspace.id, creator.id);
-      return true;
-    }
-    if (workspace.parentWorkspaceId != null) {
+    } else if (workspace.parentWorkspaceId != null) {
       dropped.add(workspace.id);
-      return false;
+    } else {
+      creatorById.set(workspace.id, undefined);
     }
-    creatorById.set(workspace.id, undefined);
-    return true;
   };
 
   for (const workspace of workspaces) {
@@ -117,21 +115,15 @@ export function computeWorkspaceDepthMap(
   workspaces: FrontendWorkspaceMetadata[]
 ): Record<string, number> {
   const creatorById = placeInCreatorTree(workspaces);
-  const depths = new Map<string, number>();
-
-  const computeDepth = (workspaceId: string): number => {
-    const existing = depths.get(workspaceId);
-    if (existing !== undefined) return existing;
+  // Creator hops in the placed tree, which is acyclic. The trees are a few levels deep, so each
+  // row walks up on its own; the indent stops growing at 32.
+  const depthOf = (workspaceId: string): number => {
     const creatorId = creatorById.get(workspaceId);
-    const depth = creatorId != null ? Math.min(computeDepth(creatorId) + 1, 32) : 0;
-    depths.set(workspaceId, depth);
-    return depth;
+    return creatorId == null ? 0 : depthOf(creatorId) + 1;
   };
-
-  for (const workspace of workspaces) {
-    computeDepth(workspace.id);
-  }
-  return Object.fromEntries(depths);
+  return Object.fromEntries(
+    workspaces.map((workspace) => [workspace.id, Math.min(depthOf(workspace.id), 32)])
+  );
 }
 
 export interface WorkspaceDelegatedActivity {
