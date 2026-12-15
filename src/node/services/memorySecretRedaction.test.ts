@@ -105,6 +105,14 @@ const repeated =
   (fraction) =>
     `${ends.head ?? ""}${unit.repeat(Math.round(count * fraction))}${ends.tail ?? ""}`;
 
+/** `count` JSON strings, each a key with a value of its own, each behind a comma. */
+function keyStrings(count: number): string {
+  return Array.from(
+    { length: Math.round(count) },
+    (_, index) => `"token: ${index.toString(36)}", `
+  ).join("");
+}
+
 /** The CPU time of the whole text, and the median growth of the cost per character per doubling. */
 function measureScan(
   scan: (text: string) => unknown,
@@ -651,6 +659,176 @@ describe("redactSecretLike", () => {
         expect(redactSecretLike(text)).toBe(escapeTimes('{"set-cookie":[redacted]}', layers));
       }
     );
+  });
+
+  // A note in JSON strings redacts as its raw text does: the redaction decodes up to three layers of
+  // JSON string escaping, redacts each decoded text with the rules it uses on raw text, and takes the
+  // union of what every reading redacts. Escaping that a run of backslashes only seems to have (a
+  // Windows path) stays literal, and an item of a list of strings is a text of its own.
+  describe("a note in JSON strings", () => {
+    const SECRET = "SYNTHETICxSECRETx0123456789";
+    /** The six-character runs of `secret` that `text` shows. */
+    const runsShown = (text: string, secret: string): string[] =>
+      Array.from({ length: secret.length - 5 }, (_, at) => secret.slice(at, at + 6)).filter((run) =>
+        text.includes(run)
+      );
+
+    it.each([
+      // A backslash and an `n` or `r` in a Windows path, inside a cookie header (main hides these).
+      [
+        "a Windows path in a cookie header",
+        JSON.stringify(String.raw`Cookie: a=b; p=C:\new; session=${SECRET}`),
+      ],
+      [
+        "a Windows path in a curl cookie",
+        JSON.stringify(String.raw`curl -H 'Cookie: a=b; p=C:\repo; sid=${SECRET}' https://x.test`),
+      ],
+      // A list or an object of `name: value` strings: each item is a value of its own.
+      ["a raw list of key strings", `["password: x", "token: ${SECRET}"]`],
+      ["a list of key strings", JSON.stringify(`["password: x", "token: ${SECRET}"]`)],
+      [
+        "an object of key strings",
+        JSON.stringify(`{"cmd": "password: x", "out": "api_key: ${SECRET}"}`),
+      ],
+      [
+        "a list of key strings behind prose",
+        JSON.stringify(`["a secret key renamed", "password: x", "token: ${SECRET}"]`),
+      ],
+      // A value glued behind a key's value of punctuation, which main hides only in raw text.
+      ["a glued value escaped once", JSON.stringify(`password=_"${SECRET}"`)],
+      ["a glued value escaped twice", JSON.stringify(JSON.stringify(`password=_"${SECRET}"`))],
+      [
+        "a glued value on a line of a tool result",
+        JSON.stringify({ output: `\tpassword=_"${SECRET}"\n` }),
+      ],
+      // A value with a character that a serializer writes as a `\u` escape (Python's json.dumps).
+      ["a value with a \\u escape", `{"note": "token: caf\\u00e9${SECRET}"}`],
+      ["a key name written with a \\u escape", `{"note": "\\u0074oken: ${SECRET}"}`],
+    ])("hides the secret in %s", (_label, note) => {
+      expect(runsShown(redactSecretLike(note), SECRET)).toEqual([]);
+    });
+
+    // #8702: escaped, the line break is no whitespace, and a URL's userinfo read on into the next
+    // line's password; decoded, the break ends the userinfo and the key's value goes.
+    it("hides a password of symbols below a URL's userinfo in a JSON string", () => {
+      const password = "%+?^@(!#$%+?^@(!#$%+?^@(!!!!!!";
+      const note = JSON.stringify(`postgres://u:\npassword=${password}`);
+
+      expect(runsShown(redactSecretLike(note), password)).toEqual([]);
+    });
+
+    // The notes of the verifier's FAIL on PR 8699 at 15717b32 (main hides them all).
+    it.each([
+      [
+        "\"\\\"Cookie: session=abc\u2028curl -H 'Cookie: a=b; \\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\\\\\\\\\n'' zqncsog9mMmZUhuNWAPPhFCevHbmowvJuQM\\\\\\\"}\\\"\"",
+        "zqncsog9mMmZUhuNWAPPhFCevHbmowvJuQM",
+      ],
+      [
+        "\"\\\"Cookie: a=b; \u2028curl -H 'Cookie: a=b; \\\\\\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\\\\\\\\\n'' zqmcpNYwr8eHVuN8HCrtzww8Xv\\\"\"",
+        "zqmcpNYwr8eHVuN8HCrtzww8Xv",
+      ],
+      [
+        "\"\\\"Cookie: session=abc\u2028const a = \\\\\\\"x\\\\\\\";\u2029curl -H 'Cookie: a=b; \\\\r\\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\\\\\\\\\n'' zqb58SxaPArTqaY3f2hj4xWYFmxZD4ShjWwf\\\"\"",
+        "zqb58SxaPArTqaY3f2hj4xWYFmxZD4ShjWwf",
+      ],
+      [
+        "\"\\\"- item one\\\\\\\\r\\\\\\\\nCookie: session=abc\u2028curl -H 'Cookie: a=b; \\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\\\\\\\\\n'' zqynRAbv5hnnPSSpreWXYbTjFvcAr9rF\\\"\"",
+        "zqynRAbv5hnnPSSpreWXYbTjFvcAr9rF",
+      ],
+      [
+        "curl -H 'Cookie: a=b; \u2028curl -H 'Cookie: a=b; \\\\ncurl -H 'Cookie:''auth_token='\\\\n'' zq6WH2QRDRQBw3UHxwkjUcnJNVm2",
+        "zq6WH2QRDRQBw3UHxwkjUcnJNVm2",
+      ],
+      [
+        "\"Cookie: session=abc\u2029curl -H 'Cookie: a=b; \\\\r\\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\n'' zqoAgpAgA9Gt7HNhaft9BpLdT8yWEu54Sn\\nall done\"",
+        "zqoAgpAgA9Gt7HNhaft9BpLdT8yWEu54Sn",
+      ],
+      [
+        "Cookie: a=b; \u2029curl -H 'Cookie: a=b; \\\\ncurl -H 'Cookie:''auth_token='\\\\n'' zqXfAVQ8jEhLPnqQrfv8dhgfpAU5 and more",
+        "zqXfAVQ8jEhLPnqQrfv8dhgfpAU5",
+      ],
+      [
+        '"curl -H \'Cookie: a=b; \u2029api_key:\\"\\\\r\\\\nCookie: a=b; \\\\\\\\ncurl -H \\"Cookie: sid=a\\"b\\",zqfYf2yJ9zfpCVMFxMhRzDwbDkUzsApZKtnLo4x"',
+        "zqfYf2yJ9zfpCVMFxMhRzDwbDkUzsApZKtnLo4x",
+      ],
+    ])("hides the secret in the verifier's note %#", (note, secret) => {
+      expect(runsShown(redactSecretLike(note), secret)).toEqual([]);
+    });
+
+    // Backslashes outside a JSON string, and an escape that JSON does not have, are literal text.
+    it.each([
+      String.raw`cd C:\new\folder && ls`,
+      String.raw`echo "C:\q" and C:\new`,
+      String.raw`a "path\to\file" here`,
+    ])("leaves %s as it is", (text) => {
+      expect(redactSecretLike(text)).toBe(text);
+      expect(containsSecretLike(text)).toBe(false);
+    });
+
+    // #8126: a second redaction finds nothing left to take.
+    it.each([
+      `["password: x", "token: ${SECRET}"]`,
+      JSON.stringify(`password=_"${SECRET}"`),
+      JSON.stringify({ output: `["password: x", "token: ${SECRET}"]` }),
+      `{"note": "token: caf\\u00e9${SECRET}"}`,
+    ])("redacts %s once and for all", (note) => {
+      const redacted = redactSecretLike(note);
+
+      expect(redactSecretLike(redacted)).toBe(redacted);
+      expect(containsSecretLike(redacted)).toBe(false);
+    });
+
+    // The marker over what a JSON string's reading takes can join what a frame kept apart (the
+    // segments of a curl argument, here behind a quote that opens a JSON string to the end of the
+    // note), and the note's own reading of the output then reads on past it. The guards refuse the
+    // output, as main's do: `Cookie: [redacted]` reads as a cookie's value.
+    it("redacts a note once and for all where its marker joins two frames", () => {
+      const note = String.raw`curl -H "Cookie: sid=a"b", -H "Cookie: x"Authorization: Bearer\r\ncurl -H 'Cookie: auth_token=${SECRET}' https://x.test`;
+      const redacted = redactSecretLike(note);
+
+      expect(redactSecretLike(redacted)).toBe(redacted);
+    });
+
+    // Below a key that ends its line, the reading of the note's string takes the next line's first
+    // word, a JSON key, and the key's value ends at the marker that the note's own reading wrote
+    // over the cookie's value, before its `]`. The marker goes over all of that marker, so no `]`
+    // is left behind it to grow with each redaction.
+    it("writes a marker whose head a reading takes once", () => {
+      const note = JSON.stringify(`API_KEY=\n"cookie": "sid=${SECRET}"`);
+      const redacted = redactSecretLike(note);
+
+      expect(redacted).not.toContain("]]");
+      expect(redactSecretLike(redacted)).toBe(redacted);
+      expect(runsShown(redacted, SECRET)).toEqual([]);
+    });
+
+    // Main's reading takes a string's closing quote where a cookie value in a single-quoted argument
+    // reads to the end of its line. Where main's reading keeps a note JSON, the readings of its
+    // strings keep their quotes, and a second round that would take one is not taken: a memory
+    // file that holds JSON still parses. Main shows the secret in both.
+    it.each([
+      [
+        JSON.stringify(
+          String.raw`curl -H 'Cookie: a=b; \r\ncurl -H 'Cookie:''auth_token='\\n'' ${SECRET} and more`
+        ),
+        1,
+      ],
+      [
+        JSON.stringify(
+          JSON.stringify(
+            `curl -H 'Cookie: a=b; \r\ncurl -H "Cookie: sid=a"b",\\r\\ncurl -H 'Cookie:''auth_token='\\\\n'' ${SECRET}`
+          )
+        ),
+        2,
+      ],
+    ])("keeps %s JSON of %i layers", (note, layers) => {
+      const redacted = redactSecretLike(note);
+      let text = redacted;
+      for (let layer = 1; layer < layers; layer++) text = JSON.parse(text) as string;
+
+      expect(() => JSON.parse(text) as unknown).not.toThrow();
+      expect(runsShown(redacted, SECRET)).toEqual([]);
+    });
   });
 
   // A session cookie is a bearer credential with no keyword and no token shape of its own. The
@@ -2691,6 +2869,49 @@ describe("redactSecretLike", () => {
       "a marker and a tail of 50 Ki astral letters",
       repeated("𝒜", 50 * 1024, { head: "password=[redacted]" }),
     ],
+    // Every JSON string is a text of its own, read once per layer of escaping, and each holds a
+    // value of its own: a string that repeats is read once.
+    [
+      "short JSON strings that each hold a key",
+      (fraction: number) => `[${keyStrings(5_000 * fraction)}`,
+    ],
+    [
+      "short key strings escaped three times",
+      (fraction: number) =>
+        JSON.stringify(JSON.stringify(JSON.stringify(`[${keyStrings(2_000 * fraction)}]`))),
+    ],
+    [
+      "short key strings, each escaped three times",
+      (fraction: number) =>
+        `[${Array.from({ length: Math.round(2_500 * fraction) }, (_, index) =>
+          JSON.stringify(JSON.stringify(JSON.stringify(`token: ${index.toString(36)}`)))
+        ).join(", ")}]`,
+    ],
+    ["a JSON string of backslashes", repeated("\\\\", 50_000, { head: '"', tail: '"' })],
+    ["a JSON string of escaped quotes", repeated('\\"', 50_000, { head: '"' })],
+    ["a JSON string of escaped backslashes and quotes", repeated('\\\\\\"', 30_000, { head: '"' })],
+    // The note's own reading takes one more `':x` each time it reads its output, and a decoded
+    // reading (the glued value) makes the output read again: a round per step would be quadratic.
+    [
+      "a single-quoted curl cookie that reads on one shell word per pass, escaped twice",
+      (fraction: number) =>
+        JSON.stringify(
+          JSON.stringify(
+            `password=_"${"B".repeat(24)}"\ncurl -H 'Cookie: sid=prefix':${"C".repeat(24)} {` +
+              " ':x".repeat(Math.round(10_000 * fraction))
+          )
+        ),
+    ],
+    // The same in double quotes, which only the decoded reading sees as quotes: it takes one more
+    // `"'":x` per pass, so the rounds go on until they fail closed.
+    [
+      "a double-quoted curl cookie that the decoded reading reads on one word per pass",
+      (fraction: number) =>
+        JSON.stringify(
+          `password=_"${"B".repeat(24)}"\ncurl -H "Cookie: sid=prefix":${"C".repeat(24)} {` +
+            ` "'":x`.repeat(Math.round(4_000 * fraction))
+        ),
+    ],
   ])(
     "scans %s in linear time",
     (_label, textAt) => {
@@ -2947,6 +3168,11 @@ describe("containsSecretLike", () => {
 
   // The passes still write `[redacted]]` after the head of a marker, and only the output drops that
   // `]`, so the verdict is main's. So is a marker that the cookie rule reads and puts back.
+  // A credential that only the decoded text shows: the key's name is a `\u` escape.
+  it("flags a credential in a JSON string that only its decoded text shows", () => {
+    expect(containsSecretLike('{"note": "\\u0074oken: SEKRIT"}')).toBe(true);
+  });
+
   it("flags a marker that the signed-URL or the cookie pattern reads", () => {
     expect(containsSecretLike("?sig=[redacted]")).toBe(true);
     expect(containsSecretLike("?sig=[redacted]]")).toBe(true);
@@ -2976,6 +3202,18 @@ describe("addsSecretLike", () => {
   ])("judges %j then %j as main's guard does: %p", (previous, updated, expected) => {
     expect(addsSecretLike(previous, updated)).toBe(expected);
     expect(addsSecretLike(updated, updated)).toBe(false);
+  });
+
+  // A value that only a decoded JSON string shows counts as the regex passes' values do.
+  it("refuses a credential in a JSON string that only its decoded text shows", () => {
+    const held = '{"note": "\\u0074oken: SEKRIT"}';
+
+    expect(addsSecretLike('{"note": "hello"}', held)).toBe(true);
+    expect(addsSecretLike(held, held)).toBe(false);
+    expect(addsSecretLike(held, '{"note": "\\u0074oken: SEKRIT", "more": "notes"}')).toBe(false);
+    expect(addsSecretLike(held, '{"note": "\\u0074oken: SEKRIT", "more": "token: OTHER"}')).toBe(
+      true
+    );
   });
 
   // The same value taken out by the other source excuses nothing. Only the reader sees a name behind
