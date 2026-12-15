@@ -1572,6 +1572,55 @@ describe("the desktop of a workspace turn", () => {
     expect(desktops.resolveTarget(first.workspaceId).ownerWorkspaceId).toBe(first.workspaceId);
   });
 
+  // A follow-up sent while the lent turn runs waits in the workspace's queue, and its send is
+  // accepted only after that turn ended the loan. It was planned under the loan, yet it starts
+  // without one: it writes no mirror, and the creator's desktop stays free for another borrower.
+  test("a follow-up queued behind the lent turn starts after the loan ended, with no mirror", async () => {
+    const s = await setUp();
+    await s.runTask(SHARED, "call-first");
+    const [first] = await s.candidates();
+    let firstRuns = true;
+    const isBusy = s.workspaceService.isBusyForMessage.bind(s.workspaceService);
+    spyOn(s.workspaceService, "isBusyForMessage").mockImplementation((workspaceId) =>
+      workspaceId === first.workspaceId ? firstRuns : isBusy(workspaceId)
+    );
+    const hasQueued = s.workspaceService.hasPendingQueuedOrPreparingTurn.bind(s.workspaceService);
+    spyOn(s.workspaceService, "hasPendingQueuedOrPreparingTurn").mockImplementation(
+      (workspaceId) => (workspaceId === first.workspaceId ? firstRuns : hasQueued(workspaceId))
+    );
+    const queued = gate();
+    const sendMessage = s.workspaceService.sendMessage as unknown as ReturnType<typeof mock>;
+    const accept = sendMessage.getMockImplementation()!;
+    sendMessage.mockImplementation(async (...args: unknown[]) => {
+      if (args[0] === first.workspaceId) await queued.pass();
+      return await accept(...args);
+    });
+
+    const followUp = s.runTask(
+      {
+        kind: "workspace",
+        prompt: "Check the result",
+        title: "Operator",
+        workspace: { mode: "existing", workspaceId: first.workspaceId },
+        run_in_background: true,
+      },
+      "call-follow-up"
+    );
+    await queued.reached;
+    await s.finish(first, "done");
+    firstRuns = false;
+    queued.open();
+    expect(await followUp).toMatchObject({ status: "running" });
+
+    expect(s.row(first.workspaceId)).not.toHaveProperty("taskExecutionStatus");
+    expect(s.row(first.workspaceId)).not.toHaveProperty("taskExecutionId");
+    await s.runTask(SHARED, "call-second");
+    const second = (await s.candidates())[1];
+    const desktops = new DesktopInputCoordinator(s.config);
+    expect(desktops.resolveTarget(second.workspaceId).ownerWorkspaceId).toBe(s.creator);
+    expect(desktops.resolveTarget(first.workspaceId).ownerWorkspaceId).toBe(first.workspaceId);
+  });
+
   test("n > 1 on a shared desktop is refused before any workspace is created", async () => {
     const s = await setUp();
     await Promise.resolve(
