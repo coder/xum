@@ -600,6 +600,23 @@ function mirrorsTurnExecution(row: WorkspaceConfigEntry | undefined): boolean {
   return row?.parentWorkspaceId != null || row?.taskDesktopOwnerWorkspaceId !== undefined;
 }
 
+/**
+ * Whether a row borrows a desktop for one delegated turn only: a created workspace on a shared
+ * desktop. A sub-agent's binding lasts, since each reawakening marks its row active again. Nothing
+ * marks a created row active for a turn the user starts there, so its loan ends with the turn it
+ * was lent for (endDesktopLoan), and later turns use the workspace's own desktop.
+ */
+function lendsDesktopForOneTurn(row: WorkspaceConfigEntry): boolean {
+  return row.parentWorkspaceId == null && row.taskDesktopOwnerWorkspaceId !== undefined;
+}
+
+/** The end of a created workspace's desktop loan: its binding goes with the mirror that held it. */
+function endDesktopLoan(row: WorkspaceConfigEntry): void {
+  delete row.taskDesktopOwnerWorkspaceId;
+  delete row.taskExecutionId;
+  delete row.taskExecutionStatus;
+}
+
 interface WorkspaceTurnGroupRow {
   workspaceId: string;
   index: number;
@@ -2843,7 +2860,11 @@ export class WorkspaceTurnManager {
             }
             if (held != null && this.isTerminalWorkspaceTurnStatus(held.status)) return held;
             const base = held ?? current;
-            if (mirrorsExecution) {
+            // Read again: a created row's loan may have ended since this turn was planned under it.
+            if (
+              mirrorsExecution &&
+              (targetIsAgentWorkspace || this.mirrorsTurnExecution(targetWorkspaceId))
+            ) {
               const claimed = await this.desktopInputCoordinator.withAdmission(
                 targetWorkspaceId,
                 () =>
@@ -7660,7 +7681,9 @@ export class WorkspaceTurnManager {
             });
             return;
           }
-          workspace.taskExecutionStatus = status;
+          // The settlement that ends a lent turn ends the loan in the same write.
+          if (lendsDesktopForOneTurn(workspace)) endDesktopLoan(workspace);
+          else workspace.taskExecutionStatus = status;
           settledMatchingMirror = true;
         }
       },

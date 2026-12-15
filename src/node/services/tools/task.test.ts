@@ -299,7 +299,7 @@ describe("task tool", () => {
       [
         { desktop: "shared", workspace: { mode: "existing", workspaceId: "ws" } },
         ["desktop"],
-        "An existing workspace keeps the desktop it was created with",
+        'desktop needs workspace.mode "new": a created workspace borrows a shared desktop only for the turn that creates it',
       ],
       [
         { n: 2, desktop: "shared" },

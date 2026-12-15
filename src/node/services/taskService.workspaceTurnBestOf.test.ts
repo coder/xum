@@ -1493,7 +1493,7 @@ describe("the desktop of a workspace turn", () => {
     expect(await s.candidates()).toHaveLength(1);
 
     await s.finish(first, "done");
-    expect(s.row(first.workspaceId)?.taskExecutionStatus).toBe("completed");
+    expect(s.row(first.workspaceId)?.taskDesktopOwnerWorkspaceId).toBeUndefined();
     await s.runTask(SHARED, "call-third");
     const records = await s.candidates();
     expect(records).toHaveLength(2);
