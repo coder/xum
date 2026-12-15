@@ -246,14 +246,21 @@ export class DesktopInputCoordinator {
     ownerWorkspaceId: string
   ): void {
     const visited = new Set([workspaceId]);
-    let parentId = desktopCreatorOf(requester);
+    let row = requester;
+    let parentId = desktopCreatorOf(row);
     let foundOwner = false;
     while (parentId !== undefined) {
       if (visited.has(parentId)) throw new Error(`Desktop ancestry cycle at ${parentId}`);
       visited.add(parentId);
       const parent = findWorkspaceEntry(config, parentId)?.workspace;
-      if (!parent) throw new Error(`Desktop ancestor workspace not found: ${parentId}`);
+      if (!parent) {
+        // A removed creator reads as top level: relinkCreatedWorkspaces keeps the link when no
+        // higher creator exists. A missing parent is corruption.
+        if (row.parentWorkspaceId == null) break;
+        throw new Error(`Desktop ancestor workspace not found: ${parentId}`);
+      }
       if (parentId === ownerWorkspaceId) foundOwner = true;
+      row = parent;
       parentId = desktopCreatorOf(parent);
     }
     if (!foundOwner) {
