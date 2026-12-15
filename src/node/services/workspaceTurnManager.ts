@@ -435,6 +435,11 @@ export interface WorkspaceTurnCreateArgs {
   /** "shared": the created workspace borrows its creator's desktop. workspace.mode "new" only. */
   desktop?: "shared" | "isolated";
   /**
+   * The creating call's hold on the turn's wake (holdWorkspaceTurnWakes): the handle joins it the
+   * moment it exists, before the turn can settle.
+   */
+  wakeHold?: WorkspaceTurnWakeHold;
+  /**
    * Internal-only: dispatch the prompt through this sender instead of
    * workspaceService.sendMessage. A bash-monitor wake that reactivates an inactive
    * sub-agent keeps the wake row's own metadata and acceptance callbacks while the
@@ -498,6 +503,12 @@ function workspaceTurnSendFields(
  */
 export interface WorkspaceTurnSnapshot extends WorkspaceTurnTaskHandleRecord {
   lateAfter?: string;
+}
+
+/** A call's hold on the wakes of the turns it prints itself (holdWorkspaceTurnWakes). */
+export interface WorkspaceTurnWakeHold extends Disposable {
+  /** Holds this handle's wake from now on; createWorkspaceTurn calls it as it mints the handle. */
+  add(handleId: string): void;
 }
 
 /** interruptWorkspaceTurn's answer. */
@@ -1076,6 +1087,8 @@ export class WorkspaceTurnManager {
   private readonly silentLateHandleIds = new Set<string>();
   private readonly workspaceLifecycleLocks = new MutexMap<string>();
   private readonly pendingWorkspaceTurnWaitersByHandleId = new Map<string, WorkspaceTurnWaiter[]>();
+  /** Handles whose wakes a call holds (holdWorkspaceTurnWakes), by how many holds name each. */
+  private readonly wakeHoldCountByHandleId = new Map<string, number>();
   private readonly activeWorkspaceTurnHandleByWorkspaceId = new LiveWorkspaceTurnRegistrations(
     (workspaceId) => this.taskHost.onWorkspaceTurnRegistered(workspaceId),
     (workspaceId) => this.taskHost.onWorkspaceTurnRegistrationReleased(workspaceId)
@@ -1903,7 +1916,7 @@ export class WorkspaceTurnManager {
       return Ok(undefined);
     };
 
-    const handleId = `${WORKSPACE_TURN_TASK_ID_PREFIX}${this.config.generateStableId()}`;
+    const handleId = this.mintWorkspaceTurnHandleId(args.wakeHold);
     const turnId = this.config.generateStableId();
     const createdAt = this.nextWorkspaceTurnCreatedAt();
     // New workspace turns use exec. Follow-ups in a persistent agent-task workspace preserve that
@@ -4643,10 +4656,57 @@ export class WorkspaceTurnManager {
     };
   }
 
-  /** Whether the handle's best-of group holds its result: another candidate still runs. */
-  async isHeldByWorkspaceTurnGroup(ownerWorkspaceId: string, handleId: string): Promise<boolean> {
+  /**
+   * A call that prints its turns' results itself (a bash-only call) holds their wakes from the
+   * moment each handle exists until it recorded them delivered. A turn that settles before the
+   * call waits on it queues a wake (notify_on_terminal, so a restart still wakes the owner), and no
+   * drain may send it while the call runs. The hold lives in memory, as the call does. Disposing it
+   * drains the owner once, so a wake the call did not record goes out then.
+   */
+  holdWorkspaceTurnWakes(ownerWorkspaceId: string): WorkspaceTurnWakeHold {
+    const held = new Set<string>();
+    return {
+      add: (handleId) => {
+        if (held.has(handleId)) return;
+        held.add(handleId);
+        this.wakeHoldCountByHandleId.set(
+          handleId,
+          (this.wakeHoldCountByHandleId.get(handleId) ?? 0) + 1
+        );
+      },
+      [Symbol.dispose]: () => {
+        for (const handleId of held) this.releaseWakeHold(handleId);
+        held.clear();
+        this.taskHost.scheduleTerminalAttentionDrain(ownerWorkspaceId);
+      },
+    };
+  }
+
+  private releaseWakeHold(handleId: string): void {
+    const count = (this.wakeHoldCountByHandleId.get(handleId) ?? 1) - 1;
+    if (count > 0) this.wakeHoldCountByHandleId.set(handleId, count);
+    else this.wakeHoldCountByHandleId.delete(handleId);
+  }
+
+  /**
+   * Whether a drain leaves this handle's wake pending: a call holds it (holdWorkspaceTurnWakes),
+   * or its best-of group does, while a member still runs or a call holds a member's wake.
+   */
+  async isWorkspaceTurnWakeHeld(ownerWorkspaceId: string, handleId: string): Promise<boolean> {
+    if (this.wakeHoldCountByHandleId.has(handleId)) return true;
     const group = await this.getWorkspaceTurnGroup(ownerWorkspaceId, handleId);
-    return group != null && isWorkspaceTurnGroupHeld(group);
+    return (
+      group != null &&
+      (isWorkspaceTurnGroupHeld(group) ||
+        group.members.some((member) => this.wakeHoldCountByHandleId.has(member.handleId)))
+    );
+  }
+
+  /** A fresh handle ID, joined at once to the creating call's wake hold, before it can settle. */
+  private mintWorkspaceTurnHandleId(wakeHold: WorkspaceTurnWakeHold | undefined): string {
+    const handleId = `${WORKSPACE_TURN_TASK_ID_PREFIX}${this.config.generateStableId()}`;
+    wakeHold?.add(handleId);
+    return handleId;
   }
 
   async archiveOwnedWorkspaceTurnWorkspace(

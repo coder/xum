@@ -3707,6 +3707,8 @@ interface TerminalWakeRevalidation extends TerminalDrainCandidates {
   readonly ownerBashOnly: boolean;
   /** The workspace-turn candidates' records, reread in one batch, by candidate index. */
   readonly candidateRecords: ReadonlyArray<WorkspaceTurnTaskHandleRecord | null>;
+  /** The owner's pending wakes, reread in the candidateRecords batch. */
+  readonly stillPendingNotificationIds: ReadonlySet<string>;
 }
 
 /**
@@ -3811,6 +3813,8 @@ function partitionWorkspaceTurnWakeCandidates(revalidation: TerminalWakeRevalida
   > = [];
   const suppressedNotificationIds: string[] = [];
   revalidation.workspaceTurnCandidates.forEach((candidate, index) => {
+    // Delivered or superseded since this drain's first read, by whoever named it: not this wake's.
+    if (!revalidation.stillPendingNotificationIds.has(candidate.notification.id)) return;
     const record = revalidation.candidateRecords[index];
     if (
       record != null &&
@@ -16573,11 +16577,11 @@ export class TaskService implements AgentTaskIntegration {
         }
       }
 
-      // A best-of candidate's wake waits for its group: the last candidate's settlement drains
-      // again and finds every candidate's wake here, so the group wakes its creator once.
+      // A held wake waits (isWorkspaceTurnWakeHeld): a bash-only call prints the turn itself, and
+      // a best-of candidate's wake waits for its group, so the group wakes its creator once.
       if (
         record != null &&
-        (await this.getWorkspaceTurnManager().isHeldByWorkspaceTurnGroup(
+        (await this.getWorkspaceTurnManager().isWorkspaceTurnWakeHeld(
           ownerWorkspaceId,
           record.handleId
         ))
@@ -16733,19 +16737,27 @@ export class TaskService implements AgentTaskIntegration {
     // require holding settlement locks across delivery, which the drain must
     // not do; worst case is one redundant wake (fail toward notify, never a
     // lost wake).
-    const candidateRecords = await Promise.all(
-      candidates.workspaceTurnCandidates.map((candidate) =>
-        this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
-          ownerWorkspaceId,
-          candidate.notification.sourceId
+    // The same batch rereads the pending wakes: one this drain read as pending may have been
+    // delivered since by whoever named it (a bash-only call that printed it, task_await). A call
+    // lets go of a wake (isWorkspaceTurnWakeHeld) only after it recorded it delivered, so a drain
+    // that found no hold finds it delivered here.
+    const [candidateRecords, stillPending] = await Promise.all([
+      Promise.all(
+        candidates.workspaceTurnCandidates.map((candidate) =>
+          this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
+            ownerWorkspaceId,
+            candidate.notification.sourceId
+          )
         )
-      )
-    );
+      ),
+      this.terminalAttentionStore.listPending(ownerWorkspaceId),
+    ]);
     return this.selectTerminalWorkflowWakeGroup({
       ...candidates,
       wakeRestrictions,
       ownerBashOnly,
       candidateRecords,
+      stillPendingNotificationIds: new Set(stillPending.map((notification) => notification.id)),
     });
   }
 

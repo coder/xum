@@ -37,6 +37,7 @@ import type {
   WorkspaceTurnCreateArgs,
   WorkspaceTurnGroupSlot,
   WorkspaceTurnWaitResult,
+  WorkspaceTurnWakeHold,
 } from "@/node/services/workspaceTurnManager";
 import { pageTaskReportForResult } from "@/common/utils/tools/pageToolText";
 import {
@@ -1030,7 +1031,11 @@ interface WorkspaceTurnGroupParams {
  * (WorkspaceTurnManager.getWorkspaceTurnGroup).
  */
 async function runWorkspaceTurnGroup(params: WorkspaceTurnGroupParams): Promise<unknown> {
-  const { created, failures } = await createWorkspaceTurnCandidates(params);
+  // A bash-only call prints the group itself, so it holds every candidate's wake from the moment
+  // each handle exists until it recorded them delivered (holdWorkspaceTurnWakes).
+  using wakeHold =
+    params.bridged != null ? params.manager.holdWorkspaceTurnWakes(params.workspaceId) : undefined;
+  const { created, failures } = await createWorkspaceTurnCandidates(params, wakeHold);
   if (params.bridged != null) {
     return await waitForBridgedWorkspaceTurnGroup({
       bridged: params.bridged,
@@ -1069,17 +1074,19 @@ function buildGroupedPendingResult(
 
 /** Creates every candidate at once; a failed one leaves the others running. */
 async function createWorkspaceTurnCandidates(
-  params: WorkspaceTurnGroupParams
+  params: WorkspaceTurnGroupParams,
+  wakeHold: WorkspaceTurnWakeHold | undefined
 ): Promise<{ created: CreatedWorkspaceTurn[]; failures: unknown[] }> {
   const settlements = await Promise.allSettled(
     params.launches.map((launch) =>
-      params.manager.createWorkspaceTurn(
-        params.createArgs(launch.prompt, {
+      params.manager.createWorkspaceTurn({
+        ...params.createArgs(launch.prompt, {
           groupId: params.groupId,
           index: launch.index,
           total: launch.total,
-        })
-      )
+        }),
+        wakeHold,
+      })
     )
   );
   const created: CreatedWorkspaceTurn[] = [];
@@ -1348,7 +1355,13 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
             abortSignal,
           });
         }
-        const created = await workspaceTurnManager.createWorkspaceTurn(workspaceTurnArgs(prompt));
+        // The call holds its turn's wake while it runs: no wake may announce a handle before this
+        // call returned it, and a bash-only call prints the result itself.
+        using wakeHold = workspaceTurnManager.holdWorkspaceTurnWakes(workspaceId);
+        const created = await workspaceTurnManager.createWorkspaceTurn({
+          ...workspaceTurnArgs(prompt),
+          wakeHold,
+        });
         if (!created.success) {
           throw new Error(created.error);
         }

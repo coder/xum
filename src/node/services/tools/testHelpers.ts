@@ -12,7 +12,10 @@ import { Config } from "@/node/config";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import type { XumToolScope } from "@/common/types/toolScope";
 import type { Runtime } from "@/node/runtime/Runtime";
-import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
+import type {
+  WorkspaceTurnManager,
+  WorkspaceTurnWakeHold,
+} from "@/node/services/workspaceTurnManager";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 
 /**
@@ -433,10 +436,15 @@ export function createIsolatedAgentSkillsRoots(root: string) {
  * Typed partial WorkspaceTurnManager for tool tests. Only the methods a test passes exist;
  * calling any other method throws, so an unexpected workspace-turn call fails loudly.
  */
+/** A wake hold that holds nothing, for doubles of WorkspaceTurnManager.holdWorkspaceTurnWakes. */
+export function noopWorkspaceTurnWakeHold(): WorkspaceTurnWakeHold {
+  return { add: () => undefined, [Symbol.dispose]: () => undefined };
+}
+
 export function createFakeWorkspaceTurnManager(
   methods: Partial<WorkspaceTurnManager> = {}
 ): WorkspaceTurnManager {
-  return methods as WorkspaceTurnManager;
+  return { holdWorkspaceTurnWakes: noopWorkspaceTurnWakeHold, ...methods } as WorkspaceTurnManager;
 }
 
 /**
