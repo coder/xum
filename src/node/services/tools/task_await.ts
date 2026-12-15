@@ -44,7 +44,11 @@ import {
   type AgentTaskStatusLookup,
   type AgentTaskTimestamps,
 } from "@/node/services/taskService";
-import type { WorkspaceTurnSnapshot } from "@/node/services/workspaceTurnManager";
+import type {
+  WorkspaceTurnGroup,
+  WorkspaceTurnManager,
+  WorkspaceTurnSnapshot,
+} from "@/node/services/workspaceTurnManager";
 
 const DEFAULT_TASK_AWAIT_TIMEOUT_MS = 600_000;
 const WORKFLOW_AWAIT_POLL_INTERVAL_MS = 250;
@@ -318,6 +322,89 @@ async function waitForDelayOrAbort(
   });
 }
 
+/** A candidate's own result is final once its turn settled; the group's waits for all of them. */
+function isSettledCandidateResult(result: { status: string } | undefined): boolean {
+  return (
+    result?.status === "completed" || result?.status === "interrupted" || result?.status === "error"
+  );
+}
+
+/**
+ * The best-of groups of workspace turns among the awaited IDs (WorkspaceTurnGroup). Awaiting one
+ * candidate awaits its whole group, and a group is one unit toward min_completed, done once every
+ * candidate settled. Until then each settled candidate's result is held, so the group's results
+ * reach the creator together, once.
+ */
+class AwaitedWorkspaceTurnGroups {
+  private constructor(
+    /** The awaited IDs; a group's members keep candidate order, at the first one asked for. */
+    readonly taskIds: readonly string[],
+    private readonly groupByTaskId: ReadonlyMap<string, WorkspaceTurnGroup>
+  ) {}
+
+  static async resolve(
+    manager: WorkspaceTurnManager,
+    ownerWorkspaceId: string,
+    requestedTaskIds: readonly string[]
+  ): Promise<AwaitedWorkspaceTurnGroups> {
+    const awaited = new Set<string>();
+    const groupByTaskId = new Map<string, WorkspaceTurnGroup>();
+    for (const taskId of requestedTaskIds) {
+      if (awaited.has(taskId)) continue;
+      const group = isWorkspaceTurnTaskId(taskId)
+        ? await manager.getWorkspaceTurnGroup?.(ownerWorkspaceId, taskId)
+        : null;
+      if (group == null) {
+        awaited.add(taskId);
+        continue;
+      }
+      for (const member of group.members) {
+        awaited.add(member.handleId);
+        groupByTaskId.set(member.handleId, group);
+      }
+    }
+    return new AwaitedWorkspaceTurnGroups([...awaited], groupByTaskId);
+  }
+
+  get unitCount(): number {
+    return new Set(this.taskIds.map((taskId) => this.unitOf(taskId))).size;
+  }
+
+  /** Units whose every member is done: a lone task completed, a group's candidates all settled. */
+  countCompletedUnits(results: ReadonlyMap<string, { status: string }>): number {
+    const open = new Set<string>();
+    for (const taskId of this.taskIds) {
+      const result = results.get(taskId);
+      const done = this.groupByTaskId.has(taskId)
+        ? isSettledCandidateResult(result)
+        : result?.status === "completed";
+      if (!done) open.add(this.unitOf(taskId));
+    }
+    return this.unitCount - open.size;
+  }
+
+  /** The result a settled candidate shows while another candidate of its group still runs. */
+  heldResult(taskId: string, results: ReadonlyMap<string, { status: string }>) {
+    const group = this.groupByTaskId.get(taskId);
+    if (group == null || !isSettledCandidateResult(results.get(taskId))) return null;
+    if (group.members.every((member) => isSettledCandidateResult(results.get(member.handleId)))) {
+      return null;
+    }
+    return {
+      status: "running" as const,
+      taskId,
+      handleKind: "workspace_turn" as const,
+      workspaceId: group.members.find((member) => member.handleId === taskId)?.workspaceId,
+      note: `Finished; held until every candidate of its best-of group settles (${group.members.length} candidates).`,
+    };
+  }
+
+  private unitOf(taskId: string): string {
+    const groupId = this.groupByTaskId.get(taskId)?.groupId;
+    return groupId != null ? `group:${groupId}` : taskId;
+  }
+}
+
 export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
   const clock = clockOf(config);
   return tool({
@@ -423,9 +510,12 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         suggestionWorkflowRunIdsPromise ??= listInScopeWorkflowRunIds().catch(() => []);
         return await suggestionWorkflowRunIdsPromise;
       };
-      const uniqueTaskIds = requestedIds
-        ? dedupeStrings(requestedIds)
-        : await listInScopeAwaitableTaskIds();
+      const awaitedGroups = await AwaitedWorkspaceTurnGroups.resolve(
+        workspaceTurnManager,
+        workspaceId,
+        requestedIds ? dedupeStrings(requestedIds) : await listInScopeAwaitableTaskIds()
+      );
+      const uniqueTaskIds = awaitedGroups.taskIds;
 
       const agentTaskIds = uniqueTaskIds.filter(
         (taskId) =>
@@ -986,13 +1076,15 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       };
 
       const requestedMinCompleted = typeof args.min_completed === "number" ? args.min_completed : 1;
-      // Clamp to [1, number of awaited tasks]; values above the count behave like "wait for all".
+      // Clamp to [1, number of awaited units]; values above the count behave like "wait for all".
+      // A best-of group of workspace turns is one unit (AwaitedWorkspaceTurnGroups).
       // timeout_secs=0 is an explicit non-blocking snapshot of every task, so never early-return
       // there — wait for all per-task results (which all resolve immediately) instead.
+      const unitCount = awaitedGroups.unitCount;
       const wantCount =
         timeoutMs === 0
-          ? Math.max(uniqueTaskIds.length, 1)
-          : Math.min(Math.max(requestedMinCompleted, 1), Math.max(uniqueTaskIds.length, 1));
+          ? Math.max(unitCount, 1)
+          : Math.min(Math.max(requestedMinCompleted, 1), Math.max(unitCount, 1));
 
       const taskControllers = new Map<string, AbortController>();
       for (const taskId of uniqueTaskIds) {
@@ -1028,9 +1120,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         // given promise.
         void promise.then((res) => {
           resultsByTaskId.set(taskId, res);
-          if (res.status === "completed") {
-            completedCount += 1;
-          }
+          completedCount = awaitedGroups.countCompletedUnits(resultsByTaskId);
         });
         return promise;
       });
@@ -1071,6 +1161,9 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       const results = uniqueTaskIds.map((taskId) => {
         const result = resultsByTaskId.get(taskId);
         assert(result != null, "every awaited task has a result once all promises settled");
+        // A candidate whose group still runs is held: its result goes out with the group's.
+        const held = awaitedGroups.heldResult(taskId, resultsByTaskId);
+        if (held != null) return held;
         return pageCompletedReport(withUserWaitNote(result), args.offset_chars);
       });
 

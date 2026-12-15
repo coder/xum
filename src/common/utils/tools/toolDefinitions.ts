@@ -336,61 +336,44 @@ const WorkspaceTaskTargetSchema = z
   })
   .strict();
 
+interface TaskToolAgentArgs {
+  kind?: "subagent" | "workspace" | null;
+  agentId?: string | null;
+  subagent_type?: string | null;
+  prompt: string;
+  n?: number | null;
+  desktop?: "shared" | "isolated" | null;
+  workspace?: {
+    mode?: "new" | "fork" | "existing" | null;
+    workspaceId?: string | null;
+    branchName?: string | null;
+  } | null;
+}
+
+type TaskToolArgsIssue = (message: string, path: string[]) => void;
+
 /** Shared validation across both task-arg schema variants (with/without `isolation`). */
-function refineTaskToolAgentArgs(
-  args: {
-    kind?: "subagent" | "workspace" | null;
-    agentId?: string | null;
-    subagent_type?: string | null;
-    prompt: string;
-    n?: number | null;
-    desktop?: "shared" | "isolated" | null;
-    workspace?: { mode?: "new" | "fork" | "existing" | null; workspaceId?: string | null } | null;
-  },
-  ctx: z.RefinementCtx
-): void {
+function refineTaskToolAgentArgs(args: TaskToolAgentArgs, ctx: z.RefinementCtx): void {
   const kind = args.kind ?? "subagent";
   const hasAgentId = typeof args.agentId === "string" && args.agentId.length > 0;
   const hasSubagentType = typeof args.subagent_type === "string" && args.subagent_type.length > 0;
+  const issue: TaskToolArgsIssue = (message, path) =>
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message, path });
+
+  // One rule for both kinds: a shared desktop has one active borrower at a time.
+  if (
+    (args.n ?? 1) > 1 &&
+    (args.desktop === "shared" ||
+      (args.desktop == null && (args.agentId ?? args.subagent_type) === "desktop"))
+  ) {
+    issue(
+      'Shared desktop tasks cannot use n > 1. Request desktop: "isolated" for parallel GUI work.',
+      ["n"]
+    );
+  }
 
   if (kind === "workspace") {
-    // Workspace tasks accept agentId (agent mode for the launched turn, e.g. "plan") but keep
-    // rejecting the deprecated sub-agent alias subagent_type.
-    if (args.desktop != null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Workspace tasks do not accept desktop targeting",
-        path: ["desktop"],
-      });
-    }
-    if (hasSubagentType) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Workspace tasks do not accept subagent_type",
-        path: ["subagent_type"],
-      });
-    }
-    if (args.n != null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Workspace tasks do not support n yet",
-        path: ["n"],
-      });
-    }
-    if ((args.workspace?.mode ?? "new") === "fork") {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'workspace.mode="fork" is not supported for workspace tasks yet',
-        path: ["workspace", "mode"],
-      });
-    }
-    if ((args.workspace?.mode ?? "new") === "existing" && args.workspace?.workspaceId == null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "workspace.workspaceId is required when workspace.mode is existing",
-        path: ["workspace", "workspaceId"],
-      });
-    }
+    refineWorkspaceTaskArgs(args, hasSubagentType, issue);
     return;
   }
 
@@ -403,19 +386,6 @@ function refineTaskToolAgentArgs(
     return;
   }
 
-  if (
-    (args.n ?? 1) > 1 &&
-    (args.desktop === "shared" ||
-      (args.desktop == null && (args.agentId ?? args.subagent_type) === "desktop"))
-  ) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message:
-        'Shared desktop tasks cannot use n > 1. Request desktop: "isolated" for parallel GUI work.',
-      path: ["n"],
-    });
-  }
-
   // GPT models often send both fields with identical values — allow that.
   // Only reject when they conflict, since the handler silently prefers agentId.
   if (hasAgentId && hasSubagentType && args.agentId !== args.subagent_type) {
@@ -425,6 +395,51 @@ function refineTaskToolAgentArgs(
       path: ["agentId"],
     });
     return;
+  }
+}
+
+/** kind: "workspace": the turn runs in a workspace that workspace.mode names or creates. */
+function refineWorkspaceTaskArgs(
+  args: TaskToolAgentArgs,
+  hasSubagentType: boolean,
+  issue: TaskToolArgsIssue
+): void {
+  // Workspace tasks accept agentId (agent mode for the launched turn, e.g. "plan") but keep
+  // rejecting the deprecated sub-agent alias subagent_type.
+  if (hasSubagentType) issue("Workspace tasks do not accept subagent_type", ["subagent_type"]);
+  const mode = args.workspace?.mode ?? "new";
+  if (mode === "fork") {
+    issue('workspace.mode="fork" is not supported for workspace tasks yet', ["workspace", "mode"]);
+  }
+  if (mode === "existing") refineExistingWorkspaceTaskArgs(args, issue);
+  if (mode === "new") refineNewWorkspaceTaskArgs(args, issue);
+}
+
+function refineExistingWorkspaceTaskArgs(args: TaskToolAgentArgs, issue: TaskToolArgsIssue): void {
+  // One existing workspace is one conversation: n turns there would queue behind each other,
+  // and each later candidate would read the earlier ones' answers.
+  if ((args.n ?? 1) > 1) {
+    issue("Best-of needs new workspaces: n candidates cannot share one existing workspace", ["n"]);
+  }
+  if (args.desktop != null) {
+    issue("An existing workspace keeps the desktop it was created with", ["desktop"]);
+  }
+  if (args.workspace?.workspaceId == null) {
+    issue("workspace.workspaceId is required when workspace.mode is existing", [
+      "workspace",
+      "workspaceId",
+    ]);
+  }
+}
+
+function refineNewWorkspaceTaskArgs(args: TaskToolAgentArgs, issue: TaskToolArgsIssue): void {
+  // A branch is checked out in one worktree: n candidates on one name would collide, and the
+  // rest would fail or land on renamed branches.
+  if ((args.n ?? 1) > 1 && args.workspace?.branchName != null) {
+    issue("Best-of candidates each need their own branch: omit workspace.branchName when n > 1", [
+      "workspace",
+      "branchName",
+    ]);
   }
 }
 

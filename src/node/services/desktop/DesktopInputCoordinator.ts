@@ -16,6 +16,11 @@ export interface DesktopTarget {
 
 export class UnsupportedDesktopRuntimeError extends Error {}
 
+/** Who made a workspace: a sub-agent names its parent, and a created workspace its creator. */
+function desktopCreatorOf(workspace: Workspace): string | undefined {
+  return workspace.parentWorkspaceId ?? workspace.creatorWorkspaceId;
+}
+
 /**
  * Archive/unarchive settle a bound child's stale active task status to `interrupted` (task_stop
  * semantics) inside the same config edit that flips its archived state: an archived row must not
@@ -24,7 +29,8 @@ export class UnsupportedDesktopRuntimeError extends Error {}
  * taskPrompt for the ordinary interrupted-task reawaken path. Returns whether the entry changed.
  */
 export function settleArchivedSharedDesktopTask(workspace: Workspace): boolean {
-  if (workspace.taskDesktopOwnerWorkspaceId === undefined || workspace.parentWorkspaceId == null) {
+  // A sub-agent or a created workspace: only a borrower is ever bound.
+  if (workspace.taskDesktopOwnerWorkspaceId === undefined) {
     return false;
   }
   const activeTask =
@@ -227,22 +233,32 @@ export class DesktopInputCoordinator {
       throw new Error(`Desktop owner ${ownerWorkspaceId} must not itself be bound`);
     }
     if (requester.taskDesktopOwnerWorkspaceId !== undefined) {
-      const visited = new Set([workspaceId]);
-      let parentId = requester.parentWorkspaceId;
-      let foundOwner = false;
-      while (parentId !== undefined) {
-        if (visited.has(parentId)) throw new Error(`Desktop ancestry cycle at ${parentId}`);
-        visited.add(parentId);
-        const parent = findWorkspaceEntry(config, parentId)?.workspace;
-        if (!parent) throw new Error(`Desktop ancestor workspace not found: ${parentId}`);
-        if (parentId === ownerWorkspaceId) foundOwner = true;
-        parentId = parent.parentWorkspaceId;
-      }
-      if (!foundOwner) {
-        throw new Error(`Desktop owner ${ownerWorkspaceId} is not an ancestor of ${workspaceId}`);
-      }
+      this.assertDesktopAncestor(config, workspaceId, requester, ownerWorkspaceId);
     }
     return { ownerWorkspaceId, ownerName: owner.name ?? ownerWorkspaceId };
+  }
+
+  /** A borrower's desktop owner is up its creator chain (desktopCreatorOf). */
+  private assertDesktopAncestor(
+    config: ProjectsConfig,
+    workspaceId: string,
+    requester: Workspace,
+    ownerWorkspaceId: string
+  ): void {
+    const visited = new Set([workspaceId]);
+    let parentId = desktopCreatorOf(requester);
+    let foundOwner = false;
+    while (parentId !== undefined) {
+      if (visited.has(parentId)) throw new Error(`Desktop ancestry cycle at ${parentId}`);
+      visited.add(parentId);
+      const parent = findWorkspaceEntry(config, parentId)?.workspace;
+      if (!parent) throw new Error(`Desktop ancestor workspace not found: ${parentId}`);
+      if (parentId === ownerWorkspaceId) foundOwner = true;
+      parentId = desktopCreatorOf(parent);
+    }
+    if (!foundOwner) {
+      throw new Error(`Desktop owner ${ownerWorkspaceId} is not an ancestor of ${workspaceId}`);
+    }
   }
 
   private requireWorkspace(config: ProjectsConfig, workspaceId: string): Workspace {

@@ -14422,7 +14422,12 @@ export class TaskService implements AgentTaskIntegration {
    */
   async stopAgentTaskForArchiveWhileTaskTreeLocked(workspaceId: string): Promise<void> {
     const workspace = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
-    if (workspace?.parentWorkspaceId == null) return;
+    if (workspace == null) return;
+    if (workspace.parentWorkspaceId == null) {
+      // A created workspace runs its creator's turns on handles, not on a task row.
+      await this.getWorkspaceTurnManager().interruptCreatorTurnsForArchive(workspaceId);
+      return;
+    }
     const isStreaming = (id: string) => this.aiService.isStreaming(id);
     if (!isActiveAgentTaskEntry(workspace, isStreaming) && !isStreaming(workspaceId)) return;
     // Its own jobs hold the report it wrote (holdForOwnProcesses). The archive ended them, so the
@@ -16568,6 +16573,17 @@ export class TaskService implements AgentTaskIntegration {
         }
       }
 
+      // A best-of candidate's wake waits for its group: the last candidate's settlement drains
+      // again and finds every candidate's wake here, so the group wakes its creator once.
+      if (
+        record != null &&
+        (await this.getWorkspaceTurnManager().isHeldByWorkspaceTurnGroup(
+          ownerWorkspaceId,
+          record.handleId
+        ))
+      ) {
+        continue;
+      }
       workspaceTurnCandidates.push({
         notification,
         publicAwaitId: isPersistentChildContinuation ? record.workspaceId : notification.sourceId,

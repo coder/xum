@@ -427,6 +427,14 @@ export interface WorkspaceTurnCreateArgs {
   agentTaskAi?: AgentTaskTurnAi;
   attentionPolicy?: BackgroundWorkAttentionPolicy;
   /**
+   * The best-of group this turn is a candidate of (task(kind: "workspace", n)). It goes on the
+   * created workspace's row, as on a sub-agent candidate's, never on the handle record: the
+   * previous release parses records strictly (WorkspaceTurnSnapshot). workspace.mode "new" only.
+   */
+  bestOf?: WorkspaceTurnGroupSlot;
+  /** "shared": the created workspace borrows its creator's desktop. workspace.mode "new" only. */
+  desktop?: "shared" | "isolated";
+  /**
    * Internal-only: dispatch the prompt through this sender instead of
    * workspaceService.sendMessage. A bash-monitor wake that reactivates an inactive
    * sub-agent keeps the wake row's own metadata and acceptance callbacks while the
@@ -490,6 +498,91 @@ function workspaceTurnSendFields(
  */
 export interface WorkspaceTurnSnapshot extends WorkspaceTurnTaskHandleRecord {
   lateAfter?: string;
+}
+
+/** A candidate's place in its best-of group: the row field `bestOf`. */
+export interface WorkspaceTurnGroupSlot {
+  groupId: string;
+  index: number;
+  total: number;
+}
+
+/**
+ * The candidate turns of one task(kind: "workspace", n) call. Its members are the creator's
+ * handle records that created a workspace whose row carries the group: the row's handle tag names
+ * the record, and the record names the row back, so a row that copied the tags joins nothing. A
+ * later mode="existing" turn on a candidate is another record and never a member. Keyed by the
+ * creator (the records' owner) and the group ID; sub-agent groups are keyed by their parent.
+ */
+export interface WorkspaceTurnGroup {
+  ownerWorkspaceId: string;
+  groupId: string;
+  total: number;
+  /** In candidate order. */
+  members: ReadonlyArray<{
+    handleId: string;
+    workspaceId: string;
+    index: number;
+    status: WorkspaceTurnTaskStatus;
+  }>;
+}
+
+/** Why the owner's project cannot run a workspace turn, or null when it can. */
+function refuseWorkspaceTurnProject(
+  cfg: ProjectsConfig,
+  parentMeta: Pick<WorkspaceMetadata, "projectPath" | "projects">,
+  ownerIsScratch: boolean
+): string | null {
+  if ((parentMeta.projects?.length ?? 0) > 1) {
+    // The host's create() only materializes one project checkout; fail loudly instead of
+    // silently dropping secondary repos from a multi-project caller's task context.
+    return "Task.createWorkspaceTurn: multi-project workspace turns are not supported yet";
+  }
+  const taskProjectConfig = cfg.projects.get(
+    ownerIsScratch ? SCRATCH_PROJECT_CONFIG_KEY : stripTrailingSlashes(parentMeta.projectPath)
+  );
+  if (!taskProjectConfig?.trusted) {
+    return "This project must be trusted before creating workspaces. Trust the project in Settings → Project trust, or create a workspace from the project page.";
+  }
+  return null;
+}
+
+/** The row fields a created workspace gets before its turn's record persists. */
+interface CreatedWorkspaceBinding {
+  bestOf?: WorkspaceTurnGroupSlot;
+  desktopOwnerWorkspaceId?: string;
+}
+
+/**
+ * Whether a target row mirrors its turn's status (taskExecutionStatus): a sub-agent's row, and a
+ * created workspace's on a borrowed desktop, whose active status is the desktop's ledger.
+ */
+function mirrorsTurnExecution(row: WorkspaceConfigEntry | undefined): boolean {
+  return row?.parentWorkspaceId != null || row?.taskDesktopOwnerWorkspaceId !== undefined;
+}
+
+interface WorkspaceTurnGroupRow {
+  workspaceId: string;
+  index: number;
+  handleId: string;
+}
+
+/** The rows that carry a best-of group and name a workspace-turn handle, in candidate order. */
+function listWorkspaceTurnGroupRows(cfg: ProjectsConfig, groupId: string): WorkspaceTurnGroupRow[] {
+  const rows = [...cfg.projects.values()].flatMap((project) =>
+    project.workspaces.flatMap((row) => {
+      const handleId: unknown = row.tags?.[WORKSPACE_TURN_TASK_TAGS.handle];
+      return row.id != null && row.bestOf?.groupId === groupId && isWorkspaceTurnTaskId(handleId)
+        ? [{ workspaceId: row.id, index: row.bestOf.index, handleId }]
+        : [];
+    })
+  );
+  return rows.sort((left, right) => left.index - right.index);
+}
+
+/** Whether a member still runs, so its group holds every member's result. */
+export function isWorkspaceTurnGroupHeld(group: WorkspaceTurnGroup): boolean {
+  return group.members.some((member) => isActiveWorkspaceTurnTaskStatus(member.status));
 }
 
 export interface WorkspaceTurnCreateResult {
@@ -1780,19 +1873,10 @@ export class WorkspaceTurnManager {
         "Task.createWorkspaceTurn: workspace.branchName/trunkBranch are not supported from a scratch workspace (scratch chats have no git branch)"
       );
     }
-    const taskProjectConfig = cfg.projects.get(
-      ownerIsScratch ? SCRATCH_PROJECT_CONFIG_KEY : stripTrailingSlashes(parentMeta.projectPath)
-    );
-    if ((parentMeta.projects?.length ?? 0) > 1) {
-      // The host's create() only materializes one project checkout; fail loudly instead of
-      // silently dropping secondary repos from a multi-project caller's task context.
-      return Err("Task.createWorkspaceTurn: multi-project workspace turns are not supported yet");
-    }
-    if (!taskProjectConfig?.trusted) {
-      return Err(
-        "This project must be trusted before creating workspaces. Trust the project in Settings → Project trust, or create a workspace from the project page."
-      );
-    }
+    const projectRefusal = refuseWorkspaceTurnProject(cfg, parentMeta, ownerIsScratch);
+    if (projectRefusal != null) return Err(projectRefusal);
+    const binding = this.planCreatedWorkspaceBinding(args, mode);
+    if (!binding.success) return Err(binding.error);
 
     // Closures in this function share one scope, and callbacks handed to sendMessage (onCanceled)
     // can outlive the turn. Capturing every owner's records pinned ~82 MB per copy in a long-lived
@@ -2211,7 +2295,14 @@ export class WorkspaceTurnManager {
         }
       }
       workspaceTurnAgentId = requestedAgentId ?? workspaceTurnAgentId;
+      // Before the record persists, so whoever finds the record also finds its group and its
+      // desktop. The admission below checks the borrower rule once the row is bound.
+      if (!(await this.bindCreatedWorkspace(targetWorkspaceId, binding.data))) {
+        return Err("Task.createWorkspaceTurn: the created workspace disappeared before its turn");
+      }
     }
+
+    const mirrorsExecution = targetIsAgentWorkspace || this.mirrorsTurnExecution(targetWorkspaceId);
 
     const agentTaskAi = args.agentTaskAi;
     if (agentTaskAi != null) {
@@ -2390,7 +2481,7 @@ export class WorkspaceTurnManager {
               accepted: false,
             });
           }
-          if (targetIsAgentWorkspace) {
+          if (mirrorsExecution) {
             await this.persistAgentTaskExecutionState(
               targetWorkspaceId,
               handleId,
@@ -2487,7 +2578,7 @@ export class WorkspaceTurnManager {
             }
             if (held != null && this.isTerminalWorkspaceTurnStatus(held.status)) return held;
             const base = held ?? current;
-            if (targetIsAgentWorkspace) {
+            if (mirrorsExecution) {
               const claimed = await this.desktopInputCoordinator.withAdmission(
                 targetWorkspaceId,
                 () =>
@@ -4179,7 +4270,7 @@ export class WorkspaceTurnManager {
       // Re-admission can fail if another child now controls this desktop. Do not revive the
       // handle, erase terminal attention, or register it live until its durable mirror reserves it.
       const taskEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
-      if (taskEntry?.workspace.parentWorkspaceId != null) {
+      if (mirrorsTurnExecution(taskEntry?.workspace)) {
         const claimed = await this.desktopInputCoordinator.withAdmission(record.workspaceId, () =>
           this.persistAgentTaskExecutionState(record.workspaceId, record.handleId, "running", true)
         );
@@ -4400,6 +4491,131 @@ export class WorkspaceTurnManager {
     } finally {
       releaseStopLatch?.();
     }
+  }
+
+  /**
+   * What a created workspace's row carries before its turn's record persists: its best-of slot,
+   * and the desktop it borrows when shared (its creator's own, or the one its creator borrows).
+   */
+  private planCreatedWorkspaceBinding(
+    args: WorkspaceTurnCreateArgs,
+    mode: "new" | "fork" | "existing"
+  ): Result<CreatedWorkspaceBinding, string> {
+    if (mode !== "new") {
+      return args.bestOf == null && args.desktop == null
+        ? Ok({})
+        : Err("Task.createWorkspaceTurn: bestOf and desktop need workspace.mode new");
+    }
+    if (args.desktop !== "shared") return Ok({ bestOf: args.bestOf });
+    try {
+      const desktop = this.desktopInputCoordinator.resolveTarget(args.ownerWorkspaceId);
+      return Ok({ bestOf: args.bestOf, desktopOwnerWorkspaceId: desktop.ownerWorkspaceId });
+    } catch (error) {
+      return Err(`Task.createWorkspaceTurn: ${getErrorMessage(error)}`);
+    }
+  }
+
+  /** Writes a CreatedWorkspaceBinding on the row; false when the row is gone. */
+  private async bindCreatedWorkspace(
+    workspaceId: string,
+    binding: CreatedWorkspaceBinding
+  ): Promise<boolean> {
+    const { bestOf, desktopOwnerWorkspaceId } = binding;
+    if (bestOf == null && desktopOwnerWorkspaceId == null) return true;
+    return await this.taskHost.editWorkspaceEntry(
+      workspaceId,
+      (workspace) => {
+        if (bestOf != null) workspace.bestOf = { ...bestOf };
+        if (desktopOwnerWorkspaceId != null) {
+          workspace.taskDesktopOwnerWorkspaceId = desktopOwnerWorkspaceId;
+        }
+      },
+      { allowMissing: true }
+    );
+  }
+
+  private mirrorsTurnExecution(workspaceId: string): boolean {
+    return mirrorsTurnExecution(
+      findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
+    );
+  }
+
+  /**
+   * An archive of a created workspace ends its creator's turns there as interrupted, as task_stop
+   * does, so whoever waits on them hears that once. A streaming turn would also end with its
+   * stream, but a turn between two streams has none to abort. The caller archives the workspace
+   * and holds its task-tree lock, as the lifecycle archive does around interruptWorkspaceTurn.
+   */
+  async interruptCreatorTurnsForArchive(workspaceId: string): Promise<void> {
+    const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    const creatorId = row?.creatorWorkspaceId;
+    if (row == null || row.parentWorkspaceId != null || creatorId == null) return;
+    const turns = await this.listWorkspaceTurnTasks(creatorId, {
+      statuses: ["queued", "starting", "running"],
+    });
+    for (const turn of turns.filter((record) => record.workspaceId === workspaceId)) {
+      const interrupted = await this.interruptWorkspaceTurn(creatorId, turn.handleId, {
+        suppressDisposableCleanup: true,
+      });
+      if (!interrupted.success) {
+        log.warn("Failed to interrupt a workspace turn of an archived workspace", {
+          workspaceId,
+          handleId: turn.handleId,
+          error: interrupted.error,
+        });
+      }
+    }
+  }
+
+  /**
+   * The best-of group of a workspace-turn handle (WorkspaceTurnGroup), or null when the handle
+   * is no candidate. Reads the config once and the members' records from the creator's store.
+   */
+  async getWorkspaceTurnGroup(
+    ownerWorkspaceId: string,
+    handleId: string
+  ): Promise<WorkspaceTurnGroup | null> {
+    const record = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
+    if (record == null) return null;
+    const cfg = this.config.loadConfigOrDefault();
+    const slot = findWorkspaceEntry(cfg, record.workspaceId)?.workspace.bestOf;
+    if (slot == null || slot.total < 2) return null;
+    const members = (
+      await Promise.all(
+        listWorkspaceTurnGroupRows(cfg, slot.groupId).map((row) =>
+          this.readWorkspaceTurnGroupMember(ownerWorkspaceId, row, record)
+        )
+      )
+    ).filter((member) => member != null);
+    // The asked record must be a member itself: a record whose row names another handle is none.
+    return members.some((member) => member.handleId === handleId)
+      ? { ownerWorkspaceId, groupId: slot.groupId, total: slot.total, members }
+      : null;
+  }
+
+  /** A group row's member: the creator's record that created the row and that the row names. */
+  private async readWorkspaceTurnGroupMember(
+    ownerWorkspaceId: string,
+    row: WorkspaceTurnGroupRow,
+    known: WorkspaceTurnSnapshot
+  ): Promise<WorkspaceTurnGroup["members"][number] | null> {
+    const record =
+      row.handleId === known.handleId
+        ? known
+        : await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, row.handleId);
+    if (record?.createdWorkspace !== true || record.workspaceId !== row.workspaceId) return null;
+    return {
+      handleId: record.handleId,
+      workspaceId: row.workspaceId,
+      index: row.index,
+      status: record.status,
+    };
+  }
+
+  /** Whether the handle's best-of group holds its result: another candidate still runs. */
+  async isHeldByWorkspaceTurnGroup(ownerWorkspaceId: string, handleId: string): Promise<boolean> {
+    const group = await this.getWorkspaceTurnGroup(ownerWorkspaceId, handleId);
+    return group != null && isWorkspaceTurnGroupHeld(group);
   }
 
   async archiveOwnedWorkspaceTurnWorkspace(
