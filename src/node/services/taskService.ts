@@ -20791,6 +20791,24 @@ export class TaskService implements AgentTaskIntegration {
     return true;
   }
 
+  async waitForStoredPatchGenerations(workspaceId: string): Promise<void> {
+    try {
+      const store = await readSubagentGitPatchArtifactsFile(
+        path.join(this.config.sessionsDir, workspaceId)
+      );
+      for (const artifact of Object.values(store.artifactsByChildTaskId)) {
+        if (artifact.status === "pending") {
+          await this.gitPatchArtifactService.waitForGeneration(artifact.childTaskId);
+        }
+      }
+    } catch (error: unknown) {
+      log.warn("Could not wait for the patches generating into a workspace's store", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
+  }
+
   noteWorkspaceRemoved(workspaceId: string): void {
     this.waiters.clearUnpersistedLaunchFailure(workspaceId);
     // #5334: the stop generations otherwise grow with every workspace ever stopped. Dropping

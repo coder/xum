@@ -8729,6 +8729,10 @@ export class WorkspaceService
         this.bashMonitorWakeReconciler.dispose(workspaceId)
       );
 
+      // A patch job can still write into this workspace's store (its own workspace turns'
+      // targets): let it settle, so the roll-up below carries the patch, not its pending marker.
+      await this.agentTaskIntegration?.waitForStoredPatchGenerations(workspaceId);
+
       // Remove session data
       try {
         if (parentWorkspaceId) {

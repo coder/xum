@@ -931,6 +931,11 @@ export interface AgentTaskIntegration {
   resetAutoResumeCount(workspaceId: string): void;
   /** The workspace left the config: drop the task's in-memory marks (#5028). */
   noteWorkspaceRemoved(workspaceId: string): void;
+  /**
+   * Resolves once every patch job of this process that writes into the workspace's patch store
+   * settled: its own workspace turns' targets keep their patches there. Never throws.
+   */
+  waitForStoredPatchGenerations(workspaceId: string): Promise<void>;
   backgroundForegroundWaitsForWorkspace(workspaceId: string): number;
   markInterruptedTaskRunning(workspaceId: string): Promise<boolean>;
   /**

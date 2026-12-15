@@ -116,6 +116,7 @@ export function makeAgentTaskIntegrationFake(
     getAgentTaskStatus: () => undefined,
     resetAutoResumeCount: () => undefined,
     noteWorkspaceRemoved: () => undefined,
+    waitForStoredPatchGenerations: () => Promise.resolve(),
     acknowledgeAgentReports: () => Promise.resolve(new Set<string>()),
     backgroundForegroundWaitsForWorkspace: () => 0,
     markInterruptedTaskRunning: () => Promise.resolve(false),
