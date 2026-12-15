@@ -789,6 +789,19 @@ describe("redactSecretLike", () => {
       expect(redactSecretLike(redacted)).toBe(redacted);
     });
 
+    // Below a key that ends its line, the reading of the note's string takes the next line's first
+    // word, a JSON key, and the key's value ends at the marker that the note's own reading wrote
+    // over the cookie's value, before its `]`. The marker goes over all of that marker, so no `]`
+    // is left behind it to grow with each redaction.
+    it("writes a marker whose head a reading takes once", () => {
+      const note = JSON.stringify(`API_KEY=\n"cookie": "sid=${SECRET}"`);
+      const redacted = redactSecretLike(note);
+
+      expect(redacted).not.toContain("]]");
+      expect(redactSecretLike(redacted)).toBe(redacted);
+      expect(runsShown(redacted, SECRET)).toEqual([]);
+    });
+
     // Main's reading takes a string's closing quote where a cookie value in a single-quoted argument
     // reads to the end of its line. Where main's reading keeps a note JSON, the readings of its
     // strings keep their quotes, and a second round that would take one is not taken: a memory

@@ -1729,16 +1729,30 @@ function redactOnce(text: string, known: TakenByText): { text: string; decodedTo
     left.map((span) => span.at),
     passes
   );
-  const spans = left.map((span, index) => ({ at: places[index], removed: span.removed }));
-  // A marker that one of them touches is its own: one marker goes over both.
-  for (const span of spans) {
-    if (redacted.startsWith(REDACTED, span.at + span.removed)) span.removed += REDACTED.length;
-    if (span.at >= REDACTED.length && redacted.startsWith(REDACTED, span.at - REDACTED.length)) {
-      span.at -= REDACTED.length;
-      span.removed += REDACTED.length;
-    }
-  }
+  const spans = left.map((span, index) =>
+    overMarkers(redacted, { at: places[index], removed: span.removed })
+  );
   return { text: writeMarkers(redacted, spans, []).text, decodedTook: true };
+}
+
+/**
+ * `span` of `text`, widened over each marker that it touches or cuts: one marker goes over both. A
+ * reading that takes a marker's head (`[redacted`, the value patterns stop before its `]`) so writes
+ * the marker again, not a marker before its `]`.
+ */
+function overMarkers(text: string, span: Span): Span {
+  const end = span.at + span.removed;
+  let from = span.at;
+  let to = end;
+  for (
+    let marker = text.indexOf(REDACTED, Math.max(0, span.at - REDACTED.length));
+    marker !== -1 && marker <= end;
+    marker = text.indexOf(REDACTED, marker + 1)
+  ) {
+    from = Math.min(from, marker);
+    to = Math.max(to, marker + REDACTED.length);
+  }
+  return { at: from, removed: to - from };
 }
 
 /**
