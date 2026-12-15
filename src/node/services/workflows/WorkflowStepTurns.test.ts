@@ -25,6 +25,7 @@ import {
   makeWorkspaceTurnCreateMock,
   saveLocalParentWorkspace,
 } from "@/node/services/taskService.testHarness";
+import { findWorkspaceEntry } from "@/node/services/taskUtils";
 import { WORKSPACE_TURN_HANDLE_TOMBSTONED_ERROR } from "@/node/services/workspaceTurnManager";
 import { createWorkspaceTurnManagerHarness } from "@/node/services/workspaceTurnManager.testHarness";
 import { createRuntime } from "@/node/runtime/runtimeFactory";
@@ -545,14 +546,18 @@ describe("workflow steps on a real turn manager", () => {
       stepsRunOnTurns: () => true,
       stopTargetDescendants: () => Promise.resolve(),
     });
-    const adapterFor = () =>
-      new WorkflowTaskServiceAdapter({
-        taskService: createTaskService(host),
+    const taskServices: Array<ReturnType<typeof createTaskService>> = [];
+    const adapterFor = () => {
+      const taskService = createTaskService(host);
+      taskServices.push(taskService);
+      return new WorkflowTaskServiceAdapter({
+        taskService,
         parentWorkspaceId: parentId,
         workflowRunId: RUN_ID,
         defaultAgentId: "exec",
       });
-    return { config, parentId, manager, taskHost, create, adapterFor };
+    };
+    return { config, parentId, projectPath, manager, taskHost, create, adapterFor, taskServices };
   }
 
   test("two runners that replace one turn make one replacement turn", async () => {
@@ -667,5 +672,33 @@ describe("workflow steps on a real turn manager", () => {
     } finally {
       await adapter.interruptRun();
     }
+  });
+
+  // A sub-agent of a scratch owner shares the owner's scratch folder, and one of a multi-project
+  // owner forks every project; a turn would get an empty scratch chat, or be refused.
+  test.each([
+    { label: "a scratch owner's", owner: { kind: "scratch" as const } },
+    {
+      label: "a multi-project owner's",
+      owner: {
+        projects: [
+          { projectPath: "/repo/a", projectName: "a" },
+          { projectPath: "/repo/b", projectName: "b" },
+        ],
+      },
+    },
+  ])("$label new step runs as a sub-agent with the flag on", async ({ owner }) => {
+    const { config, parentId, create, adapterFor, taskServices } = await setUp();
+    await config.editConfig((cfg) => {
+      const entry = findWorkspaceEntry(cfg, parentId);
+      if (entry == null) throw new Error("the owner must exist");
+      Object.assign(entry.workspace, owner);
+      return cfg;
+    });
+
+    const [step] = await adapterFor().createAgentTasks([{ id: "step", prompt: "Run" }]);
+    expect(step).toEqual({ taskId: "task_1", status: "running" });
+    expect(taskServices[0]?.createMany).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
   });
 });

@@ -46,10 +46,11 @@ export type WorkflowStepTurnManager = Pick<
 export interface WorkflowStepTurnHost {
   turns: WorkflowStepTurnManager;
   /**
-   * Whether a new attempt runs on a turn (experiment workflow-steps-on-workspace-turns). A resumed
-   * or replaced attempt follows its journaled task ID instead, so a flip never moves a started step.
+   * Whether a new attempt of a run of `ownerWorkspaceId` runs on a turn (experiment
+   * workflow-steps-on-workspace-turns). A resumed or replaced attempt follows its journaled task
+   * ID instead, so a flip never moves a started step.
    */
-  stepsRunOnTurns(): boolean;
+  stepsRunOnTurns(ownerWorkspaceId: string): boolean;
   /** The structured output the owner's report store keeps for a turn whose target owed one. */
   readTurnStructuredOutput(ownerWorkspaceId: string, handleId: string): Promise<unknown>;
   /** The workflow run whose step a turn's target runs (its row's workflowTask). */
@@ -72,7 +73,9 @@ export function createWorkflowStepTurnHost(deps: {
 }): WorkflowStepTurnHost {
   return {
     turns: deps.turns,
-    stepsRunOnTurns: deps.stepsRunOnTurns,
+    stepsRunOnTurns: (ownerWorkspaceId) =>
+      deps.stepsRunOnTurns() &&
+      ownerTakesStepTurns(findWorkspaceEntry(deps.config.loadConfigOrDefault(), ownerWorkspaceId)),
     stopTargetDescendants: deps.stopTargetDescendants,
     newHandleId: () => `${WORKSPACE_TURN_TASK_ID_PREFIX}${deps.config.generateStableId()}`,
     readTurnStructuredOutput: async (ownerWorkspaceId, handleId) => {
@@ -83,6 +86,17 @@ export function createWorkflowStepTurnHost(deps: {
       findWorkspaceEntry(deps.config.loadConfigOrDefault(), targetWorkspaceId)?.workspace
         .workflowTask?.runId,
   };
+}
+
+/**
+ * Whether an owner's steps can run on turns as on sub-agents. A scratch owner's sub-agent shares
+ * the owner's scratch folder, where its turn would get a new empty scratch chat, and a
+ * multi-project owner's sub-agent forks every project, where a turn is refused. Both stay on
+ * sub-agents until PR 7.
+ */
+function ownerTakesStepTurns(owner: ReturnType<typeof findWorkspaceEntry>): boolean {
+  if (owner == null) return false;
+  return owner.workspace.kind !== "scratch" && (owner.workspace.projects?.length ?? 0) <= 1;
 }
 
 /**
@@ -133,7 +147,7 @@ export class WorkflowStepTurns {
   ) {}
 
   newAttemptsRunOnTurns(): boolean {
-    return this.host.stepsRunOnTurns();
+    return this.host.stepsRunOnTurns(this.ownerWorkspaceId);
   }
 
   /**
