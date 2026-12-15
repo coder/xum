@@ -5760,29 +5760,15 @@ export class WorkspaceTurnManager {
   /**
    * Records a created target's HEAD as the base of its running patch (taskBaseCommitSha, as a
    * sub-agent's launch records it), before its first prompt can commit. Read through the runtime
-   * create() returned. A scratch chat has no checkout, and one on its owner's checkout no patch.
+   * create() returned. One on its owner's checkout has no patch, and a scratch chat no HEAD.
    */
   private async recordCreatedTargetBase(target: FrontendWorkspaceMetadata): Promise<void> {
+    if (this.workspaceTurnTargetSharesOwnerCheckout(target.id)) return;
     const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), target.id)?.workspace;
     const workspacePath =
       coerceNonEmptyString(target.namedWorkspacePath) ?? coerceNonEmptyString(row?.path);
-    if (
-      row == null ||
-      workspacePath == null ||
-      row.kind === "scratch" ||
-      this.workspaceTurnTargetSharesOwnerCheckout(target.id)
-    ) {
-      return;
-    }
-    let head: string | undefined;
-    try {
-      head = await tryReadGitHeadCommitSha(createRuntimeForWorkspace(target), workspacePath);
-    } catch (error: unknown) {
-      log.warn("createWorkspaceTurn: could not read the created target's HEAD", {
-        targetWorkspaceId: target.id,
-        error: getErrorMessage(error),
-      });
-    }
+    if (workspacePath == null) return;
+    const head = await tryReadGitHeadCommitSha(createRuntimeForWorkspace(target), workspacePath);
     if (head == null) return;
     await this.taskHost.editWorkspaceEntry(
       target.id,

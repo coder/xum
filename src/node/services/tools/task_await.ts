@@ -45,7 +45,10 @@ import {
   type AgentTaskStatusLookup,
   type AgentTaskTimestamps,
 } from "@/node/services/taskService";
-import type { WorkspaceTurnSnapshot } from "@/node/services/workspaceTurnManager";
+import type {
+  WorkspaceTurnManager,
+  WorkspaceTurnSnapshot,
+} from "@/node/services/workspaceTurnManager";
 
 const DEFAULT_TASK_AWAIT_TIMEOUT_MS = 600_000;
 const WORKFLOW_AWAIT_POLL_INTERVAL_MS = 250;
@@ -118,6 +121,30 @@ function completedWorkspaceTurnNoteFields(
     lateAfter,
     note: `${formatLateSubagentReportNote(lateAfter)} ${COMPLETED_REPORT_REFETCH_NOTE}`,
   };
+}
+
+/**
+ * What a completed workspace turn hands back besides its report. Its patch, as a sub-agent's, is
+ * in the caller's store, keyed by the turn's target workspace. A target on the caller's checkout
+ * has none: its commits are already there, and the note says so.
+ */
+async function workspaceTurnHandBack(
+  workspaceTurnManager: Pick<WorkspaceTurnManager, "workspaceTurnTargetSharesOwnerCheckout">,
+  workspaceSessionDir: string | undefined,
+  turn: { targetWorkspaceId: string; lateAfter: string | undefined }
+) {
+  const noteFields = completedWorkspaceTurnNoteFields(turn.lateAfter);
+  if (workspaceTurnManager.workspaceTurnTargetSharesOwnerCheckout(turn.targetWorkspaceId)) {
+    return { ...noteFields, note: `${noteFields.note} ${SHARED_CHECKOUT_TURN_NOTE}` };
+  }
+  const gitFormatPatch = await readCallerPatch(workspaceSessionDir, turn.targetWorkspaceId);
+  return { ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}), ...noteFields };
+}
+
+/** The patch the caller's store keeps under `key`, or null (none, or no session dir to read). */
+async function readCallerPatch(workspaceSessionDir: string | undefined, key: string) {
+  if (!workspaceSessionDir) return null;
+  return await readSubagentGitPatchArtifact(workspaceSessionDir, key);
 }
 
 function buildTaskAwaitSequencingError(taskId: string, suggestedTaskIds: string[]) {
@@ -450,10 +477,8 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       // Read patch artifacts lazily (after waiting) to avoid stale results. Patch generation
       // runs asynchronously (started in `finalizeAgentTaskReport` before waiters resolve), so
       // the artifact may still be "pending" at read time — task_apply_git_patch does a fresh read.
-      const readGitFormatPatchArtifact = async (childTaskId: string) => {
-        if (!config.workspaceSessionDir) return null;
-        return await readSubagentGitPatchArtifact(config.workspaceSessionDir, childTaskId);
-      };
+      const readGitFormatPatchArtifact = (childTaskId: string) =>
+        readCallerPatch(config.workspaceSessionDir, childTaskId);
 
       // Agent task records currently store creation/report timestamps, but not a separate
       // running-start timestamp, so this elapsed value intentionally includes queued time.
@@ -688,21 +713,17 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               updatedAt: record.updatedAt,
             });
           };
-          // A turn's patch, as a sub-agent's, is in the caller's store, keyed by the turn's target
-          // workspace. A target on the caller's checkout has none: its commits are already there.
           // A sub-agent continued through a turn keeps its own result shape.
-          const completedWorkspaceTurnHandBack = async (
+          const completedWorkspaceTurnHandBack = (
             targetWorkspaceId: string,
             lateAfter: string | undefined
-          ) => {
-            const noteFields = completedWorkspaceTurnNoteFields(lateAfter);
-            if (isAgentContinuation) return noteFields;
-            if (workspaceTurnManager.workspaceTurnTargetSharesOwnerCheckout(targetWorkspaceId)) {
-              return { ...noteFields, note: `${noteFields.note} ${SHARED_CHECKOUT_TURN_NOTE}` };
-            }
-            const gitFormatPatch = await readGitFormatPatchArtifact(targetWorkspaceId);
-            return { ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}), ...noteFields };
-          };
+          ) =>
+            isAgentContinuation
+              ? Promise.resolve(completedWorkspaceTurnNoteFields(lateAfter))
+              : workspaceTurnHandBack(workspaceTurnManager, config.workspaceSessionDir, {
+                  targetWorkspaceId,
+                  lateAfter,
+                });
           // task_await returns the terminal "completed" workspace-turn result from
           // several await paths (immediate snapshot, task-signal abort race, timeout
           // race, and generic wait rejection). Build the shared shape once so those
