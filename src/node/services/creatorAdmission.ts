@@ -24,21 +24,14 @@ export interface LegacyParentRow {
  * row that preparation resolved through session metadata, unless its id was persisted meanwhile.
  */
 export function assertParentAdmitsChild(
-  config: Parameters<typeof findWorkspaceEntry>[0],
+  config: AdmissionConfig,
   parentWorkspaceId: string,
   options: { requireRow: boolean; legacyRow?: LegacyParentRow; role?: "parent" | "creator" }
 ): void {
   const subject = `Task.create: ${options.role ?? "parent"} workspace ${parentWorkspaceId}`;
-  const legacyRow = options.legacyRow;
-  const parent =
-    findWorkspaceEntry(config, parentWorkspaceId)?.workspace ??
-    (legacyRow == null
-      ? undefined
-      : config.projects
-          .get(legacyRow.projectPath)
-          ?.workspaces.find((row) => !row.id && row.path === legacyRow.workspacePath));
+  const parent = findParentRow(config, parentWorkspaceId, options.legacyRow);
   if (parent == null) {
-    if (options.requireRow || legacyRow != null) {
+    if (options.requireRow || options.legacyRow != null) {
       throw new Error(`${subject} was removed`);
     }
     return;
@@ -59,16 +52,41 @@ export function assertParentAdmitsChild(
   if (isWorkspaceArchived(parent.archivedAt, parent.unarchivedAt)) {
     throw new Error(`${subject} is archived`);
   }
+  const marker = liveArchiveMarkerOnCreatorChain(config, parent);
+  if (marker != null) {
+    throw new Error(`${subject} is being archived (by Xum process ${marker.pid})`);
+  }
+}
+
+type AdmissionConfig = Parameters<typeof findWorkspaceEntry>[0];
+type AdmissionRow = NonNullable<ReturnType<typeof findWorkspaceEntry>>["workspace"];
+
+/** The parent's row by id, else the id-less row preparation resolved (#4914). */
+function findParentRow(
+  config: AdmissionConfig,
+  parentWorkspaceId: string,
+  legacyRow: LegacyParentRow | undefined
+): AdmissionRow | undefined {
+  const byId = findWorkspaceEntry(config, parentWorkspaceId)?.workspace;
+  if (byId != null || legacyRow == null) return byId;
+  return config.projects
+    .get(legacyRow.projectPath)
+    ?.workspaces.find((row) => !row.id && row.path === legacyRow.workspacePath);
+}
+
+/** The first pendingArchive marker of a live owner on the row or its creator chain. */
+function liveArchiveMarkerOnCreatorChain(
+  config: AdmissionConfig,
+  start: AdmissionRow
+): NonNullable<AdmissionRow["pendingArchive"]> | undefined {
   const visited = new Set<string>();
-  let row: typeof parent | undefined = parent;
-  while (row != null) {
+  for (let row: AdmissionRow | undefined = start; row != null; ) {
     const marker = row.pendingArchive;
-    if (marker != null && !judgeLifecycleMarkerOwner(marker).dead) {
-      throw new Error(`${subject} is being archived (by Xum process ${marker.pid})`);
-    }
-    const nextId: string | undefined = creatorClaimOf(row);
-    if (nextId == null || visited.has(nextId)) break;
+    if (marker != null && !judgeLifecycleMarkerOwner(marker).dead) return marker;
+    const nextId = creatorClaimOf(row);
+    if (nextId == null || visited.has(nextId)) return undefined;
     visited.add(nextId);
     row = findWorkspaceEntry(config, nextId)?.workspace;
   }
+  return undefined;
 }
