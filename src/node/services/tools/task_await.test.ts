@@ -81,6 +81,7 @@ type FakeWorkspaceTurnManagerApi = Pick<
   | "markWorkspaceTurnTerminalAttentionConsumed"
   | "waitForWorkspaceTurn"
   | "workspaceTurnTargetSharesOwnerCheckout"
+  | "workspaceTurnTargetHadOneTurn"
 >;
 
 /**
@@ -97,6 +98,7 @@ function createFakeTaskServices(
     markWorkspaceTurnTerminalAttentionConsumed,
     waitForWorkspaceTurn,
     workspaceTurnTargetSharesOwnerCheckout,
+    workspaceTurnTargetHadOneTurn,
     ...taskServiceOverrides
   } = overrides;
   const taskService: Partial<FakeTaskServiceApi> = {
@@ -118,6 +120,7 @@ function createFakeTaskServices(
       waitForWorkspaceTurn,
       workspaceTurnTargetSharesOwnerCheckout:
         workspaceTurnTargetSharesOwnerCheckout ?? (() => false),
+      workspaceTurnTargetHadOneTurn: workspaceTurnTargetHadOneTurn ?? (() => Promise.resolve(true)),
     }),
   };
 }
@@ -2594,8 +2597,7 @@ describe("task_await on a completed workspace turn", () => {
     childTaskId: targetWorkspaceId,
     parentWorkspaceId: ownerWorkspaceId,
     createdAtMs: 123,
-    // Written as the turn settled: its settlement starts the patch once the turn has ended.
-    updatedAtMs: Date.parse(completedTurn.updatedAt),
+    updatedAtMs: 456,
     status: "ready",
     projectArtifacts: [
       {
@@ -2616,26 +2618,23 @@ describe("task_await on a completed workspace turn", () => {
   } as const;
 
   /** The caller's patch store holds a patch under the turn's target workspace. */
-  async function writeTargetPatch(
-    workspaceSessionDir: string,
-    patch: Record<string, unknown> = targetPatch
-  ): Promise<void> {
+  async function writeTargetPatch(workspaceSessionDir: string): Promise<void> {
     await fs.promises.mkdir(workspaceSessionDir, { recursive: true });
     await fs.promises.writeFile(
       getSubagentGitPatchArtifactsFilePath(workspaceSessionDir),
-      JSON.stringify({ version: 2, artifactsByChildTaskId: { [targetWorkspaceId]: patch } })
+      JSON.stringify({ version: 2, artifactsByChildTaskId: { [targetWorkspaceId]: targetPatch } })
     );
   }
 
   /** Awaits the turn twice: a snapshot read (timeout 0) and a blocking wait that settles. */
   async function awaitCompletedTurn(
     tempDirPath: string,
-    options: { sharesOwnerCheckout: boolean; patch?: Record<string, unknown> }
+    options: { sharesOwnerCheckout: boolean; hadOneTurn?: boolean }
   ): Promise<Array<Record<string, unknown>>> {
     const baseConfig = createTestToolConfig(tempDirPath, { workspaceId: ownerWorkspaceId });
     const workspaceSessionDir = baseConfig.workspaceSessionDir;
     if (workspaceSessionDir == null) throw new Error("test tool config has a session dir");
-    await writeTargetPatch(workspaceSessionDir, options.patch);
+    await writeTargetPatch(workspaceSessionDir);
     const results: Array<Record<string, unknown>> = [];
     for (const snapshotStatus of ["completed", "running"] as const) {
       const taskServices = createFakeTaskServices({
@@ -2655,6 +2654,9 @@ describe("task_await on a completed workspace turn", () => {
         ),
         workspaceTurnTargetSharesOwnerCheckout: mock(
           (workspaceId: string) => options.sharesOwnerCheckout && workspaceId === targetWorkspaceId
+        ),
+        workspaceTurnTargetHadOneTurn: mock((workspaceId: string) =>
+          Promise.resolve(workspaceId === targetWorkspaceId && options.hadOneTurn !== false)
         ),
       });
       const tool = createTaskAwaitTool({ ...baseConfig, ...taskServices });
@@ -2689,25 +2691,20 @@ describe("task_await on a completed workspace turn", () => {
     }
   });
 
-  // The store keeps one patch per target, so it can be an earlier turn's: one written before this
-  // turn ended (this turn made none), or one the owner applied after it ended (an apply rewrites
-  // the entry, and the generation it marks may be an earlier turn's).
-  it("returns no patch an earlier turn of its target made", async () => {
-    const endedAtMs = Date.parse(completedTurn.updatedAt);
-    const earlier = { ...targetPatch, updatedAtMs: endedAtMs - 1_000 };
-    const appliedLater = {
-      ...targetPatch,
-      updatedAtMs: endedAtMs + 1_000,
-      projectArtifacts: [{ ...targetPatch.projectArtifacts[0], appliedAtMs: endedAtMs + 1_000 }],
-    };
-    for (const patch of [earlier, appliedLater]) {
-      using tempDir = new TestTempDir("test-task-await-turn-earlier-patch");
-      const results = await awaitCompletedTurn(tempDir.path, { sharesOwnerCheckout: false, patch });
+  // The store keeps one patch per target, made from every commit since its base: with more than
+  // one turn on the target it is no single turn's, so the result names the ID that applies it.
+  it("returns no patch for a target that had other turns and names the ID that applies its patch", async () => {
+    using tempDir = new TestTempDir("test-task-await-turn-several-turns");
+    const results = await awaitCompletedTurn(tempDir.path, {
+      sharesOwnerCheckout: false,
+      hadOneTurn: false,
+    });
 
-      expect(results.map((result) => [result.status, result.artifacts])).toEqual([
-        ["completed", undefined],
-        ["completed", undefined],
-      ]);
+    expect(results).toHaveLength(2);
+    for (const result of results) {
+      expect(result.status).toBe("completed");
+      expect(result.artifacts).toBeUndefined();
+      expect(result.note).toContain(`task_id "${targetWorkspaceId}"`);
     }
   });
 

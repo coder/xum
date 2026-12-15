@@ -377,6 +377,45 @@ export class GitPatchArtifactService {
   }
 
   /**
+   * Whether the agent a child's run had makes a patch. Only exec-like agents are expected to make
+   * commits that should be handed back to the parent. Custom agents can inherit from exec (base:
+   * exec) and make one too, but read-only agents (e.g. explore) do not.
+   */
+  private async agentMakesPatch(
+    run: {
+      cfg: ProjectsConfig;
+      parentWorkspaceId: string;
+      childWorkspaceId: string;
+      childEntry: NonNullable<ReturnType<typeof findWorkspaceEntry>>;
+    },
+    options: PatchGenerationOptions | undefined
+  ): Promise<boolean> {
+    const { cfg, parentWorkspaceId, childWorkspaceId, childEntry } = run;
+    const parentEntry = findWorkspaceEntry(cfg, parentWorkspaceId);
+    const discoveryContexts = [
+      createAgentDiscoveryContext(childEntry),
+      createAgentDiscoveryContext(parentEntry),
+    ].filter((context): context is WorkspaceRuntimeContext => context != null);
+    // #6426: from the caller's config (no extra read). Both checkouts are read, so an SSH+None
+    // directory on either side that the user has not trusted keeps project plugins off.
+    const projectPluginsTrusted = isChildWorkspaceAndParentDirTrustedIn(
+      cfg.projects,
+      childEntry,
+      parentEntry
+    );
+    for (const agentId of patchAgentIdCandidates(childEntry.workspace, options)) {
+      const editingCapability = await resolveAgentEditingCapability({
+        discoveryContexts,
+        agentId,
+        workspaceId: childWorkspaceId,
+        projectPluginsTrusted,
+      });
+      if (editingCapability != null) return editingCapability.editingCapable;
+    }
+    return false;
+  }
+
+  /**
    * If the child workspace is an exec-like agent, write a pending patch artifact
    * marker and kick off background `git format-patch` generation.
    *
@@ -448,45 +487,12 @@ export class GitPatchArtifactService {
     }
     if (childEntry.workspace.kind === "scratch") return;
 
-    // Only exec-like subagents are expected to make commits that should be handed back to the parent.
-    // NOTE: Custom agents can inherit from exec (base: exec). Those should also generate patches,
-    // but read-only subagents (e.g. explore) should not.
-    const childAgentIds = patchAgentIdCandidates(childEntry.workspace, options);
-    if (childAgentIds.length === 0) {
-      return;
-    }
-
-    const parentEntry = findWorkspaceEntry(cfg, parentWorkspaceId);
-    const discoveryContexts = [
-      createAgentDiscoveryContext(childEntry),
-      createAgentDiscoveryContext(parentEntry),
-    ].filter((context): context is WorkspaceRuntimeContext => context != null);
-    // #6426: from the config loaded above (no extra read). Both checkouts are read, so an SSH+None
-    // directory on either side that the user has not trusted keeps project plugins off.
-    const projectPluginsTrusted = isChildWorkspaceAndParentDirTrustedIn(
-      cfg.projects,
-      childEntry,
-      parentEntry
-    );
-
-    let shouldGeneratePatch = false;
-    for (const childAgentId of childAgentIds) {
-      const editingCapability = await resolveAgentEditingCapability({
-        discoveryContexts,
-        agentId: childAgentId,
-        workspaceId: childWorkspaceId,
-        projectPluginsTrusted,
-      });
-      if (editingCapability == null) {
-        continue;
-      }
-      shouldGeneratePatch = editingCapability.editingCapable;
-      break;
-    }
-
-    if (!shouldGeneratePatch) {
-      return;
-    }
+    // A pending entry was decided when its generation first started, by the agent that run had. A
+    // restart (or a continuation's refresh) resumes it without deciding again: a later turn on the
+    // target may have run a non-editing agent. Only a first start decides by the agent.
+    const resumesPending = existingArtifact?.status === "pending";
+    const run = { cfg, parentWorkspaceId, childWorkspaceId, childEntry };
+    if (!resumesPending && !(await this.agentMakesPatch(run, options))) return;
 
     if (options?.config != null) {
       // The caller's snapshot can predate a client removing or reactivating this task. Only a

@@ -61,6 +61,11 @@ const WORKSPACE_TURN_DEFAULT_ERROR = "Workspace turn failed";
 const SHARED_CHECKOUT_TURN_NOTE =
   "Commits made in this turn are already in your checkout; there is no patch to apply.";
 
+/** A turn whose target had other turns: the target's patch holds all of their commits. */
+function sharedTargetTurnNote(targetWorkspaceId: string): string {
+  return `Workspace ${targetWorkspaceId} has had other turns, so no patch is this turn's alone; task_apply_git_patch with task_id "${targetWorkspaceId}" applies that workspace's patch, if it has one.`;
+}
+
 // Status values for which task_await still treats an agent task as live and
 // should surface the live status (plus an `elapsed_ms` field) instead of
 // awaiting a report. Centralised here so the timeout=0 and "timed out" error
@@ -127,29 +132,33 @@ function completedWorkspaceTurnNoteFields(
 
 /**
  * What a completed workspace turn hands back besides its report. Its patch, as a sub-agent's, is
- * in the caller's store, keyed by the turn's target workspace. A target on the caller's checkout
- * has none: its commits are already there, and the note says so.
+ * in the caller's store, keyed by the turn's target workspace, so it is the turn's own only when
+ * the target had no other turn (workspaceTurnTargetHadOneTurn); else the note names the target,
+ * whose ID applies that patch. The entry can carry no turn ID: an older build would refuse it. A
+ * target on the caller's checkout has none: its commits are already there, and the note says so.
  */
 async function workspaceTurnHandBack(
-  workspaceTurnManager: Pick<WorkspaceTurnManager, "workspaceTurnTargetSharesOwnerCheckout">,
+  workspaceTurnManager: Pick<
+    WorkspaceTurnManager,
+    "workspaceTurnTargetSharesOwnerCheckout" | "workspaceTurnTargetHadOneTurn"
+  >,
   workspaceSessionDir: string | undefined,
-  turn: {
-    targetWorkspaceId: string;
-    ownerWorkspaceId: string;
-    lateAfter: string | undefined;
-    endedAt: string;
-  }
+  turn: { targetWorkspaceId: string; ownerWorkspaceId: string; lateAfter: string | undefined }
 ) {
   const noteFields = completedWorkspaceTurnNoteFields(turn.lateAfter);
+  const withNote = (note: string) => ({ ...noteFields, note: `${noteFields.note} ${note}` });
+  const { targetWorkspaceId, ownerWorkspaceId } = turn;
   if (
-    workspaceTurnManager.workspaceTurnTargetSharesOwnerCheckout(
-      turn.targetWorkspaceId,
-      turn.ownerWorkspaceId
-    )
+    workspaceTurnManager.workspaceTurnTargetSharesOwnerCheckout(targetWorkspaceId, ownerWorkspaceId)
   ) {
-    return { ...noteFields, note: `${noteFields.note} ${SHARED_CHECKOUT_TURN_NOTE}` };
+    return withNote(SHARED_CHECKOUT_TURN_NOTE);
   }
-  const gitFormatPatch = await readTurnPatch(workspaceSessionDir, turn.targetWorkspaceId, turn);
+  if (
+    !(await workspaceTurnManager.workspaceTurnTargetHadOneTurn(targetWorkspaceId, ownerWorkspaceId))
+  ) {
+    return withNote(sharedTargetTurnNote(targetWorkspaceId));
+  }
+  const gitFormatPatch = await readCallerPatch(workspaceSessionDir, targetWorkspaceId);
   return { ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}), ...noteFields };
 }
 
@@ -161,35 +170,13 @@ async function workspaceTurnHandBack(
 async function continuedAgentHandBack(
   workspaceSessionDir: string | undefined,
   childTaskId: string,
-  turn: { lateAfter: string | undefined; endedAt: string }
+  lateAfter: string | undefined
 ) {
-  const gitFormatPatch = await readTurnPatch(workspaceSessionDir, childTaskId, turn);
+  const gitFormatPatch = await readCallerPatch(workspaceSessionDir, childTaskId);
   return {
     ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}),
-    ...completedWorkspaceTurnNoteFields(turn.lateAfter),
+    ...completedWorkspaceTurnNoteFields(lateAfter),
   };
-}
-
-/**
- * The patch a completed turn made, from the caller's store under `key`: one written once the turn
- * ended (its settlement starts or refreshes it after setting the turn's end), and last written by
- * a generation, not by an apply. Else null: the store's patch is an earlier turn's (this one made
- * none, e.g. a plan turn, or a workflow step its run owns), or the owner already applied it. The
- * entry can carry no turn ID of its own: an older build would refuse the whole entry.
- */
-async function readTurnPatch(
-  workspaceSessionDir: string | undefined,
-  key: string,
-  turn: { endedAt: string }
-) {
-  const patch = await readCallerPatch(workspaceSessionDir, key);
-  const writtenAtMs = patch?.updatedAtMs ?? 0;
-  const appliedLast = patch?.projectArtifacts.some(
-    (project) => project.appliedAtMs === writtenAtMs
-  );
-  return patch != null && writtenAtMs >= Date.parse(turn.endedAt) && appliedLast !== true
-    ? patch
-    : null;
 }
 
 /** The patch the caller's store keeps under `key`, or null (none, or no session dir to read). */
@@ -957,18 +944,13 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
           const completedWorkspaceTurnHandBack = (turn: {
             workspaceId: string;
             lateAfter?: string;
-            updatedAt: string;
           }) =>
             isAgentContinuation
-              ? continuedAgentHandBack(config.workspaceSessionDir, taskId, {
-                  lateAfter: turn.lateAfter,
-                  endedAt: turn.updatedAt,
-                })
+              ? continuedAgentHandBack(config.workspaceSessionDir, taskId, turn.lateAfter)
               : workspaceTurnHandBack(workspaceTurnManager, config.workspaceSessionDir, {
                   targetWorkspaceId: turn.workspaceId,
                   ownerWorkspaceId: workspaceTurnOwnerId,
                   lateAfter: turn.lateAfter,
-                  endedAt: turn.updatedAt,
                 });
           // task_await returns the terminal "completed" workspace-turn result from
           // several await paths (immediate snapshot, task-signal abort race, timeout

@@ -4512,8 +4512,6 @@ interface PatchRecoveryCandidate {
   parentWorkspaceId: string;
   childWorkspaceId: string;
   archived: boolean;
-  /** The agent the task's last turn ran, when its store knows it (a workspace turn's record). */
-  agentId?: string;
   /** Resume only an artifact left pending, never start one. */
   onlyPending: boolean;
 }
@@ -7392,7 +7390,6 @@ export class TaskService implements AgentTaskIntegration {
         parentWorkspaceId: target.ownerWorkspaceId,
         childWorkspaceId: target.workspaceId,
         archived: target.archived,
-        agentId: target.agentId,
         onlyPending: true,
       })
     );
@@ -7441,7 +7438,7 @@ export class TaskService implements AgentTaskIntegration {
           task.parentWorkspaceId,
           task.childWorkspaceId,
           (wsId) => this.requestReportedTaskCleanupRecheck(wsId),
-          { config, agentId: task.agentId }
+          { config }
         );
       } catch (error: unknown) {
         log.error("Failed to resume subagent git patch generation on startup", {
@@ -20048,24 +20045,15 @@ export class TaskService implements AgentTaskIntegration {
   /**
    * Startup recovery leaves an archived workspace turn target's pending patch for unarchive, which
    * restores its checkout, as it does a reported sub-agent's (noteWorkspaceUnarchived). The patch
-   * is in its creator's store; the agent its latest completed turn ran decides it, as at startup.
+   * is in its creator's store, and unarchive resumes it as startup does: a pending patch was
+   * decided when its turn completed, so no later turn's agent decides it again.
    */
   private async resumePendingTurnPatch(workspaceId: string): Promise<void> {
     if (this.aiService.isStreaming(workspaceId)) return;
     const ownerWorkspaceId = await this.pendingTurnPatchOwner(workspaceId);
     if (ownerWorkspaceId == null) return;
-    const turn = (await this.getWorkspaceTurnManager().listCompletedTurnPatchTargets()).find(
-      (candidate) =>
-        candidate.workspaceId === workspaceId &&
-        candidate.ownerWorkspaceId === ownerWorkspaceId &&
-        !candidate.archived
-    );
-    if (turn == null) return;
-    await this.gitPatchArtifactService.maybeStartGeneration(
-      ownerWorkspaceId,
-      workspaceId,
-      (wsId) => this.requestReportedTaskCleanupRecheck(wsId),
-      { agentId: turn.agentId }
+    await this.gitPatchArtifactService.maybeStartGeneration(ownerWorkspaceId, workspaceId, (wsId) =>
+      this.requestReportedTaskCleanupRecheck(wsId)
     );
   }
 

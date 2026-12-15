@@ -3925,6 +3925,24 @@ export class WorkspaceTurnManager {
   }
 
   /**
+   * Whether a turn's target has had no turn but the owner's one turn that created it, so the
+   * target's patch in the owner's store (every commit since the base that turn recorded) is that
+   * turn's alone. It counts the owner's records: the owner rule admits a turn on a parentless
+   * target only when the owner's record of its creating turn exists, so another owner's turn never
+   * runs there, and no record is ever pruned while its owner lives. A target with a parent (a
+   * sub-agent a turn continued) has had its own runs.
+   */
+  async workspaceTurnTargetHadOneTurn(
+    workspaceId: string,
+    ownerWorkspaceId: string
+  ): Promise<boolean> {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    if (target?.parentWorkspaceId != null) return false;
+    const turns = await this.taskHandleStore.listWorkspaceTurns(ownerWorkspaceId);
+    return turns.filter((turn) => turn.workspaceId === workspaceId).length === 1;
+  }
+
+  /**
    * A completed turn on a target with no parent (one a workspace turn created) refreshes that
    * target's running patch in its owner's store, as a sub-agent's continuation refreshes its patch
    * in its parent's (markDirectParentDeliveryOwed). Called before the terminal record is written,
@@ -3949,20 +3967,20 @@ export class WorkspaceTurnManager {
 
   /**
    * Each target whose patch a completed workspace turn keeps in its owner's store, once per owner
-   * and target, with the agent its latest completed turn ran: startup recovery resumes a patch
-   * left pending. A sub-agent target's patch is its parent's (its own recovery), and one on its
-   * owner's checkout has none. A target that is gone stays, so its pending patch can fail.
+   * and target: startup recovery resumes a patch left pending. A sub-agent target's patch is its
+   * parent's (its own recovery), and one on its owner's checkout has none. A target that is gone
+   * stays, so its pending patch can fail.
    */
   async listCompletedTurnPatchTargets(): Promise<
-    Array<{ ownerWorkspaceId: string; workspaceId: string; archived: boolean; agentId?: string }>
+    Array<{ ownerWorkspaceId: string; workspaceId: string; archived: boolean }>
   > {
     const cfg = this.config.loadConfigOrDefault();
     const records = await this.taskHandleStore.listAllWorkspaceTurns({ statuses: ["completed"] });
-    const latest = new Map<
+    const targets = new Map<
       string,
-      { ownerWorkspaceId: string; workspaceId: string; archived: boolean; agentId?: string }
+      { ownerWorkspaceId: string; workspaceId: string; archived: boolean }
     >();
-    for (const record of records.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+    for (const record of records) {
       const target = findWorkspaceEntry(cfg, record.workspaceId)?.workspace;
       if (
         target?.parentWorkspaceId != null ||
@@ -3970,14 +3988,13 @@ export class WorkspaceTurnManager {
       ) {
         continue;
       }
-      latest.set(`${record.ownerWorkspaceId}/${record.workspaceId}`, {
+      targets.set(`${record.ownerWorkspaceId}/${record.workspaceId}`, {
         ownerWorkspaceId: record.ownerWorkspaceId,
         workspaceId: record.workspaceId,
         archived: target != null && isWorkspaceArchived(target.archivedAt, target.unarchivedAt),
-        agentId: record.finalMessageRef?.agentId,
       });
     }
-    return [...latest.values()];
+    return [...targets.values()];
   }
 
   /**
