@@ -4787,6 +4787,10 @@ export class WorkspaceTurnManager {
         ? Ok({})
         : Err("Task.createWorkspaceTurn: bestOf and desktop need workspace.mode new");
     }
+    // A disposable row goes with its settled turn, and with it the candidate's group membership.
+    if (args.bestOf != null && args.workspace?.disposable === true) {
+      return Err("Task.createWorkspaceTurn: a best-of candidate cannot be disposable");
+    }
     if (args.desktop !== "shared") return Ok({ bestOf: args.bestOf });
     try {
       const desktop = this.desktopInputCoordinator.resolveTarget(args.ownerWorkspaceId);
