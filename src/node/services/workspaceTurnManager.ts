@@ -53,7 +53,10 @@ import { resolveAgentInheritanceChain } from "@/node/services/agentDefinitions/r
 import { isAgentEffectivelyDisabled } from "@/node/services/agentDefinitions/agentEnablement";
 import { resolveAgentVisibility } from "@/node/services/agentDefinitions/agentVisibility";
 import { isWorkspaceProjectTrustedIn } from "@/node/utils/projectTrust";
-import { createRuntimeContextForWorkspace } from "@/node/runtime/runtimeHelpers";
+import {
+  createRuntimeContextForWorkspace,
+  createRuntimeForWorkspace,
+} from "@/node/runtime/runtimeHelpers";
 import {
   formatRuntimeUnreachableError,
   isRuntimeTransportError,
@@ -64,6 +67,7 @@ import {
   readWorkspaceBranch,
   tryReadGitBranchMatchesOrigin,
   tryReadGitCurrentBranch,
+  tryReadGitHeadCommitSha,
   tryReadGitPathsClean,
   findWorkspaceEntry,
   getTaskDepthFromConfig,
@@ -2391,6 +2395,7 @@ export class WorkspaceTurnManager {
       createdWorkspace = true;
       createdTargetBranch = createResult.data.createdBranch === true;
       if (args.workspace?.disposable !== true) this.creationConsentFinalizers.add(handleId);
+      await this.recordCreatedTargetBase(createResult.data.metadata);
       if (requestedAgentId != null && ownerContext != null) {
         // Post-create stage: re-validate against the TARGET checkout — project-local agent
         // definitions can diverge across branches/worktrees, so owner-path resolution is not
@@ -3217,6 +3222,8 @@ export class WorkspaceTurnManager {
       return;
     }
     try {
+      // generate() reads the target's row and checkout: removing it mid-generation fails the patch.
+      await this.taskHost.waitForPatchGeneration(record.workspaceId);
       const removeResult = await this.workspaceService.remove(record.workspaceId, true);
       if (!removeResult.success) {
         log.error("Workspace turn cleanup: failed to remove disposable workspace", {
@@ -3535,6 +3542,50 @@ export class WorkspaceTurnManager {
     }
   }
 
+  /**
+   * Whether a turn's target shares its owner's checkout (isolation "none"): its commits are
+   * already there, so it has no patch.
+   */
+  workspaceTurnTargetSharesOwnerCheckout(workspaceId: string): boolean {
+    return (
+      findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
+        .taskIsolation === "none"
+    );
+  }
+
+  /**
+   * A completed turn on a target with no parent (one a workspace turn created) refreshes that
+   * target's running patch in its owner's store, as a sub-agent's continuation refreshes its patch
+   * in its parent's (markDirectParentDeliveryOwed). Called before the terminal record is written,
+   * so a reader that sees the turn completed also sees the patch, pending or settled.
+   */
+  private async startOwnerPatchGeneration(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    if (record.status !== "completed") return;
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
+    if (
+      target == null ||
+      target.workspace.parentWorkspaceId != null ||
+      this.workspaceTurnTargetSharesOwnerCheckout(record.workspaceId)
+    ) {
+      return;
+    }
+    await this.taskHost.maybeStartPatchGenerationForReportedTask(record.workspaceId, {
+      refreshForContinuation: true,
+      ownerWorkspaceId: record.ownerWorkspaceId,
+    });
+  }
+
+  /**
+   * The key of the patch a task ID names in its owner's store: a workspace turn's patch is kept
+   * under its target workspace, so the handle ID a turn's result shows applies as given. Any
+   * other ID (and a handle this owner does not own) names itself.
+   */
+  async resolveWorkspaceTurnPatchKey(ownerWorkspaceId: string, taskId: string): Promise<string> {
+    if (!isWorkspaceTurnTaskId(taskId)) return taskId;
+    const record = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, taskId);
+    return record?.workspaceId ?? taskId;
+  }
+
   private assertWorkspaceTurnSettlementCause(cause: WorkspaceTurnSettlementCause): void {
     assert(
       cause != null &&
@@ -3739,6 +3790,7 @@ export class WorkspaceTurnManager {
           nextRecord.terminalAttentionNotifiedAt ??= getIsoNow();
         }
         await this.markDirectParentDeliveryOwed(nextRecord, current, resettleStaleTerminal);
+        await this.startOwnerPatchGeneration(nextRecord);
         await using _publishing = this.deferTurnOwnerLockRelease(nextRecord.handleId);
         await this.taskHandleStore.upsertWorkspaceTurn(nextRecord);
         await this.updateAgentTaskExecutionState(
@@ -4309,6 +4361,7 @@ export class WorkspaceTurnManager {
           refreshForContinuation: true,
         });
       }
+      await this.startOwnerPatchGeneration(recovered);
       log.debug("Workspace turn repaired from self-healed child history", {
         handleId: record.handleId,
         workspaceId: record.workspaceId,
@@ -5701,6 +5754,42 @@ export class WorkspaceTurnManager {
         // Binds the row to this handle and owner until the record below persists (#4983).
         delegatedCreation,
       }
+    );
+  }
+
+  /**
+   * Records a created target's HEAD as the base of its running patch (taskBaseCommitSha, as a
+   * sub-agent's launch records it), before its first prompt can commit. Read through the runtime
+   * create() returned. A scratch chat has no checkout, and one on its owner's checkout no patch.
+   */
+  private async recordCreatedTargetBase(target: FrontendWorkspaceMetadata): Promise<void> {
+    const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), target.id)?.workspace;
+    const workspacePath =
+      coerceNonEmptyString(target.namedWorkspacePath) ?? coerceNonEmptyString(row?.path);
+    if (
+      row == null ||
+      workspacePath == null ||
+      row.kind === "scratch" ||
+      this.workspaceTurnTargetSharesOwnerCheckout(target.id)
+    ) {
+      return;
+    }
+    let head: string | undefined;
+    try {
+      head = await tryReadGitHeadCommitSha(createRuntimeForWorkspace(target), workspacePath);
+    } catch (error: unknown) {
+      log.warn("createWorkspaceTurn: could not read the created target's HEAD", {
+        targetWorkspaceId: target.id,
+        error: getErrorMessage(error),
+      });
+    }
+    if (head == null) return;
+    await this.taskHost.editWorkspaceEntry(
+      target.id,
+      (workspace) => {
+        workspace.taskBaseCommitSha = head;
+      },
+      { allowMissing: true }
     );
   }
 

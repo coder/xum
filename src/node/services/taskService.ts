@@ -24322,7 +24322,7 @@ export class TaskService implements AgentTaskIntegration {
 
   async maybeStartPatchGenerationForReportedTask(
     workspaceId: string,
-    options?: { refreshForContinuation?: boolean }
+    options?: { refreshForContinuation?: boolean; ownerWorkspaceId?: string }
   ): Promise<void> {
     assert(
       workspaceId.length > 0,
@@ -24330,7 +24330,9 @@ export class TaskService implements AgentTaskIntegration {
     );
 
     const cfg = this.config.loadConfigOrDefault();
-    const parentWorkspaceId = findWorkspaceEntry(cfg, workspaceId)?.workspace.parentWorkspaceId;
+    const parentWorkspaceId =
+      findWorkspaceEntry(cfg, workspaceId)?.workspace.parentWorkspaceId ??
+      options?.ownerWorkspaceId;
     if (!parentWorkspaceId) {
       return;
     }
@@ -24349,6 +24351,13 @@ export class TaskService implements AgentTaskIntegration {
         error,
       });
     }
+  }
+
+  async waitForPatchGeneration(workspaceId: string): Promise<void> {
+    assert(workspaceId.length > 0, "waitForPatchGeneration: workspaceId must be non-empty");
+    await this.gitPatchArtifactService.withOperationLock(workspaceId, () =>
+      this.gitPatchArtifactService.waitForGeneration(workspaceId)
+    );
   }
 
   private requestReportedTaskCleanupRecheck(workspaceId: string): Promise<void> {

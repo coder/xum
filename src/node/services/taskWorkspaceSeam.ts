@@ -1124,8 +1124,17 @@ export interface WorkspaceTurnTaskHost {
   markTaskForegroundRelevant(taskId: string): void;
   maybeStartPatchGenerationForReportedTask(
     workspaceId: string,
-    options?: { refreshForContinuation?: boolean }
+    options?: {
+      refreshForContinuation?: boolean;
+      /**
+       * The store a workspace with no parent (a target a workspace turn created) keeps its patch
+       * in: its owner's. A sub-agent's patch stays in its parent's store.
+       */
+      ownerWorkspaceId?: string;
+    }
   ): Promise<void>;
+  /** Resolves once the workspace's patch generation in this process settled (none: at once). */
+  waitForPatchGeneration(workspaceId: string): Promise<void>;
   registerBackgroundableForegroundWaiter(
     workspaceId: string,
     waiter: BackgroundableForegroundWaiter

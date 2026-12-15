@@ -52,6 +52,9 @@ const WORKFLOW_AWAIT_POLL_INTERVAL_MS = 250;
 // Shared fallback used when a workspace-turn record errored without a specific message,
 // so every error-status await result path reports identical text.
 const WORKSPACE_TURN_DEFAULT_ERROR = "Workspace turn failed";
+// Root's wording: a target on the caller's checkout commits straight into it.
+const SHARED_CHECKOUT_TURN_NOTE =
+  "Commits made in this turn are already in your checkout; there is no patch to apply.";
 
 // Status values for which task_await still treats an agent task as live and
 // should surface the live status (plus an `elapsed_ms` field) instead of
@@ -685,11 +688,26 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               updatedAt: record.updatedAt,
             });
           };
+          // A turn's patch, as a sub-agent's, is in the caller's store, keyed by the turn's target
+          // workspace. A target on the caller's checkout has none: its commits are already there.
+          // A sub-agent continued through a turn keeps its own result shape.
+          const completedWorkspaceTurnHandBack = async (
+            targetWorkspaceId: string,
+            lateAfter: string | undefined
+          ) => {
+            const noteFields = completedWorkspaceTurnNoteFields(lateAfter);
+            if (isAgentContinuation) return noteFields;
+            if (workspaceTurnManager.workspaceTurnTargetSharesOwnerCheckout(targetWorkspaceId)) {
+              return { ...noteFields, note: `${noteFields.note} ${SHARED_CHECKOUT_TURN_NOTE}` };
+            }
+            const gitFormatPatch = await readGitFormatPatchArtifact(targetWorkspaceId);
+            return { ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}), ...noteFields };
+          };
           // task_await returns the terminal "completed" workspace-turn result from
           // several await paths (immediate snapshot, task-signal abort race, timeout
           // race, and generic wait rejection). Build the shared shape once so those
           // paths cannot drift on the reported fields or fallback copy.
-          const completedWorkspaceTurnResult = (record: WorkspaceTurnSnapshot) => ({
+          const completedWorkspaceTurnResult = async (record: WorkspaceTurnSnapshot) => ({
             status: "completed" as const,
             taskId,
             ...workspaceTurnIdentityFields(record.workspaceId),
@@ -698,7 +716,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             title: record.title,
             messageId: record.messageId,
             finalMessageRef: record.finalMessageRef,
-            ...completedWorkspaceTurnNoteFields(record.lateAfter),
+            ...(await completedWorkspaceTurnHandBack(record.workspaceId, record.lateAfter)),
           });
           // Interrupted handles persist a human-readable reason (e.g. "superseded by
           // new input in the target workspace") that lets the owner distinguish
@@ -715,7 +733,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
           if (timeoutMs === 0 || !isActiveWorkspaceTurnTaskStatus(snapshot.status)) {
             if (snapshot.status === "completed") {
               await markWorkspaceTurnTerminalAttentionConsumed(snapshot);
-              return completedWorkspaceTurnResult(snapshot);
+              return await completedWorkspaceTurnResult(snapshot);
             }
             if (snapshot.status === "interrupted") {
               await markWorkspaceTurnTerminalAttentionConsumed(snapshot);
@@ -758,7 +776,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               title: report.title,
               messageId: report.messageId,
               finalMessageRef: report.finalMessageRef,
-              ...completedWorkspaceTurnNoteFields(report.lateAfter),
+              ...(await completedWorkspaceTurnHandBack(report.workspaceId, report.lateAfter)),
             };
           } catch (error: unknown) {
             const message = getErrorMessage(error);
@@ -785,7 +803,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               if (latest == null) return { status: "not_found" as const, taskId };
               if (latest.status === "completed") {
                 await markWorkspaceTurnTerminalAttentionConsumed(latest);
-                return completedWorkspaceTurnResult(latest);
+                return await completedWorkspaceTurnResult(latest);
               }
               if (latest.status === "error") {
                 await markWorkspaceTurnTerminalAttentionConsumed(latest);
@@ -811,7 +829,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               if (latest == null) return { status: "not_found" as const, taskId };
               if (latest.status === "completed") {
                 await markWorkspaceTurnTerminalAttentionConsumed(latest);
-                return completedWorkspaceTurnResult(latest);
+                return await completedWorkspaceTurnResult(latest);
               }
               if (latest.status === "error") {
                 await markWorkspaceTurnTerminalAttentionConsumed(latest);
@@ -837,7 +855,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             const latest = await getWorkspaceTurnSnapshotForAwait().catch(() => null);
             if (latest?.status === "completed") {
               await markWorkspaceTurnTerminalAttentionConsumed(latest);
-              return completedWorkspaceTurnResult(latest);
+              return await completedWorkspaceTurnResult(latest);
             }
             if (latest?.status === "error") {
               await markWorkspaceTurnTerminalAttentionConsumed(latest);
