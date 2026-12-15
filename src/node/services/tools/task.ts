@@ -934,7 +934,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
       }
 
       if (kind === "workspace") {
-        const created = await workspaceTurnManager.createWorkspaceTurn({
+        const created = await workspaceTurnManager.createWorkspaceTurnWhenSlotFree({
           ownerWorkspaceId: workspaceId,
           prompt,
           title,
@@ -947,8 +947,9 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           serviceTier: aiOverrides.serviceTier,
           ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
           isolation,
-          // A turn over maxParallelAgentTasks waits for a slot, as a sub-agent does.
-          overParallelLimit: "queue",
+          // A turn over maxParallelAgentTasks waits for a slot before anything is created, as a
+          // sub-agent queues; interrupting this call ends the wait.
+          abortSignal,
           attentionPolicy,
           workspace: {
             mode: workspace?.mode ?? "new",
