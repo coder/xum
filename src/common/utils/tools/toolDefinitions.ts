@@ -261,7 +261,8 @@ const TaskIsolationSchema = z.enum(TASK_ISOLATION_VALUES);
 
 const TASK_ISOLATION_PARAM_DESCRIPTION =
   '"fork" (default): an isolated copy from committed state. "none": this checkout (sees uncommitted ' +
-  "changes, skips fork and init); only for read-only work or a child told not to edit shared files.";
+  "changes, skips fork and init); only for read-only work or a child told not to edit shared files. " +
+  "With n, every candidate works in it and sees the others' edits.";
 
 function getTaskRuntimeVisibilityGuidance(runtimeMode: RuntimeMode | undefined): string {
   const commitFirst = "commit changes the child must see before spawning it.";
@@ -303,7 +304,7 @@ export function buildTaskToolDescription(
       ...(options?.bashOnly === true
         ? []
         : [
-            "- run_in_background=false (preferred for one task) waits for the report (one per child with n); on timeout the task keeps running. true returns at once and wakes you when it settles; use it for parallel tasks.",
+            '- run_in_background=false (preferred for one task) waits for the report (one per child with n); on timeout the task keeps running. true returns at once (kind="workspace" over the parallel limit: once each turn has a slot) and wakes you when it settles; use it for parallel tasks.',
           ]),
     ].join("\n"),
     [
