@@ -469,6 +469,63 @@ describe("redactSecretLike", () => {
     });
   });
 
+  // A cookie value ends at an escaped line break of any depth. JSON.stringify never escapes `'`, so
+  // a `'` frame's run does not tell how deep it sits, and an escaped note's text can stand in
+  // another note escaped again without its quotes. Read on over a break escaped more often than its
+  // frame, the value took the next line's header name, and that header's value stayed readable.
+  // Main hid the verifier's notes on 15717b32 only where a value read on over U+2028 or U+2029.
+  describe("a cookie value over a line break escaped more often than its frame", () => {
+    const SECRET = "SYNTHETICxSECRETx0123456789";
+    it.each([
+      [
+        "\"\\\"Cookie: session=abc\u2028curl -H 'Cookie: a=b; \\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\\\\\\\\\n'' zqncsog9mMmZUhuNWAPPhFCevHbmowvJuQM\\\\\\\"}\\\"\"",
+        "zqncsog9mMmZUhuNWAPPhFCevHbmowvJuQM",
+      ],
+      [
+        "\"\\\"Cookie: a=b; \u2028curl -H 'Cookie: a=b; \\\\\\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\\\\\\\\\n'' zqmcpNYwr8eHVuN8HCrtzww8Xv\\\"\"",
+        "zqmcpNYwr8eHVuN8HCrtzww8Xv",
+      ],
+      [
+        "\"\\\"Cookie: session=abc\u2028const a = \\\\\\\"x\\\\\\\";\u2029curl -H 'Cookie: a=b; \\\\r\\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\\\\\\\\\n'' zqb58SxaPArTqaY3f2hj4xWYFmxZD4ShjWwf\\\"\"",
+        "zqb58SxaPArTqaY3f2hj4xWYFmxZD4ShjWwf",
+      ],
+      [
+        "\"\\\"- item one\\\\\\\\r\\\\\\\\nCookie: session=abc\u2028curl -H 'Cookie: a=b; \\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\\\\\\\\\n'' zqynRAbv5hnnPSSpreWXYbTjFvcAr9rF\\\"\"",
+        "zqynRAbv5hnnPSSpreWXYbTjFvcAr9rF",
+      ],
+      [
+        "curl -H 'Cookie: a=b; \u2028curl -H 'Cookie: a=b; \\\\ncurl -H 'Cookie:''auth_token='\\\\n'' zq6WH2QRDRQBw3UHxwkjUcnJNVm2",
+        "zq6WH2QRDRQBw3UHxwkjUcnJNVm2",
+      ],
+      [
+        "\"Cookie: session=abc\u2029curl -H 'Cookie: a=b; \\\\r\\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\n'' zqoAgpAgA9Gt7HNhaft9BpLdT8yWEu54Sn\\nall done\"",
+        "zqoAgpAgA9Gt7HNhaft9BpLdT8yWEu54Sn",
+      ],
+      [
+        "Cookie: a=b; \u2029curl -H 'Cookie: a=b; \\\\ncurl -H 'Cookie:''auth_token='\\\\n'' zqXfAVQ8jEhLPnqQrfv8dhgfpAU5 and more",
+        "zqXfAVQ8jEhLPnqQrfv8dhgfpAU5",
+      ],
+      [
+        '"curl -H \'Cookie: a=b; \u2029api_key:\\"\\\\r\\\\nCookie: a=b; \\\\\\\\ncurl -H \\"Cookie: sid=a\\"b\\",zqfYf2yJ9zfpCVMFxMhRzDwbDkUzsApZKtnLo4x"',
+        "zqfYf2yJ9zfpCVMFxMhRzDwbDkUzsApZKtnLo4x",
+      ],
+    ])("hides the secret in the verifier's note %#", (note, secret) => {
+      expect(runsShown(redactSecretLike(note), secret)).toEqual([]);
+    });
+
+    it.each(
+      [2, 4, 8].flatMap((run) => {
+        const lineBreak = `${"\\".repeat(run)}n`;
+        return [
+          [run, `'Cookie:${lineBreak}curl -H 'Cookie:''auth_token='\\n'' ${SECRET}`],
+          [run, `"Cookie: ${lineBreak}curl -H "Cookie: sid=a"b",${SECRET} https://example.com`],
+        ];
+      })
+    )("hides the secret behind a line break written with %i backslashes in %j", (_run, note) => {
+      expect(runsShown(redactSecretLike(note), SECRET)).toEqual([]);
+    });
+  });
+
   // An item of a cookie list ends at the end of its line. In a JSON-escaped note the item's quote is
   // an escaped one, and read on over the escaped line break the item took the next line's header
   // name, so that header's value stayed readable.
@@ -1899,14 +1956,16 @@ describe("redactSecretLike", () => {
       expect(addsSecretLike("", text)).toBe(true);
     });
 
-    // In a note escaped twice, the first header's `'` frame reads on through the escaped line break
-    // and ends at the close of the curl argument on the next line.
-    it("redacts the word glued behind a shell argument that a header's value reads on into", () => {
+    // The first header's `'` frame ends at the escaped line break in a note escaped twice as in one
+    // escaped once: JSON.stringify never escapes `'`, so the frame's run does not tell its depth.
+    // The curl cookie on the next line has a value of its own, with the word glued behind its close.
+    it("redacts a curl cookie below a single-quoted header alike escaped once and twice", () => {
       const note = `password=:'Cookie: a\ncurl -H 'Cookie: sid=prefix':SEKRIT https://example.com`;
-      const text = JSON.stringify(JSON.stringify(note));
+      const redacted = "password=[redacted] [redacted] https://example.com";
 
-      expect(redactSecretLike(text)).toBe(
-        JSON.stringify(JSON.stringify("password=[redacted] https://example.com"))
+      expect(redactSecretLike(JSON.stringify(note))).toBe(JSON.stringify(redacted));
+      expect(redactSecretLike(JSON.stringify(JSON.stringify(note)))).toBe(
+        JSON.stringify(JSON.stringify(redacted))
       );
     });
 
@@ -1992,10 +2051,9 @@ describe("redactSecretLike", () => {
     );
 
     // In a single-quoted argument that no `'` closes behind the key's value, the value reads on to
-    // the end of its line, and in a note escaped twice to the end of the text, as main's reader
-    // does: JSON.stringify never escapes `'`, so the argument's quote does not tell how deep the
-    // string around it is, and read at the quote's depth a line break escaped twice is an escaped
-    // backslash and an `n`. Below it, the same curl cookie as above: in the key pass's output the
+    // the end of its line, at every depth: JSON.stringify never escapes `'`, so the argument's quote
+    // does not tell how deep the string around it is, and a line break escaped twice ends the value
+    // as one escaped once does. Below it, the same curl cookie as above: in the key pass's output the
     // line above reads on over it once escaped, and its value goes anyway.
     it.each([
       [
@@ -2017,11 +2075,13 @@ describe("redactSecretLike", () => {
         `"\\"curl -H 'Cookie:[redacted]`,
       ],
     ])(
-      "redacts %j in a single-quoted argument as %j, and escaped twice as %j",
-      (raw, redacted, escapedTwice) => {
+      "redacts %j in a single-quoted argument as %j, and so escaped once and twice",
+      (raw, redacted) => {
         expect(redactSecretLike(raw)).toBe(redacted);
         expect(redactSecretLike(JSON.stringify(raw))).toBe(JSON.stringify(redacted));
-        expect(redactSecretLike(JSON.stringify(JSON.stringify(raw)))).toBe(escapedTwice);
+        expect(redactSecretLike(JSON.stringify(JSON.stringify(raw)))).toBe(
+          JSON.stringify(JSON.stringify(redacted))
+        );
       }
     );
 

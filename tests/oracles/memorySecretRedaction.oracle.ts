@@ -3143,8 +3143,11 @@ const CANARY = "\u00a7";
 // so a value that a line's end stops stops there too (#8684: a cookie header that ended the line
 // above read its value on over U+2028 into the credential's line). So does a line feed as
 // JSON.stringify writes it (`\n`) in an escaped string: an escaped cookie list item read on over
-// it and took the credential's header name.
-const CAP_LINE_BREAKS = ["\n", "\u2028", "\u2029", "\\n"];
+// it and took the credential's header name. And as it writes it twice and three times (`\\n`,
+// `\\\\n`), as an escaped note's text reads in another note escaped again: a quote's run does not
+// tell how deep the text sits (JSON.stringify never escapes `'`), and a value read on over such a
+// break took the credential's header name.
+const CAP_LINE_BREAKS = ["\n", "\u2028", "\u2029", "\\n", "\\\\n", "\\\\\\\\n"];
 
 interface CapHistory {
   head: number[];
@@ -3218,7 +3221,8 @@ function resolveCap(history: CapHistory): CapPlan {
 // took the name of the credential's header. And a quoted cookie header's value read on behind a
 // key's value across the break (`Authorization: Bearer` takes the next line's first word) and ended
 // inside the credential's curl argument, at the quote behind `a"b`, which left the word that the
-// shell glues behind it readable.
+// shell glues behind it readable. And a cookie header in quotes over a line break escaped more often
+// than its quote (see CAP_LINE_BREAKS), whose value took the credential's header name.
 interface ValueOverALine {
   name: string;
   head: readonly string[];
@@ -3302,6 +3306,30 @@ const VALUES_OVER_A_LINE: readonly ValueOverALine[] = [
     name: "a quoted cookie header's value behind a key's auth scheme over a curl cookie with a quote in its value that the cap cuts",
     head: ['"', "Cookie: ", "x", '"', "Authorization: Bearer "],
     lineBreak: "\n",
+    shape: "curl cookie with a quote in its value and a word glued behind its quote",
+  },
+  {
+    name: "a single-quoted cookie header over a line break escaped twice and a curl cookie whose argument opens before its name that the cap cuts",
+    head: ["'", "Cookie: "],
+    lineBreak: "\\\\n",
+    shape: NAME_AT_ARGUMENT_QUOTE,
+  },
+  {
+    name: "a quoted cookie header over a line break escaped twice and a curl cookie with a quote in its value that the cap cuts",
+    head: ['"', "Cookie: "],
+    lineBreak: "\\\\n",
+    shape: "curl cookie with a quote in its value and a word glued behind its quote",
+  },
+  {
+    name: "a single-quoted cookie header over a line break escaped three times and a curl cookie whose argument opens before its name that the cap cuts",
+    head: ["'", "Cookie: "],
+    lineBreak: "\\\\\\\\n",
+    shape: NAME_AT_ARGUMENT_QUOTE,
+  },
+  {
+    name: "a quoted cookie header over a line break escaped three times and a curl cookie with a quote in its value that the cap cuts",
+    head: ['"', "Cookie: "],
+    lineBreak: "\\\\\\\\n",
     shape: "curl cookie with a quote in its value and a word glued behind its quote",
   },
 ];
