@@ -1284,6 +1284,42 @@ describe("a created candidate row, as TaskService reads it", () => {
   });
 });
 
+// Candidates stay independent of the creator that picks among them: #8700 isolates every row with
+// bestOf from peer messaging (buildMessagingIsolation), and a created candidate is a root row with
+// no parentWorkspaceId. A workspace the same creator made without best-of stands beside them, so
+// each refusal shows one side's isolation: the candidate's as sender, then as target.
+describe("a created candidate's messaging", () => {
+  test("is refused as a peer sender and target, while its creator may still guide it", async () => {
+    const s = await setUp();
+    await s.config.editConfig((cfg) => {
+      cfg.projects.get(s.projectPath)?.workspaces.push(
+        projectWorkspace(s.projectPath, "made", "made", {
+          runtimeConfig: { type: "local" },
+          creatorWorkspaceId: s.creator,
+        })
+      );
+      return cfg;
+    });
+    await s.runTask({ ...BEST_OF_3, run_in_background: true });
+    const [first, second] = (await s.candidates()).map((record) => record.workspaceId);
+
+    for (const [sender, target] of [
+      [first, "made"],
+      ["made", first],
+      [first, second],
+      [first, s.creator],
+    ]) {
+      expect(await s.taskService.sendAgentTreeMessage(sender, target, "Hello")).toMatchObject(
+        Err({ code: "refused" })
+      );
+    }
+    expect(s.taskService.listTaskTreeAgents(first).callerPeerMessagingRestricted).toBe(true);
+    expect(await s.taskService.sendAgentTreeMessage(s.creator, first, "Guidance")).toMatchObject(
+      Ok({ relation: "target_descendant" })
+    );
+  });
+});
+
 // desktop on a workspace turn: "shared" borrows the creator's desktop under the one-active-borrower
 // rule, with the borrower link on the creator instead of a parent; "isolated" is the workspace's own.
 describe("the desktop of a workspace turn", () => {
