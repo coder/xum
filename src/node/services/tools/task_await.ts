@@ -5,6 +5,7 @@ import { tool } from "ai";
 
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import { readSubagentGitPatchArtifact } from "@/node/services/subagentGitPatchArtifacts";
+import { readSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
 import { WorkflowRunRecordSchema } from "@/common/orpc/schemas";
 import {
   COMPLETED_REPORT_REFETCH_NOTE,
@@ -131,14 +132,38 @@ function completedWorkspaceTurnNoteFields(
 async function workspaceTurnHandBack(
   workspaceTurnManager: Pick<WorkspaceTurnManager, "workspaceTurnTargetSharesOwnerCheckout">,
   workspaceSessionDir: string | undefined,
-  turn: { targetWorkspaceId: string; lateAfter: string | undefined }
+  turn: { handleId: string; targetWorkspaceId: string; lateAfter: string | undefined }
 ) {
   const noteFields = completedWorkspaceTurnNoteFields(turn.lateAfter);
+  const outputFields = await readTurnStructuredOutputFields(workspaceSessionDir, turn.handleId);
   if (workspaceTurnManager.workspaceTurnTargetSharesOwnerCheckout(turn.targetWorkspaceId)) {
-    return { ...noteFields, note: `${noteFields.note} ${SHARED_CHECKOUT_TURN_NOTE}` };
+    return {
+      ...outputFields,
+      ...noteFields,
+      note: `${noteFields.note} ${SHARED_CHECKOUT_TURN_NOTE}`,
+    };
   }
   const gitFormatPatch = await readCallerPatch(workspaceSessionDir, turn.targetWorkspaceId);
-  return { ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}), ...noteFields };
+  return {
+    ...outputFields,
+    ...(gitFormatPatch ? { artifacts: { gitFormatPatch } } : {}),
+    ...noteFields,
+  };
+}
+
+/**
+ * A turn's structured output, which the caller's report store keeps under the handle ID when the
+ * turn's target owed one. Paging caps it (withCappedStructuredOutput), as a sub-agent's.
+ */
+async function readTurnStructuredOutputFields(
+  workspaceSessionDir: string | undefined,
+  handleId: string
+): Promise<{ structuredOutput?: unknown }> {
+  if (!workspaceSessionDir) return {};
+  const report = await readSubagentReportArtifact(workspaceSessionDir, handleId);
+  return report?.structuredOutput !== undefined
+    ? { structuredOutput: report.structuredOutput }
+    : {};
 }
 
 /** The patch the caller's store keeps under `key`, or null (none, or no session dir to read). */
@@ -721,6 +746,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             isAgentContinuation
               ? Promise.resolve(completedWorkspaceTurnNoteFields(lateAfter))
               : workspaceTurnHandBack(workspaceTurnManager, config.workspaceSessionDir, {
+                  handleId: workspaceTurnTaskId,
                   targetWorkspaceId,
                   lateAfter,
                 });

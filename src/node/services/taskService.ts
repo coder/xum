@@ -26,6 +26,7 @@ import {
   type Workspace as WorkspaceConfigEntry,
 } from "@/node/config";
 import type { AIService } from "@/node/services/aiService";
+import { STRUCTURED_WORKFLOW_REPORT_PLACEHOLDER_MARKDOWN } from "@/common/constants/workflowReports";
 import {
   buildWorkspaceAgentContext,
   workspaceTurnTerminalAttentionSuppressed,
@@ -24351,6 +24352,85 @@ export class TaskService implements AgentTaskIntegration {
         error,
       });
     }
+  }
+
+  /**
+   * A completed workspace turn's structured output, for a target that owes one (a workflow step on
+   * a handle): the latest successful agent_report of the turn, checked against the target's schema
+   * in the schema-check worker. A conforming one goes into the owner's report store under the
+   * handle ID, with no attempt ID, so no attempt reader settles an attempt from it. A missing or
+   * failing one stores nothing, and the workflow runner's own check refuses the step's result.
+   */
+  async recordWorkspaceTurnStructuredOutput(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    try {
+      const cfg = this.config.loadConfigOrDefault();
+      const target = findWorkspaceEntry(cfg, record.workspaceId);
+      if (target == null) return;
+      const schema = resolveTaskOutputSchema(target.workspace);
+      if (schema === undefined) return;
+      const report = await this.findWorkspaceTurnAgentReport(record, schema);
+      if (report?.structuredOutput === undefined) return;
+      const { reportArgs, validationMessage } = await checkReportStructuredOutput(
+        target.workspace,
+        report,
+        false,
+        jsonSchemaChecker()
+      );
+      if (validationMessage != null) {
+        log.warn("Workspace turn structured output failed its schema", {
+          handleId: record.handleId,
+          workspaceId: record.workspaceId,
+          message: validationMessage,
+        });
+        return;
+      }
+      const owner = record.ownerWorkspaceId;
+      await upsertSubagentReportArtifact({
+        locks: this.historyService.locks,
+        workspaceId: owner,
+        workspaceSessionDir: path.join(this.config.sessionsDir, owner),
+        childTaskId: record.handleId,
+        parentWorkspaceId: owner,
+        ancestorWorkspaceIds: [
+          owner,
+          ...this.listAncestorWorkspaceIdsUsingParentById(
+            this.buildAgentTaskIndex(cfg).parentById,
+            owner
+          ),
+        ],
+        reportMarkdown:
+          coerceNonEmptyString(record.reportMarkdown) ??
+          STRUCTURED_WORKFLOW_REPORT_PLACEHOLDER_MARKDOWN,
+        title: record.title,
+        structuredOutput: reportArgs.structuredOutput,
+      });
+    } catch (error: unknown) {
+      log.error("Failed to record a workspace turn's structured output", {
+        handleId: record.handleId,
+        error: getErrorMessage(error),
+      });
+    }
+  }
+
+  /** The latest agent_report of a turn, read from its target's history (none if a newer one failed). */
+  private async findWorkspaceTurnAgentReport(
+    record: WorkspaceTurnTaskHandleRecord,
+    schema: unknown
+  ): Promise<{ reportMarkdown: string; title?: string; structuredOutput?: unknown } | null> {
+    const history = await this.historyService.getHistoryFromLatestBoundary(record.workspaceId);
+    if (!history.success) {
+      log.warn("Failed to read a workspace turn's history for its structured output", {
+        handleId: record.handleId,
+        error: history.error,
+      });
+      return null;
+    }
+    let bridgedCallsRead: Promise<BridgedCallsByBashCall> | undefined;
+    return await findLatestAgentReportInHistory(
+      this.getWorkspaceTurnManager().messagesOfWorkspaceTurn(history.data, record),
+      () => (bridgedCallsRead ??= this.readBridgedCallsByBashCall(record.workspaceId)),
+      { acceptSchemaShapedWorkflowReport: await acceptsSchemaShapedWorkflowReport(schema) }
+    );
   }
 
   async waitForPatchGeneration(workspaceId: string): Promise<void> {

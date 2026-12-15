@@ -54,7 +54,10 @@ import type {
   TaskIsolation,
   TaskWorkspaceLifecycleToolTargetResultSchema,
 } from "@/common/utils/tools/toolDefinitions";
-import type { WorkspaceTurnTaskStatus } from "@/node/services/taskHandleStore";
+import type {
+  WorkspaceTurnTaskHandleRecord,
+  WorkspaceTurnTaskStatus,
+} from "@/node/services/taskHandleStore";
 
 /**
  * One-directional service ports keep task and workspace orchestration from depending on each
@@ -1135,6 +1138,11 @@ export interface WorkspaceTurnTaskHost {
   ): Promise<void>;
   /** Resolves once the workspace's patch generation in this process settled (none: at once). */
   waitForPatchGeneration(workspaceId: string): Promise<void>;
+  /**
+   * Records a completed turn's structured output, when its target owes one (a workflow step on a
+   * handle), in the owner's report store under the handle ID. Never throws.
+   */
+  recordWorkspaceTurnStructuredOutput(record: WorkspaceTurnTaskHandleRecord): Promise<void>;
   registerBackgroundableForegroundWaiter(
     workspaceId: string,
     waiter: BackgroundableForegroundWaiter

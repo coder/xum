@@ -3554,13 +3554,22 @@ export class WorkspaceTurnManager {
   }
 
   /**
+   * What a completed turn hands back besides its report, recorded before its terminal record is
+   * written, so a reader that sees the turn completed also sees them: its structured output, when
+   * its target owes one, and its target's running patch (startOwnerPatchGeneration).
+   */
+  private async recordCompletedTurnResults(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    if (record.status !== "completed") return;
+    await this.taskHost.recordWorkspaceTurnStructuredOutput(record);
+    await this.startOwnerPatchGeneration(record);
+  }
+
+  /**
    * A completed turn on a target with no parent (one a workspace turn created) refreshes that
    * target's running patch in its owner's store, as a sub-agent's continuation refreshes its patch
-   * in its parent's (markDirectParentDeliveryOwed). Called before the terminal record is written,
-   * so a reader that sees the turn completed also sees the patch, pending or settled.
+   * in its parent's (markDirectParentDeliveryOwed).
    */
   private async startOwnerPatchGeneration(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
-    if (record.status !== "completed") return;
     const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
     if (
       target == null ||
@@ -3790,7 +3799,7 @@ export class WorkspaceTurnManager {
           nextRecord.terminalAttentionNotifiedAt ??= getIsoNow();
         }
         await this.markDirectParentDeliveryOwed(nextRecord, current, resettleStaleTerminal);
-        await this.startOwnerPatchGeneration(nextRecord);
+        await this.recordCompletedTurnResults(nextRecord);
         await using _publishing = this.deferTurnOwnerLockRelease(nextRecord.handleId);
         await this.taskHandleStore.upsertWorkspaceTurn(nextRecord);
         await this.updateAgentTaskExecutionState(
@@ -4361,7 +4370,7 @@ export class WorkspaceTurnManager {
           refreshForContinuation: true,
         });
       }
-      await this.startOwnerPatchGeneration(recovered);
+      await this.recordCompletedTurnResults(recovered);
       log.debug("Workspace turn repaired from self-healed child history", {
         handleId: record.handleId,
         workspaceId: record.workspaceId,
@@ -6159,7 +6168,7 @@ export class WorkspaceTurnManager {
 
   private isWorkspaceTurnAnchorForRecord(
     record: WorkspaceTurnTaskHandleRecord,
-    message: HistoryControlRow
+    message: { metadata?: { muxMetadata?: unknown } }
   ): boolean {
     const muxMetadata = message.metadata?.muxMetadata;
     if (!isPlainObject(muxMetadata)) return false;
@@ -6182,6 +6191,21 @@ export class WorkspaceTurnManager {
       );
     }
     return false;
+  }
+
+  /**
+   * The rows of a turn in its target's history (read from the latest boundary): those after the
+   * row that started it. Its replies carry its correlation too, so only a user row is its anchor.
+   * With no anchor the boundary fell inside the turn, so every row is the turn's.
+   */
+  messagesOfWorkspaceTurn<T extends { role: string; metadata?: { muxMetadata?: unknown } }>(
+    history: readonly T[],
+    record: WorkspaceTurnTaskHandleRecord
+  ): T[] {
+    const anchorIndex = history.findLastIndex(
+      (message) => message.role === "user" && this.isWorkspaceTurnAnchorForRecord(record, message)
+    );
+    return history.slice(anchorIndex + 1);
   }
 
   private async interruptWorkspaceTurnFromUncorrelatedStreamEnd(
