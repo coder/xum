@@ -432,19 +432,24 @@ export function createIsolatedAgentSkillsRoots(root: string) {
   };
 }
 
-/**
- * Typed partial WorkspaceTurnManager for tool tests. Only the methods a test passes exist;
- * calling any other method throws, so an unexpected workspace-turn call fails loudly.
- */
 /** A wake hold that holds nothing, for doubles of WorkspaceTurnManager.holdWorkspaceTurnWakes. */
 export function noopWorkspaceTurnWakeHold(): WorkspaceTurnWakeHold {
   return { add: () => undefined, [Symbol.dispose]: () => undefined };
 }
 
+/**
+ * Typed partial WorkspaceTurnManager for tool tests. Only the methods a test passes exist, and a
+ * wake hold that holds nothing; calling any other method throws, so an unexpected workspace-turn
+ * call fails loudly.
+ */
 export function createFakeWorkspaceTurnManager(
   methods: Partial<WorkspaceTurnManager> = {}
 ): WorkspaceTurnManager {
-  return { holdWorkspaceTurnWakes: noopWorkspaceTurnWakeHold, ...methods } as WorkspaceTurnManager;
+  const fake: Partial<WorkspaceTurnManager> = {
+    holdWorkspaceTurnWakes: noopWorkspaceTurnWakeHold,
+    ...methods,
+  };
+  return fake as WorkspaceTurnManager;
 }
 
 /**
