@@ -15160,6 +15160,9 @@ export class WorkspaceService
           delegatedCreation: { ...options.delegatedCreation },
           creatorWorkspaceId: options.delegatedCreation.ownerWorkspaceId,
         },
+        // requireActiveParent checks the owner itself; this also refuses under a creator chain
+        // whose cascade archive another backend has started (#4928).
+        admit: (config) => admitCreatedWorkspace(config, options.delegatedCreation),
         ...(options.defaultUnrelatedConsent === "caller-finalizes"
           ? { unrelatedWorkspaceConsentPending: true as const }
           : {}),
