@@ -586,6 +586,22 @@ function namesGitBranch(target: WorkspaceTurnCreateArgs["workspace"]): boolean {
   );
 }
 
+/** Why a turn's workspace cannot take the best-of slot or desktop it asks for, or null. */
+function createdWorkspaceBindingRefusal(
+  args: Pick<WorkspaceTurnCreateArgs, "bestOf" | "desktop" | "workspace">,
+  mode: "new" | "fork" | "existing"
+): string | null {
+  if (mode !== "new") {
+    return args.bestOf == null && args.desktop == null
+      ? null
+      : "bestOf and desktop need workspace.mode new";
+  }
+  // A disposable row goes with its settled turn, and with it the candidate's group membership.
+  return args.bestOf != null && args.workspace?.disposable === true
+    ? "a best-of candidate cannot be disposable"
+    : null;
+}
+
 /** The row fields a created workspace gets before its turn's record persists. */
 interface CreatedWorkspaceBinding {
   bestOf?: WorkspaceTurnGroupSlot;
@@ -4782,15 +4798,9 @@ export class WorkspaceTurnManager {
     args: WorkspaceTurnCreateArgs,
     mode: "new" | "fork" | "existing"
   ): Result<CreatedWorkspaceBinding, string> {
-    if (mode !== "new") {
-      return args.bestOf == null && args.desktop == null
-        ? Ok({})
-        : Err("Task.createWorkspaceTurn: bestOf and desktop need workspace.mode new");
-    }
-    // A disposable row goes with its settled turn, and with it the candidate's group membership.
-    if (args.bestOf != null && args.workspace?.disposable === true) {
-      return Err("Task.createWorkspaceTurn: a best-of candidate cannot be disposable");
-    }
+    const refused = createdWorkspaceBindingRefusal(args, mode);
+    if (refused != null) return Err(`Task.createWorkspaceTurn: ${refused}`);
+    if (mode !== "new") return Ok({});
     if (args.desktop !== "shared") return Ok({ bestOf: args.bestOf });
     try {
       const desktop = this.desktopInputCoordinator.resolveTarget(args.ownerWorkspaceId);

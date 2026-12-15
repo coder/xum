@@ -563,11 +563,13 @@ function buildPendingTaskResult(params: {
   note: string;
   reports?: readonly CompletedTaskInfo[];
   forceGrouped?: boolean;
+  /** false: each report whole, for a bash-only call that has no task_await to page with. */
+  paged?: boolean;
 }): z.infer<typeof TaskToolResultSchema> {
   const status = toAggregatePendingStatus(params.tasks.map((task) => task.status));
   const serializedReports =
     params.reports && params.reports.length > 0
-      ? serializeCompletedReports(params.reports)
+      ? serializeCompletedReports(params.reports, params.paged)
       : undefined;
 
   if (params.tasks.length === 1 && !params.forceGrouped) {
@@ -974,7 +976,11 @@ function buildSettledWorkspaceTurnGroupResult(
     status:
       outcomes[index].kind === "completed" ? ("completed" as const) : ("interrupted" as const),
   }));
-  return buildGroupedPendingResult(settled, buildInterruptedTaskNote(tasks.length), reports);
+  // An unpaged result goes to a bash-only call, which has no task_await: its group is final here.
+  const note = paged
+    ? buildInterruptedTaskNote(tasks.length)
+    : "Some candidates were interrupted before reporting; these are the group's final results.";
+  return buildGroupedPendingResult(settled, note, reports, paged);
 }
 
 /**
@@ -1124,11 +1130,12 @@ async function runWorkspaceTurnGroup(params: WorkspaceTurnGroupParams): Promise<
 function buildGroupedPendingResult(
   tasks: PendingTaskInfo[],
   note: string,
-  reports?: CompletedTaskInfo[]
+  reports?: CompletedTaskInfo[],
+  paged = true
 ): unknown {
   return parseToolResult(
     TaskToolResultSchema,
-    buildPendingTaskResult({ tasks, reports, note, forceGrouped: true }),
+    buildPendingTaskResult({ tasks, reports, note, forceGrouped: true, paged }),
     "task"
   );
 }

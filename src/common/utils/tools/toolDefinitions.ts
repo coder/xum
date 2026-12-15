@@ -466,9 +466,10 @@ function refineExistingWorkspaceTaskArgs(args: TaskToolAgentArgs, issue: TaskToo
 }
 
 function refineNewWorkspaceTaskArgs(args: TaskToolAgentArgs, issue: TaskToolArgsIssue): void {
+  if ((args.n ?? 1) <= 1) return;
   // A branch is checked out in one worktree: n candidates on one name would collide, and the
   // rest would fail or land on renamed branches.
-  if ((args.n ?? 1) > 1 && args.workspace?.branchName != null) {
+  if (args.workspace?.branchName != null) {
     issue("Best-of candidates each need their own branch: omit workspace.branchName when n > 1", [
       "workspace",
       "branchName",
@@ -476,7 +477,7 @@ function refineNewWorkspaceTaskArgs(args: TaskToolAgentArgs, issue: TaskToolArgs
   }
   // A disposable workspace is removed when its turn settles, and its row is the only record of
   // its best-of group: the group would lose that candidate while its siblings still run.
-  if ((args.n ?? 1) > 1 && args.workspace?.disposable === true) {
+  if (args.workspace?.disposable === true) {
     issue("Best-of candidates cannot be disposable: omit workspace.disposable when n > 1", [
       "workspace",
       "disposable",
