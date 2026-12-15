@@ -75,4 +75,17 @@ describe("messaging isolation across removals", () => {
     const metadata = await config.getAllWorkspaceMetadata();
     expect(metadata.map((entry) => entry.id).sort()).toEqual(["below", "damaged", "kept", "root"]);
   });
+
+  it("keeps the kept isolation through a metadata round trip of the row", async () => {
+    writeRows([
+      row("root"),
+      row("kept", { creatorWorkspaceId: "root", inheritedMessagingIsolation: "workflow" }),
+    ]);
+    const config = new Config(tempDir);
+    const metadata = (await config.getAllWorkspaceMetadata()).find((entry) => entry.id === "kept");
+    if (metadata == null) throw new Error("kept is not listed");
+    // Metadata does not carry the field: the rewrite of an existing row must keep it from the row.
+    await config.addWorkspace(PROJECT, metadata);
+    expect(isolationOf(config)).toEqual({ kept: "workflow" });
+  });
 });
