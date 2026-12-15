@@ -1556,6 +1556,8 @@ const STRING_STOP = /["\\\x00-\x1f]/g;
 interface DecodedText {
   text: string;
   origin: (position: number) => number;
+  /** The text that this one reads with line feeds for its other breaks (`withBreaksAsLineFeeds`). */
+  base?: string;
 }
 
 /** The first `"` at or after `from` that no backslash right before it escapes, or -1. */
@@ -1644,6 +1646,9 @@ function readJsonString(
   };
 }
 
+// What follows a string in JSON: the end of the text, a blank, or a separator or close.
+const JSON_AFTER_STRING = /^$|[\s,:\]}]/;
+
 /**
  * The texts that the JSON strings of `text` hold, with `origin` mapping a position of `text` to the
  * note. A string opens at a `"` that no backslash escapes: behind one, the quote belongs to a string
@@ -1651,12 +1656,16 @@ function readJsonString(
  * characters of which none is below U+0020, a backslash before one of `"\/bfnrt`, or `\u` and four
  * hex digits, then a `"`, or the end of the text, which a cap may cut it at. Where a string breaks
  * that grammar there is none, and the scan goes on from where it broke: a `"` before that point would
- * have closed the string, so no string starts in between. Each character is read once.
+ * have closed the string, so no string starts in between. Each character is read once. `strings`
+ * gets the span of each string that JSON could hold as it stands: what follows its close is the end,
+ * a blank, a separator or a close (a quote glued to a word, `"\nCookie: a"b`, closes no JSON
+ * string), or the end of the text cuts it.
  */
 function decodeJsonStrings(
   text: string,
   origin: (position: number) => number,
-  quotes: Span[]
+  quotes: Span[],
+  strings: Span[]
 ): DecodedText[] {
   const decoded: DecodedText[] = [];
   // Past the last string `open` is -1: no index of the text, so the scan ends on any other value too.
@@ -1667,7 +1676,11 @@ function decodeJsonStrings(
       quotes.push(charOrigin(origin, open));
       // The string's close, where the end of the text did not cut it.
       const close = string.resume - 1;
-      if (text.charAt(close) === '"') quotes.push(charOrigin(origin, close));
+      const closed = text.charAt(close) === '"';
+      if (closed) quotes.push(charOrigin(origin, close));
+      if (!closed || JSON_AFTER_STRING.test(text.charAt(string.resume))) {
+        strings.push({ at: open, removed: string.resume - open });
+      }
     }
     open = nextOpeningQuote(text, string.resume);
   }
@@ -1682,36 +1695,72 @@ function charOrigin(origin: (position: number) => number, position: number): Spa
 
 // JavaScript and the key pass end a line at U+2028 and U+2029, as at a line feed, but the cookie
 // reader reads on over them: a header's value that ended its line took the next one, and a secret
-// there that a line feed hides stayed readable (#8684). So a text that holds one is read again with
-// a line feed for each, and its own reading stays in the union. Changing the reader instead would
-// show what its read over the separator hides only by taking the rest of the text: a key whose
-// value follows an escaped break in raw text (`password:\n<value>`), which main shows when a line
-// feed ends the header's line.
-const LINE_SEPARATORS = /[\u2028\u2029]/g;
+// there that a line feed hides stayed readable (#8684). A note can also hold text of more than one
+// layer of escaping (a fragment of JSON in raw text, a raw line inside a string), whose line breaks
+// are escapes that no JSON string around them decodes: a URL's userinfo read on over `\n` to the
+// next line's `@` and took its key's name (#8702), and a quote before a break escaped one layer
+// deeper left a cookie's value open to a quote on the next line (#8703). So a text that holds such
+// a break, the note or a text its JSON strings hold, is read again with a line feed for each: a
+// U+2028, a U+2029, or a backslash run and the letter `n` or `r`. Its own reading stays in the
+// union. Changing the passes instead would show what their read over the break hides only by
+// taking the rest of the text: a key whose value follows an escaped break in raw text
+// (`password:\n<value>`), which main shows when a line feed ends a cookie header's line.
+// A run is matched only from its first backslash, so a long run that no letter ends is read once.
+const BREAKS_READ_AS_LINE_FEEDS = /[\u2028\u2029]|(?<!\\)\\+[nr]/g;
 
-/** `decoded` with a line feed for each U+2028 and U+2029, if it holds one. */
-function withSeparatorsAsLineFeeds(decoded: DecodedText): DecodedText[] {
-  const lines = decoded.text.replace(LINE_SEPARATORS, "\n");
-  // One character for one, so each keeps its origin.
-  return lines === decoded.text ? [] : [{ text: lines, origin: decoded.origin }];
+/**
+ * `decoded` with a line feed for each break that `BREAKS_READ_AS_LINE_FEEDS` reads, if it holds one,
+ * but an escape inside one of its JSON strings (`strings`, ascending): the reading of the string's
+ * text has a line feed there already, and the note's own reading reads the escape as JSON's.
+ */
+function withBreaksAsLineFeeds(decoded: DecodedText, strings: readonly Span[]): DecodedText[] {
+  const { text, origin } = decoded;
+  const parts: string[] = [];
+  const starts: number[] = [];
+  let from = 0;
+  let string = 0;
+  // The pattern's lastIndex is never moved, so each scan starts at the text's start.
+  for (const found of text.matchAll(BREAKS_READ_AS_LINE_FEEDS)) {
+    while (string < strings.length && strings[string].at + strings[string].removed <= found.index) {
+      string++;
+    }
+    const escape = found[0].length > 1;
+    if (escape && string < strings.length && strings[string].at <= found.index) continue;
+    for (let at = from; at <= found.index; at++) starts.push(origin(at));
+    parts.push(text.slice(from, found.index), "\n");
+    from = found.index + found[0].length;
+  }
+  if (parts.length === 0) return [];
+  for (let at = from; at < text.length; at++) starts.push(origin(at));
+  parts.push(text.slice(from));
+  // The line feed for an escape stands for all of it, as a decoded escape does.
+  const end = origin(text.length);
+  return [{ text: parts.join(""), origin: (position) => starts[position] ?? end, base: text }];
 }
 
 /**
  * The texts that the JSON strings of `text` hold, and those their own strings hold, by layer, and
  * the spans of the note that the quotes opening and closing those strings came from. Each of those
- * texts, and `text` itself, is read with line feeds for its U+2028s and U+2029s too.
+ * texts, and `text` itself, is read with line feeds for its other line breaks too.
  */
 function decodedTexts(text: string): { texts: DecodedText[]; quotes: Span[] } {
   const texts: DecodedText[] = [];
   const quotes: Span[] = [];
-  let layer = decodeJsonStrings(text, (position) => position, quotes);
-  for (let depth = 1; layer.length > 0; depth++) {
-    for (const decoded of layer) texts.push(decoded);
-    if (depth === JSON_LAYERS_MAX) break;
-    layer = layer.flatMap((outer) => decodeJsonStrings(outer.text, outer.origin, quotes));
+  const lineFeeds: DecodedText[] = [];
+  let layer: DecodedText[] = [{ text, origin: (position) => position }];
+  for (let depth = 0; layer.length > 0; depth++) {
+    const inner: DecodedText[] = [];
+    for (const outer of layer) {
+      const strings: Span[] = [];
+      if (depth < JSON_LAYERS_MAX) {
+        inner.push(...decodeJsonStrings(outer.text, outer.origin, quotes, strings));
+      }
+      lineFeeds.push(...withBreaksAsLineFeeds(outer, strings));
+    }
+    texts.push(...inner);
+    layer = inner;
   }
-  const own: DecodedText = { text, origin: (position) => position };
-  return { texts: [...texts, ...[own, ...texts].flatMap(withSeparatorsAsLineFeeds)], quotes };
+  return { texts: [...texts, ...lineFeeds], quotes };
 }
 
 /**
@@ -2023,10 +2072,27 @@ function readForGuards(
   known: ValuesByText
 ): Passes {
   const passes = runRedactionPasses(text, onRemoved, true);
-  for (const { text: decoded } of decodedTexts(text).texts) {
-    for (const removed of valuesOfDecodedText(decoded, known)) onRemoved(removed, "decoded");
+  for (const { text: decoded, base } of decodedTexts(text).texts) {
+    const values = valuesOfDecodedText(decoded, known);
+    // A reading with line feeds counts only what its text's own reading does not take: a line that
+    // an edit adds can hold a break that makes the reading, and the values it shares with that
+    // text's reading would count twice.
+    const added =
+      base === undefined ? values : withoutValues(values, valuesOfDecodedText(base, known));
+    for (const removed of added) onRemoved(removed, "decoded");
   }
   return passes;
+}
+
+/** `values` without one of each of `taken` (as multisets). */
+function withoutValues(values: readonly string[], taken: readonly string[]): string[] {
+  const left = new Map<string, number>();
+  for (const value of taken) left.set(value, (left.get(value) ?? 0) + 1);
+  return values.filter((value) => {
+    const count = left.get(value) ?? 0;
+    if (count > 0) left.set(value, count - 1);
+    return count === 0;
+  });
 }
 
 /**
