@@ -298,6 +298,21 @@ interface WorkspaceTurnAgentChainEntry {
   source?: string;
 }
 
+/** An agent lookup in one workspace's checkout (see resolveWorkspaceTurnAgent). */
+interface WorkspaceTurnAgentLookup extends WorkspaceTurnAgentContext {
+  cfg: ReturnType<Config["loadConfigOrDefault"]>;
+  agentId: string;
+  /** Workspace the validation is for (log correlation in chain resolution). */
+  workspaceId: string;
+}
+
+/** Where a validated agent's definition and its base chain came from (pinned at stream time). */
+interface WorkspaceTurnAgentProvenance {
+  scope: AgentDefinitionScope;
+  source?: string;
+  chain: WorkspaceTurnAgentChainEntry[];
+}
+
 /** Agent-discovery context for a workspace involved in a workspace turn. */
 interface WorkspaceTurnAgentContext {
   runtime: Runtime;
@@ -1221,6 +1236,45 @@ function agentLookupFailure(error: unknown, agentId: string): string {
     : `Task.createWorkspaceTurn: unknown agentId (${agentId})`;
 }
 
+/** Why an agent's definition could not be read: an unreachable host (#4831), else a lookup miss. */
+function agentReadFailure(error: unknown, agentId: string): string {
+  return isRuntimeTransportError(error)
+    ? formatRuntimeUnreachableError(
+        `Task.createWorkspaceTurn: could not verify agentId (${agentId})`,
+        error
+      )
+    : agentLookupFailure(error, agentId);
+}
+
+type ResolvedAgentFrontmatter = Awaited<ReturnType<typeof resolveAgentFrontmatter>>;
+
+/** An owner-side agent verdict that post-create validation of the target decides instead. */
+function deferAgentCheckToTarget(
+  agentId: string,
+  error: string,
+  skipInitHook: boolean
+): Result<{ skipInitHook: boolean }, string> {
+  log.debug(
+    "Task.createWorkspaceTurn: owner-side agent validation failed; deferring to the target checkout",
+    { agentId, error }
+  );
+  return Ok({ skipInitHook });
+}
+
+/** Why a workspace turn may not use an agent whose definition it read; null when it may. */
+function workspaceTurnAgentRefusal(
+  cfg: ReturnType<Config["loadConfigOrDefault"]>,
+  agentId: string,
+  frontmatter: ResolvedAgentFrontmatter
+): string | null {
+  if (!resolveAgentVisibility(frontmatter.ui).selectable) {
+    return `Task.createWorkspaceTurn: agentId is not selectable for workspace turns (${agentId})`;
+  }
+  return isAgentEffectivelyDisabled({ cfg, agentId, resolvedFrontmatter: frontmatter })
+    ? `Task.createWorkspaceTurn: agentId is disabled (${agentId})`
+    : null;
+}
+
 /**
  * An uncorrelated stream-end that never supersedes the workspace's running turn: one that carries
  * other mux metadata, or a compaction's. Compaction turns are mechanical context operations, not
@@ -1827,108 +1881,129 @@ export class WorkspaceTurnManager {
    * the UI agent picker rule set (including Agent Plugins roots), so custom
    * user-visible agents pass without a hardcoded allowlist.
    */
-  private async validateWorkspaceTurnAgentId(params: {
-    cfg: ReturnType<Config["loadConfigOrDefault"]>;
-    agentId: string;
-    /** Workspace the validation is for (log correlation in chain resolution). */
-    workspaceId: string;
-    /** Discovery context of the workspace whose turn will run (or the owner pre-create). */
-    runtime: Runtime;
-    workspacePath: string;
-    /** #6426: whether that workspace's project plugin agents may load. */
-    projectPluginsTrusted: boolean;
-  }): Promise<
+  private async validateWorkspaceTurnAgentId(
+    params: WorkspaceTurnAgentLookup
+  ): Promise<Result<WorkspaceTurnAgentProvenance, string>> {
+    const resolved = await this.resolveWorkspaceTurnAgent(params);
+    if (!resolved.success) return resolved;
+    const refusal = workspaceTurnAgentRefusal(
+      params.cfg,
+      params.agentId,
+      resolved.data.frontmatter
+    );
+    return refusal != null ? Err(refusal) : Ok(resolved.data.provenance);
+  }
+
+  /**
+   * An agent's definition in a workspace's checkout, as a turn there would run it: the provenance
+   * its dispatch pins, and the resolved frontmatter that says whether the turn may use it. Err
+   * when it cannot be read: an invalid or unknown id, or an unreachable host.
+   */
+  private async resolveWorkspaceTurnAgent(
+    params: WorkspaceTurnAgentLookup
+  ): Promise<
     Result<
-      {
-        scope: AgentDefinitionScope;
-        source?: string;
-        chain: WorkspaceTurnAgentChainEntry[];
-      },
+      { provenance: WorkspaceTurnAgentProvenance; frontmatter: ResolvedAgentFrontmatter },
       string
     >
   > {
-    assert(params.agentId.length > 0, "validateWorkspaceTurnAgentId: agentId must be non-empty");
+    assert(params.agentId.length > 0, "resolveWorkspaceTurnAgent: agentId must be non-empty");
     const parsedAgentId = AgentIdSchema.safeParse(params.agentId);
     if (!parsedAgentId.success) {
       return Err(`Task.createWorkspaceTurn: invalid agentId (${params.agentId})`);
     }
+    const readOptions = {
+      projectPluginsTrusted: params.projectPluginsTrusted,
+      runtimeFactory: nodeRuntimeFactory,
+    };
     // The winning definition's provenance (scope + exact source) AND the resolved
     // base chain's provenance are captured so the dispatched turn can pin them at
     // stream time (strictAgentResolution): a validated definition or base shadow
     // vanishing must not let a different candidate with the same id run under a
     // strict send.
-    let scope: AgentDefinitionScope;
-    let source: string | undefined;
-    let chain: WorkspaceTurnAgentChainEntry[];
     try {
       const definition = await readAgentDefinition(
         params.runtime,
         params.workspacePath,
         parsedAgentId.data,
-        { projectPluginsTrusted: params.projectPluginsTrusted, runtimeFactory: nodeRuntimeFactory }
+        readOptions
       );
-      scope = definition.scope;
-      source = definition.source;
       const resolvedChain = await resolveAgentInheritanceChain({
         runtime: params.runtime,
         workspacePath: params.workspacePath,
         agentId: parsedAgentId.data,
         agentDefinition: definition,
         workspaceId: params.workspaceId,
-        projectPluginsTrusted: params.projectPluginsTrusted,
-        runtimeFactory: nodeRuntimeFactory,
+        ...readOptions,
       });
-      chain = resolvedChain.map((entry) => ({
+      const frontmatter = await resolveAgentFrontmatter(
+        params.runtime,
+        params.workspacePath,
+        params.agentId,
+        readOptions
+      );
+      const chain = resolvedChain.map((entry) => ({
         id: entry.id,
         scope: entry.scope,
         ...(entry.source != null ? { source: entry.source } : {}),
       }));
+      const source = definition.source;
+      return Ok({
+        provenance: { scope: definition.scope, ...(source != null ? { source } : {}), chain },
+        frontmatter,
+      });
     } catch (error) {
-      // An unreachable host is not an unknown agent (#4831): say it can be retried.
-      if (isRuntimeTransportError(error)) {
-        return Err(
-          formatRuntimeUnreachableError(
-            `Task.createWorkspaceTurn: could not verify agentId (${params.agentId})`,
-            error
-          )
-        );
-      }
-      return Err(agentLookupFailure(error, params.agentId));
+      return Err(agentReadFailure(error, params.agentId));
     }
-    let frontmatter: Awaited<ReturnType<typeof resolveAgentFrontmatter>>;
-    try {
-      frontmatter = await resolveAgentFrontmatter(
-        params.runtime,
-        params.workspacePath,
-        params.agentId,
-        { projectPluginsTrusted: params.projectPluginsTrusted, runtimeFactory: nodeRuntimeFactory }
-      );
-    } catch (error) {
-      if (isRuntimeTransportError(error)) {
-        return Err(
-          formatRuntimeUnreachableError(
-            `Task.createWorkspaceTurn: could not verify agentId (${params.agentId})`,
-            error
-          )
-        );
-      }
-      return Err(agentLookupFailure(error, params.agentId));
+  }
+
+  /**
+   * The agent check against the OWNER's checkout before a new turn creates its workspace. When
+   * the owner's checkout predicts the target's (`ownerPredictsTarget`, the vouch in
+   * createWorkspaceTurn), an agent it resolves but the turn may not use (hidden from selection,
+   * or disabled) is refused here, before any workspace, checkout or init hook exists: the hook
+   * runs a trusted project's code with the workspace's secrets, which a turn that cannot run
+   * must never cause.
+   *
+   * Everything else stays advisory, and post-create validation of the target decides: an
+   * unknown or unreadable agent may resolve in the created checkout, and an owner that cannot
+   * vouch (another base, uncommitted agent changes) may read another definition than the target.
+   * The agent's subagent.skip_init_hook decides whether the new workspace runs the hook, read
+   * from the owner's checkout as a sub-agent reads it from its parent's.
+   */
+  private async checkWorkspaceTurnAgentInOwner(params: {
+    cfg: ReturnType<Config["loadConfigOrDefault"]>;
+    agentId: string;
+    ownerWorkspaceId: string;
+    owner: WorkspaceTurnAgentContext;
+    ownerPredictsTarget: boolean;
+  }): Promise<
+    Result<{ agentDefinitionContext?: NodeAgentDefinitionContext; skipInitHook: boolean }, string>
+  > {
+    const { cfg, agentId, ownerWorkspaceId, owner } = params;
+    const resolved = await this.resolveWorkspaceTurnAgent({
+      cfg,
+      agentId,
+      workspaceId: ownerWorkspaceId,
+      ...owner,
+    });
+    if (!resolved.success) return deferAgentCheckToTarget(agentId, resolved.error, false);
+    const { frontmatter } = resolved.data;
+    const skipInitHook = frontmatter.subagent?.skip_init_hook === true;
+    const refusal = workspaceTurnAgentRefusal(cfg, agentId, frontmatter);
+    if (refusal == null) {
+      return Ok({
+        agentDefinitionContext: {
+          ...owner,
+          workspaceId: ownerWorkspaceId,
+          runtimeFactory: nodeRuntimeFactory,
+        },
+        skipInitHook,
+      });
     }
-    if (!resolveAgentVisibility(frontmatter.ui).selectable) {
-      return Err(
-        `Task.createWorkspaceTurn: agentId is not selectable for workspace turns (${params.agentId})`
-      );
-    }
-    if (
-      isAgentEffectivelyDisabled({
-        cfg: params.cfg,
-        agentId: params.agentId,
-        resolvedFrontmatter: frontmatter,
-      })
-    ) {
-      return Err(`Task.createWorkspaceTurn: agentId is disabled (${params.agentId})`);
-    }
-    return Ok({ scope, ...(source != null ? { source } : {}), chain });
+    return params.ownerPredictsTarget
+      ? Err(refusal)
+      : deferAgentCheckToTarget(agentId, refusal, skipInitHook);
   }
 
   /**
@@ -2496,6 +2571,8 @@ export class WorkspaceTurnManager {
       }
     } else {
       let ownerContext: WorkspaceTurnAgentContext | undefined;
+      // The requested agent's subagent.skip_init_hook (checkWorkspaceTurnAgentInOwner).
+      let skipInitHook = false;
       const buildOwnerContext = () =>
         buildWorkspaceAgentContext(
           {
@@ -2564,39 +2641,23 @@ export class WorkspaceTurnManager {
           ownerBranchMatchesTargetBase &&
           ownerAgentDirsClean === true &&
           ownerCommitMatchesOrigin === true;
-        // Pre-create stage: catch obviously bad ids (unknown/hidden/disabled) against the
-        // OWNER's checkout before creating any workspace. Fatal only when the owner's
+        // Pre-create stage: an agent the turn may not use (hidden, disabled) is refused against
+        // the OWNER's checkout before any workspace exists, but only when the owner's
         // checked-out branch provably IS the target's base (an omitted trunkBranch of an owner
         // other than a worktree still resolves to parentMeta.name, which may be a DIFFERENT
-        // branch than a slash-branch owner's — that distinct branch could carry target-only
-        // agents); otherwise the miss is advisory and the target checkout is authoritative
-        // post-create.
-        const validation = await this.validateWorkspaceTurnAgentId({
+        // branch than a slash-branch owner's). An unknown id stays advisory even then: the
+        // created checkout may still bring it (a fetched origin commit, submodules, an init
+        // hook that installs it), so post-create validation decides.
+        const ownerCheck = await this.checkWorkspaceTurnAgentInOwner({
           cfg,
           agentId: requestedAgentId,
-          workspaceId: ownerWorkspaceId,
-          ...ownerContext,
+          ownerWorkspaceId,
+          owner: ownerContext,
+          ownerPredictsTarget: ownerVouchesForTargetBase,
         });
-        if (!validation.success) {
-          // Owner-side misses are ALWAYS advisory: the created checkout is the only
-          // authoritative source of the target's agent definitions. No owner-side
-          // equivalence proof is sound here — worktree creation may fetch a newer
-          // origin commit, attach to an existing branchName, initialize submodules the
-          // owner never materialized, or run a committed init hook that installs the
-          // requested agent — so a pre-create rejection could deny a launch the real
-          // target would accept. Post-create validation (and, for anything it cannot
-          // see, the stream-time strict provenance pin) fails loudly instead.
-          log.debug(
-            "Task.createWorkspaceTurn: owner-side agent validation failed; deferring to the target checkout",
-            { agentId: requestedAgentId, error: validation.error }
-          );
-        } else {
-          agentDefinitionContext = {
-            ...ownerContext,
-            workspaceId: ownerWorkspaceId,
-            runtimeFactory: nodeRuntimeFactory,
-          };
-        }
+        if (!ownerCheck.success) return ownerCheck;
+        agentDefinitionContext = ownerCheck.data.agentDefinitionContext;
+        skipInitHook = ownerCheck.data.skipInitHook;
       }
       const slot = await ensureParallelSlot();
       if (!slot.success) return Err(slot.error);
@@ -2624,6 +2685,7 @@ export class WorkspaceTurnManager {
         tags,
         defaultUnrelatedConsent,
         delegatedCreation,
+        skipInitHook,
       });
       if (!createResult.success) {
         return Err(`Task.createWorkspaceTurn: workspace create failed (${createResult.error})`);
@@ -6214,6 +6276,11 @@ export class WorkspaceTurnManager {
     tags: Record<string, string>;
     defaultUnrelatedConsent: "caller-finalizes" | "none";
     delegatedCreation: { handleId: string; ownerWorkspaceId: string };
+    /**
+     * The turn's agent asks for no .xum/init hook (subagent.skip_init_hook). Only a new checkout
+     * runs the hook: a shared checkout and a scratch chat never run one.
+     */
+    skipInitHook: boolean;
   }): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }, string>> {
     const { owner, title, tags, trunkBranch, defaultUnrelatedConsent, delegatedCreation } = params;
     if (params.ownerIsScratch) {
@@ -6254,6 +6321,7 @@ export class WorkspaceTurnManager {
         defaultUnrelatedConsent,
         // Binds the row to this handle and owner until the record below persists (#4983).
         delegatedCreation,
+        skipInitHook: params.skipInitHook,
       }
     );
   }
