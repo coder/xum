@@ -1842,3 +1842,270 @@ describe("the desktop of a workspace turn", () => {
     expect(await s.candidates()).toEqual([]);
   });
 });
+
+/**
+ * The rule behind every way a group's results are taken. Each candidate's result reaches its
+ * creator exactly once: by a wait that returns it, or by the group's one wake. Never neither, and
+ * never a wake after a wait already returned it. The orders are generated, not listed: each
+ * candidate settles before, during or after each waiter, so no order hides between hand-picked
+ * cases. (An interrupted creator turn is left out: it wakes nobody, as a lone turn's does.)
+ */
+describe("every way a group's results are taken", () => {
+  /** How a waiter ends. "settles" waits for the whole group; the others can end before it. */
+  type CallEnd = "settles" | "queued message" | "wait runs out";
+  type AwaitEnd = "snapshot" | "runs out" | "settles" | "queued message";
+  type Waiter =
+    | { kind: "call"; end: CallEnd }
+    | { kind: "task_await"; end: AwaitEnd; ids: "all" | "one" };
+  interface Order {
+    launch: "foreground" | "background";
+    waiters: Waiter[];
+    /**
+     * Per candidate, when it settles: phase 2k is the gap before waiter k (the last gap is after
+     * every waiter), phase 2k + 1 is during waiter k.
+     */
+    phases: number[];
+    /** The candidate that is archived instead of finishing. */
+    archived: number | null;
+  }
+
+  // Short enough to keep the generated orders fast. A slow host can move a "during" settle after
+  // the wait ran out, which is another valid order: the rule holds for every order.
+  const RUNS_OUT_MS = 100;
+
+  const describeWaiter = (waiter: Waiter) =>
+    waiter.kind === "call"
+      ? `the call ends by ${waiter.end}`
+      : `task_await (${waiter.ids} ids) ends by ${waiter.end}`;
+  const describeOrder = (order: Order) =>
+    [
+      `${order.launch} launch`,
+      ...order.waiters.map(describeWaiter),
+      `phases [${order.phases.join(", ")}]`,
+      order.archived == null ? "none archived" : `candidate ${order.archived} archived`,
+    ].join("; ");
+
+  /** Every sorted phase list of 3 candidates (candidates are alike, so order within one is moot). */
+  function phaseLists(allowed: readonly number[]): number[][] {
+    const lists: number[][] = [];
+    for (const a of allowed)
+      for (const b of allowed) for (const c of allowed) if (a <= b && b <= c) lists.push([a, b, c]);
+    return lists;
+  }
+
+  /** The phases an order's waiters allow: none before a call, none during a snapshot. */
+  function allowedPhases(launch: Order["launch"], waiters: readonly Waiter[]): number[] {
+    const phases: number[] = [];
+    for (let phase = 0; phase <= 2 * waiters.length; phase++) {
+      const during = phase % 2 === 1 ? waiters[(phase - 1) / 2] : undefined;
+      if (launch === "foreground" && phase === 0) continue;
+      if (during?.kind === "task_await" && during.end === "snapshot") continue;
+      phases.push(phase);
+    }
+    return phases;
+  }
+
+  /** A "settles" waiter returns only once the group settled, so nobody settles after it. */
+  function settlesBeforeEnd(order: Pick<Order, "waiters" | "phases">): boolean {
+    return order.waiters.every(
+      (waiter, k) => waiter.end !== "settles" || order.phases.every((phase) => phase <= 2 * k + 1)
+    );
+  }
+
+  function ordersFor(launch: Order["launch"], waiters: Waiter[]): Order[] {
+    const orders: Order[] = [];
+    for (const phases of phaseLists(allowedPhases(launch, waiters))) {
+      if (!settlesBeforeEnd({ waiters, phases })) continue;
+      // The first or the last to settle is archived; with one phase for all, either is the same.
+      const archivedChoices = phases[0] === phases[2] ? [null, 0] : [null, 0, 2];
+      for (const archived of archivedChoices) orders.push({ launch, waiters, phases, archived });
+    }
+    return orders;
+  }
+
+  const callWaiters: Waiter[] = (["settles", "queued message", "wait runs out"] as const).map(
+    (end) => ({ kind: "call", end })
+  );
+  const awaitWaiters: Waiter[] = (["snapshot", "runs out", "settles", "queued message"] as const)
+    .flatMap((end) => (["all", "one"] as const).map((ids) => ({ end, ids })))
+    .map(({ end, ids }) => ({ kind: "task_await", end, ids }));
+
+  // Every order with at most one waiter.
+  const singleWaiterOrders: Order[] = [
+    ...callWaiters.flatMap((call) => ordersFor("foreground", [call])),
+    ...ordersFor("background", []),
+    ...awaitWaiters.flatMap((waiter) => ordersFor("background", [waiter])),
+  ];
+
+  // Orders with two waiters, the second a task_await, sampled with a fixed seed: the full space has
+  // thousands of orders. A "settles" waiter returns the whole group, so it comes last.
+  function mulberry32(seed: number) {
+    return () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const twoWaiterSpace: Order[] = [
+    ...callWaiters
+      .filter((call) => call.end !== "settles")
+      .flatMap((call) => awaitWaiters.flatMap((second) => ordersFor("foreground", [call, second]))),
+    ...awaitWaiters
+      .filter((first) => first.end !== "settles")
+      .flatMap((first) =>
+        awaitWaiters.flatMap((second) => ordersFor("background", [first, second]))
+      ),
+  ];
+  const random = mulberry32(8704);
+  const sampledTwoWaiterOrders = Array.from(
+    { length: 40 },
+    () => twoWaiterSpace[Math.floor(random() * twoWaiterSpace.length)]
+  );
+
+  /** A waiter's return: which candidates' results it carried, and how many wakes came before it. */
+  interface Take {
+    taskIds: Set<string>;
+    wakesBefore: number;
+  }
+
+  /** The candidates whose result a task call's return, or a task_await's results, carry. */
+  function takenTaskIds(result: unknown): Set<string> {
+    const taken = new Set<string>();
+    interface Entry {
+      taskId: string;
+      status: string;
+    }
+    const call = result as { reports?: Array<{ taskId: string }>; tasks?: Entry[] };
+    const entries: Entry[] = Array.isArray(result) ? (result as Entry[]) : (call.tasks ?? []);
+    for (const report of Array.isArray(result) ? [] : (call.reports ?? [])) {
+      taken.add(report.taskId);
+    }
+    for (const entry of entries) {
+      if (entry.status === "completed" || entry.status === "interrupted") taken.add(entry.taskId);
+    }
+    return taken;
+  }
+
+  async function play(order: Order) {
+    const s = await setUp();
+    if (order.waiters.some((waiter) => waiter.kind === "call" && waiter.end === "wait runs out")) {
+      // The call's own wait limit is two minutes; the manager's timer ends it here sooner.
+      const wait = s.manager.waitForWorkspaceTurn.bind(s.manager);
+      spyOn(s.manager, "waitForWorkspaceTurn").mockImplementation((handleId, options) =>
+        wait(handleId, { ...options, timeoutMs: options.timeoutMs ?? RUNS_OUT_MS })
+      );
+    }
+    const takes: Take[] = [];
+    const recordTake = (promise: Promise<unknown>) => {
+      let settled = false;
+      promise.then(
+        (result) => {
+          settled = true;
+          takes.push({ taskIds: takenTaskIds(result), wakesBefore: s.wakes().length });
+        },
+        () => (settled = true)
+      );
+      return () => settled;
+    };
+
+    let call: Promise<unknown> | undefined;
+    let callSettled = () => true;
+    let candidates: WorkspaceTurnTaskHandleRecord[];
+    if (order.launch === "foreground") {
+      call = s.runTask(BEST_OF_3);
+      callSettled = recordTake(call);
+      candidates = await createdCandidates(s, 3, call);
+    } else {
+      await s.runTask({ ...BEST_OF_3, run_in_background: true });
+      candidates = await s.candidates();
+    }
+    const settleIn = async (phase: number) => {
+      for (const [index, candidate] of candidates.entries()) {
+        if (order.phases[index] !== phase) continue;
+        if (index === order.archived) {
+          expect(await s.workspaceService.archive(candidate.workspaceId)).toEqual(
+            Ok({ kind: "archived" })
+          );
+          await flushTerminalAttentionDrains(s.taskService);
+        } else {
+          await s.finish(candidate, `answer ${index}`);
+        }
+      }
+    };
+
+    for (const [k, waiter] of order.waiters.entries()) {
+      await settleIn(2 * k);
+      let waiting: Promise<unknown>;
+      let settled: () => boolean;
+      if (waiter.kind === "call") {
+        if (call == null) throw new Error("a call waiter comes with a foreground launch");
+        waiting = call;
+        settled = callSettled;
+      } else {
+        const timeoutSecs =
+          waiter.end === "snapshot" ? 0 : waiter.end === "runs out" ? RUNS_OUT_MS / 1000 : 60;
+        const ids =
+          waiter.ids === "all" ? candidates.map((c) => c.handleId) : [candidates[0].handleId];
+        waiting = s.taskAwait(ids, timeoutSecs);
+        settled = recordTake(waiting);
+      }
+      if (waiter.end !== "snapshot") {
+        await waitForCondition(() => settled() || s.taskService.isForegroundAwaiting(s.creator), {
+          timeoutMs: 5_000,
+        });
+      }
+      await settleIn(2 * k + 1);
+      if (waiter.end === "queued message") {
+        s.taskService.backgroundForegroundWaitsForWorkspace(s.creator);
+      }
+      await waiting;
+    }
+    await settleIn(2 * order.waiters.length);
+    await call;
+    await flushTerminalAttentionDrains(s.taskService);
+    return { wakes: s.wakes(), takes, candidates };
+  }
+
+  test.each(
+    [...singleWaiterOrders, ...sampledTwoWaiterOrders].map(
+      (order) => [describeOrder(order), order] as const
+    )
+  )("%s", async (_name, order) => {
+    const { wakes, takes, candidates } = await play(order);
+    const groupWakes = wakes.filter((wake) => candidates.some((c) => wake.includes(c.handleId)));
+    expect(groupWakes.length).toBeLessThanOrEqual(1);
+    for (const candidate of candidates) {
+      const wakeIndexes = wakes.flatMap((wake, index) =>
+        wake.includes(candidate.handleId) ? [index] : []
+      );
+      const returnedBy = takes.filter((take) => take.taskIds.has(candidate.handleId));
+      // Reached: a wait returned its result, or the group's wake named it.
+      expect({
+        candidate: candidate.handleId,
+        reached: returnedBy.length > 0 || wakeIndexes.length > 0,
+      }).toEqual({
+        candidate: candidate.handleId,
+        reached: true,
+      });
+      // Once: no wake names it after a wait already returned it.
+      const repeated = returnedBy.some((take) =>
+        wakeIndexes.some((index) => index >= take.wakesBefore)
+      );
+      expect({ candidate: candidate.handleId, repeated }).toEqual({
+        candidate: candidate.handleId,
+        repeated: false,
+      });
+    }
+  });
+
+  test("the generated orders cover every waiter and every phase", () => {
+    const orders = [...singleWaiterOrders, ...sampledTwoWaiterOrders];
+    const waiterKeys = new Set(orders.flatMap((order) => order.waiters.map(describeWaiter)));
+    for (const waiter of [...callWaiters, ...awaitWaiters]) {
+      expect(waiterKeys).toContain(describeWaiter(waiter));
+    }
+    expect(new Set(orders.flatMap((order) => order.phases))).toEqual(new Set([0, 1, 2, 3, 4]));
+    expect(orders.some((order) => order.archived != null)).toBe(true);
+  });
+});
