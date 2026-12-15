@@ -263,11 +263,11 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
           started,
         }),
       }) as Promise<Record<string, unknown>>,
-    taskAwait: async (taskIds: string[], timeoutSecs: number) =>
+    taskAwait: async (taskIds: string[], timeoutSecs: number, abortSignal?: AbortSignal) =>
       (
         (await awaitTool.execute!(
           { task_ids: taskIds, timeout_secs: timeoutSecs },
-          mockToolCallOptions
+          { ...mockToolCallOptions, abortSignal }
         )) as Results
       ).results,
   };
@@ -1853,7 +1853,8 @@ describe("the desktop of a workspace turn", () => {
 describe("every way a group's results are taken", () => {
   /** How a waiter ends. "settles" waits for the whole group; the others can end before it. */
   type CallEnd = "settles" | "queued message" | "wait runs out";
-  type AwaitEnd = "snapshot" | "runs out" | "settles" | "queued message";
+  /** "interrupted": the user stops the creator's turn, so what the wait returns reaches nobody. */
+  type AwaitEnd = "snapshot" | "runs out" | "settles" | "queued message" | "interrupted";
   type Waiter =
     | { kind: "call"; end: CallEnd }
     | { kind: "task_await"; end: AwaitEnd; ids: "all" | "one" };
@@ -1914,10 +1915,21 @@ describe("every way a group's results are taken", () => {
     );
   }
 
+  /**
+   * An interrupt stops a wait that still waits: some candidate settles after it. (A group that
+   * settled first has the call returning as the interrupt lands, as a lone turn's call does.)
+   */
+  function interruptedWhileWaiting(order: Pick<Order, "waiters" | "phases">): boolean {
+    return order.waiters.every(
+      (waiter, k) => waiter.end !== "interrupted" || order.phases.some((phase) => phase > 2 * k + 1)
+    );
+  }
+
   function ordersFor(launch: Order["launch"], waiters: Waiter[]): Order[] {
     const orders: Order[] = [];
     for (const phases of phaseLists(allowedPhases(launch, waiters))) {
       if (!settlesBeforeEnd({ waiters, phases })) continue;
+      if (!interruptedWhileWaiting({ waiters, phases })) continue;
       // The first or the last to settle is archived; with one phase for all, either is the same.
       const archivedChoices = phases[0] === phases[2] ? [null, 0] : [null, 0, 2];
       for (const archived of archivedChoices) orders.push({ launch, waiters, phases, archived });
@@ -1928,7 +1940,9 @@ describe("every way a group's results are taken", () => {
   const callWaiters: Waiter[] = (["settles", "queued message", "wait runs out"] as const).map(
     (end) => ({ kind: "call", end })
   );
-  const awaitWaiters: Waiter[] = (["snapshot", "runs out", "settles", "queued message"] as const)
+  const awaitWaiters: Waiter[] = (
+    ["snapshot", "runs out", "settles", "queued message", "interrupted"] as const
+  )
     .flatMap((end) => (["all", "one"] as const).map((ids) => ({ end, ids })))
     .map(({ end, ids }) => ({ kind: "task_await", end, ids }));
 
@@ -2040,6 +2054,7 @@ describe("every way a group's results are taken", () => {
       await settleIn(2 * k);
       let waiting: Promise<unknown>;
       let settled: () => boolean;
+      let stop: AbortController | undefined;
       if (waiter.kind === "call") {
         if (call == null) throw new Error("a call waiter comes with a foreground launch");
         waiting = call;
@@ -2049,8 +2064,19 @@ describe("every way a group's results are taken", () => {
           waiter.end === "snapshot" ? 0 : waiter.end === "runs out" ? RUNS_OUT_MS / 1000 : 60;
         const ids =
           waiter.ids === "all" ? candidates.map((c) => c.handleId) : [candidates[0].handleId];
-        waiting = s.taskAwait(ids, timeoutSecs);
-        settled = recordTake(waiting);
+        if (waiter.end === "interrupted") {
+          // A wait that returned before the user stopped the turn did reach the creator.
+          const interrupt = new AbortController();
+          stop = interrupt;
+          const call = s.taskAwait(ids, timeoutSecs, interrupt.signal);
+          waiting = call.catch(() => undefined);
+          settled = recordTake(
+            call.then((result) => (interrupt.signal.aborted ? Promise.reject(new Error()) : result))
+          );
+        } else {
+          waiting = s.taskAwait(ids, timeoutSecs);
+          settled = recordTake(waiting);
+        }
       }
       if (waiter.end !== "snapshot") {
         await waitForCondition(() => settled() || s.taskService.isForegroundAwaiting(s.creator), {
@@ -2061,6 +2087,7 @@ describe("every way a group's results are taken", () => {
       if (waiter.end === "queued message") {
         s.taskService.backgroundForegroundWaitsForWorkspace(s.creator);
       }
+      stop?.abort();
       await waiting;
     }
     await settleIn(2 * order.waiters.length);
