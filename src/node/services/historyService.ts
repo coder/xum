@@ -1980,8 +1980,9 @@ export class HistoryService {
     file: string | PinnedHistoryFile | undefined,
     n: number
   ): Promise<MuxMessage[]> {
-    const pinned =
-      typeof file === "string" ? await this.openHistoryFile(file, () => true) : (file ?? null);
+    // Only a missing file has no tail: a stat that fails otherwise must not read as an empty
+    // history, or appendToHistoryIfTailMatches reports a tail mismatch for a tail that matches.
+    const pinned = typeof file === "string" ? await this.openHistoryFile(file) : (file ?? null);
     if (pinned === null) return [];
     const { handle: fh, size: fileSize } = pinned;
     try {
