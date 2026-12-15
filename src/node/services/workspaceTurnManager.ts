@@ -3921,6 +3921,39 @@ export class WorkspaceTurnManager {
   }
 
   /**
+   * Each target whose patch a completed workspace turn keeps in its owner's store, once per owner
+   * and target, with the agent its latest completed turn ran: startup recovery resumes a patch
+   * left pending. A sub-agent target's patch is its parent's (its own recovery), and one on its
+   * owner's checkout has none. A target that is gone stays, so its pending patch can fail.
+   */
+  async listCompletedTurnPatchTargets(): Promise<
+    Array<{ ownerWorkspaceId: string; workspaceId: string; archived: boolean; agentId?: string }>
+  > {
+    const cfg = this.config.loadConfigOrDefault();
+    const records = await this.taskHandleStore.listAllWorkspaceTurns({ statuses: ["completed"] });
+    const latest = new Map<
+      string,
+      { ownerWorkspaceId: string; workspaceId: string; archived: boolean; agentId?: string }
+    >();
+    for (const record of records.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+      const target = findWorkspaceEntry(cfg, record.workspaceId)?.workspace;
+      if (
+        target?.parentWorkspaceId != null ||
+        this.workspaceTurnTargetSharesOwnerCheckout(record.workspaceId)
+      ) {
+        continue;
+      }
+      latest.set(`${record.ownerWorkspaceId}/${record.workspaceId}`, {
+        ownerWorkspaceId: record.ownerWorkspaceId,
+        workspaceId: record.workspaceId,
+        archived: target != null && isWorkspaceArchived(target.archivedAt, target.unarchivedAt),
+        agentId: record.finalMessageRef?.agentId,
+      });
+    }
+    return [...latest.values()];
+  }
+
+  /**
    * The key of the patch a task ID names in its owner's store: a workspace turn's patch is kept
    * under its target workspace, so the handle ID a turn's result shows applies as given. Any
    * other ID (and a handle this owner does not own) names itself.

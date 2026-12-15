@@ -9,6 +9,11 @@ import type { StreamEndEvent } from "@/common/types/stream";
 import type { Workspace as WorkspaceConfigEntry } from "@/node/config";
 import { HistoryService } from "@/node/services/historyService";
 import { InitStateManager } from "@/node/services/initStateManager";
+import {
+  readSubagentGitPatchArtifact,
+  upsertSubagentGitPatchArtifact,
+} from "@/node/services/subagentGitPatchArtifacts";
+import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import { flushTerminalAttentionDrains } from "@/node/services/taskService.shared.testHarness";
 import {
@@ -475,4 +480,55 @@ describe("a workspace turn's patch, end to end", () => {
     expect(result?.status).toBe("completed");
     expect(handedBackPatch(result)).toBeUndefined();
   });
+
+  for (const scenario of ["kept", "gone"] as const) {
+    test(`startup ${scenario === "kept" ? "makes" : "fails"} a completed turn's pending patch when its target is ${scenario}`, async () => {
+      const s = await setUpTurnStack(rootDir, (projectPath) =>
+        scenario === "kept" ? [worktreeTarget(rootDir, projectPath, "target", "exec")] : []
+      );
+      if (scenario === "kept") {
+        const targetPath = await existingTarget(s, "target");
+        gitIn(targetPath, "commit", "--allow-empty", "-qm", "the turn's work");
+      }
+      // Xum stopped after the turn completed and before its patch was made.
+      await new TaskHandleStore(s.config).upsertWorkspaceTurn(
+        workspaceTurnRecord(s.owner, "target", "wst_done", "completed", {
+          createdWorkspace: true,
+          finalMessageRef: { messageId: "msg-done", agentId: "exec" },
+        })
+      );
+      const ownerSessionDir = path.join(s.config.sessionsDir, s.owner);
+      await upsertSubagentGitPatchArtifact({
+        locks: nodeSessionLocks,
+        workspaceId: s.owner,
+        workspaceSessionDir: ownerSessionDir,
+        childTaskId: "target",
+        updater: () => ({
+          childTaskId: "target",
+          parentWorkspaceId: s.owner,
+          createdAtMs: 1,
+          status: "pending",
+          projectArtifacts: [
+            {
+              projectPath: s.projectPath,
+              projectName: "repo",
+              storageKey: "repo",
+              status: "pending",
+            },
+          ],
+          readyProjectCount: 0,
+          failedProjectCount: 0,
+          skippedProjectCount: 0,
+          totalCommitCount: 0,
+        }),
+      });
+
+      await s.taskService.runStartupHousekeeping();
+      await s.taskService.waitForPatchGeneration("target");
+
+      expect(await readSubagentGitPatchArtifact(ownerSessionDir, "target")).toMatchObject(
+        scenario === "kept" ? { status: "ready", totalCommitCount: 1 } : { status: "failed" }
+      );
+    });
+  }
 });

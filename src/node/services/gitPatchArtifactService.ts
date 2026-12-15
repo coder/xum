@@ -438,9 +438,15 @@ export class GitPatchArtifactService {
     const childEntry = findWorkspaceEntry(cfg, childWorkspaceId);
 
     // No entry: no persisted agent id, so no patch (#6426 narrows it once for the trust read).
-    if (childEntry == null || childEntry.workspace.kind === "scratch") {
+    if (childEntry == null) {
+      await this.failPendingPatchOfMissingTask(
+        parentWorkspaceId,
+        childWorkspaceId,
+        existingArtifact
+      );
       return;
     }
+    if (childEntry.workspace.kind === "scratch") return;
 
     // Only exec-like subagents are expected to make commits that should be handed back to the parent.
     // NOTE: Custom agents can inherit from exec (base: exec). Those should also generate patches,
@@ -630,6 +636,22 @@ export class GitPatchArtifactService {
         }
       });
     this.completionCallbacksByTaskId.set(childWorkspaceId, completionJob);
+  }
+
+  /**
+   * A pending patch whose task's row is gone can never be made: generate() fails it, as it fails
+   * one whose row vanished mid-generation ("Task workspace not found in config."). Startup
+   * recovery reaches here for a completed workspace turn whose target was removed.
+   */
+  private async failPendingPatchOfMissingTask(
+    parentWorkspaceId: string,
+    childWorkspaceId: string,
+    existingArtifact: SubagentGitPatchArtifact | null
+  ): Promise<void> {
+    if (existingArtifact?.status !== "pending" || this.pendingJobsByTaskId.has(childWorkspaceId)) {
+      return;
+    }
+    await this.generate(parentWorkspaceId, childWorkspaceId);
   }
 
   private async generate(parentWorkspaceId: string, childWorkspaceId: string): Promise<void> {

@@ -4507,6 +4507,17 @@ async function runtimePathExists(runtime: Runtime, path: string): Promise<boolea
   }
 }
 
+/** A patch startup recovery resumes (listPatchRecoveryCandidates), and the store that keeps it. */
+interface PatchRecoveryCandidate {
+  parentWorkspaceId: string;
+  childWorkspaceId: string;
+  archived: boolean;
+  /** The agent the task's last turn ran, when its store knows it (a workspace turn's record). */
+  agentId?: string;
+  /** Resume only an artifact left pending, never start one. */
+  onlyPending: boolean;
+}
+
 /**
  * A launched task's base commits in its materialized checkout: each project's HEAD, keyed by
  * project path, and the parent project's. The reserved launch and a direct Task.create launch
@@ -7356,6 +7367,38 @@ export class TaskService implements AgentTaskIntegration {
    * `options.signal` (aborted by dispose) stops the pass at the next step boundary so teardown
    * neither waits for nor races housekeeping against disposed services.
    */
+  /**
+   * The patches startup recovery resumes: each reported sub-agent's in its parent's store (one with
+   * no artifact yet too), and each completed workspace turn's target's in its owner's store (only
+   * one left pending: a completed turn wrote its pending artifact before its record, if any).
+   */
+  private async listPatchRecoveryCandidates(
+    reportedTasks: readonly WorkspaceConfigEntry[]
+  ): Promise<PatchRecoveryCandidate[]> {
+    const subAgents = reportedTasks.flatMap((task) =>
+      task.parentWorkspaceId != null && task.id != null
+        ? [
+            {
+              parentWorkspaceId: task.parentWorkspaceId,
+              childWorkspaceId: task.id,
+              archived: isWorkspaceArchived(task.archivedAt, task.unarchivedAt),
+              onlyPending: false,
+            },
+          ]
+        : []
+    );
+    const turnTargets = (await this.getWorkspaceTurnManager().listCompletedTurnPatchTargets()).map(
+      (target) => ({
+        parentWorkspaceId: target.ownerWorkspaceId,
+        childWorkspaceId: target.workspaceId,
+        archived: target.archived,
+        agentId: target.agentId,
+        onlyPending: true,
+      })
+    );
+    return [...subAgents, ...turnTargets];
+  }
+
   async runStartupHousekeeping(options?: { signal?: AbortSignal }): Promise<void> {
     const startupStartedAt = Date.now();
     const cancelled = (): boolean => options?.signal?.aborted === true;
@@ -7374,15 +7417,13 @@ export class TaskService implements AgentTaskIntegration {
       string,
       Awaited<ReturnType<typeof readSubagentGitPatchArtifactsFile>>
     >();
-    for (const task of completedReportTasks) {
+    for (const task of await this.listPatchRecoveryCandidates(completedReportTasks)) {
       if (cancelled()) return;
-      if (!task.parentWorkspaceId) continue;
       // Archived checkouts may be absent; recover their artifacts after unarchive restores them.
-      if (isWorkspaceArchived(task.archivedAt, task.unarchivedAt)) continue;
+      if (task.archived) continue;
       // A reported task that is streaming again (a client reactivated it) may be committing;
       // the continuation refresh that runs when that turn ends generates its artifact.
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-      if (this.aiService.isStreaming(task.id!)) continue;
+      if (this.aiService.isStreaming(task.childWorkspaceId)) continue;
       try {
         let artifacts = patchArtifactsByParent.get(task.parentWorkspaceId);
         if (!artifacts) {
@@ -7391,23 +7432,21 @@ export class TaskService implements AgentTaskIntegration {
           );
           patchArtifactsByParent.set(task.parentWorkspaceId, artifacts);
         }
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-        const artifact = artifacts.artifactsByChildTaskId[task.id!];
-        if (artifact != null && artifact.status !== "pending") continue;
+        const artifact = artifacts.artifactsByChildTaskId[task.childWorkspaceId];
+        if (artifact != null ? artifact.status !== "pending" : task.onlyPending) continue;
 
         // Pass the loop snapshot: reloading config.json per reported task made this pass scale
         // with (reported tasks x config size) on large deployments.
         await this.gitPatchArtifactService.maybeStartGeneration(
           task.parentWorkspaceId,
-          // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-          task.id!,
+          task.childWorkspaceId,
           (wsId) => this.requestReportedTaskCleanupRecheck(wsId),
-          { config }
+          { config, agentId: task.agentId }
         );
       } catch (error: unknown) {
         log.error("Failed to resume subagent git patch generation on startup", {
           parentWorkspaceId: task.parentWorkspaceId,
-          childWorkspaceId: task.id,
+          childWorkspaceId: task.childWorkspaceId,
           error,
         });
       }
