@@ -1,0 +1,155 @@
+import * as path from "path";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  createTestConfig,
+  createWorkspaceServiceMocks,
+  projectWorkspace,
+  saveWorkspacesWithCheckouts as saveWorkspaces,
+  testTaskSettings,
+} from "@/node/services/taskService.testHarness";
+import {
+  createTaskServiceHarness,
+  createTaskServiceTestRoot,
+  removeTaskServiceTestRoot,
+} from "@/node/services/taskService.shared.testHarness";
+
+// Discovery reads the creator tree that messaging routes by (#8700): a workspace that
+// task(kind: "workspace") created belongs to its creator's tree, so task_list scope "tree" and
+// instance discovery show it there, with the relationship a send to it would have.
+describe("TaskService discovery in the creator tree", () => {
+  let rootDir: string;
+  beforeEach(async () => {
+    rootDir = await createTaskServiceTestRoot();
+  });
+  afterEach(async () => {
+    await removeTaskServiceTestRoot(rootDir);
+  });
+
+  async function setUp() {
+    const config = await createTestConfig(rootDir);
+    const projectPath = path.join(rootDir, "repo");
+    const local = { runtimeConfig: { type: "local" as const } };
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        projectWorkspace(projectPath, "creator", "creator", local),
+        projectWorkspace(projectPath, "created", "created", {
+          ...local,
+          creatorWorkspaceId: "creator",
+        }),
+        projectWorkspace(projectPath, "sub-agent", "sub-agent", {
+          ...local,
+          parentWorkspaceId: "creator",
+          creatorWorkspaceId: "creator",
+          taskStatus: "running",
+        }),
+        projectWorkspace(projectPath, "made-child", "made-child", {
+          ...local,
+          parentWorkspaceId: "created",
+          creatorWorkspaceId: "created",
+          taskStatus: "running",
+        }),
+        // Opted in to unrelated messaging, yet in the caller's tree: a sibling, not unrelated.
+        projectWorkspace(projectPath, "other-created", "other-created", {
+          ...local,
+          creatorWorkspaceId: "creator",
+          unrelatedWorkspaceConsent: "consent-other",
+        }),
+        projectWorkspace(projectPath, "outsider", "outsider", {
+          ...local,
+          unrelatedWorkspaceConsent: "consent-outsider",
+        }),
+      ],
+      testTaskSettings()
+    );
+    const { workspaceService } = createWorkspaceServiceMocks();
+    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    return { taskService };
+  }
+
+  function relationships<T extends { relationship: string }>(
+    rows: readonly T[],
+    idOf: (row: T) => string
+  ): Record<string, string> {
+    return Object.fromEntries(rows.map((row) => [idOf(row), row.relationship]));
+  }
+
+  test("a created workspace's tree is its creator's, with each member's relationship", async () => {
+    const { taskService } = await setUp();
+
+    const tree = taskService.listTaskTreeAgents("created");
+
+    expect(tree).toMatchObject({ rootWorkspaceId: "creator", rootRelationship: "ancestor" });
+    expect(relationships(tree.tasks, (task) => task.taskId)).toEqual({
+      "sub-agent": "sibling",
+      "made-child": "descendant",
+    });
+    expect(tree).toMatchObject({
+      createdWorkspaces: [
+        { workspaceId: "created", relationship: "self", depth: 1 },
+        { workspaceId: "other-created", relationship: "sibling", depth: 1 },
+      ],
+    });
+  });
+
+  test("a creator's tree lists the workspaces it created and theirs", async () => {
+    const { taskService } = await setUp();
+
+    const tree = taskService.listTaskTreeAgents("creator");
+
+    expect(tree).toMatchObject({ rootWorkspaceId: "creator", rootRelationship: "self" });
+    expect(
+      tree.tasks.map(({ taskId, relationship, depth }) => ({ taskId, relationship, depth }))
+    ).toEqual(
+      expect.arrayContaining([
+        { taskId: "sub-agent", relationship: "descendant", depth: 1 },
+        { taskId: "made-child", relationship: "descendant", depth: 2 },
+      ])
+    );
+    expect(tree).toMatchObject({
+      createdWorkspaces: [
+        { workspaceId: "created", relationship: "descendant", depth: 1 },
+        { workspaceId: "other-created", relationship: "descendant", depth: 1 },
+      ],
+    });
+  });
+
+  test("a sub-agent of a created workspace sees both creators as ancestors", async () => {
+    const { taskService } = await setUp();
+
+    const tree = taskService.listTaskTreeAgents("made-child");
+
+    expect(tree).toMatchObject({ rootWorkspaceId: "creator", rootRelationship: "ancestor" });
+    expect(tree).toMatchObject({
+      createdWorkspaces: [
+        { workspaceId: "created", relationship: "ancestor" },
+        { workspaceId: "other-created", relationship: "sibling" },
+      ],
+    });
+  });
+
+  test("instance discovery takes the caller's line from the creator tree", async () => {
+    const { taskService } = await setUp();
+
+    const rowsFor = (caller: string) =>
+      Object.fromEntries(
+        taskService
+          .listInstanceWorkspaces(caller, {})
+          .rows.map((row) => [row.workspaceId, row.relationship])
+      );
+
+    // The creator never opted in, but it is the caller's root. A sibling in the same tree is not
+    // "unrelated", so this address book leaves it to task_list scope "tree".
+    expect(rowsFor("created")).toEqual({
+      creator: "ancestor",
+      created: "self",
+      outsider: "unrelated",
+    });
+    expect(rowsFor("made-child")).toEqual({
+      creator: "ancestor",
+      created: "ancestor",
+      outsider: "unrelated",
+    });
+  });
+});

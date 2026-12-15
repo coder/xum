@@ -49,6 +49,22 @@ describe("partitionArchivedHistoryRows", () => {
     ).toEqual({ rows: ["root", "other"], folded: { root: ["grandchild", "child"] } });
   });
 
+  // A workspace that task(kind: "workspace") created names its creator without a parent, and
+  // the creator's archive cascades over it (#8700): its row folds in like a sub-agent's.
+  test("folds the workspaces a creator's tasks created into the creator's archived row", () => {
+    const workspaces = [
+      archived("creator"),
+      archived("created", { creatorWorkspaceId: "creator" }),
+      archived("created-child", { creatorWorkspaceId: "created", parentWorkspaceId: "created" }),
+      archived("made-by-live", { creatorWorkspaceId: "live-creator" }),
+    ];
+
+    expect(partition(workspaces, ["live-creator"])).toEqual({
+      rows: ["creator", "made-by-live"],
+      folded: { creator: ["created", "created-child"] },
+    });
+  });
+
   test("lists sub-agents whose parent is live or gone, so they stay restorable", () => {
     expect(
       partition(

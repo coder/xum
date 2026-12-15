@@ -494,6 +494,47 @@ describe("ArchivedWorkspaces", () => {
     expect(removeWorkspaceMock.mock.calls.every((call) => call[1]?.force === true)).toBe(true);
   });
 
+  test("bulk deletion removes the workspaces a creator's tasks created before the creator", async () => {
+    const creator = createWorkspace({ id: "creator", name: "creator" });
+    const created = createWorkspace({
+      id: "created",
+      name: "created",
+      creatorWorkspaceId: creator.id,
+    });
+    const deeper = createWorkspace({
+      id: "deeper",
+      name: "deeper",
+      creatorWorkspaceId: created.id,
+    });
+
+    const view = render(
+      <ArchivedWorkspaces
+        projectPath={creator.projectPath}
+        projectName={creator.projectName}
+        workspaces={[creator, deeper, created]}
+        onWorkspacesChanged={onWorkspacesChangedMock}
+      />
+    );
+
+    fireEvent.click(view.getByLabelText("Expand archived workspaces"));
+    fireEvent.click(await waitFor(() => view.getByLabelText("Select creator")));
+    // Archived with their creator, so the creator's row stands for them.
+    expect(view.queryByLabelText("Select created")).toBeNull();
+    expect(view.getByText("Archived Workspaces (1)")).toBeTruthy();
+    fireEvent.click(view.getByLabelText("Delete selected"));
+    fireEvent.click(view.getByRole("button", { name: "Yes, delete 3" }));
+
+    await waitFor(() => {
+      expect(removeWorkspaceMock).toHaveBeenCalledTimes(3);
+    });
+    // Deepest first, so each one's usage rolls into a creator that is still there.
+    expect(removeWorkspaceMock.mock.calls.map((call) => call[0])).toEqual([
+      deeper.id,
+      created.id,
+      creator.id,
+    ]);
+  });
+
   test("a selected row that folds under a newly archived parent leaves the selection", async () => {
     const parent = createWorkspace({ id: "parent", name: "parent" });
     const child = createWorkspace({ id: "child", name: "child", parentWorkspaceId: parent.id });
