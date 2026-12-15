@@ -368,6 +368,30 @@ describe("a best-of 3 of workspace turns", () => {
     expect(s.wakes()).toEqual([]);
   });
 
+  test("a foreground call sent to the background returns no report, and the group wakes its creator once", async () => {
+    const s = await setUp();
+    const call = s.runTask(BEST_OF_3);
+    const [first, second, third] = await createdCandidates(s, 3, call);
+    await s.finish(first, "answer 0");
+
+    // A message queued for the creator sends its foreground waits to the background.
+    expect(s.taskService.backgroundForegroundWaitsForWorkspace(s.creator)).toBe(2);
+    const result = await call;
+    expect(result).toMatchObject({
+      status: "running",
+      taskIds: [first.handleId, second.handleId, third.handleId],
+    });
+    expect(result.reports).toBeUndefined();
+
+    await s.finish(second, "answer 1");
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+    await s.finish(third, "answer 2");
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toHaveLength(1);
+    for (const record of [first, second, third]) expect(s.wakes()[0]).toContain(record.handleId);
+  });
+
   test("task_await on one candidate waits for the whole group and returns every candidate once", async () => {
     const s = await setUp();
     await s.runTask({ ...BEST_OF_3, run_in_background: true });
