@@ -128,7 +128,7 @@ describe("a workspace turn's new workspace and the project's init hook", () => {
     workspaceService.setAgentTaskIntegration(
       taskService as unknown as Parameters<WorkspaceService["setAgentTaskIntegration"]>[0]
     );
-    return { workspaceTurnManager, initStateManager };
+    return { workspaceTurnManager, initStateManager, workspaceService };
   }
 
   async function hookRuns(hookLog: string): Promise<string[]> {
@@ -141,6 +141,47 @@ describe("a workspace turn's new workspace and the project's init hook", () => {
       .toString()
       .split("\n")
       .filter((line) => line.length > 0);
+  }
+
+  /** Commits files to the owner's branch, which a new workspace checks out; null deletes one. */
+  async function commitToOwner(ownerCheckout: string, files: Record<string, string | null>) {
+    for (const [relativePath, content] of Object.entries(files)) {
+      const filePath = path.join(ownerCheckout, relativePath);
+      if (content === null) {
+        await fs.rm(filePath);
+        continue;
+      }
+      await fs.mkdir(path.dirname(filePath), { recursive: true });
+      await fs.writeFile(filePath, content, { mode: 0o755 });
+    }
+    execFileSync("git", ["add", "-A"], { cwd: ownerCheckout });
+    execFileSync("git", ["commit", "-q", "-m", "owner change"], { cwd: ownerCheckout });
+  }
+
+  function agentDefinition(extraFrontmatterLines: string[]): string {
+    return [
+      "---",
+      "name: Late",
+      "description: An agent the init hook may rewrite",
+      "base: exec",
+      ...extraFrontmatterLines,
+      "---",
+      "Body.",
+      "",
+    ].join("\n");
+  }
+
+  /** Makes the next new workspace's create() resolve only once its init has ended. */
+  function finishInitBeforeCreateResolves(
+    workspaceService: WorkspaceService,
+    initStateManager: InitStateManager
+  ) {
+    const create = workspaceService.create.bind(workspaceService);
+    workspaceService.create = async (...args: Parameters<WorkspaceService["create"]>) => {
+      const result = await create(...args);
+      if (result.success) await initStateManager.waitForInit(result.data.metadata.id);
+      return result;
+    };
   }
 
   function workspaceIds(config: Config): string[] {
@@ -191,36 +232,119 @@ describe("a workspace turn's new workspace and the project's init hook", () => {
     expect(await hookRuns(hookLog)).toEqual([]);
   });
 
+  // A hook can install or rewrite agent definitions, so a refusal in the created workspace while
+  // its init hook may still run is not final: the workspace stays, owned by the caller, and a
+  // mode="existing" retry once init ends can succeed. The hook here rewrites the agent's definition
+  // without its refusal once the test releases it.
+  test.each([
+    ["hidden", "not selectable", ["ui:", "  hidden: true"]],
+    ["disabled", "disabled", ["disabled: true"]],
+  ] as const)(
+    "a %s agent the running init hook still rewrites keeps the workspace for a retry",
+    async (_kind, verdict, refusingLines) => {
+      const { config, workspaceTurnManager, initStateManager, projectPath, ownerCheckout } =
+        await setUp();
+      const release = path.join(rootDir, "release-init-hook");
+      await commitToOwner(ownerCheckout, {
+        ".mux/agents/late.md": agentDefinition([...refusingLines]),
+        ".xum/init": [
+          "#!/usr/bin/env bash",
+          `for _ in $(seq 400); do [ -e ${JSON.stringify(release)} ] && break; sleep 0.05; done`,
+          `cat > .mux/agents/late.md <<'DEFINITION'`,
+          agentDefinition([]) + "DEFINITION",
+          "",
+        ].join("\n"),
+      });
+      try {
+        const created = await workspaceTurnManager.createWorkspaceTurn({
+          ownerWorkspaceId: OWNER_ID,
+          agentId: "late",
+          prompt: "go",
+          title: "Turn for late",
+          workspace: { mode: "new", branchName: "turn-branch" },
+        });
+
+        const error = created.success ? "" : created.error;
+        expect(error).toContain(verdict);
+        expect(error).toContain("could not be verified yet");
+        const targetId = workspaceIds(config).find((id) => id !== OWNER_ID);
+        expect(targetId).toBeDefined();
+        if (targetId == null) return;
+        expect(branches(projectPath)).toContain("turn-branch");
+
+        await fs.writeFile(release, "");
+        await initStateManager.waitForInit(targetId);
+        const retried = await workspaceTurnManager.createWorkspaceTurn({
+          ownerWorkspaceId: OWNER_ID,
+          agentId: "late",
+          prompt: "go",
+          title: "Retry for late",
+          workspace: { mode: "existing", workspaceId: targetId },
+        });
+        expect(retried.success).toBe(true);
+      } finally {
+        await fs.writeFile(release, "");
+      }
+    }
+  );
+
   // An explicit branchName keeps the owner's checkout from vouching for the target, so the agent
-  // check runs in the created workspace. A hidden or disabled agent there is final: the refusal
-  // must not invite a retry, and the workspace made only for this turn goes, disposable or not.
+  // check runs in the created workspace. A hidden or disabled agent there is final once no init
+  // hook can change it: the refusal must not invite a retry, and the workspace made only for this
+  // turn goes, disposable or not.
   describe("a final refusal in the created workspace", () => {
     test.each([
       ["compact", "not selectable"],
       ["plain", "disabled"],
-    ] as const)("of %s says so and removes that workspace", async (agentId, verdict) => {
-      const { config, workspaceTurnManager, projectPath } = await setUp();
+    ] as const)(
+      "of %s without an init hook says so and removes that workspace",
+      async (agentId, verdict) => {
+        const { config, workspaceTurnManager, projectPath, ownerCheckout } = await setUp();
+        await commitToOwner(ownerCheckout, { ".xum/init": null });
+
+        const created = await workspaceTurnManager.createWorkspaceTurn({
+          ownerWorkspaceId: OWNER_ID,
+          agentId,
+          prompt: "go",
+          title: `Turn for ${agentId}`,
+          workspace: { mode: "new", branchName: "turn-branch" },
+        });
+
+        const error = created.success ? "" : created.error;
+        expect(error).toContain(verdict);
+        expect(error).not.toContain("could not be verified yet");
+        expect(error).not.toContain("retried");
+        expect(workspaceIds(config)).toEqual([OWNER_ID]);
+        expect(await fs.readdir(path.join(rootDir, "src", "repo"))).toEqual(["owner"]);
+        expect(branches(projectPath)).not.toContain("turn-branch");
+      }
+    );
+
+    test("after the init hook finished says so and removes that workspace", async () => {
+      const { config, workspaceTurnManager, workspaceService, initStateManager, hookLog } =
+        await setUp();
+      finishInitBeforeCreateResolves(workspaceService, initStateManager);
 
       const created = await workspaceTurnManager.createWorkspaceTurn({
         ownerWorkspaceId: OWNER_ID,
-        agentId,
+        agentId: "compact",
         prompt: "go",
-        title: `Turn for ${agentId}`,
+        title: "Turn for compact",
         workspace: { mode: "new", branchName: "turn-branch" },
       });
 
+      expect(await hookRuns(hookLog)).toHaveLength(1);
       const error = created.success ? "" : created.error;
-      expect(error).toContain(verdict);
+      expect(error).toContain("not selectable");
       expect(error).not.toContain("could not be verified yet");
-      expect(error).not.toContain("retried");
       expect(workspaceIds(config)).toEqual([OWNER_ID]);
       expect(await fs.readdir(path.join(rootDir, "src", "repo"))).toEqual(["owner"]);
-      expect(branches(projectPath)).not.toContain("turn-branch");
     });
 
     test("keeps a branch the workspace only reused", async () => {
-      const { config, workspaceTurnManager, projectPath } = await setUp();
-      execFileSync("git", ["branch", "existing"], { cwd: projectPath });
+      const { config, workspaceTurnManager, projectPath, ownerCheckout } = await setUp();
+      await commitToOwner(ownerCheckout, { ".xum/init": null });
+      execFileSync("git", ["branch", "existing"], { cwd: ownerCheckout });
 
       const created = await workspaceTurnManager.createWorkspaceTurn({
         ownerWorkspaceId: OWNER_ID,
@@ -235,7 +359,8 @@ describe("a workspace turn's new workspace and the project's init hook", () => {
       expect(branches(projectPath)).toContain("existing");
     });
 
-    // isolation "none": the target shares the owner's checkout, which its removal must keep.
+    // isolation "none": the target shares the owner's checkout, which its removal must keep. A
+    // shared checkout runs no init, so the owner's hook does not make the refusal wait.
     test("on the owner's own checkout removes only the turn's row", async () => {
       const { config, workspaceTurnManager, projectPath, ownerCheckout } = await setUp();
 
@@ -248,10 +373,74 @@ describe("a workspace turn's new workspace and the project's init hook", () => {
         workspace: { mode: "new", branchName: "turn-branch" },
       });
 
-      expect(created.success ? "" : created.error).toContain("not selectable");
+      const error = created.success ? "" : created.error;
+      expect(error).toContain("not selectable");
+      expect(error).not.toContain("could not be verified yet");
       expect(workspaceIds(config)).toEqual([OWNER_ID]);
       expect(await fs.readdir(ownerCheckout)).toContain("README.md");
       expect(branches(projectPath)).toContain("owner");
+    });
+
+    // The branch's directory is turn-branch, so the error names the branch apart from the path.
+    // chmod cannot stop root from deleting, so the partial removal needs an ordinary user.
+    test.skipIf(process.getuid?.() === 0)(
+      "that its removal cannot finish names the checkout and the branch it left",
+      async () => {
+        const { config, workspaceTurnManager, workspaceService, projectPath, ownerCheckout } =
+          await setUp();
+        await commitToOwner(ownerCheckout, { ".xum/init": null, "locked/kept.txt": "kept\n" });
+        const checkout = path.join(rootDir, "src", "repo", "turn-branch");
+        const lockedDir = path.join(checkout, "locked");
+        const create = workspaceService.create.bind(workspaceService);
+        workspaceService.create = async (...args: Parameters<WorkspaceService["create"]>) => {
+          const result = await create(...args);
+          if (result.success) await fs.chmod(lockedDir, 0o555);
+          return result;
+        };
+        try {
+          const created = await workspaceTurnManager.createWorkspaceTurn({
+            ownerWorkspaceId: OWNER_ID,
+            agentId: "compact",
+            prompt: "go",
+            title: "Turn for compact",
+            workspace: { mode: "new", branchName: "turn/branch" },
+          });
+
+          const error = created.success ? "" : created.error;
+          expect(error).toContain("not selectable");
+          expect(error).toContain(checkout);
+          expect(error).toContain("turn/branch");
+          expect(workspaceIds(config)).toEqual([OWNER_ID]);
+          expect(await fs.readdir(checkout)).toContain("locked");
+          expect(branches(projectPath)).toContain("turn/branch");
+        } finally {
+          await fs.chmod(lockedDir, 0o755).catch(() => undefined);
+        }
+      }
+    );
+
+    test("whose removal fails names the workspace it left", async () => {
+      const { config, workspaceTurnManager, workspaceService, projectPath, ownerCheckout } =
+        await setUp();
+      await commitToOwner(ownerCheckout, { ".xum/init": null });
+      workspaceService.removeWhileTaskTreeLocked = () =>
+        Promise.resolve(Err("injected removal failure"));
+
+      const created = await workspaceTurnManager.createWorkspaceTurn({
+        ownerWorkspaceId: OWNER_ID,
+        agentId: "compact",
+        prompt: "go",
+        title: "Turn for compact",
+        workspace: { mode: "new", branchName: "turn/branch" },
+      });
+
+      const error = created.success ? "" : created.error;
+      expect(error).toContain("not selectable");
+      expect(error).toContain("injected removal failure");
+      expect(error).toContain(path.join(rootDir, "src", "repo", "turn-branch"));
+      expect(error).toContain("turn/branch");
+      expect(workspaceIds(config)).toHaveLength(2);
+      expect(branches(projectPath)).toContain("turn/branch");
     });
   });
 });
