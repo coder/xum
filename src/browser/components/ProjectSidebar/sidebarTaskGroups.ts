@@ -96,32 +96,33 @@ function getGroupDescriptor(
   workspace: FrontendWorkspaceMetadata,
   hasChildren: (workspaceId: string) => boolean
 ): GroupDescriptor | null {
-  const parentWorkspaceId = workspace.parentWorkspaceId;
-  if (!parentWorkspaceId) {
-    return null;
-  }
   // Leaf-only rule (D4): a member that spawned its own sub-agents falls out of
   // the group and renders as a normal subtree.
   if (hasChildren(workspace.id)) {
     return null;
   }
 
+  // Best-of candidates group under their creator: task(kind: "workspace", n)
+  // candidates are root rows with no parent, and a sub-agent's creator is its
+  // parent, so sub-agent groups keep their storage key.
   const bestOfGroupId = workspace.bestOf?.groupId;
-  if (bestOfGroupId) {
+  const creatorWorkspaceId = getCreatorWorkspaceId(workspace);
+  if (bestOfGroupId && creatorWorkspaceId) {
     if ((workspace.bestOf?.total ?? 1) < 2) {
       return null;
     }
     return {
       id: bestOfGroupId,
       kind: "bestOf",
-      parentWorkspaceId,
-      storageKey: `task:${parentWorkspaceId}:${bestOfGroupId}`,
+      parentWorkspaceId: creatorWorkspaceId,
+      storageKey: `task:${creatorWorkspaceId}:${bestOfGroupId}`,
     };
   }
 
   // bestOf grouping wins when both are present (D3).
+  const parentWorkspaceId = workspace.parentWorkspaceId;
   const workflowRunId = workspace.workflowTask?.runId;
-  if (workflowRunId) {
+  if (parentWorkspaceId && workflowRunId) {
     return {
       id: workflowRunId,
       kind: "workflow",
