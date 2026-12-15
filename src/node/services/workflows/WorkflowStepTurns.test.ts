@@ -66,6 +66,7 @@ function createFakeStepTurns(options: { stepsRunOnTurns?: boolean } = {}) {
   const targetRunIds = new Map<string, string>();
   const created: TurnCreateArgs[] = [];
   const interrupted: string[] = [];
+  const stoppedTargets: string[] = [];
   const events: string[] = [];
   const flag = { stepsRunOnTurns: options.stepsRunOnTurns ?? true };
   let nextId = 0;
@@ -123,9 +124,13 @@ function createFakeStepTurns(options: { stepsRunOnTurns?: boolean } = {}) {
     stepsRunOnTurns: () => flag.stepsRunOnTurns,
     readTurnStructuredOutput: async (_owner, handleId) => structuredOutputs.get(handleId),
     targetWorkflowRunId: (workspaceId) => targetRunIds.get(workspaceId),
+    stopTargetDescendants: async (workspaceId) => {
+      stoppedTargets.push(workspaceId);
+    },
   };
   return {
     host,
+    stoppedTargets,
     records,
     structuredOutputs,
     targetRunIds,
@@ -441,6 +446,12 @@ describe("workflow steps on workspace turns", () => {
     const settled = mock(async () => undefined);
     await adapter.interruptRun({ onChildrenSettled: settled });
     expect(fake.interrupted).toEqual([timedOut.taskId, mine.taskId]);
+    // Each target of this run has its sub-agents stopped, an ended turn's included.
+    expect(fake.stoppedTargets).toEqual([
+      `target-${mine.taskId}`,
+      `target-${timedOut.taskId}`,
+      "target-wst_ended",
+    ]);
     expect(settled).toHaveBeenCalledTimes(1);
     expect(taskService.terminateAllDescendantAgentTasks).toHaveBeenCalledTimes(1);
   });
@@ -523,6 +534,7 @@ describe("workflow steps on a real turn manager", () => {
       turns: manager,
       config,
       stepsRunOnTurns: () => true,
+      stopTargetDescendants: () => Promise.resolve(),
     });
     const adapterFor = () =>
       new WorkflowTaskServiceAdapter({

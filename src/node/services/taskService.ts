@@ -6231,6 +6231,12 @@ export class TaskService implements AgentTaskIntegration {
       config: this.config,
       stepsRunOnTurns: () =>
         this.workspaceService.isExperimentEnabled(EXPERIMENT_IDS.WORKFLOW_STEPS_ON_WORKSPACE_TURNS),
+      // The stop-release hook makes the call wait until the stopped sub-agents settled.
+      stopTargetDescendants: async (targetWorkspaceId) => {
+        await this.terminateAllDescendantAgentTasks(targetWorkspaceId, {
+          onStopsReleased: () => Promise.resolve(),
+        });
+      },
     });
   }
 

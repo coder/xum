@@ -92,6 +92,7 @@ function createBackend() {
     stepsRunOnTurns: () => flag.stepsRunOnTurns,
     readTurnStructuredOutput: async () => undefined,
     targetWorkflowRunId: () => RUN_ID,
+    stopTargetDescendants: () => Promise.resolve(),
   } satisfies WorkflowStepTurnHost;
 
   const taskService = {

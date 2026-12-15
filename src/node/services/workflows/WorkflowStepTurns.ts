@@ -9,7 +9,7 @@ import type { Config } from "@/node/config";
 import { log } from "@/node/services/log";
 import { readSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
 import {
-  ACTIVE_WORKSPACE_TURN_TASK_STATUS_LIST,
+  isActiveWorkspaceTurnTaskStatus,
   WORKSPACE_TURN_DEFAULT_ERROR,
   WORKSPACE_TURN_EMPTY_REPORT_MARKDOWN,
   WORKSPACE_TURN_TASK_ID_PREFIX,
@@ -53,16 +53,24 @@ export interface WorkflowStepTurnHost {
   readTurnStructuredOutput(ownerWorkspaceId: string, handleId: string): Promise<unknown>;
   /** The workflow run whose step a turn's target runs (its row's workflowTask). */
   targetWorkflowRunId(targetWorkspaceId: string): string | undefined;
+  /**
+   * Stops the sub-agents a step's agent started in its target, its whole subtree, and resolves once
+   * their stops released. The target has no parent, so stopping the run's parent's descendants
+   * does not reach them.
+   */
+  stopTargetDescendants(targetWorkspaceId: string): Promise<void>;
 }
 
 export function createWorkflowStepTurnHost(deps: {
   turns: WorkflowStepTurnManager;
   config: Pick<Config, "loadConfigOrDefault" | "sessionsDir">;
   stepsRunOnTurns: () => boolean;
+  stopTargetDescendants: WorkflowStepTurnHost["stopTargetDescendants"];
 }): WorkflowStepTurnHost {
   return {
     turns: deps.turns,
     stepsRunOnTurns: deps.stepsRunOnTurns,
+    stopTargetDescendants: deps.stopTargetDescendants,
     readTurnStructuredOutput: async (ownerWorkspaceId, handleId) => {
       const sessionDir = path.join(deps.config.sessionsDir, ownerWorkspaceId);
       return (await readSubagentReportArtifact(sessionDir, handleId))?.structuredOutput;
@@ -266,14 +274,20 @@ export class WorkflowStepTurns {
   }
 
   /** Interrupts the owner's active turns that run a step of this run. */
+  /**
+   * Stops what this run's steps on turns run: each step target's sub-agents, leaves first as a
+   * sub-agent step's subtree stops, then the step's turn while it is active. A target whose turn
+   * ended can still have sub-agents running, so every target of the run with a row is visited;
+   * reading the run from the row comes first, before an interrupt can remove a disposable target.
+   */
   async interruptRun(): Promise<void> {
-    const active = await this.host.turns.listWorkspaceTurnTasks(this.ownerWorkspaceId, {
-      statuses: ACTIVE_WORKSPACE_TURN_TASK_STATUS_LIST,
-    });
-    for (const record of active) {
-      if (this.host.targetWorkflowRunId(record.workspaceId) === this.workflowRunId) {
-        await this.interrupt(record.handleId);
-      }
+    const records = await this.host.turns.listWorkspaceTurnTasks(this.ownerWorkspaceId);
+    const steps = records.filter(
+      (record) => this.host.targetWorkflowRunId(record.workspaceId) === this.workflowRunId
+    );
+    for (const record of steps) {
+      await this.host.stopTargetDescendants(record.workspaceId);
+      if (isActiveWorkspaceTurnTaskStatus(record.status)) await this.interrupt(record.handleId);
     }
   }
 

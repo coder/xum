@@ -53,14 +53,11 @@ export type ActiveWorkspaceTurnTaskStatus = Extract<
   "queued" | "starting" | "running"
 >;
 
-export const ACTIVE_WORKSPACE_TURN_TASK_STATUS_LIST: readonly WorkspaceTurnTaskStatus[] = [
+const ACTIVE_WORKSPACE_TURN_TASK_STATUSES = new Set<WorkspaceTurnTaskStatus>([
   "queued",
   "starting",
   "running",
-];
-const ACTIVE_WORKSPACE_TURN_TASK_STATUSES = new Set<WorkspaceTurnTaskStatus>(
-  ACTIVE_WORKSPACE_TURN_TASK_STATUS_LIST
-);
+]);
 
 export function isActiveWorkspaceTurnTaskStatus(
   status: WorkspaceTurnTaskStatus | null | undefined

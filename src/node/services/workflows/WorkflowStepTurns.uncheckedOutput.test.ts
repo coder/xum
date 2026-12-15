@@ -127,7 +127,12 @@ describe("a workflow step on a turn whose output no worker could check", () => {
       resolveWorkspaceTurnPatchKey: (...args) => manager.resolveWorkspaceTurnPatchKey(...args),
     };
     spyOn(taskService, "workflowStepTurnHost").mockReturnValue(
-      createWorkflowStepTurnHost({ turns, config, stepsRunOnTurns: () => true })
+      createWorkflowStepTurnHost({
+        turns,
+        config,
+        stepsRunOnTurns: () => true,
+        stopTargetDescendants: () => Promise.resolve(),
+      })
     );
 
     const store = new WorkflowRunStore({ sessionDir: path.join(config.sessionsDir, parentId) });

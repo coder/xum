@@ -403,12 +403,17 @@ export class WorkflowTaskServiceAdapter implements WorkflowTaskAdapter {
   }
 
   async interruptRun(options?: { onChildrenSettled?: () => Promise<void> }): Promise<void> {
-    // Turns first: onChildrenSettled runs once the sub-agents' stops released, after both.
+    // Turns first, their targets' sub-agents included: onChildrenSettled runs once the run's
+    // sub-agents' stops released too, after both.
     await this.stepTurns?.interruptRun();
+    const childrenSettled = once(options?.onChildrenSettled);
     await this.taskService.terminateAllDescendantAgentTasks?.(this.parentWorkspaceId, {
       workflowRunId: this.workflowRunId,
-      ...(options?.onChildrenSettled != null ? { onStopsReleased: options.onChildrenSettled } : {}),
+      ...(options?.onChildrenSettled != null ? { onStopsReleased: childrenSettled } : {}),
     });
+    // A run with no sub-agent of its own (each step on a turn) has no stop to release, and the
+    // task service then skips the hook; its children are settled here all the same.
+    await childrenSettled();
   }
 
   async onRunEnded(): Promise<void> {
@@ -682,6 +687,12 @@ function lifecycleForSubset(lifecycle: AgentTaskLifecycle, indexes: number[]): A
     retires: indexes.map((index) => lifecycle.retires?.[index]),
     onTaskCreated: (position, taskId) => lifecycle.onTaskCreated?.(indexes[position], taskId),
   };
+}
+
+/** `callback` (if any) run at most once, however often the result is called. */
+function once(callback: (() => Promise<void>) | undefined): () => Promise<void> {
+  let ran: Promise<void> | undefined;
+  return () => (ran ??= callback?.() ?? Promise.resolve());
 }
 
 function throwIfReservationCanceled(abortSignal: AbortSignal | undefined, stepId: string): void {
