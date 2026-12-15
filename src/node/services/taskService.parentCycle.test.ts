@@ -22,8 +22,9 @@ import { createTestToolConfig } from "@/node/services/tools/testHelpers";
 import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
 
 // Damaged config can give two sub-agents each other as parent. The creator links still form a
-// tree (root → cycle-a → cycle-b), so sends route there, but no walk up a parent chain ends.
-// Self-healing (AGENTS.md): such a send is refused, a report still settles, and neither throws.
+// tree (root → cycle-a → cycle-b → leaf → grandleaf), so sends route there, but no walk up a
+// parent chain from the cycle or below it ends. Self-healing (AGENTS.md): such a send is refused,
+// a report still settles, a stop or a removal still runs, and none of them throws or hangs.
 describe("TaskService in a parent cycle", () => {
   let rootDir: string;
   beforeEach(async () => {
@@ -56,6 +57,19 @@ describe("TaskService in a parent cycle", () => {
           creatorWorkspaceId: "cycle-a",
           taskExecutionId: "wst_cycle-b",
         }),
+        // A finished subtree below the cycle: its parent chain runs into the cycle.
+        projectWorkspace(projectPath, "leaf", "leaf", {
+          ...local,
+          taskStatus: "reported",
+          parentWorkspaceId: "cycle-b",
+          creatorWorkspaceId: "cycle-b",
+        }),
+        projectWorkspace(projectPath, "grandleaf", "grandleaf", {
+          ...local,
+          taskStatus: "reported",
+          parentWorkspaceId: "leaf",
+          creatorWorkspaceId: "leaf",
+        }),
         projectWorkspace(projectPath, "healthy", "healthy", {
           ...running,
           parentWorkspaceId: "root",
@@ -76,6 +90,7 @@ describe("TaskService in a parent cycle", () => {
       ["root", "cycle-b"],
       ["cycle-b", "healthy"],
       ["healthy", "cycle-a"],
+      ["root", "leaf"],
     ])("from %s to %s is refused", async (sender, target) => {
       const { taskService } = await setUp();
 
@@ -168,6 +183,37 @@ describe("TaskService in a parent cycle", () => {
 
     expect(findWorkspaceInConfig(config, child)?.taskStatus).toBe("reported");
     expect((await reportIn(config, parent, child))?.reportMarkdown).toBe(`report from ${child}`);
+  });
+
+  // A workspace's subtree is what lies below it, so a stop, an interrupt or a removal reaches it
+  // deepest first and never reaches the workspace's own parent, although in a cycle that parent
+  // is its child too.
+  describe("a subtree below a cycle member", () => {
+    test("task_stop from cycle-a stops cycle-b and leaves cycle-a, the caller, running", async () => {
+      const { config, taskService } = await setUp();
+
+      const result = await taskService.stopDescendantAgentTask("cycle-a", "cycle-b");
+
+      expect(result.success).toBe(true);
+      expect(findWorkspaceInConfig(config, "cycle-a")?.taskStatus).toBe("running");
+    });
+
+    test("a user's Stop of cycle-b interrupts what is below it, not its parent", async () => {
+      const { config, taskService } = await setUp();
+
+      const interrupted = await taskService.terminateAllDescendantAgentTasks("cycle-b");
+
+      expect(interrupted).not.toContain("cycle-a");
+      expect(findWorkspaceInConfig(config, "cycle-a")?.taskStatus).toBe("running");
+    });
+
+    test("a removal of cycle-b lists the workspaces below it, deepest first", async () => {
+      const { taskService } = await setUp();
+
+      const descendants = taskService.listWorkspaceRemovalDescendants("cycle-b");
+
+      expect(descendants.map((descendant) => descendant.workspaceId)).toEqual(["grandleaf", "leaf"]);
+    });
   });
 });
 
