@@ -336,6 +336,9 @@ function isSettledCandidateResult(result: { status: string } | undefined): boole
  * reach the creator together, once.
  */
 class AwaitedWorkspaceTurnGroups {
+  /** Groups found not whole at refresh: still creating, or with a member not awaited. */
+  private readonly incompleteGroupIds = new Set<string>();
+
   private constructor(
     /** The awaited IDs; a group's members keep candidate order, at the first one asked for. */
     readonly taskIds: readonly string[],
@@ -396,11 +399,36 @@ class AwaitedWorkspaceTurnGroups {
     return this.unitCount - open.size;
   }
 
+  /**
+   * Re-reads the groups once every awaited result is in. A group that still creates a candidate,
+   * or has a member this call did not await (created after it began), returns nothing yet: its
+   * results go out once, with the whole group.
+   */
+  async refresh(manager: WorkspaceTurnManager, ownerWorkspaceId: string): Promise<void> {
+    const groups = new Map([...this.groupByTaskId.values()].map((group) => [group.groupId, group]));
+    for (const group of groups.values()) {
+      const current = await manager.getWorkspaceTurnGroup?.(
+        ownerWorkspaceId,
+        group.members[0].handleId
+      );
+      if (
+        current != null &&
+        (current.creating ||
+          current.members.some((member) => !this.groupByTaskId.has(member.handleId)))
+      ) {
+        this.incompleteGroupIds.add(group.groupId);
+      }
+    }
+  }
+
   /** The result a settled candidate shows while another candidate of its group still runs. */
   heldResult(taskId: string, results: ReadonlyMap<string, { status: string }>) {
     const group = this.groupByTaskId.get(taskId);
     if (group == null || !isSettledCandidateResult(results.get(taskId))) return null;
-    if (group.members.every((member) => isSettledCandidateResult(results.get(member.handleId)))) {
+    if (
+      !this.incompleteGroupIds.has(group.groupId) &&
+      group.members.every((member) => isSettledCandidateResult(results.get(member.handleId)))
+    ) {
       return null;
     }
     return {
@@ -408,7 +436,7 @@ class AwaitedWorkspaceTurnGroups {
       taskId,
       handleKind: "workspace_turn" as const,
       workspaceId: group.members.find((member) => member.handleId === taskId)?.workspaceId,
-      note: `Finished; held until every candidate of its best-of group settles (${group.members.length} candidates).`,
+      note: `Finished; held until every candidate of its best-of group settles (${group.total} candidates).`,
     };
   }
 
@@ -1198,6 +1226,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       // those to land so every awaited task has a result before assembling the ordered array.
       await Promise.all(taskPromises);
 
+      await awaitedGroups.refresh(workspaceTurnManager, workspaceId);
       const results = uniqueTaskIds.map((taskId) => {
         const result = resultsByTaskId.get(taskId);
         assert(result != null, "every awaited task has a result once all promises settled");

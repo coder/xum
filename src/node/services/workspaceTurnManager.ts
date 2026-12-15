@@ -539,6 +539,11 @@ export interface WorkspaceTurnGroup {
   ownerWorkspaceId: string;
   groupId: string;
   total: number;
+  /**
+   * A candidate's create has not settled (beginWorkspaceTurnGroupCreate): that candidate is no
+   * member yet, so the group is not whole.
+   */
+  creating: boolean;
   /** In candidate order. */
   members: ReadonlyArray<{
     handleId: string;
@@ -589,9 +594,16 @@ function listWorkspaceTurnGroupRows(cfg: ProjectsConfig, groupId: string): Works
   return rows.sort((left, right) => left.index - right.index);
 }
 
-/** Whether a member still runs, so its group holds every member's result. */
+/** Whether a candidate is still created or still runs, so its group holds every result. */
 export function isWorkspaceTurnGroupHeld(group: WorkspaceTurnGroup): boolean {
-  return group.members.some((member) => isActiveWorkspaceTurnTaskStatus(member.status));
+  return (
+    group.creating || group.members.some((member) => isActiveWorkspaceTurnTaskStatus(member.status))
+  );
+}
+
+/** The key of a best-of group's pending creates: the creator and the group. */
+function workspaceTurnGroupKey(ownerWorkspaceId: string, groupId: string): string {
+  return `${ownerWorkspaceId}\u0000${groupId}`;
 }
 
 export interface WorkspaceTurnCreateResult {
@@ -1089,6 +1101,8 @@ export class WorkspaceTurnManager {
   private readonly pendingWorkspaceTurnWaitersByHandleId = new Map<string, WorkspaceTurnWaiter[]>();
   /** Handles whose wakes a call holds (holdWorkspaceTurnWakes), by how many holds name each. */
   private readonly wakeHoldCountByHandleId = new Map<string, number>();
+  /** Best-of creates not settled yet (beginWorkspaceTurnGroupCreate), by workspaceTurnGroupKey. */
+  private readonly pendingGroupCreateCounts = new Map<string, number>();
   private readonly activeWorkspaceTurnHandleByWorkspaceId = new LiveWorkspaceTurnRegistrations(
     (workspaceId) => this.taskHost.onWorkspaceTurnRegistered(workspaceId),
     (workspaceId) => this.taskHost.onWorkspaceTurnRegistrationReleased(workspaceId)
@@ -4647,9 +4661,11 @@ export class WorkspaceTurnManager {
       )
     ).filter((member) => member != null);
     // The asked record must be a member itself: a record whose row names another handle is none.
-    return members.some((member) => member.handleId === handleId)
-      ? { ownerWorkspaceId, groupId: slot.groupId, total: slot.total, members }
-      : null;
+    if (!members.some((member) => member.handleId === handleId)) return null;
+    const creating = this.pendingGroupCreateCounts.has(
+      workspaceTurnGroupKey(ownerWorkspaceId, slot.groupId)
+    );
+    return { ownerWorkspaceId, groupId: slot.groupId, total: slot.total, creating, members };
   }
 
   /** A group row's member: the creator's record that created the row and that the row names. */
@@ -4774,6 +4790,31 @@ export class WorkspaceTurnManager {
       // An explicit Stop's record carries no error, and the Stop wakes nobody.
       !(record.status === "interrupted" && record.error == null)
     );
+  }
+
+  /**
+   * One best-of candidate's create, held until it settles (success or failure): until then the
+   * candidate is no member, so its group holds (WorkspaceTurnGroup.creating). In memory, as the
+   * creating call is: after a restart nothing still creates. When the group's last create settles,
+   * the creator's drain runs once, so the wakes the group held go out together.
+   */
+  beginWorkspaceTurnGroupCreate(ownerWorkspaceId: string, groupId: string): Disposable {
+    const key = workspaceTurnGroupKey(ownerWorkspaceId, groupId);
+    this.pendingGroupCreateCounts.set(key, (this.pendingGroupCreateCounts.get(key) ?? 0) + 1);
+    let settled = false;
+    return {
+      [Symbol.dispose]: () => {
+        if (settled) return;
+        settled = true;
+        const count = (this.pendingGroupCreateCounts.get(key) ?? 1) - 1;
+        if (count > 0) {
+          this.pendingGroupCreateCounts.set(key, count);
+          return;
+        }
+        this.pendingGroupCreateCounts.delete(key);
+        this.taskHost.scheduleTerminalAttentionDrain(ownerWorkspaceId);
+      },
+    };
   }
 
   /** A fresh handle ID, joined at once to the creating call's wake hold, before it can settle. */

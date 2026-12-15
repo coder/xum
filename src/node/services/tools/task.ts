@@ -1079,16 +1079,21 @@ async function createWorkspaceTurnCandidates(
   wakeHold: WorkspaceTurnWakeHold | undefined
 ): Promise<{ created: CreatedWorkspaceTurn[]; failures: unknown[] }> {
   const settlements = await Promise.allSettled(
-    params.launches.map((launch) =>
-      params.manager.createWorkspaceTurn({
+    params.launches.map(async (launch) => {
+      // Until this create settles its candidate is no member, so the group holds every result.
+      using _creating = params.manager.beginWorkspaceTurnGroupCreate(
+        params.workspaceId,
+        params.groupId
+      );
+      return await params.manager.createWorkspaceTurn({
         ...params.createArgs(launch.prompt, {
           groupId: params.groupId,
           index: launch.index,
           total: launch.total,
         }),
         wakeHold,
-      })
-    )
+      });
+    })
   );
   const created: CreatedWorkspaceTurn[] = [];
   const failures: unknown[] = [];
