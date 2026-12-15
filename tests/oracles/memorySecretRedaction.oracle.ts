@@ -252,7 +252,7 @@ const SHAPES: readonly Shape[] = [
   },
   // A shell word that markup starts and a quoted run continues (`_"<value>"` is `_<value>`) is a
   // value. JSON.stringify leaves single quotes alone and escapes double quotes, so in a JSON-escaped
-  // note the run behind the markup is an escaped quoted segment (`_\\"<value>\\"`).
+  // note the run behind the markup is an escaped quoted segment (`_\"<value>\"`).
   { name: "shell value glued behind markup", render: (s) => `password=_'${s}'` },
   { name: "shell value glued behind markup in double quotes", render: (s) => `password=_"${s}"` },
   // A JSON key whose text ends in a separator (`"password="`) has its value after its own `:`.
@@ -3115,10 +3115,12 @@ const OPEN_JWT_RUN = /^eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?$/;
 // A character no piece, shape or marker holds: shown only if the output reaches past the cap.
 const CANARY = "\u00a7";
 
-// What ends the credential's line on both sides: U+2028 and U+2029 end a line as `\n` does, so a
-// value that a line's end stops stops there too (#8684: a cookie header that ended the line above
-// read its value on over U+2028 into the credential's line).
-const CAP_LINE_BREAKS = ["\n", "\u2028", "\u2029"];
+// What ends the credential's line on both sides: U+2028 and U+2029 end a line as a line feed does,
+// so a value that a line's end stops stops there too (#8684: a cookie header that ended the line
+// above read its value on over U+2028 into the credential's line). So does a line feed as
+// JSON.stringify writes it (`\n`) in an escaped string: an escaped cookie list item read on over
+// it and took the credential's header name.
+const CAP_LINE_BREAKS = ["\n", "\u2028", "\u2029", "\\n"];
 
 interface CapHistory {
   head: number[];
@@ -3187,7 +3189,9 @@ function resolveCap(history: CapHistory): CapPlan {
 // the key's value takes that key's name or a cookie header's. So did a quote glued behind a key's
 // value (`password=:'`) over a line that U+2028 or U+2029 ends (PR 8682). #8684: a cookie header
 // that ends its line before U+2028 or U+2029, whose value took the name of the credential's key or
-// header.
+// header. So did an escaped quote that opens a cookie list's item at the end of its line
+// (`\"Cookie: [\"`) over an escaped line break (`\n`, as JSON.stringify writes one), and the item
+// took the name of the credential's header.
 interface ValueOverALine {
   name: string;
   head: readonly string[];
@@ -3260,6 +3264,12 @@ const VALUES_OVER_A_LINE: readonly ValueOverALine[] = [
     head: ['"', "Cookie: ", '"'],
     lineBreak: "\u2029",
     shape: "cookie header behind a key's value of punctuation in a JSON string",
+  },
+  {
+    name: "an escaped cookie list item over an escaped line break and a set-cookie list that the cap cuts",
+    head: ['\\"', "Cookie: ", "[", '\\"'],
+    lineBreak: "\\n",
+    shape: "set-cookie list with a bracket in an item",
   },
 ];
 // The cap ten characters into the secret of `shape`'s credential on its own line (see resolveCap).

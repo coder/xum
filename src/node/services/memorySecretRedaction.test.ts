@@ -450,6 +450,24 @@ describe("redactSecretLike", () => {
     });
   });
 
+  // An item of a cookie list ends at the end of its line. In a JSON-escaped note the item's quote is
+  // an escaped one, and read on over the escaped line break the item took the next line's header
+  // name, so that header's value stayed readable.
+  describe("an escaped cookie list item that ends its line", () => {
+    const SECRET = "SYNTHETICxSECRETx0123456789";
+    const asToolResult = (note: string): string => JSON.stringify({ output: note });
+    it.each([
+      `"Cookie: ["\nSet-Cookie: ["a=]b", "sid=${SECRET}"]`,
+      `"Set-Cookie: ["x\nSet-Cookie: ["a=]b", "sid=${SECRET}"]`,
+    ])("redacts %s escaped once and twice as it redacts it raw", (note) => {
+      expect(redactSecretLike(asToolResult(note))).toBe(asToolResult(redactSecretLike(note)));
+      expect(redactSecretLike(asToolResult(asToolResult(note)))).toBe(
+        asToolResult(asToolResult(redactSecretLike(note)))
+      );
+      expect(runsShown(redactSecretLike(asToolResult(asToolResult(note))), SECRET)).toEqual([]);
+    });
+  });
+
   // A key's value that punctuation starts and a double-quoted run continues (`password=_"<value>"`)
   // is one shell word. In a JSON-escaped note the run's quotes are escaped ones, and the value
   // stopped at the first of them, so the run stayed readable.
