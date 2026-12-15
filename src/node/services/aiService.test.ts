@@ -48,12 +48,22 @@ import { BashMonitorRegistryStore } from "@/node/services/bashMonitorRegistrySto
 import { DurableWatchers } from "@/node/services/watchers/durableWatchers";
 import {
   createAIServiceMocks,
+  createTaskServiceStack,
   createTestConfig,
+  createTestProject,
   createWorkspaceServiceMocks,
+  projectWorkspace,
   saveLocalParentWorkspace,
+  saveWorkspaces,
   stubStableIds,
+  testTaskSettings,
 } from "@/node/services/taskService.testHarness";
-import { createWorkspaceServiceForTest } from "@/node/services/workspaceService.testHarness";
+import {
+  createMockAIService,
+  createWorkspaceServiceForTest,
+} from "@/node/services/workspaceService.testHarness";
+import type { WorkspaceService } from "@/node/services/workspaceService";
+import type { Workspace as WorkspaceConfigEntry } from "@/node/config";
 import { createWorkspaceTurnManagerHarness } from "@/node/services/workspaceTurnManager.testHarness";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { XUM_APP_ATTRIBUTION_TITLE, XUM_APP_ATTRIBUTION_URL } from "@/constants/appAttribution";
@@ -149,7 +159,7 @@ import {
   DEBUG_LLM_REQUEST_MAX_BYTES,
   DEBUG_LLM_REQUEST_MAX_WORKSPACES,
 } from "@/constants/debugLlmRequest";
-import { Ok } from "@/common/types/result";
+import { Err, Ok } from "@/common/types/result";
 import { nodeRuntimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
 
 // Captured before any test spies on the module, so a test can still build the
@@ -8428,6 +8438,92 @@ describe("AIService durable watchers for delegated work", () => {
       SUB_AGENT_REFUSAL
     );
   });
+
+  /**
+   * The app's removal path: a WorkspaceService and TaskService over one config, with an owner, its
+   * reported sub-agent, the workspace the sub-agent's task(kind: "workspace") created (created001)
+   * and one that workspace created (created002). The rows are seeded as an older build wrote them,
+   * without the birth stamp, so only the removal keeps them refused.
+   */
+  async function reportedSubAgentWithCreatedWorkspaces(workflowOwned: boolean) {
+    const fixture = await createTestHistoryService();
+    const { config, historyService } = fixture;
+    const projectPath = await createTestProject(fixture.tempDir, "repo", { initGit: false });
+    const local = { runtimeConfig: { type: "local" as const } };
+    const shared = (directory: string, id: string, fields: Partial<WorkspaceConfigEntry>) => ({
+      ...projectWorkspace(projectPath, directory, id, { ...local, ...fields }),
+      path: projectPath,
+    });
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        shared("owner", OWNER, {}),
+        shared("sub", SUB_AGENT, {
+          parentWorkspaceId: OWNER,
+          creatorWorkspaceId: OWNER,
+          // An explore worker leaves no patch, so its cleanup waits for none.
+          agentType: "explore",
+          agentId: "explore",
+          taskStatus: "reported",
+          reportedAt: "2026-12-15T00:00:00.000Z",
+          ...(workflowOwned ? { workflowTask: { runId: "wfr_watch", stepId: "watch" } } : {}),
+        }),
+        shared("made", "created001", { creatorWorkspaceId: SUB_AGENT }),
+        shared("below", "created002", { creatorWorkspaceId: "created001" }),
+      ],
+      testTaskSettings()
+    );
+    const aiService = createMockAIService({
+      getWorkspaceMetadata: mock(async (workspaceId: string) => {
+        const metadata = await config.getWorkspaceMetadataById(workspaceId);
+        return metadata ? Ok(metadata) : Err(`Workspace metadata not found for ${workspaceId}`);
+      }),
+    });
+    const workspaceService = createWorkspaceServiceForTest({ config, historyService, aiService });
+    const { taskService } = createTaskServiceStack(config, {
+      historyService,
+      workspaceService: workspaceService as unknown as WorkspaceHost,
+    });
+    workspaceService.setAgentTaskIntegration(
+      taskService as unknown as Parameters<WorkspaceService["setAgentTaskIntegration"]>[0]
+    );
+    return { fixture, config, taskService };
+  }
+
+  /** A wake of a plain monitor that created001's turn started, after that turn settled. */
+  const READY_WAKE: MuxMessageMetadata = {
+    type: "bash-monitor-wake",
+    records: [{ kind: "match", displayName: "ready", filter: "READY", filterExclude: false }],
+  };
+
+  // The sub-agent goes, by task_remove or by the cleanup of a reported workflow-owned worker; the
+  // workspaces its work created move to the owner. A wake of their own processes, with no user
+  // turn, still arms no durable watcher there.
+  for (const removal of ["task_remove", "the reported worker's cleanup"] as const) {
+    it(`after ${removal} removes the sub-agent, a monitor wake in the workspaces its work created is refused`, async () => {
+      const { fixture, config, taskService } = await reportedSubAgentWithCreatedWorkspaces(
+        removal !== "task_remove"
+      );
+      try {
+        if (removal === "task_remove") {
+          const removed = await taskService.removeInactiveDescendantAgentTask(OWNER, SUB_AGENT);
+          nodeAssert(removed.success, removed.success ? "" : removed.error);
+        } else {
+          await taskService.runStartupHousekeeping();
+        }
+        expect(rowOf(config, SUB_AGENT)).toBeUndefined();
+        expect(rowOf(config, "created001")?.creatorWorkspaceId).toBe(OWNER);
+        for (const id of ["created001", "created002"]) {
+          expect(outcomeOf(await armDurableWatcher(fixture.tempDir, id, READY_WAKE))).toContain(
+            SUB_AGENT_REFUSAL
+          );
+        }
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  }
 
   // The stated difference: a workspace a top-level owner created is an ordinary workspace for the
   // user's own turns, as that owner itself is.
