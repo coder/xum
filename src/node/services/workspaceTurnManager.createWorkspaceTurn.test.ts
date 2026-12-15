@@ -1102,6 +1102,7 @@ describe("WorkspaceTurnManager", () => {
       getInitState: mock((workspaceId: string) =>
         workspaceId === "childworkspace" ? { status: "running" } : undefined
       ),
+      runWhenCheckoutReady: mock(() => false),
       readInitStatus: mock(() => Promise.resolve(null)),
     } as unknown as InitStateManager;
     const { taskService } = createWorkspaceTurnManagerHarness(config, {

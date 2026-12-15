@@ -109,6 +109,9 @@ export class InitStateManager extends EventEmitter {
       reject: (error: Error) => void;
       hookPhasePromise: Promise<void>;
       resolveHookPhase: () => void;
+      /** runWhenCheckoutReady steps not started yet, and the settlement of the started ones. */
+      checkoutSteps: Array<() => Promise<void>>;
+      checkoutStepsSettled: Promise<void>;
     }
   >();
 
@@ -277,6 +280,8 @@ export class InitStateManager extends EventEmitter {
       hookPhasePromise,
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
       resolveHookPhase: resolveHookPhase!,
+      checkoutSteps: [],
+      checkoutStepsSettled: Promise.resolve(),
     });
 
     log.debug(`Init hook started for workspace ${workspaceId}: ${hookPath}`);
@@ -309,7 +314,41 @@ export class InitStateManager extends EventEmitter {
     state.hookStartTime = Date.now();
 
     const promiseEntry = this.initPromises.get(workspaceId);
+    if (promiseEntry != null) this.startCheckoutSteps(promiseEntry);
     promiseEntry?.resolveHookPhase();
+  }
+
+  /**
+   * Runs `step` once the workspace's checkout exists (its init reaches the hook phase, or ends) and
+   * holds every waitForInit caller until the step settles. SSH and Docker make the checkout inside
+   * the init that create() started, so a step that must read it first (a delegated turn's patch
+   * base) waits here. False when no init is running: the checkout is as ready as it will get, and
+   * the caller runs the step itself.
+   */
+  runWhenCheckoutReady(workspaceId: string, step: () => Promise<void>): boolean {
+    const state = this.store.getState(workspaceId);
+    const promiseEntry = this.initPromises.get(workspaceId);
+    if (state?.status !== "running" || promiseEntry == null) return false;
+    promiseEntry.checkoutSteps.push(step);
+    if (state.phase === "init_hook") this.startCheckoutSteps(promiseEntry);
+    return true;
+  }
+
+  private startCheckoutSteps(promiseEntry: {
+    checkoutSteps: Array<() => Promise<void>>;
+    checkoutStepsSettled: Promise<void>;
+  }): void {
+    const steps = promiseEntry.checkoutSteps.splice(0);
+    if (steps.length === 0) return;
+    const started = steps.map((step) =>
+      step().catch((error: unknown) => {
+        log.warn("Init checkout step failed", { error: getErrorMessage(error) });
+      })
+    );
+    promiseEntry.checkoutStepsSettled = Promise.all([
+      promiseEntry.checkoutStepsSettled,
+      ...started,
+    ]).then(() => undefined);
   }
 
   /**
@@ -376,6 +415,14 @@ export class InitStateManager extends EventEmitter {
     if (!state) {
       log.error(`endInit called for workspace ${workspaceId} with no active init state`);
       return;
+    }
+    // Waiters see the init running until the steps that read its checkout settle.
+    const pendingEntry = this.initPromises.get(workspaceId);
+    if (pendingEntry != null) {
+      this.startCheckoutSteps(pendingEntry);
+      await pendingEntry.checkoutStepsSettled;
+      // Removal cleared this init meanwhile.
+      if (this.store.getState(workspaceId) !== state) return;
     }
 
     const endTime = Date.now();
@@ -715,6 +762,9 @@ export class InitStateManager extends EventEmitter {
           return;
         }
       }
+
+      // The hook's timeout below may release tools before init ends, never before these steps.
+      await promiseEntry.checkoutStepsSettled;
 
       const hookStart = state.hookStartTime ?? state.startTime;
       const elapsed = Date.now() - hookStart;

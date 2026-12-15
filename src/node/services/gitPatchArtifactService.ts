@@ -781,9 +781,14 @@ export class GitPatchArtifactService {
             coerceNonEmptyString(pendingProjectArtifact?.baseCommitSha) ??
             coerceNonEmptyString(taskBaseCommitShaByProjectPath[projectRepo.projectPath]);
           if (!baseCommitSha) {
+            // A sub-agent falls back to where it branched from its trunk. A workspace turn's
+            // target (no parent; its owner's store keeps its patch) has no trunk of its own, and
+            // its owner's branch says nothing about where it began, so its patch fails closed.
             const trunkBranch =
-              coerceNonEmptyString(ws.taskTrunkBranch) ??
-              coerceNonEmptyString(findWorkspaceEntry(cfg, parentWorkspaceId)?.workspace.name);
+              ws.parentWorkspaceId === parentWorkspaceId
+                ? (coerceNonEmptyString(ws.taskTrunkBranch) ??
+                  coerceNonEmptyString(findWorkspaceEntry(cfg, parentWorkspaceId)?.workspace.name))
+                : undefined;
 
             if (!trunkBranch) {
               await ensureProjectArtifact({

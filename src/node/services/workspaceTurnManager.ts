@@ -37,6 +37,7 @@ import {
   SUBAGENT_FAILURE_ENVELOPE_TAG,
   parseSubagentReportEnvelope,
 } from "@/common/utils/subagentReportEnvelope";
+import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import { WORKSPACE_TURN_TASK_TAGS } from "@/constants/workspaceTags";
 import { log } from "@/node/services/log";
 // Outside the agent loop: WorkspaceTurnManager passes the host's runtimes (nodeRuntimeFactory) to agent and skill reads.
@@ -2589,6 +2590,15 @@ export class WorkspaceTurnManager {
       ) {
         maySupersedeTaskId = activeWorkspaceTurn.handleId;
       }
+      // A target created before turns recorded their base: without one its patch would reach back
+      // to where it branched, past work its owner already took. Its HEAD now is this turn's base.
+      if (
+        targetEntry != null &&
+        targetEntry.workspace.parentWorkspaceId == null &&
+        coerceNonEmptyString(targetEntry.workspace.taskBaseCommitSha) == null
+      ) {
+        await this.recordTargetBase(existingWorkspaceId);
+      }
     } else {
       let ownerContext: WorkspaceTurnAgentContext | undefined;
       // The requested agent's subagent.skip_init_hook (checkWorkspaceTurnAgentInOwner).
@@ -2716,7 +2726,7 @@ export class WorkspaceTurnManager {
       createdWorkspace = true;
       createdTargetBranch = createResult.data.createdBranch === true;
       if (args.workspace?.disposable !== true) this.creationConsentFinalizers.add(handleId);
-      await this.recordCreatedTargetBase(createResult.data.metadata);
+      await this.recordTargetBase(targetWorkspaceId);
       if (requestedAgentId != null && ownerContext != null) {
         // Post-create stage: re-validate against the TARGET checkout — project-local agent
         // definitions can diverge across branches/worktrees, so owner-path resolution is not
@@ -6395,25 +6405,38 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * Records a created target's HEAD as the base of its running patch (taskBaseCommitSha, as a
-   * sub-agent's launch records it), before its first prompt can commit. Read through the runtime
-   * create() returned. One on its owner's checkout has no patch, and a scratch chat no HEAD.
+   * Records a target's HEAD as the base of its running patch (taskBaseCommitSha), as a sub-agent's
+   * launch reads it once its fork made the checkout: before the first prompt can commit. SSH and
+   * Docker make a created target's checkout in the init create() started, so the read waits for
+   * that checkout and every tool waits for the read (InitStateManager.runWhenCheckoutReady). A
+   * read that fails records nothing, and a target with no base makes no patch. One on its owner's
+   * checkout has no patch, and a scratch chat no HEAD.
    */
-  private async recordCreatedTargetBase(target: FrontendWorkspaceMetadata): Promise<void> {
-    if (this.workspaceTurnTargetSharesOwnerCheckout(target.id)) return;
-    const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), target.id)?.workspace;
-    const workspacePath =
-      coerceNonEmptyString(target.namedWorkspacePath) ?? coerceNonEmptyString(row?.path);
-    if (workspacePath == null) return;
-    const base = await tryReadGitHeadCommitSha(createRuntimeForWorkspace(target), workspacePath);
-    if (base == null) return;
-    await this.taskHost.editWorkspaceEntry(
-      target.id,
-      (workspace) => {
-        workspace.taskBaseCommitSha = base;
-      },
-      { allowMissing: true }
-    );
+  private async recordTargetBase(targetWorkspaceId: string): Promise<void> {
+    if (this.workspaceTurnTargetSharesOwnerCheckout(targetWorkspaceId)) return;
+    const readBase = async () => {
+      const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), targetWorkspaceId);
+      const workspacePath = coerceNonEmptyString(entry?.workspace.path);
+      const name = coerceNonEmptyString(entry?.workspace.name);
+      if (entry == null || workspacePath == null || name == null) return;
+      const runtime = createRuntimeForWorkspace({
+        id: targetWorkspaceId,
+        runtimeConfig: entry.workspace.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG,
+        projectPath: entry.projectPath,
+        name,
+        namedWorkspacePath: workspacePath,
+      });
+      const base = await tryReadGitHeadCommitSha(runtime, workspacePath);
+      if (base == null) return;
+      await this.taskHost.editWorkspaceEntry(
+        targetWorkspaceId,
+        (workspace) => {
+          workspace.taskBaseCommitSha = base;
+        },
+        { allowMissing: true }
+      );
+    };
+    if (!this.initStateManager.runWhenCheckoutReady(targetWorkspaceId, readBase)) await readBase();
   }
 
   async countActiveWorkspaceTurns(
