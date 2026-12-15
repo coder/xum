@@ -41,6 +41,7 @@ import {
 } from "@/common/utils/tools/bridgeCalls";
 import type { ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import { getToolsForModel, type ToolConfiguration } from "@/common/utils/tools/tools";
+import { inThreadJsonSchemaChecker } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { extractLoadedSkillSnapshotsFromMessages } from "@/node/services/agentSkills/loadedSkillSnapshots";
 import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
@@ -798,6 +799,9 @@ function toolConfig(
     // agent_report exists only for a task with an output schema: this one takes the report the
     // plan's agent_report calls send.
     workflowAgentOutputSchema: AGENT_REPORT_SCHEMA,
+    // Vitest runs on Node, which cannot start the TypeScript schema-check worker: these are the
+    // checks the worker runs (runJsonSchemaCheckTask), on this thread.
+    jsonSchemaChecker: inThreadJsonSchemaChecker,
     contextBudgetRolloverAvailable: !plan.rolloverOff,
     desktopNotifications: { show: () => Promise.resolve({ success: false }) },
     taskService: session.tasks,

@@ -417,7 +417,7 @@ import {
 } from "@/node/services/terminalAttentionNotifier";
 import { readAgentWorkflowRunReferences } from "@/node/services/agentWorkflowRunReferences";
 import type { AgentWorkflowRunStrictPin } from "@/node/services/agentWorkflowRunReferences";
-import { validateJsonSchemaSubsetSchema } from "@/common/utils/jsonSchemaSubset";
+import { jsonSchemaChecker } from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
 import {
   buildTaskCompletionRecoveryMessage,
   checkReportStructuredOutput,
@@ -430,6 +430,16 @@ export class AgentReportWaitTimeoutError extends Error {
     super("Timed out waiting for agent_report");
     this.name = "AgentReportWaitTimeoutError";
   }
+}
+
+/**
+ * Whether a task's agent_report input is its structured output: it has a schema in the subset. A
+ * workflow step's schema is model-written, so the schema-check worker checks it.
+ */
+async function acceptsSchemaShapedWorkflowReport(outputSchema: unknown): Promise<boolean> {
+  if (outputSchema === undefined) return false;
+  return (await jsonSchemaChecker().checkSchema(outputSchema, { requireObjectSchema: true }))
+    .success;
 }
 
 function taskTitleOf(workspace: WorkspaceConfigEntry): string {
@@ -21806,17 +21816,15 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<"deferred" | undefined> {
     const { event, workspaceId, entry } = ctx;
     const status = entry.workspace.taskStatus;
-    const outputSchema = resolveTaskOutputSchema(entry.workspace);
-    const acceptsSchemaShapedWorkflowReport =
-      outputSchema !== undefined &&
-      validateJsonSchemaSubsetSchema(outputSchema, { requireObjectSchema: true }).success;
     // Missing finish reasons are not proof of a clean stop: providers may omit them and metadata
     // collection may time out. Only explicit `stop` can promote the final assistant response to the
     // terminal report; otherwise recovery asks the child to finish instead of finalizing an update.
     const finalAgentReportArgs =
       !ctx.isCompaction && event.metadata.finishReason === "stop"
         ? await this.resolveFinalAgentReportArgs(workspaceId, event, {
-            acceptSchemaShapedWorkflowReport: acceptsSchemaShapedWorkflowReport,
+            acceptSchemaShapedWorkflowReport: await acceptsSchemaShapedWorkflowReport(
+              resolveTaskOutputSchema(entry.workspace)
+            ),
           })
         : null;
     const proposePlanResult = this.findProposePlanSuccessInParts(event.parts);
@@ -24778,9 +24786,13 @@ export class TaskService implements AgentTaskIntegration {
     if (workflowTask?.outputSchema === undefined) {
       return false;
     }
+    // A workflow step's schema is model-written: checked in the schema-check worker.
     if (
-      validateJsonSchemaSubsetSchema(workflowTask.outputSchema, { requireObjectSchema: true })
-        .success
+      (
+        await jsonSchemaChecker().checkSchema(workflowTask.outputSchema, {
+          requireObjectSchema: true,
+        })
+      ).success
     ) {
       return false;
     }
@@ -24855,10 +24867,11 @@ export class TaskService implements AgentTaskIntegration {
       childWorkspaceId,
       latestEntryBeforeReport
     );
-    const { reportArgs, validationMessage } = checkReportStructuredOutput(
+    const { reportArgs, validationMessage } = await checkReportStructuredOutput(
       latestEntryBeforeReport?.workspace,
       rawReportArgs,
-      allowLegacyInvalidOutputSchema
+      allowLegacyInvalidOutputSchema,
+      jsonSchemaChecker()
     );
     if (validationMessage != null) {
       log.warn("Rejecting invalid agent_report structured output", {

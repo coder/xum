@@ -1,0 +1,121 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { safeValidateTypes } from "@ai-sdk/provider-utils";
+import type { Tool } from "ai";
+
+import {
+  BoundedJsonSchemaChecker,
+  checkTimedOutError,
+} from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
+import * as shapes from "@/node/services/jsonSchemaCheck/jsonSchemaCheck.fixtures";
+import { createCheckedAgentReportTool } from "./agent_report";
+import { TestTempDir, createTestToolConfig } from "./testHelpers";
+
+// A child's agent_report is model-written, and so is a workflow step's schema: getToolsForModel
+// builds the tool with the schema-check worker, which refuses a costly check at its limit
+// (Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14, Option A).
+const LIMIT_MS = 300;
+const MARGIN_MS = 2_000;
+const LOOP_GAP_MS = 250;
+
+const checkers: BoundedJsonSchemaChecker[] = [];
+function checker() {
+  const created = new BoundedJsonSchemaChecker({ timeoutMs: LIMIT_MS });
+  checkers.push(created);
+  return created;
+}
+afterEach(async () => {
+  await Promise.all(checkers.splice(0).map((created) => created.dispose()));
+});
+
+/** `run`'s result, how long it took, and the longest the event loop went without a tick. */
+async function whileLoopRuns<T>(run: () => Promise<T>) {
+  let last = performance.now();
+  let gapMs = 0;
+  const ticker = setInterval(() => {
+    const now = performance.now();
+    gapMs = Math.max(gapMs, now - last);
+    last = now;
+  }, 10);
+  const started = performance.now();
+  try {
+    return { result: await run(), elapsedMs: performance.now() - started, gapMs };
+  } finally {
+    clearInterval(ticker);
+  }
+}
+
+async function reportTool(dir: string, outputSchema: unknown): Promise<Tool> {
+  return createCheckedAgentReportTool(
+    {
+      ...createTestToolConfig(dir, { workspaceId: "task-workspace" }),
+      workflowAgentOutputSchema: outputSchema,
+    },
+    checker()
+  );
+}
+
+const callOptions = { toolCallId: "call-1", messages: [], context: undefined };
+
+describe("agent_report checked in the schema-check worker", () => {
+  test("takes a conforming report as the host check normalizes it", async () => {
+    using tmp = new TestTempDir("agent-report-checked-accepts");
+    const tool = await reportTool(tmp.path, {
+      type: "object",
+      properties: { answer: { type: "string" }, note: { type: "string" } },
+      required: ["answer"],
+    });
+    // The strict-mode null of an optional property is the model's omission.
+    const validated = await safeValidateTypes({
+      value: { answer: "yes", note: null },
+      schema: tool.inputSchema as never,
+    });
+    expect(validated).toMatchObject({ success: true, value: { answer: "yes" } });
+    expect(await tool.execute!({ answer: "yes" }, callOptions)).toEqual({
+      success: true,
+      message: "Structured output recorded.",
+    });
+  });
+
+  test("refuses a report whose check runs out, telling the model why, while the host runs", async () => {
+    using tmp = new TestTempDir("agent-report-checked-costly-value");
+    const costly = shapes.regexShape(36);
+    const tool = await reportTool(tmp.path, costly.schema);
+    const timedOut = checkTimedOutError("report", LIMIT_MS);
+
+    const validated = await whileLoopRuns(() =>
+      safeValidateTypes({ value: costly.value, schema: tool.inputSchema as never })
+    );
+    expect(validated.result.success).toBe(false);
+    // The SDK shows the model the validation error's message.
+    expect(validated.result.success ? "" : validated.result.error.message).toContain(
+      timedOut.message
+    );
+    expect(validated.elapsedMs).toBeLessThan(LIMIT_MS + MARGIN_MS);
+    expect(validated.gapMs).toBeLessThan(LOOP_GAP_MS);
+
+    const executed = await whileLoopRuns(
+      async (): Promise<unknown> => await tool.execute!(costly.value, callOptions)
+    );
+    expect(executed.result).toEqual({
+      success: false,
+      message: "Structured output failed schema validation.",
+      errors: [timedOut],
+    });
+    expect(executed.elapsedMs).toBeLessThan(LIMIT_MS + MARGIN_MS);
+    expect(executed.gapMs).toBeLessThan(LOOP_GAP_MS);
+  }, 30_000);
+
+  test("refuses to build for a schema whose check runs out, while the host runs", async () => {
+    using tmp = new TestTempDir("agent-report-checked-costly-schema");
+    const { result, elapsedMs, gapMs } = await whileLoopRuns(() =>
+      reportTool(tmp.path, shapes.tupleShape(16_000).schema).then(
+        () => "built",
+        (error: unknown) => String(error)
+      )
+    );
+    expect(result).toContain("Invalid workflow agent output schema for agent_report.");
+    expect(result).toContain(checkTimedOutError("schema", LIMIT_MS).message);
+    expect(elapsedMs).toBeLessThan(LIMIT_MS + MARGIN_MS);
+    expect(gapMs).toBeLessThan(LOOP_GAP_MS);
+  }, 30_000);
+});

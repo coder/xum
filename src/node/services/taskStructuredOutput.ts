@@ -12,6 +12,7 @@ import {
 } from "@/common/utils/jsonSchemaSubset";
 import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
 import { TASK_RECOVERY_DIAGNOSTIC_MAX_CHARS } from "@/constants/agentMessaging";
+import type { JsonSchemaChecker } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 
 /** The fields of a workspace row (config entry or metadata) that decide the schema it owes. */
 interface TaskOutputSchemaSource {
@@ -64,15 +65,29 @@ export function structuredOutputDiagnostic(
   reportArgs: { structuredOutput?: unknown },
   options: { stepId?: string } = {}
 ): string | null {
-  const errors: readonly JsonSchemaValidationError[] =
+  return diagnosticOf(
     reportArgs.structuredOutput === undefined
-      ? [{ path: "$.structuredOutput", message: "Required property is missing" }]
+      ? [MISSING_STRUCTURED_OUTPUT]
       : schemaErrors(
           schema,
           normalizeWorkflowAgentReportPayloadForHostSchema(schema, reportArgs.structuredOutput)
-        );
+        ),
+    options.stepId
+  );
+}
+
+const MISSING_STRUCTURED_OUTPUT: JsonSchemaValidationError = {
+  path: "$.structuredOutput",
+  message: "Required property is missing",
+};
+
+/** The diagnostic of a structured output's errors, or null when it has none. */
+function diagnosticOf(
+  errors: readonly JsonSchemaValidationError[],
+  stepId: string | undefined
+): string | null {
   if (errors.length === 0) return null;
-  const stepLabel = options.stepId ? ` for workflow step ${options.stepId}` : "";
+  const stepLabel = stepId ? ` for workflow step ${stepId}` : "";
   const errorSummary = formatJsonSchemaValidationErrors(errors, { maxErrors: 5 });
   return `agent_report structuredOutput failed schema validation${stepLabel}: ${errorSummary}`;
 }
@@ -160,21 +175,39 @@ export function buildTaskCompletionRecoveryMessage(
  * A final report checked against the schema of the task it finalizes (`workspace`, the task's
  * row before the report): the report with its structured output normalized for that check, and
  * why it fails, or null when it conforms, the task owes none, or a legacy run may skip it.
+ * `checker` runs the check: a workflow step's schema and every report are model-written, so
+ * TaskService passes the schema-check worker.
  */
-export function checkReportStructuredOutput<T extends { structuredOutput?: unknown }>(
+export async function checkReportStructuredOutput<T extends { structuredOutput?: unknown }>(
   workspace:
     | (TaskOutputSchemaSource & {
         workflowTask?: { outputSchema?: unknown; stepId?: string } | null;
       })
     | undefined,
   rawReportArgs: T,
-  allowLegacyInvalidOutputSchema: boolean
-): { reportArgs: T; validationMessage: string | null } {
+  allowLegacyInvalidOutputSchema: boolean,
+  checker: JsonSchemaChecker
+): Promise<{ reportArgs: T; validationMessage: string | null }> {
   const schema = workspace != null ? resolveTaskOutputSchema(workspace) : undefined;
-  const reportArgs = normalizeReportStructuredOutput(schema, rawReportArgs);
-  const validationMessage =
-    schema === undefined || allowLegacyInvalidOutputSchema
-      ? null
-      : structuredOutputDiagnostic(schema, reportArgs, { stepId: workspace?.workflowTask?.stepId });
-  return { reportArgs, validationMessage };
+  if (schema === undefined) return { reportArgs: rawReportArgs, validationMessage: null };
+  const stepId = workspace?.workflowTask?.stepId;
+  if (rawReportArgs.structuredOutput === undefined) {
+    return {
+      reportArgs: rawReportArgs,
+      validationMessage: allowLegacyInvalidOutputSchema
+        ? null
+        : diagnosticOf([MISSING_STRUCTURED_OUTPUT], stepId),
+    };
+  }
+  const { normalized, validation } = await checker.checkReport(
+    schema,
+    rawReportArgs.structuredOutput
+  );
+  return {
+    reportArgs: { ...rawReportArgs, structuredOutput: normalized },
+    validationMessage:
+      allowLegacyInvalidOutputSchema || validation.success
+        ? null
+        : diagnosticOf(validation.errors, stepId),
+  };
 }
