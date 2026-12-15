@@ -1159,6 +1159,17 @@ export interface WorkspaceTurnTaskHost {
     record: WorkspaceTurnTaskHandleRecord
   ): Promise<WorkspaceTurnStructuredOutputCapture>;
   /**
+   * A workflow step's agent, decided as its sub-agent step's reservation decides it
+   * (TaskService.createMany), from the owner's checkout before any slot or target exists: the
+   * sub-agent step's refusal, or whether the step's target skips its init hook.
+   */
+  checkWorkflowStepAgent(params: {
+    cfg: ReturnType<Config["loadConfigOrDefault"]>;
+    owner: WorkspaceMetadata;
+    agentId: string;
+    workflowTask: NonNullable<TaskCreateArgs["workflowTask"]>;
+  }): Promise<Result<{ skipInitHook: boolean }, string>>;
+  /**
    * Charges a completed workflow step's turn (its cost and one used turn) to its owner's goal, as
    * a workflow-owned sub-agent's report charges its parent's. Other turns are not charged. Never
    * throws.

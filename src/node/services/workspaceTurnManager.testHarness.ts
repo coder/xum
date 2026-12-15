@@ -4,6 +4,7 @@ import type { Layer } from "effect";
 import type { Config } from "@/node/config";
 import type { AIService } from "@/node/services/aiService";
 import { isActiveWorkflowRunStatus } from "@/common/types/workflow";
+import { Ok } from "@/common/types/result";
 import type { SessionLocksTag } from "@/node/services/di/tags";
 import { HistoryService } from "@/node/services/historyService";
 import { historyServiceWithLocks } from "@/node/services/testHistoryService";
@@ -165,6 +166,8 @@ function createWorkspaceTurnManagerHost(
     waitForPatchGeneration: () => Promise.resolve(),
     recordWorkspaceTurnStructuredOutput: () => Promise.resolve({ kind: "none" as const }),
     attributeWorkflowStepTurnToOwnerGoal: () => Promise.resolve(),
+    // The real decision is TaskService's (decideReservationAgent); this host runs any step's agent.
+    checkWorkflowStepAgent: () => Promise.resolve(Ok({ skipInitHook: false })),
     registerBackgroundableForegroundWaiter: (workspaceId, waiter) => {
       const waiters = foregroundWaiters.get(workspaceId) ?? new Set();
       waiters.add(waiter);

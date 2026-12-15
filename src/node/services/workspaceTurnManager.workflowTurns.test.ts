@@ -27,7 +27,6 @@ import {
   workspaceTurnOwnerLockPath,
   type WorkspaceTurnCreateArgs,
 } from "@/node/services/workspaceTurnManager";
-import { createWorkspaceTurnManagerHarness } from "@/node/services/workspaceTurnManager.testHarness";
 import type { WorkspaceGoalService } from "@/node/services/workspaceGoalService";
 
 const WORKFLOW_TASK = { runId: "wfr_run", stepId: "step", workflowName: "demo" };
@@ -43,7 +42,10 @@ describe("workspace turns for workflow steps", () => {
     await fsPromises.rm(rootDir, { recursive: true, force: true });
   });
 
-  /** A manager whose target creations and prompt sends append to `events`. */
+  /**
+   * A TaskService's turn manager whose target creations and prompt sends append to `events`. The
+   * task host is the real one: a step's agent is decided by the sub-agent path's own check.
+   */
   async function setUp(
     options: {
       sendMessage?: () => Promise<Result<void>>;
@@ -66,10 +68,11 @@ describe("workspace turns for workflow steps", () => {
       create,
       ...(options.sendMessage != null ? { sendMessage: mock(options.sendMessage) } : {}),
     });
-    const { taskService: manager } = createWorkspaceTurnManagerHarness(config, {
+    const { taskService } = createTaskServiceHarness(config, {
       aiService: createAIServiceMocks(config).aiService,
       workspaceService: workspaceMocks.workspaceService,
     });
+    const manager = workspaceTurnManagerFor(taskService);
     const startTurn = (args: Partial<WorkspaceTurnCreateArgs> = {}) =>
       manager.createWorkspaceTurn({
         ownerWorkspaceId: parentId,
@@ -78,7 +81,7 @@ describe("workspace turns for workflow steps", () => {
         workspace: { mode: "new", disposable: true },
         ...args,
       });
-    return { config, parentId, projectPath, manager, events, create, startTurn };
+    return { config, parentId, projectPath, taskService, manager, events, create, startTurn };
   }
 
   /** The skipInitHook the turn's target creation passed on to create()'s init. */
@@ -86,24 +89,24 @@ describe("workspace turns for workflow steps", () => {
     mock: { calls: Array<Parameters<WorkspaceHost["create"]>> };
   }) => create.mock.calls[0]?.[8]?.skipInitHook === true;
 
-  /** A project agent in the owner's checkout with the given subagent and ui lines. */
-  async function writeOwnerAgent(projectPath: string, agentId: string, lines: string[]) {
+  /** A project agent file in the owner's checkout, with the given frontmatter lines. */
+  async function writeOwnerAgentFile(projectPath: string, agentId: string, lines: string[]) {
     const agentsDir = path.join(projectPath, ".mux", "agents");
     await fsPromises.mkdir(agentsDir, { recursive: true });
     await fsPromises.writeFile(
       path.join(agentsDir, `${agentId}.md`),
-      [
-        "---",
-        `name: ${agentId}`,
-        "description: Test agent",
-        "base: exec",
-        ...lines,
-        "---",
-        "",
-        "Body.",
-        "",
-      ].join("\n")
+      ["---", ...lines, "---", "", "Body.", ""].join("\n")
     );
+  }
+
+  /** A project agent in the owner's checkout with the given subagent and ui lines. */
+  async function writeOwnerAgent(projectPath: string, agentId: string, lines: string[]) {
+    await writeOwnerAgentFile(projectPath, agentId, [
+      `name: ${agentId}`,
+      "description: Test agent",
+      "base: exec",
+      ...lines,
+    ]);
   }
 
   test("an explore step's turn runs, and its target is created with the init hook skipped", async () => {
@@ -167,14 +170,65 @@ describe("workspace turns for workflow steps", () => {
     }
   );
 
-  // A sub-agent step's agent is read from its parent's checkout before anything is created, and
-  // an agent that cannot be read there is refused: no workspace exists and no init hook runs.
-  test("a step whose agent the owner's checkout does not have is refused before any target exists", async () => {
-    const { create, startTurn } = await setUp();
+  // A step on a turn replaces a sub-agent step, so the sub-agent path's own check decides its
+  // agent, read from the owner's checkout before any target, checkout or init hook exists. One it
+  // cannot read fails closed: a repository that shadows explore with a broken definition must not
+  // get a checkout whose init hook runs with the workspace's secrets.
+  test.each<{ label: string; agentId: string; files: Record<string, string[]> }>([
+    { label: "an unknown agent", agentId: "doesnotexist", files: {} },
+    {
+      label: "an agent not runnable as a sub-agent",
+      agentId: "chatonly",
+      files: {
+        chatonly: [
+          "name: chatonly",
+          "description: d",
+          "base: exec",
+          "subagent:",
+          "  runnable: false",
+        ],
+      },
+    },
+    {
+      label: "a disabled agent",
+      agentId: "off",
+      files: { off: ["name: off", "description: d", "base: exec", "disabled: true"] },
+    },
+    {
+      label: "an agent with malformed frontmatter",
+      agentId: "broken",
+      files: { broken: ["name: [unclosed"] },
+    },
+    {
+      label: "explore shadowed by a definition whose base cycles",
+      agentId: "explore",
+      files: {
+        explore: ["name: explore", "description: d", "base: loop"],
+        loop: ["name: loop", "description: d", "base: explore"],
+      },
+    },
+  ])("$label: a step on a turn is refused as its sub-agent step is", async ({ agentId, files }) => {
+    const { parentId, projectPath, taskService, create, startTurn } = await setUp();
+    for (const [id, lines] of Object.entries(files)) {
+      await writeOwnerAgentFile(projectPath, id, lines);
+    }
 
-    const refused = await startTurn({ workflowTask: WORKFLOW_TASK, agentId: "doesnotexist" });
-    expect(refused.success).toBe(false);
-    expect(refused.success ? "" : refused.error).toContain("unknown agentId");
+    const subagentStep = await taskService.createMany([
+      {
+        parentWorkspaceId: parentId,
+        kind: "agent",
+        agentId,
+        prompt: "Run the step",
+        title: "Step",
+        workflowTask: WORKFLOW_TASK,
+      },
+    ]);
+    const turnStep = await startTurn({ workflowTask: WORKFLOW_TASK, agentId });
+
+    const refusal = (result: { success: true } | { success: false; error: string }) =>
+      result.success ? null : result.error;
+    expect(refusal(subagentStep)).not.toBeNull();
+    expect(refusal(turnStep)).toBe(refusal(subagentStep));
     expect(create).not.toHaveBeenCalled();
   });
 

@@ -2363,6 +2363,20 @@ interface ReservationPlacement
     ReservationParentRuntime,
     Readonly<Pick<PreparedTaskReservation, "sharedWorkspacePath" | "parentBranchName">> {}
 
+/**
+ * What a sub-agent's agent is decided from (decideReservationAgent): the parent's checkout, and
+ * the two facts of the request the rule reads. A reservation and a workflow step's turn are both.
+ */
+type ReservationAgentCheck = Readonly<
+  Pick<
+    ReservationPlacement,
+    "cfg" | "agentId" | "runtime" | "parentWorkspacePath" | "projectPluginsTrusted"
+  >
+> & {
+  readonly parentWorkspaceId: string;
+  readonly args: Pick<TaskCreateArgs, "workflowTask" | "spawnedFromBashOnly">;
+};
+
 /** The placement plus the facts read from the agent definition. */
 interface ReservationAgentDefinition
   extends
@@ -8469,7 +8483,7 @@ export class TaskService implements AgentTaskIntegration {
    * The runnable agentIds for a refusal message. Only the refusal paths of
    * readReservationAgentDefinition call it.
    */
-  private async describeRunnableAgents(reservation: ReservationPlacement): Promise<string> {
+  private async describeRunnableAgents(reservation: ReservationAgentCheck): Promise<string> {
     const { args, cfg, runtime, parentWorkspacePath, projectPluginsTrusted } = reservation;
     try {
       const allAgents = await discoverAgentDefinitions(runtime, parentWorkspacePath, {
@@ -8520,67 +8534,117 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * Reads the agent definition (cancellable) and refuses an agent that cannot run as this
-   * sub-agent, then reads the AI settings.
+   * Decides the agent (cancellable), then reads the AI settings. A canceled read refuses with the
+   * reservation's interrupted error.
    */
   private async readReservationAgentDefinition(
     reservation: ReservationPlacement,
     progress: TaskReservationProgress,
     signal: AbortSignal | undefined
   ): Promise<Result<PreparedTaskReservation, string>> {
-    const { args, cfg, agentId, runtime, parentWorkspacePath, projectPluginsTrusted } = reservation;
-    let skipInitHook = false;
-    let definitionSource: string | undefined;
-    let frontmatterJson: string;
-    try {
-      const definitionRead = await this.readCancellable(
-        resolveAgentDefinition(runtime, parentWorkspacePath, agentId, {
-          projectPluginsTrusted,
-          runtimeFactory: nodeRuntimeFactory,
-          refuseUnreachablePluginFolder: true,
-        }),
-        signal
-      );
-      if (definitionRead.kind !== "ok") return Err(progress.interruptedError());
-      const definition = definitionRead.value;
-      const frontmatter = definition.frontmatter;
-      if (!isAgentRunnableAsChild(frontmatter, { workflowOwned: args.workflowTask != null })) {
-        const hint = await this.describeRunnableAgents(reservation);
-        return Err(`Task.createMany: agentId is not runnable as a sub-agent (${agentId}). ${hint}`);
-      }
-      if (isAgentEffectivelyDisabled({ cfg, agentId, resolvedFrontmatter: frontmatter })) {
-        const hint = await this.describeRunnableAgents(reservation);
-        return Err(`Task.createMany: agentId is disabled (${agentId}). ${hint}`);
-      }
-      const bashOnlyRefusal = await this.bashOnlySpawnRefusal(reservation);
-      if (bashOnlyRefusal != null) {
-        return Err(`Task.createMany: ${bashOnlyRefusal}`);
-      }
-      skipInitHook = frontmatter.subagent?.skip_init_hook === true;
-      definitionSource = definition.source;
-      frontmatterJson = JSON.stringify(frontmatter);
-    } catch (error) {
-      // An unreachable host is not an unknown agent (#4831): say it can be retried.
-      if (isRuntimeTransportError(error)) {
-        return Err(
-          formatRuntimeUnreachableError(
-            `Task.createMany: could not verify agentId (${agentId})`,
-            error
-          )
-        );
-      }
-      if (error instanceof PluginAgentRefusalError) {
-        return Err(`Task.createMany: ${formatPluginAgentRefusal(error)}`);
-      }
-      const hint = await this.describeRunnableAgents(reservation);
-      return Err(`Task.createMany: unknown agentId (${agentId}). ${hint}`);
-    }
-
+    const decided = await this.readCancellable(this.decideReservationAgent(reservation), signal);
+    if (decided.kind !== "ok") return Err(progress.interruptedError());
+    if (!decided.value.success) return decided.value;
     return this.readReservationAiSettings(
-      { ...reservation, skipInitHook, definitionSource, frontmatter: frontmatterJson },
+      { ...reservation, ...decided.value.data },
       progress,
       signal
     );
+  }
+
+  /**
+   * Reads the agent's definition from the parent's checkout and refuses one that cannot run as
+   * this sub-agent: unknown or unreadable (a broken definition, a refused plugin agent, an
+   * unreachable plugin folder or host), not runnable as a child, disabled, or one a bash-only
+   * spawn may not run. Else the facts the reservation pins. A workflow step's turn is decided
+   * here too (checkWorkflowStepAgent), so both paths of a step refuse the same agents.
+   */
+  private async decideReservationAgent(
+    check: ReservationAgentCheck
+  ): Promise<
+    Result<
+      Pick<ReservationAgentDefinition, "skipInitHook" | "definitionSource" | "frontmatter">,
+      string
+    >
+  > {
+    const { args, cfg, agentId, runtime, parentWorkspacePath, projectPluginsTrusted } = check;
+    let definition: Awaited<ReturnType<typeof resolveAgentDefinition>>;
+    try {
+      definition = await resolveAgentDefinition(runtime, parentWorkspacePath, agentId, {
+        projectPluginsTrusted,
+        runtimeFactory: nodeRuntimeFactory,
+        refuseUnreachablePluginFolder: true,
+      });
+    } catch (error) {
+      return Err(await this.reservationAgentReadFailure(check, error));
+    }
+    const frontmatter = definition.frontmatter;
+    if (!isAgentRunnableAsChild(frontmatter, { workflowOwned: args.workflowTask != null })) {
+      const hint = await this.describeRunnableAgents(check);
+      return Err(`Task.createMany: agentId is not runnable as a sub-agent (${agentId}). ${hint}`);
+    }
+    if (isAgentEffectivelyDisabled({ cfg, agentId, resolvedFrontmatter: frontmatter })) {
+      const hint = await this.describeRunnableAgents(check);
+      return Err(`Task.createMany: agentId is disabled (${agentId}). ${hint}`);
+    }
+    const bashOnlyRefusal = await this.bashOnlySpawnRefusal(check);
+    if (bashOnlyRefusal != null) {
+      return Err(`Task.createMany: ${bashOnlyRefusal}`);
+    }
+    return Ok({
+      skipInitHook: frontmatter.subagent?.skip_init_hook === true,
+      definitionSource: definition.source,
+      frontmatter: JSON.stringify(frontmatter),
+    });
+  }
+
+  /** Why a sub-agent's agent definition could not be read (decideReservationAgent). */
+  private async reservationAgentReadFailure(
+    check: ReservationAgentCheck,
+    error: unknown
+  ): Promise<string> {
+    // An unreachable host is not an unknown agent (#4831): say it can be retried.
+    if (isRuntimeTransportError(error)) {
+      return formatRuntimeUnreachableError(
+        `Task.createMany: could not verify agentId (${check.agentId})`,
+        error
+      );
+    }
+    if (error instanceof PluginAgentRefusalError) {
+      return `Task.createMany: ${formatPluginAgentRefusal(error)}`;
+    }
+    const hint = await this.describeRunnableAgents(check);
+    return `Task.createMany: unknown agentId (${check.agentId}). ${hint}`;
+  }
+
+  /**
+   * A workflow step's agent on a workspace turn, decided as its sub-agent step's reservation
+   * decides it (decideReservationAgent): from the owner's checkout, before any slot or target
+   * exists. The step's refusal is the sub-agent step's.
+   */
+  async checkWorkflowStepAgent(params: {
+    cfg: ProjectsConfig;
+    owner: WorkspaceMetadata;
+    agentId: string;
+    workflowTask: NonNullable<TaskCreateArgs["workflowTask"]>;
+  }): Promise<Result<{ skipInitHook: boolean }, string>> {
+    const { cfg, owner } = params;
+    const agentId = AgentIdSchema.safeParse(params.agentId);
+    if (!agentId.success) return Err(`Task.createMany: invalid agentId (${params.agentId})`);
+    const { runtime, parentWorkspacePath } = this.resolveParentRuntime(
+      owner,
+      findWorkspaceEntry(cfg, owner.id)
+    );
+    const decided = await this.decideReservationAgent({
+      cfg,
+      agentId: agentId.data,
+      runtime,
+      parentWorkspacePath,
+      projectPluginsTrusted: isWorkspaceProjectTrustedIn(cfg.projects, owner),
+      parentWorkspaceId: owner.id,
+      args: { workflowTask: params.workflowTask },
+    });
+    return decided.success ? Ok({ skipInitHook: decided.data.skipInitHook }) : decided;
   }
 
   /** Resolves the task's AI settings (cancellable) and builds the prepared reservation. */
@@ -10886,8 +10950,11 @@ export class TaskService implements AgentTaskIntegration {
   private async bashOnlySpawnRefusal(
     target: Pick<
       TaskCreatePlacement,
-      "args" | "agentId" | "runtime" | "parentWorkspacePath" | "projectPluginsTrusted"
-    > & { readonly parentWorkspaceId: string }
+      "agentId" | "runtime" | "parentWorkspacePath" | "projectPluginsTrusted"
+    > & {
+      readonly parentWorkspaceId: string;
+      readonly args: Pick<TaskCreateArgs, "spawnedFromBashOnly">;
+    }
   ): Promise<string | null> {
     if (target.args.spawnedFromBashOnly !== true) return null;
     const readOptions = {

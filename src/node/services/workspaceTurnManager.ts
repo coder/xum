@@ -1895,19 +1895,37 @@ export class WorkspaceTurnManager {
    * vouch (another base, uncommitted agent changes) may read another definition than the target.
    * The agent's subagent.skip_init_hook decides whether the new workspace runs the hook, read
    * from the owner's checkout as a sub-agent reads it from its parent's.
+   *
+   * A workflow step's turn replaces a sub-agent step, so that step's own check decides its agent
+   * (checkWorkflowStepAgent), and nothing is deferred: an agent it cannot read is refused here.
    */
   private async checkWorkspaceTurnAgentInOwner(params: {
     cfg: ReturnType<Config["loadConfigOrDefault"]>;
     agentId: string;
     ownerWorkspaceId: string;
     owner: WorkspaceTurnAgentContext;
+    ownerMetadata: WorkspaceMetadata;
     ownerPredictsTarget: boolean;
-    /** The turn runs a workflow step (see workspaceTurnAgentRefusal). */
-    workflowStep: boolean;
+    workflowTask: WorkspaceTurnCreateArgs["workflowTask"];
   }): Promise<
     Result<{ agentDefinitionContext?: NodeAgentDefinitionContext; skipInitHook: boolean }, string>
   > {
-    const { cfg, agentId, ownerWorkspaceId, owner, workflowStep } = params;
+    const { cfg, agentId, ownerWorkspaceId, owner, workflowTask } = params;
+    const agentDefinitionContext = {
+      ...owner,
+      workspaceId: ownerWorkspaceId,
+      runtimeFactory: nodeRuntimeFactory,
+    };
+    if (workflowTask != null) {
+      const decided = await this.taskHost.checkWorkflowStepAgent({
+        cfg,
+        owner: params.ownerMetadata,
+        agentId,
+        workflowTask,
+      });
+      if (!decided.success) return decided;
+      return Ok({ agentDefinitionContext, skipInitHook: decided.data.skipInitHook });
+    }
     const resolved = await this.resolveWorkspaceTurnAgent({
       cfg,
       agentId,
@@ -1917,17 +1935,8 @@ export class WorkspaceTurnManager {
     if (!resolved.success) return deferAgentCheckToTarget(agentId, resolved.error, false);
     const { frontmatter } = resolved.data;
     const skipInitHook = frontmatter.subagent?.skip_init_hook === true;
-    const refusal = workspaceTurnAgentRefusal({ cfg, agentId, frontmatter, workflowStep });
-    if (refusal == null) {
-      return Ok({
-        agentDefinitionContext: {
-          ...owner,
-          workspaceId: ownerWorkspaceId,
-          runtimeFactory: nodeRuntimeFactory,
-        },
-        skipInitHook,
-      });
-    }
+    const refusal = workspaceTurnAgentRefusal({ cfg, agentId, frontmatter, workflowStep: false });
+    if (refusal == null) return Ok({ agentDefinitionContext, skipInitHook });
     return params.ownerPredictsTarget
       ? Err(refusal)
       : deferAgentCheckToTarget(agentId, refusal, skipInitHook);
@@ -2592,20 +2601,14 @@ export class WorkspaceTurnManager {
           agentId: requestedAgentId,
           ownerWorkspaceId,
           owner: ownerContext,
+          ownerMetadata: parentMeta,
           ownerPredictsTarget: ownerVouchesForTargetBase,
-          workflowStep: args.workflowTask != null,
+          workflowTask: args.workflowTask,
         });
         if (!ownerCheck.success) return ownerCheck;
         agentDefinitionContext = ownerCheck.data.agentDefinitionContext;
         skipInitHook = ownerCheck.data.skipInitHook;
       }
-      const stepAgent = await this.readWorkflowStepAgent(
-        args.workflowTask,
-        requestedAgentId,
-        cfg,
-        buildOwnerContext
-      );
-      if (!stepAgent.success) return stepAgent;
       const slot = await ensureParallelSlot();
       if (!slot.success) return Err(slot.error);
       const reserved = await this.reserveWorkspaceTurnHandle(
@@ -6126,36 +6129,6 @@ export class WorkspaceTurnManager {
         skipInitHook: params.skipInitHook,
       }
     );
-  }
-
-  /**
-   * A workflow step's agent, read from the owner's checkout before its target exists, as TaskService
-   * reads a sub-agent's from its parent's (readReservationAgentDefinition). An agent the step may
-   * not run, or one that cannot be read there (unknown, a refused plugin agent, an unreachable
-   * plugin folder or host), is refused before any workspace is created or init hook runs; where the
-   * owner check of any turn (checkWorkspaceTurnAgentInOwner) defers to the target, a step fails
-   * closed.
-   */
-  private async readWorkflowStepAgent(
-    workflowTask: WorkspaceTurnCreateArgs["workflowTask"],
-    agentId: string | undefined,
-    cfg: ReturnType<Config["loadConfigOrDefault"]>,
-    ownerContext: () => WorkspaceTurnAgentContext
-  ): Promise<Result<void, string>> {
-    if (workflowTask == null || agentId == null) return Ok(undefined);
-    const owner = ownerContext();
-    let frontmatter: ResolvedAgentFrontmatter;
-    try {
-      frontmatter = await resolveAgentFrontmatter(owner.runtime, owner.workspacePath, agentId, {
-        projectPluginsTrusted: owner.projectPluginsTrusted,
-        runtimeFactory: nodeRuntimeFactory,
-        refuseUnreachablePluginFolder: true,
-      });
-    } catch (error: unknown) {
-      return Err(agentReadFailure(error, agentId));
-    }
-    const refusal = workspaceTurnAgentRefusal({ cfg, agentId, frontmatter, workflowStep: true });
-    return refusal != null ? Err(refusal) : Ok(undefined);
   }
 
   /**
