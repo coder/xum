@@ -20051,24 +20051,34 @@ export class TaskService implements AgentTaskIntegration {
    * is in its creator's store; the agent its latest completed turn ran decides it, as at startup.
    */
   private async resumePendingTurnPatch(workspaceId: string): Promise<void> {
-    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
-    const ownerWorkspaceId = target?.parentWorkspaceId == null ? target?.creatorWorkspaceId : null;
-    if (ownerWorkspaceId == null || this.aiService.isStreaming(workspaceId)) return;
-    const ownerSessionDir = path.join(this.config.sessionsDir, ownerWorkspaceId);
-    if ((await readSubagentGitPatchArtifact(ownerSessionDir, workspaceId))?.status !== "pending") {
-      return;
-    }
+    if (this.aiService.isStreaming(workspaceId)) return;
+    const ownerWorkspaceId = await this.pendingTurnPatchOwner(workspaceId);
+    if (ownerWorkspaceId == null) return;
     const turn = (await this.getWorkspaceTurnManager().listCompletedTurnPatchTargets()).find(
       (candidate) =>
-        candidate.workspaceId === workspaceId && candidate.ownerWorkspaceId === ownerWorkspaceId
+        candidate.workspaceId === workspaceId &&
+        candidate.ownerWorkspaceId === ownerWorkspaceId &&
+        !candidate.archived
     );
-    if (turn == null || turn.archived) return;
+    if (turn == null) return;
     await this.gitPatchArtifactService.maybeStartGeneration(
       ownerWorkspaceId,
       workspaceId,
       (wsId) => this.requestReportedTaskCleanupRecheck(wsId),
       { agentId: turn.agentId }
     );
+  }
+
+  /** The creator whose store keeps a parentless turn target's patch, when that patch is pending. */
+  private async pendingTurnPatchOwner(workspaceId: string): Promise<string | undefined> {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    const owner = target?.parentWorkspaceId == null ? target?.creatorWorkspaceId : undefined;
+    if (owner == null) return undefined;
+    const patch = await readSubagentGitPatchArtifact(
+      path.join(this.config.sessionsDir, owner),
+      workspaceId
+    );
+    return patch?.status === "pending" ? owner : undefined;
   }
 
   /**
