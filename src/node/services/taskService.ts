@@ -153,6 +153,7 @@ import {
 } from "@/node/services/agentDefinitions/pluginAgentRefusal";
 import { resolveAgentInheritanceChain } from "@/node/services/agentDefinitions/resolveAgentInheritanceChain";
 import { isAgentEffectivelyDisabled } from "@/node/services/agentDefinitions/agentEnablement";
+import { isAgentRunnableAsChild } from "@/node/services/agentDefinitions/agentVisibility";
 import { orchestrateFork } from "@/node/services/utils/forkOrchestrator";
 import {
   createRuntimeContextForWorkspace,
@@ -1389,16 +1390,6 @@ function continuationEntryIdOfStopCause(
     return stopCause.continuationEntryId;
   }
   return undefined;
-}
-
-function isAgentRunnableAsChild(
-  frontmatter: { subagent?: { runnable?: boolean; workflow_runnable?: boolean } },
-  params: { workflowOwned: boolean }
-): boolean {
-  if (frontmatter.subagent?.runnable === true) {
-    return true;
-  }
-  return params.workflowOwned && frontmatter.subagent?.workflow_runnable === true;
 }
 
 /** Task.create refused at its gate: the spawning call was aborted, or the parent's stop latch is held. */

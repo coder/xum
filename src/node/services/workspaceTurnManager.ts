@@ -51,7 +51,10 @@ import {
 } from "@/node/services/agentDefinitions/pluginAgentRefusal";
 import { resolveAgentInheritanceChain } from "@/node/services/agentDefinitions/resolveAgentInheritanceChain";
 import { isAgentEffectivelyDisabled } from "@/node/services/agentDefinitions/agentEnablement";
-import { resolveAgentVisibility } from "@/node/services/agentDefinitions/agentVisibility";
+import {
+  isAgentRunnableAsChild,
+  resolveAgentVisibility,
+} from "@/node/services/agentDefinitions/agentVisibility";
 import { isWorkspaceProjectTrustedIn } from "@/node/utils/projectTrust";
 import {
   createRuntimeContextForWorkspace,
@@ -1082,6 +1085,48 @@ function remoteBoxDeletionRefusal(
 }
 
 /**
+ * Why a turn may not run an agent, or undefined. A workflow step's turn replaces a sub-agent step,
+ * so it takes the agents a workflow-owned sub-agent may run; any other turn takes the agents a
+ * user can select. Neither takes a disabled agent.
+ */
+function workspaceTurnAgentRefusal(params: {
+  cfg: ReturnType<Config["loadConfigOrDefault"]>;
+  agentId: string;
+  frontmatter: Awaited<ReturnType<typeof resolveAgentFrontmatter>>;
+  workflowStep: boolean;
+}): string | undefined {
+  const { cfg, agentId, frontmatter } = params;
+  const rule = params.workflowStep
+    ? {
+        allows: isAgentRunnableAsChild(frontmatter, { workflowOwned: true }),
+        refusal: "is not runnable as a sub-agent",
+      }
+    : {
+        allows: resolveAgentVisibility(frontmatter.ui).selectable,
+        refusal: "is not selectable for workspace turns",
+      };
+  if (!rule.allows) return `Task.createWorkspaceTurn: agentId ${rule.refusal} (${agentId})`;
+  return isAgentEffectivelyDisabled({ cfg, agentId, resolvedFrontmatter: frontmatter })
+    ? `Task.createWorkspaceTurn: agentId is disabled (${agentId})`
+    : undefined;
+}
+
+/** A turn's post-create agent refusal, with what became of the workspace created for it. */
+function createdTargetAgentRefusal(
+  error: string,
+  targetWorkspaceId: string,
+  workspace: WorkspaceTurnCreateArgs["workspace"]
+): string {
+  // Disposable workspaces are removed by the settlement's disposable cleanup. That cleanup is
+  // best-effort (failures are logged and swallowed), so the wording must not assert completed
+  // removal; if cleanup fails the workspace stays owner-owned and a mode="existing" retry still
+  // passes ownership.
+  return workspace?.disposable === true
+    ? `${error} — no turn was dispatched; automatic cleanup of the disposable workspace (${targetWorkspaceId}) was scheduled (if cleanup fails, it remains owned by this caller and retryable via workspace.mode="existing")`
+    : `${error} — no turn was dispatched; the created workspace (${targetWorkspaceId}) is owned by this caller and can be retried via workspace.mode="existing" once ready`;
+}
+
+/**
  * A plugin agent that Xum loads but refuses is not an unknown agent (RFC A4): its reason is named.
  */
 function agentLookupFailure(error: unknown, agentId: string): string {
@@ -1702,6 +1747,8 @@ export class WorkspaceTurnManager {
     workspacePath: string;
     /** #6426: whether that workspace's project plugin agents may load. */
     projectPluginsTrusted: boolean;
+    /** The turn runs a workflow step (see workspaceTurnAgentRefusal). */
+    workflowStep: boolean;
   }): Promise<
     Result<
       {
@@ -1779,20 +1826,8 @@ export class WorkspaceTurnManager {
       }
       return Err(agentLookupFailure(error, params.agentId));
     }
-    if (!resolveAgentVisibility(frontmatter.ui).selectable) {
-      return Err(
-        `Task.createWorkspaceTurn: agentId is not selectable for workspace turns (${params.agentId})`
-      );
-    }
-    if (
-      isAgentEffectivelyDisabled({
-        cfg: params.cfg,
-        agentId: params.agentId,
-        resolvedFrontmatter: frontmatter,
-      })
-    ) {
-      return Err(`Task.createWorkspaceTurn: agentId is disabled (${params.agentId})`);
-    }
+    const refusal = workspaceTurnAgentRefusal({ ...params, frontmatter });
+    if (refusal != null) return Err(refusal);
     return Ok({ scope, ...(source != null ? { source } : {}), chain });
   }
 
@@ -1829,6 +1864,8 @@ export class WorkspaceTurnManager {
     owner: WorkspaceTurnAgentContext;
     /** Whether the target workspace's init hook is still running (see doc above). */
     targetInitPending: boolean;
+    /** The turn runs a workflow step (see workspaceTurnAgentRefusal). */
+    workflowStep: boolean;
     /**
      * Whether the owner's checkout is a sound predictor of the target's agent
      * definitions. Only true for workspaces this call just created from the branch
@@ -1856,6 +1893,7 @@ export class WorkspaceTurnManager {
         cfg: params.cfg,
         agentId: params.agentId,
         workspaceId: params.workspaceId,
+        workflowStep: params.workflowStep,
         ...params.target,
       });
       if (validation.success) {
@@ -1921,6 +1959,7 @@ export class WorkspaceTurnManager {
       cfg: params.cfg,
       agentId: params.agentId,
       workspaceId: params.workspaceId,
+      workflowStep: params.workflowStep,
       ...ownerCheckoutContext,
     });
     return validation.success
@@ -2320,6 +2359,8 @@ export class WorkspaceTurnManager {
           // shadows), so an unreachable checkout fails closed rather than trusting the
           // owner's resolution. Omitting agentId still works (default identity).
           ownerResolutionPredictsTarget: false,
+          // A workflow step's turn always creates its target (workspaceTurnHandleId).
+          workflowStep: false,
         });
         if (!validation.success) return Err(validation.error);
         workspaceTurnAgentId = requestedAgentId;
@@ -2446,6 +2487,7 @@ export class WorkspaceTurnManager {
           cfg,
           agentId: requestedAgentId,
           workspaceId: ownerWorkspaceId,
+          workflowStep: args.workflowTask != null,
           ...ownerContext,
         });
         if (!validation.success) {
@@ -2469,6 +2511,13 @@ export class WorkspaceTurnManager {
           };
         }
       }
+      const stepAgent = await this.readWorkflowStepAgent(
+        args.workflowTask,
+        requestedAgentId,
+        cfg,
+        buildOwnerContext
+      );
+      if (!stepAgent.success) return stepAgent;
       const slot = await ensureParallelSlot();
       if (!slot.success) return Err(slot.error);
       const reserved = await this.reserveWorkspaceTurnHandle(
@@ -2497,6 +2546,7 @@ export class WorkspaceTurnManager {
         tags,
         defaultUnrelatedConsent,
         delegatedCreation,
+        skipInitHook: stepAgent.data.skipInitHook,
       });
       if (!createResult.success) {
         return Err(`Task.createWorkspaceTurn: workspace create failed (${createResult.error})`);
@@ -2538,16 +2588,14 @@ export class WorkspaceTurnManager {
           targetInitPending:
             this.initStateManager.getInitState(targetWorkspaceId)?.status === "running",
           ownerResolutionPredictsTarget: ownerVouchesForTargetBase,
+          workflowStep: args.workflowTask != null,
         });
         if (!validation.success) {
-          // Disposable workspaces are removed by the settlement's disposable cleanup.
-          // That cleanup is best-effort (failures are logged and swallowed), so the
-          // wording must not assert completed removal; if cleanup fails the workspace
-          // stays owner-owned and a mode="existing" retry still passes ownership.
-          agentValidationError =
-            args.workspace?.disposable === true
-              ? `${validation.error} — no turn was dispatched; automatic cleanup of the disposable workspace (${targetWorkspaceId}) was scheduled (if cleanup fails, it remains owned by this caller and retryable via workspace.mode="existing")`
-              : `${validation.error} — no turn was dispatched; the created workspace (${targetWorkspaceId}) is owned by this caller and can be retried via workspace.mode="existing" once ready`;
+          agentValidationError = createdTargetAgentRefusal(
+            validation.error,
+            targetWorkspaceId,
+            args.workspace
+          );
         } else {
           validatedAgentProvenance = {
             scope: validation.data.scope,
@@ -5842,6 +5890,11 @@ export class WorkspaceTurnManager {
     tags: Record<string, string>;
     defaultUnrelatedConsent: "caller-finalizes" | "none";
     delegatedCreation: { handleId: string; ownerWorkspaceId: string };
+    /**
+     * A new checkout skips its .xum/init hook (readWorkflowStepAgent). A scratch chat and a shared
+     * checkout run no init at all.
+     */
+    skipInitHook: boolean;
   }): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }, string>> {
     const { owner, title, tags, trunkBranch, defaultUnrelatedConsent, delegatedCreation } = params;
     if (params.ownerIsScratch) {
@@ -5882,8 +5935,42 @@ export class WorkspaceTurnManager {
         defaultUnrelatedConsent,
         // Binds the row to this handle and owner until the record below persists (#4983).
         delegatedCreation,
+        skipInitHook: params.skipInitHook,
       }
     );
+  }
+
+  /**
+   * A workflow step's agent, read from the owner's checkout before its target exists, as TaskService
+   * reads a sub-agent's from its parent's. An agent the step may not run is refused before any
+   * workspace is created or init hook runs, and its skip_init_hook reaches the target's init. A
+   * read that fails is logged and leaves the hook on; the target's checkout then decides the
+   * agent. Other turns read neither here: they keep today's rule until PR 7 unifies it.
+   */
+  private async readWorkflowStepAgent(
+    workflowTask: WorkspaceTurnCreateArgs["workflowTask"],
+    agentId: string | undefined,
+    cfg: ReturnType<Config["loadConfigOrDefault"]>,
+    ownerContext: () => WorkspaceTurnAgentContext
+  ): Promise<Result<{ skipInitHook: boolean }, string>> {
+    if (workflowTask == null || agentId == null) return Ok({ skipInitHook: false });
+    const owner = ownerContext();
+    let frontmatter: Awaited<ReturnType<typeof resolveAgentFrontmatter>>;
+    try {
+      frontmatter = await resolveAgentFrontmatter(owner.runtime, owner.workspacePath, agentId, {
+        projectPluginsTrusted: owner.projectPluginsTrusted,
+        runtimeFactory: nodeRuntimeFactory,
+      });
+    } catch (error: unknown) {
+      log.debug("Task.createWorkspaceTurn: failed to read a workflow step's agent before create", {
+        agentId,
+        error: getErrorMessage(error),
+      });
+      return Ok({ skipInitHook: false });
+    }
+    const refusal = workspaceTurnAgentRefusal({ cfg, agentId, frontmatter, workflowStep: true });
+    if (refusal != null) return Err(refusal);
+    return Ok({ skipInitHook: frontmatter.subagent?.skip_init_hook === true });
   }
 
   /**

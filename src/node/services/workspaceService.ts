@@ -6489,7 +6489,7 @@ export class WorkspaceService
     subProjectPath?: string,
     pendingAutoTitle?: boolean,
     tags?: Record<string, string>,
-    options?: {
+    options: {
       /**
        * Resolve only once the checkout's files exist. By default a local worktree is
        * announced first so its checkout progress streams to the creation card; callers that
@@ -6514,11 +6514,16 @@ export class WorkspaceService
        * provisional random name, and its branch is renamed before the init hook runs.
        */
       nameGeneration?: WorkspaceNameGenerationRequest;
-    }
+      /**
+       * Skip the project's .xum/init hook (provisioning still runs), as a sub-agent whose agent
+       * sets subagent.skip_init_hook does. Internal only; never from the API.
+       */
+      skipInitHook?: boolean;
+    } = {}
   ): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }>> {
-    const defaultConsent = options?.defaultUnrelatedConsent ?? "after-setup";
-    const delegatedCreation = options?.delegatedCreation;
-    const nameGeneration = options?.nameGeneration;
+    const defaultConsent = options.defaultUnrelatedConsent ?? "after-setup";
+    const delegatedCreation = options.delegatedCreation;
+    const nameGeneration = options.nameGeneration;
     assert(
       delegatedCreation == null ||
         (delegatedCreation.handleId.length > 0 && delegatedCreation.ownerWorkspaceId.length > 0),
@@ -6526,7 +6531,7 @@ export class WorkspaceService
     );
     // A deferred checkout grants from materializeDeferredCheckout, which would bypass the caller.
     assert(
-      defaultConsent !== "caller-finalizes" || options?.awaitMaterialization === true,
+      defaultConsent !== "caller-finalizes" || options.awaitMaterialization === true,
       'create: defaultUnrelatedConsent "caller-finalizes" requires awaitMaterialization'
     );
     if (tags != null) {
@@ -6748,7 +6753,7 @@ export class WorkspaceService
           env: createEnv,
           trusted: projectConfig.trusted ?? false,
           deferMaterialization:
-            options?.awaitMaterialization !== true && runtime.materializeWorkspace !== undefined,
+            options.awaitMaterialization !== true && runtime.materializeWorkspace !== undefined,
         });
         createdBranch = createResult.createdBranch === true;
 
@@ -7025,6 +7030,7 @@ export class WorkspaceService
           initLogger,
           env: createEnv,
           abortSignal: initAbortController.signal,
+          skipInitHook: options.skipInitHook,
           // SSH+None: the host directory is not the local project, so it needs its own trust too.
           trusted: isInitHookTrusted(
             this.config,

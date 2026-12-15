@@ -68,8 +68,93 @@ describe("workspace turns for workflow steps", () => {
         workspace: { mode: "new", disposable: true },
         ...args,
       });
-    return { config, parentId, manager, events, startTurn };
+    return { config, parentId, projectPath, manager, events, create, startTurn };
   }
+
+  /** The skipInitHook the turn's target creation passed on to create()'s init. */
+  const skipInitHookOf = (create: {
+    mock: { calls: Array<Parameters<WorkspaceHost["create"]>> };
+  }) => create.mock.calls[0]?.[8]?.skipInitHook === true;
+
+  /** A project agent in the owner's checkout with the given subagent and ui lines. */
+  async function writeOwnerAgent(projectPath: string, agentId: string, lines: string[]) {
+    const agentsDir = path.join(projectPath, ".mux", "agents");
+    await fsPromises.mkdir(agentsDir, { recursive: true });
+    await fsPromises.writeFile(
+      path.join(agentsDir, `${agentId}.md`),
+      [
+        "---",
+        `name: ${agentId}`,
+        "description: Test agent",
+        "base: exec",
+        ...lines,
+        "---",
+        "",
+        "Body.",
+        "",
+      ].join("\n")
+    );
+  }
+
+  test("an explore step's turn runs, and its target is created with the init hook skipped", async () => {
+    const { create, startTurn } = await setUp();
+
+    const created = await startTurn({ workflowTask: WORKFLOW_TASK, agentId: "explore" });
+    expect(created.success).toBe(true);
+    expect(skipInitHookOf(create)).toBe(true);
+  });
+
+  test("a step whose agent does not skip the init hook has it run", async () => {
+    const { create, startTurn } = await setUp();
+
+    expect((await startTurn({ workflowTask: WORKFLOW_TASK, agentId: "exec" })).success).toBe(true);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(skipInitHookOf(create)).toBe(false);
+  });
+
+  test("a step takes agents by the workflow-child rule, refusing others before any target exists", async () => {
+    const { projectPath, create, startTurn } = await setUp();
+    // Both inherit exec's subagent.runnable unless they say otherwise.
+    await writeOwnerAgent(projectPath, "stepper", [
+      "ui:",
+      "  hidden: true",
+      "subagent:",
+      "  runnable: false",
+      "  workflow_runnable: true",
+    ]);
+    await writeOwnerAgent(projectPath, "chatonly", ["subagent:", "  runnable: false"]);
+
+    const refused = await startTurn({ workflowTask: WORKFLOW_TASK, agentId: "chatonly" });
+    expect(refused.success).toBe(false);
+    expect(refused.success ? "" : refused.error).toContain("not runnable as a sub-agent");
+    expect(create).not.toHaveBeenCalled();
+
+    expect((await startTurn({ workflowTask: WORKFLOW_TASK, agentId: "stepper" })).success).toBe(
+      true
+    );
+  });
+
+  test("a plain workspace turn keeps the selectable rule: a hidden agent is refused", async () => {
+    const { startTurn } = await setUp();
+
+    const refused = await startTurn({ agentId: "explore" });
+    expect(refused.success).toBe(false);
+    expect(refused.success ? "" : refused.error).toContain("not selectable");
+  });
+
+  // Today's task(kind: "workspace"): only a workflow step's turn reads skip_init_hook (PR 7).
+  test("a plain workspace turn whose agent sets skip_init_hook has the init hook run", async () => {
+    const { projectPath, create, startTurn } = await setUp();
+    await writeOwnerAgent(projectPath, "quick", [
+      "subagent:",
+      "  runnable: true",
+      "  skip_init_hook: true",
+    ]);
+
+    expect((await startTurn({ agentId: "quick" })).success).toBe(true);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(skipInitHookOf(create)).toBe(false);
+  });
 
   test("a turn takes a caller-chosen handle ID once", async () => {
     const { config, parentId, events, startTurn } = await setUp();
