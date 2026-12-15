@@ -10,8 +10,9 @@ export interface SubagentReportEnvelope {
   reportMarkdown: string;
   /**
    * ISO time of the child's final report for the parent's latest assignment, set only on a report
-   * from a turn the child's own background monitor started after that report. The parent never
-   * asked for such a report; its presence is what marks the report late.
+   * from a turn that started after that report without the parent: the child's own background
+   * monitor woke it, or the user answered its question. The parent never asked for such a report;
+   * its presence is what marks the report late.
    */
   lateAfter?: string;
   executionVersion?: string;
@@ -55,7 +56,7 @@ function isThinkingLevel(value: unknown): value is ThinkingLevel {
 
 /** What the parent (model and task_await caller) is told about a late report. */
 export function formatLateSubagentReportNote(lateAfter: string): string {
-  return `Late report: the sub-agent's own background monitor woke it after its final report at ${lateAfter}. You did not ask for it. Its final report stands unless this one changes it.`;
+  return `Late report: after its final report at ${lateAfter}, the sub-agent's own background monitor woke it or the user answered its question. You did not ask for it. Its final report stands unless this one changes it.`;
 }
 
 /**

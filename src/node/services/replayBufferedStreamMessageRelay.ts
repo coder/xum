@@ -24,6 +24,8 @@ function isReplayMessage(message: OnChatEvent): boolean {
   return (message as { replay?: unknown }).replay === true;
 }
 
+type StreamRewindMessage = Extract<WorkspaceChatMessage, { type: "stream-rewind" }>;
+
 function replayBufferedDeltaKey(message: ReplayBufferedDeltaMessage): string {
   return JSON.stringify([message.type, message.messageId, message.timestamp, message.delta]);
 }
@@ -50,6 +52,32 @@ function replayBufferedInitKey(message: ReplayBufferedInitMessage): string {
   }
 }
 
+// Counts (not a Set) so no more buffered events are dropped than were replayed.
+function noteReplayedKey(counts: Map<string, number>, key: string): void {
+  counts.set(key, (counts.get(key) ?? 0) + 1);
+}
+
+function takeReplayedKey(counts: Map<string, number>, key: string): boolean {
+  const remaining = counts.get(key) ?? 0;
+  if (remaining <= 0) {
+    return false;
+  }
+  if (remaining === 1) {
+    counts.delete(key);
+  } else {
+    counts.set(key, remaining - 1);
+  }
+  return true;
+}
+
+function isInRewindWindow(rewind: StreamRewindMessage, delta: ReplayBufferedDeltaMessage): boolean {
+  return (
+    rewind.messageId === delta.messageId &&
+    delta.timestamp >= rewind.fromTimestamp &&
+    delta.timestamp < rewind.timestamp
+  );
+}
+
 export function createReplayBufferedStreamMessageRelay(
   // Replay may hand over an onChat-only `message-batch` (#5102); live session events never do.
   push: (message: OnChatEvent) => void
@@ -61,47 +89,19 @@ export function createReplayBufferedStreamMessageRelay(
   let isReplaying = true;
   const bufferedLiveSessionMessages: WorkspaceChatMessage[] = [];
 
-  // Counters (not Sets) so we don't drop more buffered events than were replayed.
   const replayedDeltaKeyCounts = new Map<string, number>();
   const replayedInitKeyCounts = new Map<string, number>();
+  // The replayed stream no longer holds the parts in these windows, so a live delta buffered
+  // before its rewind has no replayed twin to dedupe against. Delivered after the snapshot, a
+  // client would append it to the newer part that follows the window, out of the rewind's reach.
+  const replayedRewinds: StreamRewindMessage[] = [];
 
-  const noteReplayedDelta = (message: ReplayBufferedDeltaMessage) => {
-    const key = replayBufferedDeltaKey(message);
-    replayedDeltaKeyCounts.set(key, (replayedDeltaKeyCounts.get(key) ?? 0) + 1);
-  };
+  const shouldDropBufferedDelta = (message: ReplayBufferedDeltaMessage): boolean =>
+    replayedRewinds.some((rewind) => isInRewindWindow(rewind, message)) ||
+    takeReplayedKey(replayedDeltaKeyCounts, replayBufferedDeltaKey(message));
 
-  const noteReplayedInit = (message: ReplayBufferedInitMessage) => {
-    const key = replayBufferedInitKey(message);
-    replayedInitKeyCounts.set(key, (replayedInitKeyCounts.get(key) ?? 0) + 1);
-  };
-
-  const shouldDropBufferedDelta = (message: ReplayBufferedDeltaMessage): boolean => {
-    const key = replayBufferedDeltaKey(message);
-    const remaining = replayedDeltaKeyCounts.get(key) ?? 0;
-    if (remaining <= 0) {
-      return false;
-    }
-    if (remaining === 1) {
-      replayedDeltaKeyCounts.delete(key);
-    } else {
-      replayedDeltaKeyCounts.set(key, remaining - 1);
-    }
-    return true;
-  };
-
-  const shouldDropBufferedInit = (message: ReplayBufferedInitMessage): boolean => {
-    const key = replayBufferedInitKey(message);
-    const remaining = replayedInitKeyCounts.get(key) ?? 0;
-    if (remaining <= 0) {
-      return false;
-    }
-    if (remaining === 1) {
-      replayedInitKeyCounts.delete(key);
-    } else {
-      replayedInitKeyCounts.set(key, remaining - 1);
-    }
-    return true;
-  };
+  const shouldDropBufferedInit = (message: ReplayBufferedInitMessage): boolean =>
+    takeReplayedKey(replayedInitKeyCounts, replayBufferedInitKey(message));
 
   const flushBuffered = (count = bufferedLiveSessionMessages.length) => {
     for (const message of bufferedLiveSessionMessages.splice(0, count)) {
@@ -121,8 +121,13 @@ export function createReplayBufferedStreamMessageRelay(
         // snapshot. A normal start delivered later would erase the replayed successor content.
         if (startIndex >= 0) flushBuffered(startIndex + 1);
       }
-      if (isReplayBufferedDeltaMessage(message)) noteReplayedDelta(message);
-      else if (isReplayBufferedInitMessage(message)) noteReplayedInit(message);
+      if (isReplayBufferedDeltaMessage(message)) {
+        noteReplayedKey(replayedDeltaKeyCounts, replayBufferedDeltaKey(message));
+      } else if (isReplayBufferedInitMessage(message)) {
+        noteReplayedKey(replayedInitKeyCounts, replayBufferedInitKey(message));
+      } else if (message.type === "stream-rewind") {
+        replayedRewinds.push(message);
+      }
     }
     push(message);
   };
@@ -145,6 +150,7 @@ export function createReplayBufferedStreamMessageRelay(
     // Avoid retaining replay keys for the lifetime of the subscription.
     replayedDeltaKeyCounts.clear();
     replayedInitKeyCounts.clear();
+    replayedRewinds.length = 0;
     bufferedLiveSessionMessages.length = 0;
   };
 

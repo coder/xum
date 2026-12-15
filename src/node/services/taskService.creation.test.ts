@@ -171,25 +171,30 @@ describe("TaskService", () => {
     }
   }, 60_000);
 
-  test("plan is only runnable for workflow-owned task creation", async () => {
-    const config = await createTestConfig(rootDir);
-    stubStableIds(config, ["planworkflow"]);
-    const { parentId } = await saveLocalParentWorkspace(config, rootDir);
-    const { taskService } = createTaskServiceHarness(config);
+  // Plan runs as a task like any runnable agent; its proposed plan is its report.
+  test.each(["single", "batch"] as const)(
+    "plan runs as a task, workflow-owned or not (%s)",
+    async (mode) => {
+      const config = await createTestConfig(rootDir);
+      stubStableIds(config, ["plannormal", "planworkfl"]);
+      const { parentId } = await saveLocalParentWorkspace(config, rootDir);
+      const { taskService } = createTaskServiceHarness(config);
+      const spawn = (workflowTask?: { runId: string; stepId: string }) => {
+        const args = {
+          parentWorkspaceId: parentId,
+          kind: "agent" as const,
+          agentId: "plan",
+          prompt: "plan it",
+          title: "Plan",
+          ...(workflowTask != null ? { workflowTask } : {}),
+        };
+        return mode === "single" ? taskService.create(args) : taskService.createMany([args]);
+      };
 
-    const normal = await createAgentTask(taskService, parentId, "plan normally", {
-      agentId: "plan",
-      agentType: "plan",
-    });
-    expect(normal.success).toBe(false);
-
-    const workflowOwned = await createAgentTask(taskService, parentId, "plan workflow step", {
-      agentId: "plan",
-      agentType: "plan",
-      workflowTask: { runId: "wfr_plan", stepId: "plan" },
-    });
-    expect(workflowOwned.success).toBe(true);
-  });
+      expect((await spawn()).success).toBe(true);
+      expect((await spawn({ runId: "wfr_plan", stepId: "plan" })).success).toBe(true);
+    }
+  );
 
   test.each(["single", "batch"] as const)(
     "a bash-only turn cannot spawn an agent whose policy disables bash (%s)",
@@ -238,36 +243,6 @@ describe("TaskService", () => {
       expect((await spawn("no_bash", false)).success).toBe(true);
     }
   );
-
-  test("createMany allows workflow-owned plan tasks but not normal plan tasks", async () => {
-    const config = await createTestConfig(rootDir);
-    stubStableIds(config, ["planbatcha", "planbatchb"]);
-    const { parentId } = await saveLocalParentWorkspace(config, rootDir);
-    const { taskService } = createTaskServiceHarness(config);
-
-    const normal = await taskService.createMany([
-      {
-        parentWorkspaceId: parentId,
-        kind: "agent" as const,
-        agentId: "plan",
-        prompt: "plan normally",
-        title: "Normal plan",
-      },
-    ]);
-    expect(normal.success).toBe(false);
-
-    const workflowOwned = await taskService.createMany([
-      {
-        parentWorkspaceId: parentId,
-        kind: "agent" as const,
-        agentId: "plan",
-        prompt: "plan workflow step",
-        title: "Workflow plan",
-        workflowTask: { runId: "wfr_plan_many", stepId: "plan" },
-      },
-    ]);
-    expect(workflowOwned.success).toBe(true);
-  });
 
   test.each(["single", "batch"] as const)(
     "shared desktop best-of %s refuses before creation side effects",

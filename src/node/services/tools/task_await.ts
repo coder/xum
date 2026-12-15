@@ -23,6 +23,7 @@ import {
 import { fromBashTaskId, isWorkflowRunTaskId, toBashTaskId } from "./taskId";
 import { pageTaskReportForResult } from "@/common/utils/tools/pageToolText";
 import { formatBashOutputReport } from "./bashTaskReport";
+import { waitsForUserAnswer } from "@/node/services/pendingUserAnswer";
 import {
   dedupeStrings,
   parseToolResult,
@@ -102,8 +103,9 @@ function withElapsedMs(elapsedMs: number | undefined): { elapsed_ms?: number } {
 }
 
 /**
- * A completed workspace turn's note. A late sub-agent report (one its own background monitor
- * started after its final report) names that report's time and says so before the refetch hint.
+ * A completed workspace turn's note. A late sub-agent report (one its own background monitor or
+ * the user's answer to its question started after its final report) names that report's time and
+ * says so before the refetch hint.
  */
 function completedWorkspaceTurnNoteFields(
   lateAfter: string | undefined
@@ -159,6 +161,30 @@ function withCappedStructuredOutput<T>(result: T): T {
   if (structuredOutput === undefined) return result;
   const capped = capStructuredResultForModel("structuredOutput", structuredOutput);
   return capped === structuredOutput ? result : { ...result, structuredOutput: capped };
+}
+
+const WAITING_FOR_USER_NOTE =
+  "It waits for the user's answer to a question or an approval in its own workspace, and goes on once they answer.";
+
+/**
+ * An active agent or workspace-turn result whose workspace waits for its user's answer gets a
+ * note saying so: the wait is not a stall. A bash process or workflow run ID names no workspace.
+ */
+function withUserWaitNote<T extends { status: string; taskId: string }>(result: T): T {
+  if (result.status !== "running" && result.status !== "awaiting_report") return result;
+  if (!waitsForUserAnswer(resultWorkspaceId(result))) return result;
+  const note = "note" in result && typeof result.note === "string" ? result.note : undefined;
+  return {
+    ...result,
+    note: note == null ? WAITING_FOR_USER_NOTE : `${note} ${WAITING_FOR_USER_NOTE}`,
+  };
+}
+
+/** The workspace an await result runs in: a workspace turn names it, an agent task is it. */
+function resultWorkspaceId(result: { taskId: string }): string {
+  return "workspaceId" in result && typeof result.workspaceId === "string"
+    ? result.workspaceId
+    : result.taskId;
 }
 
 /** A completed, non-bash result with a string report: the results report paging applies to. */
@@ -1054,7 +1080,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       const results = uniqueTaskIds.map((taskId) => {
         const result = resultsByTaskId.get(taskId);
         assert(result != null, "every awaited task has a result once all promises settled");
-        return pageCompletedReport(result, args.offset_chars);
+        return pageCompletedReport(withUserWaitNote(result), args.offset_chars);
       });
 
       return parseToolResult(TaskAwaitToolResultSchema, { results }, "task_await");

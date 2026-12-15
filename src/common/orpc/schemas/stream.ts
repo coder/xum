@@ -419,6 +419,24 @@ export const StreamAbortEventSchema = z.object({
     .meta({ description: "ACP prompt correlation id for matching terminal events" }),
 });
 
+/**
+ * Takes back the parts of a streaming message recorded from `fromTimestamp` up to this
+ * event's `timestamp`: a refused response's output, discarded before the turn retries on a
+ * fallback model. It names a window and not parts, so applying it twice, or to a message a
+ * reconnect replay already sent without those parts, changes nothing.
+ */
+export const StreamRewindEventSchema = z.object({
+  type: z.literal("stream-rewind"),
+  workspaceId: z.string(),
+  messageId: z.string(),
+  replay: z
+    .boolean()
+    .optional()
+    .meta({ description: "True when this event is emitted during stream replay" }),
+  fromTimestamp: z.number().meta({ description: "Timestamp of the first part taken back" }),
+  timestamp: z.number().meta({ description: "When the parts were taken back (Date.now())" }),
+});
+
 export const ToolCallStartEventSchema = z.object({
   type: z.literal("tool-call-start"),
   workspaceId: z.string(),
@@ -917,6 +935,7 @@ export const WorkspaceChatMessageSchema = z.discriminatedUnion("type", [
   StreamDeltaEventSchema,
   StreamEndEventSchema,
   StreamAbortEventSchema,
+  StreamRewindEventSchema,
   // Tool events
   ToolCallStartEventSchema,
   ToolCallExecutionStartEventSchema,

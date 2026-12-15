@@ -1033,7 +1033,7 @@ describe("StreamManager - empty stream completions", () => {
     expect(swappedRequest.system).toBe("fallback system");
   });
 
-  test("partial refusal with a configured fallback continues from cloned partial output", async () => {
+  test("a refusal after a finished tool call discards the refused step and continues after the tool call", async () => {
     const createStreamResult = mock(() =>
       createStreamResultForTests(
         (async function* () {
@@ -1061,10 +1061,23 @@ describe("StreamManager - empty stream completions", () => {
       parts?: Array<{ type: string; text?: string; toolName?: string }>;
     }> = [];
 
+    const stamped: Array<{ label: string; timestamp: number }> = [];
+    const rewinds: Array<{ fromTimestamp: number; timestamp: number }> = [];
+
     onTurnEngineEvent(streamManager, "error", (data) => errorEvents.push(data));
     onTurnEngineEvent(streamManager, "stream-end", (data) => {
       streamEndEvents.push(data as (typeof streamEndEvents)[number]);
     });
+    onTurnEngineEvent(streamManager, "stream-delta", (data) =>
+      stamped.push({ label: data.delta, timestamp: data.timestamp })
+    );
+    onTurnEngineEvent(streamManager, "reasoning-delta", (data) =>
+      stamped.push({ label: data.delta, timestamp: data.timestamp })
+    );
+    onTurnEngineEvent(streamManager, "tool-call-start", (data) =>
+      stamped.push({ label: data.toolName, timestamp: data.timestamp })
+    );
+    onTurnEngineEvent(streamManager, "stream-rewind", (data) => rewinds.push(data));
 
     const workspaceId = "fallback-partial-workspace";
     const messageId = "fallback-partial-message";
@@ -1115,9 +1128,15 @@ describe("StreamManager - empty stream completions", () => {
             type: "finish-step",
             usage: { inputTokens: 12, outputTokens: 5, totalTokens: 17 },
           };
+          yield { type: "reasoning-delta", text: "refused thought" };
+          yield { type: "text-delta", text: "refused text" };
+          yield {
+            type: "finish-step",
+            usage: { inputTokens: 20, outputTokens: 3, totalTokens: 23 },
+          };
           yield { type: "finish", finishReason: "content-filter", rawFinishReason: "refusal" };
         })(),
-        { inputTokens: 12, outputTokens: 5, totalTokens: 17 }
+        { inputTokens: 32, outputTokens: 8, totalTokens: 40 }
       ),
       messageId,
       startTime,
@@ -1146,11 +1165,19 @@ describe("StreamManager - empty stream completions", () => {
     expect(prepareCalls).toHaveLength(1);
     expect(prepareCalls[0]?.nextModelString).toBe(fallbackModel);
 
+    // The fallback request continues after the tool call as a finished step: a partial row
+    // would get a request-only [CONTINUE] that later turns' rebuilds of this row do not have.
     const continuationMessage = prepareCalls[0]?.options?.continuation?.assistantMessage;
-    expect(continuationMessage?.metadata?.partial).toBe(true);
-    expect(continuationMessage?.metadata?.finishReason).toBe("content-filter");
+    expect(continuationMessage?.metadata?.partial).toBe(false);
     expect(continuationMessage?.parts.map((part) => part.type)).toEqual(["text", "dynamic-tool"]);
     expect(continuationMessage?.parts).not.toBe(streamInfo.parts);
+
+    expect(rewinds).toHaveLength(1);
+    const takenBack = stamped.filter(
+      (event) =>
+        event.timestamp >= rewinds[0].fromTimestamp && event.timestamp < rewinds[0].timestamp
+    );
+    expect(takenBack.map((event) => event.label)).toEqual(["refused thought", "refused text"]);
 
     expect(streamEndEvents).toHaveLength(1);
     const streamEnd = streamEndEvents[0];
@@ -1162,14 +1189,16 @@ describe("StreamManager - empty stream completions", () => {
     expect(streamEnd?.metadata?.toolModelUsages?.[0]).toMatchObject({
       toolName: "model_fallback_refusal",
       model: KNOWN_MODELS.SONNET.id,
-      usage: { inputTokens: 12, outputTokens: 5 },
+      usage: { inputTokens: 32, outputTokens: 8 },
     });
-    expect(
-      streamEnd?.parts?.map((part) => (part.type === "text" ? part.text : part.toolName))
-    ).toEqual(["partial answer", "bash", "fallback continuation"]);
+    expect(streamEnd?.parts?.map((part) => part.text ?? part.toolName)).toEqual([
+      "partial answer",
+      "bash",
+      "fallback continuation",
+    ]);
   });
 
-  test("partial refusal backfills refused-hop reasoning usage before fallback swap", async () => {
+  test("a refusal with no finished tool call discards the refused output and bills its reasoning to the refusing model", async () => {
     const createStreamResult = mock(() =>
       createStreamResultForTests(
         (async function* () {
@@ -1206,6 +1235,7 @@ describe("StreamManager - empty stream completions", () => {
           usage?: { reasoningTokens?: number };
         }>;
       };
+      parts?: Array<{ type: string; text?: string }>;
     }> = [];
 
     onTurnEngineEvent(streamManager, "error", (data) => errorEvents.push(data));
@@ -1241,7 +1271,12 @@ describe("StreamManager - empty stream completions", () => {
     });
 
     expect(errorEvents).toHaveLength(0);
+    // The fallback gets the turn's own request: there is nothing to continue after.
+    expect(prepare.mock.calls[0]?.[1]?.continuation).toBeUndefined();
     expect(streamEndEvents).toHaveLength(1);
+    // A row that kept the refused thinking would replay it and the fallback's thinking as one
+    // assistant message, which Anthropic rejects on every later turn.
+    expect(streamEndEvents[0]?.parts).toMatchObject([{ type: "text", text: "fallback answer" }]);
     const metadata = streamEndEvents[0]?.metadata;
     expect(metadata?.toolModelUsages?.[0]).toMatchObject({
       model: KNOWN_MODELS.SONNET.id,

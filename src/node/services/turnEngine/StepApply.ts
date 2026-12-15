@@ -402,6 +402,24 @@ export class StepApply {
   }
 
   /**
+   * Discards the parts after the first `keptCount` (a refused response's output). Returns the
+   * stream-rewind window that covers them, or undefined when there are none.
+   */
+  static rewindParts(
+    streamInfo: StepStream,
+    keptCount: number
+  ): TurnState["rewinds"][number] | undefined {
+    // Every part of a running turn carries the timestamp its fold stamped.
+    const fromTimestamp = streamInfo.parts.splice(keptCount)[0]?.timestamp;
+    if (fromTimestamp === undefined) {
+      return undefined;
+    }
+    const rewind = { fromTimestamp, timestamp: nextPartTimestamp(streamInfo) };
+    streamInfo.rewinds.push(rewind);
+    return rewind;
+  }
+
+  /**
    * Marks where the answering attempt's reasoning starts. Reasoning before it
    * belongs to refused attempts whose usage was already attributed.
    */

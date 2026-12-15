@@ -25,6 +25,7 @@ import {
   type UsageDeltaEvent,
   type StreamEndEvent,
   type StreamAbortEvent,
+  type StreamRewindEvent,
   type StreamAbortReasonSnapshot,
   type ToolCallExecutionStartEvent,
   type ToolCallStartEvent,
@@ -665,6 +666,16 @@ interface DerivedStateReplay {
   todosSet: boolean;
   /** Bridged calls that wait for their own time: they replay once a later row starts after them. */
   heldBridgedCalls: NestedToolCall[];
+}
+
+/** Whether a part was first stamped in [from, until): the window a stream-rewind takes back. */
+function isStampedWithin(part: MuxMessage["parts"][number], from: number, until: number): boolean {
+  return (
+    "timestamp" in part &&
+    part.timestamp != null &&
+    part.timestamp >= from &&
+    part.timestamp < until
+  );
 }
 
 export class StreamingMessageAggregator {
@@ -2432,6 +2443,31 @@ export class StreamingMessageAggregator {
     // Track delta for token counting and TPS calculation
     this.trackDelta(data.messageId, data.tokens, data.timestamp, "text");
 
+    this.markMessageDirty(data.messageId);
+  }
+
+  /**
+   * Takes back the parts stamped inside the event's window: a refused response's output,
+   * discarded before the turn retried on a fallback model.
+   */
+  handleStreamRewind(data: StreamRewindEvent): void {
+    const message = this.messages.get(data.messageId);
+    if (!message) return;
+
+    const takenBack = new Set(
+      message.parts.filter((part) => isStampedWithin(part, data.fromTimestamp, data.timestamp))
+    );
+
+    const context = this.activeStreams.get(data.messageId);
+    if (context) {
+      this.updateStreamClock(context, data.timestamp);
+      for (const part of takenBack) {
+        if (part.type === "dynamic-tool") context.pendingToolStarts.delete(part.toolCallId);
+      }
+    }
+    if (takenBack.size === 0) return;
+
+    message.parts = message.parts.filter((part) => !takenBack.has(part));
     this.markMessageDirty(data.messageId);
   }
 

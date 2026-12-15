@@ -433,8 +433,6 @@ export class AttemptLoop {
   private finishedAttemptOutcome(streamInfo: WorkspaceStreamInfo): AttemptOutcome {
     // A refusal is a deliberate provider outcome, not a transport drop, so
     // recoveryPolicy checks it before the empty-output and truncation paths.
-    // With partial output, a configured fallback must continue from the
-    // partial transcript rather than replay the original turn and re-run tools.
     const refusal = streamInfo.receivedTerminalEvent
       ? ([streamInfo.terminalFinishReason, streamInfo.terminalRawFinishReason].find(
           isRefusalFinishReason
@@ -497,10 +495,7 @@ export class AttemptLoop {
     const fallback = await this.deps.refusalFallback.tryModelFallbackAfterRefusal(
       workspaceId,
       streamInfo,
-      refusal,
-      {
-        preserveParts: streamInfo.parts.length > 0,
-      }
+      refusal
     );
     if (fallback.kind === "swapped") {
       return "retry";

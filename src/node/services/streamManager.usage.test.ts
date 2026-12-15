@@ -476,8 +476,8 @@ describe("StreamManager - TTFT metadata persistence", () => {
       const fallbackReasoning = "Fallback-only reasoning";
       const expectedReasoningTokens = await countTokens(KNOWN_MODELS.GPT.id, fallbackReasoning);
 
-      // The refused model streamed reasoning before refusing; the fallback continues
-      // from that partial output, so only the fallback's own reasoning is its usage.
+      // The refused model streamed reasoning before refusing; that output is discarded,
+      // so only the fallback's own reasoning is its usage.
       const updatedMessage = await completeTurnAndReadMessage({
         workspaceId: "reasoning-fallback-boundary-workspace",
         messageId: "reasoning-fallback-boundary-message",

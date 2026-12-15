@@ -1,8 +1,18 @@
 import { describe, test, expect } from "bun:test";
 import { tool, type ToolExecutionOptions } from "ai";
 import { z } from "zod";
-import type { StreamManagerTokenTracker, TurnEngineEvent } from "./streamManager";
-import { installStreamManagerTestHistory } from "./streamManager.suite.testHarness";
+import type { StreamManager, StreamManagerTokenTracker, TurnEngineEvent } from "./streamManager";
+import {
+  installStreamManagerTestHistory,
+  historyService,
+  finishStep,
+  preparedFallback,
+  REFUSAL_FINISH,
+  runTurnForTests,
+  scriptedStreamText,
+  STOP_FINISH,
+} from "./streamManager.suite.testHarness";
+import { createStreamManagerForTests } from "./streamManager.testHarness";
 import {
   createLiveStreamHarness,
   eventsOfType,
@@ -153,6 +163,68 @@ describe("StreamManager - replayStream", () => {
       }))
     ).toEqual([{ toolCallId: "tool-started-after-cursor", executionStartedAt: executionStart }]);
     await live.finish();
+  });
+
+  test("a reconnect after a refusal fallback takes back the refused output it had seen", async () => {
+    const workspaceId = "ws-replay-rewind";
+    const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    const events: TurnEngineEvent[] = [];
+    let replayStart = 0;
+    const streamManager: StreamManager = createStreamManagerForTests(historyService, {
+      eventSink: (event) => {
+        events.push(event);
+      },
+      streamText: scriptedStreamText([
+        {
+          chunks: [
+            toolCallChunk("tool-kept"),
+            toolResultChunk("tool-kept"),
+            finishStep(usage),
+            { type: "text-delta", text: "refused text" },
+            finishStep(usage),
+            REFUSAL_FINISH,
+          ],
+          usage,
+        },
+        {
+          chunks: [
+            { type: "text-delta", text: "fallback answer" },
+            async () => {
+              // The client lost its connection right after the refused text arrived.
+              const cursor = eventsOfType(events, "stream-delta").find(
+                (event) => event.delta === "refused text"
+              )?.timestamp;
+              if (cursor == null) throw new Error("Expected the refused text's delta");
+              replayStart = events.length;
+              await streamManager.replayStream(workspaceId, { afterTimestamp: cursor });
+            },
+            STOP_FINISH,
+          ],
+          usage,
+        },
+      ]),
+    });
+
+    const { completion } = await runTurnForTests(streamManager, {
+      workspaceId,
+      modelFallback: preparedFallback(),
+    });
+    expect(completion.status).toBe("completed");
+
+    const liveRewinds = eventsOfType(events.slice(0, replayStart), "stream-rewind");
+    expect(liveRewinds).toHaveLength(1);
+    const replayed = events.slice(replayStart).filter(isReplay);
+    // The rewind comes before the parts after the cursor, so the client drops the refused
+    // text before it appends the fallback's.
+    expect(replayed.map((event) => event.type)).toEqual([
+      "stream-start",
+      "stream-rewind",
+      "stream-delta",
+    ]);
+    expect(replayed[1]).toEqual({ ...liveRewinds[0], replay: true });
+    expect(eventsOfType(replayed, "stream-delta").map((event) => event.delta)).toEqual([
+      "fallback answer",
+    ]);
   });
 
   /** Two steps, so the last step's usage differs from the stream's cumulative usage. */
