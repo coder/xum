@@ -494,6 +494,39 @@ describe("ArchivedWorkspaces", () => {
     expect(removeWorkspaceMock.mock.calls.every((call) => call[1]?.force === true)).toBe(true);
   });
 
+  test("bulk deletion removes a shared workspace before the workspace whose checkout it works in", async () => {
+    // A task(kind: "workspace") target with isolation "none": its creator lends it the checkout,
+    // and the backend refuses to remove a workspace while one works in its checkout.
+    const owner = createWorkspace({ id: "owner", name: "owner" });
+    const shared = createWorkspace({
+      id: "shared",
+      name: "shared",
+      creatorWorkspaceId: owner.id,
+      taskIsolation: "none",
+      namedWorkspacePath: owner.namedWorkspacePath,
+    });
+
+    const view = render(
+      <ArchivedWorkspaces
+        projectPath={owner.projectPath}
+        projectName={owner.projectName}
+        workspaces={[owner, shared]}
+        onWorkspacesChanged={onWorkspacesChangedMock}
+      />
+    );
+
+    fireEvent.click(view.getByLabelText("Expand archived workspaces"));
+    fireEvent.click(await waitFor(() => view.getByLabelText("Select owner")));
+    fireEvent.click(view.getByLabelText("Select shared"));
+    fireEvent.click(view.getByLabelText("Delete selected"));
+    fireEvent.click(view.getByRole("button", { name: "Yes, delete 2" }));
+
+    await waitFor(() => {
+      expect(removeWorkspaceMock).toHaveBeenCalledTimes(2);
+    });
+    expect(removeWorkspaceMock.mock.calls.map((call) => call[0])).toEqual([shared.id, owner.id]);
+  });
+
   test("a selected row that folds under a newly archived parent leaves the selection", async () => {
     const parent = createWorkspace({ id: "parent", name: "parent" });
     const child = createWorkspace({ id: "child", name: "child", parentWorkspaceId: parent.id });
