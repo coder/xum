@@ -3067,6 +3067,25 @@ oracleProperty({
           floor: floorNamed("absent"),
         }),
       },
+      ...(["deleteMessages", "truncateAfterMessage"] as const).map((method) => ({
+        // The removal sets the live counter from the rows it keeps: the row at 1e300 must count
+        // for nothing there too, or the stale append's refusal names 1e300 as the next sequence.
+        // Base 1000 puts the next sequence at 1001, which "1e+300" does not contain.
+        name: `${method} keeps a row at 1e300, then a stale and a new append`,
+        enters: ["huge sequence in a row", "stale explicit sequence"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op(method), op("append", 0, "stale"), op("append")),
+          archive: [],
+          noChat: false,
+          chat: [
+            line(MESSAGE, { sequence: SEQUENCES.indexOf("1e300") }),
+            line(MESSAGE, { role: ASSISTANT }),
+          ],
+          tornEnd: false,
+          floor: floorNamed("absent"),
+          base: 1,
+        }),
+      })),
       {
         name: "a row at 2^53 - 2, then an append",
         enters: ["sequence just below the maximum"],
