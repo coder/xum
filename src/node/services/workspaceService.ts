@@ -12379,7 +12379,12 @@ export class WorkspaceService
       options?.coderWorkspaceArchiveBehaviorOverride ??
       this.config.loadConfigOrDefault().coderWorkspaceArchiveBehavior ??
       DEFAULT_CODER_ARCHIVE_BEHAVIOR;
-    const parentMetadata = await this.aiService.getWorkspaceMetadata(workspaceId);
+    const parentMetadata = await this.cascadeArchivePreflight({
+      workspaceId,
+      descendantIds: descendants.map((descendant) => descendant.workspaceId),
+      worktreeArchiveBehavior,
+      coderWorkspaceArchiveBehavior,
+    });
     if (!parentMetadata.success) return Err(parentMetadata.error);
     const parentGated = archiveTakesMutationGate(
       parentMetadata.data,
@@ -12432,6 +12437,58 @@ export class WorkspaceService
       // The task-tree lock remains held, so nested removal must not reacquire that lock.
       for (const id of archivedDescendantIds) await this.removeSideChatsOf(id, true);
     }
+  }
+
+  /**
+   * The cascade root's metadata, or why the cascade must not start. A cascade archives the
+   * workspaces a workspace created before it (#8700), so a shared workspace among them would stop
+   * counting as living before its lender's archive deletes the checkout it works in. The
+   * lent-checkout refusal therefore runs here, over the borrowers living before the cascade
+   * archives anything, for each workspace whose archive deletes its checkout.
+   */
+  private async cascadeArchivePreflight(cascade: {
+    workspaceId: string;
+    descendantIds: readonly string[];
+    worktreeArchiveBehavior: WorktreeArchiveBehavior;
+    coderWorkspaceArchiveBehavior: CoderWorkspaceArchiveBehavior;
+  }): Promise<Result<WorkspaceMetadata>> {
+    const metadata = await this.aiService.getWorkspaceMetadata(cascade.workspaceId);
+    if (!metadata.success) return Err(metadata.error);
+    const refusal = await this.cascadeLentCheckoutRefusal({ ...cascade, metadata: metadata.data });
+    return refusal == null ? Ok(metadata.data) : Err(refusal);
+  }
+
+  private async cascadeLentCheckoutRefusal(cascade: {
+    workspaceId: string;
+    metadata: WorkspaceMetadata;
+    descendantIds: readonly string[];
+    worktreeArchiveBehavior: WorktreeArchiveBehavior;
+    coderWorkspaceArchiveBehavior: CoderWorkspaceArchiveBehavior;
+  }): Promise<string | undefined> {
+    const rootRefusal = this.archiveDeletionRefusal({
+      workspaceId: cascade.workspaceId,
+      metadata: cascade.metadata,
+      worktreeArchiveBehavior: cascade.worktreeArchiveBehavior,
+      remoteBoxBehavior: remoteBoxArchiveBehavior(
+        cascade.metadata,
+        cascade.coderWorkspaceArchiveBehavior
+      ),
+      forbidCoderWorkspaceDeletion: false,
+    });
+    if (rootRefusal != null) return rootRefusal;
+    for (const descendantId of cascade.descendantIds) {
+      const metadata = await this.aiService.getWorkspaceMetadata(descendantId);
+      // archiveCascadeDescendant keeps every descendant's Coder workspace.
+      const refusal = this.archiveDeletionRefusal({
+        workspaceId: descendantId,
+        metadata: metadata.success ? metadata.data : undefined,
+        worktreeArchiveBehavior: cascade.worktreeArchiveBehavior,
+        remoteBoxBehavior: "keep",
+        forbidCoderWorkspaceDeletion: false,
+      });
+      if (refusal != null) return refusal;
+    }
+    return undefined;
   }
 
   /**

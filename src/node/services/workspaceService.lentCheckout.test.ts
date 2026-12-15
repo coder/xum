@@ -174,13 +174,16 @@ describe("the owner of a living shared workspace", () => {
     }
   );
 
-  test("archiving it with the keep behavior archives it and keeps the checkout", async () => {
+  test("archiving it with the keep behavior archives it with its shared workspace and keeps the checkout", async () => {
     await setArchiveBehavior("keep");
-    await lendCheckout(LENDER_ID);
+    const borrowerId = await lendCheckout(LENDER_ID);
 
     const archived = await workspaceService.archive(LENDER_ID);
 
     expect(archived.success).toBe(true);
+    // The creator tree's cascade (#8700) archives the workspace the owner created.
+    const borrower = findWorkspaceInConfig(config, borrowerId);
+    expect(isWorkspaceArchived(borrower?.archivedAt, borrower?.unarchivedAt)).toBe(true);
     expectCheckoutIntact(LENDER_ID);
   });
 
