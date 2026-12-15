@@ -261,7 +261,8 @@ const TaskIsolationSchema = z.enum(TASK_ISOLATION_VALUES);
 
 const TASK_ISOLATION_PARAM_DESCRIPTION =
   '"fork" (default): an isolated copy from committed state. "none": this checkout (sees uncommitted ' +
-  "changes, skips fork and init); only for read-only work or a child told not to edit shared files.";
+  "changes, skips fork and init); only for read-only work or a child told not to edit shared files. " +
+  "With n, every candidate works in it and sees the others' edits.";
 
 function getTaskRuntimeVisibilityGuidance(runtimeMode: RuntimeMode | undefined): string {
   const commitFirst = "commit changes the child must see before spawning it.";
@@ -303,7 +304,7 @@ export function buildTaskToolDescription(
       ...(options?.bashOnly === true
         ? []
         : [
-            "- run_in_background=false (preferred for one task) waits for the report (one per child with n); on timeout the task keeps running. true returns at once and wakes you when it settles; use it for parallel tasks.",
+            '- run_in_background=false (preferred for one task) waits for the report (one per child with n); on timeout the task keeps running. true returns at once (kind="workspace" over the parallel limit: once each turn has a slot) and wakes you when it settles; use it for parallel tasks.',
           ]),
     ].join("\n"),
     [
@@ -336,6 +337,25 @@ const WorkspaceTaskTargetSchema = z
   })
   .strict();
 
+interface TaskToolAgentArgs {
+  kind?: "subagent" | "workspace" | null;
+  agentId?: string | null;
+  subagent_type?: string | null;
+  prompt: string;
+  n?: number | null;
+  desktop?: "shared" | "isolated" | null;
+  isolation?: TaskIsolation | null;
+  workspace?: {
+    mode?: "new" | "fork" | "existing" | null;
+    workspaceId?: string | null;
+    branchName?: string | null;
+    trunkBranch?: string | null;
+    disposable?: boolean | null;
+  } | null;
+}
+
+type TaskToolArgsIssue = (message: string, path: string[]) => void;
+
 /** isolation picks a new workspace's checkout: an existing one keeps its own, a shared one its branch. */
 function refineWorkspaceTaskIsolation(
   isolation: TaskIsolation | null | undefined,
@@ -365,66 +385,27 @@ function refineWorkspaceTaskIsolation(
 }
 
 /** Shared validation across both task-arg schema variants (with/without `isolation`). */
-function refineTaskToolAgentArgs(
-  args: {
-    kind?: "subagent" | "workspace" | null;
-    agentId?: string | null;
-    subagent_type?: string | null;
-    prompt: string;
-    n?: number | null;
-    desktop?: "shared" | "isolated" | null;
-    isolation?: TaskIsolation | null;
-    workspace?: {
-      mode?: "new" | "fork" | "existing" | null;
-      workspaceId?: string | null;
-      branchName?: string | null;
-      trunkBranch?: string | null;
-    } | null;
-  },
-  ctx: z.RefinementCtx
-): void {
+function refineTaskToolAgentArgs(args: TaskToolAgentArgs, ctx: z.RefinementCtx): void {
   const kind = args.kind ?? "subagent";
   const hasAgentId = typeof args.agentId === "string" && args.agentId.length > 0;
   const hasSubagentType = typeof args.subagent_type === "string" && args.subagent_type.length > 0;
+  const issue: TaskToolArgsIssue = (message, path) =>
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message, path });
+
+  // One rule for both kinds: a shared desktop has one active borrower at a time.
+  if (
+    (args.n ?? 1) > 1 &&
+    (args.desktop === "shared" ||
+      (args.desktop == null && (args.agentId ?? args.subagent_type) === "desktop"))
+  ) {
+    issue(
+      'Shared desktop tasks cannot use n > 1. Request desktop: "isolated" for parallel GUI work.',
+      ["n"]
+    );
+  }
 
   if (kind === "workspace") {
-    // Workspace tasks accept agentId (agent mode for the launched turn, e.g. "plan") but keep
-    // rejecting the deprecated sub-agent alias subagent_type.
-    if (args.desktop != null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Workspace tasks do not accept desktop targeting",
-        path: ["desktop"],
-      });
-    }
-    if (hasSubagentType) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Workspace tasks do not accept subagent_type",
-        path: ["subagent_type"],
-      });
-    }
-    if (args.n != null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Workspace tasks do not support n yet",
-        path: ["n"],
-      });
-    }
-    if ((args.workspace?.mode ?? "new") === "fork") {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'workspace.mode="fork" is not supported for workspace tasks yet',
-        path: ["workspace", "mode"],
-      });
-    }
-    if ((args.workspace?.mode ?? "new") === "existing" && args.workspace?.workspaceId == null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "workspace.workspaceId is required when workspace.mode is existing",
-        path: ["workspace", "workspaceId"],
-      });
-    }
+    refineWorkspaceTaskArgs(args, hasSubagentType, issue);
     refineWorkspaceTaskIsolation(args.isolation, args.workspace, ctx);
     return;
   }
@@ -438,19 +419,6 @@ function refineTaskToolAgentArgs(
     return;
   }
 
-  if (
-    (args.n ?? 1) > 1 &&
-    (args.desktop === "shared" ||
-      (args.desktop == null && (args.agentId ?? args.subagent_type) === "desktop"))
-  ) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message:
-        'Shared desktop tasks cannot use n > 1. Request desktop: "isolated" for parallel GUI work.',
-      path: ["n"],
-    });
-  }
-
   // GPT models often send both fields with identical values — allow that.
   // Only reject when they conflict, since the handler silently prefers agentId.
   if (hasAgentId && hasSubagentType && args.agentId !== args.subagent_type) {
@@ -460,6 +428,64 @@ function refineTaskToolAgentArgs(
       path: ["agentId"],
     });
     return;
+  }
+}
+
+/** kind: "workspace": the turn runs in a workspace that workspace.mode names or creates. */
+function refineWorkspaceTaskArgs(
+  args: TaskToolAgentArgs,
+  hasSubagentType: boolean,
+  issue: TaskToolArgsIssue
+): void {
+  // Workspace tasks accept agentId (agent mode for the launched turn, e.g. "plan") but keep
+  // rejecting the deprecated sub-agent alias subagent_type.
+  if (hasSubagentType) issue("Workspace tasks do not accept subagent_type", ["subagent_type"]);
+  const mode = args.workspace?.mode ?? "new";
+  if (mode === "fork") {
+    issue('workspace.mode="fork" is not supported for workspace tasks yet', ["workspace", "mode"]);
+  }
+  if (mode === "existing") refineExistingWorkspaceTaskArgs(args, issue);
+  if (mode === "new") refineNewWorkspaceTaskArgs(args, issue);
+}
+
+function refineExistingWorkspaceTaskArgs(args: TaskToolAgentArgs, issue: TaskToolArgsIssue): void {
+  // One existing workspace is one conversation: n turns there would queue behind each other,
+  // and each later candidate would read the earlier ones' answers.
+  if ((args.n ?? 1) > 1) {
+    issue("Best-of needs new workspaces: n candidates cannot share one existing workspace", ["n"]);
+  }
+  if (args.desktop != null) {
+    // A shared desktop is lent for the creating turn only (WorkspaceTurnManager endDesktopLoan).
+    issue(
+      'desktop needs workspace.mode "new": a created workspace borrows a shared desktop only for the turn that creates it',
+      ["desktop"]
+    );
+  }
+  if (args.workspace?.workspaceId == null) {
+    issue("workspace.workspaceId is required when workspace.mode is existing", [
+      "workspace",
+      "workspaceId",
+    ]);
+  }
+}
+
+function refineNewWorkspaceTaskArgs(args: TaskToolAgentArgs, issue: TaskToolArgsIssue): void {
+  if ((args.n ?? 1) <= 1) return;
+  // A branch is checked out in one worktree: n candidates on one name would collide, and the
+  // rest would fail or land on renamed branches.
+  if (args.workspace?.branchName != null) {
+    issue("Best-of candidates each need their own branch: omit workspace.branchName when n > 1", [
+      "workspace",
+      "branchName",
+    ]);
+  }
+  // A disposable workspace is removed when its turn settles, and its row is the only record of
+  // its best-of group: the group would lose that candidate while its siblings still run.
+  if (args.workspace?.disposable === true) {
+    issue("Best-of candidates cannot be disposable: omit workspace.disposable, or set n to 1", [
+      "workspace",
+      "disposable",
+    ]);
   }
 }
 
@@ -837,6 +863,15 @@ const TaskAwaitToolArtifactsSchema = z
  */
 export const COMPLETED_REPORT_REFETCH_NOTE =
   'Report persisted on disk; re-fetch anytime (even after context compaction) with task_await(task_ids: ["<id>"], timeout_secs: 0).';
+
+/**
+ * Why a workspace turn's handle hands back and applies no patch: its owner keeps one patch per
+ * target, made from every commit since the target's base, and here that patch may hold other
+ * turns' commits too. The target's own ID applies it.
+ */
+export function workspaceTurnSharedTargetNote(targetWorkspaceId: string): string {
+  return `This turn's commits cannot be told apart from others on workspace ${targetWorkspaceId}, so no patch is handed back for it; task_apply_git_patch with task_id "${targetWorkspaceId}" applies that workspace's whole patch, if it has one.`;
+}
 
 export const TaskAwaitToolCompletedResultSchema = z
   .object({

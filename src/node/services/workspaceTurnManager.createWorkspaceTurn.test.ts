@@ -55,6 +55,39 @@ function makeCreateMockReturning(result: Result<{ metadata: WorkspaceMetadata }>
   return mock((): Promise<Result<{ metadata: WorkspaceMetadata }>> => Promise.resolve(result));
 }
 
+type SendCallbacks = Partial<
+  Record<"onAccepted", () => Promise<void> | void> &
+    Record<"onAcceptedPreStreamFailure", (error: SendMessageError) => Promise<void> | void> &
+    Record<"onCanceled", (reason: string) => Promise<void> | void>
+>;
+
+/**
+ * A send and a removal that waits for that send, as the real removal does (#5029): removal
+ * disposes the workspace's session (WorkspaceService.removeSingleWorkspaceUnlocked awaits
+ * disposeSession, which awaits AgentSession.dispose), and disposal drains the session's execution
+ * leases (TurnCoordinator.drain). AgentSession.completePreparation holds one of them while it runs
+ * the send's onAcceptedPreStreamFailure, and the preparation runs onCanceled under it too.
+ */
+function removalJoiningItsSend(
+  send: (callbacks: SendCallbacks | undefined) => Promise<Result<void, SendMessageError>>
+) {
+  let sendInFlight: Promise<unknown> = Promise.resolve();
+  const removed = Promise.withResolvers<string>();
+  return {
+    sendMessage: mock((...args: unknown[]) => {
+      const sent = send(args[3] as SendCallbacks | undefined);
+      sendInFlight = sent;
+      return sent;
+    }),
+    remove: mock(async (workspaceId: string): Promise<Result<void>> => {
+      await sendInFlight;
+      removed.resolve(workspaceId);
+      return Ok(undefined);
+    }),
+    removed: removed.promise,
+  };
+}
+
 describe("WorkspaceTurnManager", () => {
   let rootDir: string;
 
@@ -539,22 +572,22 @@ describe("WorkspaceTurnManager", () => {
     if (!invalidSyntax.success) expect(invalidSyntax.error).toContain("invalid agentId");
     expect(createWorkspace).not.toHaveBeenCalled();
 
-    // Definition-dependent verdicts are decided by the created target checkout
-    // (owner-side prechecks are advisory): unknown and internal (ui.hidden) ids
-    // fail there, with the workspace retained as owned evidence and no dispatch.
+    // An unknown id may still resolve in the created checkout, so it fails there, with the
+    // workspace retained as owned evidence and no dispatch.
     const unknown = await attempt("doesnotexist");
     expect(unknown.success).toBe(false);
     if (!unknown.success) {
       expect(unknown.error).toContain("unknown agentId");
       expect(unknown.error).toContain("no turn was dispatched");
     }
+    expect(createWorkspace).toHaveBeenCalledTimes(1);
 
+    // An internal (ui.hidden) id the owner's checkout vouches for cannot run, so it fails before
+    // any workspace exists: no checkout and no init hook for a turn that cannot run.
     const internal = await attempt("compact");
     expect(internal.success).toBe(false);
-    if (!internal.success) {
-      expect(internal.error).toContain("not selectable");
-      expect(internal.error).toContain("no turn was dispatched");
-    }
+    if (!internal.success) expect(internal.error).toContain("not selectable");
+    expect(createWorkspace).toHaveBeenCalledTimes(1);
 
     expect(sendMessage).not.toHaveBeenCalled();
   });
@@ -620,13 +653,11 @@ describe("WorkspaceTurnManager", () => {
       workspace: { mode: "new" },
     });
 
-    // Enablement is decided at the created target checkout (owner prechecks are
-    // advisory); the disabled verdict settles post-create with no dispatch.
+    // The owner's checkout vouches for the target's base, so the disabled agent is refused
+    // before any workspace exists.
     expect(result.success).toBe(false);
-    if (!result.success) {
-      expect(result.error).toContain("disabled");
-      expect(result.error).toContain("no turn was dispatched");
-    }
+    if (!result.success) expect(result.error).toContain("disabled");
+    expect(createWorkspace).not.toHaveBeenCalled();
     expect(sendMessage).not.toHaveBeenCalled();
   });
 
@@ -699,36 +730,41 @@ describe("WorkspaceTurnManager", () => {
     expect(sendMessage).toHaveBeenCalledTimes(1);
   });
 
+  // The second guard: the owner's uncommitted change unhides plan, so its checkout cannot vouch
+  // for the target, which is created from the committed hidden shadow and must refuse it.
   test("createWorkspaceTurn respects a project shadow of a built-in id at the target", async () => {
     const config = await createTestConfig(rootDir);
     stubStableIds(config, ["childworkspace", "turnhandle"]);
     const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
     checkoutOwnerBranch(projectPath, "parent");
-    // Shadow the built-in plan agent with a hidden project-local override: target-side
-    // eligibility must consult the shadow, not just the embedded definition.
-    const agentsDir = path.join(projectPath, ".mux", "agents");
-    await fsPromises.mkdir(agentsDir, { recursive: true });
-    await fsPromises.writeFile(
-      path.join(agentsDir, "plan.md"),
+    const shadow = (hidden: boolean) =>
       [
         "---",
         "name: Plan",
-        "description: Hidden shadowed plan",
+        "description: Shadowed plan",
         "base: plan",
-        "ui:",
-        "  hidden: true",
+        ...(hidden ? ["ui:", "  hidden: true"] : []),
         "---",
         "",
         "Shadow body.",
         "",
-      ].join("\n"),
-      "utf-8"
-    );
+      ].join("\n");
+    const ownerAgentsDir = path.join(projectPath, ".mux", "agents");
+    await fsPromises.mkdir(ownerAgentsDir, { recursive: true });
+    await fsPromises.writeFile(path.join(ownerAgentsDir, "plan.md"), shadow(true), "utf-8");
     commitOwnerAgentFiles(projectPath);
+    await fsPromises.writeFile(path.join(ownerAgentsDir, "plan.md"), shadow(false), "utf-8");
 
-    const createWorkspace = makeCreateMockReturning(
-      Ok({ metadata: createWorkspaceTurnMetadata(projectPath) })
-    );
+    const targetCheckout = path.join(rootDir, "target-checkout");
+    const targetAgentsDir = path.join(targetCheckout, ".mux", "agents");
+    await fsPromises.mkdir(targetAgentsDir, { recursive: true });
+    await fsPromises.writeFile(path.join(targetAgentsDir, "plan.md"), shadow(true), "utf-8");
+    const targetMetadata: WorkspaceMetadata & { namedWorkspacePath: string } = {
+      ...createWorkspaceTurnMetadata(projectPath),
+      runtimeConfig: { type: "worktree", srcBaseDir: path.join(rootDir, "wt") },
+      namedWorkspacePath: targetCheckout,
+    };
+    const createWorkspace = makeCreateMockReturning(Ok({ metadata: targetMetadata }));
     const sendMessage = mock((): Promise<Result<void>> => Promise.resolve(Ok(undefined)));
     const workspaceMocks = createWorkspaceServiceMocks({ create: createWorkspace, sendMessage });
     const { taskService } = createWorkspaceTurnManagerHarness(config, {
@@ -748,6 +784,7 @@ describe("WorkspaceTurnManager", () => {
       expect(result.error).toContain("not selectable");
       expect(result.error).toContain("no turn was dispatched");
     }
+    expect(createWorkspace).toHaveBeenCalledTimes(1);
     expect(sendMessage).not.toHaveBeenCalled();
   });
 
@@ -1042,9 +1079,13 @@ describe("WorkspaceTurnManager", () => {
     // Reachable checkout whose init hook is still running: the hook may still be
     // installing/rewriting agent definitions, so a strict-validation miss is not a
     // trustworthy "unknown agentId" verdict — the launch must fail with a transient
-    // error instead of a definitive one (and never dispatch an unverified id).
+    // error instead of a definitive one (and never dispatch an unverified id). A local checkout's
+    // only init writer is that hook, so the checkout has one.
     const initializingCheckout = path.join(rootDir, "initializing-checkout");
-    await fsPromises.mkdir(initializingCheckout, { recursive: true });
+    await fsPromises.mkdir(path.join(initializingCheckout, ".xum"), { recursive: true });
+    await fsPromises.writeFile(path.join(initializingCheckout, ".xum", "init"), "#!/bin/sh\n", {
+      mode: 0o755,
+    });
 
     const initializingMetadata: WorkspaceMetadata & { namedWorkspacePath: string } = {
       ...createWorkspaceTurnMetadata(projectPath),
@@ -1065,6 +1106,7 @@ describe("WorkspaceTurnManager", () => {
       getInitState: mock((workspaceId: string) =>
         workspaceId === "childworkspace" ? { status: "running" } : undefined
       ),
+      runWhenCheckoutReady: mock(() => false),
       readInitStatus: mock(() => Promise.resolve(null)),
     } as unknown as InitStateManager;
     const { taskService } = createWorkspaceTurnManagerHarness(config, {
@@ -1682,6 +1724,62 @@ describe("WorkspaceTurnManager", () => {
       workspaceId: "childworkspace",
     });
   });
+
+  // A settlement inside a callback of the target's own send must not remove a disposable target
+  // there: the removal would wait on that send (removalJoiningItsSend), so the send, the turn's
+  // creation and the task tool call that made it would never return.
+  test.each<{
+    label: string;
+    status: WorkspaceTurnTaskHandleRecord["status"];
+    send: (callbacks: SendCallbacks | undefined) => Promise<Result<void, SendMessageError>>;
+  }>([
+    {
+      label: "fails before its stream starts",
+      status: "error",
+      send: async (callbacks) => {
+        await callbacks?.onAccepted?.();
+        await callbacks?.onAcceptedPreStreamFailure?.({
+          type: "unknown",
+          raw: "Runtime startup failed",
+        });
+        return Ok(undefined);
+      },
+    },
+    {
+      label: "is canceled",
+      status: "interrupted",
+      send: async (callbacks) => {
+        await callbacks?.onCanceled?.("Send refused before acceptance");
+        return Err({ type: "unknown", raw: "Send refused before acceptance" });
+      },
+    },
+  ])(
+    "a disposable turn whose send $label inside it returns and removes its target",
+    async ({ status, send }) => {
+      const config = await createTestConfig(rootDir);
+      stubStableIds(config, ["handle", "turn"]);
+      const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+      const removal = removalJoiningItsSend(send);
+      const workspaceMocks = createWorkspaceServiceMocks({
+        create: makeWorkspaceTurnCreateMock(config, projectPath),
+        sendMessage: removal.sendMessage,
+        remove: removal.remove,
+      });
+      const { taskService } = createWorkspaceTurnManagerHarness(config, {
+        workspaceService: workspaceMocks.workspaceService,
+      });
+
+      await taskService.createWorkspaceTurn({
+        ownerWorkspaceId: parentId,
+        prompt: "Summarize",
+        title: "Workspace turn",
+        workspace: { mode: "new", disposable: true },
+      });
+
+      expect((await workspaceTurnSnapshot(taskService, parentId))?.status).toBe(status);
+      expect(await removal.removed).toBe("childworkspace");
+    }
+  );
 
   test("createWorkspaceTurn reprompts only owner-created existing workspaces", async () => {
     const config = await createTestConfig(rootDir);

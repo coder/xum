@@ -178,6 +178,7 @@ import {
   getTaskDepthFromConfig,
   listArchiveCascadeOrder,
   readTaskParentBranch,
+  runsInSharedCheckout,
   tryReadGitHeadCommitSha,
   findWorkspaceEntry,
   markChildGoalPauseOwed,
@@ -227,7 +228,6 @@ import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import {
   isDockerRuntime,
   isLocalProjectRuntime,
-  isSshSharedProjectDirRuntime,
   isWorktreeRuntime,
   runtimeModeSupportsSharedTaskWorkspace,
   withoutCoderWorkspaceOwnership,
@@ -3865,6 +3865,8 @@ interface TerminalWakeRevalidation extends TerminalDrainCandidates {
   readonly ownerBashOnly: boolean;
   /** The workspace-turn candidates' records, reread in one batch, by candidate index. */
   readonly candidateRecords: ReadonlyArray<WorkspaceTurnTaskHandleRecord | null>;
+  /** The owner's pending wakes, reread in the candidateRecords batch. */
+  readonly stillPendingNotificationIds: ReadonlySet<string>;
 }
 
 /**
@@ -3969,6 +3971,8 @@ function partitionWorkspaceTurnWakeCandidates(revalidation: TerminalWakeRevalida
   > = [];
   const suppressedNotificationIds: string[] = [];
   revalidation.workspaceTurnCandidates.forEach((candidate, index) => {
+    // Delivered or superseded since this drain's first read, by whoever named it: not this wake's.
+    if (!revalidation.stillPendingNotificationIds.has(candidate.notification.id)) return;
     const record = revalidation.candidateRecords[index];
     if (
       record != null &&
@@ -4501,6 +4505,15 @@ async function runtimePathExists(runtime: Runtime, path: string): Promise<boolea
   } catch {
     return false;
   }
+}
+
+/** A patch startup recovery resumes (listPatchRecoveryCandidates), and the store that keeps it. */
+interface PatchRecoveryCandidate {
+  parentWorkspaceId: string;
+  childWorkspaceId: string;
+  archived: boolean;
+  /** Resume only an artifact left pending, never start one. */
+  onlyPending: boolean;
 }
 
 /**
@@ -7352,6 +7365,37 @@ export class TaskService implements AgentTaskIntegration {
    * `options.signal` (aborted by dispose) stops the pass at the next step boundary so teardown
    * neither waits for nor races housekeeping against disposed services.
    */
+  /**
+   * The patches startup recovery resumes: each reported sub-agent's in its parent's store (one with
+   * no artifact yet too), and each completed workspace turn's target's in its owner's store (only
+   * one left pending: a completed turn wrote its pending artifact before its record, if any).
+   */
+  private async listPatchRecoveryCandidates(
+    reportedTasks: readonly WorkspaceConfigEntry[]
+  ): Promise<PatchRecoveryCandidate[]> {
+    const subAgents = reportedTasks.flatMap((task) =>
+      task.parentWorkspaceId != null && task.id != null
+        ? [
+            {
+              parentWorkspaceId: task.parentWorkspaceId,
+              childWorkspaceId: task.id,
+              archived: isWorkspaceArchived(task.archivedAt, task.unarchivedAt),
+              onlyPending: false,
+            },
+          ]
+        : []
+    );
+    const turnTargets = (await this.getWorkspaceTurnManager().listCompletedTurnPatchTargets()).map(
+      (target) => ({
+        parentWorkspaceId: target.ownerWorkspaceId,
+        childWorkspaceId: target.workspaceId,
+        archived: target.archived,
+        onlyPending: true,
+      })
+    );
+    return [...subAgents, ...turnTargets];
+  }
+
   async runStartupHousekeeping(options?: { signal?: AbortSignal }): Promise<void> {
     const startupStartedAt = Date.now();
     const cancelled = (): boolean => options?.signal?.aborted === true;
@@ -7370,15 +7414,13 @@ export class TaskService implements AgentTaskIntegration {
       string,
       Awaited<ReturnType<typeof readSubagentGitPatchArtifactsFile>>
     >();
-    for (const task of completedReportTasks) {
+    for (const task of await this.listPatchRecoveryCandidates(completedReportTasks)) {
       if (cancelled()) return;
-      if (!task.parentWorkspaceId) continue;
       // Archived checkouts may be absent; recover their artifacts after unarchive restores them.
-      if (isWorkspaceArchived(task.archivedAt, task.unarchivedAt)) continue;
+      if (task.archived) continue;
       // A reported task that is streaming again (a client reactivated it) may be committing;
       // the continuation refresh that runs when that turn ends generates its artifact.
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-      if (this.aiService.isStreaming(task.id!)) continue;
+      if (this.aiService.isStreaming(task.childWorkspaceId)) continue;
       try {
         let artifacts = patchArtifactsByParent.get(task.parentWorkspaceId);
         if (!artifacts) {
@@ -7387,23 +7429,21 @@ export class TaskService implements AgentTaskIntegration {
           );
           patchArtifactsByParent.set(task.parentWorkspaceId, artifacts);
         }
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-        const artifact = artifacts.artifactsByChildTaskId[task.id!];
-        if (artifact != null && artifact.status !== "pending") continue;
+        const artifact = artifacts.artifactsByChildTaskId[task.childWorkspaceId];
+        if (artifact != null ? artifact.status !== "pending" : task.onlyPending) continue;
 
         // Pass the loop snapshot: reloading config.json per reported task made this pass scale
         // with (reported tasks x config size) on large deployments.
         await this.gitPatchArtifactService.maybeStartGeneration(
           task.parentWorkspaceId,
-          // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-          task.id!,
+          task.childWorkspaceId,
           (wsId) => this.requestReportedTaskCleanupRecheck(wsId),
           { config }
         );
       } catch (error: unknown) {
         log.error("Failed to resume subagent git patch generation on startup", {
           parentWorkspaceId: task.parentWorkspaceId,
-          childWorkspaceId: task.id,
+          childWorkspaceId: task.childWorkspaceId,
           error,
         });
       }
@@ -14567,7 +14607,12 @@ export class TaskService implements AgentTaskIntegration {
    */
   async stopAgentTaskForArchiveWhileTaskTreeLocked(workspaceId: string): Promise<void> {
     const workspace = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
-    if (workspace?.parentWorkspaceId == null) return;
+    if (workspace == null) return;
+    if (workspace.parentWorkspaceId == null) {
+      // A created workspace runs its creator's turns on handles, not on a task row.
+      await this.getWorkspaceTurnManager().interruptCreatorTurnsForArchive(workspaceId);
+      return;
+    }
     const isStreaming = (id: string) => this.aiService.isStreaming(id);
     if (!isActiveAgentTaskEntry(workspace, isStreaming) && !isStreaming(workspaceId)) return;
     // Its own jobs hold the report it wrote (holdForOwnProcesses). The archive ended them, so the
@@ -16685,6 +16730,12 @@ export class TaskService implements AgentTaskIntegration {
       (notification) => notification.sourceKind === "workspace_turn"
     );
     const workspaceTurnCandidates: TerminalWorkspaceTurnWakeCandidate[] = [];
+    // A held wake waits (listHeldWorkspaceTurnWakes): a bash-only call prints the turn itself, and
+    // a best-of candidate's wake waits for its group, so the group wakes its creator once.
+    const heldHandleIds = await this.getWorkspaceTurnManager().listHeldWorkspaceTurnWakes(
+      ownerWorkspaceId,
+      new Set(workspaceTurnNotifications.map((notification) => notification.sourceId))
+    );
     for (const notification of workspaceTurnNotifications) {
       const record = await this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
         ownerWorkspaceId,
@@ -16713,6 +16764,7 @@ export class TaskService implements AgentTaskIntegration {
         }
       }
 
+      if (record != null && heldHandleIds.has(record.handleId)) continue;
       workspaceTurnCandidates.push({
         notification,
         publicAwaitId: isPersistentChildContinuation ? record.workspaceId : notification.sourceId,
@@ -16862,19 +16914,27 @@ export class TaskService implements AgentTaskIntegration {
     // require holding settlement locks across delivery, which the drain must
     // not do; worst case is one redundant wake (fail toward notify, never a
     // lost wake).
-    const candidateRecords = await Promise.all(
-      candidates.workspaceTurnCandidates.map((candidate) =>
-        this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
-          ownerWorkspaceId,
-          candidate.notification.sourceId
+    // The same batch rereads the pending wakes: one this drain read as pending may have been
+    // delivered since by whoever named it (a bash-only call that printed it, task_await). A call
+    // lets go of a wake (listHeldWorkspaceTurnWakes) only after it recorded it delivered, so a drain
+    // that found no hold finds it delivered here.
+    const [candidateRecords, stillPending] = await Promise.all([
+      Promise.all(
+        candidates.workspaceTurnCandidates.map((candidate) =>
+          this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
+            ownerWorkspaceId,
+            candidate.notification.sourceId
+          )
         )
-      )
-    );
+      ),
+      this.terminalAttentionStore.listPending(ownerWorkspaceId),
+    ]);
     return this.selectTerminalWorkflowWakeGroup({
       ...candidates,
       wakeRestrictions,
       ownerBashOnly,
       candidateRecords,
+      stillPendingNotificationIds: new Set(stillPending.map((notification) => notification.id)),
     });
   }
 
@@ -18519,11 +18579,10 @@ export class TaskService implements AgentTaskIntegration {
     // that work unreported. Take the archive path's admission hold: it refuses while such
     // activity exists and admits no new sends, bash, terminals or opens until it is released
     // after the removal. Model-driven only: automatic cleanup and the user cascade never refuse.
-    // Only when removal deletes the checkout (see subagentRemovalPreservesCheckout): a preserved
+    // Only when removal deletes the checkout (see runsInSharedCheckout): a preserved
     // checkout loses no files, and the sticky app marker would block its removal forever.
     const guardLiveWriters =
-      removal.options?.lossyWorkPolicy != null &&
-      !subagentRemovalPreservesCheckout(removal.entry.workspace);
+      removal.options?.lossyWorkPolicy != null && !runsInSharedCheckout(removal.entry.workspace);
     // The fresh background-process check first, as model-driven archive does: it refreshes exit
     // statuses (the hold's snapshot may still list an exited process) and sees crash orphans.
     if (
@@ -18689,7 +18748,8 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<UnpreservedSubagentWorkDescription | null> {
     const ws = entry.workspace;
     const runtimeConfig = ws.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG;
-    if (subagentRemovalPreservesCheckout(ws)) return null;
+    // Removal deletes no checkout it shares (deleteWorkspace is a no-op on a project directory).
+    if (runsInSharedCheckout(ws)) return null;
     const workspacePath = coerceNonEmptyString(ws.path);
     const workspaceName = coerceNonEmptyString(ws.name);
     const check =
@@ -19979,6 +20039,34 @@ export class TaskService implements AgentTaskIntegration {
     ) {
       await this.maybeStartPatchGenerationForReportedTask(workspaceId);
     }
+    await this.resumePendingTurnPatch(workspaceId);
+  }
+
+  /**
+   * Startup recovery leaves an archived workspace turn target's pending patch for unarchive, which
+   * restores its checkout, as it does a reported sub-agent's (noteWorkspaceUnarchived). The patch
+   * is in its creator's store, and unarchive resumes it as startup does: a pending patch was
+   * decided when its turn completed, so no later turn's agent decides it again.
+   */
+  private async resumePendingTurnPatch(workspaceId: string): Promise<void> {
+    if (this.aiService.isStreaming(workspaceId)) return;
+    const ownerWorkspaceId = await this.pendingTurnPatchOwner(workspaceId);
+    if (ownerWorkspaceId == null) return;
+    await this.gitPatchArtifactService.maybeStartGeneration(ownerWorkspaceId, workspaceId, (wsId) =>
+      this.requestReportedTaskCleanupRecheck(wsId)
+    );
+  }
+
+  /** The creator whose store keeps a parentless turn target's patch, when that patch is pending. */
+  private async pendingTurnPatchOwner(workspaceId: string): Promise<string | undefined> {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    const owner = target?.parentWorkspaceId == null ? target?.creatorWorkspaceId : undefined;
+    if (owner == null) return undefined;
+    const patch = await readSubagentGitPatchArtifact(
+      path.join(this.config.sessionsDir, owner),
+      workspaceId
+    );
+    return patch?.status === "pending" ? owner : undefined;
   }
 
   /**
@@ -20765,6 +20853,25 @@ export class TaskService implements AgentTaskIntegration {
       this.waiters.startPendingStartWaiters(workspaceId);
     }
     return true;
+  }
+
+  async waitForPatchJobsOf(workspaceId: string): Promise<void> {
+    try {
+      await this.gitPatchArtifactService.waitForGeneration(workspaceId);
+      const store = await readSubagentGitPatchArtifactsFile(
+        path.join(this.config.sessionsDir, workspaceId)
+      );
+      for (const artifact of Object.values(store.artifactsByChildTaskId)) {
+        if (artifact.status === "pending") {
+          await this.gitPatchArtifactService.waitForGeneration(artifact.childTaskId);
+        }
+      }
+    } catch (error: unknown) {
+      log.warn("Could not wait for the patches generating into a workspace's store", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
   }
 
   noteWorkspaceRemoved(workspaceId: string): void {
@@ -24472,7 +24579,7 @@ export class TaskService implements AgentTaskIntegration {
 
   async maybeStartPatchGenerationForReportedTask(
     workspaceId: string,
-    options?: { refreshForContinuation?: boolean }
+    options?: { refreshForContinuation?: boolean; ownerWorkspaceId?: string; agentId?: string }
   ): Promise<void> {
     assert(
       workspaceId.length > 0,
@@ -24480,7 +24587,9 @@ export class TaskService implements AgentTaskIntegration {
     );
 
     const cfg = this.config.loadConfigOrDefault();
-    const parentWorkspaceId = findWorkspaceEntry(cfg, workspaceId)?.workspace.parentWorkspaceId;
+    const parentWorkspaceId =
+      findWorkspaceEntry(cfg, workspaceId)?.workspace.parentWorkspaceId ??
+      options?.ownerWorkspaceId;
     if (!parentWorkspaceId) {
       return;
     }
@@ -24499,6 +24608,13 @@ export class TaskService implements AgentTaskIntegration {
         error,
       });
     }
+  }
+
+  async waitForPatchGeneration(workspaceId: string): Promise<void> {
+    assert(workspaceId.length > 0, "waitForPatchGeneration: workspaceId must be non-empty");
+    await this.gitPatchArtifactService.withOperationLock(workspaceId, () =>
+      this.gitPatchArtifactService.waitForGeneration(workspaceId)
+    );
   }
 
   private requestReportedTaskCleanupRecheck(workspaceId: string): Promise<void> {
@@ -26341,18 +26457,4 @@ export class TaskService implements AgentTaskIntegration {
     });
     return removedCount;
   }
-}
-
-/**
- * Removal deletes no checkout for isolation "none" children (they share the parent's) or for
- * project-dir runtimes, local or SSH+None (deleteWorkspace is a no-op there), so it cannot lose
- * their files.
- */
-function subagentRemovalPreservesCheckout(ws: WorkspaceConfigEntry): boolean {
-  const runtimeConfig = ws.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG;
-  return (
-    ws.taskIsolation === "none" ||
-    isLocalProjectRuntime(runtimeConfig) ||
-    isSshSharedProjectDirRuntime(runtimeConfig)
-  );
 }
