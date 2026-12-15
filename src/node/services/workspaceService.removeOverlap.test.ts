@@ -34,7 +34,7 @@ function deferred<T = void>() {
 }
 
 /** Ledgers keyed by workspace, with rollUpUsageIntoParent's guards: no creator, no rollup. */
-function usageLedgers(readConfig: () => Config, pauseUsageReadOf: string) {
+function usageLedgers(configRef: { current?: Config }, pauseUsageReadOf: string) {
   const cost: Record<string, number> = { G: 1, B: 10, C: 100 };
   const rolledUpFrom: Record<string, Set<string>> = {};
   const reached = deferred();
@@ -49,7 +49,9 @@ function usageLedgers(readConfig: () => Config, pauseUsageReadOf: string) {
       return { byModel: { [MODEL]: { input: { tokens: 1, cost_usd: cost[id] ?? 0 } } } };
     },
     rollUpUsageIntoParent: (parent: string, child: string) => {
-      if (readConfig().findWorkspace(parent) == null) return Promise.resolve({ didRollUp: false });
+      if (configRef.current?.findWorkspace(parent) == null) {
+        return Promise.resolve({ didRollUp: false });
+      }
       const from = (rolledUpFrom[parent] ??= new Set());
       if (from.has(child)) return Promise.resolve({ didRollUp: false });
       from.add(child);
@@ -84,13 +86,14 @@ function connect(workspaceService: WorkspaceService, config: Config): TaskServic
 describe("overlapping removals in a chain of created workspaces", () => {
   test("in one backend they run one at a time, and G keeps every workspace's usage", async () => {
     const projectDir = await fsPromises.mkdtemp(path.join(tmpdir(), "mux-remove-overlap-"));
-    let config: Config | undefined;
-    const ledgers = usageLedgers(() => config!, "C");
+    // The ledgers read the config the harness creates with them.
+    const configRef: { current?: Config } = {};
+    const ledgers = usageLedgers(configRef, "C");
     await using harness = await createWorkspaceServiceHarness({
       sessionUsageService: ledgers.service,
       sessionTimingService: timing,
     });
-    config = harness.config;
+    configRef.current = harness.config;
     const taskService = connect(harness.service, harness.config);
     await saveChain(harness.config, projectDir);
 
@@ -128,13 +131,14 @@ describe("overlapping removals in a chain of created workspaces", () => {
 
   test("across two backends, C's usage reaches the creator that is still there", async () => {
     const projectDir = await fsPromises.mkdtemp(path.join(tmpdir(), "mux-remove-overlap-"));
-    let config: Config | undefined;
-    const ledgers = usageLedgers(() => config!, "C");
+    // The ledgers read the config the harness creates with them.
+    const configRef: { current?: Config } = {};
+    const ledgers = usageLedgers(configRef, "C");
     await using harness = await createWorkspaceServiceHarness({
       sessionUsageService: ledgers.service,
       sessionTimingService: timing,
     });
-    config = harness.config;
+    configRef.current = harness.config;
     connect(harness.service, harness.config);
     await saveChain(harness.config, projectDir);
     // Another backend on the same root: its own locks, the same config and ledgers.
