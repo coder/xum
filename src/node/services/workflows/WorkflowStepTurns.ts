@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 
+import { AGENT_REPORT_WAIT_DEFAULT_TIMEOUT_MS } from "@/constants/terminationTimeouts";
 import type { TaskAttemptOutcome, TaskAttemptSettlement } from "@/common/types/tasks";
 import type { ParsedThinkingInput } from "@/common/types/thinking";
 import { getErrorMessage } from "@/common/utils/errors";
@@ -337,14 +338,15 @@ export class WorkflowStepTurns {
   }
 }
 
+/** A step's wait bounds; with no bound of its own it lasts as long as a sub-agent's wait. */
 function turnWaitBounds(waitOptions: WorkflowAgentWaitOptions | undefined): {
-  timeoutMs?: number;
+  timeoutMs: number;
   abortSignal?: AbortSignal;
   backgroundOnMessageQueued: boolean;
 } {
   return {
     backgroundOnMessageQueued: waitOptions?.backgroundOnMessageQueued ?? true,
-    ...(waitOptions?.timeoutMs != null ? { timeoutMs: waitOptions.timeoutMs } : {}),
+    timeoutMs: waitOptions?.timeoutMs ?? AGENT_REPORT_WAIT_DEFAULT_TIMEOUT_MS,
     ...(waitOptions?.abortSignal != null ? { abortSignal: waitOptions.abortSignal } : {}),
   };
 }

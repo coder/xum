@@ -287,6 +287,30 @@ describe("workflow steps on workspace turns", () => {
     expect(await waitError("wst_running")).toBeInstanceOf(ForegroundWaitBackgroundedError);
   });
 
+  test("a step's wait with no bound of its own lasts as long as a sub-agent's", async () => {
+    // A turn that ends 5 minutes in, on a virtual clock: the manager's wait rejects at its bound,
+    // and with no bound uses its own default (2 minutes).
+    const fake = createFakeStepTurns();
+    const endsAtMs = 5 * 60 * 1000;
+    fake.records.set("wst_slow", turnRecord("wst_slow", "completed", { reportMarkdown: "Done" }));
+    fake.waitForWorkspaceTurn.mockImplementation(async (handleId, options) => {
+      if ((options.timeoutMs ?? 120_000) < endsAtMs) {
+        throw new Error("Timed out waiting for workspace turn");
+      }
+      return { taskId: handleId, workspaceId: "target", updatedAt: "now", reportMarkdown: "Done" };
+    });
+    const adapter = createAdapter(createTaskService(fake.host));
+
+    expect(await adapter.waitForAgentTask("wst_slow", { id: "step", prompt: "Run" })).toEqual({
+      taskId: "wst_slow",
+      reportMarkdown: "Done",
+    });
+    // The step's own bound still decides when it names one.
+    await expect(
+      adapter.waitForAgentTask("wst_slow", { id: "step", prompt: "Run" }, { timeoutMs: 60_000 })
+    ).rejects.toMatchObject({ name: "AgentReportWaitTimeoutError" });
+  });
+
   test("a new attempt follows the experiment, and a replacement keeps its prior attempt's path", async () => {
     const fake = createFakeStepTurns({ stepsRunOnTurns: true });
     const taskService = createTaskService(fake.host, fake.events);

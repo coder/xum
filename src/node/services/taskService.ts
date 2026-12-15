@@ -11,6 +11,7 @@ import * as path from "node:path";
 import * as fsPromises from "fs/promises";
 import type { z } from "zod";
 import {
+  AGENT_REPORT_WAIT_DEFAULT_TIMEOUT_MS,
   TASK_CREATE_WAIT_WARNING_MS,
   TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS,
   TASK_TERMINATION_WORKSPACE_REMOVE_TIMEOUT_MS,
@@ -631,12 +632,12 @@ interface ReportWaitSession {
   executionStartNotified: boolean;
 }
 
-/** The request of one waitForAgentReport call: the timeout (default 10 minutes) and requester. */
+/** The request of one waitForAgentReport call: the timeout (or the default) and requester. */
 function buildReportWaitRequest(
   taskId: string,
   options: AgentReportWaitOptions | undefined
 ): ReportWaitRequest {
-  const timeoutMs = options?.timeoutMs ?? 10 * 60 * 1000; // 10 minutes
+  const timeoutMs = options?.timeoutMs ?? AGENT_REPORT_WAIT_DEFAULT_TIMEOUT_MS;
   assert(Number.isFinite(timeoutMs) && timeoutMs > 0, "waitForAgentReport: timeoutMs invalid");
 
   const requestingWorkspaceId = coerceNonEmptyString(options?.requestingWorkspaceId);
