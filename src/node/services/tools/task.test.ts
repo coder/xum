@@ -290,6 +290,11 @@ describe("task tool", () => {
         "Best-of needs new workspaces: n candidates cannot share one existing workspace",
       ],
       [
+        { n: 2, workspace: { mode: "new", branchName: "fix/bug" } },
+        ["workspace", "branchName"],
+        "Best-of candidates each need their own branch: omit workspace.branchName when n > 1",
+      ],
+      [
         { desktop: "shared", workspace: { mode: "existing", workspaceId: "ws" } },
         ["desktop"],
         "An existing workspace keeps the desktop it was created with",
