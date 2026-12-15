@@ -2040,8 +2040,7 @@ function isStillActiveParent(
   workspacePath: string
 ): parent is Workspace {
   return (
-    parent != null &&
-    parent.path === workspacePath &&
+    parent?.path === workspacePath &&
     parent.pendingRemoval == null &&
     parent.pendingArchive == null &&
     !isWorkspaceArchived(parent.archivedAt, parent.unarchivedAt)
