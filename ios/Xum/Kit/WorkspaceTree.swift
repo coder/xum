@@ -238,6 +238,20 @@ enum WorkspaceTree {
 
     static func isQueued(_ w: Workspace) -> Bool { executionStatus(w) == "queued" || taskStatus(w) == "queued" }
 
+    /// How an inactive group member ended (sidebarTaskGroups.ts memberSettlement). A created
+    /// workspace has no `taskStatus` or report, so its latest turn's execution mirror says it.
+    static func settlement(_ w: Workspace) -> String? {
+        if w.parentWorkspaceId == nil {
+            switch executionStatus(w) {
+            case "completed": return "completed"
+            case "interrupted", "error": return "interrupted"
+            default: return nil
+            }
+        }
+        if hasCompletedReport(w) { return "completed" }
+        return taskStatus(w) == "interrupted" ? "interrupted" : nil
+    }
+
     /// agentTaskCompletion.ts hasCompletedAgentReport.
     static func hasCompletedReport(_ w: Workspace) -> Bool {
         let s = taskStatus(w)
@@ -317,8 +331,9 @@ enum WorkspaceTree {
                 // A reawakened child keeps its old report while it runs again: live state wins.
                 if isActive(m, activity[m.id]) { g.runningCount += 1 }
                 else if isQueued(m) { g.queuedCount += 1 }
-                else if hasCompletedReport(m) { g.completedCount += 1 }
-                else if taskStatus(m) == "interrupted" { g.interruptedCount += 1 }
+                else if let settled = settlement(m) {
+                    if settled == "completed" { g.completedCount += 1 } else { g.interruptedCount += 1 }
+                }
             }
             byKey[key] = g
             for m in visible { keyByMember[m.id] = key }
