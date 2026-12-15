@@ -3,7 +3,9 @@
 # Test / Tear run them. TEAR_SHARD=<i>/<n> runs the i-th of n shares, which deal the files by
 # their sorted paths (the 1st, (n+1)-th, ... file to share 1), so CI can split them over jobs:
 # tear 0.3.1 has no shard option. A share with no file runs nothing, because `tear test` with no
-# file would run every test it finds under the directory. Arguments go on to `tear test`.
+# file would run every test it finds under the directory. --host-stderr shows what a test's
+# process writes, such as the line history.tear.ts prints as it exits. Arguments go on to
+# `tear test`.
 set -euo pipefail
 tear=${TEAR:-node_modules/.bin/tear}
 
@@ -27,4 +29,4 @@ if ((${#files[@]} == 0)); then
   echo "test-tear: share ${TEAR_SHARD:-} holds no tear file"
   exit 0
 fi
-exec "$tear" test "${files[@]}" --runs 200 "$@"
+exec "$tear" test "${files[@]}" --runs 200 --host-stderr "$@"

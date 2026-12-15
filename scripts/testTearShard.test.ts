@@ -32,10 +32,10 @@ function run(shard?: string, ...args: string[]) {
 }
 
 describe("test-tear.sh shares", () => {
-  test("no shard runs every tear file, sorted, with 200 trials and the extra flags", () => {
+  test("no shard runs every tear file, sorted, with 200 trials, host output and the extra flags", () => {
     expect(run(undefined, "--seed", "7")).toEqual({
       status: 0,
-      words: ["test", ...FILES, "--runs", "200", "--seed", "7"],
+      words: ["test", ...FILES, "--runs", "200", "--host-stderr", "--seed", "7"],
     });
   });
 
