@@ -61,7 +61,7 @@ import {
 } from "@/node/runtime/Runtime";
 import {
   coerceNonEmptyString,
-  readTaskParentBranch,
+  readWorkspaceBranch,
   tryReadGitBranchMatchesOrigin,
   tryReadGitCurrentBranch,
   tryReadGitPathsClean,
@@ -581,9 +581,9 @@ const WORKSPACE_TURN_RECOVERABLE_STREAM_ERRORS: ReadonlySet<StreamErrorType> = n
 
 /**
  * The branch a new workspace turn starts from. An omitted trunkBranch is the owner's branch: for
- * a worktree owner, the branch its checkout is on, which an auto-named owner's workspace name
- * does not name; for an isolation "none" owner, the branch of the checkout it shares, which its
- * synthetic name does not name either.
+ * a worktree owner, the branch its checkout is on now, which an auto-named owner's workspace name
+ * does not name. Where the checkout is not read, an isolation "none" owner falls back to the
+ * branch its shared checkout was on when it was created, since its synthetic name names none.
  */
 async function resolveWorkspaceTurnTrunkBranch(
   requested: string | null | undefined,
@@ -591,10 +591,13 @@ async function resolveWorkspaceTurnTrunkBranch(
   ownerMeta: { name: string; runtimeConfig: RuntimeConfig },
   checkout: () => { runtime: Runtime; workspacePath: string }
 ): Promise<string> {
+  const sharedBranch =
+    owner?.workspace.taskIsolation === "none"
+      ? coerceNonEmptyString(owner.workspace.taskTrunkBranch)
+      : undefined;
   return (
     coerceNonEmptyString(requested) ??
-    (await readTaskParentBranch(owner, ownerMeta, checkout)) ??
-    ownerMeta.name
+    (await readWorkspaceBranch(ownerMeta.runtimeConfig, sharedBranch ?? ownerMeta.name, checkout))
   );
 }
 
@@ -1052,6 +1055,12 @@ export class WorkspaceTurnManager {
    * Nothing of such a call is persisted or provisioned yet, so a restart only ends its tool call.
    */
   private readonly parallelSlotWaiters: Array<() => void> = [];
+  /**
+   * How often waiting calls recheck capacity while any wait. A slot another backend frees sends
+   * this backend no signal, so its waiters would otherwise wait for an unrelated local event.
+   */
+  parallelSlotRecheckMs = 10_000;
+  private parallelSlotRecheck: ReturnType<typeof setInterval> | undefined;
   private readonly activeWorkspaceTurnHandleByWorkspaceId = new LiveWorkspaceTurnRegistrations(
     (workspaceId) => this.taskHost.onWorkspaceTurnRegistered(workspaceId),
     (workspaceId) => this.taskHost.onWorkspaceTurnRegistrationReleased(workspaceId)
@@ -1838,6 +1847,10 @@ export class WorkspaceTurnManager {
     const waiter = () => wake.resolve(true);
     const onAbort = () => wake.resolve(false);
     this.parallelSlotWaiters.push(waiter);
+    this.parallelSlotRecheck ??= setInterval(
+      () => this.taskHost.scheduleMaybeStartQueuedTasks(),
+      this.parallelSlotRecheckMs
+    );
     abortSignal?.addEventListener("abort", onAbort, { once: true });
     // The slot this owner gave up, or one that freed before this call waited, may be free now.
     this.taskHost.scheduleMaybeStartQueuedTasks();
@@ -1847,6 +1860,10 @@ export class WorkspaceTurnManager {
       abortSignal?.removeEventListener("abort", onAbort);
       const index = this.parallelSlotWaiters.indexOf(waiter);
       if (index !== -1) this.parallelSlotWaiters.splice(index, 1);
+      if (this.parallelSlotWaiters.length === 0) {
+        clearInterval(this.parallelSlotRecheck);
+        this.parallelSlotRecheck = undefined;
+      }
     }
   }
 
