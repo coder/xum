@@ -213,6 +213,7 @@ jobs:
               - 'scripts/perf/firstLoadJs.ts'
               - 'scripts/build-row-tree-worker.ts'
               - 'scripts/check-analytics-worker.cjs'
+              - 'scripts/check-workflow-run.cjs'
               - 'vite.config.ts'
               - '.github/workflows/pr.yml'
 
@@ -1133,7 +1134,7 @@ jobs:
           buildx-fallback: true
       - name: Test container
         run: |
-          docker run -d --name mux-test -p 3000:3000 mux-server:test
+          docker run -d --name mux-test -p 3000:3000 -e XUM_SERVER_AUTH_TOKEN=smoke-docker mux-server:test
           for i in {1..30}; do
             curl -sf http://localhost:3000/health && break
             echo "Waiting... ($i/30)"
@@ -1152,6 +1153,8 @@ jobs:
           # /health passes without the analytics worker, which starts lazily (#5603).
           # Start the shipped worker bundle and open a DuckDB database through it.
           docker exec -i mux-test node - /app/dist/runtime/analyticsWorker.js < scripts/check-analytics-worker.cjs
+          # QuickJS loads its wasm only when a workflow or plugin hook first runs.
+          docker exec -i mux-test node - http://localhost:3000 < scripts/check-workflow-run.cjs
       - if: failure()
         run: docker logs mux-test
       - if: always()

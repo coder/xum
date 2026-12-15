@@ -3,6 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { Config } from "@/node/config";
+import { getTaskDepthFromConfig } from "@/node/services/taskUtils";
 
 const PROJECT = "/home/user/project";
 
@@ -122,7 +123,11 @@ describe("creatorWorkspaceId backfill on load", () => {
     expect(diskRows().find((row) => row.id === "orphan0001")?.parentWorkspaceId).toBe("removed001");
   });
 
-  it("keeps a creator written at creation even after that creator is gone", async () => {
+  // Removal now moves a creator's workspaces up in the write that drops its row (see "removing a
+  // creator" below), so only a creator removed by an older build, or a creator that leaves a row
+  // with a parent no creator above it, stays named. Load keeps that link: it cannot know whom the
+  // gone creator was created by, and the link reads as top level.
+  it("keeps a stored creator that an older build removed", async () => {
     writeRows([
       { id: "root000001", name: "root", path: "/tmp/r" },
       // Written by the creating backend; the parent link names another workspace.
@@ -159,5 +164,72 @@ describe("creatorWorkspaceId backfill on load", () => {
     expect(
       Object.hasOwn(diskRows().find((row) => row.id === "loose00001") ?? {}, "creatorWorkspaceId")
     ).toBe(false);
+  });
+});
+
+describe("removing a creator", () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "xum-creator-relink-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  async function configWith(rows: DiskRow[]): Promise<Config> {
+    fs.writeFileSync(
+      path.join(tempDir, "config.json"),
+      JSON.stringify({ projects: [[PROJECT, { workspaces: rows }]] })
+    );
+    const config = new Config(tempDir);
+    await config.editConfig((cfg) => cfg);
+    return config;
+  }
+
+  function creatorsOf(config: Config): Record<string, string | undefined> {
+    const creators: Record<string, string | undefined> = {};
+    for (const project of config.loadConfigOrDefault().projects.values()) {
+      for (const row of project.workspaces) creators[row.id ?? ""] = row.creatorWorkspaceId;
+    }
+    return creators;
+  }
+
+  const row = (id: string, fields: Record<string, unknown> = {}): DiskRow => ({
+    id,
+    name: id,
+    path: path.join("/tmp/src/project", id),
+    ...fields,
+  });
+
+  it("moves the workspaces it created to its own creator, which still exists", async () => {
+    const config = await configWith([
+      row("root000001"),
+      row("middle0001", { creatorWorkspaceId: "root000001" }),
+      row("created001", { creatorWorkspaceId: "middle0001" }),
+      row("sub0000001", { parentWorkspaceId: "created001", creatorWorkspaceId: "created001" }),
+    ]);
+
+    const moved = await config.removeWorkspace("middle0001");
+
+    expect(moved).toEqual(["created001"]);
+    expect(creatorsOf(config)).toEqual({
+      root000001: undefined,
+      created001: "root000001",
+      sub0000001: "created001",
+    });
+  });
+
+  it("leaves the workspaces a top-level creator made at top level, and moves none", async () => {
+    const config = await configWith([
+      row("root000001"),
+      row("created001", { creatorWorkspaceId: "root000001" }),
+    ]);
+
+    // With no creator left there is nowhere to move them: the link names a workspace that no
+    // longer exists, which every reader of the tree reads as top level.
+    expect(await config.removeWorkspace("root000001")).toEqual([]);
+    expect(getTaskDepthFromConfig(config.loadConfigOrDefault(), "created001")).toBe(0);
   });
 });

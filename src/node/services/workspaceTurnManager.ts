@@ -66,6 +66,7 @@ import {
   tryReadGitCurrentBranch,
   tryReadGitPathsClean,
   findWorkspaceEntry,
+  getTaskDepthFromConfig,
 } from "@/node/services/taskUtils";
 import { listProjectMetadataRelativePaths } from "@/common/compat/legacyMux";
 import { stripTrailingSlashes } from "@/node/utils/pathUtils";
@@ -1069,6 +1070,28 @@ function claimedDelegatedCreator(
   return { workspaceId: row.id, handleId, ownerId };
 }
 
+/**
+ * Why a workspace turn may not start, or null. Its project must be trusted. A new workspace sits
+ * one level below its owner (R7 walks the creator chain, as Task.create's maxTaskNestingDepth
+ * check does), so a workspace turn no longer starts the depth again at 0.
+ */
+function refuseWorkspaceTurnCreation(
+  cfg: ReturnType<Config["loadConfigOrDefault"]>,
+  taskProjectConfig: { trusted?: boolean } | undefined,
+  ownerWorkspaceId: string,
+  mode: string
+): string | null {
+  if (!taskProjectConfig?.trusted) {
+    return "This project must be trusted before creating workspaces. Trust the project in Settings → Project trust, or create a workspace from the project page.";
+  }
+  if (mode !== "new") return null;
+  const { maxTaskNestingDepth } = cfg.taskSettings ?? DEFAULT_TASK_SETTINGS;
+  const requestedDepth = getTaskDepthFromConfig(cfg, ownerWorkspaceId) + 1;
+  return requestedDepth > maxTaskNestingDepth
+    ? `Task.createWorkspaceTurn: maxTaskNestingDepth exceeded (requestedDepth=${requestedDepth}, max=${maxTaskNestingDepth})`
+    : null;
+}
+
 /** Store each confirmed creator that still exists on a row that still has no link; returns their IDs. */
 function storeDelegatedTargetCreators(
   config: ProjectsConfig,
@@ -1903,11 +1926,13 @@ export class WorkspaceTurnManager {
       // silently dropping secondary repos from a multi-project caller's task context.
       return Err("Task.createWorkspaceTurn: multi-project workspace turns are not supported yet");
     }
-    if (!taskProjectConfig?.trusted) {
-      return Err(
-        "This project must be trusted before creating workspaces. Trust the project in Settings → Project trust, or create a workspace from the project page."
-      );
-    }
+    const creationRefusal = refuseWorkspaceTurnCreation(
+      cfg,
+      taskProjectConfig,
+      ownerWorkspaceId,
+      mode
+    );
+    if (creationRefusal != null) return Err(creationRefusal);
 
     // Closures in this function share one scope, and callbacks handed to sendMessage (onCanceled)
     // can outlive the turn. Capturing every owner's records pinned ~82 MB per copy in a long-lived
