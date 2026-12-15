@@ -39,7 +39,21 @@ import type { XumToolBridgeTurn } from "@/node/services/xumToolBridge/xumToolBri
 import type { BridgeCallRecord } from "@/common/types/stream";
 
 import { createTaskTool } from "./tools/task";
-import { createTestToolConfig } from "./tools/testHelpers";
+import { createTestToolConfig, mockToolCallOptions } from "./tools/testHelpers";
+import { createBashTool } from "./tools/bash";
+import type { BashToolResult } from "@/common/types/tools";
+import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
+import { BashMonitorPersistence } from "@/node/services/bashMonitorPersistence";
+import { BashMonitorRegistryStore } from "@/node/services/bashMonitorRegistryStore";
+import { DurableWatchers } from "@/node/services/watchers/durableWatchers";
+import {
+  createTestConfig,
+  createWorkspaceServiceMocks,
+  makeWorkspaceTurnCreateMock,
+  saveLocalParentWorkspace,
+} from "@/node/services/taskService.testHarness";
+import { createWorkspaceTurnManagerHarness } from "@/node/services/workspaceTurnManager.testHarness";
+import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { XUM_APP_ATTRIBUTION_TITLE, XUM_APP_ATTRIBUTION_URL } from "@/constants/appAttribution";
 import type { ProviderName } from "@/common/constants/providers";
 import { KNOWN_MODELS } from "@/common/constants/knownModels";
@@ -991,9 +1005,9 @@ describe("AIService status page turn-end nudge", () => {
       const nudge = (id: string) =>
         harness.service.statusPageTurnEndNudge(metadata.id, { messageId: id, parts: [] });
 
-      expect(await nudge("another-turn")).toBeNull();
+      expect(await nudge("another-turn")).toBe("armed");
       expect(await nudge(messageId)).toBe(row.nudge);
-      expect(await nudge(messageId)).toBeNull();
+      expect(await nudge(messageId)).toBe("armed");
     } finally {
       await testHistory.cleanup();
     }
@@ -1101,9 +1115,9 @@ describe("AIService layout turn-end nudge", () => {
     const { testHistory, audit, nudge } = await setup();
     try {
       audit.mockResolvedValueOnce(false);
-      expect(await nudge()).toBeNull();
+      expect(await nudge()).toBe("armed");
       audit.mockRejectedValueOnce(new Error("runtime unreachable"));
-      expect(await nudge()).toBeNull();
+      expect(await nudge()).toBe("armed");
     } finally {
       await testHistory.cleanup();
     }
@@ -1113,7 +1127,7 @@ describe("AIService layout turn-end nudge", () => {
     const { testHistory, audit, nudge } = await setup(false);
     try {
       audit.mockResolvedValue(true);
-      expect(await nudge()).toBeNull();
+      expect(await nudge()).toBe("armed");
       expect(audit).not.toHaveBeenCalled();
     } finally {
       await testHistory.cleanup();
@@ -1129,7 +1143,7 @@ describe("AIService layout turn-end nudge", () => {
     try {
       audit.mockResolvedValue(true);
       const turn = await startTurn(agent);
-      expect(await nudge(undefined, turn)).toBeNull();
+      expect(await nudge(undefined, turn)).toBe("armed");
       expect(audit).not.toHaveBeenCalled();
       // The next turn that can publish gets it: the page stayed due.
       expect(await nudge(undefined, await startTurn())).toBe(LAYOUT_TURN_END_NUDGE);
@@ -1143,7 +1157,7 @@ describe("AIService layout turn-end nudge", () => {
     try {
       audit.mockResolvedValue(true);
       spyOn(config, "findWorkspace").mockReturnValue(null);
-      expect(await nudge()).toBeNull();
+      expect(await nudge()).toBe("armed");
       expect(audit).not.toHaveBeenCalled();
     } finally {
       await testHistory.cleanup();
@@ -1160,7 +1174,7 @@ describe("AIService layout turn-end nudge", () => {
     try {
       audit.mockResolvedValue(true);
       const turn = await startTurn();
-      expect(await nudge(undefined, turn)).toBeNull();
+      expect(await nudge(undefined, turn)).toBe("armed");
       expect(audit).not.toHaveBeenCalled();
       removeHook();
       // Without the hook the next turn sends the tool, and the page that stayed due is audited.
@@ -1175,7 +1189,7 @@ describe("AIService layout turn-end nudge", () => {
     const { testHistory, audit, nudge } = await setup();
     try {
       audit.mockResolvedValue(true);
-      expect(await nudge(undefined, "another-turn")).toBeNull();
+      expect(await nudge(undefined, "another-turn")).toBe("armed");
       expect(audit).not.toHaveBeenCalled();
     } finally {
       await testHistory.cleanup();
@@ -1531,7 +1545,7 @@ describe("AIService turn engine events", () => {
       parts: [{ type: "text", text: "y".repeat(Math.ceil(DEBUG_LLM_REQUEST_MAX_BYTES * 0.2)) }],
     });
     expect(snapshotOf("bytes-b")?.response).toBeDefined();
-    expect(snapshotOf("bytes-a")).toBeNull();
+    expect(snapshotOf("bytes-a")).toBe("armed");
   });
 });
 
@@ -3111,7 +3125,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     });
 
     expect(result.success).toBe(true);
-    expect(getSetGoalRefusalReason(getGoalToolContextFromHarness(harness))).toBeNull();
+    expect(getSetGoalRefusalReason(getGoalToolContextFromHarness(harness))).toBe("armed");
   });
 
   // The selection gate compares the agent the turn ACTUALLY runs: a requested agent
@@ -4986,7 +5000,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       return result.data;
     };
     // Each snapshot copies a whole request, so the oldest workspace's copy is dropped.
-    expect(snapshotOf(ids[0])).toBeNull();
+    expect(snapshotOf(ids[0])).toBe("armed");
     expect(snapshotOf(ids.at(-1)!)?.workspaceId).toBe(ids.at(-1));
     expect(snapshotOf(ids[1])?.workspaceId).toBe(ids[1]);
   });
@@ -5019,7 +5033,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         if (!read.success) throw new Error(read.error);
         return read.data;
       };
-      expect(snapshotOf("bytes-a")).toBeNull();
+      expect(snapshotOf("bytes-a")).toBe("armed");
       expect(snapshotOf("bytes-b")?.workspaceId).toBe("bytes-b");
       expect(snapshotOf("bytes-c")?.workspaceId).toBe("bytes-c");
     }
@@ -5048,7 +5062,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     harness.service.handleWorkspaceMetadata({ workspaceId: metadata.id, metadata: {} });
     expect(snapshot()?.workspaceId).toBe(metadata.id);
     harness.service.handleWorkspaceMetadata({ workspaceId: metadata.id, metadata: eventMetadata });
-    expect(snapshot()).toBeNull();
+    expect(snapshot()).toBe("armed");
   });
 
   it("shares one overview between selections that reach the same wire model", async () => {
@@ -5385,7 +5399,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         success: false,
         error: "Tool 'file_edit_insert' is not allowed in reader mode. Switch agents to use it.",
       });
-      expect(await fs.stat(target).catch(() => null)).toBeNull();
+      expect(await fs.stat(target).catch(() => null)).toBe("armed");
       expect(
         await toolsByAgent.reader.bash.execute!(
           { script: `touch ${target}`, timeout_secs: 5, display_name: "t" },
@@ -5395,7 +5409,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         success: false,
         error: "Tool 'bash' is not allowed in reader mode. Switch agents to use it.",
       });
-      expect(await fs.stat(target).catch(() => null)).toBeNull();
+      expect(await fs.stat(target).catch(() => null)).toBe("armed");
       // Each built-in mode refuses the other mode's tools.
       expect(
         await toolsByAgent.plan.task_remove.execute!({ task_ids: ["t"] }, callOptions)
@@ -5442,7 +5456,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
           callOptions
         )
       ).toEqual({ success: false, error: "Tool 'bash' is disabled for this turn." });
-      expect(await fs.stat(target).catch(() => null)).toBeNull();
+      expect(await fs.stat(target).catch(() => null)).toBe("armed");
     });
 
     // Read-only agents may own research goals: neither explore's tool policy
@@ -8155,6 +8169,219 @@ describe("AIService.streamMessage rows appended while a request is built", () =>
     } finally {
       await testHistory.cleanup();
     }
+  });
+});
+
+/**
+ * A sub-agent is refused a durable watcher: Xum saves the watcher's script and restarts it later,
+ * unattended, with the workspace's secrets and AI-proxy variables. Work that a sub-agent delegates
+ * must not get one either, yet task(kind: "workspace") gives it a workspace with no
+ * parentWorkspaceId. Each case arms a watcher through the tool configuration its stream builds.
+ */
+describe("AIService durable watchers for delegated work", () => {
+  afterEach(() => {
+    mock.restore();
+  });
+
+  const OWNER = "1111111111";
+  const SUB_AGENT = "subagent01";
+  const SUB_AGENT_REFUSAL = "Durable watchers are not available in sub-agent workspaces.";
+
+  interface Delegation {
+    /** The created workspace and the correlation its delegated turn streams with. */
+    targetId: string;
+    muxMetadata: MuxMessageMetadata;
+  }
+
+  /** A top-level owner and its running sub-agent, on the local runtime. */
+  async function ownerWithSubAgent(root: string) {
+    const config = await createTestConfig(root);
+    const { projectPath } = await saveLocalParentWorkspace(config, root);
+    await config.editConfig((cfg) => {
+      cfg.projects.get(projectPath)?.workspaces.push({
+        path: path.join(projectPath, SUB_AGENT),
+        id: SUB_AGENT,
+        name: SUB_AGENT,
+        runtimeConfig: { type: "local" },
+        parentWorkspaceId: OWNER,
+        creatorWorkspaceId: OWNER,
+        agentType: "exec",
+        taskStatus: "running",
+      });
+      return cfg;
+    });
+    return { config, projectPath };
+  }
+
+  /** `ownerWorkspaceId` delegates a turn to a new workspace, as task(kind: "workspace") does. */
+  async function delegate(
+    config: Config,
+    projectPath: string,
+    ownerWorkspaceId: string
+  ): Promise<Delegation> {
+    const createRow = makeWorkspaceTurnCreateMock(config, projectPath);
+    const create = mock(async (...args: Parameters<WorkspaceHost["create"]>) => {
+      const created = await createRow(...args);
+      // As WorkspaceService.create stamps a delegated target's creator.
+      const creatorId = args[8]?.delegatedCreation?.ownerWorkspaceId;
+      if (created.success && creatorId != null) {
+        await config.editConfig((cfg) => {
+          for (const project of cfg.projects.values()) {
+            for (const workspace of project.workspaces) {
+              if (workspace.id === created.data.metadata.id) {
+                workspace.creatorWorkspaceId = creatorId;
+              }
+            }
+          }
+          return cfg;
+        });
+      }
+      return created;
+    });
+    const sendMessage = mock(
+      (_workspaceId: string, _message: string, _options?: { muxMetadata?: MuxMessageMetadata }) =>
+        Promise.resolve(Ok(undefined))
+    );
+    const { workspaceService } = createWorkspaceServiceMocks({ create, sendMessage });
+    const { taskService } = createWorkspaceTurnManagerHarness(config, { workspaceService });
+    const created = await taskService.createWorkspaceTurn({
+      ownerWorkspaceId,
+      prompt: "Watch CI and tell me when it fails",
+      title: "CI watch",
+      workspace: { mode: "new" },
+    });
+    nodeAssert(created.success, created.success ? "" : created.error);
+    const [targetId, , options] = sendMessage.mock.calls[0] ?? [];
+    nodeAssert(targetId != null && options?.muxMetadata != null, "the turn was sent");
+    return { targetId, muxMetadata: options.muxMetadata };
+  }
+
+  /** Arms a durable watcher in `workspaceId` through the tool configuration its stream builds. */
+  async function armDurableWatcher(
+    root: string,
+    workspaceId: string,
+    muxMetadata?: MuxMessageMetadata
+  ): Promise<BashToolResult> {
+    const { config, historyService, initStateManager, streamManager, service } =
+      createBasicAIService(root);
+    const found = config.findWorkspace(workspaceId);
+    const row = config
+      .loadConfigOrDefault()
+      .projects.get(found?.projectPath ?? "")
+      ?.workspaces.find((workspace) => workspace.id === workspaceId);
+    nodeAssert(found != null && row != null, `workspace ${workspaceId} must exist`);
+    const metadata = createLocalWorkspaceMetadata(workspaceId, found.projectPath, {
+      ...(row.parentWorkspaceId != null ? { parentWorkspaceId: row.parentWorkspaceId } : {}),
+      ...(row.creatorWorkspaceId != null ? { creatorWorkspaceId: row.creatorWorkspaceId } : {}),
+    });
+    const { getToolsForModelSpy } = stubCommonStreamMessageDependencies({
+      service,
+      streamManager,
+      config,
+      historyService,
+      initStateManager,
+      metadata,
+    });
+    const result = await service.streamMessage({
+      messages: [createMuxMessage("latest-user", "user", "Watch CI")],
+      workspaceId,
+      modelString: "openai:gpt-5.2",
+      thinkingLevel: "off",
+      ...(muxMetadata != null ? { muxMetadata } : {}),
+    });
+    expect(result.success).toBe(true);
+    const toolConfig = getToolsForModelSpy.mock.calls[0]?.[1];
+    nodeAssert(toolConfig != null, "the stream built its tools");
+
+    // The stream's own configuration; only the process and watcher stores are the test's.
+    const manager = new BackgroundProcessManager(path.join(root, "bg"));
+    const registry = new BashMonitorRegistryStore({ sessionsDir: path.join(root, "watchers") });
+    const persistence = new BashMonitorPersistence({
+      registry: () => registry,
+      discardProcess: () => Promise.resolve(),
+      isRemoving: () => false,
+      onPersisted: () => undefined,
+    });
+    manager.on("monitor:armed", (_id, payload) => persistence.onMonitorArmed(payload));
+    const watchers = new DurableWatchers({
+      registry,
+      processes: manager,
+      persisted: (id) => persistence.drainBashMonitorPersistence(id),
+    });
+    try {
+      return (await createBashTool({
+        ...toolConfig,
+        backgroundProcessManager: manager,
+        watchers,
+      }).execute!(
+        {
+          script: "while true; do sleep 1; done",
+          display_name: "ci",
+          run_in_background: true,
+          monitor: { filter: "FAIL", durable: {} },
+        },
+        mockToolCallOptions
+      )) as BashToolResult;
+    } finally {
+      await manager.terminateAll();
+    }
+  }
+
+  /** The refusal text, or "armed" when the watcher was armed. */
+  function outcomeOf(result: BashToolResult): string {
+    return result.success ? "armed" : (result.error ?? "");
+  }
+
+  it("a sub-agent is refused", async () => {
+    using root = new DisposableTempDir("delegated-durable-subagent");
+    await ownerWithSubAgent(root.path);
+    expect(outcomeOf(await armDurableWatcher(root.path, SUB_AGENT))).toContain(SUB_AGENT_REFUSAL);
+  });
+
+  it("a turn a sub-agent delegates with task(kind: workspace) is refused, as the sub-agent is", async () => {
+    using root = new DisposableTempDir("delegated-durable-laundered");
+    const { config, projectPath } = await ownerWithSubAgent(root.path);
+    const delegation = await delegate(config, projectPath, SUB_AGENT);
+    // The path: the sub-agent's new workspace has no parentWorkspaceId, only its creator.
+    const target = config.findWorkspace(delegation.targetId);
+    const row = config
+      .loadConfigOrDefault()
+      .projects.get(target?.projectPath ?? "")
+      ?.workspaces.find((workspace) => workspace.id === delegation.targetId);
+    expect([row?.creatorWorkspaceId, row?.parentWorkspaceId]).toEqual([SUB_AGENT, undefined]);
+    expect(delegation.muxMetadata).toMatchObject({ ownerWorkspaceId: SUB_AGENT });
+    const result = await armDurableWatcher(root.path, delegation.targetId, delegation.muxMetadata);
+    expect(outcomeOf(result)).toContain(SUB_AGENT_REFUSAL);
+  });
+
+  it("a turn a top-level workspace delegates is refused, as its sub-agent is", async () => {
+    using root = new DisposableTempDir("delegated-durable-owner");
+    const { config, projectPath } = await ownerWithSubAgent(root.path);
+    const delegation = await delegate(config, projectPath, OWNER);
+    const result = await armDurableWatcher(root.path, delegation.targetId, delegation.muxMetadata);
+    expect(outcomeOf(result)).toContain(SUB_AGENT_REFUSAL);
+  });
+
+  // A later turn without the correlation (the user's own, or a wake after the delegated turn
+  // settled) in a workspace a sub-agent created is refused too, until such a turn can be told
+  // apart from the delegated one's processes (gap 18).
+  it("an uncorrelated turn in a workspace a sub-agent created is refused", async () => {
+    using root = new DisposableTempDir("delegated-durable-after");
+    const { config, projectPath } = await ownerWithSubAgent(root.path);
+    const delegation = await delegate(config, projectPath, SUB_AGENT);
+    expect(outcomeOf(await armDurableWatcher(root.path, delegation.targetId))).toContain(
+      SUB_AGENT_REFUSAL
+    );
+  });
+
+  // The stated difference: a workspace a top-level owner created is an ordinary workspace for the
+  // user's own turns, as that owner itself is.
+  it("the user's own turn in a workspace a top-level owner created arms the watcher", async () => {
+    using root = new DisposableTempDir("delegated-durable-user");
+    const { config, projectPath } = await ownerWithSubAgent(root.path);
+    const delegation = await delegate(config, projectPath, OWNER);
+    expect(outcomeOf(await armDurableWatcher(root.path, delegation.targetId))).toBe("armed");
+    expect(outcomeOf(await armDurableWatcher(root.path, OWNER))).toBe("armed");
   });
 });
 
