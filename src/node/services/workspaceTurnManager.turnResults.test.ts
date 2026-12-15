@@ -618,6 +618,11 @@ function giveNewTargetsOwnCheckouts(
 /** The owner's checkout (the project directory) as a repository with one commit. */
 async function initOwnerCheckout(s: Awaited<ReturnType<typeof setUpTurnStack>>): Promise<void> {
   gitIn(s.projectPath, "init", "-q");
+  // task_apply_git_patch runs `git am` here with the repository's own config, so the identity must
+  // live in it: CI runners have no global git identity.
+  gitIn(s.projectPath, "config", "user.email", "t@example.com");
+  gitIn(s.projectPath, "config", "user.name", "T");
+  gitIn(s.projectPath, "config", "commit.gpgsign", "false");
   await fsPromises.writeFile(path.join(s.projectPath, "base.txt"), "base\n");
   gitIn(s.projectPath, "add", "base.txt");
   gitIn(s.projectPath, "commit", "-qm", "base");
