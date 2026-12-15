@@ -491,6 +491,8 @@ interface QuotedFrame {
   run: number;
   /** The quote opened a shell argument (`-H "..."`), so the shell word may go on past its close. */
   shell?: boolean;
+  /** The frame is the JSON string that an escaped key (`\"cookie\": ...`) sits in. */
+  json?: boolean;
 }
 
 /** Where a header value must end at the latest. `null` is a raw frame: a raw line or the text. */
@@ -909,7 +911,7 @@ function matchName(text: string, at: number): number | null {
 // that string's close ends the value; another run is no depth, so its frame is raw.
 function keyFrame(quote: string, run: number): Frame {
   // mutation-equivalent: a fractional run never closes a frame, so it reads as raw
-  return run > 0 && (run & (run + 1)) === 0 ? { quote, run: (run - 1) / 2 } : null;
+  return run > 0 && (run & (run + 1)) === 0 ? { quote, run: (run - 1) / 2, json: true } : null;
 }
 
 function matchHeader(text: string, at: number, state: HintState): CookieHeader | null {
@@ -1051,24 +1053,50 @@ type KeyAt = (at: number) => Span | undefined;
  * leaves the text behind it a word of its own (`curl -H "Cookie: a"password="\nbar"'<value>' -o
  * out.txt` loses ` -o out.txt`): which quotes a shell pairs depends on every quote before, which
  * escaping and quoted prefixes make guesswork, and a guess that keeps a word keeps a credential,
- * so the reader fails toward redacting.
+ * so the reader fails toward redacting. Behind a key's value that crosses a raw line break in an
+ * escaped string's frame, `lines` says how the value goes on, and hears that one did.
  */
-function readThroughKeys(text: string, keyAt: KeyAt, end: number, frame: Frame): number {
+function readThroughKeys(
+  text: string,
+  keyAt: KeyAt,
+  end: number,
+  frame: Frame,
+  lines: LinesBehindKeys
+): number {
   let at = end;
   let lineFrame = frame;
   for (;;) {
     const key = keyAt(at);
     if (key === undefined || at >= key.at + key.removed) return at;
     const keyEnd = key.at + key.removed;
-    // A shell argument goes on over a raw line break, and an escaped string does not: no layer of
-    // escaping writes one raw. So behind a key's value that reads over one, the value of a header
-    // in an escaped string goes on in raw text, to the end of that line, and a quote there is that
-    // line's own (`\"Cookie: x'password="` over `curl -H "Cookie: sid=x",<value>`, #8707).
-    if (lineFrame !== null && lineFrame.run > 0 && crossesRawLine(text, at, keyEnd)) {
-      lineFrame = null;
+    if (holdsNoRawLine(lineFrame) && crossesRawLine(text, at, keyEnd)) {
+      lines.crossed = true;
+      if (lines.raw) lineFrame = null;
     }
     at = shellValueEnd(text, readToFrameEnd(text, keyEnd, lineFrame), lineFrame);
   }
+}
+
+/**
+ * How `readThroughKeys` reads on behind a key's value that crosses a raw line break, in an escaped
+ * string's frame (a quote behind a backslash run) or a JSON string's (see `holdsNoRawLine`), and
+ * whether one did. A shell argument goes on
+ * over a raw line break, and an escaped string does not: no layer of escaping writes one raw. In
+ * its frame the value read on to a quote in the next line's text, and that quote can sit inside a
+ * cookie whose header name the value took: the rest of that cookie stayed readable
+ * (`\"Cookie: x'password="` over `curl -H "Cookie: sid=x",<value>`, #8707). With `raw`, the value
+ * goes on in raw text, to the end of that line.
+ */
+interface LinesBehindKeys {
+  raw: boolean;
+  crossed: boolean;
+}
+
+/**
+ * True when `frame` is an escaped string's or a JSON string's, which no raw line break goes on in.
+ */
+function holdsNoRawLine(frame: Frame): boolean {
+  return frame !== null && (frame.run > 0 || frame.json === true);
 }
 
 /** True when `[start, end)` of `text` holds a raw line break. */
@@ -1371,11 +1399,24 @@ function runRedactionPasses(
   // the escaped line break in this text, and reads through it behind `password=[redacted]'`. Where
   // the key pass reads a value two ways (see `keyValueEdits`), the reader reads behind each.
   const keys = keyValueEdits(redacted, fromRegex);
-  const shared = readCookieHeaders(redacted, (value, header) =>
-    readThroughKeys(redacted, keysFrom(redacted, value.start), value.end, header.frame)
-  );
+  const readThrough =
+    (lines: LinesBehindKeys): EndOfValue =>
+    (value, header) =>
+      readThroughKeys(redacted, keysFrom(redacted, value.start), value.end, header.frame, lines);
+  const inFrame: LinesBehindKeys = { raw: false, crossed: false };
+  const shared = readCookieHeaders(redacted, readThrough(inFrame));
+  // Where a key's value crossed a raw line in an escaped string's frame, the text is read again with
+  // the value going on in raw text behind it (#8707), and the marker goes over what either read
+  // takes: the read in the frame stays, so no value that it takes is left readable.
+  const sharedEnds = new Map(shared.map((read) => [read.at, read.end]));
+  const inRawLines = inFrame.crossed
+    ? readCookieHeaders(redacted, readThrough({ raw: true, crossed: false })).filter(
+        (read) => sharedEnds.get(read.at) !== read.end
+      )
+    : [];
   const reads = [
     ...shared,
+    ...inRawLines,
     ...keys.outputs.flatMap((edits) => readsBehindKeys(shared, writeMarkers(redacted, edits, []))),
   ];
   for (const read of reads) for (const removed of read.removed) onRemoved(removed, "reader");

@@ -974,6 +974,23 @@ describe("redactSecretLike", () => {
       );
     });
 
+    // No layer of escaping writes a raw line break, so behind a key's value that crosses one the
+    // value of a header in an escaped string, or under an escaped key, goes on in raw text (#8707).
+    it.each([
+      [
+        "an escaped header",
+        String.raw`\"Cookie: x'password="` +
+          `\ncurl -H "Cookie: sid=p",${SESSION} https://example.com`,
+      ],
+      [
+        "an escaped cookie key",
+        String.raw`\"cookie\": x\"password="` +
+          `\n{"cookie": "theme=dark" sid=${SESSION}, "host": "h"}`,
+      ],
+    ])("hides a cookie behind a key's value over a raw line break, under %s", (_label, note) => {
+      expect(redactSecretLike(note)).not.toContain(SESSION.slice(0, 12));
+    });
+
     // A cookie pair is a credential wherever the header sits: the frames a tool or a model wraps it
     // in (Markdown, a numbered list, one line of several headers, Go's map print) do not matter.
     it.each([
