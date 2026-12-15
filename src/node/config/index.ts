@@ -5864,6 +5864,9 @@ export class Config {
           // Backend-owned (CREATOR_WORKSPACE_ID_DESCRIPTION): kept from the row, so a metadata
           // round trip can neither drop the link nor name another creator.
           creatorWorkspaceId: existing.creatorWorkspaceId,
+          // Written only by removal and unpublished: a round trip must not lift the isolation a
+          // moved workspace kept (keepIsolationOfCreatedWorkspaces).
+          inheritedMessagingIsolation: existing.inheritedMessagingIsolation,
           // Server-owned, not part of WorkspaceMetadata (see TaskLaunchStart in taskService).
           taskPromptSendId: existing.taskPromptSendId,
           taskAttemptRetiredBy: existing.taskAttemptRetiredBy,
