@@ -161,16 +161,14 @@ class HistoryPairLeases {
     const { pairId, workspaceId } = request;
     const ended = Promise.withResolvers<void>();
     let granted = false;
+    let unpinned: string | null = null;
     const closed = source
       .withHistoryPairDescriptors(workspaceId, async (pair) => {
         granted = true;
-        const unpinned = oversizedPairReason(workspaceId, pair, terms);
-        if (unpinned !== null) {
-          // Returning closes the pair and releases the lock at once. The worker never gets its
-          // descriptors and reads the pair by path, so no lease runs and no release follows.
-          this.post({ type: "historyPair", pairId, unpinned });
-          return;
-        }
+        unpinned = oversizedPairReason(workspaceId, pair, terms);
+        // Returning closes the pair and releases the lock at once. The worker never gets its
+        // descriptors and reads the pair by path, so no lease runs and no release follows.
+        if (unpinned !== null) return;
         const { timeoutMs } = terms;
         const stalled = setTimeout(() => this.onStalled(timeoutMs), timeoutMs);
         stalled.unref();
@@ -191,7 +189,12 @@ class HistoryPairLeases {
           error: getErrorMessage(error),
         });
       })
-      .finally(() => this.leases.delete(pairId));
+      .finally(() => {
+        // Only now, with the pair closed and its lock released (or their failure logged): the
+        // worker opens the files by path as soon as it hears.
+        if (unpinned !== null) this.post({ type: "historyPair", pairId, unpinned });
+        this.leases.delete(pairId);
+      });
     this.leases.set(pairId, { end: ended.resolve, closed });
   }
 

@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Worker } from "node:worker_threads";
 import { createMuxMessage } from "@/common/types/message";
 import { Config } from "@/node/config";
 import { HistoryService } from "@/node/services/historyService";
@@ -464,6 +465,56 @@ describe("AnalyticsService history reads on its worker", () => {
       ).rows.map((row) => Number(row.input_tokens));
     expect(await tokensOf(small)).toEqual([7]);
     expect(await tokensOf(workspaceId)).toEqual([11, 55]);
+  });
+
+  // The worker opens an unpinned pair by path as soon as it hears of it, so it hears of it only
+  // once the pin has closed the pair and released the history write lock.
+  test("the worker hears of a pair too large to lend only after its pin has closed and released the lock", async () => {
+    const leaseTimeoutMs = 400;
+    await fs.promises.truncate(
+      path.join(sessionDir, "chat.jsonl"),
+      0.75 * leaseTimeoutMs * ASSUMED_HISTORY_READ_BYTES_PER_MS
+    );
+    service = new AnalyticsService(config, { historyPairLeaseTimeoutMs: leaseTimeoutMs });
+    const history = new HistoryService(config, nodeSessionFiles, nodeSessionLocks, {
+      pinnedReadsReleaseLock: false,
+    });
+    let pinsOpen = 0;
+    service.setHistoryService({
+      pinnedReadsReleaseLock: history.pinnedReadsReleaseLock,
+      withHistoryPairDescriptors: (id, read) => {
+        pinsOpen += 1;
+        return history.withHistoryPairDescriptors(id, read).finally(() => {
+          pinsOpen -= 1;
+        });
+      },
+    });
+    const lockPath = historyWriteLockPath(root, workspaceId);
+    const heard: Array<{ pinsOpen: number; lockFile: boolean }> = [];
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- the original, kept before the spy replaces it, is applied to the worker below.
+    const post = Worker.prototype.postMessage;
+    const posts = spyOn(Worker.prototype, "postMessage").mockImplementation(function (
+      this: Worker,
+      ...args: Parameters<Worker["postMessage"]>
+    ) {
+      const message: unknown = args[0];
+      if (typeof message === "object" && message !== null && "unpinned" in message) {
+        // eslint-disable-next-line local/no-sync-fs-methods -- the lock file must be seen as it is when the reply is posted; an async stat would race the release.
+        heard.push({ pinsOpen, lockFile: fs.existsSync(lockPath) });
+      }
+      post.apply(this, args);
+    });
+    try {
+      expect(await service.rebuildAll()).toEqual({ success: true, workspacesIngested: 1 });
+      expect(await inputTokens()).toEqual([11, 33]);
+    } finally {
+      posts.mockRestore();
+    }
+    // The startup sync and the rebuild each read the pair by path.
+    expect(heard).toEqual([
+      { pinsOpen: 0, lockFile: false },
+      { pinsOpen: 0, lockFile: false },
+    ]);
   });
 
   // A lease that runs out in a new worker's startup sync replaces that worker while startWorker
