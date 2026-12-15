@@ -1,7 +1,7 @@
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import assert from "node:assert";
-import { Ok } from "@/common/types/result";
+import { Err, Ok } from "@/common/types/result";
 import { parseAgentMessageEnvelope } from "@/common/utils/agentMessageEnvelope";
 import type { MuxMessage } from "@/common/types/message";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
@@ -102,4 +102,74 @@ describe("TaskService messaging in the creator tree", () => {
       relationship: "sibling",
     });
   });
+
+  // A best-of candidate or a workflow-owned task may create a workspace with task(kind:
+  // "workspace"). That workspace sits inside its creator's isolation, as a sub-agent of it does:
+  // it may not lobby the selecting parent or reach a cousin or another tree, nothing outside
+  // reaches it, and discovery offers neither side the other. Its creators may still guide it.
+  test.each(["workflow", "best-of"] as const)(
+    "a workspace that a %s task created stays inside that task's isolation",
+    async (restriction) => {
+      const config = await createTestConfig(rootDir);
+      const projectPath = path.join(rootDir, "repo");
+      await saveWorkspaces(
+        config,
+        projectPath,
+        [
+          projectWorkspace(projectPath, "root", "root"),
+          projectWorkspace(projectPath, "candidate", "candidate", {
+            parentWorkspaceId: "root",
+            creatorWorkspaceId: "root",
+            taskStatus: "running",
+            ...(restriction === "workflow"
+              ? { workflowTask: { runId: "wfr_peer", stepId: "step" } }
+              : { bestOf: { groupId: "group", index: 0, total: 2 } }),
+          }),
+          projectWorkspace(projectPath, "made", "made", {
+            creatorWorkspaceId: "candidate",
+            runtimeConfig: { type: "local" },
+            unrelatedWorkspaceConsent: "consent-made",
+          }),
+          projectWorkspace(projectPath, "sibling", "sibling", {
+            parentWorkspaceId: "root",
+            creatorWorkspaceId: "root",
+            taskStatus: "running",
+          }),
+          projectWorkspace(projectPath, "outsider", "outsider", {
+            runtimeConfig: { type: "local" },
+            unrelatedWorkspaceConsent: "consent-outsider",
+          }),
+        ],
+        testTaskSettings()
+      );
+      const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
+      const { taskService } = createTaskServiceHarness(config, { workspaceService });
+
+      for (const [sender, target] of [
+        ["made", "root"],
+        ["made", "candidate"],
+        ["made", "sibling"],
+        ["sibling", "made"],
+        ["made", "outsider"],
+        ["outsider", "made"],
+      ]) {
+        expect(await taskService.sendAgentTreeMessage(sender, target, "Hello")).toMatchObject(
+          Err({ code: "refused" })
+        );
+      }
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(taskService.listTaskTreeAgents("made").callerPeerMessagingRestricted).toBe(true);
+      expect(taskService.listInstanceWorkspaces("made", {}).callerPeerMessagingRestricted).toBe(
+        true
+      );
+      expect(
+        taskService.listInstanceWorkspaces("outsider", {}).rows.map((row) => row.workspaceId)
+      ).not.toContain("made");
+      for (const sender of ["root", "candidate"]) {
+        expect(await taskService.sendAgentTreeMessage(sender, "made", "Guidance")).toMatchObject(
+          Ok({ relation: "target_descendant" })
+        );
+      }
+    }
+  );
 });
