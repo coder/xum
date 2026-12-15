@@ -30,16 +30,23 @@ import {
 } from "@/common/constants/paths";
 import type { MuxMessage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
+import { assignXumEnvironmentValue } from "@/common/compat/xumEnv";
+import { KNOWN_MODELS } from "@/common/constants/knownModels";
+import { safeStringifyForCounting } from "@/common/utils/tokens/safeStringifyForCounting";
 import { HistoryService } from "@/node/services/historyService";
 import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles";
 import type { SessionFiles } from "@/node/services/sessionFiles/sessionFiles";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import type { SessionLocks } from "@/node/services/sessionLocks/sessionLocks";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
+import { getTokenizerForModel } from "@/node/utils/main/tokenizer";
 
-// tear test loads no preload (tests/setup.ts): truncateHistory counts tokens, and the real
-// tokenizer's WASM start takes seconds.
-process.env.XUM_APPROX_TOKENIZER ??= "1";
+// tear test loads no preload (tests/setup.ts), so this file pins the approximate tokenizer
+// itself: truncateHistory counts tokens, and WEIGHT_RATIO is measured with the approximate
+// tokenizer. FORCE_REAL_TOKENIZER=1 in the environment would win over APPROX_TOKENIZER, so it
+// is turned off too (under both the XUM_ and MUX_ names).
+assignXumEnvironmentValue(process.env, "FORCE_REAL_TOKENIZER", "0");
+assignXumEnvironmentValue(process.env, "APPROX_TOKENIZER", "1");
 
 const WS = "ws";
 const MAX = Number.MAX_SAFE_INTEGER;
@@ -217,6 +224,8 @@ interface Row {
 }
 interface Reads {
   full: Row[];
+  /** Each full row's tokens, as truncateHistory counts them: what WEIGHT_RATIO bounds. */
+  tokens: number[];
   provider: string[];
   last: string[];
 }
@@ -240,12 +249,27 @@ const LAST = 3;
 /** The share of the tokens the truncateHistory action asks to remove. */
 const TRUNCATION_SHARE = 0.5;
 /**
- * No row this test can write weighs more than twice another under the approximate tokenizer it
- * runs: from 26 tokens (old data's row with no sequence) to 52 (a boundary at the maximum
- * sequence), counted over every row form. A heavier row form (a new metadata field, a longer
- * id) breaks the ratio, and truncationBounds with it.
+ * The weight ratio truncationBounds assumes. Under the pinned approximate tokenizer the rows this
+ * test writes weigh 26 to 52 tokens, and the widest ratio within one history is 49 / 26 ≈ 1.885:
+ * old data's `missing` r1 (no sequence) beside a boundary with a two-digit id and sequence.
+ * The check measures every truncation's rows: when they break this ratio (a heavier row form, a
+ * longer id), it judges only what holds at any ratio, and the run's exit line counts the case.
  */
 const WEIGHT_RATIO = 2;
+
+/**
+ * The truncations the check judged, and those it judged without truncationBounds because their
+ * rows broke WEIGHT_RATIO. The test's process reports them as it exits; tear shows the line with
+ * --host-stderr, which scripts/test-tear.sh passes.
+ */
+const judgedTruncations = { bounded: 0, unbounded: 0, widestRatio: 0 };
+process.on("exit", () => {
+  const { bounded, unbounded, widestRatio } = judgedTruncations;
+  process.stderr.write(
+    `history-flow: ${bounded + unbounded} truncations judged, ${unbounded} of them with rows ` +
+      `more than ${WEIGHT_RATIO} times apart (no share bounds); widest ratio ${widestRatio.toFixed(3)}\n`
+  );
+});
 
 /**
  * The counts of rows a truncation may remove from `n` rows at `share`, when every row weighs at
@@ -266,6 +290,25 @@ function truncationBounds(n: number, share: number, ratio: number) {
   const above = (share * n - 1 / 2) / (share + ratio * (1 - share));
   const below = (share * ratio * (n + 1) + 1 - share) / (1 - share + share * ratio);
   return { min: Math.max(1, Math.floor(above) + 1), max: Math.min(n, Math.ceil(below) - 1) };
+}
+
+/**
+ * The counts the check allows a truncation of these rows: truncationBounds when the rows keep
+ * its assumption, else any count, but at least one row once the share's tokens reach one, which
+ * holds at any ratio. A broken assumption never fails correct code; judgedTruncations counts it.
+ */
+function judgedBounds(n: number, tokens: readonly number[]) {
+  const lightest = Math.min(...tokens);
+  const ratio = Math.max(...tokens) / lightest;
+  const measured = tokens.length === n && lightest > 0;
+  if (measured) judgedTruncations.widestRatio = Math.max(judgedTruncations.widestRatio, ratio);
+  if (measured && lightest >= 2 && ratio <= WEIGHT_RATIO) {
+    judgedTruncations.bounded += 1;
+    return truncationBounds(n, TRUNCATION_SHARE, WEIGHT_RATIO);
+  }
+  judgedTruncations.unbounded += 1;
+  const total = tokens.reduce((sum, each) => sum + each, 0);
+  return { min: TRUNCATION_SHARE * total >= 1 ? 1 : 0, max: n };
 }
 
 /**
@@ -462,17 +505,23 @@ const rowOf = (message: MuxMessage): Row => {
 };
 
 async function readAll(service: HistoryService): Promise<Reads | { err: string }> {
-  const full: Row[] = [];
-  const iterated = await service.iterateFullHistory(WS, "forward", (messages) => {
-    full.push(...messages.map(rowOf));
+  const messages: MuxMessage[] = [];
+  const iterated = await service.iterateFullHistory(WS, "forward", (batch) => {
+    messages.push(...batch);
   });
   if (!iterated.success) return { err: `full read: ${iterated.error}` };
+  // The count computeTruncationRemoveCount takes, so the check sees the weights the code sees.
+  const tokenizer = await getTokenizerForModel(KNOWN_MODELS.SONNET.id);
+  const tokens = await Promise.all(
+    messages.map((message) => tokenizer.countTokens(safeStringifyForCounting(message)))
+  );
   const provider = await service.getHistoryFromLatestBoundary(WS);
   if (!provider.success) return { err: `provider read: ${provider.error}` };
   const last = await service.getLastMessages(WS, LAST);
   if (!last.success) return { err: `last read: ${last.error}` };
   return {
-    full,
+    full: messages.map(rowOf),
+    tokens,
     provider: provider.data.map((message) => message.id),
     last: last.data.map((message) => message.id),
   };
@@ -615,10 +664,11 @@ interface State {
    */
   edits: { target: string; before: string[]; from: string[]; ok: boolean }[];
   /**
-   * This round's truncations (truncateHistory), with the full read before the round: they must
-   * remove its oldest rows, as many as truncationBounds allows, and keep the rest.
+   * This round's truncations (truncateHistory), with the full read before the round and its
+   * rows' tokens: they must remove its oldest rows, as many as truncationBounds allows, and keep
+   * the rest.
    */
-  truncations: { before: string[]; ok: boolean }[];
+  truncations: { before: string[]; tokens: number[]; ok: boolean }[];
   /** The boundaries the test appended: the provider read starts at the latest one. */
   boundaries: string[];
   /** This round's removals. */
@@ -720,11 +770,14 @@ export default test<Act, State, { history: typeof historyHost }>({
         ok: false,
       });
     }
-    if (action.op === "truncateHistory")
+    if (action.op === "truncateHistory") {
+      const reads = w.snapshots.history.a;
       w.state.truncations.push({
-        before: full(w.snapshots.history.a).map((row) => row.id),
+        before: full(reads).map((row) => row.id),
+        tokens: "err" in reads ? [] : reads.tokens,
         ok: false,
       });
+    }
     if (
       action.op === "append" ||
       action.op === "append boundary" ||
@@ -873,13 +926,12 @@ export default test<Act, State, { history: typeof historyHost }>({
         ).toEqual([]);
     }
     // Judged only as the round's one write: another removal or an append would move the rows.
-    // Every row here weighs at most WEIGHT_RATIO times another, the assumption of the bounds.
     if (w.state.roundRemovals === 1 && w.state.roundAppended.length === 0)
       for (const cut of w.state.truncations) {
         if (!cut.ok || cut.before.length === 0) continue;
         const kept = cut.before.filter((id) => byId.has(id));
         const taken = cut.before.length - kept.length;
-        const { min, max } = truncationBounds(cut.before.length, TRUNCATION_SHARE, WEIGHT_RATIO);
+        const { min, max } = judgedBounds(cut.before.length, cut.tokens);
         assert(
           kept.every((id, at) => id === cut.before[taken + at]) && taken >= min && taken <= max,
           "a truncation removes the oldest rows up to its share and keeps the rest",
