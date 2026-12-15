@@ -505,12 +505,6 @@ export interface WorkspaceTurnCreateArgs {
    */
   handleId?: string;
   /**
-   * Internal-only, mode "new": runs once the handle ID is reserved and before the target exists
-   * (a workflow step journals the ID here, before the turn can run). If it throws, nothing is
-   * created.
-   */
-  onHandleReserved?: (handleId: string) => Promise<void> | void;
-  /**
    * Internal-only, mode "new": the workflow step the created target runs. Its output schema gives
    * the turn agent_report, and its run, not the owner, hears the turn's end.
    */
@@ -5937,12 +5931,12 @@ export class WorkspaceTurnManager {
    * pending mark. A fresh ID can only be refused for an unreadable lock state. A caller-chosen ID
    * is also refused while it is taken (another backend's live creation holds its lock, or a record
    * exists) or tombstoned. tombstoneWorkspaceTurn takes the same locks, so the two exclude each
-   * other. onHandleReserved runs last; if it throws, nothing is created.
+   * other.
    */
   private async reserveWorkspaceTurnHandle(
     ownerWorkspaceId: string,
     handleId: string,
-    args: Pick<WorkspaceTurnCreateArgs, "handleId" | "onHandleReserved">
+    args: Pick<WorkspaceTurnCreateArgs, "handleId">
   ): Promise<Result<void, string>> {
     if ((await this.acquireTurnOwnerLock(handleId)) !== "held") {
       return Err(
@@ -5952,13 +5946,7 @@ export class WorkspaceTurnManager {
       );
     }
     const refusal = await this.refuseTakenHandle(ownerWorkspaceId, handleId);
-    if (args.handleId != null && refusal != null) return Err(refusal);
-    try {
-      await args.onHandleReserved?.(handleId);
-    } catch (error: unknown) {
-      return Err(`Task.createWorkspaceTurn: ${getErrorMessage(error)}`);
-    }
-    return Ok(undefined);
+    return args.handleId != null && refusal != null ? Err(refusal) : Ok(undefined);
   }
 
   /** Why a handle ID cannot be taken (a record or the owner's tombstone holds it), or null. */

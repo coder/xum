@@ -59,11 +59,13 @@ export interface WorkflowStepTurnHost {
    * does not reach them.
    */
   stopTargetDescendants(targetWorkspaceId: string): Promise<void>;
+  /** A fresh turn handle ID, which a step journals before its turn is created. */
+  newHandleId(): string;
 }
 
 export function createWorkflowStepTurnHost(deps: {
   turns: WorkflowStepTurnManager;
-  config: Pick<Config, "loadConfigOrDefault" | "sessionsDir">;
+  config: Pick<Config, "loadConfigOrDefault" | "sessionsDir" | "generateStableId">;
   stepsRunOnTurns: () => boolean;
   stopTargetDescendants: WorkflowStepTurnHost["stopTargetDescendants"];
 }): WorkflowStepTurnHost {
@@ -71,6 +73,7 @@ export function createWorkflowStepTurnHost(deps: {
     turns: deps.turns,
     stepsRunOnTurns: deps.stepsRunOnTurns,
     stopTargetDescendants: deps.stopTargetDescendants,
+    newHandleId: () => `${WORKSPACE_TURN_TASK_ID_PREFIX}${deps.config.generateStableId()}`,
     readTurnStructuredOutput: async (ownerWorkspaceId, handleId) => {
       const sessionDir = path.join(deps.config.sessionsDir, ownerWorkspaceId);
       return (await readSubagentReportArtifact(sessionDir, handleId))?.structuredOutput;
@@ -103,9 +106,15 @@ export interface WorkflowStepTurnArgs {
   onRefusal?: "fail" | "fallback";
 }
 
-interface CreatedStepTurn {
-  taskId: string;
-  status: "queued" | "starting" | "running";
+/**
+ * A step turn this process is creating. Its ID is journaled first, and the creation (the slot
+ * wait, the target, the prompt) runs on while the runner awaits the steps it started.
+ */
+interface StepTurnCreation {
+  /** The creation's refusal once it settled, or undefined when the turn exists. */
+  readonly refusal: Promise<string | undefined>;
+  readonly stop: AbortController;
+  pending: boolean;
 }
 
 /**
@@ -114,6 +123,8 @@ interface CreatedStepTurn {
  * reads as a sub-agent's row and report do.
  */
 export class WorkflowStepTurns {
+  private readonly creations = new Map<string, StepTurnCreation>();
+
   constructor(
     private readonly host: WorkflowStepTurnHost,
     private readonly ownerWorkspaceId: string,
@@ -125,11 +136,9 @@ export class WorkflowStepTurns {
   }
 
   /**
-   * Starts one attempt's turn, waiting for a parallel slot as a sub-agent queues for one.
-   * `onReserved` journals the handle before the turn can run. A replacement of turn
-   * `retiredTaskId` takes its replacement ID. That ID taken (a record, or a creation in flight)
-   * means another runner retired the same attempt and made the same replacement, so it is
-   * returned rather than refused; a tombstoned one is refused.
+   * Starts one attempt's turn and returns its handle once `onReserved` journaled it, queued: the
+   * turn waits for a parallel slot as a queued sub-agent does, without holding up the steps the
+   * runner already started. A replacement of turn `retiredTaskId` takes its replacement ID.
    */
   async create(
     args: WorkflowStepTurnArgs,
@@ -138,34 +147,74 @@ export class WorkflowStepTurns {
       onReserved: (handleId: string) => Promise<void> | void;
       abortSignal?: AbortSignal;
     }
-  ): Promise<CreatedStepTurn> {
-    const handleId =
-      options.retiredTaskId != null ? replacementHandleId(options.retiredTaskId) : undefined;
-    const created = await this.host.turns.createWorkspaceTurnWhenSlotFree({
-      ownerWorkspaceId: this.ownerWorkspaceId,
-      prompt: args.prompt,
-      title: args.title,
-      agentId: args.agentId,
-      modelString: args.modelString,
-      thinkingLevel: args.thinkingLevel,
-      workflowTask: args.workflowTask,
-      onRefusal: args.onRefusal,
-      // "fork" and omitted both give the turn's new workspace its own checkout.
-      ...(args.isolation === "none" ? { isolation: "none" as const } : {}),
-      workspace: { mode: "new", disposable: true },
-      ...(handleId != null ? { handleId } : {}),
-      onHandleReserved: options.onReserved,
-      ...(options.abortSignal != null ? { abortSignal: options.abortSignal } : {}),
-    });
-    if (created.success) return { taskId: created.data.taskId, status: created.data.status };
-    if (handleId != null && created.error === WORKSPACE_TURN_HANDLE_EXISTS_ERROR) {
-      return { taskId: handleId, status: "running" };
+  ): Promise<{ taskId: string; status: "queued" }> {
+    const retired = options.retiredTaskId;
+    const handleId = retired != null ? replacementHandleId(retired) : this.host.newHandleId();
+    await options.onReserved(handleId);
+    const stop = new AbortController();
+    const signal =
+      options.abortSignal != null
+        ? AbortSignal.any([options.abortSignal, stop.signal])
+        : stop.signal;
+    const creation: StepTurnCreation = {
+      stop,
+      pending: true,
+      refusal: this.createTurn(handleId, args, { replaces: retired != null, signal }).finally(
+        () => {
+          creation.pending = false;
+        }
+      ),
+    };
+    this.creations.set(handleId, creation);
+    return { taskId: handleId, status: "queued" };
+  }
+
+  /**
+   * Creates a step's turn under its journaled ID: the refusal, or undefined once the turn exists.
+   * A replacement ID already taken is the same replacement another runner made, so it is that
+   * turn; a tombstoned one is refused. A stop that came while the turn was being created found
+   * no turn to stop, so the creation stops it.
+   */
+  private async createTurn(
+    handleId: string,
+    args: WorkflowStepTurnArgs,
+    options: { replaces: boolean; signal: AbortSignal }
+  ): Promise<string | undefined> {
+    try {
+      const created = await this.host.turns.createWorkspaceTurnWhenSlotFree({
+        ownerWorkspaceId: this.ownerWorkspaceId,
+        prompt: args.prompt,
+        title: args.title,
+        agentId: args.agentId,
+        modelString: args.modelString,
+        thinkingLevel: args.thinkingLevel,
+        workflowTask: args.workflowTask,
+        onRefusal: args.onRefusal,
+        // "fork" and omitted both give the turn's new workspace its own checkout.
+        ...(args.isolation === "none" ? { isolation: "none" as const } : {}),
+        workspace: { mode: "new", disposable: true },
+        handleId,
+        abortSignal: options.signal,
+      });
+      if (!created.success) {
+        const sameReplacement =
+          options.replaces && created.error === WORKSPACE_TURN_HANDLE_EXISTS_ERROR;
+        return sameReplacement ? undefined : created.error;
+      }
+      if (options.signal.aborted) await this.interrupt(handleId);
+      return undefined;
+    } catch (error: unknown) {
+      return getErrorMessage(error);
     }
-    throw new Error(`Workflow agent reservation failed: ${created.error}`);
   }
 
   /** The attempt's outcome, read from its record as readAttemptOutcome reads a sub-agent's. */
   async readOutcome(handleId: string): Promise<TaskAttemptOutcome<WorkflowAgentResult>> {
+    // A turn this process is still creating has no record yet and is not gone: the runner must
+    // not tombstone it.
+    if (this.creations.get(handleId)?.pending === true) {
+      return { kind: "live", executionId: handleId };
+    }
     const record = await this.readTurn(handleId);
     if (record == null) {
       return {
@@ -174,6 +223,12 @@ export class WorkflowStepTurns {
         code: "no-record",
       };
     }
+    return await this.recordedOutcome(record);
+  }
+
+  private async recordedOutcome(
+    record: WorkspaceTurnTaskHandleRecord
+  ): Promise<TaskAttemptOutcome<WorkflowAgentResult>> {
     switch (record.status) {
       case "completed":
         return { kind: "reported", report: await this.resultOf(record) };
@@ -220,7 +275,9 @@ export class WorkflowStepTurns {
     handleId: string,
     waitOptions?: WorkflowAgentWaitOptions
   ): Promise<WorkflowAgentResult> {
-    // A step's turn runs once created: its target is new, and its slot was claimed first.
+    // The turn runs once created (its target is new, its slot claimed first), and the wait's
+    // bound starts then, as a queued sub-agent's wait arms its timer once the sub-agent runs.
+    await this.created(handleId);
     await waitOptions?.onExecutionStarted?.();
     let report: WorkspaceTurnWaitResult;
     try {
@@ -273,14 +330,18 @@ export class WorkflowStepTurns {
     await this.interrupt(handleId);
   }
 
-  /** Interrupts the owner's active turns that run a step of this run. */
   /**
-   * Stops what this run's steps on turns run: each step target's sub-agents, leaves first as a
-   * sub-agent step's subtree stops, then the step's turn while it is active. A target whose turn
-   * ended can still have sub-agents running, so every target of the run with a row is visited;
-   * reading the run from the row comes first, before an interrupt can remove a disposable target.
+   * Stops what this run's steps on turns run. A creation still waiting for its slot is refused,
+   * and one past it is awaited (it stops the turn it made). Then each step target's sub-agents
+   * stop, leaves first as a sub-agent step's subtree stops, then the step's turn while it is
+   * active. A target whose turn ended can still have sub-agents running, so every target of the
+   * run with a row is visited; reading the run from the row comes first, before an interrupt can
+   * remove a disposable target.
    */
   async interruptRun(): Promise<void> {
+    const creations = [...this.creations.values()];
+    for (const creation of creations) creation.stop.abort();
+    await Promise.all(creations.map((creation) => creation.refusal));
     const records = await this.host.turns.listWorkspaceTurnTasks(this.ownerWorkspaceId);
     const steps = records.filter(
       (record) => this.host.targetWorkflowRunId(record.workspaceId) === this.workflowRunId
@@ -307,6 +368,12 @@ export class WorkflowStepTurns {
         error: interrupted.error,
       });
     }
+  }
+
+  /** Settles once this process's creation of the turn, if any, has; a refused one fails the step. */
+  private async created(handleId: string): Promise<void> {
+    const refusal = await this.creations.get(handleId)?.refusal;
+    if (refusal != null) throw new Error(`Workflow agent reservation failed: ${refusal}`);
   }
 
   private async readTurn(handleId: string): Promise<WorkspaceTurnTaskHandleRecord | null> {

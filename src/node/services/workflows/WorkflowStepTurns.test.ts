@@ -13,7 +13,10 @@ import {
 } from "@/node/services/taskHandleStore";
 import type { TaskCreateResult } from "@/node/services/taskService";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
-import { ForegroundWaitBackgroundedError } from "@/node/services/taskWaiters";
+import {
+  AgentReportWaitTimeoutError,
+  ForegroundWaitBackgroundedError,
+} from "@/node/services/taskWaiters";
 import {
   createAIServiceMocks,
   createTestConfig,
@@ -86,10 +89,8 @@ function createFakeStepTurns(options: { stepsRunOnTurns?: boolean } = {}) {
   const turns: WorkflowStepTurnManager = {
     createWorkspaceTurnWhenSlotFree: async (args) => {
       created.push(args);
-      nextId += 1;
-      const handleId = args.handleId ?? `wst_new${nextId}`;
+      const handleId = args.handleId ?? "wst_unnamed";
       if (records.has(handleId)) return Err("Task.createWorkspaceTurn: taken");
-      await args.onHandleReserved?.(handleId);
       events.push(`turn:${handleId}`);
       const record = turnRecord(handleId, "running");
       records.set(handleId, record);
@@ -127,6 +128,7 @@ function createFakeStepTurns(options: { stepsRunOnTurns?: boolean } = {}) {
     stopTargetDescendants: async (workspaceId) => {
       stoppedTargets.push(workspaceId);
     },
+    newHandleId: () => `wst_new${++nextId}`,
   };
   return {
     host,
@@ -340,7 +342,7 @@ describe("workflow steps on workspace turns", () => {
       ],
       { onTaskCreated }
     );
-    expect(onTurn).toEqual([{ taskId: "wst_new1", status: "running" }]);
+    expect(onTurn).toEqual([{ taskId: "wst_new1", status: "queued" }]);
     expect(fake.events).toEqual(["reserved:wst_new1", "turn:wst_new1"]);
     expect(fake.created[0]).toMatchObject({
       ownerWorkspaceId: OWNER,
@@ -353,7 +355,6 @@ describe("workflow steps on workspace turns", () => {
       workspace: { mode: "new", disposable: true },
       workflowTask: { runId: RUN_ID, stepId: "check", workflowName: "demo", outputSchema },
     });
-    expect(fake.created[0]?.handleId).toBeUndefined();
     expect(taskService.createMany).not.toHaveBeenCalled();
 
     // Flag off: a new attempt is a sub-agent, a turn's replacement is a turn with its fixed ID, and
@@ -378,7 +379,7 @@ describe("workflow steps on workspace turns", () => {
     const replacementId = replacementHandleId("wst_prior");
     expect(mixed).toEqual([
       { taskId: "task_1", status: "running" },
-      { taskId: replacementId, status: "running" },
+      { taskId: replacementId, status: "queued" },
       { taskId: "task_2", status: "running" },
     ]);
     expect(reserved).toEqual(["0:task_1", "2:task_2", `1:${replacementId}`]);
@@ -508,6 +509,12 @@ describe("workflow steps on workspace turns", () => {
   });
 });
 
+/** Settles once step `taskId`'s turn runs: a wait bounded at 1 ms runs out only once it exists. */
+async function untilTurnRuns(adapter: WorkflowTaskServiceAdapter, taskId: string): Promise<void> {
+  const wait = adapter.waitForAgentTask(taskId, { id: "step", prompt: "Run" }, { timeoutMs: 1 });
+  await expect(wait).rejects.toBeInstanceOf(AgentReportWaitTimeoutError);
+}
+
 describe("workflow steps on a real turn manager", () => {
   let rootDir: string;
 
@@ -573,8 +580,10 @@ describe("workflow steps on a real turn manager", () => {
 
     const [firstCreated, secondCreated] = await Promise.all([replace(first), replace(second)]);
     const replacementId = replacementHandleId("wst_prior");
-    expect(firstCreated).toEqual([{ taskId: replacementId, status: "running" }]);
-    expect(secondCreated).toEqual([{ taskId: replacementId, status: "running" }]);
+    expect(firstCreated).toEqual([{ taskId: replacementId, status: "queued" }]);
+    expect(secondCreated).toEqual([{ taskId: replacementId, status: "queued" }]);
+    // Each runner's step awaits the one replacement turn.
+    await Promise.all([untilTurnRuns(first, replacementId), untilTurnRuns(second, replacementId)]);
     expect(create).toHaveBeenCalledTimes(1);
     expect(
       (await new TaskHandleStore(config).listWorkspaceTurns(parentId)).map((r) => r.handleId).sort()
@@ -584,29 +593,38 @@ describe("workflow steps on a real turn manager", () => {
   test("a step's refusal policy reaches its turn's target, as a sub-agent's row carries it", async () => {
     const { config, adapterFor } = await setUp();
 
-    await adapterFor().createAgentTasks([{ id: "verify", prompt: "Verify", onRefusal: "fail" }]);
+    const adapter = adapterFor();
+    const [created] = await adapter.createAgentTasks([
+      { id: "verify", prompt: "Verify", onRefusal: "fail" },
+    ]);
+    await untilTurnRuns(adapter, created.taskId);
     expect(findWorkspaceInConfig(config, "childworkspace")).toMatchObject({
       taskOnRefusal: "fail",
       workflowTask: { runId: RUN_ID, stepId: "verify" },
     });
   });
 
-  test("a tombstone refuses a late turn, and a published turn refuses the tombstone", async () => {
-    const { parentId, manager, adapterFor } = await setUp();
+  test("a tombstone refuses a late turn as its step's error, and a published turn refuses the tombstone", async () => {
+    const { adapterFor } = await setUp();
     const adapter = adapterFor();
+    const lateId = replacementHandleId("wst_prior");
 
-    expect(await adapter.tombstoneUnpublishedTask!("wst_late")).toEqual({ success: true });
-    expect(
-      await manager.createWorkspaceTurn({
-        ownerWorkspaceId: parentId,
-        prompt: "Late",
-        title: "Late",
-        handleId: "wst_late",
-        workspace: { mode: "new", disposable: true },
-      })
-    ).toEqual({ success: false, error: WORKSPACE_TURN_HANDLE_TOMBSTONED_ERROR });
+    expect(await adapter.tombstoneUnpublishedTask!(lateId)).toEqual({ success: true });
+    const [late] = await adapter.createAgentTasks([{ id: "step", prompt: "Redo" }], {
+      retires: [{ taskId: "wst_prior", attemptId: "wst_prior", nonce: lateId }],
+    });
+    expect(late.taskId).toBe(lateId);
+    await expect(adapter.waitForAgentTask(lateId, { id: "step", prompt: "Redo" })).rejects.toThrow(
+      WORKSPACE_TURN_HANDLE_TOMBSTONED_ERROR
+    );
+    // Its journaled ID names no turn, which a resumed runner tombstones and runs afresh.
+    expect(await adapter.readSettledAgentResult!(lateId)).toMatchObject({
+      kind: "indeterminate",
+      code: "no-record",
+    });
 
     const [published] = await adapter.createAgentTasks([{ id: "step", prompt: "Run" }]);
+    await untilTurnRuns(adapter, published.taskId);
     expect(await adapter.tombstoneUnpublishedTask!(published.taskId)).toEqual({
       success: false,
       error: "published",

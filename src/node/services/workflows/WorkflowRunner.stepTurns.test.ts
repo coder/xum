@@ -34,6 +34,7 @@ function createBackend() {
   const tasks = new Map<string, string>();
   const backgrounded = new Set<string>();
   const counts = { tasksCreated: 0, turnsCreated: 0 };
+  let handleIds = 0;
   const waitedOn: string[] = [];
   const reportOf = (taskId: string) => `report of ${tasks.get(taskId) ?? taskId}`;
   /** The second step's first wait backgrounds the run; every other wait completes. */
@@ -51,9 +52,8 @@ function createBackend() {
   > = {
     createWorkspaceTurnWhenSlotFree: async (args) => {
       counts.turnsCreated += 1;
-      const handleId = `wst_turn${counts.turnsCreated}`;
+      const handleId = args.handleId ?? "wst_unnamed";
       tasks.set(handleId, args.workflowTask?.stepId ?? "");
-      await args.onHandleReserved?.(handleId);
       turns.set(handleId, {
         kind: "workspace_turn",
         handleId,
@@ -93,6 +93,7 @@ function createBackend() {
     readTurnStructuredOutput: async () => undefined,
     targetWorkflowRunId: () => RUN_ID,
     stopTargetDescendants: () => Promise.resolve(),
+    newHandleId: () => `wst_turn${++handleIds}`,
   } satisfies WorkflowStepTurnHost;
 
   const taskService = {

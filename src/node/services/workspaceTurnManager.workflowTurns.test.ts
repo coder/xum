@@ -70,39 +70,17 @@ describe("workspace turns for workflow steps", () => {
     return { config, parentId, manager, events, startTurn };
   }
 
-  test("a turn takes a caller-chosen handle ID once, and names it before its target exists", async () => {
+  test("a turn takes a caller-chosen handle ID once", async () => {
     const { config, parentId, events, startTurn } = await setUp();
-    const onHandleReserved = (handleId: string) => {
-      events.push(`reserved:${handleId}`);
-    };
 
-    const first = await startTurn({ handleId: "wst_rstep", onHandleReserved });
+    const first = await startTurn({ handleId: "wst_rstep" });
     expect(first).toMatchObject({ success: true, data: { taskId: "wst_rstep" } });
     expect(await new TaskHandleStore(config).getWorkspaceTurn(parentId, "wst_rstep")).toMatchObject(
       { handleId: "wst_rstep", workspaceId: "childworkspace" }
     );
 
-    const second = await startTurn({ handleId: "wst_rstep", onHandleReserved });
+    const second = await startTurn({ handleId: "wst_rstep" });
     expect(second).toEqual({ success: false, error: WORKSPACE_TURN_HANDLE_EXISTS_ERROR });
-    expect(events).toEqual(["reserved:wst_rstep", "create"]);
-  });
-
-  test("a reservation callback that throws leaves nothing created, and the ID free", async () => {
-    const { config, parentId, events, startTurn } = await setUp();
-
-    const refused = await startTurn({
-      handleId: "wst_rstep",
-      onHandleReserved: () => {
-        throw new Error("journal write failed");
-      },
-    });
-
-    expect(refused.success).toBe(false);
-    expect(events).toEqual([]);
-    expect(await new TaskHandleStore(config).hasWorkspaceTurnFile(parentId, "wst_rstep")).toBe(
-      false
-    );
-    expect((await startTurn({ handleId: "wst_rstep" })).success).toBe(true);
     expect(events).toEqual(["create"]);
   });
 

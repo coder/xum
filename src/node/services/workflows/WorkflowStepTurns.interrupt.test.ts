@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/await-thenable */
 import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,6 +15,7 @@ import {
   stubStableIds,
   workspaceTurnSnapshot,
 } from "@/node/services/taskService.testHarness";
+import { AgentReportWaitTimeoutError } from "@/node/services/taskWaiters";
 import { WorkflowTaskServiceAdapter } from "./WorkflowTaskServiceAdapter";
 
 const RUN_ID = "wfr_interrupt";
@@ -50,9 +52,14 @@ describe("stopping a run whose step runs on a turn", () => {
       workflowRunId: RUN_ID,
       defaultAgentId: "exec",
     });
-    expect(await adapter.createAgentTasks([{ id: "step", prompt: "Run the step" }])).toEqual([
+    const step = { id: "step", prompt: "Run the step" };
+    expect(await adapter.createAgentTasks([step])).toEqual([
       { taskId: "wst_handle", status: expect.any(String) as unknown as "running" },
     ]);
+    // A wait bounded at 1 ms runs out only once the step's turn runs.
+    await expect(
+      adapter.waitForAgentTask("wst_handle", step, { timeoutMs: 1 })
+    ).rejects.toBeInstanceOf(AgentReportWaitTimeoutError);
     // The step's agent started a sub-agent in its target, which still runs.
     await config.editConfig((cfg) => {
       const project = cfg.projects.get(projectPath);
