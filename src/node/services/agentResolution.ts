@@ -20,6 +20,7 @@ import { Err, Ok } from "@/common/types/result";
 import type { ErrorEvent } from "@/common/types/stream";
 import { DEFAULT_TASK_SETTINGS } from "@/common/types/tasks";
 import type { ProjectsConfig, Workspace as WorkspaceConfigEntry } from "@/common/types/project";
+import type { AgentDefinitionFrontmatter } from "@/common/types/agentDefinition";
 import type { WorkspaceMetadata } from "@/common/types/workspace";
 import { isPlanLikeInResolvedChain } from "@/common/utils/agentTools";
 import { resolvePersistedAgentIdCandidates } from "@/common/utils/agentIds";
@@ -39,7 +40,10 @@ import {
   type AgentDefinitionRequestCache,
 } from "@/node/services/agentDefinitions/agentDefinitionsService";
 import { isAgentEffectivelyDisabled } from "@/node/services/agentDefinitions/agentEnablement";
-import { resolveAgentVisibility } from "@/node/services/agentDefinitions/agentVisibility";
+import {
+  isAgentRunnableAsChild,
+  resolveAgentVisibility,
+} from "@/node/services/agentDefinitions/agentVisibility";
 import { resolveAgentInheritanceChain } from "@/node/services/agentDefinitions/resolveAgentInheritanceChain";
 import { resolveAgentAiSettingsChain } from "@/node/services/agentDefinitions/resolveNodeAgentAiSettings";
 import { resolveToolPolicyForAgent } from "@/node/services/agentDefinitions/resolveToolPolicy";
@@ -271,6 +275,28 @@ function createCallerPolicyComposers(callerToolPolicy: ToolPolicy | undefined) {
   };
 }
 
+/**
+ * Why a strict top-level send may not stream an agent, or null. A workflow step's turn runs in a
+ * target that carries its step and has no parent: its launch took the agents a workflow-owned
+ * sub-agent may run (decideReservationAgent), hidden ones such as explore included, and so does
+ * its stream. Any other strict send keeps the workspace-task contract, which excludes internal
+ * (ui.hidden) agents.
+ */
+function strictAgentRefusal(
+  agentId: string,
+  frontmatter: AgentDefinitionFrontmatter,
+  metadata: WorkspaceMetadata
+): string | null {
+  if (metadata.workflowTask != null) {
+    return isAgentRunnableAsChild(frontmatter, { workflowOwned: true })
+      ? null
+      : `Agent '${agentId}' is not runnable as a workflow step.`;
+  }
+  return resolveAgentVisibility(frontmatter.ui).selectable
+    ? null
+    : `Agent '${agentId}' is not selectable for explicit agent requests.`;
+}
+
 export async function resolveAgentForStream(
   opts: ResolveAgentOptions
 ): Promise<Result<AgentResolutionResult, SendMessageError>> {
@@ -465,20 +491,21 @@ export async function resolveAgentForStream(
       );
 
       // Strict explicit-agent sends must also reject definitions that are no longer
-      // selectable: the workspace-task contract excludes internal (ui.hidden) agents,
-      // and an init hook or concurrent edit could hide the definition between
+      // eligible: an init hook or concurrent edit could change the definition between
       // launch-time validation and this stream. Sub-agent workspaces legitimately run
       // hidden agents (explore, compact), so only strict top-level sends are gated.
-      if (strictTopLevel && !resolveAgentVisibility(resolvedFrontmatter.ui).selectable) {
-        const errorMessage = `Agent '${agentDefinition.id}' is not selectable for explicit agent requests.`;
+      const strictRefusal = strictTopLevel
+        ? strictAgentRefusal(agentDefinition.id, resolvedFrontmatter, metadata)
+        : null;
+      if (strictRefusal != null) {
         emitError(
           createErrorEvent(workspaceId, {
             messageId: createAssistantMessageId(),
-            error: errorMessage,
+            error: strictRefusal,
             errorType: "agent_resolution",
           })
         );
-        return Err({ type: "unknown", raw: errorMessage });
+        return Err({ type: "unknown", raw: strictRefusal });
       }
 
       const effectivelyDisabled = isAgentEffectivelyDisabled({

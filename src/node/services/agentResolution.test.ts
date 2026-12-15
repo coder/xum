@@ -569,13 +569,17 @@ describe("resolveAgentForStream agent identity", () => {
 });
 
 describe("resolveAgentForStream strict resolution", () => {
-  function createTopLevelMetadata(projectPath: string): WorkspaceMetadata {
+  function createTopLevelMetadata(
+    projectPath: string,
+    workflowTask?: WorkspaceMetadata["workflowTask"]
+  ): WorkspaceMetadata {
     return {
       id: PARENT_WORKSPACE_ID,
       name: PARENT_WORKSPACE_ID,
       projectName: path.basename(projectPath),
       projectPath,
       runtimeConfig: DEFAULT_RUNTIME_CONFIG,
+      ...(workflowTask != null ? { workflowTask } : {}),
     };
   }
 
@@ -595,6 +599,8 @@ describe("resolveAgentForStream strict resolution", () => {
         };
     agentAiDefaults?: ProjectsConfig["agentAiDefaults"];
     onError?: (event: { errorType?: string }) => void;
+    /** The workflow step a step turn's target carries (it has no parent). */
+    workflowTask?: WorkspaceMetadata["workflowTask"];
   }) {
     const cfg: ProjectsConfig = {
       projects: new Map([
@@ -613,7 +619,7 @@ describe("resolveAgentForStream strict resolution", () => {
     return await resolveAgentForStream({
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: PARENT_WORKSPACE_ID,
-      metadata: createTopLevelMetadata(params.projectPath),
+      metadata: createTopLevelMetadata(params.projectPath, params.workflowTask),
       runtime: new LocalRuntime(params.projectPath),
       workspacePath: params.projectPath,
       requestedAgentId: params.agentId,
@@ -694,6 +700,62 @@ describe("resolveAgentForStream strict resolution", () => {
     });
     expect(lenient.success).toBe(true);
     if (lenient.success) expect(lenient.data.effectiveAgentId).toBe("custom");
+  });
+
+  // A workflow step's turn runs in a target that carries its step and has no parent. Its launch
+  // took the agents a workflow-owned sub-agent may run, hidden ones such as explore included, so
+  // its strict send streams them too; a disabled agent, one no workflow child may run, and a
+  // definition other than the one launch validation saw are still refused.
+  const STEP = { runId: "wfr_run", stepId: "step" };
+  test.each([
+    { label: "a step's target streams hidden explore", workflowTask: STEP, agentId: "explore" },
+    {
+      label: "a plain turn's target refuses hidden explore",
+      workflowTask: undefined,
+      agentId: "explore",
+      refused: true,
+    },
+    {
+      label: "a step's target refuses a disabled agent",
+      workflowTask: STEP,
+      agentId: "off",
+      refused: true,
+    },
+    {
+      label: "a step's target refuses an agent no workflow child may run",
+      workflowTask: STEP,
+      agentId: "chatonly",
+      refused: true,
+    },
+    {
+      label: "a step's target refuses another definition than its launch saw",
+      workflowTask: STEP,
+      agentId: "explore",
+      strictAgentResolution: { expectedScope: "project" as const },
+      refused: true,
+    },
+  ])("$label", async (params) => {
+    using tempDir = new DisposableTempDir("agent-resolution-strict-step");
+    const projectPath = path.join(tempDir.path, "project");
+    const agentsDir = path.join(projectPath, ".mux", "agents");
+    await fs.mkdir(agentsDir, { recursive: true });
+    const agent = (name: string, lines: string[]) =>
+      fs.writeFile(
+        path.join(agentsDir, `${name}.md`),
+        ["---", `name: ${name}`, "base: exec", ...lines, "---", "Body."].join("\n")
+      );
+    await agent("off", ["disabled: true"]);
+    await agent("chatonly", ["ui:", "  hidden: true", "subagent:", "  runnable: false"]);
+
+    const resolved = await resolveTopLevel({
+      projectPath,
+      agentId: params.agentId,
+      strictAgentResolution: params.strictAgentResolution ?? true,
+      workflowTask: params.workflowTask,
+    });
+    expect(resolved.success ? resolved.data.effectiveAgentId : "refused").toBe(
+      params.refused === true ? "refused" : params.agentId
+    );
   });
 
   test("hidden exec shadow fails loudly in strict mode instead of running the shadow", async () => {
