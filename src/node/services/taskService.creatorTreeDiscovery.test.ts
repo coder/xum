@@ -128,6 +128,54 @@ describe("TaskService discovery in the creator tree", () => {
     });
   });
 
+  // A best-of candidate's subtree, a workspace it created included, takes only guidance from above
+  // (refusePeerSendByIsolation), so discovery lists that workspace only to the workspaces above it.
+  test("a workspace that a best-of candidate created lists only to the workspaces above it", async () => {
+    const config = await createTestConfig(rootDir);
+    const projectPath = path.join(rootDir, "repo");
+    const local = { runtimeConfig: { type: "local" as const } };
+    const task = {
+      ...local,
+      parentWorkspaceId: "creator",
+      creatorWorkspaceId: "creator",
+      taskStatus: "running" as const,
+    };
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        projectWorkspace(projectPath, "creator", "creator", local),
+        projectWorkspace(projectPath, "candidate", "candidate", {
+          ...task,
+          bestOf: { groupId: "group", index: 0, total: 2 },
+        }),
+        projectWorkspace(projectPath, "candidate-made", "candidate-made", {
+          ...local,
+          creatorWorkspaceId: "candidate",
+        }),
+        projectWorkspace(projectPath, "peer", "peer", task),
+      ],
+      testTaskSettings()
+    );
+    const { workspaceService } = createWorkspaceServiceMocks();
+    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    const listed = (caller: string) =>
+      (taskService.listTaskTreeAgents(caller).createdWorkspaces ?? []).map(
+        ({ workspaceId, relationship }) => ({ workspaceId, relationship })
+      );
+
+    expect(listed("peer")).toEqual([]);
+    expect(await taskService.sendAgentTreeMessage("peer", "candidate-made", "hi")).toMatchObject({
+      success: false,
+    });
+    expect(listed("creator")).toEqual([
+      { workspaceId: "candidate-made", relationship: "descendant" },
+    ]);
+    expect(listed("candidate")).toEqual([
+      { workspaceId: "candidate-made", relationship: "descendant" },
+    ]);
+  });
+
   test("instance discovery takes the caller's line from the creator tree", async () => {
     const { taskService } = await setUp();
 
