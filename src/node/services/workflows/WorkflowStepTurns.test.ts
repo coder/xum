@@ -26,6 +26,7 @@ import {
   saveLocalParentWorkspace,
 } from "@/node/services/taskService.testHarness";
 import { findWorkspaceEntry } from "@/node/services/taskUtils";
+import { isActiveWorkspaceTurnTaskStatus } from "@/node/services/taskHandleStore";
 import { WORKSPACE_TURN_HANDLE_TOMBSTONED_ERROR } from "@/node/services/workspaceTurnManager";
 import { createWorkspaceTurnManagerHarness } from "@/node/services/workspaceTurnManager.testHarness";
 import { createRuntime } from "@/node/runtime/runtimeFactory";
@@ -534,12 +535,26 @@ describe("workflow steps on a real turn manager", () => {
     await fsPromises.rm(rootDir, { recursive: true, force: true });
   });
 
-  async function setUp(options: { sendMessage?: WorkspaceHost["sendMessage"] } = {}) {
+  async function setUp(
+    options: {
+      sendMessage?: WorkspaceHost["sendMessage"];
+      /**
+       * Agent definitions (frontmatter lines by ID) written once the target exists. A local target
+       * runs in its project's checkout, so these are what the target reads after its creation,
+       * where the owner's check read the definitions before it.
+       */
+      targetAgents?: Record<string, string[]>;
+    } = {}
+  ) {
     const config = await createTestConfig(rootDir);
     const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
     const createTarget = makeWorkspaceTurnCreateMock(config, projectPath);
     const create = mock(async (...args: Parameters<WorkspaceHost["create"]>) => {
-      return await createTarget(...args);
+      const created = await createTarget(...args);
+      for (const [agentId, lines] of Object.entries(options.targetAgents ?? {})) {
+        await writeAgent(projectPath, agentId, lines);
+      }
+      return created;
     });
     // Removing a workspace disposes its session, and disposal joins the session's send in flight
     // (#5029): a removal from inside that send's own callbacks never returns.
@@ -589,7 +604,62 @@ describe("workflow steps on a real turn manager", () => {
         defaultAgentId: "exec",
       });
     };
-    return { config, parentId, projectPath, manager, taskHost, create, adapterFor, taskServices };
+    return {
+      config,
+      parentId,
+      projectPath,
+      manager,
+      taskHost,
+      create,
+      remove,
+      adapterFor,
+      taskServices,
+    };
+  }
+
+  /** A project agent definition in a checkout, with the given frontmatter lines. */
+  async function writeAgent(checkout: string, agentId: string, lines: string[]) {
+    const agentsDir = path.join(checkout, ".mux", "agents");
+    await fsPromises.mkdir(agentsDir, { recursive: true });
+    await fsPromises.writeFile(
+      path.join(agentsDir, `${agentId}.md`),
+      ["---", `name: ${agentId}`, "description: d", "base: exec", ...lines, "---", "Body."].join(
+        "\n"
+      )
+    );
+  }
+
+  /** A one-step run of the owner, whose step runs agent `agentId`. */
+  async function createOneStepRun(sessionDir: string, ownerWorkspaceId: string, agentId: string) {
+    const store = new WorkflowRunStore({ sessionDir, staleLeaseMs: 100 });
+    await store.createRun({
+      id: RUN_ID,
+      workspaceId: ownerWorkspaceId,
+      workflow: { name: "one", description: "One step", scope: "built-in", executable: true },
+      source: `export default function workflow({ agent }) {
+  return { reportMarkdown: agent("Run", { id: "step", agentId: ${JSON.stringify(agentId)} }) };
+}
+`,
+      args: {},
+      agentOutputSchemaRequired: false,
+      now: "2026-12-15T00:00:00.000Z",
+    });
+    return store;
+  }
+
+  async function runToEnd(store: WorkflowRunStore, adapter: WorkflowTaskServiceAdapter) {
+    const runner = new WorkflowRunner({
+      runStore: store,
+      runtimeFactory: new QuickJSRuntimeFactory(),
+      taskAdapter: adapter,
+      runnerId: "runner-a",
+    });
+    const ended = await runner.run(RUN_ID).then(
+      () => "resolved",
+      (error: unknown) => getErrorMessage(error)
+    );
+    const steps = (await store.getRun(RUN_ID)).steps;
+    return { ended, steps: steps.map((step) => [step.stepId, step.status]) };
   }
 
   // A step's turn can end before its step's wait is attached, or while it waits: its send is
@@ -626,33 +696,49 @@ describe("workflow steps on a real turn manager", () => {
   ])("a run whose step's send $label fails the step", async ({ sendMessage }) => {
     const { parentId, adapterFor } = await setUp({ sendMessage });
     using tmp = new DisposableTempDir("workflow-step-turn-send-failure");
-    const store = new WorkflowRunStore({ sessionDir: tmp.path, staleLeaseMs: 100 });
-    await store.createRun({
-      id: RUN_ID,
-      workspaceId: parentId,
-      workflow: { name: "one", description: "One step", scope: "built-in", executable: true },
-      source: `export default function workflow({ agent }) {
-  return { reportMarkdown: agent("Explore", { id: "step", agentId: "explore" }) };
-}
-`,
-      args: {},
-      agentOutputSchemaRequired: false,
-      now: "2026-12-15T00:00:00.000Z",
-    });
-    const runner = new WorkflowRunner({
-      runStore: store,
-      runtimeFactory: new QuickJSRuntimeFactory(),
-      taskAdapter: adapterFor(),
-      runnerId: "runner-a",
-    });
+    const store = await createOneStepRun(tmp.path, parentId, "explore");
 
-    const ended = await runner.run(RUN_ID).then(
-      () => "resolved",
-      (error: unknown) => getErrorMessage(error)
-    );
+    const { ended, steps } = await runToEnd(store, adapterFor());
     expect(ended).toContain(SEND_ERROR);
-    const steps = (await store.getRun(RUN_ID)).steps;
-    expect(steps.map((step) => [step.stepId, step.status])).toEqual([["step", "failed"]]);
+    expect(steps).toEqual([["step", "failed"]]);
+  });
+
+  // The created target's checkout decides its agent after creation, and can read another
+  // definition than the owner's. One that refuses the step's agent (disabled, or barred from
+  // workflow children) fails the step and removes the target, never leaves the step waiting; a
+  // hidden agent is no refusal for a step, whose rule is the workflow-child one.
+  test("a step whose target's own definition disables its agent fails, and the target is removed", async () => {
+    const { parentId, projectPath, remove, adapterFor } = await setUp({
+      targetAgents: { stepper: ["disabled: true"] },
+    });
+    await writeAgent(projectPath, "stepper", []);
+    using tmp = new DisposableTempDir("workflow-step-turn-target-refusal");
+    const store = await createOneStepRun(tmp.path, parentId, "stepper");
+
+    const { ended, steps } = await runToEnd(store, adapterFor());
+    expect(ended).not.toBe("resolved");
+    expect(steps).toEqual([["step", "failed"]]);
+    expect(remove.mock.calls.map((call) => call[0])).toEqual(["childworkspace"]);
+  });
+
+  test("a step whose target's own definition hides its agent runs", async () => {
+    const { parentId, projectPath, manager, remove, adapterFor } = await setUp({
+      targetAgents: { stepper: ["ui:", "  hidden: true"] },
+    });
+    await writeAgent(projectPath, "stepper", []);
+    const adapter = adapterFor();
+    try {
+      const [step] = await adapter.createAgentTasks([
+        { id: "step", prompt: "Run", agentId: "stepper" },
+      ]);
+      const taskId = step?.taskId ?? "";
+      await untilTurnRuns(adapter, taskId);
+      const turn = await manager.getWorkspaceTurnSnapshot(parentId, taskId);
+      expect(isActiveWorkspaceTurnTaskStatus(turn?.status)).toBe(true);
+      expect(remove).not.toHaveBeenCalled();
+    } finally {
+      await adapter.interruptRun();
+    }
   });
 
   test("two runners that replace one turn make one replacement turn", async () => {
