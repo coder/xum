@@ -526,12 +526,11 @@ interface ListedCatalog {
  * strict providers. Provider-specific strictness stays in schemaSanitizer. No default when the
  * root holds allOf, anyOf or oneOf: additionalProperties sees only the root's own properties, so
  * false would forbid the keys a branch declares (zod's `.and()` and discriminated unions),
- * requires or pins with a const, and a call that needs one could not pass (#8525).
+ * requires or pins with a const, and a call that needs one could not pass (#8525). The schema is
+ * required: the MCP SDK's Tool schema requires inputSchema, and tools/list refuses a listing whose
+ * tool has none before this runs.
  */
-export function declaredToolInputSchema(
-  inputSchema: Record<string, unknown> | undefined
-): JSONSchema7 {
-  const schema = inputSchema ?? { type: "object" };
+export function declaredToolInputSchema(schema: Record<string, unknown>): JSONSchema7 {
   const declared: Record<string, unknown> = { ...schema, properties: schema.properties ?? {} };
   const composed = [schema.allOf, schema.anyOf, schema.oneOf].some(Array.isArray);
   if (schema.additionalProperties === undefined && !composed) {
