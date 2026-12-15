@@ -4,6 +4,7 @@
 // a bash-only call. The group is keyed by the creator, which owns the candidates' handle records;
 // sub-agent groups keep their parent key and are held on their own.
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
 
 import { createMuxMessage } from "@/common/types/message";
 import { Err, Ok } from "@/common/types/result";
@@ -529,6 +530,32 @@ describe("a best-of group over the parallel limit", () => {
       expect(s.wakes()).toHaveLength(background ? 1 : 0);
     }
   );
+});
+
+describe("a bash-only best-of with an interrupted candidate", () => {
+  // The call prints the group itself and has no task_await, so the kept report goes out whole,
+  // past one page, and the note names no tool the call cannot reach.
+  test("returns the other candidate's whole report and names no task_await", async () => {
+    const s = await setUp();
+    const call = s.runBridgedTask({ ...BEST_OF_3, n: 2 }, new AbortController());
+    const [archived, kept] = await createdCandidates(s, 2, call);
+    expect(await s.workspaceService.archive(archived.workspaceId)).toEqual(
+      Ok({ kind: "archived" })
+    );
+    const longReport = "x".repeat(TOOL_TEXT_PAGE_MAX_CHARS + 1_000);
+    await s.finish(kept, longReport);
+
+    const result = await call;
+    expect(result.tasks).toMatchObject([
+      { taskId: archived.handleId, status: "interrupted" },
+      { taskId: kept.handleId, status: "completed" },
+    ]);
+    const reports = result.reports as Array<Record<string, unknown>>;
+    expect(reports).toHaveLength(1);
+    expect(reports[0].reportMarkdown).toBe(longReport);
+    expect(reports[0].nextCharOffset).toBeUndefined();
+    expect(String(result.note)).not.toContain("task_await");
+  });
 });
 
 describe("a disposable best-of", () => {
