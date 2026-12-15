@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { OnChatEvent } from "@/common/orpc/types";
+import type { OnChatEvent, WorkspaceChatMessage } from "@/common/orpc/types";
 import { createReplayBufferedStreamMessageRelay } from "./replayBufferedStreamMessageRelay";
 
 describe("createReplayBufferedStreamMessageRelay", () => {
@@ -263,5 +263,58 @@ describe("createReplayBufferedStreamMessageRelay", () => {
         timestamp: 1_002,
       },
     ]);
+  });
+
+  test("does not deliver the buffered live deltas that the replayed stream took back", () => {
+    const pushed: OnChatEvent[] = [];
+    const relay = createReplayBufferedStreamMessageRelay((message) => {
+      pushed.push(message);
+    });
+    const live = (
+      type: "stream-delta" | "reasoning-delta",
+      messageId: string,
+      delta: string,
+      timestamp: number
+    ): WorkspaceChatMessage => ({
+      type,
+      workspaceId: "workspace",
+      messageId,
+      delta,
+      tokens: 1,
+      timestamp,
+    });
+    const rewind: WorkspaceChatMessage = {
+      type: "stream-rewind",
+      workspaceId: "workspace",
+      messageId: "refused",
+      fromTimestamp: 1_000,
+      timestamp: 1_100,
+    };
+
+    // A model refuses and the turn hops to a fallback while a reconnect is still loading history.
+    relay.handleSessionMessage(live("stream-delta", "refused", "before the window", 999));
+    relay.handleSessionMessage(live("reasoning-delta", "refused", "refused thought", 1_000));
+    relay.handleSessionMessage(live("stream-delta", "refused", "refused text", 1_099));
+    relay.handleSessionMessage(live("stream-delta", "other", "another message", 1_050));
+    relay.handleSessionMessage(rewind);
+    relay.handleSessionMessage(live("stream-delta", "refused", "fallback answer", 1_100));
+    // The replay then snapshots the stream as the hop left it: the refused parts are gone.
+    relay.handleSessionMessage({
+      type: "stream-start",
+      workspaceId: "workspace",
+      messageId: "refused",
+      model: "model",
+      historySequence: 1,
+      startTime: 900,
+      replay: true,
+    });
+    relay.handleSessionMessage({ ...rewind, replay: true });
+    relay.finishReplay();
+
+    expect(
+      pushed.flatMap((message) =>
+        message.type === "stream-delta" || message.type === "reasoning-delta" ? [message.delta] : []
+      )
+    ).toEqual(["before the window", "another message", "fallback answer"]);
   });
 });
