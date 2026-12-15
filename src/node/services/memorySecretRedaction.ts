@@ -1780,35 +1780,45 @@ function jsonLayers(text: string): number {
 }
 
 /**
+ * How many rounds after the first may take more by a decoded reading before redaction fails
+ * closed: as many as the oracle's texts need. Of 360,000 texts of its laws, 25 take more in the
+ * second round and none in the third, and no JSON-escaped chunk of this repository takes more after
+ * the first. Each round is a pass over the whole text.
+ */
+const REDACTION_ROUNDS_MAX = 1;
+
+/**
  * Replaces common credential shapes with `[redacted]`, in the text and in every text that its JSON
  * strings hold (see `decodedTexts`): the marker goes over each character that a reading takes.
  *
  * A marker that a decoded text's reading writes can join what a frame kept apart (a line, a quoted
  * argument), and the passes then read the output on past it. So once such a reading took something,
- * the output is read again until it stays as it is: what a second redaction would take, the first
- * already took (#8126). A text that no decoded reading adds to comes out of one round, as on main.
+ * the output is read again, round by round, until a round changes nothing or its decoded readings
+ * take nothing: by then the redaction took what they set off (#8126). A text that no decoded
+ * reading adds to comes out of one round, as on main.
  *
- * The rounds end on their own. Each edit writes the marker over a span, and no edit gives back a
- * character that a marker took, so a round that changes the text takes a character of the text
- * that no marker held, or writes the marker into a cookie value that was empty (no edit empties
- * one again), or joins markers into one. Each of these is finite in the text, so no bound on the
- * rounds is needed.
+ * A reading can take one more shell word each time it reads its output (a curl cookie whose value
+ * reads on to the next quote of its argument, then `':x` after `':x`), and each step costs a pass
+ * over the whole text. The note's own reading does that on main too, and main does not read its
+ * output again, so neither does this once the decoded readings take nothing more. A decoded
+ * reading that goes on taking more is cut short: past `REDACTION_ROUNDS_MAX` such rounds the text
+ * fails closed, and all of it is redacted.
  */
 export function redactSecretLike(text: string): string {
   const known: TakenByText = new Map();
   let round = redactOnce(text, known);
   if (!round.decodedTook) return round.text;
   const layers = jsonLayers(round.text);
-  for (
-    let again = redactOnce(round.text, known);
-    again.text !== round.text;
-    again = redactOnce(round.text, known)
-  ) {
+  for (let rounds = 1; ; rounds++) {
+    const again = redactOnce(round.text, known);
+    if (again.text === round.text) return round.text;
     // A memory file can hold JSON: a round that would make the text no longer parse is not taken.
-    if (jsonLayers(again.text) < layers) break;
+    if (jsonLayers(again.text) < layers) return round.text;
+    // The decoded readings took nothing more: what is left is the note's own reading of its output.
+    if (!again.decodedTook) return again.text;
+    if (rounds > REDACTION_ROUNDS_MAX) return REDACTED;
     round = again;
   }
-  return round.text;
 }
 
 // A value can go on after a marker. A pass that redacts part of a value leaves the marker inside it

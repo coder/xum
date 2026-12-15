@@ -2890,6 +2890,28 @@ describe("redactSecretLike", () => {
     ["a JSON string of backslashes", repeated("\\\\", 50_000, { head: '"', tail: '"' })],
     ["a JSON string of escaped quotes", repeated('\\"', 50_000, { head: '"' })],
     ["a JSON string of escaped backslashes and quotes", repeated('\\\\\\"', 30_000, { head: '"' })],
+    // The note's own reading takes one more `':x` each time it reads its output, and a decoded
+    // reading (the glued value) makes the output read again: a round per step would be quadratic.
+    [
+      "a single-quoted curl cookie that reads on one shell word per pass, escaped twice",
+      (fraction: number) =>
+        JSON.stringify(
+          JSON.stringify(
+            `password=_"${"B".repeat(24)}"\ncurl -H 'Cookie: sid=prefix':${"C".repeat(24)} {` +
+              " ':x".repeat(Math.round(10_000 * fraction))
+          )
+        ),
+    ],
+    // The same in double quotes, which only the decoded reading sees as quotes: it takes one more
+    // `"'":x` per pass, so the rounds go on until they fail closed.
+    [
+      "a double-quoted curl cookie that the decoded reading reads on one word per pass",
+      (fraction: number) =>
+        JSON.stringify(
+          `password=_"${"B".repeat(24)}"\ncurl -H "Cookie: sid=prefix":${"C".repeat(24)} {` +
+            ` "'":x`.repeat(Math.round(4_000 * fraction))
+        ),
+    ],
   ])(
     "scans %s in linear time",
     (_label, textAt) => {
