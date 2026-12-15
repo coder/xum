@@ -59,29 +59,51 @@ function checkoutLenderId(workspace: Workspace): string | undefined {
 }
 
 /**
- * The task(kind: "workspace") targets that live in this workspace's checkout (isolation "none"
- * without a parent), archived ones excluded: deleting the checkout would delete theirs. Sub-agents
- * and side chats are left out, since their parent's removal and archive cover them (the
- * descendant refusal and cascade, and the side-chat discard).
+ * The task(kind: "workspace") targets that work in this workspace's checkout (isolation "none"
+ * without a parent), archived ones excluded. A target borrows from every workspace on its creator
+ * chain up to the checkout's owner, never by path: workspaces on two SSH hosts can share a remote
+ * path. A shared creator on that chain lends too, since removing it would cut the target's link to
+ * the owner (deriveSharedTaskCheckouts could no longer follow the owner's renames). Sub-agents and
+ * side chats are left out, since their parent's removal and archive cover them (the descendant
+ * refusal and cascade, and the side-chat discard).
  */
 export function listCheckoutBorrowers(
   projects: Map<string, ProjectConfig>,
   workspaceId: string
 ): Workspace[] {
   const workspaces = [...projects.values()].flatMap((project) => project.workspaces);
-  const lender = workspaces.find((workspace) => workspace.id === workspaceId);
-  // A workspace that itself borrows its checkout never deletes it.
-  if (lender == null || lender.taskIsolation === "none") return [];
-  return workspaces.filter((workspace) => borrowsCheckoutOf(workspace, lender));
+  const workspacesById = new Map(
+    workspaces.flatMap((workspace) => (workspace.id ? [[workspace.id, workspace] as const] : []))
+  );
+  return workspaces.filter(
+    (workspace) =>
+      isLivingSharedTarget(workspace) &&
+      checkoutLenderIds(workspace, workspacesById).has(workspaceId)
+  );
 }
 
-function borrowsCheckoutOf(workspace: Workspace, lender: Workspace): boolean {
+function isLivingSharedTarget(workspace: Workspace): boolean {
   return (
-    workspace !== lender &&
     workspace.taskIsolation === "none" &&
     workspace.parentWorkspaceId == null &&
     workspace.sideChatParentWorkspaceId == null &&
-    workspace.path === lender.path &&
     !isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)
   );
+}
+
+/** Every workspace a shared workspace's checkout comes through, up to and including its owner. */
+function checkoutLenderIds(
+  workspace: Workspace,
+  workspacesById: Map<string, Workspace>
+): Set<string> {
+  const lenderIds = new Set<string>();
+  let current = workspace;
+  while (current.taskIsolation === "none") {
+    const lenderId = checkoutLenderId(current);
+    const lender = lenderId ? workspacesById.get(lenderId) : undefined;
+    if (lender?.id == null || lenderIds.has(lender.id)) break;
+    lenderIds.add(lender.id);
+    current = lender;
+  }
+  return lenderIds;
 }
