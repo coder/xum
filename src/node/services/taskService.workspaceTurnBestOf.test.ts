@@ -506,6 +506,146 @@ describe("archiving a candidate while its group is held", () => {
   });
 });
 
+const LONE = { kind: "workspace", prompt: "Find the bug", title: "Bug hunt" };
+
+/**
+ * Who waits for the archived turn: the creator's foreground call, its task_await on a background
+ * call, its bash-only call (held until the turn settles), or nobody, so the turn wakes it.
+ */
+type ArchiveWaiter = "foreground call" | "task_await" | "bash-only call" | "background wake";
+
+/**
+ * The archived turn's place: a lone target, a candidate whose sibling still runs (the archive does
+ * not settle the group), or the group's last running candidate (the archive settles the group).
+ */
+type ArchiveShape = "lone target" | "candidate beside a running sibling" | "last running candidate";
+
+const ARCHIVE_WAITERS: ArchiveWaiter[] = [
+  "foreground call",
+  "task_await",
+  "bash-only call",
+  "background wake",
+];
+const ARCHIVE_SHAPES: ArchiveShape[] = [
+  "lone target",
+  "candidate beside a running sibling",
+  "last running candidate",
+];
+const ARCHIVE_CASES = ARCHIVE_SHAPES.flatMap((shape) =>
+  ARCHIVE_WAITERS.flatMap((waiter) =>
+    ([true, false] as const).map((streaming) => ({ shape, waiter, streaming }))
+  )
+);
+
+describe("archiving a running created workspace", () => {
+  // TaskService's archive stop (stopAgentTaskForArchiveWhileTaskTreeLocked) is the one place an
+  // archive ends a turn that has no stream to abort. Each waiter hears the archived turn settle
+  // once, as interrupted: its call or task_await returns, or the creator wakes, never both. A
+  // candidate's waiter hears it with its group, once the group settled.
+  test.each(ARCHIVE_CASES)(
+    "releases the $waiter of a $shape once (streaming: $streaming)",
+    async ({ shape, waiter, streaming }) => {
+      const s = await setUp();
+      const args = shape === "lone target" ? LONE : { ...BEST_OF_3, n: 2 };
+      const count = shape === "lone target" ? 1 : 2;
+      let call: Promise<unknown> | undefined;
+      let records: WorkspaceTurnTaskHandleRecord[];
+      if (waiter === "foreground call" || waiter === "bash-only call") {
+        call =
+          waiter === "foreground call"
+            ? s.runTask(args)
+            : s.runBridgedTask(args, new AbortController());
+        records = await createdCandidates(s, count, call);
+      } else {
+        await s.runTask({ ...args, run_in_background: true });
+        records = await s.candidates();
+      }
+      const [archived, sibling] = records;
+      if (streaming) s.startStream(archived.workspaceId);
+      if (shape === "last running candidate") await s.finish(sibling, "the kept answer");
+      if (waiter === "task_await") call = s.taskAwait([archived.handleId], 60);
+      if (call != null) expect(await isPending(call)).toBe(true);
+
+      expect(await s.workspaceService.archive(archived.workspaceId)).toEqual(
+        Ok({ kind: "archived" })
+      );
+      await flushTerminalAttentionDrains(s.taskService);
+      expect((await s.manager.getWorkspaceTurnRecord(s.creator, archived.handleId))?.status).toBe(
+        "interrupted"
+      );
+      if (shape === "candidate beside a running sibling") {
+        // The group still holds the archived candidate's result.
+        if (call != null) expect(await isPending(call)).toBe(true);
+        expect(s.wakes()).toEqual([]);
+        await s.finish(sibling, "the kept answer");
+      }
+
+      if (call != null) {
+        expect(await isPending(call)).toBe(false);
+        const settled = await call.then(
+          (value) => ({ value }),
+          (error: unknown) => ({ error })
+        );
+        if (waiter === "task_await") {
+          expect(
+            (settled as { value: Results["results"] }).value.map((result) => [
+              result.taskId,
+              result.status,
+            ])
+          ).toEqual(
+            shape === "lone target"
+              ? [[archived.handleId, "interrupted"]]
+              : [
+                  [archived.handleId, "interrupted"],
+                  [sibling.handleId, "completed"],
+                ]
+          );
+        } else if (shape === "lone target") {
+          // A lone call has no result to return for an interrupted turn: it fails with the reason.
+          expect(settled).toEqual({ error: expect.any(Error) });
+          expect(String((settled as { error: unknown }).error)).toContain("interrupted");
+        } else {
+          expect(settled).toMatchObject({
+            value: {
+              tasks: [
+                { taskId: archived.handleId, status: "interrupted" },
+                { taskId: sibling.handleId, status: "completed" },
+              ],
+              reports: [{ taskId: sibling.handleId, reportMarkdown: "the kept answer" }],
+            },
+          });
+        }
+      }
+
+      s.taskService.scheduleTerminalAttentionDrain(s.creator);
+      await flushTerminalAttentionDrains(s.taskService);
+      if (waiter !== "background wake") {
+        expect(s.wakes()).toEqual([]);
+        return;
+      }
+      // Nobody waited, so the creator wakes once, as for any settlement of a background call: an
+      // archive by the user or another agent is no stop the creator asked for. A group wakes once
+      // it settled, and its wake names every candidate.
+      const group = shape === "lone target" ? [archived] : [archived, sibling];
+      expect(s.wakes()).toHaveLength(1);
+      for (const record of group) expect(s.wakes()[0]).toContain(record.handleId);
+      expect(
+        (await s.taskAwait([archived.handleId], 0)).map((result) => [result.taskId, result.status])
+      ).toEqual(
+        shape === "lone target"
+          ? [[archived.handleId, "interrupted"]]
+          : [
+              [archived.handleId, "interrupted"],
+              [sibling.handleId, "completed"],
+            ]
+      );
+      s.taskService.scheduleTerminalAttentionDrain(s.creator);
+      await flushTerminalAttentionDrains(s.taskService);
+      expect(s.wakes()).toHaveLength(1);
+    }
+  );
+});
+
 const SUB_A = "sub-agent-a";
 const SUB_B = "sub-agent-b";
 const subAgentGroup = (index: number) => ({
