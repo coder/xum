@@ -2476,10 +2476,10 @@ function appendStates(
 
 /**
  * The numbers a refusal's text names, each as a whole token: "next sequence is 1e+300" names
- * 1e+300 and no 1, 3 or 0 (DECISION_WHOLE_NUMBER). No letter, digit or `_` touches a token, nor a
- * `.`, `+` or `-` before it, nor a `.` and a digit after it, so `ws3`, `0x1F` and the harness's
- * temporary root `xum-test-history-a2b3` name none of their digits, while a sentence's period
- * ends a token: "sequence 3." names 3.
+ * 1e+300 and no 1, 3 or 0 (DECISION_WHOLE_NUMBER). A token has no letter, digit or `_` on either
+ * side, no `.`, `+` or `-` before it and no `.` and digit after it, so `ws3`, `0x1F` and the
+ * harness's temporary root `xum-test-history-a2b3` name none of their digits, while a sentence's
+ * period ends a token: "sequence 3." names 3.
  */
 const numbersIn = (text: string): string[] =>
   text.match(
@@ -3389,7 +3389,7 @@ oracleProperty({
     },
     // A refusal whose text holds an owed sequence only inside a wrong number: a digit of 1e+300,
     // as the pre-#8690 counter's "next sequence is 1e+300" did, the prefix of a longer next
-    // sequence, or a digit a letter follows, as in a hex literal (DECISION_WHOLE_NUMBER).
+    // sequence, or a digit with a letter after it, as in a hex literal (DECISION_WHOLE_NUMBER).
     ...[
       { owed: 1, wrong: "1e+300", rows: "a row at 0", err: "0; next sequence is 1e+300" },
       { owed: 0, wrong: "1e+300", rows: "a row at 0", err: "1e+300; next sequence is 1" },
