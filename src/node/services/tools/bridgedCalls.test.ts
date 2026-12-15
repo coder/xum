@@ -327,7 +327,7 @@ describe("bridged task with kind workspace", () => {
   it("returns the turn's result and records its wake as delivered", async () => {
     const turnManager = turnRecordDouble();
     const workspaceTurnManager = {
-      createWorkspaceTurn: () =>
+      createWorkspaceTurnWhenSlotFree: () =>
         Promise.resolve(Ok({ taskId: "wst_ws", workspaceId: "ws-2", status: "running" })),
       waitForWorkspaceTurn: () => {
         turnManager.settle("completed");
