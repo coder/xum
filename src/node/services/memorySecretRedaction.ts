@@ -305,7 +305,7 @@ const QUOTE_GLUE = String.raw`(?:[^${UNQUOTED_VALUE_END}]*[^${UNQUOTED_VALUE_END
 const MARKUP_END = String.raw`(?:[\s,;&}\])]|\\[nrt]|$)`;
 const NOT_ONLY_MARKUP = String.raw`(?![*_~\x60>|.-]+${MARKUP_END})`;
 // An unquoted value is a shell word: quoted runs glued to it on its line are part of it
-// (`ab"<value>"`, `_'<value>'`), and so are escaped ones in JSON-escaped text (`_\\"<value>\\"`,
+// (`ab"<value>"`, `_'<value>'`), and so are escaped ones in JSON-escaped text (`_\"<value>\"`,
 // what JSON.stringify writes of `_"<value>"`), which end at an escaped line break as a raw run ends
 // at a raw one. Each piece starts with a quote or a run of backslashes, and a run inside an escaped
 // one is taken whole, so the scan stays linear.
@@ -454,11 +454,17 @@ const MAIN_READS = [MAIN_KEY_VALUE_PATTERN, MAIN_BEARER_PATTERN];
 // Linear: the body and the array never fail and never backtrack, as `QUOTED_VALUE` is (a run of
 // body characters is one step, and the backslash run that ends the body is tried once at each of
 // its lengths); the name, the key's quote and the gaps are bounded, and the value is read once,
-// since the match ends it. A line ends at U+2028 and U+2029 too (see LINE_BREAK).
+// since the match ends it. A line ends at U+2028 and U+2029 too (see LINE_BREAK). An escaped item
+// (`[\"a\"]` in JSON-escaped text) ends at an escaped line break as a raw item ends at a raw one.
+// Read on, an item that its line left open closed at the next line's first escaped quote, which
+// opens an item there: the list read that item as text, and a `]` in it ended the list before the
+// line's value (`\"Cookie: [\"` over `Set-Cookie: [\"a=]b\", \"sid=<value>\"]`). Its body
+// takes a character or a whole backslash run, as ESCAPED_GLUED_RUN's does, so it stays linear.
+const ESCAPED_LIST_ITEM = String.raw`\\{1,${ESCAPE_RUN_MAX}}"(?:[^"\\${LINE_BREAK_CHARS}]|\\{1,${ESCAPE_RUN_MAX}}(?![\\"nr]))*(?:\\{1,${ESCAPE_RUN_MAX}}")?`;
 const COOKIE_HEADER_PATTERN = new RegExp(
   String.raw`(?:(?<![\w-])|(?<=\\[nr]))` +
     String.raw`((?:Set-)?Cookie(?:\\{0,${ESCAPE_RUN_MAX}}["'])?[ \t]{0,${GAP_MAX}}:[ \t]{0,${GAP_MAX}})` +
-    String.raw`(?:\[(?:(?<=[[,\s])\\{0,${ESCAPE_RUN_MAX}}(?:"[^"${LINE_BREAK_CHARS}]*"?|'[^'${LINE_BREAK_CHARS}]*'?)|[^\]])*\]?|((?:\\{0,${ESCAPE_RUN_MAX}}["'])?)(?:[^${LINE_BREAK_CHARS}"'\\]+|\\+(?![\\nr"']))*)`,
+    String.raw`(?:\[(?:(?<=[[,\s])(?:${ESCAPED_LIST_ITEM}|\\{0,${ESCAPE_RUN_MAX}}(?:"[^"${LINE_BREAK_CHARS}]*"?|'[^'${LINE_BREAK_CHARS}]*'?))|[^\]])*\]?|((?:\\{0,${ESCAPE_RUN_MAX}}["'])?)(?:[^${LINE_BREAK_CHARS}"'\\]+|\\+(?![\\nr"']))*)`,
   "gi"
 );
 
