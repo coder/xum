@@ -585,6 +585,25 @@ function hasDeferredStreamEnds(record: WorkspaceTurnTaskHandleRecord): boolean {
 }
 
 /**
+ * The branch a new workspace turn starts from. An omitted trunkBranch is the owner's branch: for
+ * a worktree owner, the branch its checkout is on, which an auto-named owner's workspace name
+ * does not name; for an isolation "none" owner, the branch of the checkout it shares, which its
+ * synthetic name does not name either.
+ */
+async function resolveWorkspaceTurnTrunkBranch(
+  requested: string | null | undefined,
+  owner: { workspace: WorkspaceConfigEntry } | null,
+  ownerMeta: { name: string; runtimeConfig: RuntimeConfig },
+  checkout: () => { runtime: Runtime; workspacePath: string }
+): Promise<string> {
+  return (
+    coerceNonEmptyString(requested) ??
+    (await readTaskParentBranch(owner, ownerMeta, checkout)) ??
+    ownerMeta.name
+  );
+}
+
+/**
  * Whether a turn may start now, wait for a slot, or is refused, under maxParallelAgentTasks.
  * Only a caller that queues ever waits (WorkspaceTurnCreateArgs.overParallelLimit).
  */
@@ -2063,14 +2082,12 @@ export class WorkspaceTurnManager {
           },
           isWorkspaceProjectTrustedIn(cfg.projects, parentMeta)
         );
-      // An omitted trunkBranch is the owner's branch: for a worktree owner, the branch its
-      // checkout is on, which an auto-named owner's workspace name does not name; for an
-      // isolation "none" owner, the branch of the checkout it shares, which its synthetic
-      // name does not name either.
-      const trunkBranch =
-        coerceNonEmptyString(args.workspace?.trunkBranch) ??
-        (await readTaskParentBranch(parentEntry, parentMeta, buildOwnerContext)) ??
-        parentMeta.name;
+      const trunkBranch = await resolveWorkspaceTurnTrunkBranch(
+        args.workspace?.trunkBranch,
+        parentEntry,
+        parentMeta,
+        buildOwnerContext
+      );
       // Owner-side vouching for the created checkout's agent definitions requires proof
       // that the target's base IS the branch actually checked out in the owner. The
       // workspace name cannot prove it: branch→name sanitization is not injective
