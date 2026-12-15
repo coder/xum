@@ -177,6 +177,30 @@ describe("computeSidebarTaskGroups", () => {
     expect(result.groupsByStorageKey.size).toBe(1);
   });
 
+  test("counts no completions for created best-of candidates, whose turns the row cannot show", () => {
+    // A created candidate's turn status lives in its creator's handle records, not on its row,
+    // so the group cannot tell a finished candidate from a failed one: it claims no count.
+    const candidates = [0, 1, 2].map((index) => ({
+      ...createWorkspace(`candidate-${index}`, {
+        bestOf: { groupId: "created", index, total: 3 },
+      }),
+      creatorWorkspaceId: "parent",
+    }));
+    const subAgents = [0, 1].map((index) =>
+      createWorkspace(`child-${index}`, {
+        parentWorkspaceId: "parent",
+        taskStatus: "reported",
+        bestOf: { groupId: "spawned", index, total: 2 },
+      })
+    );
+    const rows = [parent, ...candidates, ...subAgents];
+
+    const result = computeSidebarTaskGroups({ rows, allRows: rows });
+
+    expect(result.groupsByStorageKey.get("task:parent:created")?.completedCount).toBeNull();
+    expect(result.groupsByStorageKey.get("task:parent:spawned")?.completedCount).toBe(2);
+  });
+
   test("keys a sub-agent best-of group on its parent whether or not it names a creator", () => {
     const legacy = createWorkspace("legacy", {
       parentWorkspaceId: "parent",
