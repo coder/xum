@@ -151,7 +151,10 @@ interface Plan {
   refused: number;
 }
 
-function linksOf(row: RowHistory, rowCount: number): Pick<PlanRow, "creatorWorkspaceId" | "parentWorkspaceId"> {
+function linksOf(
+  row: RowHistory,
+  rowCount: number
+): Pick<PlanRow, "creatorWorkspaceId" | "parentWorkspaceId"> {
   const link = (index: number) => (index < rowCount ? idOf(index) : goneIdOf(index));
   switch (row.kind) {
     case "user":
@@ -206,7 +209,9 @@ function resolve(history: History): Plan {
 // Model
 
 /** The creator a row names (TREE_RULES): its creator when a non-empty string, else its parent. */
-function claimOf(row: Pick<PlanRow, "creatorWorkspaceId" | "parentWorkspaceId">): string | undefined {
+function claimOf(
+  row: Pick<PlanRow, "creatorWorkspaceId" | "parentWorkspaceId">
+): string | undefined {
   const creator = row.creatorWorkspaceId;
   return typeof creator === "string" && creator.length > 0 ? creator : row.parentWorkspaceId;
 }
@@ -531,12 +536,42 @@ function checkReaders(plan: Plan, observations: readonly Observation[], expected
   );
   const orderBreak = cascadeOrderBreak(plan, cascade);
   return (
-    differs("sidebar", ONE_TREE, observed(observations, "sidebar"), expected.sidebar, "the sidebar nests a row under another creator, or shows or hides another row") ??
-    differs("depth", ONE_TREE, observed(observations, "depth"), expected.depth, "a task depth is not the row's creator hops") ??
-    differs("archive cascade", ONE_TREE, sortedCascade, expected.cascade, "an archive cascades over other rows than the creator descendants") ??
+    differs(
+      "sidebar",
+      ONE_TREE,
+      observed(observations, "sidebar"),
+      expected.sidebar,
+      "the sidebar nests a row under another creator, or shows or hides another row"
+    ) ??
+    differs(
+      "depth",
+      ONE_TREE,
+      observed(observations, "depth"),
+      expected.depth,
+      "a task depth is not the row's creator hops"
+    ) ??
+    differs(
+      "archive cascade",
+      ONE_TREE,
+      sortedCascade,
+      expected.cascade,
+      "an archive cascades over other rows than the creator descendants"
+    ) ??
     (orderBreak != null ? violation("archive cascade", orderBreak, ONE_TREE) : undefined) ??
-    differs("rollup creator", ONE_TREE, observed(observations, "rollup creator"), expected.rollupCreator, "a removal rolls up into another row than the tree creator") ??
-    differs("usage", ONE_TREE, observed(observations, "usage"), expected.usage, "a projection counts other ledgers than the subtrees of the direct children") ??
+    differs(
+      "rollup creator",
+      ONE_TREE,
+      observed(observations, "rollup creator"),
+      expected.rollupCreator,
+      "a removal rolls up into another row than the tree creator"
+    ) ??
+    differs(
+      "usage",
+      ONE_TREE,
+      observed(observations, "usage"),
+      expected.usage,
+      "a projection counts other ledgers than the subtrees of the direct children"
+    ) ??
     pass
   );
 }
@@ -544,8 +579,20 @@ function checkReaders(plan: Plan, observations: readonly Observation[], expected
 function checkRemovals(observations: readonly Observation[], expected: RemovalStep[]) {
   for (const [step, owed] of expected.entries()) {
     const verdict =
-      differs(`removal ${step}: rolled up`, REACHES, observed(observations, `removal ${step}: rolled up`), owed.rolledUp, `removing ${owed.removed}: after its rollup, a ledger or projection counts its usage other than once, through its creator`) ??
-      differs(`removal ${step}: removed from config`, REACHES, observed(observations, `removal ${step}: removed from config`), owed.removedFromConfig, `removing ${owed.removed}: afterwards, a ledger or projection does not hold each usage once, at its nearest living creator`);
+      differs(
+        `removal ${step}: rolled up`,
+        REACHES,
+        observed(observations, `removal ${step}: rolled up`),
+        owed.rolledUp,
+        `removing ${owed.removed}: after its rollup, a ledger or projection counts its usage other than once, through its creator`
+      ) ??
+      differs(
+        `removal ${step}: removed from config`,
+        REACHES,
+        observed(observations, `removal ${step}: removed from config`),
+        owed.removedFromConfig,
+        `removing ${owed.removed}: afterwards, a ledger or projection does not hold each usage once, at its nearest living creator`
+      );
     if (verdict) return verdict;
   }
   return pass;
@@ -753,14 +800,12 @@ const READER_CONSTRUCTED = [
   {
     name: "a malformed creator beside its parent",
     enters: [STATES.malformed],
-    build: (base: History): History =>
-      withRows(base, [row("user"), row("malformed", GONE, 0)]),
+    build: (base: History): History => withRows(base, [row("user"), row("malformed", GONE, 0)]),
   },
   {
     name: "a workspace under a hidden sub-agent",
     enters: [STATES.gone, STATES.hidden, STATES.underHidden],
-    build: (base: History): History =>
-      withRows(base, [row("sub-agent", GONE), row("created", 0)]),
+    build: (base: History): History => withRows(base, [row("sub-agent", GONE), row("created", 0)]),
   },
   {
     name: "a cycle that a hidden sub-agent breaks in two",
@@ -792,8 +837,7 @@ const REMOVAL_CONSTRUCTED = [
   {
     name: "a top-level creator removed",
     enters: [REMOVAL_STATES.movedToTop],
-    build: (base: History): History =>
-      withRemovals(base, [row("user"), row("created", 0)], [0, 1]),
+    build: (base: History): History => withRemovals(base, [row("user"), row("created", 0)], [0, 1]),
   },
   {
     name: "a removal the sub-agent rule refuses",
