@@ -8294,6 +8294,8 @@ describe("AIService durable watchers for delegated work", () => {
       initStateManager,
       metadata,
     });
+    // The spy outlives this call within a test, so read the one call this stream adds.
+    const before = getToolsForModelSpy.mock.calls.length;
     const result = await service.streamMessage({
       messages: [createMuxMessage("latest-user", "user", "Watch CI")],
       workspaceId,
@@ -8302,7 +8304,11 @@ describe("AIService durable watchers for delegated work", () => {
       ...(muxMetadata != null ? { muxMetadata } : {}),
     });
     expect(result.success).toBe(true);
-    const toolConfig = getToolsForModelSpy.mock.calls[0]?.[1];
+    nodeAssert(
+      getToolsForModelSpy.mock.calls.length === before + 1,
+      "the stream built its tools once"
+    );
+    const toolConfig = getToolsForModelSpy.mock.calls[before]?.[1];
     nodeAssert(toolConfig != null, "the stream built its tools");
 
     // The stream's own configuration; only the process and watcher stores are the test's.
