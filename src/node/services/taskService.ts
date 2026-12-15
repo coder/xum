@@ -62,6 +62,7 @@ export { ForegroundWaitBackgroundedError } from "@/node/services/taskWaiters";
 import {
   ACTIVE_AGENT_TASK_STATUSES,
   buildAgentTaskIndex,
+  buildMessagingIsolation,
   countActiveAgentTasks,
   hasActiveDescendantAgentTasksUsingIndex,
   isActiveAgentTaskEntry,
@@ -71,6 +72,7 @@ import {
   resolveWorkspaceAISettings,
   type AgentTaskIndex,
   type AgentTaskWorkspaceEntry,
+  type MessagingIsolation,
 } from "@/node/services/agentTaskIndex";
 import type { SubagentAttemptSettlementSource } from "@/node/services/subagentAttemptSettlements";
 import { isTaskAttemptId, newTaskAttemptId } from "@/node/utils/taskAttemptId";
@@ -2754,6 +2756,7 @@ interface PeerSendRequest {
 /** A peer send's facts, read once under the target's admission lock (see sendTreeMessage). */
 interface PeerSendRoute extends PeerSendRequest {
   readonly index: AgentTaskIndex;
+  readonly isolation: ReadonlyMap<string, MessagingIsolation>;
   readonly targetEntry: NonNullable<ReturnType<typeof findWorkspaceEntry>>;
   readonly senderEntry: NonNullable<ReturnType<typeof findWorkspaceEntry>>;
   readonly unrelatedConsent: string | undefined;
@@ -13425,6 +13428,7 @@ export class TaskService implements AgentTaskIntegration {
     return Ok({
       ...request,
       index,
+      isolation: this.buildMessagingIsolation(cfg),
       targetEntry,
       senderEntry,
       unrelatedConsent,
@@ -13463,13 +13467,14 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   private refusePeerSendByIsolation(route: PeerSendRoute): SendAgentTreeMessageError | null {
-    const { senderWorkspaceId, targetId, index } = route;
+    const { senderWorkspaceId, targetId, relation, isolation } = route;
+    // A creator guides the workspaces below it, as the lifecycle path lets it guide a sub-agent:
+    // the target is then inside the sender's isolation, or the sender is above it.
+    if (relation === "target_descendant") return null;
+    const isolations = [isolation.get(senderWorkspaceId), isolation.get(targetId)];
     // Workflow-owned endpoints exchange I/O through WorkflowRunner's journal; peer messages
     // would break durable replay.
-    if (
-      this.isWorkflowOwnedTaskUsingIndex(index, senderWorkspaceId) ||
-      this.isWorkflowOwnedTaskUsingIndex(index, targetId)
-    ) {
+    if (isolations.includes("workflow")) {
       return {
         code: "refused" as const,
         reason: "Workflow-owned tasks cannot send or receive peer messages.",
@@ -13478,11 +13483,8 @@ export class TaskService implements AgentTaskIntegration {
 
     // Best-of candidates (and their subtrees) must stay independent: sibling↔candidate would
     // break candidate independence and candidate→ancestor would lobby the selecting parent
-    // mid-run. Only the existing ancestor→candidate guidance path is allowed.
-    if (
-      this.isBestOfChainUsingIndex(index, senderWorkspaceId) ||
-      this.isBestOfChainUsingIndex(index, targetId)
-    ) {
+    // mid-run. Only guidance from above is allowed.
+    if (isolations.includes("best-of")) {
       return {
         code: "refused" as const,
         reason: "Best-of candidates cannot send or receive peer messages.",
@@ -19411,11 +19413,6 @@ export class TaskService implements AgentTaskIntegration {
       : "target_unrelated";
   }
 
-  /** True when the workspace or any agent-task ancestor carries best-of candidate metadata. */
-  private isBestOfChainUsingIndex(index: AgentTaskIndex, workspaceId: string): boolean {
-    return this.findNearestBestOfGroupUsingIndex(index, workspaceId) != null;
-  }
-
   /** Nearest best-of candidate metadata on the workspace or any agent-task ancestor. */
   private findNearestBestOfGroupUsingIndex(
     index: AgentTaskIndex,
@@ -19454,18 +19451,15 @@ export class TaskService implements AgentTaskIntegration {
     if (caller == null || !this.isUnrelatedMessagingEndpoint(caller.workspace)) {
       return { rows: [], totalMatching: 0, callerPeerMessagingRestricted: true };
     }
-    const index = this.buildAgentTaskIndex(cfg);
-    if (
-      this.isWorkflowOwnedTaskUsingIndex(index, callerWorkspaceId) ||
-      this.isBestOfChainUsingIndex(index, callerWorkspaceId)
-    ) {
+    const isolation = this.buildMessagingIsolation(cfg);
+    if (isolation.has(callerWorkspaceId)) {
       return { rows: [], totalMatching: 0, callerPeerMessagingRestricted: true };
     }
     const callerRoot = this.resolveRootWorkspaceIdUsingParentById(
-      index.parentById,
+      this.buildAgentTaskIndex(cfg).parentById,
       callerWorkspaceId
     );
-    const candidates = this.collectInstanceDiscoveryCandidates(cfg, index, page.query, {
+    const candidates = this.collectInstanceDiscoveryCandidates(cfg, isolation, page.query, {
       workspaceId: callerWorkspaceId,
       root: callerRoot,
     });
@@ -19496,26 +19490,25 @@ export class TaskService implements AgentTaskIntegration {
     return id;
   }
 
-  /**
-   * The last five visibility terms, in memory only. Not isPeerMessagingRestricted: it runs the two
-   * index predicates in the reverse order, and their ancestry walks throw on a parent cycle.
-   */
-  private isInstanceRootBusyOrRestricted(index: AgentTaskIndex, id: string): boolean {
+  /** The last five visibility terms, in memory only. */
+  private isInstanceRootBusyOrRestricted(
+    isolation: ReadonlyMap<string, MessagingIsolation>,
+    id: string
+  ): boolean {
     return (
       this.interruptedParentWorkspaceIds.has(id) ||
       this.isWorkspaceStopInProgress(id) ||
       this.getWorkspaceTurnManager().getLiveWorkspaceTurnRegistration(id) != null ||
-      // Match peer-path predicates, not a new raw-tag rule. The current index contains
-      // only task children, so ordinary roots cannot match these task restrictions.
-      this.isWorkflowOwnedTaskUsingIndex(index, id) ||
-      this.isBestOfChainUsingIndex(index, id)
+      // The peer path's isolation, not a new raw-tag rule: a workspace that task(kind:
+      // "workspace") created below an isolated task has no parent, so it reaches this list.
+      isolation.has(id)
     );
   }
 
   /** Visible roots that match the query, in config order. Probes no activity. */
   private collectInstanceDiscoveryCandidates(
     cfg: ProjectsConfig,
-    index: AgentTaskIndex,
+    isolation: ReadonlyMap<string, MessagingIsolation>,
     query: string,
     caller: InstanceDiscoveryCaller
   ): InstanceDiscoveryCandidate[] {
@@ -19524,7 +19517,7 @@ export class TaskService implements AgentTaskIntegration {
       for (const workspace of project.workspaces) {
         // The 11 visibility terms run in order and stop at the first that hides the row.
         const id = this.discoverableInstanceRootId(workspace, caller.root);
-        if (id == null || this.isInstanceRootBusyOrRestricted(index, id)) continue;
+        if (id == null || this.isInstanceRootBusyOrRestricted(isolation, id)) continue;
         const projectPath = instanceRowProjectPath(workspace, projectConfigPath);
         if (!instanceRowMatchesQuery(query, id, workspace, projectPath)) continue;
         candidates.push(toInstanceDiscoveryCandidate(id, workspace, projectPath, caller));
@@ -19574,7 +19567,8 @@ export class TaskService implements AgentTaskIntegration {
     // chain — advertising root/sibling/ancestor rows to such a caller would direct it at
     // targets it can never message. Descendant guidance stays valid, so those rows survive.
     const callerWorkflowOwned = this.isWorkflowOwnedTaskUsingIndex(index, workspaceId);
-    const callerRestricted = this.isPeerMessagingRestricted(index, workspaceId);
+    const isolation = this.buildMessagingIsolation(cfg);
+    const callerRestricted = isolation.has(workspaceId);
     const rootWorkspaceId = this.resolveRootWorkspaceIdUsingParentById(
       index.parentById,
       workspaceId
@@ -19612,8 +19606,8 @@ export class TaskService implements AgentTaskIntegration {
                   )
                 ? "ancestor"
                 : "sibling";
-        // the peer relation leg refuses a candidate's ENTIRE subtree (isBestOfChainUsingIndex walks
-        // ancestors), so discovery must mark nested children of a candidate too: inherit the
+        // the peer relation leg refuses a candidate's ENTIRE subtree (buildMessagingIsolation walks
+        // creators), so discovery must mark nested children of a candidate too: inherit the
         // nearest ancestor's candidate metadata when the row carries none of its own, keeping the
         // tree note's "bestOf metadata ⇒ not peer-addressable" rule aligned with refusal behavior.
         const bestOf = task.bestOf ?? this.findNearestBestOfGroupUsingIndex(index, task.taskId);
@@ -19665,7 +19659,7 @@ export class TaskService implements AgentTaskIntegration {
       rootEntry != null &&
       isWorkspaceArchived(rootEntry.workspace.archivedAt, rootEntry.workspace.unarchivedAt);
 
-    const relatedChats = this.listRelatedChats(cfg, index, workspaceId);
+    const relatedChats = this.listRelatedChats(cfg, isolation, workspaceId);
 
     return {
       rootWorkspaceId,
@@ -19719,11 +19713,9 @@ export class TaskService implements AgentTaskIntegration {
     return !endedNormally;
   }
 
-  private isPeerMessagingRestricted(index: AgentTaskIndex, workspaceId: string): boolean {
-    return (
-      this.isBestOfChainUsingIndex(index, workspaceId) ||
-      this.isWorkflowOwnedTaskUsingIndex(index, workspaceId)
-    );
+  /** The isolation the peer path refuses by (buildMessagingIsolation), for one config read. */
+  private buildMessagingIsolation(cfg: ProjectsConfig): ReadonlyMap<string, MessagingIsolation> {
+    return buildMessagingIsolation(cfg, (id) => this.config.getLegacyTaskVariantGroup(id));
   }
 
   private relatedChatRelationship(
@@ -19754,20 +19746,17 @@ export class TaskService implements AgentTaskIntegration {
   /** Discover direct chat links only, without joining task ownership or instance discovery. */
   private listRelatedChats(
     cfg: ProjectsConfig,
-    index: AgentTaskIndex,
+    isolation: ReadonlyMap<string, MessagingIsolation>,
     workspaceId: string
   ): NonNullable<TaskTreeAgentsResult["relatedChats"]> {
     const caller = findWorkspaceEntry(cfg, workspaceId)?.workspace;
     if (caller == null) return [];
-    if (
-      this.isInactivePeerMessagingEndpoint(caller, workspaceId) ||
-      this.isPeerMessagingRestricted(index, workspaceId)
-    )
+    if (this.isInactivePeerMessagingEndpoint(caller, workspaceId) || isolation.has(workspaceId))
       return [];
     const candidates = Array.from(cfg.projects.values()).flatMap((project) => project.workspaces);
     return candidates.flatMap((candidate) => {
       const info = this.getRelatedChatInfo(caller, candidate);
-      if (info == null || !this.isDiscoverableRelatedChat(index, candidate, info.workspaceId)) {
+      if (info == null || !this.isDiscoverableRelatedChat(isolation, candidate, info.workspaceId)) {
         return [];
       }
       return [info];
@@ -19779,13 +19768,13 @@ export class TaskService implements AgentTaskIntegration {
    * sendTreeMessage refuses a stopped target chain regardless of relationship.
    */
   private isDiscoverableRelatedChat(
-    index: AgentTaskIndex,
+    isolation: ReadonlyMap<string, MessagingIsolation>,
     candidate: WorkspaceConfigEntry,
     workspaceId: string
   ): boolean {
     return !(
       this.isInactivePeerMessagingEndpoint(candidate, workspaceId) ||
-      this.isPeerMessagingRestricted(index, workspaceId) ||
+      isolation.has(workspaceId) ||
       this.interruptedParentWorkspaceIds.has(workspaceId) ||
       this.isWorkspaceStopInProgress(workspaceId)
     );

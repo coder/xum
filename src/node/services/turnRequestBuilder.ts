@@ -1,6 +1,6 @@
 import { lazyFileToolSandboxGate } from "@/node/services/agentSandbox/fileToolSandbox";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
-import { buildAgentTaskIndex, isMessagingIsolatedUsingIndex } from "@/node/services/agentTaskIndex";
+import { buildMessagingIsolation } from "@/node/services/agentTaskIndex";
 import { withExecutionScope } from "./tools/withExecutionScope";
 import { resolveTaskOutputSchema } from "@/node/services/taskStructuredOutput";
 import { getArtifactShelfRoot } from "@/node/services/artifactShelf";
@@ -1110,7 +1110,8 @@ function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boo
 
 /**
  * Whether a sub-agent may message its creator. A workflow-owned or best-of task's sends are
- * refused, and so are those of a task under one, so its prompt names no creator.
+ * refused, and so are those of a workspace below one in the creator tree, so its prompt names no
+ * creator.
  */
 function isCreatorMessagingAllowed(
   metadata: WorkspaceMetadata,
@@ -1121,11 +1122,8 @@ function isCreatorMessagingAllowed(
   if (!isSubagentWorkspace || metadata.workflowTask != null || metadata.bestOf != null) {
     return false;
   }
-  return (
-    metadata.parentWorkspaceId == null ||
-    !isMessagingIsolatedUsingIndex(buildAgentTaskIndex(cfg), metadata.parentWorkspaceId, (id) =>
-      config.getLegacyTaskVariantGroup(id)
-    )
+  return !buildMessagingIsolation(cfg, (id) => config.getLegacyTaskVariantGroup(id)).has(
+    metadata.id
   );
 }
 
