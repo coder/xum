@@ -1,0 +1,225 @@
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import * as path from "node:path";
+
+import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
+import {
+  DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR,
+  type WorktreeArchiveBehavior,
+} from "@/common/config/worktreeArchiveBehavior";
+import { Err, Ok } from "@/common/types/result";
+import { createWorktreeArchiveHook } from "@/node/runtime/worktreeLifecycleHooks";
+import type { TaskService } from "@/node/services/taskService";
+import {
+  createTaskServiceStack,
+  createTestProject,
+  findWorkspaceInConfig,
+  saveWorkspaces,
+  testTaskSettings,
+} from "@/node/services/taskService.testHarness";
+import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
+import { createTestHistoryService } from "@/node/services/testHistoryService";
+import { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
+import type { WorkspaceService } from "@/node/services/workspaceService";
+import {
+  createMockAIService,
+  createWorkspaceServiceForTest,
+} from "@/node/services/workspaceService.testHarness";
+
+/**
+ * A task(kind: "workspace") target with isolation "none" lives in its owner's checkout. No way of
+ * removing or archiving the owner may delete that checkout while the target lives: each is
+ * refused, naming the target, until the target is removed or archived. Real git worktrees, a
+ * real TaskService for the sub-agent cascades, and the archive hook production registers.
+ */
+
+const LENDER_ID = "lender";
+const ROOT_ID = "root";
+const CHILD_ID = "child";
+
+describe("the owner of a living shared workspace", () => {
+  let cleanupFixture: () => Promise<void>;
+  let config: Config;
+  let workspaceService: WorkspaceService;
+  let taskService: TaskService;
+  const checkouts = new Map<string, string>();
+
+  beforeEach(async () => {
+    const fixture = await createTestHistoryService();
+    cleanupFixture = fixture.cleanup;
+    config = fixture.config;
+    const projectPath = await createTestProject(fixture.tempDir, "repo");
+    const srcBaseDir = path.join(fixture.tempDir, "src");
+    const row = (id: string, extra: Partial<WorkspaceConfigEntry> = {}): WorkspaceConfigEntry => {
+      const checkout = path.join(srcBaseDir, "repo", id);
+      execFileSync("git", ["worktree", "add", "-q", "-b", id, checkout], { cwd: projectPath });
+      checkouts.set(id, checkout);
+      return {
+        id,
+        name: id,
+        path: checkout,
+        runtimeConfig: { type: "worktree", srcBaseDir },
+        createdAt: "2026-12-15T00:00:00.000Z",
+        ...extra,
+      };
+    };
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        row(LENDER_ID),
+        row(ROOT_ID),
+        row(CHILD_ID, {
+          parentWorkspaceId: ROOT_ID,
+          creatorWorkspaceId: ROOT_ID,
+          agentType: "exec",
+          agentId: "exec",
+          taskStatus: "reported",
+          taskModelString: "anthropic:claude-opus-5-5",
+        }),
+      ],
+      testTaskSettings()
+    );
+    const aiService = createMockAIService({
+      getWorkspaceMetadata: mock(async (workspaceId: string) => {
+        const metadata = await config.getWorkspaceMetadataById(workspaceId);
+        return metadata ? Ok(metadata) : Err(`Workspace metadata not found for ${workspaceId}`);
+      }),
+    });
+    workspaceService = createWorkspaceServiceForTest({
+      config,
+      historyService: fixture.historyService,
+      aiService,
+    });
+    ({ taskService } = createTaskServiceStack(config, {
+      historyService: fixture.historyService,
+      workspaceService: workspaceService as unknown as WorkspaceHost,
+    }));
+    workspaceService.setAgentTaskIntegration(
+      taskService as unknown as Parameters<WorkspaceService["setAgentTaskIntegration"]>[0]
+    );
+    const hooks = new WorkspaceLifecycleHooks();
+    hooks.registerAfterArchive(
+      createWorktreeArchiveHook({
+        getWorktreeArchiveBehavior: () =>
+          config.loadConfigOrDefault().worktreeArchiveBehavior ?? DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR,
+      })
+    );
+    workspaceService.setWorkspaceLifecycleHooks(hooks);
+  });
+
+  afterEach(async () => {
+    checkouts.clear();
+    mock.restore();
+    await cleanupFixture();
+  });
+
+  /** A workspace in the owner's checkout, made the way task(isolation: "none") makes it. */
+  async function lendCheckout(ownerWorkspaceId: string): Promise<string> {
+    const created = await workspaceService.createSharedCheckout(ownerWorkspaceId, {
+      title: "Reader",
+      tags: {},
+      trunkBranch: ownerWorkspaceId,
+      defaultUnrelatedConsent: "none",
+      delegatedCreation: { handleId: `wst_${ownerWorkspaceId}`, ownerWorkspaceId },
+    });
+    if (!created.success) throw new Error(created.error);
+    expect(created.data.metadata.namedWorkspacePath).toBe(checkouts.get(ownerWorkspaceId) ?? "");
+    return created.data.metadata.id;
+  }
+
+  async function setArchiveBehavior(behavior: WorktreeArchiveBehavior): Promise<void> {
+    await config.editConfig((cfg) => ({ ...cfg, worktreeArchiveBehavior: behavior }));
+  }
+
+  function expectCheckoutIntact(workspaceId: string): void {
+    expect(existsSync(path.join(checkouts.get(workspaceId) ?? "", "README.md"))).toBe(true);
+  }
+
+  test.each([{ force: false }, { force: true }])(
+    "removing it is refused and names the shared workspace (force=$force)",
+    async ({ force }) => {
+      const borrowerId = await lendCheckout(LENDER_ID);
+
+      const removed = await workspaceService.remove(LENDER_ID, force);
+
+      expect(removed.success).toBe(false);
+      expect(removed.success ? "" : removed.error).toContain(borrowerId);
+      expect(findWorkspaceInConfig(config, LENDER_ID)?.pendingRemoval).toBeUndefined();
+      expectCheckoutIntact(LENDER_ID);
+    }
+  );
+
+  test.each<WorktreeArchiveBehavior>(["delete", "snapshot"])(
+    "archiving it with the %s behavior is refused and names the shared workspace",
+    async (behavior) => {
+      await setArchiveBehavior(behavior);
+      const borrowerId = await lendCheckout(LENDER_ID);
+
+      const archived = await workspaceService.archive(LENDER_ID);
+
+      expect(archived.success).toBe(false);
+      expect(archived.success ? "" : archived.error).toContain(borrowerId);
+      expect(findWorkspaceInConfig(config, LENDER_ID)?.archivedAt).toBeUndefined();
+      expectCheckoutIntact(LENDER_ID);
+    }
+  );
+
+  test("archiving it with the keep behavior archives it and keeps the checkout", async () => {
+    await setArchiveBehavior("keep");
+    await lendCheckout(LENDER_ID);
+
+    const archived = await workspaceService.archive(LENDER_ID);
+
+    expect(archived.success).toBe(true);
+    expectCheckoutIntact(LENDER_ID);
+  });
+
+  test("deleting the checkout of the archived owner is refused", async () => {
+    await setArchiveBehavior("keep");
+    const borrowerId = await lendCheckout(LENDER_ID);
+    expect((await workspaceService.archive(LENDER_ID)).success).toBe(true);
+
+    const deleted = await workspaceService.deleteWorktree(LENDER_ID);
+
+    expect(deleted.success).toBe(false);
+    expect(deleted.success ? "" : deleted.error).toContain(borrowerId);
+    expectCheckoutIntact(LENDER_ID);
+  });
+
+  test("a sub-agent removal cascade stops at a sub-agent whose checkout is lent", async () => {
+    const borrowerId = await lendCheckout(CHILD_ID);
+
+    const removed = await workspaceService.remove(ROOT_ID, true, {
+      acknowledgedDescendantIds: [CHILD_ID],
+    });
+
+    expect(removed.success).toBe(false);
+    expect(removed.success ? "" : removed.error).toContain(borrowerId);
+    expect(findWorkspaceInConfig(config, CHILD_ID)).toBeDefined();
+    expect(findWorkspaceInConfig(config, borrowerId)).toBeDefined();
+    expectCheckoutIntact(CHILD_ID);
+  });
+
+  test("a delete archive cascade stops at a sub-agent whose checkout is lent", async () => {
+    await setArchiveBehavior("delete");
+    const borrowerId = await lendCheckout(CHILD_ID);
+
+    const archived = await workspaceService.archive(ROOT_ID);
+
+    expect(archived.success).toBe(false);
+    expect(archived.success ? "" : archived.error).toContain(borrowerId);
+    expectCheckoutIntact(CHILD_ID);
+  });
+
+  test("once the shared workspace is removed, its owner and checkout can be removed", async () => {
+    const borrowerId = await lendCheckout(LENDER_ID);
+    expect((await workspaceService.remove(borrowerId, false)).success).toBe(true);
+
+    const removed = await workspaceService.remove(LENDER_ID, false);
+
+    expect(removed.success).toBe(true);
+    expect(existsSync(checkouts.get(LENDER_ID) ?? "")).toBe(false);
+  });
+});

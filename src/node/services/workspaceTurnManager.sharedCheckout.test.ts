@@ -301,4 +301,46 @@ describe("task(kind: workspace) with isolation none", () => {
     expect(deleteWorkspace).not.toHaveBeenCalled();
     expect(stopWorkspace).not.toHaveBeenCalled();
   });
+
+  test("restart recovery of a disposable owner keeps the checkout its shared workspace lives in", async () => {
+    stubStableIds(config, [
+      "ownerhandle",
+      "ownerturn",
+      "lendertarget",
+      "sharedhandle",
+      "sharedturn",
+      "sharedtarget",
+    ]);
+    const before = startManager();
+    // A disposable workspace turn of the owner, which itself lends its checkout.
+    const lender = await before.manager.createWorkspaceTurn({
+      ownerWorkspaceId: OWNER_ID,
+      prompt: "Draft it",
+      title: "Drafter",
+      workspace: { mode: "new", disposable: true },
+    });
+    if (!lender.success) throw new Error(lender.error);
+    const lenderPath = config.findWorkspace(lender.data.workspaceId)?.workspacePath;
+    if (lenderPath == null) throw new Error("the disposable owner is missing from config");
+    const borrower = await before.manager.createWorkspaceTurn({
+      ownerWorkspaceId: lender.data.workspaceId,
+      prompt: "Read the draft",
+      title: "Reader",
+      isolation: "none",
+      workspace: { mode: "new" },
+    });
+    if (!borrower.success) throw new Error(borrower.error);
+    expect(config.findWorkspace(borrower.data.workspaceId)?.workspacePath).toBe(lenderPath);
+    await (
+      before.manager as unknown as { releaseTurnOwnerLock(handleId: string): Promise<void> }
+    ).releaseTurnOwnerLock(lender.data.taskId);
+
+    // The next process settles the disposable owner's turn and tries to remove it.
+    const after = startManager();
+    await after.manager.countActiveWorkspaceTurns();
+
+    expect(config.findWorkspace(lender.data.workspaceId)?.workspacePath).toBe(lenderPath);
+    expect(config.findWorkspace(borrower.data.workspaceId)?.workspacePath).toBe(lenderPath);
+    expect(existsSync(path.join(lenderPath, "README.md"))).toBe(true);
+  });
 });
