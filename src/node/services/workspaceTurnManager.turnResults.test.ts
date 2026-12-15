@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 
 import { Err, Ok, type Result } from "@/common/types/result";
 import type { StreamEndEvent } from "@/common/types/stream";
-import type { Workspace as WorkspaceConfigEntry } from "@/node/config";
+import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import { HistoryService } from "@/node/services/historyService";
 import { InitStateManager } from "@/node/services/initStateManager";
 import {
@@ -47,6 +47,21 @@ import {
   startWorkspaceTurnForTest,
 } from "@/node/services/workspaceTurnManager.testHarness";
 
+/**
+ * Puts the harness's turn target on a worktree checkout of its own. Its row says local runtime, and
+ * a local runtime's workspace is its project directory: the owner's checkout, with no patch.
+ */
+async function moveTargetToOwnCheckout(config: Config): Promise<void> {
+  await config.editConfig((cfg) => {
+    const target = Array.from(cfg.projects.values())
+      .flatMap((project) => project.workspaces)
+      .find((workspace) => workspace.id === "childworkspace");
+    if (target == null) throw new Error("turn target must exist");
+    target.runtimeConfig = { type: "worktree", srcBaseDir: path.join(config.rootDir, "src") };
+    return cfg;
+  });
+}
+
 describe("WorkspaceTurnManager turn results", () => {
   let rootDir: string;
 
@@ -60,6 +75,7 @@ describe("WorkspaceTurnManager turn results", () => {
 
   test("a completed turn starts its target's patch in the owner's store before it publishes", async () => {
     const { config, parentId, taskService, taskHost } = await startWorkspaceTurnForTest(rootDir);
+    await moveTargetToOwnCheckout(config);
     const statusesAtPatchStart: Array<string | undefined> = [];
     const patchStart = spyOn(
       taskHost,
@@ -90,6 +106,7 @@ describe("WorkspaceTurnManager turn results", () => {
       await fsPromises.mkdir(scenarioDir);
       const { config, parentId, taskService, taskHost } =
         await startWorkspaceTurnForTest(scenarioDir);
+      await moveTargetToOwnCheckout(config);
       if (scenario === "shared-checkout") {
         await config.editConfig((cfg) => {
           const target = Array.from(cfg.projects.values())
@@ -168,10 +185,13 @@ describe("WorkspaceTurnManager turn results", () => {
       baseAtSend.push(findWorkspaceInConfig(config, "childworkspace")?.taskBaseCommitSha);
       return Promise.resolve(Ok(undefined));
     });
-    const workspaceMocks = createWorkspaceServiceMocks({
-      create: makeWorkspaceTurnCreateMock(config, projectPath),
-      sendMessage,
+    const createRow = makeWorkspaceTurnCreateMock(config, projectPath);
+    const create = mock(async (...args: Parameters<WorkspaceHost["create"]>) => {
+      const created = await createRow(...args);
+      await moveTargetToOwnCheckout(config);
+      return created;
     });
+    const workspaceMocks = createWorkspaceServiceMocks({ create, sendMessage });
     const { taskService } = createWorkspaceTurnManagerHarness(config, {
       aiService: createAIServiceMocks(config).aiService,
       workspaceService: workspaceMocks.workspaceService,
@@ -198,6 +218,7 @@ describe("WorkspaceTurnManager turn results", () => {
     // checkout.
     const create = mock(async (...args: Parameters<WorkspaceHost["create"]>) => {
       const created = await createRow(...args);
+      await moveTargetToOwnCheckout(config);
       initStateManager.startInit("childworkspace", "");
       return created;
     });
@@ -287,10 +308,24 @@ async function setUpTurnStack(
   const manager = workspaceTurnManagerFor(taskService);
   const sendMessage = spyOn(workspaceService, "sendMessage").mockImplementation(
     async (...args: unknown[]) => {
-      if (args[0] !== owner) {
-        const internal = args[3] as { onAccepted?: () => Promise<void> | void } | undefined;
-        await internal?.onAccepted?.();
+      const [workspaceId, , options, internal] = args as [
+        string,
+        string,
+        { agentId: string; skipAiSettingsPersistence?: boolean },
+        { onAccepted?: () => Promise<void> | void } | undefined,
+      ];
+      if (workspaceId === owner) return Ok(undefined);
+      // As a real send does, it saves its agent on the workspace unless told not to.
+      if (options.skipAiSettingsPersistence !== true) {
+        await config.editConfig((cfg) => {
+          const row = Array.from(cfg.projects.values())
+            .flatMap((project) => project.workspaces)
+            .find((workspace) => workspace.id === workspaceId);
+          if (row != null) row.agentId = options.agentId;
+          return cfg;
+        });
       }
+      await internal?.onAccepted?.();
       return Ok(undefined);
     }
   );
@@ -531,4 +566,49 @@ describe("a workspace turn's patch, end to end", () => {
       );
     });
   }
+
+  test("a new turn on a local-runtime owner hands back the note, not a patch of commits already in its checkout", async () => {
+    const s = await setUpTurnStack(rootDir, () => []);
+    gitIn(s.projectPath, "init", "-q");
+    gitIn(s.projectPath, "commit", "--allow-empty", "-qm", "owner's work");
+
+    const { taskId } = await s.runTask({ workspace: { mode: "new" }, run_in_background: true });
+    // The local runtime's new workspace is the project directory, the owner's own checkout.
+    gitIn(s.projectPath, "commit", "--allow-empty", "-qm", "this turn");
+    await s.finish(taskId);
+
+    const result = await s.taskAwait(taskId);
+    expect(result?.status).toBe("completed");
+    expect(handedBackPatch(result)).toBeUndefined();
+    expect(result?.note).toContain("already in your checkout");
+  });
+
+  test("a turn on a grandchild that shares its own parent's checkout gets no note that its commits are in the owner's", async () => {
+    const s = await setUpTurnStack(rootDir, (projectPath) => [
+      worktreeTarget(rootDir, projectPath, "child", "exec"),
+      {
+        ...worktreeTarget(rootDir, projectPath, "grandchild", "exec"),
+        parentWorkspaceId: "child",
+        taskIsolation: "none",
+      },
+    ]);
+    await s.config.editConfig((cfg) => {
+      const child = cfg.projects
+        .get(s.projectPath)
+        ?.workspaces.find((workspace) => workspace.id === "child");
+      if (child == null) throw new Error("no child row");
+      child.parentWorkspaceId = s.owner;
+      return cfg;
+    });
+    await new TaskHandleStore(s.config).upsertWorkspaceTurn(
+      workspaceTurnRecord(s.owner, "grandchild", "wst_grandchild", "completed", {
+        reportMarkdown: "Done",
+        finalMessageRef: { messageId: "msg-grandchild", agentId: "exec" },
+      })
+    );
+
+    const result = await s.taskAwait("wst_grandchild");
+    expect(result?.status).toBe("completed");
+    expect(result?.note).not.toContain("already in your checkout");
+  });
 });

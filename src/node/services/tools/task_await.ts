@@ -133,10 +133,15 @@ function completedWorkspaceTurnNoteFields(
 async function workspaceTurnHandBack(
   workspaceTurnManager: Pick<WorkspaceTurnManager, "workspaceTurnTargetSharesOwnerCheckout">,
   workspaceSessionDir: string | undefined,
-  turn: { targetWorkspaceId: string; lateAfter: string | undefined }
+  turn: { targetWorkspaceId: string; ownerWorkspaceId: string; lateAfter: string | undefined }
 ) {
   const noteFields = completedWorkspaceTurnNoteFields(turn.lateAfter);
-  if (workspaceTurnManager.workspaceTurnTargetSharesOwnerCheckout(turn.targetWorkspaceId)) {
+  if (
+    workspaceTurnManager.workspaceTurnTargetSharesOwnerCheckout(
+      turn.targetWorkspaceId,
+      turn.ownerWorkspaceId
+    )
+  ) {
     return { ...noteFields, note: `${noteFields.note} ${SHARED_CHECKOUT_TURN_NOTE}` };
   }
   const gitFormatPatch = await readCallerPatch(workspaceSessionDir, turn.targetWorkspaceId);
@@ -930,6 +935,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               ? continuedAgentHandBack(config.workspaceSessionDir, taskId, lateAfter)
               : workspaceTurnHandBack(workspaceTurnManager, config.workspaceSessionDir, {
                   targetWorkspaceId,
+                  ownerWorkspaceId: workspaceTurnOwnerId,
                   lateAfter,
                 });
           // task_await returns the terminal "completed" workspace-turn result from

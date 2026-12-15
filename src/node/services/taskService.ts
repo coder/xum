@@ -178,6 +178,7 @@ import {
   getTaskDepthFromConfig,
   listArchiveCascadeOrder,
   readTaskParentBranch,
+  runsInSharedCheckout,
   tryReadGitHeadCommitSha,
   findWorkspaceEntry,
   markChildGoalPauseOwed,
@@ -227,7 +228,6 @@ import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import {
   isDockerRuntime,
   isLocalProjectRuntime,
-  isSshSharedProjectDirRuntime,
   isWorktreeRuntime,
   runtimeModeSupportsSharedTaskWorkspace,
   withoutCoderWorkspaceOwnership,
@@ -18582,11 +18582,10 @@ export class TaskService implements AgentTaskIntegration {
     // that work unreported. Take the archive path's admission hold: it refuses while such
     // activity exists and admits no new sends, bash, terminals or opens until it is released
     // after the removal. Model-driven only: automatic cleanup and the user cascade never refuse.
-    // Only when removal deletes the checkout (see subagentRemovalPreservesCheckout): a preserved
+    // Only when removal deletes the checkout (see runsInSharedCheckout): a preserved
     // checkout loses no files, and the sticky app marker would block its removal forever.
     const guardLiveWriters =
-      removal.options?.lossyWorkPolicy != null &&
-      !subagentRemovalPreservesCheckout(removal.entry.workspace);
+      removal.options?.lossyWorkPolicy != null && !runsInSharedCheckout(removal.entry.workspace);
     // The fresh background-process check first, as model-driven archive does: it refreshes exit
     // statuses (the hold's snapshot may still list an exited process) and sees crash orphans.
     if (
@@ -18752,7 +18751,8 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<UnpreservedSubagentWorkDescription | null> {
     const ws = entry.workspace;
     const runtimeConfig = ws.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG;
-    if (subagentRemovalPreservesCheckout(ws)) return null;
+    // Removal deletes no checkout it shares (deleteWorkspace is a no-op on a project directory).
+    if (runsInSharedCheckout(ws)) return null;
     const workspacePath = coerceNonEmptyString(ws.path);
     const workspaceName = coerceNonEmptyString(ws.name);
     const check =
@@ -26413,18 +26413,4 @@ export class TaskService implements AgentTaskIntegration {
     });
     return removedCount;
   }
-}
-
-/**
- * Removal deletes no checkout for isolation "none" children (they share the parent's) or for
- * project-dir runtimes, local or SSH+None (deleteWorkspace is a no-op there), so it cannot lose
- * their files.
- */
-function subagentRemovalPreservesCheckout(ws: WorkspaceConfigEntry): boolean {
-  const runtimeConfig = ws.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG;
-  return (
-    ws.taskIsolation === "none" ||
-    isLocalProjectRuntime(runtimeConfig) ||
-    isSshSharedProjectDirRuntime(runtimeConfig)
-  );
 }

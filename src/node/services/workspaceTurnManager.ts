@@ -67,6 +67,7 @@ import {
 import {
   coerceNonEmptyString,
   readWorkspaceBranch,
+  runsInSharedCheckout,
   tryReadGitBranchMatchesOrigin,
   tryReadGitCurrentBranch,
   tryReadGitHeadCommitSha,
@@ -2613,7 +2614,7 @@ export class WorkspaceTurnManager {
       }
       // A target created before turns recorded their base: without one its patch would reach back
       // to where it branched, past work its owner already took. Its HEAD now is this turn's base.
-      await this.recordTargetBase(existingWorkspaceId);
+      await this.recordTargetBase(ownerWorkspaceId, existingWorkspaceId);
     } else {
       let ownerContext: WorkspaceTurnAgentContext | undefined;
       // The requested agent's subagent.skip_init_hook (checkWorkspaceTurnAgentInOwner).
@@ -2741,7 +2742,7 @@ export class WorkspaceTurnManager {
       createdWorkspace = true;
       createdTargetBranch = createResult.data.createdBranch === true;
       if (args.workspace?.disposable !== true) this.creationConsentFinalizers.add(handleId);
-      await this.recordTargetBase(targetWorkspaceId, createResult.data.metadata);
+      await this.recordTargetBase(ownerWorkspaceId, targetWorkspaceId, createResult.data.metadata);
       if (requestedAgentId != null && ownerContext != null) {
         // Post-create stage: re-validate against the TARGET checkout — project-local agent
         // definitions can diverge across branches/worktrees, so owner-path resolution is not
@@ -3908,13 +3909,18 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * Whether a turn's target shares its owner's checkout (isolation "none"): its commits are
-   * already there, so it has no patch.
+   * Whether a turn's target runs in its owner's checkout, so its commits are already there and it
+   * has no patch: it runs in a shared checkout (isolation "none", or a project directory, as a new
+   * workspace on the local runtime is; runsInSharedCheckout) that is the owner's, since the target
+   * is the owner's own (a turn's, with no parent, or its child). A grandchild with isolation "none"
+   * runs in its parent's checkout instead.
    */
-  workspaceTurnTargetSharesOwnerCheckout(workspaceId: string): boolean {
+  workspaceTurnTargetSharesOwnerCheckout(workspaceId: string, ownerWorkspaceId: string): boolean {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
     return (
-      findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
-        .taskIsolation === "none"
+      target != null &&
+      (target.parentWorkspaceId == null || target.parentWorkspaceId === ownerWorkspaceId) &&
+      runsInSharedCheckout(target)
     );
   }
 
@@ -3930,7 +3936,7 @@ export class WorkspaceTurnManager {
     if (
       target == null ||
       target.workspace.parentWorkspaceId != null ||
-      this.workspaceTurnTargetSharesOwnerCheckout(record.workspaceId)
+      this.workspaceTurnTargetSharesOwnerCheckout(record.workspaceId, record.ownerWorkspaceId)
     ) {
       return;
     }
@@ -3960,7 +3966,7 @@ export class WorkspaceTurnManager {
       const target = findWorkspaceEntry(cfg, record.workspaceId)?.workspace;
       if (
         target?.parentWorkspaceId != null ||
-        this.workspaceTurnTargetSharesOwnerCheckout(record.workspaceId)
+        this.workspaceTurnTargetSharesOwnerCheckout(record.workspaceId, record.ownerWorkspaceId)
       ) {
         continue;
       }
@@ -6462,22 +6468,23 @@ export class WorkspaceTurnManager {
    * checkout has no patch, and a scratch chat no HEAD.
    */
   private async recordTargetBase(
+    ownerWorkspaceId: string,
     targetWorkspaceId: string,
     created?: FrontendWorkspaceMetadata
   ): Promise<void> {
-    if (!this.targetLacksBase(targetWorkspaceId)) return;
+    if (!this.targetLacksBase(ownerWorkspaceId, targetWorkspaceId)) return;
     const readBase = () => this.readTargetBase(targetWorkspaceId, created);
     if (!this.initStateManager.runWhenCheckoutReady(targetWorkspaceId, readBase)) await readBase();
   }
 
   /** A turn's own target (no parent) off its owner's checkout, with no base recorded yet. */
-  private targetLacksBase(targetWorkspaceId: string): boolean {
+  private targetLacksBase(ownerWorkspaceId: string, targetWorkspaceId: string): boolean {
     const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), targetWorkspaceId);
     return (
       target != null &&
       target.workspace.parentWorkspaceId == null &&
       coerceNonEmptyString(target.workspace.taskBaseCommitSha) == null &&
-      !this.workspaceTurnTargetSharesOwnerCheckout(targetWorkspaceId)
+      !this.workspaceTurnTargetSharesOwnerCheckout(targetWorkspaceId, ownerWorkspaceId)
     );
   }
 
