@@ -62,6 +62,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var reasoningEndedAt: Date?
     /// When each text part began (its first delta), by part id.
     var textStartedAt: [String: Date] = [:]
+    /// The server time (ms) of each streamed part's first event, by part id (`stream-rewind`).
+    var partStampedAt: [String: Double] = [:]
     var compaction: CompactionKind?
     /// `file` parts (attachments, review images): shown by name, their data is not loaded.
     var files: [AttachedFile] = []
@@ -760,6 +762,7 @@ final class ChatStore {
                     let id = "\(m.id)-t\(m.parts.count)"
                     m.parts.append(.text(id: id, delta))
                     m.textStartedAt[id] = date(ev["timestamp"]) ?? Date()
+                    m.partStampedAt[id] = ev["timestamp"]?.double
                 }
                 if m.reasoningStartedAt != nil, m.reasoningEndedAt == nil { m.reasoningEndedAt = Date() }
             }
@@ -772,11 +775,22 @@ final class ChatStore {
                 if case .reasoning(let pid, let t)? = m.parts.last {
                     m.parts[m.parts.count - 1] = .reasoning(id: pid, t + delta)
                 } else {
-                    m.parts.append(.reasoning(id: "\(m.id)-r\(m.parts.count)", delta))
+                    let id = "\(m.id)-r\(m.parts.count)"
+                    m.parts.append(.reasoning(id: id, delta))
+                    m.partStampedAt[id] = ev["timestamp"]?.double
                 }
             }
         case "reasoning-end":
             mutate(ev["messageId"]?.string) { m in m.reasoningEndedAt = m.reasoningEndedAt ?? Date() }
+        case "stream-rewind":
+            // A refused response's output, discarded before the turn retried on a fallback model:
+            // the parts first stamped from `fromTimestamp` up to this event's `timestamp`.
+            guard let from = ev["fromTimestamp"]?.double, let until = ev["timestamp"]?.double else { return }
+            mutate(ev["messageId"]?.string) { m in
+                let taken = Set(m.partStampedAt.filter { $0.value >= from && $0.value < until }.keys)
+                m.parts.removeAll { taken.contains($0.id) }
+                for id in taken { m.partStampedAt[id] = nil }
+            }
         case "tool-call-start":
             mutate(ev["messageId"]?.string) { m in
                 guard let tid = ev["toolCallId"]?.string else { return }
@@ -784,7 +798,10 @@ final class ChatStore {
                 // so the timer starts at execution (here on replay, else tool-call-execution-start).
                 let t = ToolCall(id: tid, name: ev["toolName"]?.string ?? "tool", input: ev["args"] ?? .null, output: nil,
                                  state: .running, startedAt: date(ev["executionStartedAt"]), endedAt: nil)
-                if let i = m.parts.firstIndex(where: { $0.id == tid }) { m.parts[i] = .tool(t) } else { m.parts.append(.tool(t)) }
+                if let i = m.parts.firstIndex(where: { $0.id == tid }) { m.parts[i] = .tool(t) } else {
+                    m.parts.append(.tool(t))
+                    m.partStampedAt[tid] = ev["timestamp"]?.double
+                }
             }
         case "tool-call-execution-start":
             mutate(ev["messageId"]?.string) { m in
@@ -821,6 +838,7 @@ final class ChatStore {
                     for case .tool(let t) in m.parts { live[t.id] = t }
                     let parsed = Self.parseTimedParts(parts, messageId: m.id)
                     m.textStartedAt = parsed.textStartedAt
+                    m.partStampedAt = [:]
                     m.parts = parsed.parts.map { p in
                         guard case .tool(var t) = p, let l = live[t.id], l.endedAt != nil else { return p }
                         t.startedAt = l.startedAt ?? t.startedAt

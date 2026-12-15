@@ -492,6 +492,27 @@ describe("vscode webview workspace selection", () => {
     expect(view.container.textContent).toContain("Webview plan");
   });
 
+  test("a refusal fallback's rewind that arrives while the history loads takes back the refused output", async () => {
+    const bridge = new TestBridge();
+    const view = render(<App bridge={bridge} />);
+    const stream = { workspaceId: WORKSPACE.id, messageId: "m1" };
+    await selectWorkspace(bridge, [
+      {
+        type: "stream-start",
+        ...stream,
+        historySequence: 1,
+        model: "anthropic:claude-opus-5-5",
+        startTime: 1_000,
+      },
+      { type: "stream-delta", ...stream, delta: "refused text", tokens: 1, timestamp: 1_100 },
+      { type: "stream-rewind", ...stream, fromTimestamp: 1_100, timestamp: 1_200 },
+      { type: "stream-delta", ...stream, delta: "fallback answer", tokens: 1, timestamp: 1_300 },
+    ]);
+
+    expect(view.container.textContent).toContain("fallback answer");
+    expect(view.container.textContent).not.toContain("refused text");
+  });
+
   test("a running bash card shows live output from bash-output events (#4750)", async () => {
     const bridge = new TestBridge();
     const view = render(<App bridge={bridge} />);

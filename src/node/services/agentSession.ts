@@ -11267,6 +11267,9 @@ export class AgentSession {
       this.markActiveStreamHadAnyOutput();
       this.emitChatEvent(payload);
     });
+    forward("stream-rewind", (payload) => {
+      this.emitChatEvent(payload);
+    });
     forward("tool-call-start", (payload) => {
       this.markActiveStreamHadAnyOutput();
       this.emitChatEvent(payload);
