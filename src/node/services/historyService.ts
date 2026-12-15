@@ -3785,7 +3785,9 @@ export class HistoryService {
     workspaceId: string,
     message: MuxMessage,
     /** The next free sequence, from refreshSequenceCounterUnderWriteLock under the same lock. */
-    next: number
+    next: number,
+    /** The history write lock's check; the context-reset fence runs it before its write. */
+    assertStillOwned: () => Promise<void>
   ): Promise<Result<void>> {
     try {
       // withCrossProcessWriteLock, which every caller holds, made the session directory.
@@ -3814,7 +3816,12 @@ export class HistoryService {
         workspaceId,
       };
 
-      await this.contextResetFence.beforeAppend(workspaceId, [message]);
+      await this.contextResetFence.beforeAppend(
+        workspaceId,
+        [message],
+        undefined,
+        assertStillOwned
+      );
       await this.getAppendProvenance(workspaceId).appendChat(
         Buffer.from(JSON.stringify(historyEntry) + "\n")
       );
@@ -4175,7 +4182,12 @@ export class HistoryService {
     assertStillOwned: () => Promise<void>
   ): Promise<Result<void>> {
     const next = await this.refreshSequenceCounterUnderWriteLock(workspaceId);
-    const result = await this._appendToHistoryUnlocked(workspaceId, message, next);
+    const result = await this._appendToHistoryUnlocked(
+      workspaceId,
+      message,
+      next,
+      assertStillOwned
+    );
     if (result.success) {
       // A new durable boundary seals the previous epoch — rotate it out of
       // chat.jsonl so subsequent reads/rewrites stay O(active epoch).
@@ -4884,7 +4896,12 @@ export class HistoryService {
       // temp-and-rename helper the other history mutations use, under the
       // cross-process append lock (r50) so a foreign backend's row cannot
       // land between this read and the replace and be silently deleted.
-      await this.contextResetFence.beforeAppend(workspaceId, messages, publication);
+      await this.contextResetFence.beforeAppend(
+        workspaceId,
+        messages,
+        publication,
+        assertStillOwned
+      );
       // A single accepted trigger needs no batch rewrite. Keep ordinary typing append-only
       // while provenance still owns torn-tail handling and exact byte certification.
       const atomic = !publication || messages.length !== 1;
@@ -4941,7 +4958,12 @@ export class HistoryService {
         if (tail.length === 0 || tail[0].id !== expectedTailMessageId) {
           return Ok("tail-mismatch");
         }
-        const result = await this._appendToHistoryUnlocked(workspaceId, message, next);
+        const result = await this._appendToHistoryUnlocked(
+          workspaceId,
+          message,
+          next,
+          assertStillOwned
+        );
         if (!result.success) {
           return Err(result.error);
         }
