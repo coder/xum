@@ -327,9 +327,11 @@ describe("task tool", () => {
     ] as const)("refuses %j at %j: %s", (args, issuePath, message) => {
       const parsed = parse(args);
       expect(parsed.success).toBe(false);
-      expect(parsed.error?.issues).toContainEqual(
-        expect.objectContaining({ path: issuePath, message })
-      );
+      const issues = parsed.error?.issues.map((issue) => ({
+        path: issue.path,
+        message: issue.message,
+      }));
+      expect(issues).toContainEqual({ path: [...issuePath], message });
     });
   });
 

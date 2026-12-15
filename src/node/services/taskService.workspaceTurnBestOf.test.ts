@@ -273,8 +273,10 @@ async function isPending(promise: Promise<unknown>): Promise<boolean> {
 
 /** Waits until `call` created `count` candidates; rejects at once if the call failed first. */
 async function createdCandidates(s: Harness, count: number, call: Promise<unknown>) {
-  let failed: unknown;
-  call.catch((error: unknown) => (failed = error ?? new Error("call failed")));
+  let failed: Error | undefined;
+  call.catch(
+    (error: unknown) => (failed = error instanceof Error ? error : new Error(String(error)))
+  );
   await waitForCondition(
     async () => {
       if (failed != null) throw failed;
@@ -494,7 +496,7 @@ describe("archiving a candidate while its group is held", () => {
     });
     wait.catch(() => undefined);
 
-    expect(await s.workspaceService.archive(created.data.workspaceId!)).toEqual(
+    expect(await s.workspaceService.archive(created.data.workspaceId)).toEqual(
       Ok({ kind: "archived" })
     );
     expect((await s.manager.getWorkspaceTurnRecord(s.creator, created.data.taskId))?.status).toBe(
