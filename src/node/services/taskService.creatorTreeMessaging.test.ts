@@ -172,4 +172,65 @@ describe("TaskService messaging in the creator tree", () => {
       }
     }
   );
+
+  // Removing an isolated task moves the workspaces it created up to its own creator, which carries
+  // no workflowTask or bestOf. They keep the isolation they had (Codex security review on
+  // #8700): a removal never lets a workspace reach what its isolation kept it from.
+  test.each(["workflow", "best-of"] as const)(
+    "a workspace that a removed %s task created keeps that task's isolation",
+    async (restriction) => {
+      const config = await createTestConfig(rootDir);
+      const projectPath = path.join(rootDir, "repo");
+      await saveWorkspaces(
+        config,
+        projectPath,
+        [
+          projectWorkspace(projectPath, "root", "root"),
+          projectWorkspace(projectPath, "candidate", "candidate", {
+            parentWorkspaceId: "root",
+            creatorWorkspaceId: "root",
+            taskStatus: "reported",
+            ...(restriction === "workflow"
+              ? { workflowTask: { runId: "wfr_peer", stepId: "step" } }
+              : { bestOf: { groupId: "group", index: 0, total: 2 } }),
+          }),
+          projectWorkspace(projectPath, "made", "made", { creatorWorkspaceId: "candidate" }),
+          projectWorkspace(projectPath, "deeper", "deeper", { creatorWorkspaceId: "made" }),
+          projectWorkspace(projectPath, "sibling", "sibling", {
+            parentWorkspaceId: "root",
+            creatorWorkspaceId: "root",
+            taskStatus: "running",
+          }),
+        ],
+        testTaskSettings()
+      );
+      const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
+      const { taskService } = createTaskServiceHarness(config, { workspaceService });
+
+      async function expectIsolated(id: string): Promise<void> {
+        expect(taskService.listTaskTreeAgents(id).callerPeerMessagingRestricted).toBe(true);
+        for (const [sender, target] of [
+          [id, "root"],
+          [id, "sibling"],
+          ["sibling", id],
+        ]) {
+          expect(await taskService.sendAgentTreeMessage(sender, target, "Hello")).toMatchObject(
+            Err({ code: "refused" })
+          );
+        }
+        expect(sendMessage).not.toHaveBeenCalled();
+        expect(await taskService.sendAgentTreeMessage("root", id, "Guidance")).toMatchObject(
+          Ok({ relation: "target_descendant" })
+        );
+        sendMessage.mockClear();
+      }
+
+      expect(await config.removeWorkspace("candidate")).toEqual(["made"]);
+      await expectIsolated("made");
+      await expectIsolated("deeper");
+      // The second removal moves a workspace whose isolation came only from the first one.
+      expect(await config.removeWorkspace("made")).toEqual(["deeper"]);
+      await expectIsolated("deeper");
+    }
+  );
 });
