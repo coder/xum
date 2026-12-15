@@ -148,6 +148,58 @@ describe("computeSidebarTaskGroups", () => {
     expect(broken.groupsByStorageKey.size).toBe(0);
   });
 
+  test("groups created best-of candidates under their creator", () => {
+    // task(kind: "workspace", n: 3) candidates are root rows: a creator and no parent.
+    const candidates = [0, 1, 2].map((index) => ({
+      ...createWorkspace(`candidate-${index}`, {
+        title: `Candidate ${index}`,
+        bestOf: { groupId: "created", index, total: 3 },
+      }),
+      creatorWorkspaceId: "parent",
+    }));
+    const rows = [parent, ...candidates.slice().reverse()];
+
+    const result = computeSidebarTaskGroups({ rows, allRows: rows });
+
+    const group = result.groupsByStorageKey.get("task:parent:created");
+    expect(group).toMatchObject({
+      kind: "bestOf",
+      parentWorkspaceId: "parent",
+      anchorId: "candidate-2",
+      title: "Candidate 0",
+      totalCount: 3,
+    });
+    expect(group?.displayMembers.map((member) => member.id)).toEqual([
+      "candidate-0",
+      "candidate-1",
+      "candidate-2",
+    ]);
+    expect(result.groupsByStorageKey.size).toBe(1);
+  });
+
+  test("keys a sub-agent best-of group on its parent whether or not it names a creator", () => {
+    const legacy = createWorkspace("legacy", {
+      parentWorkspaceId: "parent",
+      taskStatus: "running",
+      bestOf: { groupId: "bg", index: 0, total: 2 },
+    });
+    const current = {
+      ...createWorkspace("current", {
+        parentWorkspaceId: "parent",
+        taskStatus: "running",
+        bestOf: { groupId: "bg", index: 1, total: 2 },
+      }),
+      creatorWorkspaceId: "parent",
+    };
+    const rows = [parent, legacy, current];
+
+    const result = computeSidebarTaskGroups({ rows, allRows: rows });
+
+    expect([...result.groupsByStorageKey.keys()]).toEqual(["task:parent:bg"]);
+    expect(result.memberGroupStorageKeyByWorkspaceId.get("legacy")).toBe("task:parent:bg");
+    expect(result.memberGroupStorageKeyByWorkspaceId.get("current")).toBe("task:parent:bg");
+  });
+
   test("excludes members that spawned their own sub-agents (leaf-only rule)", () => {
     const member = workflowChild("member", "wfr_alpha");
     const grandchild = createWorkspace("grandchild", { parentWorkspaceId: "member" });
