@@ -45,6 +45,16 @@ describe("TaskGroupListItem", () => {
     cleanupDom = null;
   });
 
+  test("shows a completion fraction only when the group can count completions", () => {
+    const unknown = renderTaskGroup({ completedCount: null });
+    expect(unknown.getByTestId("task-group-best-of-demo").textContent).not.toContain("/3");
+    expect(unknown.getByTestId("task-group-best-of-demo").textContent).toContain("3 candidates");
+    cleanup();
+
+    const none = renderTaskGroup({ completedCount: 0 });
+    expect(none.getByTestId("task-group-best-of-demo").textContent).toContain("0/3");
+  });
+
   test("marks groups with running members as in progress", () => {
     const view = renderTaskGroup({ runningCount: 2, queuedCount: 1 });
 
