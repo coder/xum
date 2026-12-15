@@ -45,13 +45,8 @@ function getAggregateVisualState(props: TaskGroupListItemProps): VisualState {
   return "idle";
 }
 
-export function TaskGroupListItem(props: TaskGroupListItemProps) {
-  const hasRunningWork = props.isRunActive === true || props.runningCount > 0;
-  const aggregateState = getAggregateVisualState(props);
-  const statusDescriptionId = `task-group-status-${props.groupId}`;
-  const paddingLeft = getSidebarItemPaddingLeft(props.depth);
-  const KindGlyph = props.kind === "workflow" ? Workflow : Layers3;
-  const showProgressFraction = props.kind !== "workflow" && props.completedCount != null;
+/** The group's status line: each nonzero member state, and how many of its members show. */
+function buildTaskGroupStatusParts(props: TaskGroupListItemProps): string[] {
   const statusParts: string[] = [];
   if (props.isRunActive === true) {
     statusParts.push("Workflow running");
@@ -71,6 +66,17 @@ export function TaskGroupListItem(props: TaskGroupListItemProps) {
   if (props.visibleCount !== props.totalCount) {
     statusParts.push(`${props.visibleCount}/${props.totalCount} visible`);
   }
+  return statusParts;
+}
+
+export function TaskGroupListItem(props: TaskGroupListItemProps) {
+  const hasRunningWork = props.isRunActive === true || props.runningCount > 0;
+  const aggregateState = getAggregateVisualState(props);
+  const statusDescriptionId = `task-group-status-${props.groupId}`;
+  const paddingLeft = getSidebarItemPaddingLeft(props.depth);
+  const KindGlyph = props.kind === "workflow" ? Workflow : Layers3;
+  const showProgressFraction = props.kind !== "workflow" && props.completedCount != null;
+  const statusParts = buildTaskGroupStatusParts(props);
 
   return (
     <div

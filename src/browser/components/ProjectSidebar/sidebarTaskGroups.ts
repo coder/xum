@@ -212,6 +212,40 @@ function sortWorkflowMembers(members: FrontendWorkspaceMetadata[]): FrontendWork
  * gather non-contiguous members because steps spawn over time and interleave
  * with other rows (D5/D6).
  */
+/** A group's members by state. Live work wins over a retained report (a reawakened child). */
+function countTaskGroupMembers(
+  members: readonly FrontendWorkspaceMetadata[],
+  options: DelegatedActivityOptions
+): Pick<
+  SidebarTaskGroupModel,
+  "completedCount" | "runningCount" | "queuedCount" | "interruptedCount"
+> {
+  let completedCount = 0;
+  let runningCount = 0;
+  let queuedCount = 0;
+  let interruptedCount = 0;
+  for (const member of members) {
+    if (isWorkspaceDelegatedActivityActive(member, options)) {
+      runningCount += 1;
+    } else if (member.taskExecutionStatus === "queued" || member.taskStatus === "queued") {
+      queuedCount += 1;
+    } else if (hasCompletedAgentReport(member)) {
+      completedCount += 1;
+    } else if (member.taskStatus === "interrupted") {
+      interruptedCount += 1;
+    }
+  }
+  return {
+    // A created candidate (task(kind: "workspace"), no parent) never carries a report.
+    completedCount: members.some((member) => member.parentWorkspaceId == null)
+      ? null
+      : completedCount,
+    runningCount,
+    queuedCount,
+    interruptedCount,
+  };
+}
+
 export function computeSidebarTaskGroups(params: {
   /** Ordered rows the sidebar would render (visibility rules already applied). */
   rows: FrontendWorkspaceMetadata[];
@@ -288,34 +322,13 @@ export function computeSidebarTaskGroups(params: {
       }
     }
 
-    let completedCount = 0;
-    let runningCount = 0;
-    let queuedCount = 0;
-    let interruptedCount = 0;
-    for (const member of allMembers) {
-      // A reawakened child retains its prior report while the private continuation runs. Live
-      // execution state must win over completed-report evidence so grouped rows stay active.
-      if (
-        isWorkspaceDelegatedActivityActive(member, {
-          isWorkspaceLiveActive: params.isWorkspaceLiveActive,
-          hasActiveBashMonitor: params.hasActiveBashMonitor,
-        })
-      ) {
-        runningCount += 1;
-        continue;
+    const { completedCount, runningCount, queuedCount, interruptedCount } = countTaskGroupMembers(
+      allMembers,
+      {
+        isWorkspaceLiveActive: params.isWorkspaceLiveActive,
+        hasActiveBashMonitor: params.hasActiveBashMonitor,
       }
-      if (member.taskExecutionStatus === "queued" || member.taskStatus === "queued") {
-        queuedCount += 1;
-        continue;
-      }
-      if (hasCompletedAgentReport(member)) {
-        completedCount += 1;
-        continue;
-      }
-      if (member.taskStatus === "interrupted") {
-        interruptedCount += 1;
-      }
-    }
+    );
     const hasActiveMember = runningCount > 0 || queuedCount > 0;
 
     let displayMembers: FrontendWorkspaceMetadata[];
@@ -370,10 +383,7 @@ export function computeSidebarTaskGroups(params: {
       queuedCount,
       interruptedCount,
       hasActiveMember,
-      // A created candidate (task(kind: "workspace"), no parent) never carries a report.
-      completedCount: allMembers.some((member) => member.parentWorkspaceId == null)
-        ? null
-        : completedCount,
+      completedCount,
     });
     for (const member of allMembers) {
       memberGroupStorageKeyByWorkspaceId.set(member.id, storageKey);
