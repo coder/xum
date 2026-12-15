@@ -457,6 +457,13 @@ describe("a best-of 3 of workspace turns", () => {
   });
 });
 
+/** Each result's task and report, in task order: launch order is not slot order. */
+function reportsByTask(results: ReadonlyArray<Record<string, unknown>>) {
+  return results
+    .map((result) => ({ taskId: String(result.taskId), reportMarkdown: result.reportMarkdown }))
+    .toSorted((a, b) => a.taskId.localeCompare(b.taskId));
+}
+
 describe("a best-of group over the parallel limit", () => {
   // maxParallelAgentTasks 3 with another workspace's running sub-agent leaves 2 slots for 3
   // candidates: the third create waits, persisting nothing, and runs once a candidate's
@@ -506,14 +513,14 @@ describe("a best-of group over the parallel limit", () => {
       if (background) {
         expect(s.wakes()).toHaveLength(1);
         for (const record of all) expect(s.wakes()[0]).toContain(record.handleId);
-        expect(await s.taskAwait([third.handleId], 0)).toEqual(
-          expect.arrayContaining(answers.map((answer) => expect.objectContaining(answer)))
+        expect(reportsByTask(await s.taskAwait([third.handleId], 0))).toEqual(
+          reportsByTask(answers)
         );
       } else {
         const result = await call;
         expect(result.status).toBe("completed");
-        expect(result.reports).toEqual(
-          expect.arrayContaining(answers.map((answer) => expect.objectContaining(answer)))
+        expect(reportsByTask(result.reports as Array<Record<string, unknown>>)).toEqual(
+          reportsByTask(answers)
         );
         expect(s.wakes()).toEqual([]);
       }
