@@ -122,10 +122,10 @@ const keyBase = (key) => key?.replace(/~\d+$/, "");
  * Where a report's mutant sits in the source as it is now, among `sites` (oracle-gaps' mutants of
  * that source). `reported` is every mutant of the report in that source. Pure.
  *
- * Found only on evidence: the same site at the same position under the same id (the report's own
- * tree), or the same key (function, operator, statement, and rank among that function's identical
- * statements) while the report and the tree hold as many statements with that key, so the rank
- * still names the same one. Anything else that fits is ambiguous, and nothing that fits is gone:
+ * Found only on evidence, and only while the report and the tree hold as many statements with the
+ * mutant's key (function, operator, statement, and rank among that function's identical
+ * statements): the same site at the same position under the same id (the report's own tree), or
+ * the same key. Anything else that fits is ambiguous, and nothing that fits is gone:
  * an identical statement in another function, or one inserted or removed beside it, is another
  * mutant.
  *
@@ -147,16 +147,20 @@ export function locate(mutant, sites, reported) {
       site.anchor === mutant.anchor
   );
   if (fits.length === 0) return { kind: "gone", reason: "its statement changed" };
+  const ambiguous = { kind: "ambiguous", lines: fits.map((site) => site.line) };
+  // A twin removed or added beside the statement moves which one an id, a position or a rank
+  // names: the twin after a removed one takes its id, position and line.
+  const base = keyBase(mutant.key);
+  const count = (list) => list.filter((m) => keyBase(m.key) === base).length;
+  if (count(sites) !== count(reported)) return ambiguous;
   const unmoved = fits.find(
     (site) =>
       site.id === mutant.id && site.position === mutant.position && site.line === mutant.line
   );
   if (unmoved) return { kind: "found", site: unmoved, how: "position" };
-  const base = keyBase(mutant.key);
-  const count = (list) => list.filter((m) => keyBase(m.key) === base).length;
   const keyed = fits.find((site) => site.key === mutant.key);
-  if (keyed && count(sites) === count(reported)) return { kind: "found", site: keyed, how: "key" };
-  return { kind: "ambiguous", lines: fits.map((site) => site.line) };
+  if (keyed) return { kind: "found", site: keyed, how: "key" };
+  return ambiguous;
 }
 
 /**
@@ -243,10 +247,12 @@ function dropQuestionDot(ts, text, site) {
       node.questionDotToken !== undefined &&
       node.getStart(file) === site.position
   );
-  const token = found[site.rank ?? 0]?.questionDotToken;
+  const node = found[site.rank ?? 0];
+  const token = node?.questionDotToken;
   if (!token) throw new Error(`${site.id}: no ?. access at ${site.position}`);
-  const element = text[token.end] === "[";
-  return text.slice(0, token.end - 2) + (element ? "" : ".") + text.slice(token.end);
+  // `o?. /* c */ [0]` is an element access too: the node says so, not the character after `?.`.
+  const dot = ts.isElementAccessExpression(node) ? "" : ".";
+  return text.slice(0, token.end - 2) + dot + text.slice(token.end);
 }
 
 /**

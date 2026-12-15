@@ -57,8 +57,9 @@ function mutated(text: string, operator: string, original: string, rank = 0): st
 describe("locate", () => {
   test("a report from the same tree places each mutant at its own position", () => {
     const text = sample();
-    for (const mutant of sitesOf(text, SOURCE)) {
-      const where = locate(mutant, sitesOf(text, SOURCE), [mutant]);
+    const report = sitesOf(text, SOURCE);
+    for (const mutant of report) {
+      const where = locate(mutant, sitesOf(text, SOURCE), report);
       expect(where).toMatchObject({ kind: "found", how: "position" });
       if (where.kind === "found") expect(where.site.id).toBe(mutant.id);
     }
@@ -88,6 +89,21 @@ describe("locate", () => {
     expect(locate(mutant, sitesOf(after, SOURCE), sitesOf(before, SOURCE))).toEqual({
       kind: "ambiguous",
       lines: [mutant.line + 1, mutant.line + 2],
+    });
+  });
+
+  test("the twin that took the removed statement's place, id and line is not the mutant", () => {
+    const before = twins([TWIN, TWIN]);
+    const mutant = swapInFirst(before);
+    const after = twins([TWIN]);
+    const survivor = swapInFirst(after);
+    expect([survivor.id, survivor.position, survivor.line]).toEqual([
+      mutant.id,
+      mutant.position,
+      mutant.line,
+    ]);
+    expect(locate(mutant, sitesOf(after, SOURCE), sitesOf(before, SOURCE))).toMatchObject({
+      kind: "ambiguous",
     });
   });
 
@@ -185,6 +201,13 @@ function g(_: number, __: boolean) {}
     const inner = await exported(mutated(text, "optional-chain", "?.", 1), "f");
     expect(() => inner(undefined)).toThrow(TypeError);
     expect(inner({})).toBeUndefined();
+  });
+
+  test("optional-chain on an element access past a comment reads the element", async () => {
+    const text = "export const f = (o: any) => o?. /* keep */ [0];\n";
+    const f = await exported(mutated(text, "optional-chain", "?."), "f");
+    expect(f([5])).toBe(5);
+    expect(() => f(undefined)).toThrow(TypeError);
   });
 
   test("a ?? swap in a chain of ?? keeps the chain's other operator", async () => {
