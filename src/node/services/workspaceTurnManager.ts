@@ -1602,18 +1602,7 @@ export class WorkspaceTurnManager {
         // only its run: a backgrounded wait for it never wakes the owner.
         if (current == null || this.runsWorkflowStep(current)) return null;
 
-        const updatedRecord: WorkspaceTurnTaskHandleRecord =
-          current.attentionPolicy === "notify_on_terminal"
-            ? current
-            : {
-                ...current,
-                attentionPolicy: "notify_on_terminal",
-                // Policy-only writes after settlement must not mint a new terminal outcome
-                // generation or invalidate direct-parent delivery keyed by status + updatedAt.
-                ...(this.isTerminalWorkspaceTurnStatus(current.status)
-                  ? {}
-                  : { updatedAt: getIsoNow() }),
-              };
+        const updatedRecord = this.withNotifyOnTerminal(current);
         if (updatedRecord !== current) {
           await this.taskHandleStore.upsertWorkspaceTurn(updatedRecord);
         }
@@ -1653,6 +1642,20 @@ export class WorkspaceTurnManager {
         }
       });
     }
+  }
+
+  /** `record` with the notify-on-terminal policy (itself when it has it already). */
+  private withNotifyOnTerminal(
+    record: WorkspaceTurnTaskHandleRecord
+  ): WorkspaceTurnTaskHandleRecord {
+    if (record.attentionPolicy === "notify_on_terminal") return record;
+    return {
+      ...record,
+      attentionPolicy: "notify_on_terminal",
+      // Policy-only writes after settlement must not mint a new terminal outcome generation or
+      // invalidate direct-parent delivery keyed by status + updatedAt.
+      ...(this.isTerminalWorkspaceTurnStatus(record.status) ? {} : { updatedAt: getIsoNow() }),
+    };
   }
 
   async listAllWorkspaceTurns(options?: {
