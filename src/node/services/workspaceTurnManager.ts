@@ -99,6 +99,7 @@ import {
 } from "@/common/types/runtime";
 import type { TaskIsolation } from "@/common/utils/tools/toolDefinitions";
 import { getRuntimeType } from "@/node/runtime/initHook";
+import { countActiveAgentTasks } from "@/node/services/agentTaskIndex";
 import type { FrontendWorkspaceMetadata, WorkspaceMetadata } from "@/common/types/workspace";
 import type { ProjectsConfig } from "@/common/types/project";
 import { AgentIdSchema } from "@/common/orpc/schemas";
@@ -1833,23 +1834,25 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * Whether the owner's own turn counts toward maxParallelAgentTasks (a running delegated turn or
-   * sub-agent): the count of one snapshot drops when the owner counts as waiting in the foreground.
+   * Whether the owner's own turn counts toward maxParallelAgentTasks: it is a sub-agent the agent
+   * count includes, or the target of a workspace turn the turn count includes. Read without
+   * touching foreground-await state, which every concurrent count reads.
    */
   private async ownerHoldsParallelSlot(ownerWorkspaceId: string): Promise<boolean> {
-    const cfg = this.config.loadConfigOrDefault();
-    const records = await this.taskHandleStore.listAllWorkspaceTurns({
-      statuses: COUNTED_WORKSPACE_TURN_STATUSES,
-    });
-    const count = async () =>
-      this.taskHost.countActiveAgentTasks(cfg) + (await this.countActiveWorkspaceTurns(records));
-    const counted = await count();
-    const stopAwaiting = this.taskHost.startForegroundAwait(ownerWorkspaceId);
-    try {
-      return (await count()) < counted;
-    } finally {
-      stopAwaiting();
-    }
+    const owner = findWorkspaceEntry(this.config.loadConfigOrDefault(), ownerWorkspaceId);
+    const ownerAsTask = owner?.workspace.parentWorkspaceId != null ? [owner.workspace] : [];
+    const countsAsTask =
+      countActiveAgentTasks(ownerAsTask, {
+        isStreaming: (workspaceId) => this.aiService.isStreaming(workspaceId),
+        isForegroundAwaiting: (workspaceId) => this.taskHost.isForegroundAwaiting(workspaceId),
+      }) > 0;
+    if (countsAsTask) return true;
+    const ownerTurns = (
+      await this.taskHandleStore.listAllWorkspaceTurns({
+        statuses: COUNTED_WORKSPACE_TURN_STATUSES,
+      })
+    ).filter((record) => record.workspaceId === ownerWorkspaceId);
+    return (await this.countActiveWorkspaceTurns(ownerTurns)) > 0;
   }
 
   /** Waits until wakeParallelSlotWaiters wakes this call or the caller aborts. */
