@@ -1205,7 +1205,7 @@ describe("CompactionHandler", () => {
 
         const result = await handler.appendHeartbeatContextResetBoundary({
           boundaryText: "Heartbeat context reset boundary",
-          pendingFollowUp: { text: "heartbeat follow-up", model: "openai:gpt-4o" },
+          pendingFollowUp: { text: "heartbeat follow-up", model: "openai:gpt-4o", agentId: "exec" },
         });
 
         expect(result.success).toBe(true);
