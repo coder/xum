@@ -21,7 +21,7 @@ if (baseUrl == null || token == null || token === "") {
 
 const SCRIPT_PATH = "workflows/smoke.js";
 const SCRIPT_SOURCE =
-  "export default function workflow({ args }) { return { reportMarkdown: 'ok', sum: args.a + args.b }; }\n";
+  "export default function workflow({ args }) { return { reportMarkdown: `sum=${args.a + args.b}` }; }\n";
 
 async function call(procedure, input) {
   const response = await fetch(new URL(`/api/${procedure}`, baseUrl), {
@@ -68,8 +68,8 @@ async function main() {
     scriptPath: SCRIPT_PATH,
     args: { a: 2, b: 3 },
   });
-  if (run.status !== "completed" || run.result?.sum !== 5) {
-    throw new Error(`workflow did not complete with sum 5: ${JSON.stringify(run)}`);
+  if (run.status !== "completed" || run.result?.reportMarkdown !== "sum=5") {
+    throw new Error(`workflow did not complete with sum=5: ${JSON.stringify(run)}`);
   }
   console.log(`workflow run OK: ${run.runId}`);
 }
