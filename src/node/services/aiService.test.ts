@@ -49,7 +49,6 @@ import { DurableWatchers } from "@/node/services/watchers/durableWatchers";
 import {
   createTestConfig,
   createWorkspaceServiceMocks,
-  makeWorkspaceTurnCreateMock,
   saveLocalParentWorkspace,
 } from "@/node/services/taskService.testHarness";
 import { createWorkspaceTurnManagerHarness } from "@/node/services/workspaceTurnManager.testHarness";
@@ -147,7 +146,7 @@ import {
   DEBUG_LLM_REQUEST_MAX_BYTES,
   DEBUG_LLM_REQUEST_MAX_WORKSPACES,
 } from "@/constants/debugLlmRequest";
-import { Ok } from "@/common/types/result";
+import { Ok, type Result } from "@/common/types/result";
 import { nodeRuntimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
 
 // Captured before any test spies on the module, so a test can still build the
@@ -8213,31 +8212,37 @@ describe("AIService durable watchers for delegated work", () => {
     return { config, projectPath };
   }
 
-  /** `ownerWorkspaceId` delegates a turn to a new workspace, as task(kind: "workspace") does. */
+  /**
+   * `ownerWorkspaceId` delegates a turn to the new workspace `targetId`, as task(kind: "workspace")
+   * does. The create stands in for WorkspaceService.create: it adds the row and stamps the
+   * delegated creator, as production does from `delegatedCreation`.
+   */
   async function delegate(
     config: Config,
     projectPath: string,
-    ownerWorkspaceId: string
+    ownerWorkspaceId: string,
+    targetId: string
   ): Promise<Delegation> {
-    const createRow = makeWorkspaceTurnCreateMock(config, projectPath);
-    const create = mock(async (...args: Parameters<WorkspaceHost["create"]>) => {
-      const created = await createRow(...args);
-      // As WorkspaceService.create stamps a delegated target's creator.
-      const creatorId = args[8]?.delegatedCreation?.ownerWorkspaceId;
-      if (created.success && creatorId != null) {
+    const create = mock(
+      async (
+        ...args: Parameters<WorkspaceHost["create"]>
+      ): Promise<Result<{ metadata: WorkspaceMetadata }>> => {
+        const creatorId = args[8]?.delegatedCreation?.ownerWorkspaceId;
         await config.editConfig((cfg) => {
-          for (const project of cfg.projects.values()) {
-            for (const workspace of project.workspaces) {
-              if (workspace.id === created.data.metadata.id) {
-                workspace.creatorWorkspaceId = creatorId;
-              }
-            }
-          }
+          cfg.projects.get(projectPath)?.workspaces.push({
+            path: path.join(projectPath, targetId),
+            id: targetId,
+            name: targetId,
+            title: "CI watch",
+            runtimeConfig: { type: "local" },
+            tags: args[7],
+            ...(creatorId != null ? { creatorWorkspaceId: creatorId } : {}),
+          });
           return cfg;
         });
+        return Ok({ metadata: createLocalWorkspaceMetadata(targetId, projectPath) });
       }
-      return created;
-    });
+    );
     const sendMessage = mock(
       (_workspaceId: string, _message: string, _options?: { muxMetadata?: MuxMessageMetadata }) =>
         Promise.resolve(Ok(undefined))
@@ -8251,9 +8256,16 @@ describe("AIService durable watchers for delegated work", () => {
       workspace: { mode: "new" },
     });
     nodeAssert(created.success, created.success ? "" : created.error);
-    const [targetId, , options] = sendMessage.mock.calls[0] ?? [];
-    nodeAssert(targetId != null && options?.muxMetadata != null, "the turn was sent");
+    const [sentTo, , options] = sendMessage.mock.calls[0] ?? [];
+    nodeAssert(sentTo === targetId && options?.muxMetadata != null, "the turn was sent");
     return { targetId, muxMetadata: options.muxMetadata };
+  }
+
+  /** The config row of `workspaceId`. */
+  function rowOf(config: Config, workspaceId: string) {
+    return [...config.loadConfigOrDefault().projects.values()]
+      .flatMap((project) => project.workspaces)
+      .find((workspace) => workspace.id === workspaceId);
   }
 
   /** Arms a durable watcher in `workspaceId` through the tool configuration its stream builds. */
@@ -8341,13 +8353,9 @@ describe("AIService durable watchers for delegated work", () => {
   it("a turn a sub-agent delegates with task(kind: workspace) is refused, as the sub-agent is", async () => {
     using root = new DisposableTempDir("delegated-durable-laundered");
     const { config, projectPath } = await ownerWithSubAgent(root.path);
-    const delegation = await delegate(config, projectPath, SUB_AGENT);
+    const delegation = await delegate(config, projectPath, SUB_AGENT, "created001");
     // The path: the sub-agent's new workspace has no parentWorkspaceId, only its creator.
-    const target = config.findWorkspace(delegation.targetId);
-    const row = config
-      .loadConfigOrDefault()
-      .projects.get(target?.projectPath ?? "")
-      ?.workspaces.find((workspace) => workspace.id === delegation.targetId);
+    const row = rowOf(config, delegation.targetId);
     expect([row?.creatorWorkspaceId, row?.parentWorkspaceId]).toEqual([SUB_AGENT, undefined]);
     expect(delegation.muxMetadata).toMatchObject({ ownerWorkspaceId: SUB_AGENT });
     const result = await armDurableWatcher(root.path, delegation.targetId, delegation.muxMetadata);
@@ -8357,7 +8365,7 @@ describe("AIService durable watchers for delegated work", () => {
   it("a turn a top-level workspace delegates is refused, as its sub-agent is", async () => {
     using root = new DisposableTempDir("delegated-durable-owner");
     const { config, projectPath } = await ownerWithSubAgent(root.path);
-    const delegation = await delegate(config, projectPath, OWNER);
+    const delegation = await delegate(config, projectPath, OWNER, "created001");
     const result = await armDurableWatcher(root.path, delegation.targetId, delegation.muxMetadata);
     expect(outcomeOf(result)).toContain(SUB_AGENT_REFUSAL);
   });
@@ -8368,8 +8376,24 @@ describe("AIService durable watchers for delegated work", () => {
   it("an uncorrelated turn in a workspace a sub-agent created is refused", async () => {
     using root = new DisposableTempDir("delegated-durable-after");
     const { config, projectPath } = await ownerWithSubAgent(root.path);
-    const delegation = await delegate(config, projectPath, SUB_AGENT);
+    const delegation = await delegate(config, projectPath, SUB_AGENT, "created001");
     expect(outcomeOf(await armDurableWatcher(root.path, delegation.targetId))).toContain(
+      SUB_AGENT_REFUSAL
+    );
+  });
+
+  // Two levels down: the sub-agent's delegated turn delegates again. Its workspace's creator is a
+  // created workspace, so only the creator chain shows the sub-agent.
+  it("a workspace that a sub-agent's delegated workspace creates is refused, through the creator chain", async () => {
+    using root = new DisposableTempDir("delegated-durable-grandchild");
+    const { config, projectPath } = await ownerWithSubAgent(root.path);
+    const child = await delegate(config, projectPath, SUB_AGENT, "created001");
+    const grandchild = await delegate(config, projectPath, child.targetId, "created002");
+    expect(rowOf(config, grandchild.targetId)?.creatorWorkspaceId).toBe(child.targetId);
+    expect(
+      outcomeOf(await armDurableWatcher(root.path, grandchild.targetId, grandchild.muxMetadata))
+    ).toContain(SUB_AGENT_REFUSAL);
+    expect(outcomeOf(await armDurableWatcher(root.path, grandchild.targetId))).toContain(
       SUB_AGENT_REFUSAL
     );
   });
@@ -8379,7 +8403,7 @@ describe("AIService durable watchers for delegated work", () => {
   it("the user's own turn in a workspace a top-level owner created arms the watcher", async () => {
     using root = new DisposableTempDir("delegated-durable-user");
     const { config, projectPath } = await ownerWithSubAgent(root.path);
-    const delegation = await delegate(config, projectPath, OWNER);
+    const delegation = await delegate(config, projectPath, OWNER, "created001");
     expect(outcomeOf(await armDurableWatcher(root.path, delegation.targetId))).toBe("armed");
     expect(outcomeOf(await armDurableWatcher(root.path, OWNER))).toBe("armed");
   });
