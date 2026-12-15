@@ -71,6 +71,7 @@ import {
   isWorktreeRuntime,
   normalizeRuntimeEnablement,
   RUNTIME_ENABLEMENT_IDS,
+  withoutCoderWorkspaceOwnership,
   type RuntimeEnablementId,
 } from "@/common/types/runtime";
 import {
@@ -4618,6 +4619,13 @@ export class Config {
       ...metadata,
       namedWorkspacePath: workspacePath,
     };
+
+    // A sub-agent sharing its parent's checkout runs on the parent's Coder workspace and never
+    // owns it. Rows older builds wrote copied the parent's ownership; healed here, every reader
+    // (the Coder lifecycle hooks, the archive guards, removal) sees the row as non-owning.
+    if (metadata.taskIsolation === "none") {
+      result.runtimeConfig = withoutCoderWorkspaceOwnership(metadata.runtimeConfig);
+    }
 
     // Check for incompatible runtime configs (from newer xum versions)
     if (isIncompatibleRuntimeConfig(metadata.runtimeConfig)) {

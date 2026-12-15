@@ -117,7 +117,7 @@ export async function emitTurnEnvelope(params: {
   /** Post-compaction attachments injected this turn (model-visible). */
   postCompactionAttachments?: PostCompactionAttachment[] | null;
   /**
-   * Partial-output continuation a refusal fallback appended to its request
+   * The turn's kept tool calls a refusal fallback appended to its request
    * (model-visible but never persisted to chat.jsonl at this sequence).
    */
   partialContinuationMessage?: MuxMessage | null;

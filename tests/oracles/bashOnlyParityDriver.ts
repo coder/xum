@@ -1069,7 +1069,7 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
     session.goalActions.push(
       silentContinuationGoalAction(
         streamEnd,
-        hasNoInteractiveUser(false, interactive ? undefined : HEADLESS_POLICY)
+        hasNoInteractiveUser(interactive ? undefined : HEADLESS_POLICY)
       )
     );
   }

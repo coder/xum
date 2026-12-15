@@ -129,6 +129,12 @@ that model's fallback chain. Chains apply only to refusals, never to quota,
 auth, or network errors. Edit them under **Settings → Models → Model
 Fallbacks**, or in `~/.xum/config.json` under `modelFallbacks`.
 
+A refused response is incomplete, so Xum discards it. The turn keeps its output
+up to the last tool call, and the text and thinking the refused model wrote
+after that leave the message. The fallback model continues from there. In a turn
+with no tool call, it answers from the start. Clients that only append output
+(`xum run` and ACP editors) cannot take back text they already printed.
+
 Two cases follow Anthropic's guidance for Claude Fable 5.2:
 
 - Anthropic recommends no fallback for a `reasoning_extraction` refusal: the
