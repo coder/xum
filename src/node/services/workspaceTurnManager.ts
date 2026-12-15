@@ -647,6 +647,8 @@ async function resolveWorkspaceTurnTrunkBranch(
 
 /** A createWorkspaceTurn caller that waits for a parallel slot instead of failing. */
 interface ParallelSlotWaiter {
+  /** The calls ahead of it in this backend's line: each will take a slot that frees before it. */
+  callsAhead: () => number;
   onLimitReached: (running: number, maxParallel: number) => void;
   abortSignal?: AbortSignal;
 }
@@ -672,9 +674,16 @@ function changedSlotWaits(
   };
 }
 
-/** A createWorkspaceTurnWhenSlotFree call in this backend's line for a parallel slot. */
-interface WaitingForParallelSlot {
-  wake: () => void;
+/**
+ * A createWorkspaceTurnWhenSlotFree call's place in this backend's line for a parallel slot, held
+ * from its first try to its last, so a new call queues behind the calls already in line and a
+ * woken call that another creation beats to its slot keeps its place.
+ */
+interface ParallelSlotTicket {
+  /** Set while the call waits: resolves that wait. */
+  wake?: () => void;
+  /** Whether the call has waited, so it hears its place in line. */
+  waited: boolean;
   /** Its 1-based place in the line, after each change to the line. */
   placed: (place: number) => void;
 }
@@ -684,7 +693,8 @@ const PARALLEL_SLOT_WAIT_INTERRUPTED =
 
 /**
  * Refuses a turn while maxParallelAgentTasks turns are active, telling a caller that waits. A
- * waiting caller interrupted after it was woken is refused too, so no stopped call starts work.
+ * waiting caller also leaves a free slot to each call ahead of it in line. A waiting caller
+ * interrupted after it was woken is refused too, so no stopped call starts work.
  */
 function claimParallelSlot(
   activeCount: number,
@@ -692,7 +702,7 @@ function claimParallelSlot(
   waiter: ParallelSlotWaiter | undefined
 ): Result<void, string> {
   if (waiter?.abortSignal?.aborted === true) return Err(PARALLEL_SLOT_WAIT_INTERRUPTED);
-  if (activeCount < maxParallel) return Ok(undefined);
+  if (activeCount + (waiter?.callsAhead() ?? 0) < maxParallel) return Ok(undefined);
   waiter?.onLimitReached(activeCount, maxParallel);
   return Err(
     `Task.createWorkspaceTurn: maxParallelAgentTasks exceeded (active=${activeCount}, max=${maxParallel})`
@@ -1145,10 +1155,11 @@ export class WorkspaceTurnManager {
   private readonly workspaceLifecycleLocks = new MutexMap<string>();
   private readonly pendingWorkspaceTurnWaitersByHandleId = new Map<string, WorkspaceTurnWaiter[]>();
   /**
-   * Wakes of createWorkspaceTurnWhenSlotFree calls that wait for a parallel slot, oldest first.
-   * Nothing of such a call is persisted or provisioned yet, so a restart only ends its tool call.
+   * This backend's createWorkspaceTurnWhenSlotFree calls, oldest first, from their first try to
+   * their last. Nothing of a waiting call is persisted or provisioned yet, so a restart only ends
+   * its tool call.
    */
-  private readonly parallelSlotWaiters: WaitingForParallelSlot[] = [];
+  private readonly parallelSlotLine: ParallelSlotTicket[] = [];
   /**
    * How often waiting calls recheck capacity while any wait. A slot another backend frees sends
    * this backend no signal, so its waiters would otherwise wait for an unrelated local event.
@@ -1895,9 +1906,11 @@ export class WorkspaceTurnManager {
 
   /**
    * createWorkspaceTurn for a caller that queues over maxParallelAgentTasks, as a sub-agent does
-   * (the task tool). With no free slot the call waits, persisting and provisioning nothing, until
-   * the task queue drain wakes it (wakeParallelSlotWaiters), and then tries again. `onSlotWait`
-   * hears its place in line when it starts to wait and each time the place changes.
+   * (the task tool). The call takes its place in this backend's line at once. With no slot free
+   * for it (claimParallelSlot leaves one to each call ahead), it waits, persisting and
+   * provisioning nothing, until the task queue drain wakes it (wakeParallelSlotWaiters), and then
+   * tries again from the same place. `onSlotWait` hears its place in line when it starts to wait
+   * and each time the place changes.
    */
   async createWorkspaceTurnWhenSlotFree(
     args: WorkspaceTurnCreateArgs & {
@@ -1907,30 +1920,72 @@ export class WorkspaceTurnManager {
   ): Promise<Result<WorkspaceTurnCreateResult, string>> {
     const { abortSignal, onSlotWait, ...turnArgs } = args;
     const tellSlotWait = onSlotWait != null ? changedSlotWaits(onSlotWait) : undefined;
-    for (let woken = false; ; woken = true) {
-      const limit = { reached: false, running: 0, maxParallel: 0 };
+    const limit = { running: 0, maxParallel: 0 };
+    const ticket: ParallelSlotTicket = {
+      waited: false,
+      placed: (place) => tellSlotWait?.({ place, ...limit }),
+    };
+    this.parallelSlotLine.push(ticket);
+    try {
+      return await this.createWorkspaceTurnInLine(turnArgs, { ticket, limit, abortSignal });
+    } finally {
+      this.leaveParallelSlotLine(ticket);
+    }
+  }
+
+  private async createWorkspaceTurnInLine(
+    turnArgs: WorkspaceTurnCreateArgs,
+    place: {
+      ticket: ParallelSlotTicket;
+      limit: { running: number; maxParallel: number };
+      abortSignal: AbortSignal | undefined;
+    }
+  ): Promise<Result<WorkspaceTurnCreateResult, string>> {
+    const { ticket, limit, abortSignal } = place;
+    // An owner whose own turn holds a slot cannot wait (below), so the line never holds it back.
+    let ownerHoldsSlot = false;
+    for (;;) {
+      let limitReached = false;
       const created = await this.createWorkspaceTurn({
         ...turnArgs,
         parallelSlotWaiter: {
+          callsAhead: () => (ownerHoldsSlot ? 0 : this.parallelSlotLine.indexOf(ticket)),
           onLimitReached: (running, maxParallel) => {
-            Object.assign(limit, { reached: true, running, maxParallel });
+            limitReached = true;
+            Object.assign(limit, { running, maxParallel });
           },
           abortSignal,
         },
       });
-      if (!limit.reached) {
-        // A woken call that failed for another reason left its slot to the next waiting call.
-        if (woken) this.taskHost.scheduleMaybeStartQueuedTasks();
+      if (!limitReached || ownerHoldsSlot) return created;
+      // An owner whose own turn holds a slot is refused when no slot is free, as before waiting
+      // existed: waiting while holding it can deadlock a tree, and lending it lets each nested
+      // level add a turn. A slot free but left to the calls in line is its to take.
+      if (await this.ownerHoldsParallelSlot(turnArgs.ownerWorkspaceId)) {
+        ownerHoldsSlot = true;
+        if (limit.running < limit.maxParallel) continue;
         return created;
       }
-      // An owner whose own turn holds a slot is refused, as before waiting existed: waiting while
-      // holding it can deadlock a tree, and lending it lets each nested level add a turn.
-      if (await this.ownerHoldsParallelSlot(args.ownerWorkspaceId)) return created;
-      const waited = await this.waitForParallelSlot(abortSignal, (place) =>
-        tellSlotWait?.({ place, running: limit.running, maxParallel: limit.maxParallel })
-      );
+      const waited = await this.waitForParallelSlot(ticket, abortSignal);
       if (!waited.success) return waited;
     }
+  }
+
+  /**
+   * Takes a call out of the line once it has started its turn or given up. The calls behind it
+   * counted it as ahead of them, so a slot it left (one it was woken for and could not use, or one
+   * held back for it) may be theirs now: the drain wakes them.
+   */
+  private leaveParallelSlotLine(ticket: ParallelSlotTicket): void {
+    const index = this.parallelSlotLine.indexOf(ticket);
+    if (index !== -1) this.parallelSlotLine.splice(index, 1);
+    if (this.parallelSlotLine.length === 0) {
+      clearInterval(this.parallelSlotRecheck);
+      this.parallelSlotRecheck = undefined;
+      return;
+    }
+    this.reportParallelSlotPlaces();
+    this.taskHost.scheduleMaybeStartQueuedTasks();
   }
 
   /**
@@ -1956,20 +2011,20 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * Waits until wakeParallelSlotWaiters wakes this call or the caller aborts. `placed` hears the
-   * call's place in line when it joins the line and after each change to the line.
+   * Waits until wakeParallelSlotWaiters wakes this call or the caller aborts. The call keeps its
+   * place in line; it hears that place when it first waits and after each change to the line.
    */
   private async waitForParallelSlot(
-    abortSignal: AbortSignal | undefined,
-    placed: (place: number) => void
+    ticket: ParallelSlotTicket,
+    abortSignal: AbortSignal | undefined
   ): Promise<Result<void, string>> {
     const interrupted = Err(PARALLEL_SLOT_WAIT_INTERRUPTED);
     if (abortSignal?.aborted) return interrupted;
     const wake = Promise.withResolvers<boolean>();
-    const waiter: WaitingForParallelSlot = { wake: () => wake.resolve(true), placed };
     const onAbort = () => wake.resolve(false);
-    this.parallelSlotWaiters.push(waiter);
-    waiter.placed(this.parallelSlotWaiters.length);
+    ticket.wake = () => wake.resolve(true);
+    ticket.waited = true;
+    ticket.placed(this.parallelSlotLine.indexOf(ticket) + 1);
     this.parallelSlotRecheck ??= setInterval(
       () => this.taskHost.scheduleMaybeStartQueuedTasks(),
       this.parallelSlotRecheckMs
@@ -1981,35 +2036,31 @@ export class WorkspaceTurnManager {
       return (await wake.promise) ? Ok(undefined) : interrupted;
     } finally {
       abortSignal?.removeEventListener("abort", onAbort);
-      const index = this.parallelSlotWaiters.indexOf(waiter);
-      if (index !== -1) this.parallelSlotWaiters.splice(index, 1);
-      this.reportParallelSlotPlaces();
-      if (this.parallelSlotWaiters.length === 0) {
-        clearInterval(this.parallelSlotRecheck);
-        this.parallelSlotRecheck = undefined;
-      }
+      ticket.wake = undefined;
     }
   }
 
   /**
-   * Wakes as many waiting createWorkspaceTurnWhenSlotFree calls as slots are free, oldest first.
-   * TaskService's queue drain calls it after queued sub-agents took their slots. A woken call
-   * claims its slot under the task-creation lock, and waits again if another creation took it.
+   * Wakes the waiting calls among the first in line, one per free slot: claimParallelSlot admits
+   * exactly those. TaskService's queue drain calls it after queued sub-agents took their slots. A
+   * woken call claims its slot under the task-creation lock, and waits again, in the same place,
+   * if another creation took it.
    */
   async wakeParallelSlotWaiters(): Promise<void> {
-    if (this.parallelSlotWaiters.length === 0) return;
+    if (this.parallelSlotLine.length === 0) return;
     const cfg = this.config.loadConfigOrDefault();
     const freeSlots =
       (cfg.taskSettings ?? DEFAULT_TASK_SETTINGS).maxParallelAgentTasks -
       this.taskHost.countActiveAgentTasks(cfg) -
       (await this.countActiveWorkspaceTurns());
-    for (const waiter of this.parallelSlotWaiters.splice(0, freeSlots)) waiter.wake();
-    this.reportParallelSlotPlaces();
+    for (const ticket of this.parallelSlotLine.slice(0, Math.max(0, freeSlots))) ticket.wake?.();
   }
 
-  /** Tells each waiting call its place in line (changedSlotWaits drops a repeat). */
+  /** Tells each call that has waited its place in line (changedSlotWaits drops a repeat). */
   private reportParallelSlotPlaces(): void {
-    this.parallelSlotWaiters.forEach((waiter, index) => waiter.placed(index + 1));
+    this.parallelSlotLine.forEach((ticket, index) => {
+      if (ticket.waited) ticket.placed(index + 1);
+    });
   }
 
   async createWorkspaceTurn(

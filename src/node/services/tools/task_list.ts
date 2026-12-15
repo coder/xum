@@ -79,14 +79,14 @@ function taskListStatusFromExecution(status: WorkspaceTurnTaskStatus): TaskListS
 const INACTIVE_CHILD_RETENTION_NOTE = `Inactive persistent children remain available under stable task IDs. Rows with bestOf metadata are temporary grouped candidates rather than standalone bench members; after their results and artifacts are consumed and no same-candidate follow-up is expected, remove them with task_remove. Keep each parent's direct standalone bench role-based: aim for at most ${SUBAGENT_REUSABLE_BENCH_TARGET} and keep it below ${SUBAGENT_REUSABLE_BENCH_EXCLUSIVE_LIMIT}. Prefer reawakening relevant context and use task_retitle when responsibility changes; prune substantially overlapping, obsolete, or least-useful inactive roles with task_remove when the bench exceeds those bounds. Do not sweep a small bench merely because a turn, task, or PR ended. A reawakened child keeps its checkout, so for repository-dependent work verify the retained snapshot or tell it to synchronize. Interrupted children were stopped before a terminal report; reawaken and ask them to finalize if their work should count as completed.`;
 
 const TREE_SCOPE_NOTE =
-  'Rows (including the root "workspace" row) are addressable via task_send_message, except your own "self" row, best-of candidate rows (`bestOf` metadata, refused to preserve candidate independence), and non-descendant rows in terminal states like reported/interrupted (peers cannot reactivate a task — only its parent can); ' +
-  "the relationship field is computed relative to this workspace. main_chat/side_chat rows are direct side-chat ↔ own-main links, and tagged rows are root chats sharing your user-set messaging @tag; all are explicit-messaging addresses only, not task ancestry or lifecycle control.";
+  'Rows (including the root "workspace" row) are addressable via task_send_message, except your own "self" row, best-of candidate rows (`bestOf` metadata, refused to preserve candidate independence), and rows in terminal states like reported/interrupted other than your own sub-agents and theirs (peers cannot reactivate a task — only a workspace up its parent chain can); ' +
+  'the relationship field is computed relative to this workspace, and a workspace that task(kind:"workspace") created lists as a "workspace" row at its place in the tree. main_chat/side_chat rows are direct side-chat ↔ own-main links, and tagged rows are root chats sharing your user-set messaging @tag; all are explicit-messaging addresses only, not task ancestry or lifecycle control.';
 
 const TREE_SCOPE_RESTRICTED_NOTE =
   "This workspace cannot send or receive peer messages (best-of candidates stay independent; workflow-owned tasks communicate through the workflow journal), so only self/descendant rows are listed; descendants remain addressable via task_send_message guidance.";
 
 const INSTANCE_SCOPE_NOTE =
-  'Rows are local/worktree root workspaces in this Xum instance and an availability snapshot. Unrelated roots must have consented (newly created roots are opted in by default, task(kind:"workspace") targets once their first turn ends; others enable it in their workspace settings); absent or revoked consent hides them, including from searches and counts. Non-local or unresolved runtimes, archived, user-stopped, stopping, and delegated-turn roots are omitted, and a listed target can still refuse if its state changes (including consent, runtime, or a delegated turn starting on it). ' +
+  'Rows are local/worktree root workspaces in this Xum instance and an availability snapshot. Your own line of creators lists too; other workspaces of your own task tree list under scope tree instead. Unrelated roots must have consented (newly created roots are opted in by default, task(kind:"workspace") targets once their first turn ends; others enable it in their workspace settings); absent or revoked consent hides them, including from searches and counts. Non-local or unresolved runtimes, archived, user-stopped, stopping, and delegated-turn roots are omitted, and a listed target can still refuse if its state changes (including consent, runtime, or a delegated turn starting on it). ' +
   'Message them with task_send_message — "unrelated" rows receive your text as an untrusted agent message, delivered at their next tool boundary while they are busy (or after the turn, if they chose that), under their own agent/model settings; discovery grants no additional control. Your own "self" row is not addressable.';
 
 // The tree note promises self/descendant rows, which would be false here: a restricted caller
@@ -231,6 +231,36 @@ function shouldHideArchivedWorkspaceTurn(
   );
 }
 
+/**
+ * The workspaces task(kind: "workspace") created in the caller's creator tree: plain workspaces
+ * with no task lifecycle, listed by their tree relationship and depth like the root row.
+ */
+function createdWorkspaceRows(
+  tree: TaskTreeAgentsResult,
+  includeWorkspaces: boolean
+): TaskListToolSuccessResult["tasks"] {
+  if (!includeWorkspaces) return [];
+  return (tree.createdWorkspaces ?? []).map((workspace) => ({
+    taskId: workspace.workspaceId,
+    status: "workspace" as const,
+    ...(workspace.title != null ? { title: workspace.title } : {}),
+    relationship: workspace.relationship,
+    depth: workspace.depth,
+  }));
+}
+
+/**
+ * Peer admission decides what a row the caller reaches on the peer path can receive: a sibling,
+ * an ancestor, or a descendant below a workspace that task(kind:"workspace") created.
+ */
+function isPeerRow(task: TaskTreeAgentsResult["tasks"][number]): boolean {
+  return (
+    task.relationship === "sibling" ||
+    task.relationship === "ancestor" ||
+    task.reachedOnPeerPath === true
+  );
+}
+
 /** Direct links are plain messaging addresses, not owned tasks or execution handles. */
 function relatedChatRows(
   tree: TaskTreeAgentsResult,
@@ -248,9 +278,10 @@ function relatedChatRows(
 }
 
 /**
- * scope:"tree" — peer-discovery view: every agent workspace in the caller's task tree plus the
- * root workspace row and direct main/side-chat messaging links. Workflow runs, workspace turns,
- * and bash processes stay descendants-only.
+ * scope:"tree" — peer-discovery view: every agent workspace in the caller's creator tree, the
+ * workspaces task(kind: "workspace") created in it, the root workspace row and direct
+ * main/side-chat messaging links. Workflow runs, workspace turns, and bash processes stay
+ * descendants-only.
  */
 async function executeTreeScope(
   taskService: TaskService,
@@ -286,41 +317,40 @@ async function executeTreeScope(
   }
 
   tasks.push(...relatedChatRows(tree, statusFilter.has("workspace")));
+  tasks.push(...createdWorkspaceRows(tree, statusFilter.has("workspace")));
 
   const resolveAgentExecution =
     taskService.getDescendantAgentTaskExecutionSnapshot?.bind(taskService);
   for (const task of tree.tasks) {
     let status: TaskListStatus = task.status;
     let executionStatus = task.executionStatus;
-    // The live execution overlay is ancestor-scoped; non-descendant rows fall back to the
-    // persisted execution status, which is close enough for peer discovery.
+    const peerRow = isPeerRow(task);
+    // The live execution overlay is ancestor-scoped; peer rows fall back to the persisted
+    // execution status, which is close enough for peer discovery.
     if (
       task.executionTaskId != null &&
       task.relationship === "descendant" &&
+      !peerRow &&
       resolveAgentExecution != null
     ) {
       const resolvedExecution = await resolveAgentExecution(workspaceId, task.taskId);
       executionStatus = resolvedExecution?.record?.status ?? executionStatus;
     }
     // Peer admission accepts only a RUNNING execution mirror: overlaying a queued/starting
-    // reawakening onto a sibling/ancestor row would advertise a target task_send_message always
-    // refuses. Those rows keep their stable terminal status, which the note already marks
-    // unaddressable. Descendant/self rows keep the full overlay (guidance may target any state).
+    // reawakening onto a peer row would advertise a target task_send_message always refuses.
+    // Those rows keep their stable terminal status, which the note already marks unaddressable.
+    // Rows on the lifecycle path keep the full overlay (guidance may target any state).
     const hideUnadmittedReawakening =
-      (task.relationship === "sibling" || task.relationship === "ancestor") &&
-      (executionStatus === "queued" || executionStatus === "starting");
+      peerRow && (executionStatus === "queued" || executionStatus === "starting");
     if (executionStatus != null && !hideUnadmittedReawakening) {
       status = taskListStatusFromExecution(executionStatus);
     }
     // Initially queued/starting peers (waiting for launch capacity — no execution overlay, the
     // STABLE status is nonterminal) are also unaddressable: sendAgentPeerMessage refuses those
     // statuses outright because only the parent may edit a queued launch prompt. Hide the row
-    // so the note's "nonterminal ⇒ addressable" claim stays true; descendant/self rows keep
-    // every state (guidance may target them).
-    if (
-      (task.relationship === "sibling" || task.relationship === "ancestor") &&
-      (status === "queued" || status === "starting")
-    ) {
+    // so the note's "nonterminal ⇒ addressable" claim stays true; rows on the lifecycle path
+    // keep every state (guidance may target them).
+    if (peerRow && (status === "queued" || status === "starting")) {
       continue;
     }
     if (!statusFilter.has(status)) {
@@ -329,6 +359,7 @@ async function executeTreeScope(
     const {
       executionTaskId: _executionTaskId,
       executionStatus: _executionStatus,
+      reachedOnPeerPath: _reachedOnPeerPath,
       ...publicTask
     } = task;
     tasks.push({ ...publicTask, status });
