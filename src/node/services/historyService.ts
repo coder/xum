@@ -2203,7 +2203,8 @@ export class HistoryService {
           chat: this.getChatHistoryPath(workspaceId),
           archive: this.getChatArchivePath(workspaceId),
         },
-        this.files
+        this.files,
+        this.scanLimits
       );
     const readPair = async (pair: OpenHistorySnapshot) => {
       try {
