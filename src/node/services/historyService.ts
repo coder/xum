@@ -1068,17 +1068,26 @@ export class HistoryService {
     workspaceId: string,
     recover: (assertStillOwned: () => Promise<void>) => Promise<void>
   ): Promise<void> {
-    await this.withHistoryWriteFileLock(workspaceId, async (assertStillOwned) => {
-      // Recovery must never resurrect files inside a session directory removal is deleting;
-      // the read proceeds against whatever remains.
-      if (await isWorkspaceRemovalTombstoned(this.config.rootDir, workspaceId, this.files)) {
-        return;
-      }
-      await this.getAppendProvenance(workspaceId).runMutation(
-        () => recover(assertStillOwned),
-        assertStillOwned
-      );
-    });
+    await this.withHistoryWriteFileLock(workspaceId, (assertStillOwned) =>
+      this.recoverTruncateHoldingWriteLock(workspaceId, recover, assertStillOwned)
+    );
+  }
+
+  /** recoverTruncateUnderWriteLock for a read path that holds the history write lock. */
+  private async recoverTruncateHoldingWriteLock(
+    workspaceId: string,
+    recover: (assertStillOwned: () => Promise<void>) => Promise<unknown>,
+    assertStillOwned: () => Promise<void>
+  ): Promise<void> {
+    // Recovery must never resurrect files inside a session directory removal is deleting;
+    // the read proceeds against whatever remains.
+    if (await isWorkspaceRemovalTombstoned(this.config.rootDir, workspaceId, this.files)) {
+      return;
+    }
+    await this.getAppendProvenance(workspaceId).runMutation(
+      () => recover(assertStillOwned),
+      assertStillOwned
+    );
   }
 
   private readonly emptyErroredReplyDeletedListeners = new Set<
@@ -1950,7 +1959,7 @@ export class HistoryService {
 
   /**
    * Read and parse messages from a byte offset to the end of a history file.
-   * Self-healing: skips malformed JSON lines the same way readChatHistory does.
+   * Self-healing: skips malformed JSON lines (parseHistoryRow).
    */
   private async readHistoryFromOffset(
     file: PinnedHistoryFile,
@@ -1999,41 +2008,6 @@ export class HistoryService {
     } finally {
       if (pinned !== file) await fh.close();
     }
-  }
-
-  /**
-   * Read raw messages from a history JSONL file.
-   * Returns empty array if the file doesn't exist.
-   * Skips malformed JSON lines to prevent data loss from corruption.
-   */
-  private async readMessagesFromFile(filePath: string, logLabel: string): Promise<MuxMessage[]> {
-    const data = await this.readExistingFile(filePath);
-    return data === null
-      ? []
-      : this.parseMessages(data, logLabel, (value) =>
-          isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null
-        );
-  }
-
-  /**
-   * Read raw messages from the active chat.jsonl (does not include partial.json
-   * or the sealed archive).
-   */
-  private async readChatHistory(workspaceId: string): Promise<MuxMessage[]> {
-    return this.readMessagesFromFile(
-      this.getChatHistoryPath(workspaceId),
-      `${workspaceId}/${this.CHAT_FILE}`
-    );
-  }
-
-  /**
-   * Read raw messages from the sealed chat-archive.jsonl (pre-boundary history).
-   */
-  private async readArchivedHistory(workspaceId: string): Promise<MuxMessage[]> {
-    return this.readMessagesFromFile(
-      this.getChatArchivePath(workspaceId),
-      `${workspaceId}/${this.CHAT_ARCHIVE_FILE}`
-    );
   }
 
   // ── Forward/backward iteration infrastructure ────────────────────────────
@@ -2169,7 +2143,8 @@ export class HistoryService {
    * chat.jsonl is only replaced (see getStatusHistorySuffix), so reads that stop at the sizes
    * captured at open keep seeing that pair after the lock is released, and other backends'
    * writes wait only for the open. Windows holds the lock for the read
-   * (PINNED_SCAN_RELEASES_HISTORY_LOCK). `lock: "held"` is for a caller that holds it already.
+   * (PINNED_SCAN_RELEASES_HISTORY_LOCK). `lock: "held"` is for a caller that holds it already,
+   * and so has run the writers' truncate recovery under it.
    */
   private async withHistoryPair<T>(
     workspaceId: string,
@@ -2192,10 +2167,34 @@ export class HistoryService {
       }
     };
     if (lock === "held") return readPair(await open());
+    const openRecovered = (assertStillOwned: () => Promise<void>) =>
+      this.openHistoryPairRecovered(workspaceId, open, assertStillOwned);
     if (PINNED_SCAN_RELEASES_HISTORY_LOCK) {
-      return readPair(await this.withHistoryWriteFileLock(workspaceId, open));
+      return readPair(await this.withHistoryWriteFileLock(workspaceId, openRecovered));
     }
-    return this.withHistoryWriteFileLock(workspaceId, async () => readPair(await open()));
+    return this.withHistoryWriteFileLock(workspaceId, async (assertStillOwned) =>
+      readPair(await openRecovered(assertStillOwned))
+    );
+  }
+
+  /**
+   * `open` under the history write lock, after the truncate recovery a crash left behind. The
+   * caller's recoverBeforeRead probed without the lock, so a backend that crashed inside a
+   * truncation after that probe left an archive and a chat.jsonl of two different histories.
+   */
+  private async openHistoryPairRecovered(
+    workspaceId: string,
+    open: () => Promise<OpenHistorySnapshot>,
+    assertStillOwned: () => Promise<void>
+  ): Promise<OpenHistorySnapshot> {
+    if (await this.truncateRecovery.pending(workspaceId)) {
+      await this.recoverTruncateHoldingWriteLock(
+        workspaceId,
+        (owned) => this.truncateRecovery.recoverBeforeWrite(workspaceId, owned),
+        assertStillOwned
+      );
+    }
+    return open();
   }
 
   /**
@@ -2801,15 +2800,15 @@ export class HistoryService {
         async () => {
           await this.ensureSealedHistoryRotatedUnlocked(workspaceId);
           // The two-pass reader: its clamp-to-oldest fallback needs the full boundary location.
+          // A skip past chat.jsonl's boundaries reads the archive too, so it reads a pinned pair.
           return Ok(
-            await readProviderHistoryFromLatestBoundary(
-              {
-                chat: this.getChatHistoryPath(workspaceId),
-                archive: this.getChatArchivePath(workspaceId),
-              },
-              skip,
-              { onBytesRead: observer?.onBytesRead },
-              this.files
+            await this.withHistoryPair(workspaceId, "take", (files) =>
+              readProviderHistoryFromLatestBoundary(
+                files,
+                skip,
+                { onBytesRead: observer?.onBytesRead },
+                this.files
+              )
             )
           );
         },
@@ -6184,9 +6183,11 @@ export class HistoryService {
     if (percentage <= 0) {
       return "none";
     }
-    const archivedMessages = await this.readArchivedHistory(workspaceId);
-    const chatMessages = await this.readChatHistory(workspaceId);
-    const messages = [...archivedMessages, ...chatMessages];
+    const messages: MuxMessage[] = [];
+    const read = await this.iterateFullHistory(workspaceId, "forward", (chunk) => {
+      messages.push(...chunk);
+    });
+    if (!read.success) throw new Error(read.error);
     if (messages.length === 0) {
       return "none";
     }

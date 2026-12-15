@@ -880,7 +880,10 @@ describe("TaskService", () => {
     expect(sendMessage).not.toHaveBeenCalled();
 
     releaseStop?.();
-    expect(await interrupting).toEqual(Ok({ workspaceId: "tree-root" }));
+    // This call ended the turn; its owner did not await it.
+    expect(await interrupting).toEqual(
+      Ok({ workspaceId: "tree-root", stopped: { ownerWaited: false } })
+    );
     // Once the stop settles, the idle root accepts peer messages again (fresh turn on delivery).
     expect(
       await taskService.sendAgentTreeMessage("child-a", "tree-root", "after the stop")
