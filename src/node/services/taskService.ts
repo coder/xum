@@ -2985,16 +2985,18 @@ function isVisibleInCreatorTree(
 /**
  * Whether a creator tree member lists as a created workspace: a plain workspace (no sub-agent),
  * reached on the peer path, which refuses an archived or removing target whatever the
- * relationship. A restricted caller sees only its descendants. The caller's own row always lists.
+ * relationship. When the caller or the workspace is isolated (a best-of candidate's or a workflow
+ * task's subtree), the peer path admits only guidance from above (refusePeerSendByIsolation), so
+ * the workspace lists only as the caller's descendant. The caller's own row always lists.
  */
 function isListedCreatedWorkspace(
   workspace: WorkspaceConfigEntry | undefined,
   relationship: TreeAgentRelationship,
-  callerRestricted: boolean
+  isolated: boolean
 ): workspace is WorkspaceConfigEntry {
   if (workspace == null || coerceNonEmptyString(workspace.parentWorkspaceId) != null) return false;
   if (relationship === "self") return true;
-  if (callerRestricted && relationship !== "descendant") return false;
+  if (isolated && relationship !== "descendant") return false;
   return (
     workspace.pendingRemoval == null &&
     !isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)
@@ -19703,7 +19705,8 @@ export class TaskService implements AgentTaskIntegration {
     return view.members.flatMap(({ id, depth }) => {
       const workspace = findWorkspaceEntry(cfg, id)?.workspace;
       const relationship = view.relationshipOf(id);
-      if (!isListedCreatedWorkspace(workspace, relationship, callerRestricted)) return [];
+      const isolated = callerRestricted || view.isolation.has(id);
+      if (!isListedCreatedWorkspace(workspace, relationship, isolated)) return [];
       const title = coerceNonEmptyString(workspace.title) ?? coerceNonEmptyString(workspace.name);
       return [{ workspaceId: id, ...(title != null ? { title } : {}), relationship, depth }];
     });
