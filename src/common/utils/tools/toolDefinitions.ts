@@ -478,7 +478,7 @@ function refineNewWorkspaceTaskArgs(args: TaskToolAgentArgs, issue: TaskToolArgs
   // A disposable workspace is removed when its turn settles, and its row is the only record of
   // its best-of group: the group would lose that candidate while its siblings still run.
   if (args.workspace?.disposable === true) {
-    issue("Best-of candidates cannot be disposable: omit workspace.disposable when n > 1", [
+    issue("Best-of candidates cannot be disposable: omit workspace.disposable, or set n to 1", [
       "workspace",
       "disposable",
     ]);

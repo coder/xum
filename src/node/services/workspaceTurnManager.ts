@@ -598,7 +598,7 @@ function createdWorkspaceBindingRefusal(
   }
   // A disposable row goes with its settled turn, and with it the candidate's group membership.
   return args.bestOf != null && args.workspace?.disposable === true
-    ? "a best-of candidate cannot be disposable"
+    ? "a best-of candidate cannot be disposable: omit workspace.disposable, or set n to 1"
     : null;
 }
 
