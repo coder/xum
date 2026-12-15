@@ -1,5 +1,9 @@
 import type { CompletedMessagePart } from "@/common/types/stream";
-import { bridgedCallsOfPart, type BridgedCallsByBashCall } from "@/common/utils/tools/bridgeCalls";
+import {
+  bridgedCallsOfPart,
+  NO_BRIDGED_CALLS,
+  type BridgedCallsByBashCall,
+} from "@/common/utils/tools/bridgeCalls";
 import {
   joinTurnStopReasons,
   TURN_STOP_PROMPT_MAX_CHARS,
@@ -8,6 +12,7 @@ import type { TurnStopContinueReason } from "@/node/services/events/eventSpine";
 import { isSuccessfulToolResult } from "@/node/services/aiServiceEventGuards";
 import type { SessionFiles } from "@/node/services/sessionFiles/sessionFiles";
 import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
+import { todoItemGivesWaitReason } from "@/common/utils/todoList";
 import {
   BASH_ONLY_TODO_TURN_END_NUDGE,
   TODO_TURN_END_NUDGE,
@@ -38,17 +43,18 @@ async function wroteTodosThroughBridge(
   const bashCalls = parts.flatMap((part) =>
     part.type === "dynamic-tool" && part.toolName === "bash" ? [part] : []
   );
-  if (bashCalls.length === 0) return false;
-  const bridged = await readBridgedCalls();
+  const bridged = bashCalls.length > 0 ? await readBridgedCalls() : NO_BRIDGED_CALLS;
   return bashCalls.some((part) =>
     bridgedCallsOfPart(bridged, messageId, part).some(isSuccessfulTodoWrite)
   );
 }
 
 /**
- * Whether the ending stream earns the nudge: a todo_write call succeeded and the list still has a pending
- * or in-progress item. False (no extra model step) for turns that never called todo_write, so
- * they cost no todo read either.
+ * Whether the ending stream earns the nudge: a todo_write call succeeded and the list still has a
+ * pending or in-progress item that gives no wait reason (todoItemGivesWaitReason). A list whose open
+ * items all say what they wait on gets none: a backtest (scripts/todo-nudge-audit.ts, rule R8)
+ * found those nudges only made the agent restate the wait. False (no extra model step) for turns
+ * that never called todo_write, so they cost no todo read either.
  */
 export async function needsTodoTurnEndNudge(input: {
   sessionDir: string;
@@ -67,7 +73,7 @@ export async function needsTodoTurnEndNudge(input: {
   if (!wroteTodos) return false;
 
   const todos = await readTodosForSessionDir(input.sessionDir, input.files);
-  return todos.some((todo) => todo.status !== "completed");
+  return todos.some((todo) => todo.status !== "completed" && !todoItemGivesWaitReason(todo));
 }
 
 /**

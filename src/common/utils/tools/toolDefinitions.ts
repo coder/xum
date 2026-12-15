@@ -336,6 +336,34 @@ const WorkspaceTaskTargetSchema = z
   })
   .strict();
 
+/** isolation picks a new workspace's checkout: an existing one keeps its own, a shared one its branch. */
+function refineWorkspaceTaskIsolation(
+  isolation: TaskIsolation | null | undefined,
+  workspace:
+    | { mode?: string | null; branchName?: string | null; trunkBranch?: string | null }
+    | null
+    | undefined,
+  ctx: z.RefinementCtx
+): void {
+  if (isolation == null) return;
+  const target = workspace ?? {};
+  if (target.mode === "existing") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'isolation applies only when creating a workspace (workspace.mode="new")',
+      path: ["isolation"],
+    });
+  }
+  if (isolation === "none" && (target.branchName != null || target.trunkBranch != null)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message:
+        'isolation: "none" shares your checkout and its branch; omit workspace.branchName and workspace.trunkBranch',
+      path: ["isolation"],
+    });
+  }
+}
+
 /** Shared validation across both task-arg schema variants (with/without `isolation`). */
 function refineTaskToolAgentArgs(
   args: {
@@ -345,7 +373,13 @@ function refineTaskToolAgentArgs(
     prompt: string;
     n?: number | null;
     desktop?: "shared" | "isolated" | null;
-    workspace?: { mode?: "new" | "fork" | "existing" | null; workspaceId?: string | null } | null;
+    isolation?: TaskIsolation | null;
+    workspace?: {
+      mode?: "new" | "fork" | "existing" | null;
+      workspaceId?: string | null;
+      branchName?: string | null;
+      trunkBranch?: string | null;
+    } | null;
   },
   ctx: z.RefinementCtx
 ): void {
@@ -391,6 +425,7 @@ function refineTaskToolAgentArgs(
         path: ["workspace", "workspaceId"],
       });
     }
+    refineWorkspaceTaskIsolation(args.isolation, args.workspace, ctx);
     return;
   }
 
@@ -3510,12 +3545,19 @@ export const TOOL_DEFINITIONS = {
       "Order: completed, then in_progress (several allowed for parallel work), then pending. " +
       "Tense: past for completed ('Added tests'), progressive for in_progress ('Adding tests'), imperative for pending ('Add tests'). " +
       "At the limit, merge older completed items into one line. " +
-      "Keep it current as work progresses, fails, or changes approach; mark items completed only when they actually succeeded.",
+      "Keep it current as work progresses, fails, or changes approach; mark items completed only when they actually succeeded. " +
+      "An item that stays open on purpose says what it waits on in waitingOn.",
     schema: z.object({
       todos: z.array(
         z.object({
           content: z.string().describe("Task text"),
           status: z.enum(["pending", "in_progress", "completed"]).describe("Task status"),
+          waitingOn: z
+            .string()
+            .nullish()
+            .describe(
+              "What this open item waits on (the user, CI, a review, a merge queue, a background job); omit when nothing blocks it"
+            ),
         })
       ),
     }),

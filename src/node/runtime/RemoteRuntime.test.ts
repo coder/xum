@@ -14,6 +14,7 @@ import {
   MULTI_LINE_COMMAND_CASES,
   ShellRemoteRuntime,
   TestRemoteRuntime,
+  writeMvWrapper,
 } from "./testRemoteRuntime";
 
 class RecordingRemoteRuntime extends TestRemoteRuntime {
@@ -549,5 +550,97 @@ describe("RemoteRuntime.writeFile when the write fails", () => {
     "refuses a path with more names than a path may hold before it walks them",
     // The default time limit is part of the check: a walk that forks once per name takes minutes.
     () => expectEachFailsAndLeavesKeptEmpty((kept) => [path.join(kept, "a/".repeat(10_000), "x")])
+  );
+});
+
+describe("RemoteRuntime.writeFile when its mv runs", () => {
+  let root: string;
+  let binDir: string;
+  let originalPath: string | undefined;
+
+  beforeEach(async () => {
+    root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "remote-write-mv-")));
+    binDir = await fs.mkdtemp(path.join(os.tmpdir(), "remote-write-mv-bin-"));
+    originalPath = process.env.PATH;
+    process.env.PATH = `${binDir}${path.delimiter}${originalPath ?? ""}`;
+  });
+
+  afterEach(async () => {
+    process.env.PATH = originalPath;
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(binDir, { recursive: true, force: true });
+  });
+
+  // Each wrapper makes the folder after the command checked the path, as a concurrent mkdir would.
+  const folderRaces: Array<{ name: string; wrapper: (target: string) => string[] }> = [
+    {
+      name: "a folder made before the move",
+      wrapper: (target) => [`mkdir -p '${target}'`],
+    },
+    {
+      // mv -T fails on the folder, which is gone when the command checks again, and back when it
+      // retries with a plain mv.
+      name: "a folder that comes and goes",
+      wrapper: (target) => [
+        `if [ "$1" = -T ]; then mkdir -p '${target}'; "$REAL_MV" "$@"; S=$?; rmdir '${target}'; exit $S; fi`,
+        `mkdir -p '${target}'`,
+      ],
+    },
+    {
+      name: "a folder made before the move, with an mv that has no -T, as on BSD",
+      wrapper: (target) => [
+        `case "$1" in -T) echo 'mv: illegal option -- T' >&2; exit 64 ;; esac`,
+        `mkdir -p '${target}'`,
+      ],
+    },
+  ];
+
+  for (const race of folderRaces) {
+    it.skipIf(noShellTransport)(`fails on ${race.name}, and leaves it as it was`, async () => {
+      const target = path.join(root, "target");
+      await writeMvWrapper(binDir, race.wrapper(target));
+      const failed = await writeFileString(new RootShellRemoteRuntime(root), target, "x").then(
+        () => false,
+        () => true
+      );
+      expect({
+        failed,
+        root: await fs.readdir(root),
+        target: await fs.readdir(target),
+      }).toEqual({ failed: true, root: ["target"], target: [] });
+    });
+  }
+
+  it.skipIf(noShellTransport)(
+    "writes as before with an mv that has no -T, as on BSD",
+    async () => {
+      await writeMvWrapper(binDir, [
+        `case "$1" in -T) echo 'mv: illegal option -- T' >&2; exit 64 ;; esac`,
+      ]);
+      await fs.writeFile(path.join(root, "old.txt"), "old");
+      await fs.mkdir(path.join(root, "folder"));
+      const runtime = new RootShellRemoteRuntime(root);
+      await writeFileString(runtime, path.join(root, "new.txt"), "new");
+      await writeFileString(runtime, path.join(root, "old.txt"), "replaced");
+      const folderFailed = await writeFileString(runtime, path.join(root, "folder"), "x").then(
+        () => false,
+        () => true
+      );
+      expect({
+        folderFailed,
+        root: (await fs.readdir(root)).sort(),
+        folder: await fs.readdir(path.join(root, "folder")),
+        newText: await fs.readFile(path.join(root, "new.txt"), "utf8"),
+        oldText: await fs.readFile(path.join(root, "old.txt"), "utf8"),
+      }).toEqual({
+        folderFailed: true,
+        root: ["folder", "new.txt", "old.txt"],
+        folder: [],
+        newText: "new",
+        oldText: "replaced",
+      });
+    },
+    // Each write starts a shell, which can take a second on a loaded host.
+    20_000
   );
 });

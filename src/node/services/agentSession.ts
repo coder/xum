@@ -123,7 +123,7 @@ import type {
 } from "@/common/orpc/types";
 import { WORKSPACE_DEFAULTS } from "@/constants/workspaceDefaults";
 import { COMPACTION_RETRY_INPUT_BUDGET_SCALE } from "@/constants/continuousCompaction";
-import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
+import { coerceTodoItems, readTodosForSessionDir } from "@/node/services/todos/todoStorage";
 import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
 import {
   mergeTurnStopContinuation,
@@ -255,6 +255,7 @@ import {
   copyStreamLifecycleSnapshot,
   type BridgeCallEvent,
   type CompletedMessagePart,
+  type ParallelSlotWaitEvent,
   type RuntimeStatusEvent,
   type StreamAbortReason,
   type StreamEndEvent,
@@ -301,7 +302,6 @@ import type { BackgroundProcessManager } from "./backgroundProcessManager";
 
 import { AttachmentService } from "./attachmentService";
 import { generateArtifactsIndexAttachment } from "./artifactPublishOperations";
-import type { TodoItem } from "@/common/types/tools";
 import type {
   LoadedSkillSnapshot,
   PostCompactionAttachment,
@@ -1717,6 +1717,8 @@ export class AgentSession {
   // Track known siblings and reserve soft interruption for that native-only boundary.
   private queuedProviderToolEndAbortInFlight = false;
   private readonly activeToolCallIds = new Set<string>();
+  /** Task calls that wait for a parallel slot, by toolCallId: the latest place each was told. */
+  private readonly parallelSlotWaits = new Map<string, ParallelSlotWaitEvent>();
   /**
    * Plan bytes each successful propose_plan read and validated, by tool call (see
    * ToolConfiguration.recordProposedPlan); consumed by that proposal's snapshot capture.
@@ -3975,6 +3977,22 @@ export class AgentSession {
     }
   }
 
+  /** Keeps a waiting task call's latest place for replayParallelSlotWaits, until it stops waiting. */
+  private keepParallelSlotWait(event: ParallelSlotWaitEvent): void {
+    if (event.wait !== null) this.parallelSlotWaits.set(event.toolCallId, event);
+    else this.parallelSlotWaits.delete(event.toolCallId);
+  }
+
+  /**
+   * Task calls still waiting for a parallel slot: their places changed while no subscription
+   * listened (another workspace was open, or a reload), so the card would show a stale place.
+   */
+  private replayParallelSlotWaits(listener: (event: AgentSessionReplayEvent) => void): void {
+    for (const event of this.parallelSlotWaits.values()) {
+      listener({ workspaceId: this.workspaceId, message: event });
+    }
+  }
+
   /**
    * Bash-only: the side-log records of the replayed messages, as `bridge-call` events marked
    * `replay`. A bridged call has no transcript row, so without them a reloaded chat would lose
@@ -4582,6 +4600,7 @@ export class AgentSession {
       }
 
       this.replayPendingSandboxApprovals(listener);
+      this.replayParallelSlotWaits(listener);
 
       // Rehydrate auto-retry state on reconnect/reload so RetryBarrier keeps showing "Stop"
       // while a backend timer is armed, or the stop reason after auto-retry gave up.
@@ -11290,6 +11309,10 @@ export class AgentSession {
     forward("task-created", (payload) => {
       this.emitChatEvent(payload);
     });
+    forward("parallel-slot-wait", (payload) => {
+      this.keepParallelSlotWait(payload as ParallelSlotWaitEvent);
+      this.emitChatEvent(payload);
+    });
     forward("workflow-run-attached", (payload) => {
       this.emitChatEvent(payload);
     });
@@ -14456,27 +14479,6 @@ export class AgentSession {
     }
   }
 
-  private coerceTodoItems(value: unknown): TodoItem[] {
-    if (!Array.isArray(value)) {
-      return [];
-    }
-
-    const result: TodoItem[] = [];
-    for (const item of value) {
-      if (!item || typeof item !== "object") continue;
-
-      const content = (item as { content?: unknown }).content;
-      const status = (item as { status?: unknown }).status;
-
-      if (typeof content !== "string") continue;
-      if (status !== "pending" && status !== "in_progress" && status !== "completed") continue;
-
-      result.push({ content, status });
-    }
-
-    return result;
-  }
-
   private async loadTodoListAttachment(
     excludedItems: Set<string>
   ): Promise<PostCompactionAttachment | null> {
@@ -14489,7 +14491,7 @@ export class AgentSession {
     try {
       const data = await this.historyService.files.promises.readFile(todoPath, "utf-8");
       const parsed: unknown = JSON.parse(data);
-      const todos = this.coerceTodoItems(parsed);
+      const todos = coerceTodoItems(parsed);
       if (todos.length === 0) {
         return null;
       }
