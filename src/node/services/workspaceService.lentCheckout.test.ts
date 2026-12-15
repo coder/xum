@@ -9,6 +9,7 @@ import {
   type WorktreeArchiveBehavior,
 } from "@/common/config/worktreeArchiveBehavior";
 import { Err, Ok } from "@/common/types/result";
+import { isWorkspaceArchived } from "@/common/utils/archive";
 import { createWorktreeArchiveHook } from "@/node/runtime/worktreeLifecycleHooks";
 import type { TaskService } from "@/node/services/taskService";
 import {
@@ -222,6 +223,23 @@ describe("the owner of a living shared workspace", () => {
     expect(archived.success).toBe(false);
     expect(archived.success ? "" : archived.error).toContain(borrowerId);
     expectCheckoutIntact(CHILD_ID);
+  });
+
+  test("after a delete archive and an unarchive of its owner, an archived shared workspace stays archived instead of unarchiving into the deleted checkout", async () => {
+    await setArchiveBehavior("delete");
+    const borrowerId = await lendCheckout(LENDER_ID);
+    expect((await workspaceService.archive(borrowerId)).success).toBe(true);
+    // With no living borrower, the owner's delete archive removes the checkout they shared.
+    expect((await workspaceService.archive(LENDER_ID)).success).toBe(true);
+    expect(existsSync(checkouts.get(LENDER_ID) ?? "")).toBe(false);
+    expect((await workspaceService.unarchive(LENDER_ID)).success).toBe(true);
+
+    const unarchived = await workspaceService.unarchive(borrowerId);
+
+    expect(unarchived.success).toBe(false);
+    expect(unarchived.success ? "" : unarchived.error).toContain(LENDER_ID);
+    const borrower = findWorkspaceInConfig(config, borrowerId);
+    expect(isWorkspaceArchived(borrower?.archivedAt, borrower?.unarchivedAt)).toBe(true);
   });
 
   test("once the shared workspace is removed, its owner and checkout can be removed", async () => {

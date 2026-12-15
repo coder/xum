@@ -14,6 +14,7 @@ import { createCoderArchiveHook } from "@/node/runtime/coderLifecycleHooks";
 import { createWorktreeArchiveHook } from "@/node/runtime/worktreeLifecycleHooks";
 import type { CoderService } from "@/node/services/coderService";
 import { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
+import { WorktreeArchiveSnapshotService } from "@/node/services/worktreeArchiveSnapshotService";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import type { WorkspaceService } from "@/node/services/workspaceService";
 import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
@@ -277,20 +278,26 @@ describe("task(kind: workspace) with isolation none", () => {
     expectOwnerCheckoutIntact();
   });
 
-  test("a shared workspace is unarchived only after the workspace whose checkout it works in", async () => {
+  test("a shared workspace is unarchived only after the workspace whose checkout it works in, into the restored checkout", async () => {
     stubStableIds(config, ["sharedhandle", "sharedturn", "sharedtarget"]);
     await config.editConfig((cfg) => ({ ...cfg, worktreeArchiveBehavior: "snapshot" }));
+    harness.service.setWorktreeArchiveSnapshotService(new WorktreeArchiveSnapshotService(config));
     const { manager } = startManager();
     const target = await createSharedTarget(manager);
     expect((await harness.service.archive(target.workspaceId)).success).toBe(true);
-    // With no living borrower left, the owner's archive snapshots and removes its checkout.
-    expect((await harness.service.archive(OWNER_ID)).success).toBe(true);
+    // With no living borrower left, the owner's archive snapshots and removes its checkout. The
+    // snapshot keeps no untracked file, so the user confirms losing draft.txt.
+    const archived = await harness.service.archive(OWNER_ID, ["draft.txt"]);
+    expect(archived.success ? archived.data : archived.error).toEqual({ kind: "archived" });
+    expect(existsSync(ownerPath)).toBe(false);
 
     const refused = await harness.service.unarchive(target.workspaceId);
     expect(refused.success ? "" : refused.error).toContain(OWNER_ID);
 
     expect((await harness.service.unarchive(OWNER_ID)).success).toBe(true);
     expect((await harness.service.unarchive(target.workspaceId)).success).toBe(true);
+    expect(config.findWorkspace(target.workspaceId)?.workspacePath).toBe(ownerPath);
+    expect(existsSync(path.join(ownerPath, "README.md"))).toBe(true);
   });
 
   test("archiving the shared workspace of a dedicated Coder workspace neither stops nor deletes it", async () => {
