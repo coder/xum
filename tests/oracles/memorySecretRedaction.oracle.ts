@@ -119,7 +119,7 @@ const PAST_ITS_LINE_AUTHORITY =
 
 // The limit on a curl cookie below a value that reads on past its line states main's behavior.
 const BELOW_AN_OPEN_VALUE_AUTHORITY =
-  " The limit on a curl cookie whose single-quoted argument opens right before the header's name, below a quoted value that no quote of its kind closes on its own line: main's behavior (main keeps the same secret), the class of #8356. Approved as a limit by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09, on PR 8299.";
+  " The limit on a curl cookie whose single-quoted argument opens right before the header's name, below a quoted value that no quote of its kind closes on its own line: main's behavior (main keeps the same secret), the class of #8356. Approved as a limit by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09, on PR 8299. Narrowed by decision of Thomas Kosiewski (GitHub ThomasK33), 2026-12-14, after PR 8682 fixed the rest: only a value in a single-quoted shell argument that no `'` closes on its line, in a note escaped twice, is above such a curl cookie in the limit; below a cookie header behind a key's value of punctuation in a JSON-escaped note, its value goes.";
 
 // Secret bodies: letters and digits without lowercase vowels, so no run of a secret can spell a
 // word of an ordinary line or of the `[redacted]` marker.
@@ -310,6 +310,14 @@ const SHAPES: readonly Shape[] = [
     name: "json cookie key with escaped quotes in its value",
     render: (s) => `{"cookie": "theme=\\"dark\\"; sid=${s}", "host": "h"}`,
     kept: { before: '{"cookie": ', after: ', "host": "h"}' },
+  },
+  // Behind a quoted key, a quoted part that no syntax follows is not the whole value
+  // (memorySecretRedaction.ts, settleValue): the value goes on behind its close to the end of the
+  // line, and so does the marker.
+  {
+    name: "json cookie key whose value goes on behind its quoted part",
+    render: (s) => `{"cookie": "theme=dark" sid=${s}, "host": "h"}`,
+    kept: { before: '{"cookie": ', after: "" },
   },
   // A header in a shell argument (its quote opens after a blank behind a word, `-H "..."`): what the
   // shell joins onto it, a word or a quoted segment glued behind its closing quote, is more value,
@@ -1044,15 +1052,17 @@ function readsPastItsLine(lines: readonly PlanLine[], layers: number): number {
 }
 
 /**
- * True when a credential's quoted value reads on past its line into the lines below it: a cookie
- * header behind a key's value of punctuation in a JSON-escaped note (its `'` opens a value that no
- * `'` closes on the line), and a value in a single-quoted argument that no `'` closes on its line,
- * in a note escaped twice (see `readsPastItsLine`).
+ * True when a credential's quoted value reads on past its line into the lines below it, up to the
+ * quote before a curl cookie's header name: a value in a single-quoted argument that no `'` closes
+ * on its line, in a note escaped twice (see `readsPastItsLine`). A cookie header behind a key's
+ * value of punctuation in a JSON-escaped note reads on too, but since PR 8682 the key pass ends
+ * the key's value above before the line that holds the curl cookie's key, so that cookie's value
+ * goes.
  */
 const readsOnBelow = (line: PlanLine, layers: number): boolean =>
   line.kind === "credential" &&
-  ((layers > 0 && COOKIE_BEHIND_KEY.has(line.shape)) ||
-    (layers === MAX_LAYERS && SHAPES[line.shape].unclosedSingleQuote === true));
+  layers === MAX_LAYERS &&
+  SHAPES[line.shape].unclosedSingleQuote === true;
 
 /**
  * The secrets that "secrets go" does not promise (its limit): a curl cookie whose single-quoted
@@ -1072,10 +1082,14 @@ function unpromisedSecrets(lines: readonly PlanLine[], layers: number): string[]
 }
 
 // The lines above such a curl cookie, at a layer where their values read on past their lines and at
-// one where they close on them: there the curl cookie's value must go.
+// one where they close on them: there the curl cookie's value must go. It must go below a cookie
+// header behind a key's value of punctuation at every layer: escaped, the key's open `'` read over
+// the escaped line break to the curl argument's quote and took the header's name (#8356's class,
+// fixed in PR 8682).
 const ABOVE_A_NAME_AT_ARGUMENT_QUOTE = [
-  { above: COOKIE_BEHIND_KEYS[0], layers: 1, readsOn: true },
-  { above: COOKIE_BEHIND_KEYS[0], layers: 0, readsOn: false },
+  ...COOKIE_BEHIND_KEYS.flatMap((above) =>
+    [0, 1, 2].map((layers) => ({ above, layers, readsOn: false }))
+  ),
   { above: HIDDEN_HEADER_BELOW_A_TAKEN_CLOSE[0], layers: 2, readsOn: true },
   { above: HIDDEN_HEADER_BELOW_A_TAKEN_CLOSE[0], layers: 1, readsOn: false },
 ];
@@ -1245,7 +1259,7 @@ oracleProperty({
       JSON_AUTHORITY +
       BELOW_AN_OPEN_VALUE_AUTHORITY,
     limits:
-      "No word character, `_` or `-` right before a credential (\"ordinary text stays\" owns those that stay readable). A curl cookie whose single-quoted argument opens right before the header's name (`curl -H 'Cookie:''password='\\n'' <value>`), on a line below a quoted value that no quote of its kind closes on its own line (a cookie header behind a key's value of punctuation in a JSON-escaped note, or a value in a single-quoted shell argument that no `'` closes on its line, in a note escaped twice), is not promised: the value above closes at that quote and takes the header's name, as on main. No more than two JSON layers.",
+      "No word character, `_` or `-` right before a credential (\"ordinary text stays\" owns those that stay readable). A curl cookie whose single-quoted argument opens right before the header's name (`curl -H 'Cookie:''password='\\n'' <value>`), on a line below a value in a single-quoted shell argument that no `'` closes on its line, in a note escaped twice, is not promised: the value above closes at that quote and takes the header's name, as on main. No more than two JSON layers.",
   },
   // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
   work: { ratio: 1 },
