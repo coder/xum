@@ -3188,9 +3188,11 @@ const PIECES = [
 const OPEN_JWT_RUN = /^eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?$/;
 // A character no piece, shape or marker holds: shown only if the output reaches past the cap.
 const CANARY = "\u00a7";
-// The break that ends the head's line and the credential's: a line feed, or a U+2028 or U+2029,
-// which JavaScript and the key pass read as line breaks too (#8684).
-const CAP_LINE_BREAKS = ["\n", "\u2028", "\u2029"] as const;
+// The break that ends the head's line and the credential's: a line feed, a U+2028 or U+2029, which
+// JavaScript and the key pass read as line breaks too (#8684), or the escape of a line feed at one,
+// two or three layers (#8702, #8703). An escape here is raw text, as the pieces' `\` and `\"` are:
+// "No JSON-escaped text" in the limits means that no layer of JSON.stringify is applied.
+const CAP_LINE_BREAKS = ["\n", "\u2028", "\u2029", "\\n", "\\\\n", "\\\\\\\\n"] as const;
 type CapLineBreak = (typeof CAP_LINE_BREAKS)[number];
 
 interface CapHistory {
@@ -3265,6 +3267,8 @@ interface CapWitness {
   shape: string;
   cap: number;
   lineBreak: CapLineBreak;
+  /** The credential's body, if not all `B`s (a password of symbols then holds an `@`). */
+  body?: string;
 }
 const OPEN_QUOTES_OVER_A_KEY: readonly CapWitness[] = [
   {
@@ -3321,6 +3325,39 @@ const COOKIE_HEADERS_OVER_A_SEPARATOR: readonly CapWitness[] = [
     shape: "cookie header behind a key's value of punctuation in a JSON string",
     cap: 41,
     lineBreak: "\u2028",
+  },
+];
+
+// #8702: a URL's userinfo that ends the head's line read on over an escaped line break, as over no
+// break, to the first `@` of the secret on the credential's line, and took the key's name there.
+const USERINFO_OVER_AN_ESCAPED_BREAK: readonly CapWitness[] = (
+  ["\\n", "\\\\n", "\\\\\\\\n"] as const
+).map((lineBreak, layer) => ({
+  name: `a URL's userinfo over a line break escaped ${["once", "twice", "three times"][layer]} and a password of symbols that the cap cuts`,
+  head: ["postgres://u:"],
+  shape: "password pair of symbols",
+  cap: 20,
+  lineBreak,
+  body: "bcdfghjklmnpqrstvwxyz012",
+}));
+
+// #8703: a quote right before a line break escaped one layer deeper than the quote, over a cookie
+// header whose value holds a raw quote: the value ended at that quote, and the word behind it,
+// which holds the secret, stayed readable.
+const QUOTES_OVER_A_DEEPER_BREAK: readonly CapWitness[] = [
+  {
+    name: "an escaped quote over a line break escaped twice and a cookie that the cap cuts",
+    head: ['\\"'],
+    shape: "cookie header holding a key whose quoted value spans a line break",
+    cap: 40,
+    lineBreak: "\\\\n",
+  },
+  {
+    name: "a quote escaped twice over a line break escaped three times and a cookie that the cap cuts",
+    head: ["\\", "\\", '\\"'],
+    shape: "cookie header holding a key whose quoted value spans a line break",
+    cap: 40,
+    lineBreak: "\\\\\\\\n",
   },
 ];
 
@@ -3461,12 +3498,14 @@ oracleProperty({
         ...OPEN_QUOTES_OVER_A_KEY,
         ...COOKIE_HEADERS_OVER_A_SEPARATOR,
         ...VALUES_OPEN_BEHIND_AN_ESCAPED_HEADER,
-      ].map(({ name, head, shape, cap, lineBreak }) => ({
+        ...USERINFO_OVER_AN_ESCAPED_BREAK,
+        ...QUOTES_OVER_A_DEEPER_BREAK,
+      ].map(({ name, head, shape, cap, lineBreak, body = "BBBBBBBBBBBBBBBBBBBBBBBB" }) => ({
         name,
         enters: ["secret crossing the cap"],
         build: (generated: CapHistory): CapHistory => ({
           head: head.map((piece) => PIECES.indexOf(piece)),
-          credential: { shape: shapeNamed(shape), body: "BBBBBBBBBBBBBBBBBBBBBBBB", lead: 0 },
+          credential: { shape: shapeNamed(shape), body, lead: 0 },
           tail: [],
           cap,
           cut: generated.cut,
