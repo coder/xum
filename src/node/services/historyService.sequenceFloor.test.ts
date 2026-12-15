@@ -169,6 +169,48 @@ describe("historySequence floor", () => {
     expect(await nextSequence(service)).toBe(4);
   });
 
+  // The counter a removal leaves follows the same decision: a kept row at 1e300 counts for
+  // nothing, so the next append takes the sequence after the newest safe one. The history oracle
+  // removes only chat.jsonl's newest row; this covers each removal that keeps rows.
+  test.each([
+    ["a delete", "chat", (service: HistoryService) => service.deleteMessage(ws, "m3")],
+    ["a batch delete", "chat", (service: HistoryService) => service.deleteMessages(ws, ["m3"])],
+    [
+      "an edit truncation",
+      "chat",
+      (service: HistoryService) => service.truncateAfterMessage(ws, "m3"),
+    ],
+    [
+      "an edit truncation in the archive",
+      "archive",
+      (service: HistoryService) => service.truncateAfterMessage(ws, "m3"),
+    ],
+    ["a partial truncation", "chat", (service: HistoryService) => service.truncateHistory(ws, 0.5)],
+  ] as const)(
+    "%s that keeps a row at 1e300 leaves the next sequence safe",
+    async (_, file, remove) => {
+      await seed();
+      const sessionDir = path.join(store.config.sessionsDir, ws);
+      const huge = createMuxMessage("huge", "user", "huge", { historySequence: 1e300 });
+      await fs.appendFile(
+        path.join(sessionDir, "chat.jsonl"),
+        JSON.stringify({ ...huge, workspaceId: ws }) + "\n"
+      );
+      const m3 = createMuxMessage("m3", "user", "m3");
+      expect((await store.historyService.appendToHistory(ws, m3)).success).toBe(true);
+      expect(m3.metadata?.historySequence).toBe(3);
+      if (file === "archive")
+        await fs.rename(
+          path.join(sessionDir, "chat.jsonl"),
+          path.join(sessionDir, "chat-archive.jsonl")
+        );
+      expect((await remove(store.historyService)).success).toBe(true);
+      const kept = await store.historyService.getHistoryFromLatestBoundary(ws);
+      expect(kept.success && kept.data.map((message) => message.id)).toContain("huge");
+      expect(await nextSequence(store.historyService)).toBe(4);
+    }
+  );
+
   test.each([
     ["2^53", 2 ** 53],
     ["1e300", 1e300],
