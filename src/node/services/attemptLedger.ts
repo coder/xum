@@ -468,7 +468,7 @@ export class AttemptLedger {
         taskId
       );
     } catch (error: unknown) {
-      // An unreadable config, or a parent cycle in it.
+      // An unreadable config.
       return { kind: "unreadable", error: getErrorMessage(error) };
     }
     // Inconsistent ancestry is malformed config, not a programming error: fail closed like an
