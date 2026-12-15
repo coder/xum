@@ -1,0 +1,62 @@
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { Config } from "@/node/config";
+
+const PROJECT = "/home/user/project";
+
+interface DiskRow {
+  id?: string;
+  [key: string]: unknown;
+}
+
+// config.json is hand-editable. An empty `id` names no workspace, so load reads it as absent: the
+// row is a legacy row without one, which the read-time id migration gives its generated id.
+describe("an empty workspace id on load", () => {
+  let tempDir: string;
+  let configFile: string;
+
+  beforeEach(() => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "xum-empty-ids-"));
+    configFile = path.join(tempDir, "config.json");
+  });
+
+  afterEach(() => {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function writeRows(rows: DiskRow[]): void {
+    fs.writeFileSync(configFile, JSON.stringify({ projects: [[PROJECT, { workspaces: rows }]] }));
+  }
+
+  function diskRows(): DiskRow[] {
+    const parsed = JSON.parse(fs.readFileSync(configFile, "utf-8")) as {
+      projects: Array<[string, { workspaces: DiskRow[] }]>;
+    };
+    return parsed.projects.flatMap(([, project]) => project.workspaces);
+  }
+
+  async function load(): Promise<{ config: Config; ids: string[] }> {
+    const config = new Config(tempDir);
+    const metadata = await config.getAllWorkspaceMetadata();
+    // Load-time migrations persist through the edit queue; an identity edit flushes them.
+    await config.editConfig((cfg) => cfg);
+    return { config, ids: metadata.map((entry) => entry.id) };
+  }
+
+  it("gives a row with an empty id its generated legacy id and persists it", async () => {
+    const blankPath = "/tmp/src/project/blank";
+    writeRows([
+      { id: "root000001", name: "root", path: "/tmp/src/project/root" },
+      { id: "", name: "blank", path: blankPath },
+    ]);
+
+    const { config, ids } = await load();
+
+    const legacyId = config.generateLegacyId(PROJECT, blankPath);
+    expect(ids.sort()).toEqual([legacyId, "root000001"].sort());
+    expect(config.findWorkspace(legacyId)?.workspacePath).toBe(blankPath);
+    expect(diskRows().map((row) => row.id)).toEqual(["root000001", legacyId]);
+  });
+});

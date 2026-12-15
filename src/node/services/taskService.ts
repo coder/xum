@@ -366,6 +366,7 @@ import {
   creatorClaimOf,
   creatorRootOf,
   isCreatorDescendant,
+  listCreatorDescendants,
   type CreatorTree,
 } from "@/common/utils/creatorTree";
 import type { StartupRecoveryState } from "@/node/services/startupRecovery";
@@ -2782,6 +2783,12 @@ export type TreeAgentRelationship = "self" | "ancestor" | "sibling" | "descendan
 
 export interface TreeAgentTaskInfo extends DescendantAgentTaskInfo {
   relationship: TreeAgentRelationship;
+  /**
+   * The caller reaches this row on the peer path, so peer admission's rules decide what it can
+   * receive: every row but the caller itself and its sub-agents and theirs. A sub-agent of a
+   * workspace that the caller's task(kind: "workspace") created is such a descendant.
+   */
+  reachedOnPeerPath?: true;
 }
 
 export interface TaskTreeAgentsResult {
@@ -2802,7 +2809,19 @@ export interface TaskTreeAgentsResult {
    * chain): non-descendant rows are omitted so discovery never advertises unreachable targets.
    */
   callerPeerMessagingRestricted?: true;
+  /** The sub-agents in the caller's creator tree. */
   tasks: TreeAgentTaskInfo[];
+  /**
+   * The workspaces task(kind: "workspace") created in the caller's creator tree, the caller
+   * included: plain workspaces with no task lifecycle, in tree order. A send to one routes by the
+   * same tree, as `relationship` says. `depth` counts creator hops below the root.
+   */
+  createdWorkspaces?: Array<{
+    workspaceId: string;
+    title?: string;
+    relationship: TreeAgentRelationship;
+    depth: number;
+  }>;
   /** Direct chat links and shared-@tag links; neither grants task ancestry or lifecycle authority. */
   relatedChats?: Array<{
     workspaceId: string;
@@ -2834,7 +2853,19 @@ interface InstanceDiscoveryPage {
 
 interface InstanceDiscoveryCaller {
   readonly workspaceId: string;
-  readonly root: string;
+  /** The caller and its creators in the creator tree, up to the top-level one. */
+  readonly line: ReadonlySet<string>;
+  /** Whether the workspace is in the caller's creator tree. */
+  readonly inTree: (workspaceId: string) => boolean;
+}
+
+function instanceDiscoveryCaller(tree: CreatorTree, workspaceId: string): InstanceDiscoveryCaller {
+  const line = new Set<string>([workspaceId]);
+  for (let id = tree.creatorById.get(workspaceId); id != null; id = tree.creatorById.get(id)) {
+    line.add(id);
+  }
+  const root = creatorRootOf(tree, workspaceId);
+  return { workspaceId, line, inTree: (id) => creatorRootOf(tree, id) === root };
 }
 
 interface InstanceDiscoveryCandidate {
@@ -2902,10 +2933,164 @@ function toInstanceDiscoveryCandidate(
       projectPath,
       createdAt: workspace.createdAt,
       relationship:
-        id === caller.workspaceId ? "self" : id === caller.root ? "ancestor" : "unrelated",
+        id === caller.workspaceId ? "self" : caller.line.has(id) ? "ancestor" : "unrelated",
     },
     createdAtMs: Number.isFinite(createdAtMs) ? createdAtMs : -Infinity,
   };
+}
+
+interface CreatorTreeView {
+  readonly tree: CreatorTree;
+  readonly rootWorkspaceId: string;
+  /** The members the caller may see, in tree order, with their creator hops below the root. */
+  readonly members: ReadonlyArray<{ id: string; depth: number }>;
+  readonly relationshipOf: (workspaceId: string) => TreeAgentRelationship;
+  /**
+   * Whether the caller reaches the member on the lifecycle path, which can restore and reawaken
+   * it: the caller itself, or a sub-agent down the caller's parent chain. sendAgentTreeMessage
+   * takes that path only down a parent chain, so a sub-agent of a workspace that the caller's
+   * task(kind: "workspace") created is a descendant reached on the peer path, as a sibling is.
+   */
+  readonly onLifecyclePath: (workspaceId: string) => boolean;
+  readonly isolation: ReadonlyMap<string, MessagingIsolation>;
+}
+
+/** Whether `ancestorId` is up `workspaceId`'s parent chain; false past a parent cycle. */
+function isUpParentChain(
+  parentById: ReadonlyMap<string, string>,
+  ancestorId: string,
+  workspaceId: string
+): boolean {
+  const seen = new Set<string>([workspaceId]);
+  for (let id = parentById.get(workspaceId); id != null; id = parentById.get(id)) {
+    if (id === ancestorId) return true;
+    if (seen.has(id)) return false;
+    seen.add(id);
+  }
+  return false;
+}
+
+/**
+ * The caller's creator tree root and its members in tree order. A retained sub-agent whose parent
+ * is gone reads as top level in the creator tree; discovery keeps naming that parent as the
+ * (missing) root, one hop above it.
+ */
+function creatorTreeMembers(
+  cfg: ProjectsConfig,
+  tree: CreatorTree,
+  workspaceId: string
+): { rootWorkspaceId: string; members: Array<{ id: string; depth: number }> } {
+  const top = creatorRootOf(tree, workspaceId);
+  const goneParent = coerceNonEmptyString(
+    findWorkspaceEntry(cfg, top)?.workspace.parentWorkspaceId
+  );
+  if (goneParent == null || findWorkspaceEntry(cfg, goneParent) != null) {
+    return { rootWorkspaceId: top, members: creatorDescendantDepths(tree, top, 1) };
+  }
+  return {
+    rootWorkspaceId: goneParent,
+    members: [{ id: top, depth: 1 }, ...creatorDescendantDepths(tree, top, 2)],
+  };
+}
+
+function creatorTreeRelationship(
+  tree: CreatorTree,
+  callerId: string,
+  id: string
+): TreeAgentRelationship {
+  if (id === callerId) return "self";
+  if (isCreatorDescendant(tree, callerId, id)) return "descendant";
+  return isCreatorDescendant(tree, id, callerId) ? "ancestor" : "sibling";
+}
+
+/**
+ * Workflow subtrees are hidden from callers OUTSIDE them (their I/O rides the runner's durable
+ * journal). A workflow-owned caller still owns its own subtree: descendant guidance routes through
+ * the trusted path before peer workflow restrictions apply, so the restricted view keeps the
+ * self/descendant rows its note promises.
+ */
+function isVisibleInCreatorTree(
+  tree: CreatorTree,
+  isolation: ReadonlyMap<string, MessagingIsolation>,
+  callerId: string,
+  id: string
+): boolean {
+  if (isolation.get(id) !== "workflow") return true;
+  return (
+    isolation.get(callerId) === "workflow" &&
+    (id === callerId || isCreatorDescendant(tree, callerId, id))
+  );
+}
+
+/**
+ * Whether a creator tree member lists as a created workspace: a plain workspace (no sub-agent),
+ * reached on the peer path, which refuses an archived or removing target whatever the
+ * relationship. When the caller or the workspace is isolated (a best-of candidate's or a workflow
+ * task's subtree), the peer path admits only guidance from above (refusePeerSendByIsolation), so
+ * the workspace lists only as the caller's descendant. The caller's own row always lists.
+ */
+function isListedCreatedWorkspace(
+  workspace: WorkspaceConfigEntry | undefined,
+  relationship: TreeAgentRelationship,
+  isolated: boolean
+): workspace is WorkspaceConfigEntry {
+  if (workspace == null || coerceNonEmptyString(workspace.parentWorkspaceId) != null) return false;
+  if (relationship === "self") return true;
+  if (isolated && relationship !== "descendant") return false;
+  return (
+    workspace.pendingRemoval == null &&
+    !isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)
+  );
+}
+
+/** Every workspace below `rootId` in tree order, with its depth (`firstDepth` for a child). */
+function creatorDescendantDepths(
+  tree: CreatorTree,
+  rootId: string,
+  firstDepth: number
+): Array<{ id: string; depth: number }> {
+  const depthById = new Map<string, number>([[rootId, firstDepth - 1]]);
+  return listCreatorDescendants(tree, rootId).map(({ id, creatorId }) => {
+    const depth = (depthById.get(creatorId) ?? firstDepth - 1) + 1;
+    depthById.set(id, depth);
+    return { id, depth };
+  });
+}
+
+/** A sub-agent's row in a descendant or tree listing, `depth` hops below the listing's root. */
+function toDescendantAgentTaskInfo(
+  taskId: string,
+  entry: AgentTaskWorkspaceEntry,
+  depth: number
+): DescendantAgentTaskInfo {
+  assert(entry.parentWorkspaceId, `listDescendantAgentTasks: task ${taskId} is missing a parent`);
+  return {
+    taskId,
+    status: entry.taskStatus ?? "running",
+    parentWorkspaceId: entry.parentWorkspaceId,
+    agentType: entry.agentType,
+    workspaceName: entry.name,
+    title: entry.title,
+    createdAt: entry.createdAt,
+    executionTaskId: entry.taskExecutionId,
+    executionStatus: entry.taskExecutionStatus,
+    modelString: entry.aiSettings?.model,
+    thinkingLevel: entry.aiSettings?.thinkingLevel,
+    ...(entry.bestOf != null ? { bestOf: { ...entry.bestOf } } : {}),
+    depth,
+  };
+}
+
+/** Stable ordering: oldest first, then depth (ties by taskId for determinism). */
+function compareDescendantAgentTasks(
+  a: DescendantAgentTaskInfo,
+  b: DescendantAgentTaskInfo
+): number {
+  const aTime = a.createdAt ? Date.parse(a.createdAt) : 0;
+  const bTime = b.createdAt ? Date.parse(b.createdAt) : 0;
+  if (aTime !== bTime) return aTime - bTime;
+  if (a.depth !== b.depth) return a.depth - b.depth;
+  return a.taskId.localeCompare(b.taskId);
 }
 
 export interface TerminateAgentTaskResult {
@@ -6409,24 +6594,18 @@ export class TaskService implements AgentTaskIntegration {
     };
   }
 
-  private taskTreeRootId(workspaceId: string): string {
-    const index = this.buildAgentTaskIndex(this.config.loadConfigOrDefault());
-    let currentWorkspaceId = workspaceId;
-    const visited = new Set<string>();
-    for (let depth = 0; depth < 32; depth++) {
-      if (visited.has(currentWorkspaceId)) {
-        log.warn("Task tree lifecycle lock encountered a parent cycle", { workspaceId });
-        return workspaceId;
-      }
-      visited.add(currentWorkspaceId);
-      const parentWorkspaceId = index.parentById.get(currentWorkspaceId);
-      if (parentWorkspaceId == null) {
-        return currentWorkspaceId;
-      }
-      currentWorkspaceId = parentWorkspaceId;
-    }
-    log.warn("Task tree lifecycle lock exceeded parent traversal depth", { workspaceId });
-    return workspaceId;
+  /**
+   * The lifecycle lock's key for each workspace: its top-level creator in the creator tree
+   * (creatorTree.ts), so a sub-agent, a workspace that task(kind: "workspace") created and their
+   * creators all share one lock. Overlapping removals in a creator chain then run one at a time,
+   * so each one's rollup and move see the other's result. A creator cycle in damaged config reads
+   * as top level, so each member is its own root.
+   */
+  private taskTreeRootIds(workspaceIds: readonly string[]): string[] {
+    const tree = buildConfigCreatorTree(this.config.loadConfigOrDefault());
+    return [...new Set(workspaceIds.map((workspaceId) => creatorRootOf(tree, workspaceId)))]
+      .filter((workspaceId) => workspaceId.length > 0)
+      .sort();
   }
 
   async withTaskTreeLifecycleLock<T>(workspaceId: string, operation: () => Promise<T>): Promise<T> {
@@ -6451,15 +6630,14 @@ export class TaskService implements AgentTaskIntegration {
     for (;;) {
       const inFlight = this.inFlightFirstSendFor(workspaceIds);
       if (inFlight != null) await inFlight;
-      const rootIds = [
-        ...new Set(workspaceIds.map((workspaceId) => this.taskTreeRootId(workspaceId))),
-      ]
-        .filter((workspaceId) => workspaceId.length > 0)
-        .sort();
+      const rootIds = this.taskTreeRootIds(workspaceIds);
       const acquire = async (index: number): Promise<{ value: T } | undefined> => {
         const rootId = rootIds[index];
         if (rootId == null) {
-          return this.inFlightFirstSendFor(workspaceIds) == null
+          // A root can change while the locks were awaited: removing a top-level creator makes
+          // its workspaces roots of their own. Retry under the roots the tree has now.
+          const rootsHeld = this.taskTreeRootIds(workspaceIds).join("\0") === rootIds.join("\0");
+          return rootsHeld && this.inFlightFirstSendFor(workspaceIds) == null
             ? { value: await operation() }
             : undefined;
         }
@@ -18895,21 +19073,7 @@ export class TaskService implements AgentTaskIntegration {
         (!statusFilter || statusFilter.has(status)) &&
         !(options?.excludeWorkflowTasks === true && workflowOwned)
       ) {
-        result.push({
-          taskId: next.taskId,
-          status,
-          parentWorkspaceId: entry.parentWorkspaceId,
-          agentType: entry.agentType,
-          workspaceName: entry.name,
-          title: entry.title,
-          createdAt: entry.createdAt,
-          executionTaskId: entry.taskExecutionId,
-          executionStatus: entry.taskExecutionStatus,
-          modelString: entry.aiSettings?.model,
-          thinkingLevel: entry.aiSettings?.thinkingLevel,
-          ...(entry.bestOf != null ? { bestOf: { ...entry.bestOf } } : {}),
-          depth: next.depth,
-        });
+        result.push(toDescendantAgentTaskInfo(next.taskId, entry, next.depth));
       }
 
       for (const childTaskId of index.childrenByParent.get(next.taskId) ?? []) {
@@ -18917,16 +19081,7 @@ export class TaskService implements AgentTaskIntegration {
       }
     }
 
-    // Stable ordering: oldest first, then depth (ties by taskId for determinism).
-    result.sort((a, b) => {
-      const aTime = a.createdAt ? Date.parse(a.createdAt) : 0;
-      const bTime = b.createdAt ? Date.parse(b.createdAt) : 0;
-      if (aTime !== bTime) return aTime - bTime;
-      if (a.depth !== b.depth) return a.depth - b.depth;
-      return a.taskId.localeCompare(b.taskId);
-    });
-
-    return result;
+    return result.sort(compareDescendantAgentTasks);
   }
 
   async filterDescendantAgentTaskIds(
@@ -19172,23 +19327,6 @@ export class TaskService implements AgentTaskIntegration {
     return isDescendantAgentTaskUsingParentById(parentById, ancestorWorkspaceId, taskId);
   }
 
-  /** Walks parentWorkspaceId chains up to the tree root (a workspace with no agent-task parent). */
-  private resolveRootWorkspaceIdUsingParentById(
-    parentById: Map<string, string>,
-    workspaceId: string
-  ): string {
-    let current = workspaceId;
-    for (let i = 0; i < 32; i++) {
-      const parent = parentById.get(current);
-      if (!parent) return current;
-      current = parent;
-    }
-
-    throw new Error(
-      `resolveRootWorkspaceIdUsingParentById: possible parentWorkspaceId cycle starting at ${workspaceId}`
-    );
-  }
-
   private isUnrelatedMessagingEndpoint(workspace: WorkspaceConfigEntry): boolean {
     return (
       workspace.sideChatParentWorkspaceId == null &&
@@ -19372,26 +19510,6 @@ export class TaskService implements AgentTaskIntegration {
       : "target_unrelated";
   }
 
-  /** Nearest best-of candidate metadata on the workspace or any agent-task ancestor. */
-  private findNearestBestOfGroupUsingIndex(
-    index: AgentTaskIndex,
-    workspaceId: string
-  ): TaskCreateArgs["bestOf"] {
-    let current = workspaceId;
-    for (let i = 0; i < 32; i++) {
-      const entry = index.byId.get(current);
-      const group = entry != null ? this.getEffectiveTaskGroup(current, entry) : undefined;
-      if (group != null) return group;
-      const parent = index.parentById.get(current);
-      if (!parent) return undefined;
-      current = parent;
-    }
-
-    throw new Error(
-      `findNearestBestOfGroupUsingIndex: possible parentWorkspaceId cycle starting at ${workspaceId}`
-    );
-  }
-
   /**
    * An on-demand root-workspace address book, separate from either ownership graph. Activity and
    * delegated-turn state come from this backend's memory; another backend's live work is not
@@ -19414,14 +19532,12 @@ export class TaskService implements AgentTaskIntegration {
     if (isolation.has(callerWorkspaceId)) {
       return { rows: [], totalMatching: 0, callerPeerMessagingRestricted: true };
     }
-    const callerRoot = this.resolveRootWorkspaceIdUsingParentById(
-      this.buildAgentTaskIndex(cfg).parentById,
-      callerWorkspaceId
+    const candidates = this.collectInstanceDiscoveryCandidates(
+      cfg,
+      isolation,
+      page.query,
+      instanceDiscoveryCaller(buildConfigCreatorTree(cfg), callerWorkspaceId)
     );
-    const candidates = this.collectInstanceDiscoveryCandidates(cfg, isolation, page.query, {
-      workspaceId: callerWorkspaceId,
-      root: callerRoot,
-    });
     return this.pageInstanceDiscoveryCandidates(candidates, page);
   }
 
@@ -19431,16 +19547,19 @@ export class TaskService implements AgentTaskIntegration {
    */
   private discoverableInstanceRootId(
     workspace: WorkspaceConfigEntry,
-    callerRoot: string
+    caller: InstanceDiscoveryCaller
   ): string | undefined {
     const id = workspace.id;
     if (
       id == null ||
       id.trim().length === 0 ||
       workspace.parentWorkspaceId ||
-      // Same-tree visibility is unchanged; hide unrelated roots before matching or probing them.
-      (id !== callerRoot &&
-        getValidUnrelatedWorkspaceConsent(workspace.unrelatedWorkspaceConsent) == null) ||
+      // The caller and its creators list without consent. Another workspace of the caller's own
+      // creator tree is no "unrelated" root: task_list scope "tree" lists it with its relationship.
+      // Hide unrelated roots without consent before matching or probing them.
+      (!caller.line.has(id) &&
+        (caller.inTree(id) ||
+          getValidUnrelatedWorkspaceConsent(workspace.unrelatedWorkspaceConsent) == null)) ||
       !this.isUnrelatedMessagingEndpoint(workspace) ||
       isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)
     ) {
@@ -19475,7 +19594,7 @@ export class TaskService implements AgentTaskIntegration {
     for (const [projectConfigPath, project] of cfg.projects) {
       for (const workspace of project.workspaces) {
         // The 11 visibility terms run in order and stop at the first that hides the row.
-        const id = this.discoverableInstanceRootId(workspace, caller.root);
+        const id = this.discoverableInstanceRootId(workspace, caller);
         if (id == null || this.isInstanceRootBusyOrRestricted(isolation, id)) continue;
         const projectPath = instanceRowProjectPath(workspace, projectConfigPath);
         if (!instanceRowMatchesQuery(query, id, workspace, projectPath)) continue;
@@ -19512,105 +19631,42 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * All addressable agent tasks in the caller's task tree (the root's full descendant
-   * enumeration, workflow-owned subtrees excluded), tagged with each row's relationship to the
-   * caller. The root is returned separately because it is a plain workspace, not an agent task.
+   * The caller's creator tree (creatorTree.ts), the one sends route by: the root, every sub-agent
+   * and every workspace task(kind: "workspace") created below it (workflow-owned subtrees
+   * excluded), each tagged with its relationship to the caller. The root is returned separately
+   * because it is a plain workspace, not an agent task.
    */
   listTaskTreeAgents(workspaceId: string): TaskTreeAgentsResult {
     assert(workspaceId.length > 0, "listTaskTreeAgents: workspaceId must be non-empty");
 
     const cfg = this.config.loadConfigOrDefault();
-    const index = this.buildAgentTaskIndex(cfg);
+    const view = this.creatorTreeView(cfg, workspaceId);
+    const { rootWorkspaceId, isolation } = view;
     // the peer relation leg refuses EVERY peer/ancestor delivery from a best-of candidate
     // (independence) or a workflow-owned task (journal determinism) based on the sender's own
     // chain — advertising root/sibling/ancestor rows to such a caller would direct it at
     // targets it can never message. Descendant guidance stays valid, so those rows survive.
-    const callerWorkflowOwned = this.isWorkflowOwnedTaskUsingIndex(index, workspaceId);
-    const isolation = this.buildMessagingIsolation(cfg);
     const callerRestricted = isolation.has(workspaceId);
-    const rootWorkspaceId = this.resolveRootWorkspaceIdUsingParentById(
-      index.parentById,
-      workspaceId
-    );
     const rootEntry = findWorkspaceEntry(cfg, rootWorkspaceId);
     const rootTitle =
       rootEntry != null
         ? (coerceNonEmptyString(rootEntry.workspace.title) ??
           coerceNonEmptyString(rootEntry.workspace.name))
         : undefined;
-
-    const tasks = this.listDescendantAgentTasks(rootWorkspaceId)
-      .filter((task) => {
-        if (!this.isWorkflowOwnedTaskUsingIndex(index, task.taskId)) return true;
-        // Workflow subtrees are hidden from callers OUTSIDE them (their I/O rides the runner's
-        // durable journal). A workflow-owned caller still owns its own subtree: descendant
-        // guidance routes through the trusted path before peer workflow restrictions apply, so
-        // the restricted view must keep the self/descendant rows its note promises.
-        return (
-          callerWorkflowOwned &&
-          (task.taskId === workspaceId ||
-            this.isDescendantAgentTaskUsingParentById(index.parentById, workspaceId, task.taskId))
-        );
-      })
-      .map((task): TreeAgentTaskInfo => {
-        const relationship: TreeAgentRelationship =
-          task.taskId === workspaceId
-            ? "self"
-            : this.isDescendantAgentTaskUsingParentById(index.parentById, workspaceId, task.taskId)
-              ? "descendant"
-              : this.isDescendantAgentTaskUsingParentById(
-                    index.parentById,
-                    task.taskId,
-                    workspaceId
-                  )
-                ? "ancestor"
-                : "sibling";
-        // the peer relation leg refuses a candidate's ENTIRE subtree (buildMessagingIsolation walks
-        // creators), so discovery must mark nested children of a candidate too: inherit the
-        // nearest ancestor's candidate metadata when the row carries none of its own, keeping the
-        // tree note's "bestOf metadata ⇒ not peer-addressable" rule aligned with refusal behavior.
-        const bestOf = task.bestOf ?? this.findNearestBestOfGroupUsingIndex(index, task.taskId);
-        const info: TreeAgentTaskInfo = {
-          ...task,
-          ...(bestOf != null ? { bestOf } : {}),
-          relationship,
-        };
-        // A crash or failed startup reconciliation can leave a stale persisted "running"
-        // execution mirror on a stably terminal peer, and peer admission only honors a mirror
-        // backed by the matching ACCEPTED live handle — so peer discovery must apply the same
-        // predicate or it would advertise a nonterminal, addressable row task_send_message
-        // always refuses. Descendant/self rows keep the full overlay (guidance may target any
-        // state, and the ancestor-scoped snapshot in task_list refines them).
-        if (relationship === "sibling" || relationship === "ancestor") {
-          const live = this.getWorkspaceTurnManager().getLiveWorkspaceTurnRegistration(task.taskId);
-          const liveBacked =
-            task.executionTaskId != null &&
-            live != null &&
-            live.handleId === task.executionTaskId &&
-            live.accepted;
-          if (!liveBacked) {
-            delete info.executionTaskId;
-            delete info.executionStatus;
-          }
-        }
-        return info;
-      })
-      .filter((task) => {
-        // Archived state is independent of taskStatus (legacy archived rows can still read
-        // "running"), and the peer relation leg unconditionally refuses archived targets — hide
-        // them from PEER discovery so the note's addressability claim stays true. Archived
-        // DESCENDANTS stay visible: their delivery routes through the trusted
-        // sendMessageToDescendantAgentTask path, which can restore and reawaken an inactive
-        // child, so hiding them would strand a valid reusable task ID after compaction.
-        if (task.relationship === "descendant" || task.relationship === "self") {
-          return true;
-        }
-        if (callerRestricted) {
-          return false;
-        }
-        const entry = index.byId.get(task.taskId);
-        return entry == null || !isWorkspaceArchived(entry.archivedAt, entry.unarchivedAt);
-      });
+    const tasks = this.listTreeAgentTasks(cfg, view).filter((task) => {
+      // Archived state is independent of taskStatus (legacy archived rows can still read
+      // "running"), and the peer relation leg unconditionally refuses archived targets — hide
+      // them from PEER discovery so the note's addressability claim stays true. Archived rows on
+      // the lifecycle path stay visible: their delivery routes through the trusted
+      // sendMessageToDescendantAgentTask path, which can restore and reawaken an inactive
+      // child, so hiding them would strand a valid reusable task ID after compaction. A restricted
+      // caller still reaches its other descendants on the peer path (guidance from above).
+      if (view.onLifecyclePath(task.taskId)) return true;
+      if (callerRestricted && task.relationship !== "descendant") return false;
+      const entry = findWorkspaceEntry(cfg, task.taskId)?.workspace;
+      return entry == null || !isWorkspaceArchived(entry.archivedAt, entry.unarchivedAt);
+    });
+    const createdWorkspaces = this.listTreeCreatedWorkspaces(cfg, view, callerRestricted);
 
     // An archived root refuses peer sends at the peer relation leg's archived-target check, so
     // discovery must not advertise it as an addressable "workspace" row.
@@ -19626,13 +19682,114 @@ export class TaskService implements AgentTaskIntegration {
       ...(rootTitle != null ? { rootTitle } : {}),
       rootRelationship: rootWorkspaceId === workspaceId ? "self" : "ancestor",
       ...(rootArchived ? { rootArchived: true as const } : {}),
-      // Partial removal or config corruption can leave a retained descendant whose parent chain
-      // ends at a workspace that no longer exists; sendAgentTreeMessage returns not_found for
-      // that ID, so discovery must say so instead of advertising an addressable root row.
+      // Partial removal or config corruption can leave a retained sub-agent whose parent no
+      // longer exists; sendAgentTreeMessage returns not_found for that ID, so discovery must say
+      // so instead of advertising an addressable root row.
       ...(rootEntry == null ? { rootMissing: true as const } : {}),
       ...(callerRestricted ? { callerPeerMessagingRestricted: true as const } : {}),
       tasks,
+      ...(createdWorkspaces.length > 0 ? { createdWorkspaces } : {}),
     };
+  }
+
+  /**
+   * The caller's creator tree for discovery: its root, the members it may see with their depth
+   * below the root, and the caller's relationship to each.
+   */
+  private creatorTreeView(cfg: ProjectsConfig, workspaceId: string): CreatorTreeView {
+    const tree = buildConfigCreatorTree(cfg);
+    const isolation = this.buildMessagingIsolation(cfg);
+    const { parentById } = this.buildAgentTaskIndex(cfg);
+    const { rootWorkspaceId, members } = creatorTreeMembers(cfg, tree, workspaceId);
+    return {
+      tree,
+      rootWorkspaceId,
+      members: members.filter((member) =>
+        isVisibleInCreatorTree(tree, isolation, workspaceId, member.id)
+      ),
+      relationshipOf: (id) => creatorTreeRelationship(tree, workspaceId, id),
+      onLifecyclePath: (id) => id === workspaceId || isUpParentChain(parentById, workspaceId, id),
+      isolation,
+    };
+  }
+
+  /** The sub-agent rows of a creator tree view, oldest first. */
+  private listTreeAgentTasks(cfg: ProjectsConfig, view: CreatorTreeView): TreeAgentTaskInfo[] {
+    const index = this.buildAgentTaskIndex(cfg);
+    return view.members
+      .flatMap(({ id, depth }) => {
+        const entry = index.byId.get(id);
+        return entry == null ? [] : [toDescendantAgentTaskInfo(id, entry, depth)];
+      })
+      .sort(compareDescendantAgentTasks)
+      .map((task): TreeAgentTaskInfo => {
+        const relationship = view.relationshipOf(task.taskId);
+        // the peer relation leg refuses a candidate's ENTIRE subtree (buildMessagingIsolation
+        // walks creators), so discovery must mark nested children of a candidate too: inherit
+        // the nearest creator's candidate metadata when the row carries none of its own, keeping
+        // the tree note's "bestOf metadata ⇒ not peer-addressable" rule aligned with refusals.
+        const bestOf =
+          task.bestOf ?? this.findNearestBestOfGroupInCreatorTree(cfg, view, task.taskId);
+        const info: TreeAgentTaskInfo = {
+          ...task,
+          ...(bestOf != null ? { bestOf } : {}),
+          relationship,
+        };
+        if (view.onLifecyclePath(task.taskId)) return info;
+        this.dropUnbackedExecutionMirror(info);
+        return { ...info, reachedOnPeerPath: true };
+      });
+  }
+
+  /**
+   * A crash or failed startup reconciliation can leave a stale persisted "running" execution
+   * mirror on a stably terminal peer, and peer admission only honors a mirror backed by the
+   * matching ACCEPTED live handle — so peer discovery must apply the same predicate or it would
+   * advertise a nonterminal, addressable row task_send_message always refuses. Descendant/self
+   * rows keep the full overlay (guidance may target any state, and the ancestor-scoped snapshot in
+   * task_list refines them).
+   */
+  private dropUnbackedExecutionMirror(info: TreeAgentTaskInfo): void {
+    const live = this.getWorkspaceTurnManager().getLiveWorkspaceTurnRegistration(info.taskId);
+    const liveBacked =
+      info.executionTaskId != null &&
+      live != null &&
+      live.handleId === info.executionTaskId &&
+      live.accepted;
+    if (!liveBacked) {
+      delete info.executionTaskId;
+      delete info.executionStatus;
+    }
+  }
+
+  /** The workspaces task(kind: "workspace") created in a creator tree view, in tree order. */
+  private listTreeCreatedWorkspaces(
+    cfg: ProjectsConfig,
+    view: CreatorTreeView,
+    callerRestricted: boolean
+  ): NonNullable<TaskTreeAgentsResult["createdWorkspaces"]> {
+    return view.members.flatMap(({ id, depth }) => {
+      const workspace = findWorkspaceEntry(cfg, id)?.workspace;
+      const relationship = view.relationshipOf(id);
+      const isolated = callerRestricted || view.isolation.has(id);
+      if (!isListedCreatedWorkspace(workspace, relationship, isolated)) return [];
+      const title = coerceNonEmptyString(workspace.title) ?? coerceNonEmptyString(workspace.name);
+      return [{ workspaceId: id, ...(title != null ? { title } : {}), relationship, depth }];
+    });
+  }
+
+  /** Nearest best-of candidate metadata on the workspace or one of its creators. */
+  private findNearestBestOfGroupInCreatorTree(
+    cfg: ProjectsConfig,
+    view: CreatorTreeView,
+    workspaceId: string
+  ): TaskCreateArgs["bestOf"] {
+    for (let id: string | undefined = workspaceId; id != null; id = view.tree.creatorById.get(id)) {
+      const workspace = findWorkspaceEntry(cfg, id)?.workspace;
+      const group = workspace != null ? this.getEffectiveTaskGroup(id, workspace) : undefined;
+      if (group != null) return group;
+    }
+    return undefined;
   }
 
   /** Shared by peer admission and linked-chat discovery so discarded/inactive chats never wake peers. */

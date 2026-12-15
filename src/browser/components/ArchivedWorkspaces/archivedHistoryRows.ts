@@ -1,17 +1,22 @@
 import { isWorktreeRuntime } from "@/common/types/runtime";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
+import { getCreatorWorkspaceId } from "@/browser/utils/ui/workspaceFiltering";
 
 export interface ArchivedHistoryRows {
   /** Workspaces listed as their own rows in the Archived Workspaces history. */
   rows: FrontendWorkspaceMetadata[];
   /**
-   * Sub-agents folded into a listed row, keyed by that row's id (all descendants, not only direct
-   * children). Bulk delete removes them with the row and its cost includes theirs.
+   * Workspaces folded into a listed row, keyed by that row's id (all creator-tree descendants:
+   * sub-agents and the workspaces task(kind: "workspace") created, not only direct children). Bulk
+   * delete removes them with the row and its cost includes theirs.
    */
   foldedByRowId: Map<string, FrontendWorkspaceMetadata[]>;
 }
 
-/** Top of a workspace's archived ancestry: itself when its parent is not archived; null on a cycle. */
+/**
+ * Top of a workspace's archived ancestry in the creator tree, the one the archive cascade covers:
+ * itself when its creator is not archived; null on a cycle.
+ */
 function getArchivedTop(
   workspace: FrontendWorkspaceMetadata,
   archivedById: ReadonlyMap<string, FrontendWorkspaceMetadata>
@@ -19,8 +24,8 @@ function getArchivedTop(
   const visited = new Set<string>([workspace.id]);
   let current = workspace;
   for (;;) {
-    const parentId = current.parentWorkspaceId;
-    const parent = parentId == null ? undefined : archivedById.get(parentId);
+    const creatorId = getCreatorWorkspaceId(current);
+    const parent = creatorId == null ? undefined : archivedById.get(creatorId);
     if (parent == null) return current;
     if (visited.has(parent.id)) return null;
     visited.add(parent.id);
@@ -39,12 +44,12 @@ function isWorkerOfLiveParent(
 }
 
 /**
- * The archived history should list what the user archived, not every sub-agent swept along with
- * it: archiving a parent cascades over its sub-agents (#4477) and the startup sweep archives the
- * leftover workers of ended workflow runs, so each archive could otherwise add dozens of agent
- * rows. Two kinds of sub-agent are folded away:
+ * The archived history should list what the user archived, not every workspace swept along with
+ * it: archiving a creator cascades over its sub-agents (#4477) and the workspaces its tasks
+ * created (#8700), and the startup sweep archives the leftover workers of ended workflow runs, so
+ * each archive could otherwise add dozens of agent rows. Two kinds are folded away:
  *
- * - one whose archived ancestry reaches a listed row: that row stands for the whole subtree;
+ * - one whose archived creator ancestry reaches a listed row: that row stands for the subtree;
  * - a workflow worker (and its subtree) whose parent is still live: workflow workers are never
  *   managed individually, and archiving or removing the parent covers them.
  *

@@ -921,6 +921,26 @@ function dropRemovedWorkspaceNotifications(
   });
 }
 
+/**
+ * An empty `id` (hand edit, corruption) names no workspace, so it reads as absent. The row is kept:
+ * it still records a checkout and its settings, and dropping it would strand that checkout with
+ * nothing left to remove it. Without its empty id it is a legacy row without one, which the
+ * read-time id migration gives its generated id and persists; no API call, lock or session
+ * directory can address an empty id (`sessions/` + "" is every session).
+ *
+ * An empty `parentWorkspaceId` stays: it is a damaged child marker, and the messaging tag rule
+ * (sharesMessagingTag) reads any present marker as a child, so a sub-agent that copied its
+ * parent's tag is never promoted into a tagged root. The creator tree already reads it as no
+ * creator, and backfillCreatorWorkspaceIds drops an empty `creatorWorkspaceId`.
+ */
+function dropEmptyWorkspaceId(
+  workspace: ProjectConfig["workspaces"][number]
+): ProjectConfig["workspaces"][number] {
+  if (workspace.id !== "") return workspace;
+  const { id: _empty, ...rest } = workspace;
+  return rest;
+}
+
 function normalizePersistedWorkspace(
   workspace: ProjectConfig["workspaces"][number]
 ): ProjectConfig["workspaces"][number] {
@@ -1152,7 +1172,7 @@ function normalizeProjectRuntimeSettings(projectConfig: ProjectConfig): ProjectC
   const workspaces = Array.isArray(record.workspaces) ? record.workspaces : [];
   next.workspaces = workspaces.map((workspace) =>
     normalizePersistedWorkspace(
-      normalizeBirthStamp(normalizeInheritedMessagingIsolation(workspace))
+      normalizeBirthStamp(normalizeInheritedMessagingIsolation(dropEmptyWorkspaceId(workspace)))
     )
   );
 

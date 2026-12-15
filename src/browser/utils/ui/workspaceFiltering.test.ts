@@ -708,6 +708,40 @@ describe("buildSortedWorkspacesFlat", () => {
   });
 });
 
+describe("an empty workspace id", () => {
+  // config.json is hand-editable, and one row with `"id": ""` must not take the sidebar down. No
+  // creator link names an empty id, so the row sits at top level and the rest of the tree keeps
+  // its place.
+  it("lists the row at top level beside the rest of the tree", () => {
+    const workspaces = [
+      createWorkspace(""),
+      createWorkspace("parent"),
+      createWorkspace("child", { parentWorkspaceId: "parent", taskStatus: "running" }),
+      { ...createWorkspace("made"), creatorWorkspaceId: "parent" },
+    ];
+
+    const rows = buildSortedWorkspacesFlat(workspaces, { "": 4, parent: 3, child: 2, made: 1 });
+
+    expect(rows.map((workspace) => workspace.id)).toEqual(["", "parent", "child", "made"]);
+    expect(computeWorkspaceDepthMap(rows)).toEqual({ "": 0, parent: 0, child: 1, made: 1 });
+  });
+
+  it("is no creator of a workspace that a hidden sub-agent with an empty parent created", () => {
+    const workspaces = [
+      createWorkspace(""),
+      createWorkspace("sub", { parentWorkspaceId: "", taskStatus: "running" }),
+      { ...createWorkspace("made"), creatorWorkspaceId: "sub" },
+    ];
+
+    const kept = excludeSubAgentRows(workspaces);
+
+    expect(kept.map(({ id, creatorWorkspaceId }) => ({ id, creatorWorkspaceId }))).toEqual([
+      { id: "", creatorWorkspaceId: undefined },
+      { id: "made", creatorWorkspaceId: undefined },
+    ]);
+  });
+});
+
 describe("findMostRecentlyCreatedWorkspace", () => {
   it("prefers the newest createdAt over higher recency", () => {
     const active = { ...createWorkspace("active"), createdAt: "2026-01-01T00:00:00.000Z" };

@@ -439,4 +439,27 @@ describe("archiving a creator cascades over the workspaces its tasks created", (
       createdId
     );
   });
+
+  // A created workspace has no task state: its delegated turn's mirrored execution status is what
+  // keeps it active, and an active descendant refuses the whole cascade.
+  test.each(["queued", "starting", "running"] as const)(
+    "an archive refuses while a created workspace's delegated turn is %s, archiving nothing",
+    async (taskExecutionStatus) => {
+      await backend.config.editConfig((config) => {
+        for (const project of config.projects.values()) {
+          for (const row of project.workspaces) {
+            if (row.id === createdId) row.taskExecutionStatus = taskExecutionStatus;
+          }
+        }
+        return { ...config, worktreeArchiveBehavior: "keep" };
+      });
+
+      const result = await backend.workspaceService.archive(creatorId);
+
+      expect(result.success ? "" : result.error).toContain("active descendant sub-agents");
+      for (const id of [creatorId, createdId, createdChildId]) {
+        expect(findWorkspaceInConfig(backend.config, id)?.archivedAt).toBeUndefined();
+      }
+    }
+  );
 });
