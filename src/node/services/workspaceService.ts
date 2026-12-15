@@ -4499,6 +4499,14 @@ export class WorkspaceService
     this.worktreeArchiveSnapshotService = service;
   }
 
+  /**
+   * A patch job can still write into a removed workspace's store (its own workspace turns'
+   * targets): removal lets it settle first, so the roll-up carries the patch, not its marker.
+   */
+  private async waitForStoredPatchGenerations(workspaceId: string): Promise<void> {
+    await this.agentTaskIntegration?.waitForStoredPatchGenerations(workspaceId);
+  }
+
   setAgentTaskIntegration(integration: AgentTaskIntegration): void {
     this.agentTaskIntegration = integration;
   }
@@ -8729,9 +8737,7 @@ export class WorkspaceService
         this.bashMonitorWakeReconciler.dispose(workspaceId)
       );
 
-      // A patch job can still write into this workspace's store (its own workspace turns'
-      // targets): let it settle, so the roll-up below carries the patch, not its pending marker.
-      await this.agentTaskIntegration?.waitForStoredPatchGenerations(workspaceId);
+      await this.waitForStoredPatchGenerations(workspaceId);
 
       // Remove session data
       try {
