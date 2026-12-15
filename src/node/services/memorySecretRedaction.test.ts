@@ -2939,6 +2939,13 @@ describe("redactSecretLike", () => {
             ` "'":x`.repeat(Math.round(2_000 * fraction))
         ),
     ],
+    // Main reads one value to the end of the text here, and the reading with line feeds reads a
+    // header on each line: the shape where the two readings differ most in cost.
+    [
+      "cookie headers that each end at a U+2028, escaped twice",
+      (fraction: number) =>
+        JSON.stringify(JSON.stringify("Cookie: a\u2028".repeat(Math.round(2_500 * fraction)))),
+    ],
     // The costliest shape at the cap: a key's value that crosses a raw line under an escaped
     // header (a second read of the cookie headers, #8707), a U+2028 and escaped breaks (a reading
     // with line feeds of each text), and glued curl segments, escaped twice.
