@@ -148,6 +148,14 @@ describe("TOOL_DEFINITIONS", () => {
     expect(
       TaskToolArgsSchema.safeParse({ ...fanout, workspace: { branchName: "one-branch" } }).success
     ).toBe(false);
+    // A disposable candidate's cleanup would remove its row, the only record of its group, while
+    // its siblings still run.
+    expect(
+      TaskToolArgsSchema.safeParse({ ...fanout, workspace: { disposable: true } }).success
+    ).toBe(false);
+    expect(
+      TaskToolArgsSchema.safeParse({ ...fanout, n: 1, workspace: { disposable: true } }).success
+    ).toBe(true);
   });
 
   it("validates task workspace lifecycle targets and optional nulls", () => {

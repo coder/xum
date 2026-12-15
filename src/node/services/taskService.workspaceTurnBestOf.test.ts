@@ -531,6 +531,28 @@ describe("a best-of group over the parallel limit", () => {
   );
 });
 
+describe("a disposable best-of", () => {
+  // A disposable row is removed when its turn settles, and its row is the only record of its
+  // group: the group would release while the siblings still run.
+  test("is refused before any workspace is created, by the tool and by the manager", async () => {
+    const s = await setUp();
+    await Promise.resolve(
+      expect(s.runTask({ ...BEST_OF_3, workspace: { disposable: true } })).rejects.toThrow(
+        "task tool input validation failed"
+      )
+    );
+    const created = await s.manager.createWorkspaceTurn({
+      ownerWorkspaceId: s.creator,
+      prompt: "Find the bug",
+      title: "Bug hunt",
+      workspace: { mode: "new", disposable: true },
+      bestOf: { groupId: "group-disposable", index: 0, total: 2 },
+    });
+    expect(created.success).toBe(false);
+    expect(await s.candidates()).toEqual([]);
+  });
+});
+
 describe("archiving a candidate while its group is held", () => {
   // The archive ends the candidate's turn as interrupted whether or not it streams right then (a
   // turn between two streams has no stream to abort). The group then settles with it.
