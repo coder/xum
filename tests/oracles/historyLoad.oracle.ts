@@ -47,10 +47,10 @@
  * whole epoch when its lines fit `maxRows` and `maxBytes` raw row bytes, else the newest lines that
  * fit both, trimmed to the first user row after an assistant row, or "not-windowable"), and
  * iterateFullHistory and getLastMessages(n) every row and the last n ("rows"). For every file and
- * valid message m, appendToHistory returns Ok
- * and sets m's sequence, and every later read, on the same service and after a restart, returns the
- * earlier rows then m with the workspace id, never merged with torn bytes before it ("append
- * round-trips"). Each new sequence is a safe integer above every safe sequence held, no two equal,
+ * valid message m, appendToHistory returns Ok and sets m's sequence, and every later read, on the
+ * same service and after a restart, returns the earlier rows then m with the workspace id, never
+ * merged with torn bytes before it ("append round-trips"). Each new sequence is a safe integer
+ * above every safe sequence held, no two equal,
  * also after this build's removals and a restart, and an append without a sequence after a removal
  * returns Ok; an explicit sequence below the next one, or unsafe, and an append whose next sequence
  * would pass Number.MAX_SAFE_INTEGER are refused with the files unchanged and an Err that names the
