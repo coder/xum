@@ -838,6 +838,39 @@ describe("each settled turn reaches its creator once, whatever the order", () =>
     for (const record of [first, second, third]) expect(s.wakes()[0]).toContain(record.handleId);
   });
 
+  // A drain read the pending wakes before the archive wrote the archived candidate's wake, and
+  // decides after the archive let go of it. That wake is pending but not in the drain's batch, so
+  // the drain holds the group, and the next drain's one wake names both candidates.
+  test("a background group's one wake names the archived candidate whose wake came after the drain's read", async () => {
+    const s = await setUp();
+    await s.runTask({ ...BEST_OF_3, n: 2, run_in_background: true });
+    const [archived, sibling] = await s.candidates();
+    await s.finish(sibling, "the kept answer");
+    expect(s.wakes()).toEqual([]);
+
+    const listPending = s.terminalAttentionStore.listPending.bind(s.terminalAttentionStore);
+    const reading = gate();
+    let stopNextRead = true;
+    spyOn(s.terminalAttentionStore, "listPending").mockImplementation(async (ownerWorkspaceId) => {
+      const pending = await listPending(ownerWorkspaceId);
+      if (stopNextRead && ownerWorkspaceId === s.creator) {
+        stopNextRead = false;
+        await reading.pass();
+      }
+      return pending;
+    });
+    s.taskService.scheduleTerminalAttentionDrain(s.creator);
+    await reading.reached;
+    expect(await s.workspaceService.archive(archived.workspaceId)).toEqual(
+      Ok({ kind: "archived" })
+    );
+    reading.open();
+    await flushTerminalAttentionDrains(s.taskService);
+
+    expect(s.wakes()).toHaveLength(1);
+    for (const record of [archived, sibling]) expect(s.wakes()[0]).toContain(record.handleId);
+  });
+
   // A snapshot of a held group shows a finished candidate as running: it returned no result for
   // it, so it leaves that candidate's wake to the group's wake.
   test("a task_await snapshot of a held group leaves the finished candidate's wake to the group", async () => {
