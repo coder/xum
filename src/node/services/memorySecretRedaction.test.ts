@@ -450,6 +450,25 @@ describe("redactSecretLike", () => {
     });
   });
 
+  // A cookie header's value reads on behind a key's value that crosses a line break, in its frame.
+  // Ended there at a quote inside a curl cookie's argument on the next line (`a"b",<value>`), it
+  // left the word a shell glues behind that quote readable, and the curl cookie's own header,
+  // which the value took, was never read.
+  describe("a cookie header's value behind a key's value that ends inside a curl argument", () => {
+    const SECRET = "SYNTHETICxSECRETx0123456789";
+    const CURL = `-H "Cookie: sid=a"b",${SECRET} https://example.com`;
+    it.each([
+      `"Cookie: x"Authorization: Bearer \ncurl ${CURL}`,
+      `"Set-Cookie: sid=["Authorization: Bearer \n\n(curl ${CURL}`,
+      `"Cookie: a"password="foo\nbar" ${CURL}`,
+      `"Set-Cookie: a"token: 'foo\nbar' curl ${CURL}`,
+    ])("hides the secret in %s and keeps the text behind the shell word", (note) => {
+      const redacted = redactSecretLike(note);
+      expect(runsShown(redacted, SECRET)).toEqual([]);
+      expect(redacted.endsWith(" https://example.com")).toBe(true);
+    });
+  });
+
   // An item of a cookie list ends at the end of its line. In a JSON-escaped note the item's quote is
   // an escaped one, and read on over the escaped line break the item took the next line's header
   // name, so that header's value stayed readable.

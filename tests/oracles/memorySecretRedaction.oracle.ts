@@ -3191,7 +3191,10 @@ function resolveCap(history: CapHistory): CapPlan {
 // that ends its line before U+2028 or U+2029, whose value took the name of the credential's key or
 // header. So did an escaped quote that opens a cookie list's item at the end of its line
 // (`\"Cookie: [\"`) over an escaped line break (`\n`, as JSON.stringify writes one), and the item
-// took the name of the credential's header.
+// took the name of the credential's header. And a quoted cookie header's value read on behind a
+// key's value across the break (`Authorization: Bearer` takes the next line's first word) and ended
+// inside the credential's curl argument, at the quote behind `a"b`, which left the word that the
+// shell glues behind it readable.
 interface ValueOverALine {
   name: string;
   head: readonly string[];
@@ -3270,6 +3273,12 @@ const VALUES_OVER_A_LINE: readonly ValueOverALine[] = [
     head: ['\\"', "Cookie: ", "[", '\\"'],
     lineBreak: "\\n",
     shape: "set-cookie list with a bracket in an item",
+  },
+  {
+    name: "a quoted cookie header's value behind a key's auth scheme over a curl cookie with a quote in its value that the cap cuts",
+    head: ['"', "Cookie: ", "x", '"', "Authorization: Bearer "],
+    lineBreak: "\n",
+    shape: "curl cookie with a quote in its value and a word glued behind its quote",
   },
 ];
 // The cap ten characters into the secret of `shape`'s credential on its own line (see resolveCap).
