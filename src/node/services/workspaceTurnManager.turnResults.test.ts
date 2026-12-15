@@ -689,6 +689,73 @@ describe("a workspace turn's patch, end to end", () => {
     });
   }
 
+  // Startup leaves an archived checkout's patch for unarchive, which restores the checkout
+  // (WorkspaceService.unarchive calls noteWorkspaceUnarchived); a reported sub-agent's is made there.
+  test("unarchive makes a completed turn's patch that startup left pending on an archived target", async () => {
+    const s = await setUpTurnStack(rootDir, (projectPath) => [
+      {
+        ...worktreeTarget(rootDir, projectPath, "target", "exec"),
+        archivedAt: "2026-06-19T00:00:00.000Z",
+      },
+    ]);
+    await s.config.editConfig((cfg) => {
+      const row = cfg.projects.get(s.projectPath)?.workspaces.find((ws) => ws.id === "target");
+      if (row == null) throw new Error("no target row");
+      // The owner's turn created it (WorkspaceService.create's delegated creation link).
+      row.creatorWorkspaceId = s.owner;
+      return cfg;
+    });
+    const targetPath = await existingTarget(s, "target");
+    gitIn(targetPath, "commit", "--allow-empty", "-qm", "the turn's work");
+    await new TaskHandleStore(s.config).upsertWorkspaceTurn(
+      workspaceTurnRecord(s.owner, "target", "wst_done", "completed", {
+        createdWorkspace: true,
+        finalMessageRef: { messageId: "msg-done", agentId: "exec" },
+      })
+    );
+    const ownerSessionDir = path.join(s.config.sessionsDir, s.owner);
+    await upsertSubagentGitPatchArtifact({
+      locks: nodeSessionLocks,
+      workspaceId: s.owner,
+      workspaceSessionDir: ownerSessionDir,
+      childTaskId: "target",
+      updater: () => ({
+        childTaskId: "target",
+        parentWorkspaceId: s.owner,
+        createdAtMs: 1,
+        status: "pending",
+        projectArtifacts: [
+          {
+            projectPath: s.projectPath,
+            projectName: "repo",
+            storageKey: "repo",
+            status: "pending",
+          },
+        ],
+        readyProjectCount: 0,
+        failedProjectCount: 0,
+        skippedProjectCount: 0,
+        totalCommitCount: 0,
+      }),
+    });
+    await s.taskService.runStartupHousekeeping();
+    expect((await readSubagentGitPatchArtifact(ownerSessionDir, "target"))?.status).toBe("pending");
+
+    await s.config.editConfig((cfg) => {
+      const row = cfg.projects.get(s.projectPath)?.workspaces.find((ws) => ws.id === "target");
+      if (row == null) throw new Error("no target row");
+      row.unarchivedAt = "2026-06-19T00:01:00.000Z";
+      return cfg;
+    });
+    await s.taskService.noteWorkspaceUnarchived("target");
+    await s.taskService.waitForPatchGeneration("target");
+
+    expect(await readSubagentGitPatchArtifact(ownerSessionDir, "target")).toMatchObject({
+      status: "ready",
+      totalCommitCount: 1,
+    });
+  });
+
   test("a new turn on a local-runtime owner hands back the note, not a patch of commits already in its checkout", async () => {
     const s = await setUpTurnStack(rootDir, () => []);
     gitIn(s.projectPath, "init", "-q");

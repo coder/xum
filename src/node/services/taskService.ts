@@ -20042,6 +20042,33 @@ export class TaskService implements AgentTaskIntegration {
     ) {
       await this.maybeStartPatchGenerationForReportedTask(workspaceId);
     }
+    await this.resumePendingTurnPatch(workspaceId);
+  }
+
+  /**
+   * Startup recovery leaves an archived workspace turn target's pending patch for unarchive, which
+   * restores its checkout, as it does a reported sub-agent's (noteWorkspaceUnarchived). The patch
+   * is in its creator's store; the agent its latest completed turn ran decides it, as at startup.
+   */
+  private async resumePendingTurnPatch(workspaceId: string): Promise<void> {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    const ownerWorkspaceId = target?.parentWorkspaceId == null ? target?.creatorWorkspaceId : null;
+    if (ownerWorkspaceId == null || this.aiService.isStreaming(workspaceId)) return;
+    const ownerSessionDir = path.join(this.config.sessionsDir, ownerWorkspaceId);
+    if ((await readSubagentGitPatchArtifact(ownerSessionDir, workspaceId))?.status !== "pending") {
+      return;
+    }
+    const turn = (await this.getWorkspaceTurnManager().listCompletedTurnPatchTargets()).find(
+      (candidate) =>
+        candidate.workspaceId === workspaceId && candidate.ownerWorkspaceId === ownerWorkspaceId
+    );
+    if (turn == null || turn.archived) return;
+    await this.gitPatchArtifactService.maybeStartGeneration(
+      ownerWorkspaceId,
+      workspaceId,
+      (wsId) => this.requestReportedTaskCleanupRecheck(wsId),
+      { agentId: turn.agentId }
+    );
   }
 
   /**
