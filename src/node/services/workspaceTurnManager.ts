@@ -494,7 +494,32 @@ export interface WorkspaceTurnCreateArgs {
    * child sends its creator with task_send_message reach it, and the child's prompt says so.
    */
   silentLate?: true;
+  /**
+   * Internal-only (a workflow step on a handle, mode "new"): the turn's handle ID, chosen by the
+   * caller. Creation is exclusive: it is refused while a record or another backend's live creation
+   * holds the ID (WORKSPACE_TURN_HANDLE_EXISTS_ERROR), or after the owner tombstoned it
+   * (tombstoneWorkspaceTurn, WORKSPACE_TURN_HANDLE_TOMBSTONED_ERROR).
+   */
+  handleId?: string;
+  /**
+   * Internal-only, mode "new": runs once the handle ID is reserved and before the target exists
+   * (a workflow step journals the ID here, before the turn can run). If it throws, nothing is
+   * created.
+   */
+  onHandleReserved?: (handleId: string) => Promise<void> | void;
+  /**
+   * Internal-only, mode "new": the workflow step the created target runs. Its output schema gives
+   * the turn agent_report, and its run, not the owner, hears the turn's end.
+   */
+  workflowTask?: NonNullable<WorkspaceConfigEntry["workflowTask"]>;
 }
+
+/** createWorkspaceTurn's refusal of a caller-chosen handle ID that is already taken. */
+export const WORKSPACE_TURN_HANDLE_EXISTS_ERROR =
+  "Task.createWorkspaceTurn: the workspace turn's handle ID is already taken";
+/** createWorkspaceTurn's refusal of a caller-chosen handle ID its owner tombstoned. */
+export const WORKSPACE_TURN_HANDLE_TOMBSTONED_ERROR =
+  "Task.createWorkspaceTurn: the workspace turn's handle ID was tombstoned";
 
 /**
  * The send ids of a workspace turn's prompt, and whether its send skips on-send compaction:
@@ -2068,7 +2093,7 @@ export class WorkspaceTurnManager {
         args.parallelSlotWaiter
       );
 
-    const handleId = `${WORKSPACE_TURN_TASK_ID_PREFIX}${this.config.generateStableId()}`;
+    const handleId = this.workspaceTurnHandleId(args, mode);
     const turnId = this.config.generateStableId();
     const createdAt = this.nextWorkspaceTurnCreatedAt();
     // New workspace turns use exec. Follow-ups in a persistent agent-task workspace preserve that
@@ -2361,11 +2386,8 @@ export class WorkspaceTurnManager {
       }
       const slot = await ensureParallelSlot();
       if (!slot.success) return Err(slot.error);
-      // Held from before the row exists, so no other backend can settle this handle while its
-      // target carries the pending mark. The id is fresh: only an unreadable lock state refuses.
-      if ((await this.acquireTurnOwnerLock(handleId)) !== "held") {
-        return Err("Task.createWorkspaceTurn: could not take the workspace turn's live-owner lock");
-      }
+      const reserved = await this.reserveWorkspaceTurnHandle(ownerWorkspaceId, handleId, args);
+      if (!reserved.success) return reserved;
       const tags = {
         [WORKSPACE_TURN_TASK_TAGS.handle]: handleId,
         [WORKSPACE_TURN_TASK_TAGS.ownerWorkspaceId]: ownerWorkspaceId,
@@ -2395,7 +2417,7 @@ export class WorkspaceTurnManager {
       createdWorkspace = true;
       createdTargetBranch = createResult.data.createdBranch === true;
       if (args.workspace?.disposable !== true) this.creationConsentFinalizers.add(handleId);
-      await this.recordCreatedTargetBase(createResult.data.metadata);
+      await this.stampCreatedTarget(createResult.data.metadata, args.workflowTask);
       if (requestedAgentId != null && ownerContext != null) {
         // Post-create stage: re-validate against the TARGET checkout — project-local agent
         // definitions can diverge across branches/worktrees, so owner-path resolution is not
@@ -5767,25 +5789,127 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * Records a created target's HEAD as the base of its running patch (taskBaseCommitSha, as a
-   * sub-agent's launch records it), before its first prompt can commit. Read through the runtime
-   * create() returned. One on its owner's checkout has no patch, and a scratch chat no HEAD.
+   * Writes what a created target carries from its creation, before its first prompt: the base of
+   * its running patch (taskBaseCommitSha, as a sub-agent's launch records it), and the workflow
+   * step it runs (WorkspaceTurnCreateArgs.workflowTask).
    */
-  private async recordCreatedTargetBase(target: FrontendWorkspaceMetadata): Promise<void> {
-    if (this.workspaceTurnTargetSharesOwnerCheckout(target.id)) return;
-    const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), target.id)?.workspace;
-    const workspacePath =
-      coerceNonEmptyString(target.namedWorkspacePath) ?? coerceNonEmptyString(row?.path);
-    if (workspacePath == null) return;
-    const head = await tryReadGitHeadCommitSha(createRuntimeForWorkspace(target), workspacePath);
-    if (head == null) return;
+  private async stampCreatedTarget(
+    target: FrontendWorkspaceMetadata,
+    workflowTask: WorkspaceTurnCreateArgs["workflowTask"]
+  ): Promise<void> {
+    const base = await this.readCreatedTargetBase(target);
+    if (base == null && workflowTask == null) return;
     await this.taskHost.editWorkspaceEntry(
       target.id,
       (workspace) => {
-        workspace.taskBaseCommitSha = head;
+        if (base != null) workspace.taskBaseCommitSha = base;
+        if (workflowTask != null) workspace.workflowTask = workflowTask;
       },
       { allowMissing: true }
     );
+  }
+
+  /**
+   * A created target's HEAD, read through the runtime create() returned. One on its owner's
+   * checkout has no patch, and a scratch chat no HEAD.
+   */
+  private async readCreatedTargetBase(
+    target: FrontendWorkspaceMetadata
+  ): Promise<string | undefined> {
+    if (this.workspaceTurnTargetSharesOwnerCheckout(target.id)) return undefined;
+    const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), target.id)?.workspace;
+    const workspacePath =
+      coerceNonEmptyString(target.namedWorkspacePath) ?? coerceNonEmptyString(row?.path);
+    if (workspacePath == null) return undefined;
+    return await tryReadGitHeadCommitSha(createRuntimeForWorkspace(target), workspacePath);
+  }
+
+  /** The turn's handle ID: the caller's (WorkspaceTurnCreateArgs.handleId), else a fresh one. */
+  private workspaceTurnHandleId(args: WorkspaceTurnCreateArgs, mode: string): string {
+    assert(
+      mode === "new" || (args.handleId == null && args.workflowTask == null),
+      "createWorkspaceTurn: a caller-chosen handle ID and a workflow step need mode new"
+    );
+    return args.handleId ?? `${WORKSPACE_TURN_TASK_ID_PREFIX}${this.config.generateStableId()}`;
+  }
+
+  /**
+   * Takes a new turn's handle before its target exists: the live-owner lock (#4446), held from
+   * before the row exists so no other backend can settle the handle while its target carries the
+   * pending mark. A fresh ID can only be refused for an unreadable lock state. A caller-chosen ID
+   * is also refused while it is taken (another backend's live creation holds its lock, or a record
+   * exists) or tombstoned. tombstoneWorkspaceTurn takes the same locks, so the two exclude each
+   * other. onHandleReserved runs last; if it throws, nothing is created.
+   */
+  private async reserveWorkspaceTurnHandle(
+    ownerWorkspaceId: string,
+    handleId: string,
+    args: Pick<WorkspaceTurnCreateArgs, "handleId" | "onHandleReserved">
+  ): Promise<Result<void, string>> {
+    if ((await this.acquireTurnOwnerLock(handleId)) !== "held") {
+      return Err(
+        args.handleId != null
+          ? WORKSPACE_TURN_HANDLE_EXISTS_ERROR
+          : "Task.createWorkspaceTurn: could not take the workspace turn's live-owner lock"
+      );
+    }
+    const refusal = await this.refuseTakenHandle(ownerWorkspaceId, handleId);
+    if (args.handleId != null && refusal != null) return Err(refusal);
+    try {
+      await args.onHandleReserved?.(handleId);
+    } catch (error: unknown) {
+      return Err(`Task.createWorkspaceTurn: ${getErrorMessage(error)}`);
+    }
+    return Ok(undefined);
+  }
+
+  /** Why a handle ID cannot be taken (a record or the owner's tombstone holds it), or null. */
+  private async refuseTakenHandle(
+    ownerWorkspaceId: string,
+    handleId: string
+  ): Promise<string | null> {
+    if (await this.taskHandleStore.hasWorkspaceTurnFile(ownerWorkspaceId, handleId)) {
+      return WORKSPACE_TURN_HANDLE_EXISTS_ERROR;
+    }
+    const owner = findWorkspaceEntry(this.config.loadConfigOrDefault(), ownerWorkspaceId);
+    return owner?.workspace.taskReservationTombstones?.includes(handleId) === true
+      ? WORKSPACE_TURN_HANDLE_TOMBSTONED_ERROR
+      : null;
+  }
+
+  /**
+   * Makes sure a caller-chosen handle ID whose turn was never published can never be: adds it to
+   * the owner's taskReservationTombstones, which a later creation refuses. Fails with "published"
+   * when a record exists or another backend's live turn holds the ID. It takes the task-creation
+   * lock, which every creation in this process holds throughout, and the live-owner lock, which a
+   * creation in another backend holds from its reservation on, so no creation is in flight.
+   */
+  async tombstoneWorkspaceTurn(
+    ownerWorkspaceId: string,
+    handleId: string
+  ): Promise<Result<void, string>> {
+    assert(isWorkspaceTurnTaskId(handleId), "tombstoneWorkspaceTurn requires a workspace turn ID");
+    await using _creationLock = await this.taskHost.acquireTaskCreationLock();
+    const lockHeldBefore = this.turnOwnerLocks.has(handleId);
+    if ((await this.acquireTurnOwnerLock(handleId)) !== "held") return Err("published");
+    try {
+      if (await this.taskHandleStore.hasWorkspaceTurnFile(ownerWorkspaceId, handleId)) {
+        return Err("published");
+      }
+      const found = await this.taskHost.editWorkspaceEntry(
+        ownerWorkspaceId,
+        (owner) => {
+          const tombstones = owner.taskReservationTombstones ?? [];
+          if (!tombstones.includes(handleId)) {
+            owner.taskReservationTombstones = [...tombstones, handleId];
+          }
+        },
+        { allowMissing: true }
+      );
+      return found ? Ok(undefined) : Err("owner workspace not found");
+    } finally {
+      if (!lockHeldBefore) await this.releaseTurnOwnerLock(handleId);
+    }
   }
 
   async countActiveWorkspaceTurns(
@@ -5826,6 +5950,11 @@ export class WorkspaceTurnManager {
     return count;
   }
 
+  /**
+   * The owner's active turns. A workflow step's turn is left out: its run, not the owner, reports
+   * it (as excludeWorkflowTasks leaves out a workflow-owned sub-agent), so it never blocks or
+   * resumes the owner's turn.
+   */
   async listActiveWorkspaceTurnTaskIdsForOwner(ownerWorkspaceId: string): Promise<string[]> {
     const records = await this.taskHandleStore.listWorkspaceTurns(ownerWorkspaceId);
     const taskIds: string[] = [];
@@ -5856,7 +5985,23 @@ export class WorkspaceTurnManager {
         }
       }
     }
-    return taskIds;
+    return await this.withoutWorkflowStepTurns(ownerWorkspaceId, taskIds);
+  }
+
+  /** These handles of the owner without the turns workflow steps run on (see the caller). */
+  private async withoutWorkflowStepTurns(
+    ownerWorkspaceId: string,
+    handleIds: string[]
+  ): Promise<string[]> {
+    if (handleIds.length === 0) return handleIds;
+    const cfg = this.config.loadConfigOrDefault();
+    const kept: string[] = [];
+    for (const handleId of handleIds) {
+      const record = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
+      const target = record != null ? findWorkspaceEntry(cfg, record.workspaceId) : null;
+      if (target?.workspace.workflowTask == null) kept.push(handleId);
+    }
+    return kept;
   }
 
   /**
