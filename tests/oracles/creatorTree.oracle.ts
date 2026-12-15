@@ -1,0 +1,1007 @@
+/**
+ * This oracle owns the creator tree's promise: every reader of "who created this workspace" sees
+ * one acyclic tree, and a removal never strands or double-counts a workspace's cost. It is checked
+ * on the sidebar's nesting, the task depth, the archive cascade order, the removal rollup's
+ * creator and the open-usage projection that a real `Config` and `SessionUsageService` return. It
+ * owns the tree and its depth and descendant walks in `creatorTree.ts`, the config readers in
+ * `taskUtils.ts`, the sidebar's placement in `workspaceFiltering.ts`, the projection's
+ * per-descendant read and `relinkCreatedWorkspaces`. Messaging's root and ancestry walks
+ * (`creatorRootOf`, `isCreatorDescendant`) serve a relation the laws do not name.
+ *
+ * ```ts
+ * getTaskDepthFromConfig(cfg, "target") // → 1 for a task(kind: "workspace") target of a root
+ * listArchiveCascadeOrder(cfg, "root") // → its creator descendants, each before its creator
+ * getOpenSubagentUsage("root") // → the target's subtree usage, counted once
+ * computeWorkspaceDepthMap(buildSortedWorkspacesFlat(meta, recency)) // → target at depth 1, under root
+ * removeWorkspace("middle") // → middle's workspaces now under root; their later usage reaches root
+ * ```
+ *
+ * Why does `root → middle → target` keep `target`'s cost at `root` when `middle` goes first?
+ * `target` stores `creatorWorkspaceId: "middle"`, and once middle's row is gone no row says that
+ * middle was root's. A reader that walks the stored link reads target as top level, so target's
+ * spend leaves root's Costs tab and, on target's own removal, rolls up nowhere.
+ *
+ * Three parts make the behavior. The claim: a row names its creator with `creatorWorkspaceId`
+ * when that is a non-empty string, else, as a legacy sub-agent, with `parentWorkspaceId`. The
+ * tree: a claim is an edge when it names another listed row and the row is on no claim cycle, so
+ * a creator that is gone, the row itself and every cycle member read as top level, and a row that
+ * only points into a cycle still nests under the member it names. The move: removing a row moves
+ * every row that names it to the removed row's own creator in the tree, in the same write, and
+ * its usage to that creator's ledger.
+ *
+ * For every config, nesting, depth, the archive cascade and cost rollup read the same acyclic
+ * creator tree ("one tree"). The sidebar shows the tree restricted to the rows it shows, where a
+ * sub-agent without a shown creator is hidden and any other row without one sits at top level;
+ * the depth is the number of creator hops; the cascade lists exactly the descendants, each before
+ * its creator; a removal rolls up into the creator; and each direct child's projection holds its
+ * subtree's ledgers. For every removal order, each workspace's usage reaches its nearest living
+ * creator exactly once ("usage reaches the nearest living creator"): after each removal the
+ * removed row's ledger sits in its creator's ledger and nowhere else, and between the rollup and
+ * the row's removal from config the projections count it once, through that creator. A broken
+ * law shows as a created workspace at top level, a tree that hits no depth limit, an archive that
+ * leaves a created workspace behind, or a Costs tab that loses or repeats a removed one's spend.
+ *
+ * The model reads the rows the plan writes and builds its own tree by following claims, and for
+ * the removals it keeps each row's claim and ledger and moves them as the law says. The driver
+ * writes `config.json` on a temporary root, loads it through `Config` (whose load backfill drops a
+ * malformed creator and copies a sub-agent's parent), records distinct usage (input tokens 2^k)
+ * for each row, and reads every reader for every row. For the removals it runs removal's own
+ * steps in removal's order: the rollup into `rollupCreatorOf`'s creator, the projections at that
+ * point, `Config.removeWorkspace` (which moves the links), the session directory's deletion, and
+ * the projections again. Constructed histories bring created workspaces, sub-agents under them,
+ * legacy sub-agents, gone creators, cycles, self-links, rows whose creator and parent differ,
+ * malformed creators, hidden sub-agents, creators removed first and refused removals.
+ *
+ * Limits. One project key, no repeated id and no side chat (a different link). Sibling order in
+ * the sidebar is not judged, only each row's creator and depth. A removal that the sub-agent rule
+ * refuses (a row names the removed one as its parent) is not driven: removal refuses it before any
+ * effect. The removal steps run without `WorkspaceService.remove` and its runtime; the timing
+ * rollup and the archive's per-row effects are not observed, and the cascade's active check reads
+ * live state this driver does not have.
+ */
+
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import fc from "fast-check";
+import { differs, oracleProperty, pass, violation, type Observation } from "@tanstack/oracles";
+import {
+  buildSortedWorkspacesFlat,
+  computeWorkspaceDepthMap,
+} from "@/browser/utils/ui/workspaceFiltering";
+import { Config } from "@/node/config";
+import { HistoryService } from "@/node/services/historyService";
+import { SessionUsageService } from "@/node/services/sessionUsageService";
+import {
+  getTaskDepthFromConfig,
+  listArchiveCascadeOrder,
+  rollupCreatorOf,
+} from "@/node/services/taskUtils";
+
+const DECISION =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14: decision 5 of the sub-agent unification design, section 4 (the creatorTree oracle and its two laws), with decision 3 (former kind: workspace targets join the creator's tree for cost, depth, cascade and messaging)";
+const TREE_RULES =
+  'CREATOR_WORKSPACE_ID_DESCRIPTION (src/common/orpc/schemas/workspace.ts) and the design\'s section 4: "a missing or cyclic creator reads as top level"; #8687 (merged): the sidebar hides a sub-agent without a listed creator and shows any other such row at top level';
+const ONE_TREE = "one tree";
+const REACHES = "usage reaches the nearest living creator";
+
+// ---------------------------------------------------------------------------------------------
+// Histories
+
+const MAX_ROWS = 6;
+const ROW_KINDS = [
+  "user",
+  "created",
+  "sub-agent",
+  "legacy sub-agent",
+  "apart",
+  "malformed",
+] as const;
+type RowKind = (typeof ROW_KINDS)[number];
+/**
+ * One config row. `creator` and `parent` index the rows; an index past the last row is a creator
+ * that is gone. Which fields the row writes follows its kind: a user-made row writes none, a
+ * created one (a task(kind: "workspace") target) only `creatorWorkspaceId`, a sub-agent both
+ * with one value, a legacy sub-agent only `parentWorkspaceId`, an "apart" row both with different
+ * values, and a "malformed" row a number for `creatorWorkspaceId` beside a parent.
+ */
+interface RowHistory {
+  kind: RowKind;
+  creator: number;
+  parent: number;
+  recency: number;
+}
+interface History {
+  rows: RowHistory[];
+  /** Row indexes to remove in this order; a repeat, an index past the rows or a refused one is skipped. */
+  removals: number[];
+}
+
+const rowArb: fc.Arbitrary<RowHistory> = fc.record({
+  kind: fc.constantFrom(...ROW_KINDS),
+  creator: fc.nat({ max: MAX_ROWS }),
+  parent: fc.nat({ max: MAX_ROWS }),
+  recency: fc.nat({ max: 40 }),
+});
+const historyArb: fc.Arbitrary<History> = fc.record({
+  rows: fc.array(rowArb, { minLength: 1, maxLength: MAX_ROWS }),
+  removals: fc.array(fc.nat({ max: MAX_ROWS - 1 }), { maxLength: MAX_ROWS }),
+});
+
+// ---------------------------------------------------------------------------------------------
+// Plan
+
+const idOf = (index: number): string => `wks${String(index).padStart(7, "0")}`;
+const goneIdOf = (index: number): string => `gon${String(index).padStart(7, "0")}`;
+
+/** A config row as the plan writes it to config.json. */
+interface PlanRow {
+  id: string;
+  creatorWorkspaceId?: string | number;
+  parentWorkspaceId?: string;
+  recency: number;
+  /** This row's own usage: input tokens, distinct powers of two, so every sum names its rows. */
+  tokens: number;
+}
+interface Plan {
+  rows: PlanRow[];
+  /** The removals that the sub-agent rule admits, in order. */
+  removals: string[];
+  /** Generated removals the sub-agent rule refuses (a remaining row names the target as parent). */
+  refused: number;
+}
+
+function linksOf(row: RowHistory, rowCount: number): Pick<PlanRow, "creatorWorkspaceId" | "parentWorkspaceId"> {
+  const link = (index: number) => (index < rowCount ? idOf(index) : goneIdOf(index));
+  switch (row.kind) {
+    case "user":
+      return {};
+    case "created":
+      return { creatorWorkspaceId: link(row.creator) };
+    case "sub-agent":
+      return { creatorWorkspaceId: link(row.creator), parentWorkspaceId: link(row.creator) };
+    case "legacy sub-agent":
+      return { parentWorkspaceId: link(row.creator) };
+    case "apart":
+      return { creatorWorkspaceId: link(row.creator), parentWorkspaceId: link(row.parent) };
+    case "malformed":
+      return { creatorWorkspaceId: 42, parentWorkspaceId: link(row.parent) };
+  }
+}
+
+/**
+ * Removal's own legality, decided here: a workspace that a remaining row names as its parent has
+ * sub-agents, and removal refuses it before any effect (workspaceService.ts
+ * DESCENDANT_WORKSPACE_REMOVE_ERROR). Every other removal is admitted.
+ */
+function resolve(history: History): Plan {
+  const rows = history.rows.map(
+    (row, index): PlanRow => ({
+      id: idOf(index),
+      ...linksOf(row, history.rows.length),
+      recency: row.recency,
+      tokens: 2 ** index,
+    })
+  );
+  const living = new Set(rows.map((row) => row.id));
+  const removals: string[] = [];
+  let refused = 0;
+  for (const index of history.removals) {
+    const id = idOf(index);
+    if (!living.has(id)) continue;
+    const hasSubAgents = rows.some(
+      (row) => row.id !== id && living.has(row.id) && row.parentWorkspaceId === id
+    );
+    if (hasSubAgents) {
+      refused += 1;
+      continue;
+    }
+    living.delete(id);
+    removals.push(id);
+  }
+  return { rows, removals, refused };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model
+
+/** The creator a row names (TREE_RULES): its creator when a non-empty string, else its parent. */
+function claimOf(row: Pick<PlanRow, "creatorWorkspaceId" | "parentWorkspaceId">): string | undefined {
+  const creator = row.creatorWorkspaceId;
+  return typeof creator === "string" && creator.length > 0 ? creator : row.parentWorkspaceId;
+}
+
+/**
+ * The tree over the listed rows' claims (TREE_RULES): a claim is an edge when it names another
+ * listed row and following claims from the claimed row never comes back to this one. That walk
+ * is the cycle test; production finds cycles another way.
+ */
+function treeOf(claims: ReadonlyMap<string, string | undefined>): Map<string, string> {
+  const onCycle = (id: string): boolean => {
+    let current = claims.get(id);
+    for (let step = 0; step <= claims.size && current != null && claims.has(current); step++) {
+      if (current === id) return true;
+      current = claims.get(current);
+    }
+    return false;
+  };
+  const tree = new Map<string, string>();
+  for (const [id, claim] of claims) {
+    if (claim != null && claim !== id && claims.has(claim) && !onCycle(id)) tree.set(id, claim);
+  }
+  return tree;
+}
+
+function depthIn(tree: ReadonlyMap<string, string>, id: string): number {
+  let depth = 0;
+  for (let creator = tree.get(id); creator != null; creator = tree.get(creator)) depth += 1;
+  return depth;
+}
+
+function isBelow(tree: ReadonlyMap<string, string>, ancestor: string, id: string): boolean {
+  for (let creator = tree.get(id); creator != null; creator = tree.get(creator)) {
+    if (creator === ancestor) return true;
+  }
+  return false;
+}
+
+/** Each workspace below `root`, keyed by the child of root whose subtree holds it. */
+function subtreesOf(tree: ReadonlyMap<string, string>, ids: readonly string[], root: string) {
+  const subtrees = new Map<string, string[]>();
+  for (const child of ids.filter((id) => tree.get(id) === root)) {
+    subtrees.set(child, [child, ...ids.filter((id) => isBelow(tree, child, id))]);
+  }
+  return subtrees;
+}
+
+interface SubtreeUsage {
+  workspaceCount: number;
+  inputTokens: number;
+}
+type Projection = Record<string, SubtreeUsage>;
+
+/**
+ * The open-usage projection of `root`: per direct child, the count and the sum of the ledgers of
+ * its subtree's workspaces, leaving out one whose usage is already in its creator's ledger
+ * (`rolledUp`, between a removal's rollup and its config write).
+ */
+function projectionOf(
+  tree: ReadonlyMap<string, string>,
+  ids: readonly string[],
+  root: string,
+  ledgers: ReadonlyMap<string, number>,
+  rolledUp?: string
+): Projection {
+  const projection: Projection = {};
+  for (const [child, members] of subtreesOf(tree, ids, root)) {
+    const counted = members.filter((id) => id !== rolledUp);
+    if (counted.length === 0) continue;
+    projection[child] = {
+      workspaceCount: counted.length,
+      inputTokens: counted.reduce((sum, id) => sum + (ledgers.get(id) ?? 0), 0),
+    };
+  }
+  return projection;
+}
+
+interface Readers {
+  depth: Record<string, number>;
+  /** Each row's descendants; the check also wants each one before its creator. */
+  cascade: Record<string, string[]>;
+  rollupCreator: Record<string, string | null>;
+  usage: Record<string, Projection>;
+  sidebar: Record<string, { depth: number; creator: string | null }>;
+}
+
+function claimsOfRows(rows: readonly PlanRow[]): Map<string, string | undefined> {
+  return new Map(rows.map((row) => [row.id, claimOf(row)]));
+}
+
+/** What every reader owes for the plan's rows, all from the one tree (law "one tree"). */
+function expectedReaders(plan: Plan): Readers {
+  const tree = treeOf(claimsOfRows(plan.rows));
+  const ids = plan.rows.map((row) => row.id);
+  const ledgers = new Map(plan.rows.map((row) => [row.id, row.tokens]));
+  const rowById = new Map(plan.rows.map((row) => [row.id, row]));
+  // The sidebar shows a row under its creator when that creator is shown; without one, a
+  // sub-agent (a row with a parent) is hidden and any other row sits at top level.
+  const sidebar: Readers["sidebar"] = {};
+  const shown = (id: string): boolean => {
+    if (id in sidebar) return true;
+    const creator = tree.get(id);
+    if (creator != null && shown(creator)) {
+      sidebar[id] = { depth: sidebar[creator].depth + 1, creator };
+      return true;
+    }
+    if (rowById.get(id)?.parentWorkspaceId != null) return false;
+    sidebar[id] = { depth: 0, creator: null };
+    return true;
+  };
+  for (const id of ids) shown(id);
+  return {
+    depth: Object.fromEntries(ids.map((id) => [id, depthIn(tree, id)])),
+    cascade: Object.fromEntries(
+      ids.map((id) => [id, ids.filter((other) => isBelow(tree, id, other)).sort()])
+    ),
+    rollupCreator: Object.fromEntries(ids.map((id) => [id, tree.get(id) ?? null])),
+    usage: Object.fromEntries(ids.map((id) => [id, projectionOf(tree, ids, id, ledgers)])),
+    sidebar,
+  };
+}
+
+interface Snapshot {
+  ledgers: Record<string, number>;
+  usage: Record<string, Projection>;
+}
+interface RemovalStep {
+  removed: string;
+  /** After the rollup into the creator, before the config write. */
+  rolledUp: Snapshot;
+  /** After the config write and the session directory's deletion. */
+  removedFromConfig: Snapshot;
+}
+
+/**
+ * The removals, step by step (law "usage reaches the nearest living creator"). Removing W moves
+ * W's ledger, which holds its own usage and every earlier removal it received, into W's creator
+ * in the current tree, its nearest living creator, or nowhere at top level; and every row that
+ * names W now names that creator (or none), so a later removal finds the nearest one again.
+ */
+function expectedRemovals(plan: Plan): RemovalStep[] {
+  const claims = claimsOfRows(plan.rows);
+  const ledgers = new Map(plan.rows.map((row) => [row.id, row.tokens]));
+  const snapshot = (rolledUp?: string): Snapshot => {
+    const tree = treeOf(claims);
+    const ids = [...claims.keys()];
+    return {
+      ledgers: Object.fromEntries(ids.map((id) => [id, ledgers.get(id) ?? 0])),
+      usage: Object.fromEntries(
+        ids.map((id) => [id, projectionOf(tree, ids, id, ledgers, rolledUp)])
+      ),
+    };
+  };
+  return plan.removals.map((removed) => {
+    const creator = treeOf(claims).get(removed);
+    if (creator != null) {
+      ledgers.set(creator, (ledgers.get(creator) ?? 0) + (ledgers.get(removed) ?? 0));
+    }
+    const rolledUp = snapshot(creator != null ? removed : undefined);
+    claims.delete(removed);
+    ledgers.delete(removed);
+    for (const [id, claim] of claims) if (claim === removed) claims.set(id, creator);
+    return { removed, rolledUp, removedFromConfig: snapshot() };
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Driver
+
+const MODEL = "anthropic:claude-opus-5-5";
+const CREATED_AT = "2026-12-14T00:00:00.000Z";
+
+interface Root {
+  dir: string;
+  config: Config;
+  usage: SessionUsageService;
+}
+
+/** A temporary root whose config.json holds the plan's rows, each with its own usage recorded. */
+async function openRoot(plan: Plan): Promise<Root> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "oracle-creator-tree-"));
+  const workspaces = plan.rows.map(({ recency: _recency, tokens: _tokens, ...row }) => ({
+    ...row,
+    name: row.id,
+    path: path.join(dir, "src", row.id),
+    createdAt: CREATED_AT,
+    runtimeConfig: { type: "local" },
+  }));
+  await fs.writeFile(
+    path.join(dir, "config.json"),
+    JSON.stringify({ projects: [["/oracle/project", { trusted: true, workspaces }]] })
+  );
+  const config = new Config(dir);
+  // The written rows are not in config.json's migrated form, so a load schedules a persist of
+  // its migrations, and the gate load of the first edit can schedule one more behind that edit.
+  // Two identity edits leave the file migrated, so every later write is one the driver made.
+  await config.editConfig((cfg) => cfg);
+  await config.editConfig((cfg) => cfg);
+  const usage = new SessionUsageService(config, new HistoryService(config));
+  for (const row of plan.rows) {
+    await usage.recordUsage(row.id, MODEL, {
+      input: { tokens: row.tokens },
+      output: { tokens: 0 },
+      cached: { tokens: 0 },
+      cacheCreate: { tokens: 0 },
+      reasoning: { tokens: 0 },
+    });
+  }
+  return { dir, config, usage };
+}
+
+const inputTokensOf = (byModel: Record<string, { input: { tokens: number } }> | undefined) =>
+  Object.values(byModel ?? {}).reduce((sum, usage) => sum + usage.input.tokens, 0);
+
+async function projectionFor(root: Root, id: string): Promise<Projection> {
+  const { children } = await root.usage.getOpenSubagentUsage(id);
+  return Object.fromEntries(
+    Object.entries(children).map(([child, subtree]) => [
+      child,
+      { workspaceCount: subtree.workspaceCount, inputTokens: inputTokensOf(subtree.byModel) },
+    ])
+  );
+}
+
+/** The sidebar's rows in order, each with its depth and the row it sits under. */
+async function sidebarOf(root: Root, plan: Plan): Promise<Readers["sidebar"]> {
+  const metadata = await root.config.getAllWorkspaceMetadata();
+  const recency = Object.fromEntries(plan.rows.map((row) => [row.id, row.recency]));
+  const rows = buildSortedWorkspacesFlat(metadata, recency);
+  const depths = computeWorkspaceDepthMap(rows);
+  const sidebar: Readers["sidebar"] = {};
+  rows.forEach((row, index) => {
+    const depth = depths[row.id];
+    // The rows are a pre-order walk: a row sits under the nearest earlier row one level up.
+    let creator: string | null = null;
+    for (let at = index - 1; depth > 0 && creator == null && at >= 0; at--) {
+      if (depths[rows[at].id] === depth - 1) creator = rows[at].id;
+    }
+    sidebar[row.id] = { depth, creator };
+  });
+  return sidebar;
+}
+
+async function observeReaders(root: Root, plan: Plan, observe: (c: string, v: unknown) => void) {
+  const cfg = root.config.loadConfigOrDefault();
+  const ids = plan.rows.map((row) => row.id);
+  observe("sidebar", await sidebarOf(root, plan));
+  observe("depth", Object.fromEntries(ids.map((id) => [id, getTaskDepthFromConfig(cfg, id)])));
+  observe(
+    "archive cascade",
+    Object.fromEntries(ids.map((id) => [id, listArchiveCascadeOrder(cfg, id)]))
+  );
+  observe(
+    "rollup creator",
+    Object.fromEntries(ids.map((id) => [id, rollupCreatorOf(cfg, id) ?? null]))
+  );
+  const usage: Record<string, Projection> = {};
+  for (const id of ids) usage[id] = await projectionFor(root, id);
+  observe("usage", usage);
+}
+
+async function snapshotOf(root: Root, living: readonly string[]): Promise<Snapshot> {
+  const snapshot: Snapshot = { ledgers: {}, usage: {} };
+  for (const id of living) {
+    snapshot.ledgers[id] = inputTokensOf((await root.usage.getSessionUsage(id))?.byModel);
+    snapshot.usage[id] = await projectionFor(root, id);
+  }
+  return snapshot;
+}
+
+/** Removal's usage steps in removal's order (workspaceService.ts removeSingleWorkspaceUnlocked). */
+async function driveRemovals(root: Root, plan: Plan, observe: (c: string, v: unknown) => void) {
+  const living = plan.rows.map((row) => row.id);
+  for (const [step, removed] of plan.removals.entries()) {
+    const creator = rollupCreatorOf(root.config.loadConfigOrDefault(), removed);
+    if (creator != null) {
+      const ledger = await root.usage.getSessionUsage(removed);
+      await root.usage.rollUpUsageIntoParent(creator, removed, ledger?.byModel ?? {});
+    }
+    observe(`removal ${step}: rolled up`, await snapshotOf(root, living));
+    await root.config.removeWorkspace(removed);
+    await fs.rm(path.join(root.config.sessionsDir, removed), { recursive: true, force: true });
+    living.splice(living.indexOf(removed), 1);
+    observe(`removal ${step}: removed from config`, await snapshotOf(root, living));
+  }
+}
+
+async function withRoot(plan: Plan, run: (root: Root) => Promise<void>): Promise<void> {
+  const root = await openRoot(plan);
+  try {
+    await run(root);
+  } finally {
+    // An edit the driver left in Config's queue must land before the root is deleted.
+    await root.config.editConfig((cfg) => cfg);
+    await fs.rm(root.dir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checks
+
+function observed(observations: readonly Observation[], checkpoint: string): unknown {
+  return observations.find((observation) => observation.checkpoint === checkpoint)?.value;
+}
+
+/** The cascade's order: each descendant before every row it descends from (deepest first). */
+function cascadeOrderBreak(plan: Plan, cascade: Record<string, string[]>): string | undefined {
+  const tree = treeOf(claimsOfRows(plan.rows));
+  for (const [id, order] of Object.entries(cascade)) {
+    for (const [at, member] of order.entries()) {
+      const early = order.slice(0, at).find((earlier) => isBelow(tree, earlier, member));
+      if (early != null) return `${id}'s cascade archives ${early} before its descendant ${member}`;
+    }
+  }
+  return undefined;
+}
+
+function checkReaders(plan: Plan, observations: readonly Observation[], expected: Readers) {
+  const cascade = (observed(observations, "archive cascade") ?? {}) as Record<string, string[]>;
+  const sortedCascade = Object.fromEntries(
+    Object.entries(cascade).map(([id, order]) => [id, [...order].sort()])
+  );
+  const orderBreak = cascadeOrderBreak(plan, cascade);
+  return (
+    differs("sidebar", ONE_TREE, observed(observations, "sidebar"), expected.sidebar, "the sidebar nests a row under another creator, or shows or hides another row") ??
+    differs("depth", ONE_TREE, observed(observations, "depth"), expected.depth, "a task depth is not the row's creator hops") ??
+    differs("archive cascade", ONE_TREE, sortedCascade, expected.cascade, "an archive cascades over other rows than the creator descendants") ??
+    (orderBreak != null ? violation("archive cascade", orderBreak, ONE_TREE) : undefined) ??
+    differs("rollup creator", ONE_TREE, observed(observations, "rollup creator"), expected.rollupCreator, "a removal rolls up into another row than the tree creator") ??
+    differs("usage", ONE_TREE, observed(observations, "usage"), expected.usage, "a projection counts other ledgers than the subtrees of the direct children") ??
+    pass
+  );
+}
+
+function checkRemovals(observations: readonly Observation[], expected: RemovalStep[]) {
+  for (const [step, owed] of expected.entries()) {
+    const verdict =
+      differs(`removal ${step}: rolled up`, REACHES, observed(observations, `removal ${step}: rolled up`), owed.rolledUp, `removing ${owed.removed}: after its rollup, a ledger or projection counts its usage other than once, through its creator`) ??
+      differs(`removal ${step}: removed from config`, REACHES, observed(observations, `removal ${step}: removed from config`), owed.removedFromConfig, `removing ${owed.removed}: afterwards, a ledger or projection does not hold each usage once, at its nearest living creator`);
+    if (verdict) return verdict;
+  }
+  return pass;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reach
+
+const STATES = {
+  created: "a created workspace under its creator",
+  subAgentOfCreated: "a sub-agent under a created workspace",
+  legacy: "a legacy sub-agent named by its parent only",
+  gone: "a creator that is gone",
+  cycle: "a creator cycle",
+  underCycle: "a row under a cycle member",
+  self: "a row that names itself",
+  apart: "a creator and a parent apart",
+  malformed: "a malformed creator beside its parent",
+  hidden: "a sub-agent the sidebar hides",
+  underHidden: "a workspace under a hidden sub-agent",
+  cycleSplit: "a cycle that a hidden sub-agent breaks in two",
+  deep: "three creator hops",
+} as const;
+const REMOVAL_STATES = {
+  movedUp: "a creator removed before a workspace it created",
+  movedToTop: "a top-level creator removed while a workspace it created lives",
+  movedRemoved: "a moved workspace removed later",
+  folded: "a removal whose ledger holds an earlier removal",
+  refused: "a removal the sub-agent rule refuses",
+  cycleBroken: "a removal that gives a former cycle member a creator",
+  keptGone: "a row with a parent keeps its removed creator",
+} as const;
+
+const isCreatorString = (row: PlanRow) =>
+  typeof row.creatorWorkspaceId === "string" && row.creatorWorkspaceId.length > 0;
+
+/** The states the plan's rows enter, read from the plan and the model's tree. */
+function readerStates(plan: Plan): string[] {
+  const tree = treeOf(claimsOfRows(plan.rows));
+  const listed = new Set(plan.rows.map((row) => row.id));
+  const rowById = new Map(plan.rows.map((row) => [row.id, row]));
+  const sidebar = expectedReaders(plan).sidebar;
+  const isCreated = (id: string) => {
+    const row = rowById.get(id);
+    return row != null && isCreatorString(row) && row.parentWorkspaceId == null && tree.has(id);
+  };
+  const claims = claimsOfRows(plan.rows);
+  const onCycle = (id: string) => {
+    const claim = claims.get(id);
+    return claim != null && claim !== id && listed.has(claim) && !tree.has(id);
+  };
+  const holds: Record<string, boolean> = {
+    [STATES.created]: plan.rows.some((row) => isCreated(row.id)),
+    [STATES.subAgentOfCreated]: plan.rows.some(
+      (row) =>
+        row.parentWorkspaceId != null &&
+        tree.get(row.id) === row.parentWorkspaceId &&
+        isCreated(row.parentWorkspaceId)
+    ),
+    [STATES.legacy]: plan.rows.some(
+      (row) => row.creatorWorkspaceId == null && row.parentWorkspaceId != null && tree.has(row.id)
+    ),
+    [STATES.gone]: plan.rows.some((row) => {
+      const claim = claimOf(row);
+      return claim != null && !listed.has(claim);
+    }),
+    [STATES.cycle]: plan.rows.some((row) => onCycle(row.id)),
+    [STATES.underCycle]: plan.rows.some((row) => {
+      const creator = tree.get(row.id);
+      return creator != null && onCycle(creator);
+    }),
+    [STATES.self]: plan.rows.some((row) => claimOf(row) === row.id),
+    [STATES.apart]: plan.rows.some(
+      (row) =>
+        isCreatorString(row) &&
+        row.parentWorkspaceId != null &&
+        row.parentWorkspaceId !== row.creatorWorkspaceId &&
+        listed.has(row.parentWorkspaceId) &&
+        tree.has(row.id)
+    ),
+    [STATES.malformed]: plan.rows.some(
+      (row) =>
+        typeof row.creatorWorkspaceId === "number" &&
+        row.parentWorkspaceId != null &&
+        tree.has(row.id)
+    ),
+    [STATES.hidden]: plan.rows.some((row) => !(row.id in sidebar)),
+    [STATES.underHidden]: plan.rows.some(
+      (row) => tree.has(row.id) && sidebar[row.id]?.creator === null
+    ),
+    // Hiding a sub-agent on a cycle leaves the other members as a chain once a reader places the
+    // shown rows again; with two shown members, that chain nests one under the other.
+    [STATES.cycleSplit]:
+      plan.rows.some((row) => onCycle(row.id) && !(row.id in sidebar)) &&
+      plan.rows.filter((row) => onCycle(row.id) && row.id in sidebar).length >= 2,
+    [STATES.deep]: plan.rows.some((row) => depthIn(tree, row.id) >= 3),
+  };
+  return Object.keys(holds).filter((state) => holds[state]);
+}
+
+/** The states the plan's removals enter, from the same walk the model takes. */
+function removalStates(plan: Plan): string[] {
+  const rowById = new Map(plan.rows.map((row) => [row.id, row]));
+  const claims = claimsOfRows(plan.rows);
+  const ledgers = new Map(plan.rows.map((row) => [row.id, row.tokens]));
+  const moved = new Set<string>();
+  const holds = new Set<string>();
+  if (plan.refused > 0) holds.add(REMOVAL_STATES.refused);
+  for (const removed of plan.removals) {
+    const before = treeOf(claims);
+    const creator = before.get(removed);
+    const claimers = [...claims].filter(([, claim]) => claim === removed).map(([id]) => id);
+    if (moved.has(removed) && creator != null) holds.add(REMOVAL_STATES.movedRemoved);
+    const ledger = ledgers.get(removed) ?? 0;
+    if (creator != null && ledger > (rowById.get(removed)?.tokens ?? 0)) {
+      holds.add(REMOVAL_STATES.folded);
+    }
+    if (claimers.length > 0) {
+      holds.add(creator != null ? REMOVAL_STATES.movedUp : REMOVAL_STATES.movedToTop);
+    }
+    if (creator == null && claimers.some((id) => rowById.get(id)?.parentWorkspaceId != null)) {
+      holds.add(REMOVAL_STATES.keptGone);
+    }
+    if (creator != null) ledgers.set(creator, (ledgers.get(creator) ?? 0) + ledger);
+    claims.delete(removed);
+    ledgers.delete(removed);
+    for (const id of claimers) {
+      claims.set(id, creator);
+      moved.add(id);
+    }
+    const after = treeOf(claims);
+    if ([...after.keys()].some((id) => !before.has(id) && !claimers.includes(id))) {
+      holds.add(REMOVAL_STATES.cycleBroken);
+    }
+  }
+  return [...holds];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Constructed histories and calibrations
+
+const GONE = MAX_ROWS;
+const row = (kind: RowKind, creator = GONE, parent = GONE): RowHistory => ({
+  kind,
+  creator,
+  parent,
+  recency: 0,
+});
+/** The rows first, then the generated ones, which cannot change the rows' own links. */
+const withRows = (base: History, rows: RowHistory[]): History => ({
+  rows: [...rows, ...base.rows].slice(0, MAX_ROWS),
+  removals: base.removals,
+});
+/**
+ * The rows and removals first. The generated rows become user-made rows, so none names a
+ * constructed row as its parent and refuses a constructed removal; the generated removals follow.
+ */
+const withRemovals = (base: History, rows: RowHistory[], removals: number[]): History => ({
+  rows: [...rows, ...base.rows.map((generated) => ({ ...generated, kind: "user" as const }))].slice(
+    0,
+    MAX_ROWS
+  ),
+  removals: [...removals, ...base.removals].slice(0, MAX_ROWS),
+});
+
+const READER_CONSTRUCTED = [
+  {
+    name: "a created workspace under its creator",
+    enters: [STATES.created],
+    build: (base: History): History => withRows(base, [row("user"), row("created", 0)]),
+  },
+  {
+    name: "a sub-agent of a created workspace",
+    enters: [STATES.created, STATES.subAgentOfCreated],
+    build: (base: History): History =>
+      withRows(base, [row("user"), row("created", 0), row("sub-agent", 1)]),
+  },
+  {
+    name: "a legacy sub-agent",
+    enters: [STATES.legacy],
+    build: (base: History): History => withRows(base, [row("user"), row("legacy sub-agent", 0)]),
+  },
+  {
+    name: "a gone creator",
+    enters: [STATES.gone],
+    build: (base: History): History => withRows(base, [row("created", GONE)]),
+  },
+  {
+    name: "a cycle with a row under it",
+    enters: [STATES.cycle, STATES.underCycle],
+    build: (base: History): History =>
+      withRows(base, [row("created", 1), row("created", 0), row("created", 0)]),
+  },
+  {
+    name: "a row that names itself",
+    enters: [STATES.self],
+    build: (base: History): History => withRows(base, [row("created", 0)]),
+  },
+  {
+    name: "a creator and a parent apart",
+    enters: [STATES.apart],
+    build: (base: History): History =>
+      withRows(base, [row("user"), row("user"), row("apart", 0, 1)]),
+  },
+  {
+    name: "a malformed creator beside its parent",
+    enters: [STATES.malformed],
+    build: (base: History): History =>
+      withRows(base, [row("user"), row("malformed", GONE, 0)]),
+  },
+  {
+    name: "a workspace under a hidden sub-agent",
+    enters: [STATES.gone, STATES.hidden, STATES.underHidden],
+    build: (base: History): History =>
+      withRows(base, [row("sub-agent", GONE), row("created", 0)]),
+  },
+  {
+    name: "a cycle that a hidden sub-agent breaks in two",
+    enters: [STATES.cycle, STATES.hidden, STATES.cycleSplit],
+    build: (base: History): History =>
+      withRows(base, [row("created", 1), row("created", 2), row("apart", 0, 3), row("user")]),
+  },
+  {
+    name: "three creator hops",
+    enters: [STATES.created, STATES.subAgentOfCreated, STATES.deep],
+    build: (base: History): History =>
+      withRows(base, [row("user"), row("created", 0), row("sub-agent", 1), row("created", 2)]),
+  },
+];
+
+const REMOVAL_CONSTRUCTED = [
+  {
+    name: "a creator removed first",
+    enters: [REMOVAL_STATES.movedUp, REMOVAL_STATES.movedRemoved],
+    build: (base: History): History =>
+      withRemovals(base, [row("user"), row("created", 0), row("created", 1)], [1, 2]),
+  },
+  {
+    name: "a chain removed leaf first",
+    enters: [REMOVAL_STATES.folded],
+    build: (base: History): History =>
+      withRemovals(base, [row("user"), row("created", 0), row("sub-agent", 1)], [2, 1]),
+  },
+  {
+    name: "a top-level creator removed",
+    enters: [REMOVAL_STATES.movedToTop],
+    build: (base: History): History =>
+      withRemovals(base, [row("user"), row("created", 0)], [0, 1]),
+  },
+  {
+    name: "a removal the sub-agent rule refuses",
+    enters: [REMOVAL_STATES.refused],
+    build: (base: History): History =>
+      withRemovals(base, [row("user"), row("sub-agent", 0)], [0, 1, 0]),
+  },
+  {
+    name: "a cycle broken by a removal",
+    enters: [REMOVAL_STATES.cycleBroken],
+    build: (base: History): History =>
+      withRemovals(base, [row("created", 2), row("created", 0), row("created", 1)], [0, 1]),
+  },
+  {
+    name: "a row with a parent outlives its creator",
+    enters: [REMOVAL_STATES.movedToTop, REMOVAL_STATES.keptGone],
+    build: (base: History): History =>
+      withRemovals(base, [row("user"), row("user"), row("apart", 0, 1)], [0, 2]),
+  },
+];
+
+const replaced = (
+  trace: readonly Observation[],
+  checkpoint: string,
+  change: (value: unknown) => unknown
+): Observation[] =>
+  trace.map((observation) =>
+    observation.checkpoint === checkpoint
+      ? { ...observation, value: change(observation.value) }
+      : observation
+  );
+const CREATOR = idOf(0);
+const CREATED = idOf(1);
+
+oracleProperty({
+  id: "creator-tree-one-tree",
+  owns: [
+    "src/common/utils/creatorTree.ts#buildCreatorTree",
+    "src/common/utils/creatorTree.ts#creatorDepthOf",
+    "src/common/utils/creatorTree.ts#listCreatorDescendants",
+    "src/node/services/taskUtils.ts#buildConfigCreatorTree",
+    "src/node/services/taskUtils.ts#getTaskDepthFromConfig",
+    "src/node/services/taskUtils.ts#listArchiveCascadeOrder",
+    "src/node/services/taskUtils.ts#rollupCreatorOf",
+    "src/browser/utils/ui/workspaceFiltering.ts#computeWorkspaceDepthMap",
+    "src/browser/utils/ui/workspaceFiltering.ts#placeInCreatorTree",
+    "src/browser/utils/ui/workspaceFiltering.ts#asTopLevelRow",
+    "src/node/services/sessionUsageService.ts#getOpenDescendantModelUsage",
+  ],
+  law: {
+    statement:
+      "For every config, nesting, depth, the archive cascade and cost rollup read the same acyclic creator tree: a row's creator is its creatorWorkspaceId when a non-empty string, else its parentWorkspaceId, and that link counts when it names another listed row on no claim cycle. The sidebar shows the tree restricted to its shown rows (a sub-agent without a shown creator is hidden, any other such row sits at top level); getTaskDepthFromConfig is the number of creator hops; listArchiveCascadeOrder lists exactly the descendants, each before its creator; rollupCreatorOf is the creator; and getOpenSubagentUsage holds, per direct child, its subtree's workspace count and ledgers.",
+    authority: `${DECISION}. ${TREE_RULES}. The archive cascades deepest first (workspaceService.ts archiveWithDescendants, #4477).`,
+    limits:
+      "One project key, no repeated id and no side chat. Sibling order in the sidebar is not judged. The cascade's active check and the archive itself are not driven; only the order it walks.",
+  },
+  histories: {
+    arbitrary: historyArb,
+    runs: 30,
+    fixedSeeds: [1],
+    bases: 2,
+    states: Object.values(STATES),
+    constructed: READER_CONSTRUCTED,
+  },
+  resolve,
+  reached: (plan) => readerStates(plan),
+  model: (plan) => expectedReaders(plan),
+  driver: (plan, observe) => withRoot(plan, (root) => observeReaders(root, plan, observe)),
+  check: checkReaders,
+  timeout: 300_000,
+  calibrations: [
+    {
+      name: "a depth that walks only the parent link",
+      law: ONE_TREE,
+      history: { constructed: "a created workspace under its creator" },
+      corrupt: (trace) =>
+        replaced(trace, "depth", (value) => ({ ...(value as object), [CREATED]: 0 })),
+    },
+    {
+      name: "a cascade that leaves out a created workspace",
+      law: ONE_TREE,
+      history: { constructed: "a created workspace under its creator" },
+      corrupt: (trace) =>
+        replaced(trace, "archive cascade", (value) => ({ ...(value as object), [CREATOR]: [] })),
+    },
+    {
+      name: "a cascade that archives a creator before its workspaces",
+      law: ONE_TREE,
+      difference: "before its descendant",
+      history: { constructed: "three creator hops" },
+      corrupt: (trace) =>
+        replaced(trace, "archive cascade", (value) =>
+          Object.fromEntries(
+            Object.entries(value as Record<string, string[]>).map(([id, order]) => [
+              id,
+              [...order].reverse(),
+            ])
+          )
+        ),
+    },
+    {
+      name: "a projection without the created workspace",
+      law: ONE_TREE,
+      history: { constructed: "a created workspace under its creator" },
+      corrupt: (trace) =>
+        replaced(trace, "usage", (value) => ({ ...(value as object), [CREATOR]: {} })),
+    },
+    {
+      name: "a rollup into the parent link only",
+      law: ONE_TREE,
+      history: { constructed: "a created workspace under its creator" },
+      corrupt: (trace) =>
+        replaced(trace, "rollup creator", (value) => ({ ...(value as object), [CREATED]: null })),
+    },
+    {
+      name: "a sidebar that nests a cycle member",
+      law: ONE_TREE,
+      history: { constructed: "a cycle with a row under it" },
+      corrupt: (trace) =>
+        replaced(trace, "sidebar", (value) => ({
+          ...(value as object),
+          [CREATOR]: { depth: 1, creator: CREATED },
+        })),
+    },
+    {
+      // The depth map placed the shown rows again, without the hidden member (#8687's sidebar).
+      name: "a sidebar that reads a cycle without its hidden member as a chain",
+      law: ONE_TREE,
+      history: { constructed: "a cycle that a hidden sub-agent breaks in two" },
+      corrupt: (trace) =>
+        replaced(trace, "sidebar", (value) => ({
+          ...(value as object),
+          [CREATOR]: { depth: 1, creator: CREATED },
+        })),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "creator-tree-usage-reaches-the-nearest-living-creator",
+  owns: [
+    "src/common/utils/creatorTree.ts#buildCreatorTree",
+    "src/common/utils/creatorTree.ts#listCreatorDescendants",
+    "src/node/services/taskUtils.ts#buildConfigCreatorTree",
+    "src/node/services/taskUtils.ts#rollupCreatorOf",
+    "src/node/services/sessionUsageService.ts#getOpenDescendantModelUsage",
+    "src/node/config/creatorWorkspaceIds.ts#relinkCreatedWorkspaces",
+  ],
+  law: {
+    statement:
+      "For every removal order, each workspace's usage reaches its nearest living creator exactly once: removing a workspace moves its ledger (its own usage and every removal it received) into its creator in the tree, its nearest creator still there, or nowhere when it has none, and every row that named it then nests under that creator; between the rollup and the config write, every projection counts the removed workspace's usage once, through that creator.",
+    authority: `${DECISION}. ${TREE_RULES}. Removal folds usage into the creator once per child (sessionUsageService.ts rollUpUsageIntoParent's rolledUpFrom ledger); removal refuses a workspace with sub-agents (workspaceService.ts DESCENDANT_WORKSPACE_REMOVE_ERROR).`,
+    limits:
+      "Removals that the sub-agent rule refuses are skipped, not driven. The steps run in removal's order without WorkspaceService.remove; timing rollup is not observed. One project key, no repeated id.",
+  },
+  histories: {
+    arbitrary: historyArb,
+    runs: 30,
+    fixedSeeds: [1],
+    bases: 2,
+    states: Object.values(REMOVAL_STATES),
+    constructed: REMOVAL_CONSTRUCTED,
+  },
+  resolve,
+  reached: (plan) => removalStates(plan),
+  model: (plan) => expectedRemovals(plan),
+  driver: (plan, observe) => withRoot(plan, (root) => driveRemovals(root, plan, observe)),
+  check: (_plan, observations, expected) => checkRemovals(observations, expected),
+  timeout: 300_000,
+  calibrations: [
+    {
+      name: "a created workspace's removal that rolls up only into a parent",
+      law: REACHES,
+      history: { constructed: "a creator removed first" },
+      corrupt: (trace) =>
+        replaced(trace, "removal 0: rolled up", (value) => {
+          const snapshot = value as Snapshot;
+          return { ...snapshot, ledgers: { ...snapshot.ledgers, [CREATOR]: 1 } };
+        }),
+    },
+    {
+      name: "a removal that does not move the workspaces its row created",
+      law: REACHES,
+      history: { constructed: "a creator removed first" },
+      corrupt: (trace) =>
+        replaced(trace, "removal 1: removed from config", (value) => {
+          const snapshot = value as Snapshot;
+          return { ...snapshot, ledgers: { ...snapshot.ledgers, [CREATOR]: 1 + 2 } };
+        }),
+    },
+    {
+      name: "a projection that counts a rolled-up workspace twice",
+      law: REACHES,
+      history: { constructed: "a chain removed leaf first" },
+      corrupt: (trace) =>
+        replaced(trace, "removal 0: rolled up", (value) => {
+          const snapshot = value as Snapshot;
+          const subtree = snapshot.usage[CREATOR][CREATED];
+          return {
+            ...snapshot,
+            usage: {
+              ...snapshot.usage,
+              [CREATOR]: {
+                [CREATED]: { workspaceCount: 2, inputTokens: subtree.inputTokens + 4 },
+              },
+            },
+          };
+        }),
+    },
+  ],
+});

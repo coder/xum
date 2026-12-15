@@ -219,6 +219,27 @@ describe("the sidebar tree follows the creator", () => {
     expect(unsectioned.length + (bySectionId.get("/s")?.length ?? 0)).toBe(rows.length);
   });
 
+  it("keeps a creator cycle at top level when the sidebar hides one of its members", () => {
+    // loop-c is a sub-agent on the cycle, so it has no creator and the sidebar hides it. Without
+    // it, the stored links loop-a -> loop-b -> loop-c read as a chain once the shown rows are
+    // placed again (the depth map, a filter that hides sub-agents): loop-a would nest under loop-b.
+    const rows = [
+      workspace("root"),
+      created("loop-a", "loop-b"),
+      created("loop-b", "loop-c"),
+      workspace("loop-c", { creatorWorkspaceId: "loop-a", parentWorkspaceId: "root" }),
+    ];
+
+    const flattened = buildSortedWorkspacesFlat(rows, { root: 3, "loop-a": 2, "loop-b": 1 });
+    expect(flattened.map((row) => row.id)).toEqual(["root", "loop-a", "loop-b"]);
+    expect(computeWorkspaceDepthMap(flattened)).toEqual({ root: 0, "loop-a": 0, "loop-b": 0 });
+    expect(computeWorkspaceDepthMap(excludeSubAgentRows(flattened))).toEqual({
+      root: 0,
+      "loop-a": 0,
+      "loop-b": 0,
+    });
+  });
+
   it("puts a created workspace in its creator's section and age tier", () => {
     const section = `${PROJECT}/frontend`;
     const rows = [workspace("creator", { subProjectPath: section }), created("target", "creator")];
