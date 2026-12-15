@@ -6064,10 +6064,11 @@ export class WorkspaceTurnManager {
 
   /**
    * A workflow step's agent, read from the owner's checkout before its target exists, as TaskService
-   * reads a sub-agent's from its parent's. An agent the step may not run is refused before any
-   * workspace is created or init hook runs, and its skip_init_hook reaches the target's init. A
-   * read that fails is logged and leaves the hook on; the target's checkout then decides the
-   * agent. Other turns read neither here: they keep today's rule until PR 7 unifies it.
+   * reads a sub-agent's from its parent's (readReservationAgentDefinition). An agent the step may
+   * not run, or one that cannot be read there (unknown, a refused plugin agent, an unreachable
+   * plugin folder or host), is refused before any workspace is created or init hook runs, and its
+   * skip_init_hook reaches the target's init. Other turns read neither here: they keep today's
+   * rule until PR 7 unifies it.
    */
   private async readWorkflowStepAgent(
     workflowTask: WorkspaceTurnCreateArgs["workflowTask"],
@@ -6082,13 +6083,18 @@ export class WorkspaceTurnManager {
       frontmatter = await resolveAgentFrontmatter(owner.runtime, owner.workspacePath, agentId, {
         projectPluginsTrusted: owner.projectPluginsTrusted,
         runtimeFactory: nodeRuntimeFactory,
+        refuseUnreachablePluginFolder: true,
       });
     } catch (error: unknown) {
-      log.debug("Task.createWorkspaceTurn: failed to read a workflow step's agent before create", {
-        agentId,
-        error: getErrorMessage(error),
-      });
-      return Ok({ skipInitHook: false });
+      // An unreachable host is not an unknown agent (#4831): say it can be retried.
+      return Err(
+        isRuntimeTransportError(error)
+          ? formatRuntimeUnreachableError(
+              `Task.createWorkspaceTurn: could not verify agentId (${agentId})`,
+              error
+            )
+          : agentLookupFailure(error, agentId)
+      );
     }
     const refusal = workspaceTurnAgentRefusal({ cfg, agentId, frontmatter, workflowStep: true });
     if (refusal != null) return Err(refusal);

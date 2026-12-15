@@ -166,6 +166,17 @@ describe("workspace turns for workflow steps", () => {
     }
   );
 
+  // A sub-agent step's agent is read from its parent's checkout before anything is created, and
+  // an agent that cannot be read there is refused: no workspace exists and no init hook runs.
+  test("a step whose agent the owner's checkout does not have is refused before any target exists", async () => {
+    const { create, startTurn } = await setUp();
+
+    const refused = await startTurn({ workflowTask: WORKFLOW_TASK, agentId: "doesnotexist" });
+    expect(refused.success).toBe(false);
+    expect(refused.success ? "" : refused.error).toContain("unknown agentId");
+    expect(create).not.toHaveBeenCalled();
+  });
+
   test("a plain workspace turn keeps the selectable rule: a hidden agent is refused", async () => {
     const { startTurn } = await setUp();
 
