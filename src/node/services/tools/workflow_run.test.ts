@@ -18,6 +18,7 @@ import type { TaskService } from "@/node/services/taskService";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import type { WorkflowRunAttachedEvent } from "@/common/types/stream";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
+import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
 // The Node layer: these tests read through host runtimes.
 import { nodeRuntimeFactory as runtimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
 
@@ -145,6 +146,38 @@ describe("workflow_run tool", () => {
       }),
       note: COMPLETED_REPORT_REFETCH_NOTE,
     });
+  });
+
+  // A tool result reaches the model whole: a result past the page size is shown as its size.
+  test("returns a completed result past the page size as its size", async () => {
+    using tempDir = new TestTempDir("test-workflow-run-tool-capped");
+    const scriptPath = await writeWorkflowScript(tempDir.path);
+    const big = { rows: "x".repeat(TOOL_TEXT_PAGE_MAX_CHARS) };
+    const tool = createWorkflowRunTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      trusted: true,
+      workflowService: {
+        startWorkflow: mock(async () => ({
+          runId: "wfr_123",
+          status: "completed" as const,
+          result: { extra: big },
+        })),
+        getRun: mock(async () => null),
+      },
+    });
+
+    const result = await tool.execute!(
+      { script_path: scriptPath, args: {}, run_in_background: false },
+      mockToolCallOptions
+    );
+
+    expect(result).toMatchObject({
+      status: "completed",
+      result: { omitted: true, chars: JSON.stringify({ extra: big }).length },
+    });
+    // No reportMarkdown to page: the note points at no call that would return it whole.
+    expect((result as { result: { note: string } }).result.note).not.toContain("task_await");
+    expect(JSON.stringify(result).length).toBeLessThan(TOOL_TEXT_PAGE_MAX_CHARS);
   });
 
   test("resolves relative workflow script paths from the active tool cwd", async () => {

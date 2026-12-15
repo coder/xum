@@ -455,6 +455,10 @@ gh issue view "$N" -R "$REPO" --json title,body \
 
 Workflow agent schemas must be top-level object schemas. Wrap scalar or array results in an object field, for example `{ type: "object", properties: { value: { type: "string" } } }`. `$ref` and remote schemas are not supported.
 
+Xum checks each step's schema, and each child's result against it, in a worker with a 3-second limit. A check past the limit fails: a schema check fails the run before the step starts, and a result check fails the attempt like any result that breaks its schema. Keep schemas small and patterns simple, and avoid `uniqueItems` or object `enum` values over large arrays.
+
+A workflow result, or a `structuredOutput`, over 50,000 characters of JSON reaches the model as its size and a note, not its content. Return a summary, or the path of a file that holds the data. A long `reportMarkdown` stays readable page by page with `task_await`.
+
 Prefer `mux.schema` helpers over handwritten schema objects. For concise schemas, declare `const s = mux.schema;` at top level and use `s.*` in meta/schema builders. Object fields are required by default; wrap optional fields with `s.optional(...)`, nullable values with `s.nullable(...)`, and use `additionalProperties: false` for deterministic outputs.
 
 ```js

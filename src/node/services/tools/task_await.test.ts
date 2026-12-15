@@ -1421,10 +1421,44 @@ describe("task_await tool", () => {
     expect((await read({ offset_chars: 0 })).structuredOutput).toEqual(structuredOutput);
   });
 
+  // A tool result reaches the model whole, and a structured value has no page to read next.
+  it("returns a structuredOutput past the page size as its size, with the rest of the page", async () => {
+    using tempDir = new TestTempDir("test-task-await-tool-capped-structured");
+    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const structuredOutput = { rows: "x".repeat(TOOL_TEXT_PAGE_MAX_CHARS) };
+    const completedRun = createWorkflowRun("completed", [
+      {
+        sequence: 1,
+        type: "result",
+        at: "2026-01-01T00:00:04.000Z",
+        result: { reportMarkdown: "done", structuredOutput },
+      },
+    ]);
+    const tool = createTaskAwaitTool({
+      ...baseConfig,
+      ...createFakeTaskServices({}),
+      workflowService: {
+        getRun: mock(() => Promise.resolve(completedRun)),
+      } as unknown as TestWorkflowService,
+    });
+
+    const result = (await Promise.resolve(
+      tool.execute!({ task_ids: ["wfr_demo"], timeout_secs: 0 }, mockToolCallOptions)
+    )) as { results: Array<ReportPage & { structuredOutput?: unknown }> };
+    const first = result.results[0];
+
+    expect(first.reportMarkdown).toBe("done");
+    expect(first.structuredOutput).toMatchObject({
+      omitted: true,
+      chars: JSON.stringify(structuredOutput).length,
+    });
+    expect(JSON.stringify(result).length).toBeLessThan(TOOL_TEXT_PAGE_MAX_CHARS);
+  });
+
   it("drops structuredOutput from a later-page read of an empty report", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-empty-report-pages");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
-    const structuredOutput = { findings: "x".repeat(60_000) };
+    const structuredOutput = { findings: "x".repeat(1_000) };
     const tool = createTaskAwaitTool({
       ...baseConfig,
       ...createFakeTaskServices({

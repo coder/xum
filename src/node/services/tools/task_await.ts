@@ -1,4 +1,5 @@
 import assert from "@/common/utils/assert";
+import { capStructuredResultForModel } from "@/common/utils/workflowRunMessages";
 import { clockOf, nodeClock, type HostClock } from "@/node/utils/hostClock";
 import { tool } from "ai";
 
@@ -143,13 +144,21 @@ function pageCompletedReport<T extends { status: string; taskId: string }>(
   );
   const firstPage = (offsetChars ?? 0) === 0;
   // A whole report read from the start keeps its result as is (including the re-fetch note).
-  if (firstPage && text === result.reportMarkdown) return result;
+  if (firstPage && text === result.reportMarkdown) return withCappedStructuredOutput(result);
   const page = { ...result, reportMarkdown: text, ...paging };
-  // structuredOutput has no size bound: only a read from offset 0 carries it, so reading a
-  // report page by page does not repeat it. Decided by the requested offset, not by the text:
-  // an empty report reads back the same empty text at any offset.
+  // Only a read from offset 0 carries structuredOutput, so reading a report page by page does
+  // not repeat it. Decided by the requested offset, not by the text: an empty report reads back
+  // the same empty text at any offset.
   if (!firstPage) Reflect.deleteProperty(page, "structuredOutput");
-  return page;
+  return withCappedStructuredOutput(page);
+}
+
+/** The result with its structuredOutput capped as any structured value a model reads. */
+function withCappedStructuredOutput<T>(result: T): T {
+  const structuredOutput = (result as { structuredOutput?: unknown }).structuredOutput;
+  if (structuredOutput === undefined) return result;
+  const capped = capStructuredResultForModel("structuredOutput", structuredOutput);
+  return capped === structuredOutput ? result : { ...result, structuredOutput: capped };
 }
 
 /** A completed, non-bash result with a string report: the results report paging applies to. */

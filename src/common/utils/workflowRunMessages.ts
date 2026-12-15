@@ -151,31 +151,43 @@ function measureJsonChars(value: unknown): number {
   }
 }
 
+const SMALLER_VALUE = "a summary, or the path of a file that holds the data";
+
 /**
- * The context message is injected whole, so a payload field past the page size is replaced
- * by its size and the call that returns it. task_await returns only reportMarkdown and
- * structuredOutput of a workflow result, so other result fields point at workflow_resume,
- * which returns a completed run's stored result without re-running it.
+ * A structured value (a workflow's result or one of its fields, a report's structuredOutput) as
+ * a model reads it: whole when its JSON fits TOOL_TEXT_PAGE_MAX_CHARS, else its size and a note.
+ * A tool result and a context message reach the model whole, a structured value has no page to
+ * read next, and every tool that returns one caps it the same way, so the note asks for a
+ * smaller value instead of naming another call.
  */
-function capWorkflowResultField(
-  field: "structuredOutput" | "result",
-  value: unknown,
-  runId: string
-): unknown {
+export function capStructuredResultForModel(field: string, value: unknown): unknown {
   const chars = measureJsonChars(value);
   if (chars <= TOOL_TEXT_PAGE_MAX_CHARS) {
     return value;
   }
-  const fetchCall =
-    field === "structuredOutput"
-      ? `task_await(task_ids: ["${runId}"], timeout_secs: 0)`
-      : `workflow_resume(run_id: "${runId}")`;
   return {
     omitted: true,
     chars,
     note:
-      `${field} is ${chars} chars of JSON, over the ${TOOL_TEXT_PAGE_MAX_CHARS}-char limit of this ` +
-      `message. Fetch it with ${fetchCall} only if you need it.`,
+      `${field} is ${chars} chars of JSON, over the ${TOOL_TEXT_PAGE_MAX_CHARS}-char limit of what a ` +
+      `model reads, so it is left out. Return a smaller ${field}: ${SMALLER_VALUE}.`,
+  };
+}
+
+/**
+ * A workflow's result as workflow_run and workflow_resume return it: capped whole, like any
+ * structured value. A long reportMarkdown in it stays readable page by page through task_await,
+ * which reads a workflow run's report, so the note names that call when the result has one.
+ */
+export function capWorkflowResultForModel(runId: string, result: unknown): unknown {
+  const capped = capStructuredResultForModel("result", result);
+  if (capped === result || typeof getWorkflowResultField(result, "reportMarkdown") !== "string") {
+    return capped;
+  }
+  const { note } = capped as { note: string };
+  return {
+    ...(capped as Record<string, unknown>),
+    note: `${note} Its reportMarkdown reads page by page with task_await(task_ids: ["${runId}"], timeout_secs: 0).`,
   };
 }
 
@@ -229,15 +241,11 @@ export function buildWorkflowResultContextMessage(input: {
     ...(typeof reportMarkdown === "string" ? pageWorkflowReport(input.runId, reportMarkdown) : {}),
     ...(structuredOutput !== undefined
       ? {
-          structuredOutput: capWorkflowResultField(
-            "structuredOutput",
-            structuredOutput,
-            input.runId
-          ),
+          structuredOutput: capStructuredResultForModel("structuredOutput", structuredOutput),
         }
       : {}),
     ...(residualResult != null
-      ? { result: capWorkflowResultField("result", residualResult, input.runId) }
+      ? { result: capStructuredResultForModel("result", residualResult) }
       : {}),
     ...(workflowError ? { error: workflowError } : {}),
     ...(input.status === "failed" && input.run?.status === "failed"
