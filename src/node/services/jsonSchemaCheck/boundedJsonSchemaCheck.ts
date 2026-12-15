@@ -199,18 +199,27 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
   private runNext(): void {
     const next = this.queue[0];
     if (this.running != null || next == null) return;
-    const current = this.life;
-    if (
-      current != null &&
-      !current.schemaTexts.has(next.schemaText) &&
-      current.schemaTexts.size >= this.maxSchemasPerWorker
-    ) {
-      this.retire(current);
-    }
+    this.retireIfFull(next.schemaText);
     const life = this.life ?? this.start();
     // A worker still starting takes the check when it says it is ready.
     if (life?.ready !== true) return;
     this.queue.shift();
+    this.post(life, next);
+  }
+
+  /** Retires the worker when `schemaText` would be one distinct schema past its limit. */
+  private retireIfFull(schemaText: string): void {
+    const life = this.life;
+    if (
+      life != null &&
+      !life.schemaTexts.has(schemaText) &&
+      life.schemaTexts.size >= this.maxSchemasPerWorker
+    ) {
+      this.retire(life);
+    }
+  }
+
+  private post(life: WorkerLife, next: QueuedCheck): void {
     life.schemaTexts.add(next.schemaText);
     const id = this.nextId++;
     const timer = setTimeout(() => this.onTimeout(id), this.timeoutMs);

@@ -1856,15 +1856,9 @@ export class WorkflowRunner {
     const { maxParallel } = parseParallelAgentsOptions(options.rawOptions);
 
     const results = new Array<StructuredTaskOutput>(rawSpecs.length);
-    const parsedSteps: Array<{ spec: WorkflowAgentSpec; inputHash: string }> = [];
-    // In order, so the first step whose spec is invalid names the failure, as before.
-    for (const rawSpec of rawSpecs) {
-      const spec = await this.parseAgentSpec(rawSpec, {
-        allowMissingOutputSchema: options.allowLegacyMissingOutputSchema,
-      });
-      assertWorkflowStepId(spec.id, "parallel");
-      parsedSteps.push({ spec, inputHash: hashWorkflowStepInput(spec.id, spec) });
-    }
+    const parsedSteps = await this.parseParallelAgentSpecs(rawSpecs, {
+      allowMissingOutputSchema: options.allowLegacyMissingOutputSchema,
+    });
     options.leaseGuard.throwIfLost();
     const existingSteps = await this.runStore.getSteps(
       runId,
@@ -3908,6 +3902,20 @@ export class WorkflowRunner {
       );
     }
     return spec;
+  }
+
+  /** A parallel() call's specs, parsed in order: the first invalid one names the failure. */
+  private async parseParallelAgentSpecs(
+    rawSpecs: unknown[],
+    options: { allowMissingOutputSchema: boolean }
+  ): Promise<Array<{ spec: WorkflowAgentSpec; inputHash: string }>> {
+    const parsedSteps: Array<{ spec: WorkflowAgentSpec; inputHash: string }> = [];
+    for (const rawSpec of rawSpecs) {
+      const spec = await this.parseAgentSpec(rawSpec, options);
+      assertWorkflowStepId(spec.id, "parallel");
+      parsedSteps.push({ spec, inputHash: hashWorkflowStepInput(spec.id, spec) });
+    }
+    return parsedSteps;
   }
 
   /**

@@ -45,13 +45,11 @@ async function whileLoopRuns<T>(run: () => Promise<T>) {
 }
 
 async function reportTool(dir: string, outputSchema: unknown): Promise<Tool> {
-  return createCheckedAgentReportTool(
-    {
-      ...createTestToolConfig(dir, { workspaceId: "task-workspace" }),
-      workflowAgentOutputSchema: outputSchema,
-    },
-    checker()
-  );
+  return createCheckedAgentReportTool({
+    ...createTestToolConfig(dir, { workspaceId: "task-workspace" }),
+    workflowAgentOutputSchema: outputSchema,
+    jsonSchemaChecker: checker(),
+  });
 }
 
 const callOptions = { toolCallId: "call-1", messages: [], context: undefined };

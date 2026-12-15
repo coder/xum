@@ -74,7 +74,6 @@ import { createXumConfigWriteTool } from "@/node/services/tools/xum_config_write
 import { createWorkflowRunTool } from "@/node/services/tools/workflow_run";
 import { createWorkflowResumeTool } from "@/node/services/tools/workflow_resume";
 import { createCheckedAgentReportTool } from "@/node/services/tools/agent_report";
-import { jsonSchemaChecker } from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
 import type { JsonSchemaChecker } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import { wrapWithInitWait } from "@/node/services/tools/wrapWithInitWait";
 import type { HookTurn } from "@/node/services/events/eventSpine";
@@ -1254,10 +1253,7 @@ export async function getToolsForModel(
       : {}),
     ...(config.workflowAgentOutputSchema != null
       ? {
-          agent_report: await createCheckedAgentReportTool(
-            config,
-            config.jsonSchemaChecker ?? jsonSchemaChecker()
-          ),
+          agent_report: await createCheckedAgentReportTool(config),
         }
       : {}),
     ...(shouldExposeHeartbeatTool ? { heartbeat: createHeartbeatTool(config) } : {}),

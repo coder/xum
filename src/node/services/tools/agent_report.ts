@@ -8,6 +8,7 @@ import {
 import { sanitizeWorkflowAgentReportSchemaForOpenAI } from "@/common/utils/tools/schemaSanitizer";
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import { jsonSchemaChecker } from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
 import {
   inThreadJsonSchemaChecker,
   runJsonSchemaCheckTask,
@@ -82,13 +83,11 @@ export const createAgentReportTool: ToolFactory = (config: ToolConfiguration) =>
 };
 
 /**
- * agent_report whose schema and reports `checker` checks. getToolsForModel passes the
+ * agent_report whose schema and reports config.jsonSchemaChecker checks, by default the process's
  * schema-check worker: a model wrote the schema (a workflow step's) and writes each report.
  */
-export async function createCheckedAgentReportTool(
-  config: ToolConfiguration,
-  checker: JsonSchemaChecker
-): Promise<Tool> {
+export async function createCheckedAgentReportTool(config: ToolConfiguration): Promise<Tool> {
+  const checker = config.jsonSchemaChecker ?? jsonSchemaChecker();
   const outputSchema = outputSchemaOf(config);
   const verdict = await checker.checkSchema(outputSchema, { requireObjectSchema: true });
   if (!verdict.success) {
