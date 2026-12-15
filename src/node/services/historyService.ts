@@ -184,8 +184,15 @@ const STATUS_SUFFIX_ERROR_PREFIX = "Failed to read history suffix from boundary"
 // Windows: libuv's rename (MoveFileExW + MOVEFILE_REPLACE_EXISTING) fails with EPERM while any
 // handle has the destination open. In-process publications wait for unlocked scans
 // (unlockedHistoryScans), but another backend's (XUM_ALLOW_MULTIPLE_INSTANCES) synchronous
-// publications cannot, so Windows keeps the cross-process lock for the whole token-stats read.
-const TOKEN_STATS_SCAN_RELEASES_HISTORY_LOCK = process.platform !== "win32";
+// publications cannot, so Windows keeps the cross-process lock for the whole token-stats read
+// and the whole read of a history pair (withHistoryPair).
+const PINNED_SCAN_RELEASES_HISTORY_LOCK = process.platform !== "win32";
+
+/** A history file's descriptor and the size its reads stop at. */
+interface PinnedHistoryFile {
+  handle: fs.FileHandle;
+  size: number;
+}
 
 export type CompactionFollowUpCleanupOutcome = "applied" | "skipped";
 
@@ -964,7 +971,7 @@ export class HistoryService {
     };
     // Same order as withHistoryScanLocks (mutex, then the cross-process lock), with the
     // read-path truncate recovery of every other full read first. On Windows an open handle
-    // breaks rewrites (TOKEN_STATS_SCAN_RELEASES_HISTORY_LOCK), so the whole attempt stays locked.
+    // breaks rewrites (PINNED_SCAN_RELEASES_HISTORY_LOCK), so the whole attempt stays locked.
     const underLocks = <T>(operation: () => Promise<T>) =>
       this.withRecoveredHistoryLock(workspaceId, () =>
         this.withHistoryWriteFileLock(workspaceId, async () => {
@@ -975,7 +982,7 @@ export class HistoryService {
         })
       );
     const locked = <T>(operation: () => Promise<T>) =>
-      TOKEN_STATS_SCAN_RELEASES_HISTORY_LOCK ? underLocks(operation) : operation();
+      PINNED_SCAN_RELEASES_HISTORY_LOCK ? underLocks(operation) : operation();
     const attempt = async () => {
       const opened = await locked(async () => ({
         receiptKey: await this.captureTokenStatsReceiptKey(workspaceId, true),
@@ -990,7 +997,7 @@ export class HistoryService {
         await opened.snapshot.close();
       }
     };
-    const run = () => (TOKEN_STATS_SCAN_RELEASES_HISTORY_LOCK ? attempt() : underLocks(attempt));
+    const run = () => (PINNED_SCAN_RELEASES_HISTORY_LOCK ? attempt() : underLocks(attempt));
     try {
       try {
         return Ok(await run());
@@ -1916,14 +1923,12 @@ export class HistoryService {
    * lengths) so that chunk boundaries splitting multi-byte UTF-8 sequences don't corrupt
    * the returned offset.
    */
-  private async *boundaryByteOffsetsBackward(filePath: string): AsyncGenerator<number> {
-    let fileSize: number;
-    try {
-      fileSize = (await this.files.promises.stat(filePath)).size;
-    } catch {
-      return;
-    }
-    const fh = await this.files.promises.open(filePath, "r");
+  private async *boundaryByteOffsetsBackward(
+    file: string | PinnedHistoryFile
+  ): AsyncGenerator<number> {
+    const pinned = typeof file === "string" ? await this.openHistoryFile(file, () => true) : file;
+    if (pinned === null) return;
+    const { handle: fh, size: fileSize } = pinned;
     try {
       for await (const lines of historyLinesBackward(fh, fileSize)) {
         for (const line of lines) {
@@ -1932,7 +1937,8 @@ export class HistoryService {
         }
       }
     } finally {
-      await fh.close();
+      // A pinned file belongs to its pair, which closes it.
+      if (pinned !== file) await fh.close();
     }
   }
 
@@ -1946,24 +1952,21 @@ export class HistoryService {
    * Read and parse messages from a byte offset to the end of a history file.
    * Self-healing: skips malformed JSON lines the same way readChatHistory does.
    */
-  private async readHistoryFromOffset(filePath: string, byteOffset: number): Promise<MuxMessage[]> {
-    const stat = await this.files.promises.stat(filePath);
-    const tailSize = stat.size - byteOffset;
+  private async readHistoryFromOffset(
+    file: PinnedHistoryFile,
+    byteOffset: number
+  ): Promise<MuxMessage[]> {
+    const tailSize = file.size - byteOffset;
     if (tailSize <= 0) return [];
 
-    const fh = await this.files.promises.open(filePath, "r");
-    try {
-      const buffer = Buffer.alloc(tailSize);
-      await fh.read(buffer, 0, tailSize, byteOffset);
-      // Lines that are no row are skipped (self-healing), as every history read does.
-      return buffer
-        .toString("utf-8")
-        .split("\n")
-        .map(parseHistoryRow)
-        .filter((message): message is MuxMessage => message !== null);
-    } finally {
-      await fh.close();
-    }
+    const buffer = Buffer.alloc(tailSize);
+    await file.handle.read(buffer, 0, tailSize, byteOffset);
+    // Lines that are no row are skipped (self-healing), as every history read does.
+    return buffer
+      .toString("utf-8")
+      .split("\n")
+      .map(parseHistoryRow)
+      .filter((message): message is MuxMessage => message !== null);
   }
 
   /**
@@ -1973,15 +1976,14 @@ export class HistoryService {
    * Reads the lines of historyLinesBackward, as boundaryByteOffsetsBackward does, so chunk
    * boundaries splitting multi-byte UTF-8 sequences don't corrupt lines.
    */
-  private async readLastMessagesFromFile(filePath: string, n: number): Promise<MuxMessage[]> {
-    let fileSize: number;
-    try {
-      const stat = await this.files.promises.stat(filePath);
-      fileSize = stat.size;
-    } catch {
-      return [];
-    }
-    const fh = await this.files.promises.open(filePath, "r");
+  private async readLastMessagesFromFile(
+    file: string | PinnedHistoryFile | undefined,
+    n: number
+  ): Promise<MuxMessage[]> {
+    const pinned =
+      typeof file === "string" ? await this.openHistoryFile(file, () => true) : (file ?? null);
+    if (pinned === null) return [];
+    const { handle: fh, size: fileSize } = pinned;
     try {
       const collected: MuxMessage[] = [];
       for await (const lines of historyLinesBackward(fh, fileSize)) {
@@ -1995,7 +1997,7 @@ export class HistoryService {
       // Reverse to restore chronological order
       return collected.reverse();
     } finally {
-      await fh.close();
+      if (pinned !== file) await fh.close();
     }
   }
 
@@ -2049,20 +2051,12 @@ export class HistoryService {
    * has to repeat it.
    */
   private async iterateForward(
-    filePath: string,
+    file: string | PinnedHistoryFile | undefined,
     visitor: (messages: MuxMessage[], rawBytes: Buffer) => boolean | void | Promise<boolean | void>
   ): Promise<void> {
-    let fileSize: number;
-    try {
-      const stat = await this.files.promises.stat(filePath);
-      fileSize = stat.size;
-    } catch (error) {
-      if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-        return; // No history
-      }
-      throw error;
-    }
-    const fh = await this.files.promises.open(filePath, "r");
+    const pinned = typeof file === "string" ? await this.openHistoryFile(file) : (file ?? null);
+    if (pinned === null) return; // No history
+    const { handle: fh, size: fileSize } = pinned;
     try {
       let readPos = 0;
       // Incomplete last line from the previous chunk, kept as Buffer to
@@ -2111,7 +2105,7 @@ export class HistoryService {
       const msg = parseHistoryRow(carryoverBytes.toString("utf-8"));
       if (msg) await visitor([msg], carryoverBytes);
     } finally {
-      await fh.close();
+      if (pinned !== file) await fh.close();
     }
   }
 
@@ -2121,20 +2115,12 @@ export class HistoryService {
    * historyLinesBackward. A visitor that returns false ends the read of this file.
    */
   private async iterateBackward(
-    filePath: string,
+    file: string | PinnedHistoryFile | undefined,
     visitor: (messages: MuxMessage[]) => boolean | void | Promise<boolean | void>
   ): Promise<void> {
-    let fileSize: number;
-    try {
-      const stat = await this.files.promises.stat(filePath);
-      fileSize = stat.size;
-    } catch (error) {
-      if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-        return; // No history
-      }
-      throw error;
-    }
-    const fh = await this.files.promises.open(filePath, "r");
+    const pinned = typeof file === "string" ? await this.openHistoryFile(file) : (file ?? null);
+    if (pinned === null) return; // No history
+    const { handle: fh, size: fileSize } = pinned;
     try {
       for await (const lines of historyLinesBackward(fh, fileSize)) {
         // Newest first; a line that is no row is skipped, and a visitor's failure is not
@@ -2148,8 +2134,62 @@ export class HistoryService {
         }
       }
     } finally {
-      await fh.close();
+      if (pinned !== file) await fh.close();
     }
+  }
+
+  /** A history file opened by path at the size stat gave; null for a stat error `missing` takes. */
+  private async openHistoryFile(
+    filePath: string,
+    missing = (error: unknown) =>
+      Boolean(error && typeof error === "object" && "code" in error && error.code === "ENOENT")
+  ): Promise<PinnedHistoryFile | null> {
+    let size: number;
+    try {
+      size = (await this.files.promises.stat(filePath)).size;
+    } catch (error) {
+      if (missing(error)) return null;
+      throw error;
+    }
+    return { handle: await this.files.promises.open(filePath, "r"), size };
+  }
+
+  /**
+   * `read` on chat.jsonl and chat-archive.jsonl opened as one pair (a missing file is not in the
+   * map). This process's mutex does not exclude another backend's rotation, which appends the
+   * sealed rows to the archive and then replaces chat.jsonl under the history write lock: a read
+   * between the two steps returns those rows twice, and a forward read across both drops them.
+   * Opened under that lock, the pair is from before or after it. The archive only grows and
+   * chat.jsonl is only replaced (see getStatusHistorySuffix), so reads that stop at the sizes
+   * captured at open keep seeing that pair after the lock is released, and other backends'
+   * writes wait only for the open. Windows holds the lock for the read
+   * (PINNED_SCAN_RELEASES_HISTORY_LOCK). `lock: "held"` is for a caller that holds it already.
+   */
+  private async withHistoryPair<T>(
+    workspaceId: string,
+    lock: "held" | "take",
+    read: (files: OpenHistorySnapshot["files"]) => Promise<T>
+  ): Promise<T> {
+    const open = () =>
+      openHistorySnapshot(
+        {
+          chat: this.getChatHistoryPath(workspaceId),
+          archive: this.getChatArchivePath(workspaceId),
+        },
+        this.files
+      );
+    const readPair = async (pair: OpenHistorySnapshot) => {
+      try {
+        return await read(pair.files);
+      } finally {
+        await pair.close();
+      }
+    };
+    if (lock === "held") return readPair(await open());
+    if (PINNED_SCAN_RELEASES_HISTORY_LOCK) {
+      return readPair(await this.withHistoryWriteFileLock(workspaceId, open));
+    }
+    return this.withHistoryWriteFileLock(workspaceId, async () => readPair(await open()));
   }
 
   /**
@@ -2173,7 +2213,7 @@ export class HistoryService {
     visitor: (messages: MuxMessage[]) => boolean | void | Promise<boolean | void>
   ): Promise<Result<void>> {
     return this.withRecoveredHistoryResultLock(workspaceId, "Failed to iterate history", () =>
-      this.iterateFullHistoryUnlocked(workspaceId, direction, visitor)
+      this.iterateFullHistoryUnlocked(workspaceId, direction, "take", visitor)
     );
   }
 
@@ -2188,7 +2228,7 @@ export class HistoryService {
   ): Promise<Result<void>> {
     try {
       await this.truncateRecovery.recoverBeforeRead(workspaceId);
-      return await this.iterateFullHistoryUnlocked(workspaceId, direction, visitor);
+      return await this.iterateFullHistoryUnlocked(workspaceId, direction, "take", visitor);
     } catch (error) {
       return Err(`Failed to iterate history: ${getErrorMessage(error)}`);
     }
@@ -2250,9 +2290,14 @@ export class HistoryService {
     }
     if (!admitsFullHistory) return Ok(true);
     const rows: MuxMessage[] = [];
-    const scanned = await this.iterateFullHistoryUnlocked(workspaceId, "forward", (chunk) => {
-      rows.push(...chunk);
-    });
+    const scanned = await this.iterateFullHistoryUnlocked(
+      workspaceId,
+      "forward",
+      "held",
+      (chunk) => {
+        rows.push(...chunk);
+      }
+    );
     return scanned.success ? Ok(admitsFullHistory(rows)) : scanned;
   }
 
@@ -2268,43 +2313,59 @@ export class HistoryService {
     max: number
   ): Promise<Result<boolean>> {
     let newer = false;
-    const scanned = await this.iterateFullHistoryUnlocked(workspaceId, "backward", (chunk) => {
-      // Newest first: each sequence must be at most the one before it.
-      let previous = Number.POSITIVE_INFINITY;
-      for (const message of chunk) {
-        const sequence = message.metadata?.historySequence;
-        if (sequence == null) continue;
-        if (sequence > max || sequence > previous) newer = true;
-        previous = sequence;
+    const scanned = await this.iterateFullHistoryUnlocked(
+      workspaceId,
+      "backward",
+      "held",
+      (chunk) => {
+        // Newest first: each sequence must be at most the one before it.
+        let previous = Number.POSITIVE_INFINITY;
+        for (const message of chunk) {
+          const sequence = message.metadata?.historySequence;
+          if (sequence == null) continue;
+          if (sequence > max || sequence > previous) newer = true;
+          previous = sequence;
+        }
+        return previous === Number.POSITIVE_INFINITY;
       }
-      return previous === Number.POSITIVE_INFINITY;
-    });
+    );
     return scanned.success ? Ok(newer) : scanned;
   }
 
+  /** Every row of a pinned pair (withHistoryPair) in `direction`. */
+  private async iterateHistoryPair(
+    files: OpenHistorySnapshot["files"],
+    direction: "forward" | "backward",
+    visitor: (messages: MuxMessage[]) => boolean | void | Promise<boolean | void>
+  ): Promise<void> {
+    // The visitor's false ends the whole iteration, so the second file stays unread.
+    let stopped = false;
+    const visit = async (messages: MuxMessage[]) => {
+      const shouldContinue = await visitor(messages);
+      stopped = shouldContinue === false;
+      return shouldContinue;
+    };
+    if (direction === "forward") {
+      // Archived rows are strictly older than active rows.
+      await this.iterateForward(files.get("archive"), visit);
+      if (!stopped) await this.iterateForward(files.get("chat"), visit);
+    } else {
+      await this.iterateBackward(files.get("chat"), visit);
+      if (!stopped) await this.iterateBackward(files.get("archive"), visit);
+    }
+  }
+
+  /** `lock`: whether the caller holds the history write lock or withHistoryPair takes it. */
   private async iterateFullHistoryUnlocked(
     workspaceId: string,
     direction: "forward" | "backward",
+    lock: "held" | "take",
     visitor: (messages: MuxMessage[]) => boolean | void | Promise<boolean | void>
   ): Promise<Result<void>> {
-    const chatPath = this.getChatHistoryPath(workspaceId);
-    const archivePath = this.getChatArchivePath(workspaceId);
     try {
-      // The visitor's false ends the whole iteration, so the second file stays unread.
-      let stopped = false;
-      const visit = async (messages: MuxMessage[]) => {
-        const shouldContinue = await visitor(messages);
-        stopped = shouldContinue === false;
-        return shouldContinue;
-      };
-      if (direction === "forward") {
-        // Archived rows are strictly older than active rows.
-        await this.iterateForward(archivePath, visit);
-        if (!stopped) await this.iterateForward(chatPath, visit);
-      } else {
-        await this.iterateBackward(chatPath, visit);
-        if (!stopped) await this.iterateBackward(archivePath, visit);
-      }
+      await this.withHistoryPair(workspaceId, lock, (files) =>
+        this.iterateHistoryPair(files, direction, visitor)
+      );
       return Ok(undefined);
     } catch (error) {
       const message = getErrorMessage(error);
@@ -2462,13 +2523,19 @@ export class HistoryService {
     );
 
     return this.withRecoveredHistoryLock(workspaceId, () =>
-      this.hasHistoryBeforeSequenceUnlocked(workspaceId, beforeHistorySequence)
+      this.hasHistoryBeforeSequenceUnlocked(
+        beforeHistorySequence,
+        this.getChatArchivePath(workspaceId),
+        this.getChatHistoryPath(workspaceId)
+      )
     );
   }
 
+  /** `archive` and `chat`: paths, or the files of getHistoryBoundaryWindow's pinned pair. */
   private async hasHistoryBeforeSequenceUnlocked(
-    workspaceId: string,
-    beforeHistorySequence: number
+    beforeHistorySequence: number,
+    archive: string | PinnedHistoryFile | undefined,
+    chat: string | PinnedHistoryFile | undefined
   ): Promise<boolean> {
     // No non-negative sequence is below 0. Replay of an uncompacted chat usually
     // starts at sequence 0, so this skips parsing the whole file (#4655).
@@ -2502,14 +2569,14 @@ export class HistoryService {
     const scanArchive = async () => {
       archiveError = undefined;
       try {
-        await this.iterateBackward(this.getChatArchivePath(workspaceId), visitor);
+        await this.iterateBackward(archive, visitor);
       } catch (error) {
         archiveError = error instanceof Error ? error : new Error(String(error));
       }
     };
     await scanArchive();
     if (!hasOlder) {
-      await this.iterateBackward(this.getChatHistoryPath(workspaceId), visitor);
+      await this.iterateBackward(chat, visitor);
     }
     // A rotation by another backend can move an older row out of chat.jsonl after
     // the archive read above. Rotation appends the sealed prefix to the archive
@@ -2544,20 +2611,15 @@ export class HistoryService {
       "getHistoryBoundaryWindow requires beforeHistorySequence to be a non-negative integer"
     );
 
-    const operation = async (): Promise<Result<{ messages: MuxMessage[]; hasOlder: boolean }>> => {
-      // Crossing into older epochs needs the rotated layout: a crash between the archive append
-      // and the chat.jsonl rewrite leaves the sealed prefix in both files, which this read would
-      // return twice. The windowed chat-open reads skip this check (#5300); paging older pays it.
-      await this.ensureSealedHistoryRotatedUnlocked(workspaceId);
+    const operation = async (
+      files: OpenHistorySnapshot["files"]
+    ): Promise<Result<{ messages: MuxMessage[]; hasOlder: boolean }>> => {
       // Scan boundaries newest→oldest and pick the first window that has rows older
       // than the cursor. Boundaries newer than the rotation point live in chat.jsonl;
       // older ones live in the sealed archive.
-      for (const filePath of [
-        this.getChatHistoryPath(workspaceId),
-        this.getChatArchivePath(workspaceId),
-      ]) {
-        for await (const boundaryOffset of this.boundaryByteOffsetsBackward(filePath)) {
-          const tailMessages = await this.readHistoryFromOffset(filePath, boundaryOffset);
+      for (const file of [files.get("chat"), files.get("archive")].filter((f) => f !== undefined)) {
+        for await (const boundaryOffset of this.boundaryByteOffsetsBackward(file)) {
+          const tailMessages = await this.readHistoryFromOffset(file, boundaryOffset);
           const windowMessages = tailMessages.filter((message) => {
             const sequence = message.metadata?.historySequence;
             return isNonNegativeInteger(sequence) && sequence < beforeHistorySequence;
@@ -2574,18 +2636,19 @@ export class HistoryService {
           );
 
           const hasOlder = await this.hasHistoryBeforeSequenceUnlocked(
-            workspaceId,
-            oldestWindowSequence
+            oldestWindowSequence,
+            files.get("archive"),
+            files.get("chat")
           );
           return Ok({ messages: windowMessages, hasOlder });
         }
       }
 
       // No older boundary window found. Fall back to pre-boundary rows (or empty on uncompacted history).
-      const allMessages = [
-        ...(await this.readArchivedHistory(workspaceId)),
-        ...(await this.readChatHistory(workspaceId)),
-      ];
+      const allMessages: MuxMessage[] = [];
+      await this.iterateHistoryPair(files, "forward", (chunk) => {
+        allMessages.push(...chunk);
+      });
       const preBoundaryMessages = allMessages.filter((message) => {
         const sequence = message.metadata?.historySequence;
         return isNonNegativeInteger(sequence) && sequence < beforeHistorySequence;
@@ -2602,14 +2665,21 @@ export class HistoryService {
       );
 
       const hasOlder = await this.hasHistoryBeforeSequenceUnlocked(
-        workspaceId,
-        oldestWindowSequence
+        oldestWindowSequence,
+        files.get("archive"),
+        files.get("chat")
       );
       return Ok({ messages: preBoundaryMessages, hasOlder });
     };
 
     try {
-      return await this.withRecoveredHistoryLock(workspaceId, operation);
+      return await this.withRecoveredHistoryLock(workspaceId, async () => {
+        // Crossing into older epochs needs the rotated layout: a crash between the archive append
+        // and the chat.jsonl rewrite leaves the sealed prefix in both files, which this read would
+        // return twice. The windowed chat-open reads skip this check (#5300); paging older pays it.
+        await this.ensureSealedHistoryRotatedUnlocked(workspaceId);
+        return this.withHistoryPair(workspaceId, "take", operation);
+      });
     } catch (error) {
       const message = getErrorMessage(error);
       return Err(`Failed to read history boundary window: ${message}`);
@@ -2639,10 +2709,10 @@ export class HistoryService {
       const seenHistorySequences = new Set<number>();
 
       // The just-compacted epoch can straddle chat-archive.jsonl and chat.jsonl after
-      // sealed-history rotation, so scan the full logical history under the workspace
-      // lock; otherwise a concurrent boundary rotation can move rows between files mid-scan.
+      // sealed-history rotation, so scan the full logical history as one pair of files;
+      // otherwise a concurrent boundary rotation can move rows between files mid-scan.
       const iteration = await this.withRecoveredHistoryLock(workspaceId, () =>
-        this.iterateFullHistoryUnlocked(workspaceId, "forward", (chunk) => {
+        this.iterateFullHistoryUnlocked(workspaceId, "forward", "take", (chunk) => {
           for (const message of chunk) {
             const sequence = message.metadata?.historySequence;
             if (!isNonNegativeInteger(sequence)) continue;
@@ -3122,18 +3192,17 @@ export class HistoryService {
       `Failed to read last ${n} messages`,
       async () => {
         try {
-          const messages = await this.readLastMessagesFromFile(
-            this.getChatHistoryPath(workspaceId),
-            n
-          );
-          if (messages.length < n) {
-            const archived = await this.readLastMessagesFromFile(
-              this.getChatArchivePath(workspaceId),
-              n - messages.length
-            );
-            return Ok([...archived, ...messages]);
-          }
-          return Ok(messages);
+          return await this.withHistoryPair(workspaceId, "take", async (files) => {
+            const messages = await this.readLastMessagesFromFile(files.get("chat"), n);
+            if (messages.length < n) {
+              const archived = await this.readLastMessagesFromFile(
+                files.get("archive"),
+                n - messages.length
+              );
+              return Ok([...archived, ...messages]);
+            }
+            return Ok(messages);
+          });
         } catch (error) {
           const message = getErrorMessage(error);
           return Err(`Failed to read last ${n} messages: ${message}`);
@@ -4004,9 +4073,14 @@ export class HistoryService {
         // Truncation recovery already ran inside withCrossProcessWriteLock, and the read-side
         // recovery would re-acquire the (non-reentrant) file lock, so read unlocked here.
         const messages: MuxMessage[] = [];
-        const scanned = await this.iterateFullHistoryUnlocked(workspaceId, "forward", (chunk) => {
-          messages.push(...chunk);
-        });
+        const scanned = await this.iterateFullHistoryUnlocked(
+          workspaceId,
+          "forward",
+          "held",
+          (chunk) => {
+            messages.push(...chunk);
+          }
+        );
         if (!scanned.success) return scanned;
         const generation =
           await this.getContinuousCompactionJournal(
