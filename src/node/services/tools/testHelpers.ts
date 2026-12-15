@@ -42,9 +42,9 @@ export class TestTempDir implements Disposable {
   public readonly path: string;
 
   constructor(prefix = "test-tool") {
-    const id = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    this.path = path.join(os.tmpdir(), `${prefix}-${id}`);
-    fs.mkdirSync(this.path, { recursive: true });
+    // mkdtemp, never a name from Date.now() and Math.random(): seeded draws (the oracle gap
+    // check seeds Math.random per test) repeat the name, and a recursive mkdir would share it.
+    this.path = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
   }
 
   [Symbol.dispose](): void {

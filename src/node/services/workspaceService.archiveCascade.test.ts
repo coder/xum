@@ -200,24 +200,32 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     }
   });
 
-  test("a parentWorkspaceId cycle gets the single-workspace archive's answer instead of a thrown error", async () => {
-    await setArchiveBehavior("keep");
-    await a.config.editConfig((config) => {
-      const row = [...config.projects.values()][0].workspaces.find((w) => w.id === rootId)!;
-      row.parentWorkspaceId = grandchildId;
-      return config;
-    });
+  // Damaged config: root, child and grandchild name each other in a parentWorkspaceId cycle. The
+  // creator tree reads a creator cycle as top level, so the archive falls back to the workspace
+  // alone. None of them is the root's descendant: the walk down stops before the root's own
+  // parents, so a cycle whose members all finished neither hangs the backend (main walked it
+  // forever) nor refuses for an active descendant that is the root itself (a row without a status).
+  test.each([undefined, "reported" as const])(
+    "a parentWorkspaceId cycle gets the single-workspace archive's answer (root status: %p)",
+    async (rootStatus) => {
+      await setArchiveBehavior("keep");
+      await a.config.editConfig((config) => {
+        const row = [...config.projects.values()][0].workspaces.find((w) => w.id === rootId)!;
+        row.parentWorkspaceId = grandchildId;
+        row.taskStatus = rootStatus;
+        return config;
+      });
 
-    // Listing the tree throws on the cycle; the archive falls back to the workspace alone,
-    // whose own descendant check refuses this malformed tree with a normal Result.
-    const result = await a.workspaceService.archive(rootId);
+      expect(await a.workspaceService.preflightArchive(rootId)).toMatchObject({ success: true });
+      const result = await a.workspaceService.archive(rootId);
 
-    expect(result.success).toBe(false);
-    expect(result.success ? "" : result.error).toContain("active descendant sub-agents");
-    for (const id of allIds) {
-      expect(findWorkspaceInConfig(a.config, id)?.archivedAt).toBeUndefined();
+      expect(result).toEqual({ success: true, data: { kind: "archived" } });
+      expect(findWorkspaceInConfig(b.config, rootId)?.archivedAt).toBeDefined();
+      for (const id of [childId, grandchildId]) {
+        expect(findWorkspaceInConfig(b.config, id)?.archivedAt).toBeUndefined();
+      }
     }
-  });
+  );
 
   // #4930: the model-facing archive (task_workspace_lifecycle) cascades like the user's archive,
   // keeping its lossy-removal contract: it refuses with the at-risk paths, never with an ack.
