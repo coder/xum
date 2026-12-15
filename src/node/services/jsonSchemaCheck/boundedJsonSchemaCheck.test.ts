@@ -105,7 +105,6 @@ describe("BoundedJsonSchemaChecker", () => {
   // At these sizes each shape costs an in-thread check seconds or hundreds of MiB. In the worker
   // it is refused at the limit, and the host never stops running.
   test.each([
-    { shape: "a backtracking regex", check: "value", make: () => shapes.regexShape(36) },
     { shape: "uniqueItems", check: "value", make: () => shapes.uniqueItemsShape(60_000) },
     { shape: "a tuple items list", check: "schema", make: () => shapes.tupleShape(16_000) },
     {
@@ -138,14 +137,14 @@ describe("BoundedJsonSchemaChecker", () => {
 
   test("a check after one that ran out gets its verdict from a fresh worker", async () => {
     const bounded = checker();
-    const costly = shapes.regexShape(36);
+    const costly = shapes.uniqueItemsShape(60_000);
     expect((await bounded.checkValue(costly.schema, costly.value)).success).toBe(false);
     expect(await bounded.checkValue(ANSWER_SCHEMA, { answer: "yes" })).toEqual({ success: true });
   }, 30_000);
 
   test("checks waiting behind one that runs out are not charged for its time", async () => {
     const bounded = checker();
-    const costly = shapes.regexShape(36);
+    const costly = shapes.uniqueItemsShape(60_000);
     const [slow, fast] = await Promise.all([
       bounded.checkValue(costly.schema, costly.value),
       bounded.checkValue(ANSWER_SCHEMA, { answer: "yes" }),
@@ -364,14 +363,15 @@ function assert(condition: boolean): asserts condition {
   if (!condition) throw new Error("test precondition failed");
 }
 
-// The desktop and server backends run on Node, which keeps a process running while a worker's
-// message port is referenced (Bun does not): a process that ran a check and has nothing left to
-// do must still exit on its own, as `xum` CLI commands and scripts rely on.
+// The desktop and server backends run on Node, and two of its behaviors only a Node process
+// shows: a nested-quantifier pattern backtracks without bound (under Bun, JavaScriptCore's regex
+// engine gave up early on CI runners and reported a mismatch), and a worker's referenced message
+// port keeps the process running (Bun ignores it).
 describe("BoundedJsonSchemaChecker under Node", () => {
   // Long enough for Node to start, bundle-load and answer one check on a loaded machine.
   const NODE_EXIT_LIMIT_MS = 10_000;
 
-  test("a process whose checks are done exits on its own", async () => {
+  test("refuses a backtracking pattern at the limit, and exits once its checks are done", async () => {
     using tmp = new DisposableTempDir("json-schema-check-node");
     await fs.symlink(path.resolve("node_modules"), path.join(tmp.path, "node_modules"), "junction");
     const bundle = (entry: string, outfile: string) =>
@@ -389,10 +389,11 @@ describe("BoundedJsonSchemaChecker under Node", () => {
     await bundle("jsonSchemaCheckWorker.ts", "worker.cjs");
 
     using child = new DisposableProcess(
-      spawn("node", [path.join(tmp.path, "fixture.cjs"), path.join(tmp.path, "worker.cjs")], {
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      })
+      spawn(
+        "node",
+        [path.join(tmp.path, "fixture.cjs"), path.join(tmp.path, "worker.cjs"), String(LIMIT_MS)],
+        { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
+      )
     );
     let stdout = "";
     let stderr = "";
@@ -407,9 +408,14 @@ describe("BoundedJsonSchemaChecker under Node", () => {
     ]);
     clearTimeout(deadline);
 
+    // The costly check is refused at the limit; the next one gets its verdict from a fresh worker.
+    const verdicts = [
+      { success: false, errors: [checkTimedOutError("value", LIMIT_MS)] },
+      { success: true },
+    ];
     expect({ ended, stdout, stderr }).toEqual({
       ended: { exitCode: 0 },
-      stdout: `${JSON.stringify({ success: true })}\n`,
+      stdout: `${JSON.stringify(verdicts)}\n`,
       stderr: "",
     });
   }, 30_000);

@@ -10,6 +10,7 @@ import {
   checkUnavailableError,
   startJsonSchemaCheckWorker,
 } from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
+import * as shapes from "@/node/services/jsonSchemaCheck/jsonSchemaCheck.fixtures";
 import type { JsonSchemaChecker } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import { WorkflowRunStore } from "./WorkflowRunStore";
 import { WorkflowRunner, type WorkflowTaskAdapter } from "./WorkflowRunner";
@@ -23,6 +24,7 @@ const MARGIN_MS = 2_000;
 const LOOP_GAP_MS = 250;
 // WorkflowRunner's attempts per agent step.
 const WORKFLOW_AGENT_ATTEMPTS = 3;
+const COSTLY_RESULT = shapes.uniqueItemsShape(60_000);
 
 const definition = {
   name: "schema-check",
@@ -139,14 +141,14 @@ describe("WorkflowRunner schema checks run in the schema-check worker", () => {
   test("fails the step when its result check runs out, while the host runs", async () => {
     using tmp = new DisposableTempDir("workflow-runner-costly-result");
     const script = `export default function workflow({ agent }) {
-  return agent("Costly result", { id: "costly-result", schema: { type: "object", properties: { a: { type: "string", pattern: "^(a+)+$" } }, required: ["a"] } });
+  return agent("Costly result", { id: "costly-result", schema: ${JSON.stringify(COSTLY_RESULT.schema)} });
 }
 `;
-    // A child result that backtracks the pattern's nested quantifier for many seconds.
+    // A child result whose uniqueItems check compares every pair of its items: seconds of work.
     const runAgent = mock(async () => ({
       taskId: "task_1",
       reportMarkdown: "summary",
-      structuredOutput: { a: `${"a".repeat(36)}!` },
+      structuredOutput: COSTLY_RESULT.value,
     }));
     const { runner, watched } = await runnerFor(tmp.path, script, { runAgent });
 

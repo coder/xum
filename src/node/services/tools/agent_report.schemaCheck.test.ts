@@ -84,7 +84,7 @@ describe("agent_report checked in the schema-check worker", () => {
 
   test("refuses a report whose check runs out, telling the model why, while the host runs", async () => {
     using tmp = new TestTempDir("agent-report-checked-costly-value");
-    const costly = shapes.regexShape(36);
+    const costly = shapes.uniqueItemsShape(60_000);
     const tool = await reportTool(tmp.path, costly.schema);
     const timedOut = checkTimedOutError("report", LIMIT_MS);
 
