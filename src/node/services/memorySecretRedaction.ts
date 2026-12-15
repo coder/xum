@@ -1569,10 +1569,7 @@ function decodeEscapes(
   };
 }
 
-/**
- * The JSON string whose content starts at `start`. One without an escape is a slice of `text`, and
- * an empty one holds nothing to read.
- */
+/** The JSON string whose content starts at `start`. One without an escape is a slice of `text`. */
 function readJsonString(
   text: string,
   start: number,
@@ -1584,11 +1581,10 @@ function readJsonString(
   // mutation-equivalent: a stop of none and a stop at the end of the text both resume past it
   const end = stop?.index ?? text.length;
   if (stop !== null && stop[0] !== '"') return { decoded: null, resume: end };
-  const decoded =
-    end > start
-      ? { text: text.slice(start, end), origin: (position: number) => origin(start + position) }
-      : null;
-  return { decoded, resume: end + 1 };
+  return {
+    decoded: { text: text.slice(start, end), origin: (position) => origin(start + position) },
+    resume: end + 1,
+  };
 }
 
 /**
@@ -1600,26 +1596,46 @@ function readJsonString(
  * that grammar there is none, and the scan goes on from where it broke: a `"` before that point would
  * have closed the string, so no string starts in between. Each character is read once.
  */
-function decodeJsonStrings(text: string, origin: (position: number) => number): DecodedText[] {
+function decodeJsonStrings(
+  text: string,
+  origin: (position: number) => number,
+  quotes: Span[]
+): DecodedText[] {
   const decoded: DecodedText[] = [];
   for (let open = nextOpeningQuote(text, 0); open !== -1; ) {
     const string = readJsonString(text, open + 1, origin);
-    if (string.decoded !== null) decoded.push(string.decoded);
+    if (string.decoded !== null) {
+      decoded.push(string.decoded);
+      quotes.push(charOrigin(origin, open));
+      // The string's close, where the end of the text did not cut it.
+      const close = string.resume - 1;
+      if (text.charAt(close) === '"') quotes.push(charOrigin(origin, close));
+    }
     open = nextOpeningQuote(text, string.resume);
   }
   return decoded;
 }
 
-/** The texts that the JSON strings of `text` hold, and those their own strings hold, by layer. */
-function decodedTexts(text: string): DecodedText[] {
-  const all: DecodedText[] = [];
-  let layer = decodeJsonStrings(text, (position) => position);
+/** The span of the note that the character at `position` came from (an escape is all of it). */
+function charOrigin(origin: (position: number) => number, position: number): Span {
+  const at = origin(position);
+  return { at, removed: origin(position + 1) - at };
+}
+
+/**
+ * The texts that the JSON strings of `text` hold, and those their own strings hold, by layer, and
+ * the spans of the note that the quotes opening and closing those strings came from.
+ */
+function decodedTexts(text: string): { texts: DecodedText[]; quotes: Span[] } {
+  const texts: DecodedText[] = [];
+  const quotes: Span[] = [];
+  let layer = decodeJsonStrings(text, (position) => position, quotes);
   for (let depth = 1; layer.length > 0; depth++) {
-    for (const decoded of layer) all.push(decoded);
+    for (const decoded of layer) texts.push(decoded);
     if (depth === JSON_LAYERS_MAX) break;
-    layer = layer.flatMap((outer) => decodeJsonStrings(outer.text, outer.origin));
+    layer = layer.flatMap((outer) => decodeJsonStrings(outer.text, outer.origin, quotes));
   }
-  return all;
+  return { texts, quotes };
 }
 
 /**
@@ -1697,11 +1713,15 @@ function spansOutside(spans: readonly Span[], taken: readonly Span[]): Span[] {
 function redactOnce(text: string, known: TakenByText): { text: string; decodedTook: boolean } {
   const passes = runRedactionPasses(text, () => undefined);
   const redacted = removeAt(passes.text, passes.artifacts);
-  const taken = takenFromDecodedTexts(decodedTexts(text), known);
+  const decoded = decodedTexts(text);
+  const taken = takenFromDecodedTexts(decoded.texts, known);
   // mutation-equivalent: with nothing taken out of a decoded text, nothing below is left of it
   if (taken.length === 0) return { text: redacted, decodedTook: false };
-  // What a decoded text's reading takes and the text's own reading left, as spans of its output.
-  const left = spansOutside(taken, takenSpans(passes));
+  // What a decoded text's reading takes and the text's own reading left, as spans of its output. A
+  // string's quotes stay: a reading of the text around a string can read on through its close (a
+  // cookie value in a single-quoted argument runs to the end of its line), and a note that is JSON
+  // stays JSON where the note's own reading keeps it so.
+  const left = spansOutside(taken, mergeSpans([...takenSpans(passes), ...decoded.quotes]));
   // mutation-equivalent: with no span left, the markers below are none and the next round writes the
   // same text
   if (left.length === 0) return { text: redacted, decodedTook: false };
@@ -1728,6 +1748,24 @@ function redactOnce(text: string, known: TakenByText): { text: string; decodedTo
 const REDACTION_ROUNDS_MAX = 4;
 
 /**
+ * How many layers of JSON `text` is, up to `JSON_LAYERS_MAX`: 0 for no JSON, 1 for JSON, 2 for a
+ * JSON string whose text is JSON again.
+ */
+function jsonLayers(text: string): number {
+  let value: unknown = text;
+  let layers = 0;
+  while (layers < JSON_LAYERS_MAX && typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      break;
+    }
+    layers++;
+  }
+  return layers;
+}
+
+/**
  * Replaces common credential shapes with `[redacted]`, in the text and in every text that its JSON
  * strings hold (see `decodedTexts`): the marker goes over each character that a reading takes.
  *
@@ -1740,10 +1778,13 @@ export function redactSecretLike(text: string): string {
   const known: TakenByText = new Map();
   let round = redactOnce(text, known);
   if (!round.decodedTook) return round.text;
+  const layers = jsonLayers(round.text);
   for (let rounds = 1; rounds < REDACTION_ROUNDS_MAX; rounds++) {
     const again = redactOnce(round.text, known);
     // mutation-equivalent: a text that stays as it is stays so in every later round
     if (again.text === round.text) break;
+    // A memory file can hold JSON: a round that would make the text no longer parse is not taken.
+    if (jsonLayers(again.text) < layers) break;
     round = again;
   }
   return round.text;
@@ -1877,7 +1918,7 @@ function readForGuards(
   known: ValuesByText
 ): Passes {
   const passes = runRedactionPasses(text, onRemoved, true);
-  for (const { text: decoded } of decodedTexts(text)) {
+  for (const { text: decoded } of decodedTexts(text).texts) {
     for (const removed of valuesOfDecodedText(decoded, known)) onRemoved(removed, "decoded");
   }
   return passes;
@@ -2014,5 +2055,7 @@ export function containsSecretLike(text: string): boolean {
   // as it is, with no added `]`: it is its own output.
   if (removes || markerTails(text).length > 0) return true;
   const known: ValuesByText = new Map();
-  return decodedTexts(text).some((decoded) => valuesOfDecodedText(decoded.text, known).length > 0);
+  return decodedTexts(text).texts.some(
+    (decoded) => valuesOfDecodedText(decoded.text, known).length > 0
+  );
 }

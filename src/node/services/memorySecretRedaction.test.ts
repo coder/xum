@@ -778,18 +778,43 @@ describe("redactSecretLike", () => {
       expect(containsSecretLike(redacted)).toBe(false);
     });
 
-    // The marker over what a JSON string's reading takes can join what a frame kept apart (a curl
-    // argument's segments, a line), and the note's own reading of the output then reads on past it.
-    // The guards refuse both outputs, as main's do: `Cookie: [redacted]` reads as a cookie's value.
-    it.each([
-      JSON.stringify(
-        String.raw`curl -H 'Cookie: a=b; \r\ncurl -H 'Cookie:''auth_token='\\n'' ${SECRET} and more`
-      ),
-      String.raw`curl -H "Cookie: sid=a"b", -H "Cookie: x"Authorization: Bearer\r\ncurl -H 'Cookie: auth_token=${SECRET}' https://x.test`,
-    ])("redacts %s once and for all where its marker joins two frames", (note) => {
+    // The marker over what a JSON string's reading takes can join what a frame kept apart (the
+    // segments of a curl argument, here behind a quote that opens a JSON string to the end of the
+    // note), and the note's own reading of the output then reads on past it. The guards refuse the
+    // output, as main's do: `Cookie: [redacted]` reads as a cookie's value.
+    it("redacts a note once and for all where its marker joins two frames", () => {
+      const note = String.raw`curl -H "Cookie: sid=a"b", -H "Cookie: x"Authorization: Bearer\r\ncurl -H 'Cookie: auth_token=${SECRET}' https://x.test`;
       const redacted = redactSecretLike(note);
 
       expect(redactSecretLike(redacted)).toBe(redacted);
+    });
+
+    // Main's reading takes a string's closing quote where a cookie value in a single-quoted argument
+    // reads to the end of its line. Where main's reading keeps a note JSON, the readings of its
+    // strings keep their quotes, and a second round that would take one is not taken: a memory
+    // file that holds JSON still parses. Main shows the secret in both.
+    it.each([
+      [
+        JSON.stringify(
+          String.raw`curl -H 'Cookie: a=b; \r\ncurl -H 'Cookie:''auth_token='\\n'' ${SECRET} and more`
+        ),
+        1,
+      ],
+      [
+        JSON.stringify(
+          JSON.stringify(
+            `curl -H 'Cookie: a=b; \r\ncurl -H "Cookie: sid=a"b",\\r\\ncurl -H 'Cookie:''auth_token='\\\\n'' ${SECRET}`
+          )
+        ),
+        2,
+      ],
+    ])("keeps %s JSON of %i layers", (note, layers) => {
+      const redacted = redactSecretLike(note);
+      let text = redacted;
+      for (let layer = 1; layer < layers; layer++) text = JSON.parse(text) as string;
+
+      expect(() => JSON.parse(text) as unknown).not.toThrow();
+      expect(runsShown(redacted, SECRET)).toEqual([]);
     });
   });
 
