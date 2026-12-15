@@ -1230,7 +1230,9 @@ const LOAD_ONLY_STATES: readonly string[] = [
   STATES.idleCreator,
   STATES.idleCreated,
 ];
-const SIDEBAR_STATES = Object.values(STATES).filter((state) => !LOAD_ONLY_STATES.includes(state));
+const SIDEBAR_STATES: readonly string[] = Object.values(STATES).filter(
+  (state) => !LOAD_ONLY_STATES.includes(state)
+);
 const SIDEBAR_CONSTRUCTED = READER_CONSTRUCTED.filter((history) =>
   history.enters.every((state) => SIDEBAR_STATES.includes(state))
 );
