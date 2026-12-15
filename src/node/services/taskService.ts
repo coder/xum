@@ -7325,6 +7325,7 @@ export class TaskService implements AgentTaskIntegration {
     }
     if (cancelled()) return;
     await this.getWorkspaceTurnManager().resolveOrphanedDelegatedTargets();
+    await this.getWorkspaceTurnManager().backfillDelegatedTargetCreators();
     const recoveredTerminalWorkspaceTurnNotificationCount =
       await this.getWorkspaceTurnManager().recoverTerminalWorkspaceTurnAttentionNotifications();
     const terminalAttentionDrainStartedAt = Date.now();
@@ -9149,6 +9150,7 @@ export class TaskService implements AgentTaskIntegration {
           remotePlanMigrated: true,
           aiSettings: { ...plan.childAiSettings },
           parentWorkspaceId: plan.parentWorkspaceId,
+          creatorWorkspaceId: plan.parentWorkspaceId,
           agentId: plan.agentId,
           agentType: plan.agentType,
           workflowTask: plan.workflowTask,
@@ -11202,6 +11204,7 @@ export class TaskService implements AgentTaskIntegration {
       aiSettings: { ...childAiSettings },
       agentId: plan.agentId,
       parentWorkspaceId,
+      creatorWorkspaceId: parentWorkspaceId,
       agentType: plan.agentType,
       workflowTask: plan.args.workflowTask,
       bestOf: plan.normalizedBestOf,
@@ -11802,6 +11805,7 @@ export class TaskService implements AgentTaskIntegration {
       remotePlanMigrated: true,
       aiSettings: { ...childAiSettings },
       parentWorkspaceId,
+      creatorWorkspaceId: parentWorkspaceId,
       agentId: plan.agentId,
       agentType: plan.agentType,
       workflowTask: plan.args.workflowTask,

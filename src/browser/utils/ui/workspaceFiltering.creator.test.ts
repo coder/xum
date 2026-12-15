@@ -1,0 +1,236 @@
+import { describe, expect, it } from "@jest/globals";
+import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
+import type { ProjectConfig } from "@/common/types/project";
+import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
+import {
+  buildSortedWorkspacesByProject,
+  buildSortedWorkspacesFlat,
+  computeAgentRowRenderMeta,
+  computeWorkspaceDepthMap,
+  excludeSubAgentRows,
+  filterVisibleAgentRows,
+  partitionWorkspacesByAge,
+  partitionWorkspacesBySection,
+} from "./workspaceFiltering";
+
+// The sidebar nests a workspace under the workspace that created it (creatorWorkspaceId), so a
+// task(kind: "workspace") target sits under its owner like a sub-agent under its parent, while it
+// keeps being a full workspace (no parentWorkspaceId).
+
+const PROJECT = "/test/project";
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function workspace(
+  id: string,
+  extra: Partial<FrontendWorkspaceMetadata> = {}
+): FrontendWorkspaceMetadata {
+  return {
+    id,
+    name: `workspace-${id}`,
+    projectName: "test-project",
+    projectPath: PROJECT,
+    namedWorkspacePath: `${PROJECT}/workspace-${id}`,
+    runtimeConfig: DEFAULT_RUNTIME_CONFIG,
+    ...extra,
+  };
+}
+
+/** A task(kind: "workspace") target: it names its creator and has no parent. */
+function created(
+  id: string,
+  creatorId: string,
+  extra: Partial<FrontendWorkspaceMetadata> = {}
+): FrontendWorkspaceMetadata {
+  return workspace(id, { creatorWorkspaceId: creatorId, ...extra });
+}
+
+/** The backend names a sub-agent's creator only while its parent row exists. */
+function subAgent(
+  id: string,
+  parentId: string,
+  extra: Partial<FrontendWorkspaceMetadata> = {}
+): FrontendWorkspaceMetadata {
+  return workspace(id, {
+    parentWorkspaceId: parentId,
+    creatorWorkspaceId: parentId,
+    taskStatus: "running",
+    ...extra,
+  });
+}
+
+function sortedIds(
+  rows: FrontendWorkspaceMetadata[],
+  recency: Record<string, number> = {}
+): string[] {
+  const projects = new Map<string, ProjectConfig>([
+    [PROJECT, { workspaces: rows.map((row) => ({ path: row.namedWorkspacePath, id: row.id })) }],
+  ]);
+  const metadata = new Map(rows.map((row) => [row.id, row] as const));
+  return (buildSortedWorkspacesByProject(projects, metadata, recency).get(PROJECT) ?? []).map(
+    (row) => row.id
+  );
+}
+
+function renderMeta(rows: FrontendWorkspaceMetadata[]) {
+  const flattened = buildSortedWorkspacesFlat(rows, {});
+  return computeAgentRowRenderMeta(flattened, computeWorkspaceDepthMap(flattened));
+}
+
+describe("the sidebar tree follows the creator", () => {
+  it("lists a created workspace directly under its creator, not by its own recency", () => {
+    const rows = [workspace("creator"), workspace("other"), created("target", "creator")];
+
+    // The target is the most recent row; it still follows its creator.
+    expect(sortedIds(rows, { creator: 1, other: 2, target: 3 })).toEqual([
+      "other",
+      "creator",
+      "target",
+    ]);
+  });
+
+  it("renders an idle created workspace nested under its creator", () => {
+    // No task status and no live activity: an idle sub-agent would be hidden here.
+    const rows = [workspace("creator"), created("target", "creator")];
+
+    expect(filterVisibleAgentRows(rows).map((row) => row.id)).toEqual(["creator", "target"]);
+    expect(renderMeta(rows).get("target")).toMatchObject({
+      depth: 1,
+      rowKind: "subagent",
+      visibleParentWorkspaceId: "creator",
+    });
+    expect(computeWorkspaceDepthMap(rows).target).toBe(1);
+  });
+
+  it("hangs a workspace created by a hidden sub-agent under the nearest visible ancestor", () => {
+    const rows = [
+      workspace("root"),
+      subAgent("finished", "root", { taskStatus: "reported", reportedAt: "2026-12-01T00:00:00Z" }),
+      created("target", "finished"),
+    ];
+
+    const meta = renderMeta(rows);
+    expect(meta.has("finished")).toBe(false);
+    expect(meta.get("target")).toMatchObject({ depth: 1, visibleParentWorkspaceId: "root" });
+  });
+
+  it("keeps a workspace created by a sub-agent under its root while sub-agents are hidden", () => {
+    const section = `${PROJECT}/frontend`;
+    const rows = [
+      workspace("root", { subProjectPath: section }),
+      subAgent("worker", "root"),
+      created("target", "worker"),
+    ];
+
+    // The opt-in "hide sub-agents" setting lists the rows without the sub-agent.
+    const shown = excludeSubAgentRows(rows);
+    expect(shown.map((row) => row.id)).toEqual(["root", "target"]);
+    expect(renderMeta(shown).get("target")).toMatchObject({
+      depth: 1,
+      visibleParentWorkspaceId: "root",
+    });
+    const { unsectioned, bySectionId } = partitionWorkspacesBySection(shown, [{ id: section }]);
+    expect(unsectioned).toEqual([]);
+    expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["root", "target"]);
+  });
+
+  it("keeps a workspace created by an idle sub-agent in its root's section", () => {
+    const section = `${PROJECT}/frontend`;
+    const rows = [
+      workspace("root", { subProjectPath: section }),
+      subAgent("finished", "root", { taskStatus: "reported", reportedAt: "2026-12-01T00:00:00Z" }),
+      created("target", "finished"),
+    ];
+
+    // The sidebar sections the rows it shows; the idle sub-agent is not one of them.
+    const shown = filterVisibleAgentRows(rows);
+    expect(shown.map((row) => row.id)).toEqual(["root", "target"]);
+    const { unsectioned, bySectionId } = partitionWorkspacesBySection(
+      shown,
+      [{ id: section }],
+      rows
+    );
+    expect(unsectioned).toEqual([]);
+    expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["root", "target"]);
+  });
+
+  it("keeps a workspace created by an idle sub-agent in its root's age tier", () => {
+    const now = Date.now();
+    const rows = [
+      workspace("root"),
+      subAgent("finished", "root", { taskStatus: "reported", reportedAt: "2026-12-01T00:00:00Z" }),
+      created("target", "finished"),
+      created("pinned", "finished", { pinnedAt: "2026-12-01T00:00:00Z" }),
+    ];
+    const recency = {
+      root: now,
+      finished: now,
+      target: now - 10 * DAY_MS,
+      pinned: now - 40 * DAY_MS,
+    };
+
+    // The sidebar tiers the rows it shows; the idle sub-agent is not one of them.
+    const shown = filterVisibleAgentRows(rows);
+    const { recent } = partitionWorkspacesByAge(shown, recency, rows);
+    expect(recent.map((row) => row.id)).toEqual(["root", "target", "pinned"]);
+    // A pinned row never ages out, even under an old creator.
+    const old = { ...recency, root: now - 40 * DAY_MS, finished: now - 40 * DAY_MS };
+    expect(partitionWorkspacesByAge(shown, old, rows).recent.map((row) => row.id)).toEqual([
+      "pinned",
+    ]);
+  });
+
+  it("drops an orphaned sub-agent but keeps a created workspace without a listed creator", () => {
+    const rows = [
+      workspace("creator"),
+      created("nested", "creator"),
+      // Creator archived or removed.
+      created("orphan", "gone"),
+      // Parent row gone: the backend names no creator. Old sub-agents like this must stay hidden.
+      workspace("stale-sub-agent", { parentWorkspaceId: "gone", taskStatus: "running" }),
+      // Its creator is that dropped sub-agent.
+      created("made-by-stale", "stale-sub-agent"),
+    ];
+
+    const ids = sortedIds(rows, { creator: 5, nested: 1, orphan: 4, "made-by-stale": 3 });
+    expect(ids).toEqual(["creator", "nested", "orphan", "made-by-stale"]);
+    const meta = renderMeta(rows);
+    expect(meta.get("nested")?.rowKind).toBe("subagent");
+    expect(meta.get("orphan")).toMatchObject({ depth: 0, rowKind: "primary" });
+    expect(meta.get("made-by-stale")).toMatchObject({ depth: 0, rowKind: "primary" });
+  });
+
+  it("renders every member of a creator cycle at top level", () => {
+    const rows = [
+      workspace("creator"),
+      created("loop-a", "loop-b"),
+      created("loop-b", "loop-a"),
+      created("under-loop", "loop-a"),
+      created("nested", "creator"),
+    ];
+
+    const ids = sortedIds(rows, { creator: 4, "loop-a": 3, "loop-b": 2, "under-loop": 1 });
+    expect(ids).toEqual(["creator", "nested", "loop-a", "under-loop", "loop-b"]);
+    const meta = renderMeta(rows);
+    expect(meta.get("loop-a")?.rowKind).toBe("primary");
+    expect(meta.get("loop-b")?.rowKind).toBe("primary");
+    expect(meta.get("under-loop")).toMatchObject({ depth: 1, visibleParentWorkspaceId: "loop-a" });
+    const { unsectioned, bySectionId } = partitionWorkspacesBySection(rows, [{ id: "/s" }]);
+    expect(unsectioned.length + (bySectionId.get("/s")?.length ?? 0)).toBe(rows.length);
+  });
+
+  it("puts a created workspace in its creator's section and age tier", () => {
+    const section = `${PROJECT}/frontend`;
+    const rows = [workspace("creator", { subProjectPath: section }), created("target", "creator")];
+
+    const { unsectioned, bySectionId } = partitionWorkspacesBySection(rows, [{ id: section }]);
+    expect(unsectioned).toEqual([]);
+    expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["creator", "target"]);
+
+    const now = Date.now();
+    const { recent } = partitionWorkspacesByAge(rows, {
+      creator: now,
+      target: now - 10 * DAY_MS,
+    });
+    expect(recent.map((row) => row.id)).toEqual(["creator", "target"]);
+  });
+});

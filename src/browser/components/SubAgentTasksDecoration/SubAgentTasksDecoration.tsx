@@ -28,6 +28,7 @@ import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import { KEYBINDS } from "@/browser/utils/ui/keybinds";
 import {
+  getCreatorWorkspaceId,
   isWorkspaceDelegatedActivityActive,
   isWorkspaceSidebarStateWorking,
 } from "@/browser/utils/ui/workspaceFiltering";
@@ -43,6 +44,7 @@ export type SubAgentTaskWorkspace = Pick<
   | "name"
   | "title"
   | "parentWorkspaceId"
+  | "creatorWorkspaceId"
   | "archivedAt"
   | "unarchivedAt"
   | "workflowTask"
@@ -159,10 +161,10 @@ export interface DescendantAgents {
 }
 
 /**
- * Split the parent's descendants into user-owned sub-agents and workflow
- * workers. Workflow workers stay transient implementation details the parent
- * never manages individually, but they ARE the workflow's current state, so the
- * tray lists them grouped per run instead of leaving the run invisible.
+ * Split what the workspace created, transitively, into user-owned agents (sub-agents and
+ * task(kind: "workspace") targets alike) and workflow workers. Workflow workers stay transient
+ * implementation details the parent never manages individually, but they ARE the workflow's
+ * current state, so the tray lists them grouped per run instead of leaving the run invisible.
  * User-owned tasks spawned by a worker stay inside that run's group.
  */
 export function collectDescendantAgents(
@@ -171,15 +173,13 @@ export function collectDescendantAgents(
 ): DescendantAgents {
   const childrenByParentId = new Map<string, SubAgentTaskWorkspace[]>();
   for (const workspace of workspaces) {
-    if (
-      workspace.parentWorkspaceId == null ||
-      isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)
-    ) {
+    const creatorId = getCreatorWorkspaceId(workspace);
+    if (creatorId == null || isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)) {
       continue;
     }
-    const children = childrenByParentId.get(workspace.parentWorkspaceId) ?? [];
+    const children = childrenByParentId.get(creatorId) ?? [];
     children.push(workspace);
-    childrenByParentId.set(workspace.parentWorkspaceId, children);
+    childrenByParentId.set(creatorId, children);
   }
 
   const subAgents: DescendantSubAgent[] = [];
@@ -385,7 +385,8 @@ function getTaskStatusPresentation(workspace: SubAgentTaskWorkspace): SubAgentSt
 /**
  * Task-derived status, except that a settled row (Completed/Inactive) whose monitors
  * are still armed presents as Monitoring so the row agrees with the active count, and a
- * settled or Running row with no live turn whose own exit-wake job runs presents as Waiting.
+ * settled or Running row with no live turn whose own exit-wake job runs presents as Waiting, and a
+ * row with no task status at all presents a live turn as Running.
  * Queued/finishing and interrupted/failed outcomes keep their precedence.
  */
 export function getSubAgentStatusPresentation(
@@ -403,6 +404,11 @@ export function getSubAgentStatusPresentation(
     (settled || presentation === RUNNING_PRESENTATION)
   ) {
     return WAITING_PRESENTATION;
+  }
+  // A created workspace's delegated turns live in its creator's handle records, so its row has no
+  // task status.
+  if (presentation === INACTIVE_PRESENTATION && hints.isLiveActive) {
+    return RUNNING_PRESENTATION;
   }
   return presentation;
 }

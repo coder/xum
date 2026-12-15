@@ -67,7 +67,8 @@ struct SubAgentTray: Equatable {
         self.activity = activity
         var children: [String: [Workspace]] = [:]
         for w in workspaces {
-            guard let p = w.parentWorkspaceId, !w.isArchived, !w.isSideChat else { continue }
+            // What it created: sub-agents and task(kind: "workspace") targets (`treeParentId`).
+            guard let p = w.treeParentId, !w.isArchived, !w.isSideChat else { continue }
             children[p, default: []].append(w)
         }
         var groupIndex: [String: Int] = [:]
@@ -114,7 +115,8 @@ struct SubAgentTray: Equatable {
     func status(_ w: Workspace) -> SubAgentStatus {
         let a = activity[w.id]
         return SubAgentStatus(w, monitoring: (a?.activeBashMonitorCount ?? 0) > 0,
-                              waiting: (a?.activeBashExitWakeCount ?? 0) > 0 && a?.isLiveActive != true)
+                              waiting: (a?.activeBashExitWakeCount ?? 0) > 0 && a?.isLiveActive != true,
+                              live: a?.isLiveActive == true)
     }
 
     var activeCount: Int { subAgents.filter { isActive($0.workspace) }.count }
@@ -168,7 +170,9 @@ enum SubAgentStatus: Equatable {
     case queued, starting, running, finishing, completed, interrupted, failed, inactive, monitoring, waiting
 
     /// `waiting`: no live turn, and a bash-only job of the row's own wakes it when it exits.
-    init(_ w: Workspace, monitoring: Bool, waiting: Bool = false) {
+    /// `live`: the row has a live turn, which a row without task status (a created workspace) shows
+    /// as running.
+    init(_ w: Workspace, monitoring: Bool, waiting: Bool = false, live: Bool = false) {
         let settled: SubAgentStatus
         if let exec = w.raw["taskExecutionStatus"]?.string {
             switch exec {
@@ -188,6 +192,9 @@ enum SubAgentStatus: Equatable {
             self = .monitoring
         } else if waiting && (isSettled || settled == .running) {
             self = .waiting
+        } else if settled == .inactive && live {
+            // A created workspace's delegated turns live in its creator's handle records.
+            self = .running
         } else {
             self = settled
         }

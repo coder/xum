@@ -4,6 +4,7 @@ import { isMultiProject } from "@/common/utils/multiProject";
 import { isWorkspacePinned, recomposePinnedOrder } from "@/common/utils/pin";
 import { getSubProjectsForParent } from "@/common/utils/subProjects";
 import {
+  computeWorkspaceDepthMap,
   orderMultiProjectSectionRows,
   partitionWorkspacesBySection,
   resolveEffectiveSectionId,
@@ -58,6 +59,22 @@ function collectFlatSectionRows(
 }
 
 /**
+ * Pinned rows of `rows` that render as roots, in order. A pinned created workspace renders
+ * nested under its creator, outside every pinned block, so a move must never swap with it.
+ * `treeRows` is the list the sidebar builds that tree from (a section's rows nest by the
+ * project's tree).
+ */
+function pinnedRootIds(
+  rows: FrontendWorkspaceMetadata[],
+  treeRows: FrontendWorkspaceMetadata[] = rows
+): string[] {
+  const depthById = computeWorkspaceDepthMap(treeRows);
+  return rows
+    .filter((row) => isWorkspacePinned(row) && (depthById[row.id] ?? 0) === 0)
+    .map((row) => row.id);
+}
+
+/**
  * Resolve the pinned block containing `meta`, mirroring the sidebar renderer:
  * multi-project rows form one flat block; regular rows partition by their
  * effective section. In flat sidebar mode all pinned roots instead form one
@@ -73,12 +90,12 @@ export function locatePinnedBlock(
   if (!isWorkspacePinned(meta)) return null;
 
   if (flatMode !== false) {
-    const pinnedIds = collectFlatSectionRows(
-      sortedWorkspacesByProject,
-      (row) => flatMode.multiProjectEnabled || !isMultiProject(row)
-    )
-      .filter((row) => row.parentWorkspaceId == null && isWorkspacePinned(row))
-      .map((row) => row.id);
+    const pinnedIds = pinnedRootIds(
+      collectFlatSectionRows(
+        sortedWorkspacesByProject,
+        (row) => flatMode.multiProjectEnabled || !isMultiProject(row)
+      )
+    );
     if (!pinnedIds.includes(meta.id)) return null;
     return { fullOrder: pinnedIds, blockIds: pinnedIds };
   }
@@ -88,20 +105,17 @@ export function locatePinnedBlock(
   // partitioning below would isolate every row into a block of one and
   // swallow reorders. Treat them like the multi-project section instead.
   if (meta.kind === "scratch") {
-    const pinnedIds = collectFlatSectionRows(
-      sortedWorkspacesByProject,
-      (row) => row.kind === "scratch"
-    )
-      .filter(isWorkspacePinned)
-      .map((row) => row.id);
+    const pinnedIds = pinnedRootIds(
+      collectFlatSectionRows(sortedWorkspacesByProject, (row) => row.kind === "scratch")
+    );
     if (!pinnedIds.includes(meta.id)) return null;
     return { fullOrder: pinnedIds, blockIds: pinnedIds };
   }
 
   if (isMultiProject(meta)) {
-    const pinnedIds = collectFlatSectionRows(sortedWorkspacesByProject, isMultiProject)
-      .filter(isWorkspacePinned)
-      .map((row) => row.id);
+    const pinnedIds = pinnedRootIds(
+      collectFlatSectionRows(sortedWorkspacesByProject, isMultiProject)
+    );
     if (!pinnedIds.includes(meta.id)) return null;
     return { fullOrder: pinnedIds, blockIds: pinnedIds };
   }
@@ -120,7 +134,7 @@ export function locatePinnedBlock(
   const partitionRows = effectiveSectionId
     ? (bySectionId.get(effectiveSectionId) ?? [])
     : unsectioned;
-  const blockIds = partitionRows.filter(isWorkspacePinned).map((row) => row.id);
+  const blockIds = pinnedRootIds(partitionRows, rows);
   return { fullOrder, blockIds };
 }
 

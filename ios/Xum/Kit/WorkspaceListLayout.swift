@@ -45,6 +45,9 @@ struct WorkspaceSection: Identifiable, Equatable {
 
     /// Every root row of the section, in list order.
     var allItems: [Workspace] { items + tiers.flatMap(\.items) }
+    /// The rows a filter picks from, in list order: the root rows and the created workspaces their
+    /// trees hold (`WorkspaceTree.creatorRoots`), so a filter lists a created workspace that matches.
+    var filterItems: [Workspace] = []
 }
 
 /// One "Older than" header the list draws, with whether its rows show.
@@ -63,13 +66,19 @@ enum WorkspaceListLayout {
 
     static func sections(projects: [Project], workspaces: [Workspace], activity: [String: WorkspaceActivity],
                          preferences: ListPreferences, now: Date = Date()) -> [WorkspaceSection] {
-        let roots = workspaces.filter { $0.parentWorkspaceId == nil }
+        let nested = WorkspaceTree.creatorRoots(workspaces)
+        let topLevel = workspaces.filter { $0.parentWorkspaceId == nil }
+        let roots = topLevel.filter { nested[$0.id] == nil }
+        let nestedByRoot = Dictionary(grouping: topLevel.filter { nested[$0.id] != nil }) { nested[$0.id] ?? "" }
         func section(_ id: String, _ title: String, _ path: String?, _ rows: [Workspace]) -> WorkspaceSection? {
             guard !rows.isEmpty else { return nil }
             let sorted = sortRows(rows, activity)
-            guard preferences.ageGrouping else { return WorkspaceSection(id: id, title: title, projectPath: path, items: sorted) }
+            let filterItems = sortRows(rows + rows.flatMap { nestedByRoot[$0.id] ?? [] }, activity)
+            guard preferences.ageGrouping else {
+                return WorkspaceSection(id: id, title: title, projectPath: path, items: sorted, filterItems: filterItems)
+            }
             let (recent, tiers) = partitionByAge(sorted, activity, now: now)
-            return WorkspaceSection(id: id, title: title, projectPath: path, items: recent, tiers: tiers)
+            return WorkspaceSection(id: id, title: title, projectPath: path, items: recent, tiers: tiers, filterItems: filterItems)
         }
         if preferences.flat {
             // buildSortedWorkspacesFlat: scratch chats and every project in one list; pinned roots

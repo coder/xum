@@ -2761,6 +2761,27 @@ describe("vscode webview sub-agent tasks strip (#5109)", () => {
     expect(strip(view)).toBeNull();
   });
 
+  test("lists a workspace the selection created, and a row selects it", async () => {
+    const bridge = new TestBridge();
+    const view = render(<App bridge={bridge} />);
+    await selectWorkspace(bridge, [], parent);
+
+    // A task(kind: "workspace") target: the host sends its creator, and it has no parent.
+    const target: UiWorkspace = {
+      ...WORKSPACE,
+      id: "ws-target",
+      workspaceName: "Docs pass",
+      task: { creatorWorkspaceId: parent.id },
+    };
+    await bridge.emit({ type: "workspaces", workspaces: [parent, target] });
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /sub-agent/ }));
+      await Promise.resolve();
+    });
+    fireEvent.click(view.getByRole("button", { name: /Docs pass/ }));
+    expect(bridge.sent.at(-1)).toEqual({ type: "selectWorkspace", workspaceId: "ws-target" });
+  });
+
   test("a workflow run between workers still shows as running", async () => {
     const bridge = new TestBridge();
     const view = render(<App bridge={bridge} />);
