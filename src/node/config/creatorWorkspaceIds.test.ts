@@ -184,11 +184,11 @@ describe("removing a creator", () => {
   }
 
   function creatorsOf(config: Config): Record<string, string | undefined> {
-    return Object.fromEntries(
-      [...config.loadConfigOrDefault().projects.values()]
-        .flatMap((project) => project.workspaces)
-        .map((row) => [row.id, row.creatorWorkspaceId])
-    );
+    const creators: Record<string, string | undefined> = {};
+    for (const project of config.loadConfigOrDefault().projects.values()) {
+      for (const row of project.workspaces) creators[row.id ?? ""] = row.creatorWorkspaceId;
+    }
+    return creators;
   }
 
   const row = (id: string, fields: Record<string, unknown> = {}): DiskRow => ({

@@ -3,6 +3,7 @@ import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import type { ProjectConfig } from "@/common/types/project";
 import { hasCompletedAgentReport } from "@/common/utils/agentTaskCompletion";
 import { assert } from "@/common/utils/assert";
+import { buildCreatorTree, creatorClaimOf } from "@/common/utils/creatorTree";
 import { comparePinnedOrder, isWorkspacePinned } from "@/common/utils/pin";
 
 interface WorkspaceGroupConfig {
@@ -18,49 +19,7 @@ interface WorkspaceGroupConfig {
 export function getCreatorWorkspaceId(
   workspace: Pick<FrontendWorkspaceMetadata, "creatorWorkspaceId" | "parentWorkspaceId">
 ): string | undefined {
-  return workspace.creatorWorkspaceId ?? workspace.parentWorkspaceId;
-}
-
-/**
- * IDs of the workspaces on a creator cycle. Each workspace names at most one creator, so a walk
- * that reaches a workspace still on its own path has closed a cycle.
- */
-function findCreatorCycleMembers(
-  byId: ReadonlyMap<string, FrontendWorkspaceMetadata>
-): Set<string> {
-  const onCycle = new Set<string>();
-  const walked = new Set<string>();
-  for (const start of byId.values()) {
-    const path: string[] = [];
-    let current: FrontendWorkspaceMetadata | undefined = start;
-    while (current != null && !walked.has(current.id)) {
-      walked.add(current.id);
-      path.push(current.id);
-      const creatorId = getCreatorWorkspaceId(current);
-      current = creatorId != null ? byId.get(creatorId) : undefined;
-    }
-    const cycleStart = current != null ? path.indexOf(current.id) : -1;
-    for (const id of cycleStart >= 0 ? path.slice(cycleStart) : []) {
-      onCycle.add(id);
-    }
-  }
-  return onCycle;
-}
-
-/** The listed creator of each workspace, without the links of a creator cycle: an acyclic graph. */
-function mapListedCreators(
-  byId: ReadonlyMap<string, FrontendWorkspaceMetadata>
-): Map<string, FrontendWorkspaceMetadata> {
-  const onCycle = findCreatorCycleMembers(byId);
-  const creators = new Map<string, FrontendWorkspaceMetadata>();
-  for (const workspace of byId.values()) {
-    const creatorId = getCreatorWorkspaceId(workspace);
-    const creator = creatorId != null ? byId.get(creatorId) : undefined;
-    if (creator != null && !onCycle.has(workspace.id)) {
-      creators.set(workspace.id, creator);
-    }
-  }
-  return creators;
+  return creatorClaimOf(workspace);
 }
 
 /**
@@ -73,9 +32,13 @@ function mapListedCreators(
 function placeInCreatorTree(
   workspaces: readonly FrontendWorkspaceMetadata[]
 ): Map<string, string | undefined> {
-  const listedCreators = mapListedCreators(
-    new Map(workspaces.map((workspace) => [workspace.id, workspace] as const))
-  );
+  // First row wins for a repeated id, as in the tree.
+  const byId = new Map<string, FrontendWorkspaceMetadata>();
+  for (const workspace of workspaces) {
+    if (!byId.has(workspace.id)) byId.set(workspace.id, workspace);
+  }
+  // The listed rows' creator tree, the one that depth, the archive cascade and cost rollup read.
+  const listedCreatorIds = buildCreatorTree(workspaces).creatorById;
   const creatorById = new Map<string, string | undefined>();
   const dropped = new Set<string>();
 
@@ -84,7 +47,7 @@ function placeInCreatorTree(
   const place = (workspace: FrontendWorkspaceMetadata): boolean => {
     if (creatorById.has(workspace.id)) return true;
     if (dropped.has(workspace.id)) return false;
-    const creator = listedCreators.get(workspace.id);
+    const creator = byId.get(listedCreatorIds.get(workspace.id) ?? "");
     if (creator != null && place(creator)) {
       creatorById.set(workspace.id, creator.id);
       return true;

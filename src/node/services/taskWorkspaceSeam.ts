@@ -905,6 +905,11 @@ export interface AgentTaskIntegration {
   withTaskTreeLifecycleLock<T>(workspaceId: string, operation: () => Promise<T>): Promise<T>;
   hasDescendantAgentTasks(workspaceId: string): boolean;
   listWorkspaceRemovalDescendants(workspaceId: string): WorkspaceRemovalDescendant[];
+  /**
+   * Every creator descendant an archive cascades over, deepest first: sub-agents and the
+   * workspaces task(kind: "workspace") created, with theirs.
+   */
+  listArchiveCascadeDescendants(workspaceId: string): WorkspaceRemovalDescendant[];
   /** gatedIds: workspaces whose mutation gate the caller holds (#4477). */
   removeAcknowledgedDescendantsWhileTaskTreeLocked(
     workspaceId: string,

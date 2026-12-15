@@ -527,7 +527,7 @@ import {
   type WorkspaceHost,
   type WorkspaceLiveActivity,
 } from "@/node/services/taskWorkspaceSeam";
-import { findWorkspaceEntry } from "@/node/services/taskUtils";
+import { findWorkspaceEntry, rollupCreatorOf } from "@/node/services/taskUtils";
 import {
   isManualUserSupersessionMessage,
   isResetBoundaryMessage,
@@ -8038,6 +8038,9 @@ export class WorkspaceService
       const sessionDir = path.join(this.config.sessionsDir, workspaceId);
 
       let parentWorkspaceId: string | null = null;
+      // The creator whose ledger this workspace's usage and timing fold into: a sub-agent's parent,
+      // or the workspace that task(kind: "workspace") created it from (nearest one still there).
+      let rollupCreatorId: string | null = null;
       // Memory owner resolved while the workspace was still fully registered
       // (metadata path); reused for the destructive step below.
       let verifiedSharedMemoryOwnerId: string | null = null;
@@ -8134,6 +8137,7 @@ export class WorkspaceService
           );
 
         parentWorkspaceId = metadata.parentWorkspaceId ?? null;
+        rollupCreatorId = rollupCreatorOf(configSnapshot, workspaceId) ?? null;
         childTaskModelString = metadata.taskModelString;
         childTaskThinkingLevel = coerceThinkingLevel(metadata.taskThinkingLevel);
 
@@ -8507,26 +8511,26 @@ export class WorkspaceService
         // rollups keeps config + session files, and retrying removal re-runs deletion (a no-op
         // for an already-missing checkout) before rolling up, so drained spend is not lost.
         // Both producer drains above already ran, so the snapshots read here are complete.
-        if (parentWorkspaceId && this.sessionTimingService) {
+        if (rollupCreatorId && this.sessionTimingService) {
           try {
             // Flush any last timing write (e.g. from stream-abort) before reading.
             await this.sessionTimingService.waitForIdle(workspaceId);
-            await this.sessionTimingService.rollUpTimingIntoParent(parentWorkspaceId, workspaceId);
+            await this.sessionTimingService.rollUpTimingIntoParent(rollupCreatorId, workspaceId);
           } catch (error: unknown) {
             log.error("Failed to roll up child session timing into parent", {
               workspaceId,
-              parentWorkspaceId,
+              rollupCreatorId,
               error: getErrorMessage(error),
             });
           }
         }
 
-        if (parentWorkspaceId && this.sessionUsageService) {
+        if (rollupCreatorId && this.sessionUsageService) {
           try {
             const childUsage = await this.sessionUsageService.getSessionUsage(workspaceId);
             if (childUsage && Object.keys(childUsage.byModel).length > 0) {
               const rollup = await this.sessionUsageService.rollUpUsageIntoParent(
-                parentWorkspaceId,
+                rollupCreatorId,
                 workspaceId,
                 childUsage.byModel,
                 {
@@ -8536,10 +8540,10 @@ export class WorkspaceService
               );
 
               if (rollup.didRollUp) {
-                // Live UI update (best-effort): only emit if the parent session is already active.
-                this.sessions.get(parentWorkspaceId)?.emitChatEvent({
+                // Live UI update (best-effort): only emit if the creator session is already active.
+                this.sessions.get(rollupCreatorId)?.emitChatEvent({
                   type: "session-usage-delta",
-                  workspaceId: parentWorkspaceId,
+                  workspaceId: rollupCreatorId,
                   sourceWorkspaceId: workspaceId,
                   byModelDelta: childUsage.byModel,
                   timestamp: Date.now(),
@@ -8549,7 +8553,7 @@ export class WorkspaceService
           } catch (error: unknown) {
             log.error("Failed to roll up child session usage into parent", {
               workspaceId,
-              parentWorkspaceId,
+              rollupCreatorId,
               error: getErrorMessage(error),
             });
           }
@@ -8747,9 +8751,10 @@ export class WorkspaceService
       if (removedMetadata)
         await this.deleteRuntimeScratchOfRemovedWorkspace(workspaceId, removedMetadata);
 
-      // Remove from config
+      // Remove from config. The workspaces it created move up to its creator in the same write.
+      let movedWorkspaceIds: string[];
       try {
-        await (pendingRemovalId != null
+        movedWorkspaceIds = await (pendingRemovalId != null
           ? this.config.removeWorkspace(workspaceId, { removalId: pendingRemovalId })
           : this.config.removeWorkspace(workspaceId));
       } catch (error) {
@@ -8827,6 +8832,15 @@ export class WorkspaceService
         metadata: null,
         ...(parentWorkspaceId ? { removedParentWorkspaceId: parentWorkspaceId } : {}),
       });
+      // Their new nesting reaches the sidebar. Best-effort: the removal is committed.
+      for (const movedId of movedWorkspaceIds) {
+        await this.refreshAndEmitMetadata(movedId).catch((error: unknown) => {
+          log.warn("Failed to publish a moved workspace's creator after removal", {
+            workspaceId: movedId,
+            error: getErrorMessage(error),
+          });
+        });
+      }
 
       return {
         ...Ok(undefined),
@@ -12036,21 +12050,14 @@ export class WorkspaceService
     }
   }
 
-  /** Unarchived sub-agents of a workspace, deepest-first: the ones its archive cascades over. */
+  /**
+   * Unarchived creator descendants of a workspace, deepest-first: the ones its archive cascades
+   * over. Sub-agents and the workspaces task(kind: "workspace") created, with theirs, read from
+   * the creator tree, where a creator cycle in damaged config reads as top level.
+   */
   private listUnarchivedDescendants(workspaceId: string): WorkspaceRemovalDescendant[] {
     const config = this.config.loadConfigOrDefault();
-    let listed: WorkspaceRemovalDescendant[];
-    try {
-      listed = this.agentTaskIntegration?.listWorkspaceRemovalDescendants(workspaceId) ?? [];
-    } catch (error) {
-      // Malformed persisted ancestry (a parentWorkspaceId cycle) must not make the workspace
-      // impossible to archive: archive it alone, as before the cascade existed.
-      log.warn("Archiving without sub-agents: their ancestry could not be read", {
-        workspaceId,
-        error: getErrorMessage(error),
-      });
-      listed = [];
-    }
+    const listed = this.agentTaskIntegration?.listArchiveCascadeDescendants(workspaceId) ?? [];
     return listed.filter((descendant) => {
       const row = findWorkspaceEntry(config, descendant.workspaceId)?.workspace;
       return row != null && !isWorkspaceArchived(row.archivedAt, row.unarchivedAt);

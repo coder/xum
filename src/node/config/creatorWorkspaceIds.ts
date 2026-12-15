@@ -1,4 +1,5 @@
 import type { ProjectConfig, Workspace } from "@/common/types/project";
+import { buildCreatorTree, creatorClaimOf } from "@/common/utils/creatorTree";
 
 /**
  * Load-time backfill of `creatorWorkspaceId` for rows written before the field existed. A legacy
@@ -46,4 +47,30 @@ function backfillRow(row: Workspace, workspaceIds: ReadonlySet<string>): boolean
   if (!isNameableCreator(row, creatorId, workspaceIds)) return droppedMalformed;
   row.creatorWorkspaceId = creatorId;
   return true;
+}
+
+/**
+ * Removal of `removedId`, in the write that drops its row: each row that names it as creator moves
+ * to its creator in the tree, or to top level when it has none. Readers then keep finding every
+ * workspace's nearest creator that still exists: its usage and timing roll up there on removal
+ * (rollupCreatorOf), and it nests, counts toward depth and cascades there, so no removal order
+ * strands a workspace's cost. Removal is refused while the workspace has sub-agents, so this
+ * moves the workspaces task(kind: "workspace") created. Only the link changes:
+ * `parentWorkspaceId` and every task field stay. A row with a parent keeps the gone creator when
+ * none is left, as dropping the field would name that parent instead. Returns the moved rows' IDs.
+ */
+export function relinkCreatedWorkspaces(
+  projects: Map<string, ProjectConfig>,
+  removedId: string
+): string[] {
+  const rows = [...projects.values()].flatMap((project) => project.workspaces);
+  const nextCreatorId = buildCreatorTree(rows).creatorById.get(removedId);
+  const moved: string[] = [];
+  for (const row of rows) {
+    if (!row.id || row.id === removedId || creatorClaimOf(row) !== removedId) continue;
+    if (nextCreatorId != null) row.creatorWorkspaceId = nextCreatorId;
+    else if (row.parentWorkspaceId == null) delete row.creatorWorkspaceId;
+    moved.push(row.id);
+  }
+  return moved;
 }

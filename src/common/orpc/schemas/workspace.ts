@@ -172,7 +172,7 @@ export const MESSAGING_TAG_DESCRIPTION =
 
 /** Shared description for the creator link on persisted config and published metadata. */
 export const CREATOR_WORKSPACE_ID_DESCRIPTION =
-  "The workspace that created this one (a sub-agent's parent, or the owner of a task(kind: workspace) target). Written by the backend once, when the workspace is created; the public create API cannot set it. Legacy rows get it from their recorded creator at load. Absent means the user made the workspace. The sidebar nests a workspace under its creator; a creator that no longer exists reads as top level.";
+  "The workspace that created this one (a sub-agent's parent, or the owner of a task(kind: workspace) target). Written by the backend when the workspace is created, and moved to that creator's own creator when the creator is removed; the public create API cannot set it. Legacy rows get it from their recorded creator at load. Absent means the user made the workspace, or no creator above it still exists. Nesting, task depth, the archive cascade, cost rollup and messaging read the tree it forms; a creator that no longer exists reads as top level.";
 
 const MESSAGING_TAG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 

@@ -386,7 +386,13 @@ describe("archiving a creator cascades over the workspaces its tasks created", (
       const checkout = path.join(srcBaseDir, "repo", id);
       execFileSync("git", ["worktree", "add", "-q", "-b", id, checkout], { cwd: projectPath });
       checkoutsById.set(id, checkout);
-      return { id, name: id, path: checkout, runtimeConfig: { type: "worktree", srcBaseDir }, ...extra };
+      return {
+        id,
+        name: id,
+        path: checkout,
+        runtimeConfig: { type: "worktree", srcBaseDir },
+        ...extra,
+      };
     };
     await saveWorkspaces(
       fixture.config,

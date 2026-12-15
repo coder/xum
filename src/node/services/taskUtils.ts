@@ -9,6 +9,12 @@ import type { RuntimeConfig } from "@/common/types/runtime";
 import { execBuffered } from "@/node/utils/runtime/helpers";
 import { shellQuote } from "@/common/utils/shell";
 import { resolveModelFallbackChain } from "@/common/utils/ai/modelFallbacks";
+import {
+  buildCreatorTree,
+  creatorDepthOf,
+  listCreatorDescendants,
+  type CreatorTree,
+} from "@/common/utils/creatorTree";
 
 export function coerceNonEmptyString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -232,39 +238,53 @@ export function rowSupersedes(
   return expectedAttemptId != null && row?.taskAttemptId !== expectedAttemptId;
 }
 
+/** The creator tree of every row in config (src/common/utils/creatorTree.ts). */
+export function buildConfigCreatorTree(
+  config: ReturnType<Config["loadConfigOrDefault"]>
+): CreatorTree {
+  return buildCreatorTree([...config.projects.values()].flatMap((project) => project.workspaces));
+}
+
 /**
- * Walk the parentWorkspaceId chain to compute task nesting depth.
- * Detects cycles (max 32 hops).
+ * Task nesting depth (maxTaskNestingDepth): creator hops above the workspace, so a workspace that
+ * task(kind: "workspace") created sits one level below its creator like a sub-agent. A creator
+ * cycle in damaged config reads as top level instead of failing the workspace.
  */
 export function getTaskDepthFromConfig(
   config: ReturnType<Config["loadConfigOrDefault"]>,
   workspaceId: string
 ): number {
-  const parentById = new Map<string, string | undefined>();
-  for (const project of config.projects.values()) {
-    for (const workspace of project.workspaces) {
-      // First row wins for duplicate ids, as in findWorkspaceEntry (#4550).
-      if (!workspace.id || parentById.has(workspace.id)) continue;
-      parentById.set(workspace.id, workspace.parentWorkspaceId);
-    }
-  }
+  return creatorDepthOf(buildConfigCreatorTree(config), workspaceId);
+}
 
-  let depth = 0;
-  let current = workspaceId;
-  for (let i = 0; i < 32; i++) {
-    const parent = parentById.get(current);
-    if (!parent) break;
-    depth += 1;
-    current = parent;
-  }
+/**
+ * The workspaces an archive of `workspaceId` cascades over: every creator descendant, deepest
+ * first, so each one is archived before its creator. Siblings keep the tree's row order.
+ */
+export function listArchiveCascadeOrder(
+  config: ReturnType<Config["loadConfigOrDefault"]>,
+  workspaceId: string
+): string[] {
+  const tree = buildConfigCreatorTree(config);
+  const depthById = new Map<string, number>();
+  const descendants = listCreatorDescendants(tree, workspaceId).map((descendant) => {
+    const depth = (depthById.get(descendant.creatorId) ?? 0) + 1;
+    depthById.set(descendant.id, depth);
+    return { id: descendant.id, depth };
+  });
+  return descendants.sort((a, b) => b.depth - a.depth).map((descendant) => descendant.id);
+}
 
-  if (depth >= 32) {
-    throw new Error(
-      `getTaskDepthFromConfig: possible parentWorkspaceId cycle starting at ${workspaceId}`
-    );
-  }
-
-  return depth;
+/**
+ * The workspace whose ledger a removed workspace's usage and timing fold into: its creator in the
+ * tree, which exists by construction. Removing a creator moves the workspaces it created to its
+ * own creator (relinkCreatedWorkspaces), so this is the nearest creator still there.
+ */
+export function rollupCreatorOf(
+  config: ReturnType<Config["loadConfigOrDefault"]>,
+  workspaceId: string
+): string | undefined {
+  return buildConfigCreatorTree(config).creatorById.get(workspaceId);
 }
 
 /**
