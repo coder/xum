@@ -4108,6 +4108,183 @@ oracleProperty({
 });
 
 // ---------------------------------------------------------------------------------------------
+// "unsettled text fails closed": a cookie that only the decoded reading reads on, word by word.
+// ---------------------------------------------------------------------------------------------
+
+// A value that only the decoded reading takes, over a double-quoted curl cookie, and the shell word
+// behind the cookie that the decoded reading takes one more of each time redaction reads its output.
+const UNSETTLED_HEAD = 'password=_"x"\n-H "Cookie: x":x';
+const DECODED_READ_ON_WORD = ` "'":x`;
+const UNSETTLED_WORDS_MAX = 5;
+// The most words with which a note settles within REDACTION_ROUNDS_MAX extra rounds: n words take
+// n + 1 rounds in which the decoded readings take more (measured; the law's limits).
+const SETTLING_WORDS_MAX = 1;
+const PROSE = ORDINARY.flatMap((form, index) => (form.tag === "prose" ? [index] : []));
+const SETTLES = "settles within the bound";
+const UNSETTLED = "unsettled past the bound";
+
+interface UnsettledHistory {
+  leads: number[];
+  words: number;
+  escaping: number;
+}
+interface UnsettledPlan {
+  leads: string[];
+  words: number;
+  escaping: Escaping;
+  note: string;
+}
+
+const unsettledHistory: fc.Arbitrary<UnsettledHistory> = fc.record({
+  leads: fc.array(fc.constantFrom(...PROSE), { maxLength: 2 }),
+  words: fc.nat({ max: UNSETTLED_WORDS_MAX }),
+  escaping: escapingArb,
+});
+
+function resolveUnsettled(history: UnsettledHistory): UnsettledPlan {
+  const leads = history.leads.map((form) => ORDINARY[form].text);
+  const escaping = ESCAPINGS[history.escaping];
+  const chain = UNSETTLED_HEAD + DECODED_READ_ON_WORD.repeat(history.words);
+  return {
+    leads,
+    words: history.words,
+    escaping,
+    note: ESCAPE[escaping]([...leads, chain].join("\n")),
+  };
+}
+
+// The calibrations' wrong answers: what redaction leaves where the bound returns its last round's
+// text, and the settled chain that a second redaction makes of it, which is also a stable text
+// without the note's prose line.
+const STOPPED_AT_THE_BOUND =
+  '"password=[redacted]\\"[redacted]\\"\\n-H \\"Cookie: [redacted]\\"[redacted]\\"[redacted]"';
+const SETTLED_CHAIN = '"password=[redacted]\\"[redacted]\\"\\n-H \\"Cookie: [redacted]"';
+const NOTE = "redactSecretLike(note)";
+const ITS_OUTPUT = "redactSecretLike(its output)";
+
+oracleProperty({
+  id: "memory-redaction-unsettled-text-fails-closed",
+  owns: ["src/node/services/memorySecretRedaction.ts#redactSecretLike"],
+  law: {
+    statement:
+      'For every note of ordinary prose lines above a credential that only the decoded reading shows (`password=_"x"`) and a double-quoted curl cookie with shell words behind it (` "\'":x`), JSON-escaped once or twice (JSON.stringify of it, alone or as the value of a key in a JSON object), redactSecretLike returns either a text that redactSecretLike leaves as it is, with each prose line as the escaping wrote it, or `[redacted]` alone; it returns `[redacted]` alone only when redaction reaches no such text within REDACTION_ROUNDS_MAX extra rounds.',
+    authority:
+      "memorySecretRedaction.ts redactSecretLike's JSDoc (\"past `REDACTION_ROUNDS_MAX` such rounds the text fails closed, and all of it is redacted\") and REDACTION_ROUNDS_MAX's (\"as many as the oracle's texts need\"). The root's acceptance of the restored bound on PR 1, 2026-12-15: without it a crafted note is quadratic (28 s of CPU on 12,928 characters). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15: this law, with its limits.",
+    limits:
+      "How many extra rounds a note needs is measured on the histories, not derived: with n words behind the cookie, the decoded readings take more in n + 1 rounds (n up to 5, in each escaping), so a note reaches a text that redaction leaves as it is within REDACTION_ROUNDS_MAX extra rounds when n is at most 1, and the model expects that text there. From n = 2 on, both answers keep the law. Only such notes: which other texts fail closed is not promised; none of 360,000 texts of the other laws and none of 155,997 escaped repository chunks does. A text that fails closed is no longer JSON, even where it was.",
+  },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: unsettledHistory,
+    runs: 100,
+    fixedSeeds: [1],
+    states: [...ESCAPINGS, SETTLES, UNSETTLED],
+    constructed: ESCAPINGS.flatMap((escaping, index) => [
+      {
+        name: `two words, ${escaping}`,
+        enters: [escaping, UNSETTLED],
+        build: (): UnsettledHistory => ({ leads: [], words: 2, escaping: index }),
+      },
+      {
+        name: `one word below a prose line, ${escaping}`,
+        enters: [escaping, SETTLES],
+        build: (): UnsettledHistory => ({ leads: [PROSE[0]], words: 1, escaping: index }),
+      },
+    ]),
+  },
+  resolve: resolveUnsettled,
+  reached: (plan) => [plan.escaping, plan.words <= SETTLING_WORDS_MAX ? SETTLES : UNSETTLED],
+  // The model: whether the note settles within the bound (the limits' measured rounds), and its
+  // prose lines as the escaping wrote them.
+  model: (plan) => ({
+    settles: plan.words <= SETTLING_WORDS_MAX,
+    prose: plan.leads.map((line) => escapedInside(line, ESCAPED_TEXT[plan.escaping].layers)),
+    escaping: plan.escaping,
+  }),
+  driver: (plan, observe) => {
+    const redaction = attempt(() => redactSecretLike(plan.note));
+    observe(NOTE, redaction);
+    if ("returned" in redaction && typeof redaction.returned === "string") {
+      const output = redaction.returned;
+      observe(
+        ITS_OUTPUT,
+        attempt(() => redactSecretLike(output))
+      );
+    }
+  },
+  check: (_plan, observations, expected) => {
+    const law = "unsettled text fails closed";
+    const redaction = returnedOrThrew<unknown>(observations, NOTE, law);
+    if ("verdict" in redaction) return redaction.verdict;
+    const output = redaction.value;
+    if (typeof output !== "string")
+      return violation(NOTE, `the note ${expected.escaping} came back as no text`, law);
+    if (output === REDACTED_MARK)
+      return expected.settles
+        ? violation(
+            NOTE,
+            `the note ${expected.escaping} settles within the bound and came back as ${REDACTED_MARK} alone`,
+            law
+          )
+        : pass;
+    const again = returnedOrThrew<string>(observations, ITS_OUTPUT, law);
+    if ("verdict" in again) return again.verdict;
+    if (again.value !== output)
+      return violation(
+        ITS_OUTPUT,
+        `a second redaction of the note ${expected.escaping} changes ${JSON.stringify(output)} to ${JSON.stringify(again.value)}`,
+        law
+      );
+    const lost = expected.prose.find((line) => !output.includes(line));
+    return lost === undefined
+      ? pass
+      : violation(
+          NOTE,
+          `the prose line ${JSON.stringify(lost)} did not come back as the escaping wrote it`,
+          law
+        );
+  },
+  calibrations: [
+    {
+      name: "the text the bound stopped at comes back, and a second redaction changes it",
+      law: "unsettled text fails closed",
+      history: { constructed: "two words, escaped once" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === NOTE
+            ? { ...observation, value: { returned: STOPPED_AT_THE_BOUND } }
+            : observation.checkpoint === ITS_OUTPUT
+              ? { ...observation, value: { returned: SETTLED_CHAIN } }
+              : observation
+        ),
+    },
+    {
+      name: "a note that settles within the bound comes back as `[redacted]`",
+      law: "unsettled text fails closed",
+      history: { constructed: "one word below a prose line, escaped once" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === NOTE || observation.checkpoint === ITS_OUTPUT
+            ? { ...observation, value: { returned: REDACTED_MARK } }
+            : observation
+        ),
+    },
+    {
+      name: "a prose line is lost",
+      law: "unsettled text fails closed",
+      history: { constructed: "one word below a prose line, escaped once" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === NOTE || observation.checkpoint === ITS_OUTPUT
+            ? { ...observation, value: { returned: SETTLED_CHAIN } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
 // "no throw": every string.
 // ---------------------------------------------------------------------------------------------
 
@@ -4118,7 +4295,6 @@ interface AnyTextHistory {
   cut: boolean;
 }
 const DECODED_READ_ON = "cookie value that the decoded reading reads on";
-const DECODED_READ_ON_WORD = ` "'":x`;
 // Any string: whole pieces, any code point, and the halves of surrogate pairs on their own.
 const anyText = fc.string({
   unit: fc.oneof(
@@ -4164,9 +4340,7 @@ oracleProperty({
         enters: [DECODED_READ_ON],
         build: (generated: AnyTextHistory): AnyTextHistory => ({
           ...generated,
-          updated: JSON.stringify(
-            `password=_"x"\n-H "Cookie: x":x${DECODED_READ_ON_WORD.repeat(2)}`
-          ),
+          updated: JSON.stringify(`${UNSETTLED_HEAD}${DECODED_READ_ON_WORD.repeat(2)}`),
         }),
       },
       {
