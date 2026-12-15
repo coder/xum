@@ -418,6 +418,7 @@ import {
 import { readAgentWorkflowRunReferences } from "@/node/services/agentWorkflowRunReferences";
 import type { AgentWorkflowRunStrictPin } from "@/node/services/agentWorkflowRunReferences";
 import { jsonSchemaChecker } from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
+import { subsetRejectsSchema } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import {
   buildTaskCompletionRecoveryMessage,
   checkReportStructuredOutput,
@@ -437,9 +438,10 @@ export class AgentReportWaitTimeoutError extends Error {
  * workflow step's schema is model-written, so the schema-check worker checks it.
  */
 async function acceptsSchemaShapedWorkflowReport(outputSchema: unknown): Promise<boolean> {
-  if (outputSchema === undefined) return false;
-  return (await jsonSchemaChecker().checkSchema(outputSchema, { requireObjectSchema: true }))
-    .success;
+  // A schema no worker could check counts, so the report's own check refuses it with the cause.
+  return (
+    outputSchema !== undefined && !(await subsetRejectsSchema(jsonSchemaChecker(), outputSchema))
+  );
 }
 
 function taskTitleOf(workspace: WorkspaceConfigEntry): string {
@@ -24787,13 +24789,7 @@ export class TaskService implements AgentTaskIntegration {
       return false;
     }
     // A workflow step's schema is model-written: checked in the schema-check worker.
-    if (
-      (
-        await jsonSchemaChecker().checkSchema(workflowTask.outputSchema, {
-          requireObjectSchema: true,
-        })
-      ).success
-    ) {
+    if (!(await subsetRejectsSchema(jsonSchemaChecker(), workflowTask.outputSchema))) {
       return false;
     }
     const parentWorkspaceId = childEntry?.workspace.parentWorkspaceId;

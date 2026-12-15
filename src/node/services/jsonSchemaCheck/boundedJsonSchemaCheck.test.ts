@@ -19,6 +19,7 @@ import {
   startJsonSchemaCheckWorker,
 } from "./boundedJsonSchemaCheck";
 import * as shapes from "./jsonSchemaCheck.fixtures";
+import { subsetRejectsSchema } from "./jsonSchemaCheckTasks";
 
 // A short limit keeps the tests fast; every costly shape below runs far longer than it.
 const LIMIT_MS = 300;
@@ -55,6 +56,8 @@ async function whileLoopRuns<T>(run: () => Promise<T>) {
   }
 }
 
+const REF_SCHEMA = { type: "object", properties: { a: { $ref: "#/x" } } };
+
 const ANSWER_SCHEMA = {
   type: "object",
   properties: { answer: { type: "string" }, note: { type: "string" } },
@@ -67,7 +70,7 @@ describe("BoundedJsonSchemaChecker", () => {
   test.each([
     { kind: "an accepted schema", schema: ANSWER_SCHEMA },
     { kind: "a scalar root", schema: { type: "string" } },
-    { kind: "a $ref", schema: { type: "object", properties: { a: { $ref: "#/x" } } } },
+    { kind: "a $ref", schema: REF_SCHEMA },
   ])("checks $kind as the in-thread schema check does", async (row) => {
     const verdict = await checker().checkSchema(row.schema, { requireObjectSchema: true });
     expect(verdict).toEqual(
@@ -280,8 +283,12 @@ describe("BoundedJsonSchemaChecker", () => {
         assert(reasons.length > 0);
         // The model reads the cause the log names, not a time limit or a smaller-schema hint.
         expect(result).toEqual([
-          { success: false, errors: [checkUnavailableError("schema", reasons[0])] },
-          { success: false, errors: [checkUnavailableError("value", reasons[0])] },
+          {
+            success: false,
+            unchecked: true,
+            errors: [checkUnavailableError("schema", reasons[0])],
+          },
+          { success: false, unchecked: true, errors: [checkUnavailableError("value", reasons[0])] },
         ]);
         expect(checkUnavailableError("value", reasons[0]).message).toContain(
           "the schema-check worker could not start"
@@ -291,6 +298,42 @@ describe("BoundedJsonSchemaChecker", () => {
         logged.mockRestore();
       }
     });
+
+    // A check that never ran is no verdict on the schema: a legacy run skips its report check
+    // only for a schema the subset rejects, and a worker that could not start rejected nothing.
+    test.each([
+      { schema: "an accepted schema", make: () => ANSWER_SCHEMA, starts: true, rejects: false },
+      { schema: "a $ref", make: () => REF_SCHEMA, starts: true, rejects: true },
+      {
+        schema: "a schema whose check runs out",
+        make: () => shapes.tupleShape(16_000).schema,
+        starts: true,
+        rejects: true,
+      },
+      {
+        schema: "a schema no worker checked",
+        make: () => REF_SCHEMA,
+        starts: false,
+        rejects: false,
+      },
+    ])(
+      "subsetRejectsSchema says $schema is rejected: $rejects",
+      async (row) => {
+        const logged = spyOn(log, "error").mockImplementation(() => undefined);
+        try {
+          const bounded = checker({
+            startWorker: () => {
+              if (!row.starts) throw new Error("no thread is free");
+              return startJsonSchemaCheckWorker();
+            },
+          });
+          expect(await subsetRejectsSchema(bounded, row.make())).toBe(row.rejects);
+        } finally {
+          logged.mockRestore();
+        }
+      },
+      30_000
+    );
 
     test("a check after a failed start starts the worker again", async () => {
       const logged = spyOn(log, "error").mockImplementation(() => undefined);

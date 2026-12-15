@@ -23,10 +23,7 @@ import {
   JSON_SCHEMA_CHECK_WORKER_HEAP_MB,
   JSON_SCHEMA_CHECK_WORKER_START_TIMEOUT_MS,
 } from "@/common/constants/jsonSchema";
-import type {
-  JsonSchemaSubsetValidationResult,
-  JsonSchemaValidationError,
-} from "@/common/utils/jsonSchemaSubset";
+import type { JsonSchemaValidationError } from "@/common/utils/jsonSchemaSubset";
 import { getErrorMessage } from "@/common/utils/errors";
 import { log } from "@/node/services/log";
 import { resolveWorkerScriptPath } from "@/node/utils/workerScriptPath";
@@ -35,6 +32,7 @@ import {
   type JsonSchemaCheckOutcome,
   type JsonSchemaCheckRequest,
   type JsonSchemaCheckTask,
+  type JsonSchemaCheckVerdict,
   type JsonSchemaCheckWorkerMessage,
   type JsonSchemaChecker,
   type JsonSchemaReportCheck,
@@ -166,7 +164,7 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
   async checkSchema(
     schema: unknown,
     options: { requireObjectSchema: boolean }
-  ): Promise<JsonSchemaSubsetValidationResult> {
+  ): Promise<JsonSchemaCheckVerdict> {
     const task: JsonSchemaCheckTask = {
       kind: "schema",
       schema,
@@ -175,7 +173,7 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
     return (await this.check(task)).validation;
   }
 
-  async checkValue(schema: unknown, value: unknown): Promise<JsonSchemaSubsetValidationResult> {
+  async checkValue(schema: unknown, value: unknown): Promise<JsonSchemaCheckVerdict> {
     return (await this.check({ kind: "value", schema, value })).validation;
   }
 
@@ -194,7 +192,7 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
       clearTimeout(running.timer);
       running.check.settle(refused(checkStoppedError(running.check.task.kind)));
     }
-    this.failQueued(checkStoppedError);
+    this.failQueued((kind) => refused(checkStoppedError(kind)));
     const life = this.life;
     this.life = null;
     if (life == null) return;
@@ -313,7 +311,10 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
     this.failStart(`it did not say it was ready within ${this.startTimeoutMs} ms`);
   }
 
-  /** `reason` says why a worker that never said it was ready went. */
+  /**
+   * `reason` says why a worker that never said it was ready went. A worker that has ended is not
+   * terminated again: under Bun 1.3.5 that crashed the process after a failed load.
+   */
   private onWorkerGone(life: WorkerLife, reason: string): void {
     if (this.life !== life) return;
     this.life = null;
@@ -351,12 +352,18 @@ export class BoundedJsonSchemaChecker implements JsonSchemaChecker {
     log.error("[JsonSchemaCheck] The schema-check worker could not start, so schema checks fail", {
       reason,
     });
-    this.failQueued((kind) => checkUnavailableError(kind, reason));
+    this.failQueued((kind) => ({
+      validation: {
+        success: false,
+        unchecked: true,
+        errors: [checkUnavailableError(kind, reason)],
+      },
+    }));
   }
 
-  private failQueued(error: (kind: JsonSchemaCheckKind) => JsonSchemaValidationError): void {
+  private failQueued(outcome: (kind: JsonSchemaCheckKind) => JsonSchemaCheckOutcome): void {
     for (const queued of this.queue.splice(0)) {
-      queued.settle(refused(error(queued.task.kind)));
+      queued.settle(outcome(queued.task.kind));
     }
   }
 }

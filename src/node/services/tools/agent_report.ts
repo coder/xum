@@ -12,6 +12,8 @@ import { jsonSchemaChecker } from "@/node/services/jsonSchemaCheck/boundedJsonSc
 import {
   inThreadJsonSchemaChecker,
   runJsonSchemaCheckTask,
+  uncheckedReason,
+  type JsonSchemaCheckVerdict,
   type JsonSchemaChecker,
 } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 
@@ -33,6 +35,14 @@ function outputSchemaOf(config: ToolConfiguration): Record<string, unknown> {
   return outputSchema as Record<string, unknown>;
 }
 
+/** What the model reads of a refused report: its first errors, or why no check ran. */
+function reportRefusal(verdict: Extract<JsonSchemaCheckVerdict, { success: false }>): string {
+  return (
+    uncheckedReason(verdict) ??
+    `${FAILED_VALIDATION} ${formatJsonSchemaValidationErrors(verdict.errors, { maxErrors: SHOWN_ERRORS })}`
+  );
+}
+
 /**
  * Submits the task's structured output. The reader takes it from the call in history when the
  * task's final report is taken (TaskService for a workflow step, `xum run` for its run), so the
@@ -51,21 +61,18 @@ function agentReportTool(outputSchema: Record<string, unknown>, checker: JsonSch
         // The model reads this message: it names the first errors, such as a check's time limit.
         return validation.success
           ? { success: true, value: normalized }
-          : {
-              success: false,
-              error: new Error(
-                `${FAILED_VALIDATION} ${formatJsonSchemaValidationErrors(validation.errors, {
-                  maxErrors: SHOWN_ERRORS,
-                })}`
-              ),
-            };
+          : { success: false, error: new Error(reportRefusal(validation)) };
       },
     }),
     execute: async (args: unknown): Promise<AgentReportResult> => {
       const { validation } = await checker.checkReport(outputSchema, args);
       return validation.success
         ? { success: true, message: "Structured output recorded." }
-        : { success: false, message: FAILED_VALIDATION, errors: validation.errors };
+        : {
+            success: false,
+            message: uncheckedReason(validation) ?? FAILED_VALIDATION,
+            errors: validation.errors,
+          };
     },
   });
 }
@@ -92,7 +99,8 @@ export async function createCheckedAgentReportTool(config: ToolConfiguration): P
   const verdict = await checker.checkSchema(outputSchema, { requireObjectSchema: true });
   if (!verdict.success) {
     throw new Error(
-      `${INVALID_SCHEMA} ${formatJsonSchemaValidationErrors(verdict.errors, { maxErrors: SHOWN_ERRORS })}`
+      uncheckedReason(verdict) ??
+        `${INVALID_SCHEMA} ${formatJsonSchemaValidationErrors(verdict.errors, { maxErrors: SHOWN_ERRORS })}`
     );
   }
   return agentReportTool(outputSchema, checker);

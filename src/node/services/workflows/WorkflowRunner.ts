@@ -15,7 +15,11 @@ import assert from "@/common/utils/assert";
 import { getErrorMessage } from "@/common/utils/errors";
 import { formatJsonSchemaValidationErrors } from "@/common/utils/jsonSchemaSubset";
 import { jsonSchemaChecker } from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
-import type { JsonSchemaChecker } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
+import {
+  uncheckedReason,
+  type JsonSchemaCheckVerdict,
+  type JsonSchemaChecker,
+} from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import {
   WORKFLOW_AGENT_RESERVATION_TIMEOUT_MS,
   WORKFLOW_ATTEMPT_SETTLEMENT_TIMEOUT_MS,
@@ -46,6 +50,28 @@ class WorkflowAgentOutputValidationError extends Error {
     super(message);
     this.name = "WorkflowAgentOutputValidationError";
   }
+}
+
+/** A step whose schema no worker could check does not start: nothing checks in its place. */
+function throwIfSchemaUnchecked(stepId: string, verdict: JsonSchemaCheckVerdict): void {
+  const reason = uncheckedReason(verdict);
+  if (reason != null) throw new Error(`Workflow agent step ${stepId} did not start: ${reason}`);
+}
+
+/**
+ * The error of a step result its check refused. Output that fails its schema is retried; a
+ * result no worker could check is the host's fault, and another attempt would fail the same way.
+ */
+function resultCheckError(
+  stepId: string,
+  verdict: Extract<JsonSchemaCheckVerdict, { success: false }>
+): Error {
+  const reason = uncheckedReason(verdict);
+  return reason != null
+    ? new Error(`agent ${stepId} structured output was not checked: ${reason}`)
+    : new WorkflowAgentOutputValidationError(
+        `agent ${stepId} structured output failed schema validation: ${formatJsonSchemaValidationErrors(verdict.errors)}`
+      );
 }
 
 const WORKFLOW_RUN_ALREADY_ACTIVE_PREFIX = "Workflow run is already active: ";
@@ -3894,6 +3920,7 @@ export class WorkflowRunner {
     const verdict = await this.jsonSchemaChecker.checkSchema(spec.outputSchema, {
       requireObjectSchema: true,
     });
+    throwIfSchemaUnchecked(spec.id, verdict);
     if (!verdict.success) {
       throw new Error(
         `Workflow agent step ${spec.id} has invalid outputSchema: ${formatJsonSchemaValidationErrors(
@@ -3935,6 +3962,8 @@ export class WorkflowRunner {
     const verdict = await this.jsonSchemaChecker.checkSchema(spec.outputSchema, {
       requireObjectSchema: true,
     });
+    // Only a schema the subset rejects is dropped; one no worker could check is not.
+    throwIfSchemaUnchecked(spec.id, verdict);
     return verdict.success ? spec : omitWorkflowAgentOutputSchema(spec);
   }
 
@@ -3975,9 +4004,9 @@ export class WorkflowRunner {
         result.structuredOutput
       );
       if (!validation.success) {
-        const message = `agent ${step.spec.id} structured output failed schema validation: ${formatJsonSchemaValidationErrors(validation.errors)}`;
-        await this.recordFailedAgentAttempt(runId, sequence, step, message, settlement);
-        throw new WorkflowAgentOutputValidationError(message);
+        const error = resultCheckError(step.spec.id, validation);
+        await this.recordFailedAgentAttempt(runId, sequence, step, error.message, settlement);
+        throw error;
       }
     }
     step.leaseGuard.throwIfLost();

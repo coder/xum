@@ -102,6 +102,7 @@ import { WorkspaceMcpOverridesService } from "./workspaceMcpOverridesService";
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import { getErrorMessage } from "@/common/utils/errors";
 import { jsonSchemaChecker } from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
+import { subsetRejectsSchema } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import { MockAiStreamPlayer } from "./mock/mockAiStreamPlayer";
@@ -511,13 +512,7 @@ export class AIService extends EventEmitter {
       return false;
     }
     // A workflow step's schema is model-written: checked in the schema-check worker.
-    if (
-      (
-        await jsonSchemaChecker().checkSchema(workflowTask.outputSchema, {
-          requireObjectSchema: true,
-        })
-      ).success
-    ) {
+    if (!(await subsetRejectsSchema(jsonSchemaChecker(), workflowTask.outputSchema))) {
       return false;
     }
     if (metadata.parentWorkspaceId == null) {

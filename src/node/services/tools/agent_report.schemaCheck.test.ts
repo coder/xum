@@ -1,10 +1,14 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import type { Worker } from "node:worker_threads";
 import { safeValidateTypes } from "@ai-sdk/provider-utils";
 import type { Tool } from "ai";
 
+import { log } from "@/node/services/log";
 import {
   BoundedJsonSchemaChecker,
   checkTimedOutError,
+  checkUnavailableError,
+  startJsonSchemaCheckWorker,
 } from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
 import * as shapes from "@/node/services/jsonSchemaCheck/jsonSchemaCheck.fixtures";
 import { createCheckedAgentReportTool } from "./agent_report";
@@ -18,8 +22,8 @@ const MARGIN_MS = 2_000;
 const LOOP_GAP_MS = 250;
 
 const checkers: BoundedJsonSchemaChecker[] = [];
-function checker() {
-  const created = new BoundedJsonSchemaChecker({ timeoutMs: LIMIT_MS });
+function checker(options: ConstructorParameters<typeof BoundedJsonSchemaChecker>[0] = {}) {
+  const created = new BoundedJsonSchemaChecker({ timeoutMs: LIMIT_MS, ...options });
   checkers.push(created);
   return created;
 }
@@ -44,11 +48,15 @@ async function whileLoopRuns<T>(run: () => Promise<T>) {
   }
 }
 
-async function reportTool(dir: string, outputSchema: unknown): Promise<Tool> {
+async function reportTool(
+  dir: string,
+  outputSchema: unknown,
+  jsonSchemaChecker = checker()
+): Promise<Tool> {
   return createCheckedAgentReportTool({
     ...createTestToolConfig(dir, { workspaceId: "task-workspace" }),
     workflowAgentOutputSchema: outputSchema,
-    jsonSchemaChecker: checker(),
+    jsonSchemaChecker,
   });
 }
 
@@ -116,4 +124,76 @@ describe("agent_report checked in the schema-check worker", () => {
     expect(elapsedMs).toBeLessThan(LIMIT_MS + MARGIN_MS);
     expect(gapMs).toBeLessThan(LOOP_GAP_MS);
   }, 30_000);
+});
+
+// A check that could not run says so, and not that the schema or the report is invalid: the
+// model cannot fix it by changing either.
+describe("agent_report when the schema-check worker cannot start", () => {
+  const SCHEMA = {
+    type: "object",
+    properties: { answer: { type: "string" } },
+    required: ["answer"],
+  };
+  const START_FAILURE = "no thread is free";
+
+  test("refuses to build, naming the worker", async () => {
+    using tmp = new TestTempDir("agent-report-no-worker-schema");
+    const logged = spyOn(log, "error").mockImplementation(() => undefined);
+    try {
+      const unstartable = checker({
+        startWorker: () => {
+          throw new Error(START_FAILURE);
+        },
+      });
+      const built = await reportTool(tmp.path, SCHEMA, unstartable).then(
+        () => "built",
+        (error: unknown) => String(error)
+      );
+      expect(built).toContain(checkUnavailableError("schema", START_FAILURE).message);
+      expect(built).not.toContain("Invalid workflow agent output schema");
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  test("refuses a report, naming the worker", async () => {
+    using tmp = new TestTempDir("agent-report-no-worker-report");
+    const logged = spyOn(log, "error").mockImplementation(() => undefined);
+    try {
+      // The tool's schema is checked by a worker that then exits; no later one starts.
+      let first: Worker | undefined;
+      const tool = await reportTool(
+        tmp.path,
+        SCHEMA,
+        checker({
+          startWorker: () => {
+            if (first != null) throw new Error(START_FAILURE);
+            first = startJsonSchemaCheckWorker();
+            return first;
+          },
+        })
+      );
+      if (first == null) throw new Error("test precondition failed");
+      const worker = first;
+      const exited = new Promise((resolve) => worker.once("exit", resolve));
+      await worker.terminate();
+      await exited;
+      const unavailable = checkUnavailableError("report", START_FAILURE);
+
+      const validated = await safeValidateTypes({
+        value: { answer: "yes" },
+        schema: tool.inputSchema as never,
+      });
+      const shown = validated.success ? "" : validated.error.message;
+      expect(shown).toContain(unavailable.message);
+      expect(shown).not.toContain("failed schema validation");
+      expect(await tool.execute!({ answer: "yes" }, callOptions)).toEqual({
+        success: false,
+        message: unavailable.message,
+        errors: [unavailable],
+      });
+    } finally {
+      logged.mockRestore();
+    }
+  });
 });

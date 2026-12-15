@@ -12,7 +12,11 @@ import {
 } from "@/common/utils/jsonSchemaSubset";
 import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
 import { TASK_RECOVERY_DIAGNOSTIC_MAX_CHARS } from "@/constants/agentMessaging";
-import type { JsonSchemaChecker } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
+import {
+  uncheckedReason,
+  type JsonSchemaCheckVerdict,
+  type JsonSchemaChecker,
+} from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 
 /** The fields of a workspace row (config entry or metadata) that decide the schema it owes. */
 interface TaskOutputSchemaSource {
@@ -90,6 +94,14 @@ function diagnosticOf(
   const stepLabel = stepId ? ` for workflow step ${stepId}` : "";
   const errorSummary = formatJsonSchemaValidationErrors(errors, { maxErrors: 5 });
   return `agent_report structuredOutput failed schema validation${stepLabel}: ${errorSummary}`;
+}
+
+/** Why a report check refused: the schema's errors, or why no check ran. */
+function refusalOf(verdict: JsonSchemaCheckVerdict, stepId: string | undefined): string | null {
+  if (verdict.success) return null;
+  const reason = uncheckedReason(verdict);
+  if (reason == null) return diagnosticOf(verdict.errors, stepId);
+  return `agent_report structuredOutput${stepId ? ` for workflow step ${stepId}` : ""} was not checked: ${reason}`;
 }
 
 function schemaErrors(schema: unknown, value: unknown): readonly JsonSchemaValidationError[] {
@@ -205,9 +217,6 @@ export async function checkReportStructuredOutput<T extends { structuredOutput?:
   );
   return {
     reportArgs: { ...rawReportArgs, structuredOutput: normalized },
-    validationMessage:
-      allowLegacyInvalidOutputSchema || validation.success
-        ? null
-        : diagnosticOf(validation.errors, stepId),
+    validationMessage: allowLegacyInvalidOutputSchema ? null : refusalOf(validation, stepId),
   };
 }

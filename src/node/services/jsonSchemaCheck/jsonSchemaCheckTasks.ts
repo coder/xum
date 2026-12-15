@@ -7,6 +7,7 @@ import {
   validateJsonSchemaSubset,
   validateJsonSchemaSubsetSchema,
   type JsonSchemaSubsetValidationResult,
+  type JsonSchemaValidationError,
 } from "@/common/utils/jsonSchemaSubset";
 import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
 import { getErrorMessage } from "@/common/utils/errors";
@@ -22,16 +23,25 @@ export type JsonSchemaCheckTask =
   | { kind: "value"; schema: unknown; value: unknown }
   | { kind: "report"; schema: unknown; value: unknown };
 
+/**
+ * A check's verdict. `unchecked` marks a check that never ran (the worker could not start): it
+ * fails closed like any refusal, and its one error says why, so no caller reads it as a verdict
+ * on the schema or the value.
+ */
+export type JsonSchemaCheckVerdict =
+  | JsonSchemaSubsetValidationResult
+  | { success: false; unchecked: true; errors: [JsonSchemaValidationError] };
+
 /** A check's verdict; a report check also returns the normalized value it checked. */
 export interface JsonSchemaCheckOutcome {
-  validation: JsonSchemaSubsetValidationResult;
+  validation: JsonSchemaCheckVerdict;
   normalized?: unknown;
 }
 
 /** A report check's verdict and the value it checked: normalized, or as given when it stopped. */
 export interface JsonSchemaReportCheck {
   normalized: unknown;
-  validation: JsonSchemaSubsetValidationResult;
+  validation: JsonSchemaCheckVerdict;
 }
 
 /** The three checks, as the host calls them: BoundedJsonSchemaChecker, or the in-thread one. */
@@ -39,9 +49,26 @@ export interface JsonSchemaChecker {
   checkSchema(
     schema: unknown,
     options: { requireObjectSchema: boolean }
-  ): Promise<JsonSchemaSubsetValidationResult>;
-  checkValue(schema: unknown, value: unknown): Promise<JsonSchemaSubsetValidationResult>;
+  ): Promise<JsonSchemaCheckVerdict>;
+  checkValue(schema: unknown, value: unknown): Promise<JsonSchemaCheckVerdict>;
   checkReport(schema: unknown, value: unknown): Promise<JsonSchemaReportCheck>;
+}
+
+/** Why a check never ran, or null when it gave a verdict. */
+export function uncheckedReason(verdict: JsonSchemaCheckVerdict): string | null {
+  return "unchecked" in verdict ? verdict.errors[0].message : null;
+}
+
+/**
+ * Whether the subset rejects `schema` as a workflow step's: a check past its limit rejects it,
+ * and one that never ran rejects nothing, so a legacy run never skips a check for want of one.
+ */
+export async function subsetRejectsSchema(
+  checker: JsonSchemaChecker,
+  schema: unknown
+): Promise<boolean> {
+  const verdict = await checker.checkSchema(schema, { requireObjectSchema: true });
+  return !verdict.success && uncheckedReason(verdict) == null;
 }
 
 export interface JsonSchemaCheckRequest {
