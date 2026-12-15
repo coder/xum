@@ -3557,9 +3557,10 @@ const ESCAPED_TEXT: Record<Escaping, { layers: number; start: number }> = {
 
 /**
  * The credentials' ends in the escaped note (`rawEnds` are their ends in the note), and the
- * prefixes the law reads: each ends at a credential's end or in the escaped line break behind it,
- * so it cuts the escape that follows the credential (a cap cuts a tool result anywhere), and inside
- * the note's string.
+ * prefixes the law reads, inside the note's string: each ends at a credential's end, after the
+ * escape that ends it, or one character past it, inside the escape that follows (a cap cuts a tool
+ * result anywhere). Two cuts a credential keep the law's tests light: the spin cut of the gap check
+ * scales with the heaviest test.
  */
 function prefixCuts(
   text: string,
@@ -3570,12 +3571,7 @@ function prefixCuts(
   const at = (rawEnd: number) => start + escapedInside(text.slice(0, rawEnd), layers).length;
   const ends = rawEnds.map(at);
   const close = at(text.length);
-  const lineBreak = escapedInside("\n", layers).length;
-  const cuts = new Set(
-    ends.flatMap((end) =>
-      Array.from({ length: lineBreak + 1 }, (_, step) => end + step).filter((cut) => cut <= close)
-    )
-  );
+  const cuts = new Set(ends.flatMap((end) => [end, end + 1].filter((cut) => cut <= close)));
   return { ends, cuts: [...cuts].sort((a, b) => a - b) };
 }
 
@@ -4027,8 +4023,11 @@ oracleProperty({
   work: { ratio: 1 },
   histories: {
     arbitrary: escapedEditHistory,
-    runs: 100,
-    fixedSeeds: [1],
+    // Each history reads both files raw and escaped with both guards, so a test of 100 histories
+    // made the most work of the file, which the gap check's spin cut scales with: tests of 50, as
+    // many histories in all (three fixed seeds and the random one).
+    runs: 50,
+    fixedSeeds: [1, 2, 3],
     states: [...ESCAPINGS, CREDENTIAL_ADDED],
     // Only the decoded reading takes the value under its key out of the escaped file.
     constructed: ESCAPINGS.map((escaping, index) => ({
