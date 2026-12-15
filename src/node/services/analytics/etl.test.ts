@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import {
   appendEvents,
@@ -13,7 +13,9 @@ import {
   CURRENT_ETL_SEMANTICS_VERSION,
   deleteCorruptAnalyticsRows,
   getCurrentPricingFingerprint,
+  historyPairsByPath,
   ingestWorkspace,
+  type HistoryPairs,
   parseWorkspaceFromDisk,
   readPersistedWorkspaceHeadSignature,
   readStoredEtlSemanticsVersion,
@@ -32,6 +34,18 @@ import {
 import { createDisplayUsage, PRICING_LOGIC_VERSION } from "@/common/utils/tokens/displayUsage";
 import modelsData from "@/common/utils/tokens/models.json";
 import { modelsExtra } from "@/common/utils/tokens/models-extra";
+import { createMuxMessage } from "@/common/types/message";
+import { Config } from "@/node/config";
+import {
+  backend,
+  boundary,
+  crashingTruncateRecovery,
+  gate,
+  type Hooks,
+} from "@/node/services/historyService.foreignBackend.testHarness";
+import { HistoryService } from "@/node/services/historyService";
+import { historyWriteLockPath } from "@/node/services/workspaceRemoval";
+import * as fileLock from "@/node/utils/concurrency/fileLock";
 
 const SUBAGENT_TRANSCRIPTS_DIR_NAME = "subagent-transcripts";
 
@@ -312,7 +326,7 @@ describe("rebuildAll", () => {
   test("deletes events and watermarks inside a single transaction", async () => {
     const { conn, runMock } = createMockConn(() => Promise.resolve(undefined));
 
-    const result = await rebuildAll(conn, createMissingSessionsDir());
+    const result = await rebuildAll(conn, createMissingSessionsDir(), {}, historyPairsByPath);
 
     expect(result).toEqual({ workspacesIngested: 0, failedWorkspaceIds: new Set() });
     expect(getSqlStatements(runMock)).toEqual([
@@ -334,7 +348,7 @@ describe("rebuildAll", () => {
       return Promise.resolve(undefined);
     });
 
-    await rebuildAll(conn, createMissingSessionsDir()).then(
+    await rebuildAll(conn, createMissingSessionsDir(), {}, historyPairsByPath).then(
       () => {
         throw new Error("Expected rebuildAll to reject when deleting ingest_watermarks fails");
       },
@@ -362,7 +376,7 @@ describe("rebuildAll", () => {
     const badWorkspaceDir = path.join(sessionsDir, "ws-bad");
     await fs.mkdir(path.join(badWorkspaceDir, CHAT_FILE_NAME), { recursive: true });
 
-    const result = await rebuildAll(conn, sessionsDir, {});
+    const result = await rebuildAll(conn, sessionsDir, {}, historyPairsByPath);
 
     expect(result.workspacesIngested).toBe(1);
     expect(await queryEventCount(conn)).toBe(1);
@@ -379,7 +393,7 @@ describe("rebuildAll", () => {
     await writeChatJsonl(workspaceDir, [makeUserLine(), makeAssistantLine()]);
     await fs.mkdir(path.join(workspaceDir, "headless-usage.jsonl"));
 
-    const result = await rebuildAll(conn, sessionsDir, {});
+    const result = await rebuildAll(conn, sessionsDir, {}, historyPairsByPath);
 
     expect(result.failedWorkspaceIds).toEqual(new Set(["ws-meta-fail"]));
     expect(await queryEventCount(conn, "ws-meta-fail")).toBe(1);
@@ -405,7 +419,7 @@ describe("appendEvents", () => {
       makeAssistantLine({ model: "openai:gpt-4", inputTokens: 200, outputTokens: 75 }),
     ]);
 
-    const parsed = await parseWorkspaceFromDisk("ws-append", sessionDir, {});
+    const parsed = await parseWorkspaceFromDisk("ws-append", sessionDir, {}, historyPairsByPath);
     expect(parsed).not.toBeNull();
     assert(parsed, "appendEvents test expected parseWorkspaceFromDisk to parse workspace");
 
@@ -438,7 +452,12 @@ describe("appendEvents", () => {
       }),
     ]);
 
-    const parsed = await parseWorkspaceFromDisk("ws-priced-model", sessionDir, {});
+    const parsed = await parseWorkspaceFromDisk(
+      "ws-priced-model",
+      sessionDir,
+      {},
+      historyPairsByPath
+    );
     expect(parsed).not.toBeNull();
     assert(parsed, "priced model test expected parseWorkspaceFromDisk to parse workspace");
 
@@ -474,7 +493,12 @@ describe("appendEvents", () => {
       }),
     ]);
 
-    const parsed = await parseWorkspaceFromDisk("ws-legacy-tier", sessionDir, {});
+    const parsed = await parseWorkspaceFromDisk(
+      "ws-legacy-tier",
+      sessionDir,
+      {},
+      historyPairsByPath
+    );
     assert(parsed, "legacy tier test expected parseWorkspaceFromDisk to parse workspace");
     await appendEvents(conn, parsed.events);
 
@@ -523,7 +547,7 @@ describe("appendEvents", () => {
       }),
     ]);
 
-    const parsed = await parseWorkspaceFromDisk(workspaceId, sessionDir, {});
+    const parsed = await parseWorkspaceFromDisk(workspaceId, sessionDir, {}, historyPairsByPath);
     expect(parsed).not.toBeNull();
     assert(parsed, "column-order test expected parseWorkspaceFromDisk to parse workspace");
 
@@ -584,7 +608,7 @@ describe("appendEvents", () => {
       }),
     ]);
 
-    const parsed = await parseWorkspaceFromDisk(workspaceId, sessionDir, {});
+    const parsed = await parseWorkspaceFromDisk(workspaceId, sessionDir, {}, historyPairsByPath);
     expect(parsed).not.toBeNull();
     assert(
       parsed,
@@ -634,7 +658,7 @@ describe("appendEvents", () => {
       }),
     ]);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, {});
+    await ingestWorkspace(conn, workspaceId, sessionDir, {}, historyPairsByPath);
 
     const rows = await queryRows(
       conn,
@@ -657,7 +681,7 @@ describe("appendEvents", () => {
     expect(Number(rows[1].total_cost_usd)).toBe(0);
 
     // Delete+reinsert idempotency holds for downgrade rows.
-    await ingestWorkspace(conn, workspaceId, sessionDir, {});
+    await ingestWorkspace(conn, workspaceId, sessionDir, {}, historyPairsByPath);
     expect(await queryEventCount(conn, workspaceId)).toBe(2);
   });
 
@@ -706,7 +730,7 @@ describe("appendEvents", () => {
       }),
     ]);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, {});
+    await ingestWorkspace(conn, workspaceId, sessionDir, {}, historyPairsByPath);
 
     const rows = await queryRows(
       conn,
@@ -739,7 +763,7 @@ describe("appendEvents", () => {
       }),
     ]);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, {});
+    await ingestWorkspace(conn, workspaceId, sessionDir, {}, historyPairsByPath);
 
     const rows = await queryRows(
       conn,
@@ -782,7 +806,7 @@ describe("appendEvents", () => {
       makeAssistantLine({ sequence: 3, model: "coder:unmapped/some-model" }),
     ]);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, {});
+    await ingestWorkspace(conn, workspaceId, sessionDir, {}, historyPairsByPath);
 
     const rows = await queryRows(
       conn,
@@ -841,7 +865,7 @@ describe("appendEvents", () => {
       }),
     ]);
 
-    const parsed = await parseWorkspaceFromDisk("ws-tool-rows", sessionDir, {});
+    const parsed = await parseWorkspaceFromDisk("ws-tool-rows", sessionDir, {}, historyPairsByPath);
     expect(parsed).not.toBeNull();
     assert(parsed, "tool row test expected parseWorkspaceFromDisk to parse workspace");
     expect(parsed.events).toHaveLength(3);
@@ -1005,7 +1029,12 @@ describe("appendEvents", () => {
       }),
     ]);
 
-    const parsed = await parseWorkspaceFromDisk("ws-tool-only-rows", sessionDir, {});
+    const parsed = await parseWorkspaceFromDisk(
+      "ws-tool-only-rows",
+      sessionDir,
+      {},
+      historyPairsByPath
+    );
     expect(parsed).not.toBeNull();
     assert(parsed, "tool-only row test expected parseWorkspaceFromDisk to parse workspace");
     expect(parsed.events).toHaveLength(2);
@@ -1160,7 +1189,13 @@ describe("ingestWorkspace", () => {
       }),
     ]);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/proj" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/proj" },
+      historyPairsByPath
+    );
 
     expect(await queryEventCount(conn, workspaceId)).toBe(2);
     const headRows = await queryRows(
@@ -1181,7 +1216,13 @@ describe("ingestWorkspace", () => {
     );
 
     await bumpChatMtime(sessionDir);
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/proj" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/proj" },
+      historyPairsByPath
+    );
 
     expect(await queryEventCount(conn, workspaceId)).toBe(2);
     const refreshedHeadRows = await queryRows(
@@ -1210,7 +1251,13 @@ describe("ingestWorkspace", () => {
       makeAssistantLine({ sequence: 3, inputTokens: 33 }),
     ]);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/proj" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/proj" },
+      historyPairsByPath
+    );
 
     expect(await queryEventCount(conn, workspaceId)).toBe(2);
     const rows = await queryRows(
@@ -1240,13 +1287,25 @@ describe("ingestWorkspace", () => {
       makeAssistantLine({ sequence: 3, inputTokens: 33 }),
     ]);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/proj" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/proj" },
+      historyPairsByPath
+    );
     expect(await queryEventCount(conn, workspaceId)).toBe(2);
 
     // Deleting chat.jsonl regresses the combined mtime to the older archive's.
     // Ingestion must still re-run and drop the removed active epoch's rows.
     await fs.rm(path.join(sessionDir, CHAT_FILE_NAME));
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/proj" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/proj" },
+      historyPairsByPath
+    );
 
     const rows = await queryRows(
       conn,
@@ -1277,11 +1336,23 @@ describe("ingestWorkspace", () => {
     await fs.utimes(archivePath, sharedTime, sharedTime);
     await fs.utimes(chatPath, sharedTime, sharedTime);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/proj" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/proj" },
+      historyPairsByPath
+    );
     expect(await queryEventCount(conn, workspaceId)).toBe(2);
 
     await fs.rm(chatPath);
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/proj" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/proj" },
+      historyPairsByPath
+    );
 
     const rows = await queryRows(
       conn,
@@ -1303,9 +1374,122 @@ describe("ingestWorkspace", () => {
       [makeUserLine(), makeAssistantLine({ sequence: 1, inputTokens: 11 })].join("\n") + "\n"
     );
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/proj" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/proj" },
+      historyPairsByPath
+    );
 
     expect(await queryEventCount(conn, workspaceId)).toBe(1);
+  });
+
+  // The desktop app and `xum server` share one Xum home (docs/config/server-access.mdx): one
+  // backend ingests a workspace while the other writes its history.
+  describe("while another backend writes the history", () => {
+    const workspaceId = "ws-foreign-writer";
+    let conn: DuckDBConnection;
+    let root: string;
+    let config: Config;
+    let sessionDir: string;
+    let hooks: Hooks;
+    let other: ReturnType<typeof backend>;
+
+    beforeEach(async () => {
+      conn = await createTestConn();
+      root = await fs.mkdtemp(path.join(os.tmpdir(), "mux-etl-foreign-"));
+      tempDirsToClean.push(root);
+      config = new Config(root);
+      sessionDir = path.join(config.sessionsDir, workspaceId);
+      hooks = {};
+      other = backend(config, workspaceId, hooks);
+      const usage = (inputTokens: number) => ({
+        model: "anthropic:claude-sonnet-4-20250514",
+        usage: { inputTokens, outputTokens: 5, totalTokens: inputTokens + 5 },
+      });
+      // The archive holds u1 and a1, chat.jsonl C1, u2 and a2.
+      for (const message of [
+        createMuxMessage("u1", "user", "first"),
+        createMuxMessage("a1", "assistant", "first reply", usage(11)),
+        boundary("C1"),
+        createMuxMessage("u2", "user", "second"),
+        createMuxMessage("a2", "assistant", "second reply", usage(33)),
+      ]) {
+        expect((await other.appendToHistory(workspaceId, message)).success).toBe(true);
+      }
+    });
+
+    // This backend's ingest reads the pair its HistoryService pins, as the analytics worker does
+    // through the main thread.
+    const ingest = () => {
+      const mine = new HistoryService(config);
+      const pinned: HistoryPairs = (id, _sessionDir, read) =>
+        mine.withHistoryPairDescriptors(id, read);
+      return ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/proj" }, pinned);
+    };
+
+    const inputTokens = async () =>
+      (
+        await queryRows(
+          conn,
+          "SELECT input_tokens FROM events WHERE workspace_id = ? ORDER BY input_tokens",
+          [workspaceId]
+        )
+      ).map((row) => Number(row.input_tokens));
+
+    test("counts each assistant row once while the other backend rotates", async () => {
+      // The other backend's boundary C2 seals C1, u2 and a2. It stops after appending them to the
+      // archive, before it rewrites chat.jsonl without them, and goes on once the ingest has
+      // settled or asked for the history write lock, which it holds until that rewrite.
+      const step = gate();
+      hooks.afterClose = (file, flags) =>
+        file === path.join(sessionDir, "chat-archive.jsonl") && flags === "a+"
+          ? step.pass()
+          : undefined;
+      const rotation = other.appendToHistory(workspaceId, boundary("C2"));
+      await step.reached;
+      const asked = Promise.withResolvers<void>();
+      const acquire = fileLock.acquireProcessFileLock;
+      const lockRequests = spyOn(fileLock, "acquireProcessFileLock").mockImplementation(
+        (options) => {
+          if (options.lockPath === historyWriteLockPath(root, workspaceId)) asked.resolve();
+          return acquire(options);
+        }
+      );
+      try {
+        const ingesting = ingest();
+        await Promise.race([ingesting, asked.promise]);
+        step.release();
+        expect((await rotation).success).toBe(true);
+        await ingesting;
+      } finally {
+        lockRequests.mockRestore();
+      }
+
+      expect(await inputTokens()).toEqual([11, 33]);
+    });
+
+    // The other backend crashes inside truncateHistory(1.0) after it has moved the archive to its
+    // tombstone and before it removes chat.jsonl, so the truncation did not commit.
+    test("keeps the counts from before a truncation the other backend crashed inside", async () => {
+      await ingest();
+      const crash = new Error("backend crashed");
+      const crashing = backend(
+        config,
+        workspaceId,
+        {
+          beforeChange: (file) => {
+            if (file === path.join(sessionDir, "chat.jsonl")) throw crash;
+          },
+        },
+        { truncateRecovery: crashingTruncateRecovery(config) }
+      );
+      expect((await crashing.truncateHistory(workspaceId, 1.0)).success).toBe(false);
+
+      await ingest();
+      expect(await inputTokens()).toEqual([11, 33]);
+    });
   });
 });
 
@@ -1335,7 +1519,7 @@ describe("readPersistedWorkspaceHeadSignature", () => {
       }),
     ]);
 
-    const parsed = await parseWorkspaceFromDisk(workspaceId, sessionDir, {});
+    const parsed = await parseWorkspaceFromDisk(workspaceId, sessionDir, {}, historyPairsByPath);
     expect(parsed).not.toBeNull();
     assert(parsed, "head signature order test expected parseWorkspaceFromDisk to parse workspace");
     expect(parsed.events).toHaveLength(2);
@@ -1359,7 +1543,7 @@ describe("parseWorkspaceFromDisk", () => {
     });
     await writeChatJsonl(sessionDir, [makeUserLine(), makeAssistantLine({ model: "gpt-4" })]);
 
-    const parsed = await parseWorkspaceFromDisk("ws-test", sessionDir, {});
+    const parsed = await parseWorkspaceFromDisk("ws-test", sessionDir, {}, historyPairsByPath);
 
     expect(parsed).not.toBeNull();
     assert(parsed, "parseWorkspaceFromDisk test expected non-null parsed workspace");
@@ -1373,7 +1557,7 @@ describe("parseWorkspaceFromDisk", () => {
   test("returns null when chat.jsonl is missing", async () => {
     const sessionDir = await createTempSessionDir();
 
-    const parsed = await parseWorkspaceFromDisk("ws-missing", sessionDir, {});
+    const parsed = await parseWorkspaceFromDisk("ws-missing", sessionDir, {}, historyPairsByPath);
 
     expect(parsed).toBeNull();
   });
@@ -1395,7 +1579,13 @@ describe("ingestArchivedSubagentTranscripts", () => {
       name: "child-workspace",
     });
 
-    await ingestWorkspace(conn, parentWorkspaceId, parentSessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      parentWorkspaceId,
+      parentSessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
 
     expect(await queryEventCount(conn)).toBe(2);
 
@@ -1436,7 +1626,13 @@ describe("ingestArchivedSubagentTranscripts", () => {
       name: "grandchild-workspace",
     });
 
-    await ingestWorkspace(conn, parentWorkspaceId, parentSessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      parentWorkspaceId,
+      parentSessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
 
     expect(await queryEventCount(conn)).toBe(3);
 
@@ -1473,11 +1669,23 @@ describe("ingestArchivedSubagentTranscripts", () => {
       name: "child-workspace",
     });
 
-    await ingestWorkspace(conn, parentWorkspaceId, parentSessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      parentWorkspaceId,
+      parentSessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
     const firstChildCount = await queryEventCount(conn, childWorkspaceId);
 
     await bumpChatMtime(parentSessionDir);
-    await ingestWorkspace(conn, parentWorkspaceId, parentSessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      parentWorkspaceId,
+      parentSessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
 
     const secondChildCount = await queryEventCount(conn, childWorkspaceId);
     expect(secondChildCount).toBe(firstChildCount);
@@ -1497,7 +1705,13 @@ describe("ingestArchivedSubagentTranscripts", () => {
       name: "child-workspace",
     });
 
-    await ingestWorkspace(conn, parentWorkspaceId, parentSessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      parentWorkspaceId,
+      parentSessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
     expect(await queryEventCount(conn, childWorkspaceId)).toBe(1);
 
     await clearWorkspaceAnalyticsState(conn, childWorkspaceId);
@@ -1506,7 +1720,13 @@ describe("ingestArchivedSubagentTranscripts", () => {
     // Recovery must NOT require the parent's own chat files to change: child
     // deletion archives the transcript without touching the parent's chat, so
     // any subsequent ingest pass of the parent restores the child's rows.
-    await ingestWorkspace(conn, parentWorkspaceId, parentSessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      parentWorkspaceId,
+      parentSessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
 
     expect(await queryEventCount(conn, childWorkspaceId)).toBe(1);
 
@@ -1534,7 +1754,7 @@ describe("ingestArchivedSubagentTranscripts", () => {
       name: "child-workspace",
     });
 
-    const result = await rebuildAll(conn, sessionsDir);
+    const result = await rebuildAll(conn, sessionsDir, {}, historyPairsByPath);
 
     expect(result).toEqual({ workspacesIngested: 1, failedWorkspaceIds: new Set() });
     expect(await queryEventCount(conn)).toBe(2);
@@ -1549,7 +1769,13 @@ describe("ingestArchivedSubagentTranscripts", () => {
     const parentSessionDir = await createTempSessionDir();
     await writeBasicChatJsonl(parentSessionDir);
 
-    await ingestWorkspace(conn, parentWorkspaceId, parentSessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      parentWorkspaceId,
+      parentSessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
 
     expect(await queryEventCount(conn)).toBe(1);
     expect(await queryEventCount(conn, parentWorkspaceId)).toBe(1);
@@ -1565,7 +1791,13 @@ describe("ingestArchivedSubagentTranscripts", () => {
 
     await createArchivedSubagentTranscript(parentSessionDir, childWorkspaceId);
 
-    await ingestWorkspace(conn, parentWorkspaceId, parentSessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      parentWorkspaceId,
+      parentSessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
 
     expect(await queryEventCount(conn, childWorkspaceId)).toBe(1);
 
@@ -1609,10 +1841,16 @@ describe("ingestDelegationRollups", () => {
       },
     });
 
-    await ingestWorkspace(conn, parentWorkspaceId, parentSessionDir, {
-      projectPath: "/test",
-      projectName: "test-project",
-    });
+    await ingestWorkspace(
+      conn,
+      parentWorkspaceId,
+      parentSessionDir,
+      {
+        projectPath: "/test",
+        projectName: "test-project",
+      },
+      historyPairsByPath
+    );
 
     const rows = await queryRows(
       conn,
@@ -1655,10 +1893,16 @@ describe("ingestDelegationRollups", () => {
       },
     });
 
-    await ingestWorkspace(conn, parentWorkspaceId, parentSessionDir, {
-      projectPath: "/test",
-      projectName: "test-project",
-    });
+    await ingestWorkspace(
+      conn,
+      parentWorkspaceId,
+      parentSessionDir,
+      {
+        projectPath: "/test",
+        projectName: "test-project",
+      },
+      historyPairsByPath
+    );
 
     const rows = await queryRows(
       conn,
@@ -1708,7 +1952,13 @@ describe("headless usage ingestion", () => {
     await writeBasicChatJsonl(sessionDir);
     await writeHeadlessUsageJsonl(sessionDir, [makeHeadlessLine(), makeHeadlessLine()]);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
     expect(await queryEventCount(conn, workspaceId)).toBe(3); // 1 chat + 2 headless
 
     const headlessRows = await queryRows(
@@ -1723,7 +1973,13 @@ describe("headless usage ingestion", () => {
 
     // Second pass with unchanged files: delete+reinsert keeps counts stable
     // and does not disturb chat-derived rows.
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
     expect(await queryEventCount(conn, workspaceId)).toBe(3);
   });
 
@@ -1738,7 +1994,13 @@ describe("headless usage ingestion", () => {
       makeHeadlessLine({ source: "refused_stream", inputTokens: 0, outputTokens: 0 }),
     ]);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
 
     const refusedRows = await queryRows(
       conn,
@@ -1752,7 +2014,13 @@ describe("headless usage ingestion", () => {
     expect(Number(refusedRows[0].total_cost_usd)).toBe(0);
 
     // Delete+reinsert idempotency holds for refused_stream rows.
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
     expect(await queryEventCount(conn, workspaceId)).toBe(2); // 1 chat + 1 refused
   });
 
@@ -1763,14 +2031,26 @@ describe("headless usage ingestion", () => {
     await writeBasicChatJsonl(sessionDir);
     await writeHeadlessUsageJsonl(sessionDir, [makeHeadlessLine()]);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
     expect(await queryEventCount(conn, workspaceId)).toBe(2); // 1 chat + 1 headless
 
     // Sidecar deleted while chat.jsonl remains: the changed signal re-ingests
     // and must drop the stale headless rows instead of reporting deleted
     // spend forever (the watermark advances to the no-sidecar signal).
     await fs.rm(path.join(sessionDir, "headless-usage.jsonl"));
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
     expect(await queryEventCount(conn, workspaceId)).toBe(1); // chat row only
 
     const headlessRows = await queryRows(
@@ -1793,7 +2073,13 @@ describe("headless usage ingestion", () => {
 
     // First-pass ingest inserts via replaceEventsByResponseIndex (conn.run
     // binding), not the rebuild appender.
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
 
     const rows = await queryRows(
       conn,
@@ -1813,11 +2099,23 @@ describe("headless usage ingestion", () => {
       makeAssistantLine({ sequence: 2 }),
       makeAssistantLine({ sequence: 3 }),
     ]);
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
 
     // Sidecar rows land (NULL response_index) — total rows now exceed chat rows.
     await writeHeadlessUsageJsonl(sessionDir, [makeHeadlessLine(), makeHeadlessLine()]);
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
     expect(await queryEventCount(conn, workspaceId)).toBe(5);
 
     // Sentinel on a MIDDLE chat row (not the head, whose cost feeds the
@@ -1837,7 +2135,13 @@ describe("headless usage ingestion", () => {
       makeAssistantLine({ sequence: 3 }),
       makeAssistantLine({ sequence: 4 }),
     ]);
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
 
     expect(await queryEventCount(conn, workspaceId)).toBe(6); // 4 chat + 2 headless
     const sentinelRows = await queryRows(
@@ -1861,7 +2165,13 @@ describe("headless usage ingestion", () => {
     await fs.mkdir(path.join(sessionDir, "headless-usage.jsonl"));
     let threw = false;
     try {
-      await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+      await ingestWorkspace(
+        conn,
+        workspaceId,
+        sessionDir,
+        { projectPath: "/test" },
+        historyPairsByPath
+      );
     } catch {
       threw = true;
     }
@@ -1870,7 +2180,13 @@ describe("headless usage ingestion", () => {
     // Repair the sidecar; the retry must ingest chat + headless rows.
     await fs.rmdir(path.join(sessionDir, "headless-usage.jsonl"));
     await writeHeadlessUsageJsonl(sessionDir, [makeHeadlessLine()]);
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
     expect(await queryEventCount(conn, workspaceId)).toBe(2); // 1 chat + 1 headless
   });
 
@@ -1908,7 +2224,13 @@ describe("headless usage ingestion", () => {
       }),
     ]);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
 
     const rows = await queryRows(
       conn,
@@ -1938,7 +2260,13 @@ describe("headless usage ingestion", () => {
     // chat transcript; the ETL must restore that spend after clearWorkspace.
     await writeHeadlessUsageJsonl(childSessionDir, [makeHeadlessLine()]);
 
-    await ingestWorkspace(conn, parentWorkspaceId, parentSessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      parentWorkspaceId,
+      parentSessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
 
     const childHeadlessRows = await queryRows(
       conn,
@@ -1959,12 +2287,24 @@ describe("headless usage ingestion", () => {
     const sessionDir = await createTempSessionDir();
     await writeBasicChatJsonl(sessionDir);
 
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
     expect(await queryEventCount(conn, workspaceId)).toBe(1);
 
     // Headless usage lands without any chat.jsonl change (status generation).
     await writeHeadlessUsageJsonl(sessionDir, [makeHeadlessLine()]);
-    await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/test" });
+    await ingestWorkspace(
+      conn,
+      workspaceId,
+      sessionDir,
+      { projectPath: "/test" },
+      historyPairsByPath
+    );
     expect(await queryEventCount(conn, workspaceId)).toBe(2);
   });
 });
@@ -2026,7 +2366,7 @@ describe("etl semantics version", () => {
       }),
     ]);
 
-    await rebuildAll(conn, sessionsDir, {});
+    await rebuildAll(conn, sessionsDir, {}, historyPairsByPath);
 
     const rows = await queryRows(
       conn,

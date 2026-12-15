@@ -71,6 +71,7 @@ import {
   type ContinuousCompactionPublication,
 } from "./continuousCompactionJournal";
 import { CONTINUOUS_COMPACTION_JOURNAL_FILE } from "@/constants/continuousCompaction";
+import { HISTORY_WRITE_LOCK_TIMEOUT_MS } from "@/constants/historyWriteLock";
 import {
   FileCompactionCancellationStorage,
   type CompactionCancellationReplacementWitness,
@@ -147,14 +148,6 @@ import {
   isWorkspaceRemovalTombstoned,
 } from "@/node/services/workspaceRemoval";
 
-/**
- * Generous bound on waiting for a foreign backend's write: legitimate holds
- * are one append or one read+replace of the active file (ms). A timeout
- * fails the mutation visibly instead of corrupting history. The lockfile
- * itself lives OUTSIDE the session directory (r63, historyWriteLockPath) so
- * workspace removal can hold it across its tombstone+delete critical section.
- */
-const HISTORY_WRITE_LOCK_TIMEOUT_MS = 10_000;
 /** `{ "next": N }` is a few dozen bytes; anything larger is not a floor this build wrote. */
 const HISTORY_SEQUENCE_FLOOR_MAX_BYTES = 256;
 
@@ -192,6 +185,24 @@ const PINNED_SCAN_RELEASES_HISTORY_LOCK = process.platform !== "win32";
 interface PinnedHistoryFile {
   handle: fs.FileHandle;
   size: number;
+}
+
+/**
+ * A history file lent to another thread of this process by its descriptor: the bytes from 0 to
+ * `size` are the file's at the pin. `dev` and `ino` name the file, so a reader can tell that the
+ * descriptor still refers to it.
+ */
+export interface HistoryFileDescriptor {
+  fd: number;
+  size: number;
+  dev: number;
+  ino: number;
+}
+
+/** chat-archive.jsonl and chat.jsonl pinned as one pair (withHistoryPair); a missing file is null. */
+export interface HistoryPairDescriptors {
+  archive: HistoryFileDescriptor | null;
+  chat: HistoryFileDescriptor | null;
 }
 
 export type CompactionFollowUpCleanupOutcome = "applied" | "skipped";
@@ -786,6 +797,8 @@ export interface HistoryServiceParts {
   appendReceipts: (sessionDir: string, files: SessionFiles) => HistoryAppendReceipts;
   truncateRecovery: HistoryTruncateRecovery;
   contextResetFence: HistoryContextResetFence;
+  /** PINNED_SCAN_RELEASES_HISTORY_LOCK unless set: false is the Windows rule on any platform. */
+  pinnedReadsReleaseLock: boolean;
 }
 
 export class HistoryService {
@@ -982,7 +995,7 @@ export class HistoryService {
         })
       );
     const locked = <T>(operation: () => Promise<T>) =>
-      PINNED_SCAN_RELEASES_HISTORY_LOCK ? underLocks(operation) : operation();
+      this.pinnedReadsReleaseLock ? underLocks(operation) : operation();
     const attempt = async () => {
       const opened = await locked(async () => ({
         receiptKey: await this.captureTokenStatsReceiptKey(workspaceId, true),
@@ -997,7 +1010,7 @@ export class HistoryService {
         await opened.snapshot.close();
       }
     };
-    const run = () => (PINNED_SCAN_RELEASES_HISTORY_LOCK ? attempt() : underLocks(attempt));
+    const run = () => (this.pinnedReadsReleaseLock ? attempt() : underLocks(attempt));
     try {
       try {
         return Ok(await run());
@@ -1033,6 +1046,11 @@ export class HistoryService {
   private readonly appendReceipts: HistoryServiceParts["appendReceipts"];
   private readonly truncateRecovery: HistoryTruncateRecovery;
   private readonly contextResetFence: HistoryContextResetFence;
+  /**
+   * Whether a pinned read releases the history write lock once its files are open. When false
+   * (Windows), every write of the workspace, from this backend or another, waits for the read.
+   */
+  readonly pinnedReadsReleaseLock: boolean;
 
   constructor(
     config: HistorySessionLocation,
@@ -1056,6 +1074,7 @@ export class HistoryService {
         underWriteLock: (workspaceId, recover) =>
           this.recoverTruncateUnderWriteLock(workspaceId, recover),
       });
+    this.pinnedReadsReleaseLock = parts.pinnedReadsReleaseLock ?? PINNED_SCAN_RELEASES_HISTORY_LOCK;
     this.contextResetFence =
       parts.contextResetFence ??
       new JournalContextResetFence((workspaceId) =>
@@ -2169,12 +2188,32 @@ export class HistoryService {
     if (lock === "held") return readPair(await open());
     const openRecovered = (assertStillOwned: () => Promise<void>) =>
       this.openHistoryPairRecovered(workspaceId, open, assertStillOwned);
-    if (PINNED_SCAN_RELEASES_HISTORY_LOCK) {
+    if (this.pinnedReadsReleaseLock) {
       return readPair(await this.withHistoryWriteFileLock(workspaceId, openRecovered));
     }
     return this.withHistoryWriteFileLock(workspaceId, async (assertStillOwned) =>
       readPair(await openRecovered(assertStillOwned))
     );
+  }
+
+  /**
+   * `read` on the pinned pair (withHistoryPair) as descriptors, for a reader on another thread of
+   * this process: the analytics worker reads each file by its descriptor, up to its size. The
+   * descriptors close, and on Windows the lock is released, once `read` settles.
+   */
+  async withHistoryPairDescriptors<T>(
+    workspaceId: string,
+    read: (pair: HistoryPairDescriptors) => Promise<T>
+  ): Promise<T> {
+    return this.withHistoryPair(workspaceId, "take", async (files) => {
+      const describe = async (artifact: "archive" | "chat") => {
+        const file = files.get(artifact);
+        if (file === undefined) return null;
+        const { dev, ino } = await file.handle.stat();
+        return { fd: file.handle.fd, size: file.size, dev, ino };
+      };
+      return read({ archive: await describe("archive"), chat: await describe("chat") });
+    });
   }
 
   /**
