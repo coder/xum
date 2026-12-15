@@ -935,6 +935,38 @@ describe("#4928: sub-agent creation under a parent another backend is archiving"
   // (a reported sub-agent spawns only during one) and that turn creates a child under it. The new
   // (queued) child makes the parent's check refuse, so without the fence the cascade stopped with
   // the sub-agent archived and its child live.
+  test("no unarchived workspace remains under a created workspace the cascade archived", async () => {
+    // "made" is a workspace root created with task(kind: "workspace"): no parent, so only the
+    // creator chain leads from it to root's archive marker.
+    const madeId = "made-cascade";
+    await a.config.editConfig((config) => {
+      const project = [...config.projects.values()].find((entry) =>
+        entry.workspaces.some((row) => row.id === rootId)
+      );
+      const rootRow = project?.workspaces.find((row) => row.id === rootId);
+      if (project == null || rootRow == null) throw new Error("root row missing");
+      project.workspaces.push({
+        id: madeId,
+        name: madeId,
+        path: `${rootRow.path}-made`,
+        runtimeConfig: { type: "local" },
+        creatorWorkspaceId: rootId,
+      });
+      return config;
+    });
+    const paused = pauseArchiveAfterRecheck(madeId);
+    const archiving = a.workspaceService.archive(rootId);
+    await paused.reached;
+    // B registers under "made" after A's last check of it, before A archives it.
+    const registered = await registerCreated("scratch", madeId);
+    paused.release();
+    expect((await archiving).success).toBe(true);
+    expect(findWorkspaceInConfig(a.config, madeId)?.archivedAt).toBeDefined();
+    expect(liveCreatedOf(a.config, madeId)).toEqual([]);
+    // root's marker fences the registration through made's creator link.
+    expect(registered.success ? "registered" : registered.error).toContain("being archived");
+  });
+
   test("no unarchived sub-agent remains under a sub-agent the cascade archived", async () => {
     const paused = pauseArchiveAfterRecheck(kidId);
     const archiving = a.workspaceService.archive(rootId);

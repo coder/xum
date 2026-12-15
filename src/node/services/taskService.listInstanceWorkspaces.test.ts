@@ -51,6 +51,8 @@ function root(
 /**
  * A finished task child of "caller". Under an earlier project key than a root with the same id, it
  * is the row the task index resolves that id to (buildAgentTaskIndex keeps the first row per id).
+ * A shadow under "owner" (another tree) leaves the caller's tree term alone, so the isolation terms
+ * decide.
  */
 function child(projectPath: string, id: string, options: Partial<WorkspaceConfigEntry> = {}) {
   return root(projectPath, id, { parentWorkspaceId: "caller", taskStatus: "reported", ...options });
@@ -199,8 +201,16 @@ describe("TaskService listInstanceWorkspaces before the split", () => {
     },
     { term: "8 (stop in progress)", hide: (f) => latchStop(f, "target") },
     { term: "9 (live workspace turn)", hide: (f) => startTurn(f, "target") },
-    { term: "10 (workflow-owned id)", shadow: { workflowTask: { runId: "wfr_x", stepId: "s" } } },
-    { term: "11 (best-of id)", shadow: { bestOf: { groupId: "group", index: 0, total: 2 } } },
+    {
+      term: "10 (workflow-owned id)",
+      shadow: { parentWorkspaceId: "owner", workflowTask: { runId: "wfr_x", stepId: "s" } },
+    },
+    {
+      term: "11 (best-of id)",
+      shadow: { parentWorkspaceId: "owner", bestOf: { groupId: "group", index: 0, total: 2 } },
+    },
+    // The caller's own creator tree: a same-tree workspace is not an unrelated root.
+    { term: "4 (in the caller's tree)", shadow: {} },
   ])(
     "term $term decides alone whether a root is listed",
     async ({ listed, target, shadow, hide }) => {
@@ -218,8 +228,14 @@ describe("TaskService listInstanceWorkspaces before the split", () => {
       [
         root(first, "caller"),
         owner(first),
-        child(first, "workflow-id", { workflowTask: { runId: "wfr_trace", stepId: "step" } }),
-        child(first, "best-of-id", { bestOf: { groupId: "group", index: 0, total: 2 } }),
+        child(first, "workflow-id", {
+          parentWorkspaceId: "owner",
+          workflowTask: { runId: "wfr_trace", stepId: "step" },
+        }),
+        child(first, "best-of-id", {
+          parentWorkspaceId: "owner",
+          bestOf: { groupId: "group", index: 0, total: 2 },
+        }),
       ],
       [
         root(second, "no-id", { id: undefined }),
@@ -243,12 +259,10 @@ describe("TaskService listInstanceWorkspaces before the split", () => {
     const probes = (id: string, count: number) =>
       ["endpoint", "stop", "turn"].slice(0, count).map((p) => `${p}:${id}`);
     expect(f.trace).toEqual([
-      // One config read, one isolation build and one index build, after the caller's own
-      // endpoint check.
+      // One config read and one isolation build, after the caller's own endpoint check.
       "config",
       "endpoint:caller",
       "isolation",
-      "index",
       ...probes("caller", 3),
       // "owner", the task children, "no-id" and "  " are hidden before the first probe.
       ...probes("remote", 1),
@@ -277,7 +291,6 @@ describe("TaskService listInstanceWorkspaces before the split", () => {
       "config",
       "endpoint:caller",
       "isolation",
-      "index",
       ...probes("caller"),
       // "other" fails the query only after all 11 terms ran for it.
       ...probes("other"),

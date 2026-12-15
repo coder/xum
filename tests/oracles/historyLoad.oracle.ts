@@ -4,7 +4,9 @@
  * they owe, an append comes back from every read as one new line, every new row gets a sequence no
  * row held, rotation moves each sealed row into the archive once, and no call waits on a lock its
  * caller holds or leaves a file handle open. It owns those reads, `appendToHistory`, sequence
- * allocation and sealed-history rotation in `src/node/services/historyService.ts`, the provider
+ * allocation, the removals that move it (`deleteMessage`, `deleteMessages`,
+ * `truncateAfterMessage`, `truncateHistory`) and sealed-history rotation in
+ * `src/node/services/historyService.ts`, the provider
  * scanner in `historyScanner.ts`, `lineAppendBytes`' torn-tail newline in
  * `historyAppendProvenance.ts`, and the two boundary predicates in `compactionBoundary.ts`. Out of
  * scope, each for a later oracle (Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06,
@@ -48,22 +50,24 @@
  * and sets m's sequence, and every later read, on the same service and after a restart, returns the
  * earlier rows then m with the workspace id, never merged with torn bytes before it ("append
  * round-trips"). Each new sequence is a safe integer above every safe sequence held, no two equal,
- * also after this build's removals and a restart; an explicit sequence below the next one, or
- * unsafe, and an append whose next sequence would pass Number.MAX_SAFE_INTEGER are refused with the
- * files unchanged and an Err that names the refused sequence ("sequences are fresh"). No read and
- * no append of a valid message throws or returns Err, but for that refusal ("no brick"). After a
- * service's first getHistoryFromLatestBoundary and after every accepted boundary append, chat.jsonl
- * holds no row before its latest durable boundary, and the archive gains every sealed row it did
- * not already hold, exactly once; it already holds a byte-for-byte copy of one of its lines whose
- * sequence is at most its newest. Rotation leaves both files unchanged when the rows before that
- * boundary hold Number.MAX_SAFE_INTEGER ahead of a lower safe sequence, since no floor can hold it
- * ("rotation"). An accepted append that is no boundary adds exactly one line to chat.jsonl, after a
- * newline that ends a torn last line ("one line"). A live service never issues a sequence it issued
- * before, even after an older build removed its newest rows without raising the floor ("live
- * counter"). No call acquires a lock its caller holds ("no lock re-entry"), and every read and
- * append closes every file handle it opens ("handles close"). A row reads back as written, but for
- * the documented normalizations: `cmuxMetadata` becomes `muxMetadata`, `idleCompacted` becomes
- * `compacted: "idle"`, and a tool payload nested deeper than the bound becomes the rejection text.
+ * also after this build's removals and a restart, and an append without a sequence after a removal
+ * returns Ok; an explicit sequence below the next one, or unsafe, and an append whose next sequence
+ * would pass Number.MAX_SAFE_INTEGER are refused with the files unchanged and an Err that names the
+ * refused sequence as a whole number, so "1e+300" names no 1, 3 or 0 ("sequences are fresh"). No
+ * read and no append of a valid message throws or returns Err, but for that refusal ("no brick").
+ * After a service's first getHistoryFromLatestBoundary and after every accepted boundary append,
+ * chat.jsonl holds no row before its latest durable boundary, and the archive gains every sealed
+ * row it did not already hold, exactly once; it already holds a byte-for-byte copy of one of its
+ * lines whose sequence is at most its newest. Rotation leaves both files unchanged when the rows
+ * before that boundary hold Number.MAX_SAFE_INTEGER ahead of a lower safe sequence, since no floor
+ * can hold it ("rotation"). An accepted append that is no boundary adds exactly one line to
+ * chat.jsonl, after a newline that ends a torn last line ("one line"). A live service never issues
+ * a sequence it issued before, even after an older build removed its newest rows without raising
+ * the floor ("live counter"). No call acquires a lock its caller holds ("no lock re-entry"), and
+ * every read and append closes every file handle it opens ("handles close"). A row reads back as
+ * written, but for the documented normalizations: `cmuxMetadata` becomes `muxMetadata`,
+ * `idleCompacted` becomes `compacted: "idle"`, and a tool payload nested deeper than the bound
+ * becomes the rejection text.
  *
  * For every k ≥ 1 and each direction, a visitor of iterateFullHistory that returns false once it
  * has received k rows is called no more; the call returns Ok, and the visitor received, in calls
@@ -112,9 +116,10 @@
  * archive ends in a newline, as rotation leaves it. How rows split into a visitor's calls is free. Safe sequences in the archive a history starts with increase in file order and stay
  * below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the
  * sequences it seals in the floor file), and outside the live-counter law no writer removes rows
- * without raising the floor. The driver runs one call at a time, so a call that acquires a held
- * lock re-enters it. No file is replaced while a read runs, no lock is contended and no file system
- * call fails.
+ * without raising the floor. No history calls deleteMessage, truncateAfterMessage of an archived
+ * row or truncateHistory below 1.0, so the sequences law owns their own branches without judging
+ * them. The driver runs one call at a time, so a call that acquires a held lock re-enters it. No
+ * file is replaced while a read runs, no lock is contended and no file system call fails.
  */
 
 import fc from "fast-check";
@@ -170,6 +175,10 @@ const DECISION_LEAD =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 const DECISION_FLOOR_AT_MAX =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-11 (#8562 follow-up, Option B): a floor file whose next is exactly 2^53 means every safe sequence is taken (for the floor file only; it narrows H-DQ3 B), so removing the row at Number.MAX_SAFE_INTEGER keeps that sequence taken after a restart.";
+const DECISION_WHOLE_NUMBER =
+  'Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (#8690 follow-up): a refusal names each sequence it owes as a whole number of its text, never as digits inside another number, so "next sequence is 1e+300" names no 1, 3 or 0.';
+const DECISION_PLAIN_AFTER_REMOVAL =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (#8690 follow-up): a plain append (one that provides no sequence) after one of this build's removals must succeed with a fresh safe sequence.";
 const DECISION_SEAL_AT_MAX =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-11 (#8543 follow-up D1 A): rotation leaves both files unchanged when the rows before the latest boundary hold Number.MAX_SAFE_INTEGER ahead of a lower safe sequence, since no floor can hold it.";
 
@@ -2038,6 +2047,9 @@ const UNSAFE_INPUTS: Partial<Record<AppendSequence, number>> = {
 const refused = (sequence: AppendSequence): boolean =>
   sequence === "stale" || sequence in UNSAFE_INPUTS;
 const consumes = (sequence: AppendSequence): boolean => !refused(sequence);
+/** An append that provides no sequence, so it takes the next one. */
+const plain = (sequence: AppendSequence): boolean =>
+  sequence === "no metadata" || sequence === "metadata without a sequence";
 const sequenceNamed = (name: AppendSequence): number => APPEND_SEQUENCES.indexOf(name);
 
 interface OpHistory {
@@ -2469,6 +2481,13 @@ function appendStates(
   return states;
 }
 
+/**
+ * The numbers a refusal's text names, each as a whole token: "next sequence is 1e+300" names
+ * 1e+300 and no 1, 3 or 0 (DECISION_WHOLE_NUMBER).
+ */
+const numbersIn = (text: string): string[] =>
+  text.match(/-?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|Infinity)|NaN/g) ?? [];
+
 /** A violation when a refused append was accepted, changed the files or names no reason. */
 function checkRefusal(
   checkpoint: string,
@@ -2481,7 +2500,8 @@ function checkRefusal(
   if (record.filesChanged)
     return violation(checkpoint, "a refused append changed the history files", law);
   const err = "err" in record.outcome ? record.outcome.err : "";
-  const missing = refusal.names.map(String).filter((name) => !err.includes(name));
+  const named = numbersIn(err);
+  const missing = refusal.names.map(String).filter((name) => !named.includes(name));
   if (missing.length > 0)
     return violation(
       checkpoint,
@@ -2490,6 +2510,16 @@ function checkRefusal(
     );
   return undefined;
 }
+
+/** Op `index` is a plain append after one of this build's removals (DECISION_PLAIN_AFTER_REMOVAL). */
+const plainAfterRemoval = (plan: OpsPlan, index: number): boolean => {
+  const append = plan.ops[index];
+  return (
+    append.kind === "append" &&
+    plain(append.sequence) &&
+    plan.ops.slice(0, index).some((earlier) => earlier.kind === "removal")
+  );
+};
 
 /** An append on one backend between two on the other, whose counter is then stale. */
 function staleCounter(plan: OpsPlan): boolean {
@@ -2611,6 +2641,9 @@ const opsReached = (plan: OpsPlan): string[] => {
     appends.some(({ index }) => index > removeIndex)
       ? ["append after an older build removed the newest row"]
       : []),
+    ...(appends.some(({ index }) => plainAfterRemoval(plan, index))
+      ? ["plain append after a removal"]
+      : []),
     ...REMOVALS.flatMap((method) =>
       removesTheMaximum(plan, method)
         ? [`${method} removes the row at Number.MAX_SAFE_INTEGER, then an append`]
@@ -2665,6 +2698,7 @@ const OPS_MEASURED = [
   "rotation at load seals an out-of-order sequence",
   "append after an older build removed the newest row",
   "floor of exactly 2^53",
+  "plain append after a removal",
   ...REMOVAL_STATES,
 ];
 const op = (
@@ -3003,6 +3037,7 @@ const FRESH_STATES = [
   "unsafe explicit sequence",
   "stale explicit sequence",
   "safe sequences run out",
+  "plain append after a removal",
   ...REMOVAL_STATES,
 ];
 
@@ -3041,13 +3076,17 @@ oracleProperty({
     "src/node/services/historyService.ts#HistoryService.getNewestHistorySequence",
     "src/node/services/historyService.ts#HistoryService.readHistorySequenceFloor",
     "src/node/services/historyService.ts#parseHistorySequenceFloor",
+    "src/node/services/historyService.ts#HistoryService.deleteMessage",
+    "src/node/services/historyService.ts#HistoryService.deleteMessages",
+    "src/node/services/historyService.ts#HistoryService.truncateAfterMessage",
+    "src/node/services/historyService.ts#HistoryService.truncateHistory",
   ],
   law: {
     statement:
-      "For every file of the grammar and every sequence of appends, restarts and this build's removals (deleteMessages and truncateAfterMessage of chat.jsonl's newest row, truncateHistory at 1.0), each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1, where a next of exactly 2^53 holds Number.MAX_SAFE_INTEGER) held and every earlier append took, so no two are equal; an explicit sequence below the next one (at most the newest held), one that is no safe non-negative integer, and any append once Number.MAX_SAFE_INTEGER is held are refused with chat.jsonl and the archive unchanged and an Err that names the refused sequence (and, for one below the next, the next).",
-    authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE} ${DECISION_EXHAUSTED} ${DECISION_FLOOR_AT_MAX}`,
+      "For every file of the grammar and every sequence of appends, restarts and this build's removals (deleteMessages and truncateAfterMessage of chat.jsonl's newest row, truncateHistory at 1.0), each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1, where a next of exactly 2^53 holds Number.MAX_SAFE_INTEGER) held and every earlier append took, so no two are equal, and an append with none after one of those removals returns Ok with such a sequence; an explicit sequence below the next one (at most the newest held), one that is no safe non-negative integer, and any append once Number.MAX_SAFE_INTEGER is held are refused with chat.jsonl and the archive unchanged and an Err that names the refused sequence (and, for one below the next, the next) as a whole number of its text, so \"next sequence is 1e+300\" names no 1, 3 or 0.",
+    authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE} ${DECISION_EXHAUSTED} ${DECISION_FLOOR_AT_MAX} ${DECISION_WHOLE_NUMBER} ${DECISION_PLAIN_AFTER_REMOVAL}`,
     limits:
-      "Safe sequences in the archive a history starts with increase in file order and stay below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the sequences it seals in the floor file). No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc; the live-counter law judges that case).",
+      "Safe sequences in the archive a history starts with increase in file order and stay below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the sequences it seals in the floor file). No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc; the live-counter law judges that case). Of the appends that are owed no refusal, this law judges a refusal only of a plain append after a removal; the round-trip and no-brick laws judge the others over histories without removals. Of the owned removals, no history calls deleteMessage, truncateAfterMessage of an archived row or truncateHistory below 1.0, so their own branches go unjudged.",
   },
   histories: {
     arbitrary: freshOpsHistory,
@@ -3079,7 +3118,11 @@ oracleProperty({
         // for nothing there too, or the stale append's refusal names 1e300 as the next sequence.
         // Base 1000 puts the next sequence at 1001, which "1e+300" does not contain.
         name: `${method} keeps a row at 1e300, then a stale and a new append`,
-        enters: ["huge sequence in a row", "stale explicit sequence"],
+        enters: [
+          "huge sequence in a row",
+          "stale explicit sequence",
+          "plain append after a removal",
+        ],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op(method), op("append", 0, "stale"), op("append")),
           archive: [],
@@ -3178,6 +3221,21 @@ oracleProperty({
         build: (generated: OpsHistory): OpsHistory =>
           withOps(generated, op("append"), op("restart"), op("append", 1, "stale")),
       },
+      // Refusals that owe digits of 1e+300 (DECISION_WHOLE_NUMBER): 0 and 1 after one row at 0,
+      // 3 (and 2) after rows at 0 to 2.
+      ...[1, 3].map((rows) => ({
+        name: `${rows === 1 ? "a row at 0" : `rows at 0 to ${rows - 1}`}, then a stale append`,
+        enters: ["stale explicit sequence"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("append", 0, "stale")),
+          archive: [],
+          noChat: false,
+          chat: Array.from({ length: rows }, (_, index) => line(MESSAGE, { role: index % 2 })),
+          tornEnd: false,
+          floor: floorNamed("absent"),
+          base: 0,
+        }),
+      })),
       {
         name: "a 256-byte floor above the rows, then an append",
         enters: ["floor of exactly 256 bytes"],
@@ -3252,8 +3310,18 @@ oracleProperty({
         if (refused) return refused;
         continue;
       }
-      // An append the round trip owes but production refused judges no sequence here.
-      if ("err" in record.outcome || typeof record.assigned !== "number") continue;
+      if ("err" in record.outcome || typeof record.assigned !== "number") {
+        // Any other append the round trip owes but production refused judges no sequence here.
+        if (!plainAfterRemoval(plan, index)) continue;
+        return violation(
+          checkpoint,
+          "err" in record.outcome
+            ? `a plain append after a removal returned Err ${record.outcome.err}`
+            : `a plain append after a removal left historySequence ${record.assigned}`,
+          "sequences are fresh",
+          { actual: record.outcome, expected: `Ok with a safe sequence above ${held}` }
+        );
+      }
       if (!Number.isSafeInteger(record.assigned) || record.assigned <= held)
         return violation(
           checkpoint,
@@ -3295,6 +3363,58 @@ oracleProperty({
             : observation
         ),
     },
+    {
+      // The pre-#8690 removal left the live counter at 1e300, so the plain append after it was
+      // refused as unsafe (DECISION_PLAIN_AFTER_REMOVAL).
+      name: "a plain append after a removal is refused",
+      law: "sequences are fresh",
+      difference: "a plain append after a removal returned Err",
+      history: {
+        constructed: "deleteMessages keeps a row at 1e300, then a stale and a new append",
+      },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "op 2: append"
+            ? {
+                ...observation,
+                value: {
+                  ...(observation.value as AppendRecord),
+                  outcome: {
+                    err: "Refusing to append historySequence 1e+300; it is not a safe non-negative integer",
+                  },
+                  assigned: "undefined",
+                  filesChanged: false,
+                },
+              }
+            : observation
+        ),
+    },
+    // A refusal whose text holds an owed sequence only inside a wrong number: a digit of 1e+300,
+    // as the pre-#8690 counter's "next sequence is 1e+300" did, or the prefix of a longer next
+    // sequence (DECISION_WHOLE_NUMBER).
+    ...[
+      { owed: 1, wrong: "1e+300", rows: "a row at 0", err: "0; next sequence is 1e+300" },
+      { owed: 0, wrong: "1e+300", rows: "a row at 0", err: "1e+300; next sequence is 1" },
+      { owed: 3, wrong: "1e+300", rows: "rows at 0 to 2", err: "2; next sequence is 1e+300" },
+      { owed: 3, wrong: "31", rows: "rows at 0 to 2", err: "2; next sequence is 31" },
+    ].map(({ owed, wrong, rows, err }) => ({
+      name: `a refusal names ${wrong} where ${owed} is owed`,
+      law: "sequences are fresh",
+      difference: `does not name ${owed}:`,
+      history: { constructed: `${rows}, then a stale append` },
+      corrupt: (trace: readonly Observation[]) =>
+        trace.map((observation) =>
+          observation.checkpoint === "op 0: append"
+            ? {
+                ...observation,
+                value: {
+                  ...(observation.value as AppendRecord),
+                  outcome: { err: `Refusing to append stale historySequence ${err}` },
+                },
+              }
+            : observation
+        ),
+    })),
   ],
 });
 
