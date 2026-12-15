@@ -221,6 +221,7 @@ import {
   isSshSharedProjectDirRuntime,
   isWorktreeRuntime,
   runtimeModeSupportsSharedTaskWorkspace,
+  withoutCoderWorkspaceOwnership,
   type RuntimeConfig,
 } from "@/common/types/runtime";
 import type {
@@ -9170,7 +9171,11 @@ export class TaskService implements AgentTaskIntegration {
           name: plan.workspaceName,
           title: plan.title,
           createdAt: plan.createdAt,
-          runtimeConfig: plan.taskRuntimeConfig,
+          // A shared checkout's launch reuses this config (shareParentCheckout's rule).
+          runtimeConfig:
+            plan.sharedWorkspacePath != null
+              ? withoutCoderWorkspaceOwnership(plan.taskRuntimeConfig)
+              : plan.taskRuntimeConfig,
           // New rows have no legacy plan to migrate (#5174).
           remotePlanMigrated: true,
           aiSettings: { ...plan.childAiSettings },
@@ -11113,12 +11118,15 @@ export class TaskService implements AgentTaskIntegration {
     // tasks persisted with taskIsolation === "none".
     const workspacePath = plan.parentWorkspacePath;
     const trunkBranch = plan.parentBranchName ?? "main";
+    // The task runs on the parent's Coder workspace, which stays the parent's to stop or delete.
+    // The parent's own row is not touched.
+    const runtimeConfig = withoutCoderWorkspaceOwnership(plan.parentRuntimeConfig);
     // Build the runtime with the child's identity but the parent's checkout path. Worktree/SSH
     // runtimes honor this persisted path override (see *Runtime.getWorkspacePath), so cwd
     // resolution and ensureReady land in the shared parent checkout instead of a name-derived
     // directory that was never created. This mirrors the runtime rebuilt from the persisted entry.
     const runtimeForTaskWorkspace = createRuntimeForWorkspace({
-      runtimeConfig: plan.parentRuntimeConfig,
+      runtimeConfig,
       projectPath: plan.parentMeta.projectPath,
       name: plan.workspaceName,
       namedWorkspacePath: plan.parentWorkspacePath,
@@ -11129,7 +11137,7 @@ export class TaskService implements AgentTaskIntegration {
       initLogger,
       workspacePath,
       trunkBranch,
-      forkedRuntimeConfig: plan.parentRuntimeConfig,
+      forkedRuntimeConfig: runtimeConfig,
       sourceRuntimeConfigUpdate: undefined,
       runtimeForTaskWorkspace,
       forkedFromSource: false,
@@ -11825,7 +11833,10 @@ export class TaskService implements AgentTaskIntegration {
       name: plan.workspaceName,
       title: plan.args.title,
       createdAt: plan.createdAt,
-      runtimeConfig: plan.taskRuntimeConfig,
+      // A shared checkout's launch reuses this config (shareParentCheckout's rule).
+      runtimeConfig: plan.useSharedWorkspace
+        ? withoutCoderWorkspaceOwnership(plan.taskRuntimeConfig)
+        : plan.taskRuntimeConfig,
       // New rows have no legacy plan to migrate (#5174).
       remotePlanMigrated: true,
       aiSettings: { ...childAiSettings },
