@@ -73,7 +73,8 @@ import { createXumConfigReadTool } from "@/node/services/tools/xum_config_read";
 import { createXumConfigWriteTool } from "@/node/services/tools/xum_config_write";
 import { createWorkflowRunTool } from "@/node/services/tools/workflow_run";
 import { createWorkflowResumeTool } from "@/node/services/tools/workflow_resume";
-import { createAgentReportTool } from "@/node/services/tools/agent_report";
+import { createCheckedAgentReportTool } from "@/node/services/tools/agent_report";
+import type { JsonSchemaChecker } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import { wrapWithInitWait } from "@/node/services/tools/wrapWithInitWait";
 import type { HookTurn } from "@/node/services/events/eventSpine";
 import { deriveToolHookConfig, withHooks } from "@/node/services/tools/withHooks";
@@ -365,6 +366,11 @@ export interface ToolConfiguration {
    * second). Only a workspace with one gets agent_report, whose input schema it is.
    */
   workflowAgentOutputSchema?: unknown;
+  /**
+   * Checks agent_report's schema and each report: both are model-written for a workflow step.
+   * Absent: the process's schema-check worker (jsonSchemaChecker()).
+   */
+  jsonSchemaChecker?: JsonSchemaChecker;
   /** A sub-agent (child task) workspace. */
   isSubagent?: boolean;
   /** A scratch chat (no repository). */
@@ -1246,7 +1252,9 @@ export async function getToolsForModel(
         }
       : {}),
     ...(config.workflowAgentOutputSchema != null
-      ? { agent_report: createAgentReportTool(config) }
+      ? {
+          agent_report: await createCheckedAgentReportTool(config),
+        }
       : {}),
     ...(shouldExposeHeartbeatTool ? { heartbeat: createHeartbeatTool(config) } : {}),
     // Always register all three goal tools when a goal service exists, whatever

@@ -880,13 +880,14 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 </details>
 
 <details>
-<summary>todo_write (3)</summary>
+<summary>todo_write (4)</summary>
 
-| Env var                                | JSON path                | Type   | Description                 |
-| -------------------------------------- | ------------------------ | ------ | --------------------------- |
-| `XUM_TOOL_INPUT_TODOS_<INDEX>_CONTENT` | `todos[<INDEX>].content` | string | Task text                   |
-| `XUM_TOOL_INPUT_TODOS_<INDEX>_STATUS`  | `todos[<INDEX>].status`  | enum   | Task status                 |
-| `XUM_TOOL_INPUT_TODOS_COUNT`           | `todos.length`           | number | Number of elements in todos |
+| Env var                                   | JSON path                  | Type   | Description                                                                                                         |
+| ----------------------------------------- | -------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------- |
+| `XUM_TOOL_INPUT_TODOS_<INDEX>_CONTENT`    | `todos[<INDEX>].content`   | string | Task text                                                                                                           |
+| `XUM_TOOL_INPUT_TODOS_<INDEX>_STATUS`     | `todos[<INDEX>].status`    | enum   | Task status                                                                                                         |
+| `XUM_TOOL_INPUT_TODOS_<INDEX>_WAITING_ON` | `todos[<INDEX>].waitingOn` | string | What this open item waits on (the user, CI, a review, a merge queue, a background job); omit when nothing blocks it |
+| `XUM_TOOL_INPUT_TODOS_COUNT`              | `todos.length`             | number | Number of elements in todos                                                                                         |
 
 </details>
 

@@ -52,6 +52,7 @@ import { buildGuardedCommand, buildShellExport, buildShellPathExport } from "./s
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import {
   buildFolderRefusal,
+  buildMoveOntoPath,
   buildRegularFileReadCommand,
   CAT_VIA_EXEC_COMMAND,
   ensureDirViaExec,
@@ -562,7 +563,8 @@ export abstract class RemoteRuntime implements Runtime {
    * filled stays, and so do the folders above it) removes them from the deepest one that exists.
    *
    * A path that names a folder is refused before anything is created, as LocalRuntime's rename
-   * onto a folder fails: `mv` would move the temp file into the folder and report success.
+   * onto a folder fails: `mv` would move the temp file into the folder and report success. A
+   * folder made after that check fails the move (buildMoveOntoPath).
    *
    * The command costs the same few forks for any path: a path of REMOTE_PATH_MAX or more is
    * refused before anything is created, and both folder walks step with parameter expansion.
@@ -570,7 +572,7 @@ export abstract class RemoteRuntime implements Runtime {
    * long path twice, not six times.
    */
   protected buildWriteCommand(quotedPath: string, quotedTempPath: string): string {
-    const write = `mkdir -p "$DIR" && cat > "$TEMP" && chmod "$PERMS" "$TEMP" && mv "$TEMP" "$RESOLVED"`;
+    const write = `mkdir -p "$DIR" && cat > "$TEMP" && chmod "$PERMS" "$TEMP" && ${buildMoveOntoPath(`"$TEMP"`, `"$RESOLVED"`)}`;
     const undo = [
       `STATUS=$?; rm -f "$TEMP" 2>/dev/null`,
       `P=$DIR; while [ "$P" != "$KEEP" ] && [ ! -d "$P" ] && ${shellFolderAbove("P")}; do P=$UP; done`,
