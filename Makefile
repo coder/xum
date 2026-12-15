@@ -155,7 +155,7 @@ include fmt.mk
 .PHONY: all build dev start clean help
 .PHONY: build-renderer version build-icons build-static build-docker-runtime verify-docker-runtime-artifacts
 .PHONY: lint lint-eslint lint-full lint-fix check-oxlint-config check-no-css-zoom typecheck static-check static-check-full
-.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts test-oracles test-oracles-affected check-oracles test-tear
+.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts test-oracles test-oracles-affected check-oracles test-tear tear-parity
 .PHONY: formal-check
 .PHONY: test-bugbash-repros test-bugbash-known-failures bugbash-sandbox-key bugbash-sandbox-image bugbash-sandbox-publish bug-bash-sandbox-recover bug-bash-sandbox-check test-bugbash-repros-sandbox
 .PHONY: test test-unit test-unit-ci update-test-unit-timings test-host-proof test-integration test-watch test-coverage test-e2e test-e2e-perf perf-tape-replay smoke-test
@@ -732,6 +732,15 @@ check-oracles: node_modules/.installed src/version.ts ## Fail when an oracle law
 # TEAR_SHARD=<i>/<n> runs one share of the files (scripts/test-tear.sh deals them).
 test-tear: node_modules/.installed src/version.ts ## Run the tear model tests (*.tear.ts) [TEAR_SHARD=i/n] [TEAR_ARGS="--seed N"]
 	@TEAR_SHARD='$(TEAR_SHARD)' ./scripts/test-tear.sh $(TEAR_ARGS)
+
+# Which mutants of an oracle gap report a tear test catches (scripts/tear-parity.mjs): a flow law
+# moves from its oracle to a tear test only once the test catches every mutant of its parity bar.
+# Each mutant runs on a scratch copy of the tree, never the working tree, 4 at a time (--jobs).
+# Exit 0 means every mutant was caught; the rows also go to a JSON file (--out) for later diffs.
+# For example: TEAR_PARITY_ARGS="--report <dir>/results.json --outcome killed
+# --source src/node/services/historyService.ts --by history-load- tests/tear/history.tear.ts"
+tear-parity: node_modules/.installed src/version.ts ## Which gap report mutants a tear test catches [TEAR_PARITY_ARGS="--report <results.json> --ids <id,...> <file.tear.ts>"]
+	@node scripts/tear-parity.mjs $(TEAR_PARITY_ARGS)
 
 formal-check: ## Model-check that a Stop ends the auto-retry loop (TLA+/TLC, Java 11+; see .xum/skills/formal-stop-retry)
 	@./.xum/skills/formal-stop-retry/check.sh
