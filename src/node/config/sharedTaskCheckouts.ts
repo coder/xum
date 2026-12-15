@@ -1,5 +1,4 @@
 import type { ProjectConfig, Workspace } from "@/common/types/project";
-import { isWorkspaceArchived } from "@/common/utils/archive";
 
 /**
  * Shared tasks borrow their nearest non-shared ancestor's checkout, so their path follows the
@@ -92,14 +91,13 @@ function isSharedTarget(workspace: Workspace): boolean {
 }
 
 /**
- * Why a shared target could not work in its checkout now: the workspace that owns the checkout is
- * archived (its archive may have deleted or snapshotted the checkout), or gone (`lender` absent).
- * Undefined for any other workspace, and while the owner is active.
+ * The workspace that owns a shared target's checkout, through any shared creators (`owner` absent
+ * when that workspace is gone). Undefined for any workspace that is not a shared target.
  */
-export function unavailableCheckoutLender(
+export function sharedCheckoutOwner(
   projects: Map<string, ProjectConfig>,
   workspaceId: string
-): { lender?: Workspace } | undefined {
+): { owner?: Workspace } | undefined {
   const workspacesById = new Map(
     [...projects.values()].flatMap((project) =>
       project.workspaces.flatMap((workspace) =>
@@ -110,8 +108,7 @@ export function unavailableCheckoutLender(
   const target = workspacesById.get(workspaceId);
   if (target == null || !isSharedTarget(target)) return undefined;
   const owner = findCheckoutOwner(target, workspacesById);
-  if (owner == null) return {};
-  return isWorkspaceArchived(owner.archivedAt, owner.unarchivedAt) ? { lender: owner } : undefined;
+  return owner == null ? {} : { owner };
 }
 
 /** Every workspace a shared workspace's checkout comes through, up to and including its owner. */

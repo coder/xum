@@ -40,10 +40,7 @@ import assert from "@/common/utils/assert";
 import { AsyncSemaphore } from "@/node/utils/concurrency/asyncSemaphore";
 import { DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR } from "@/common/config/worktreeArchiveBehavior";
 import type { WorktreeArchiveBehavior } from "@/common/config/worktreeArchiveBehavior";
-import {
-  listCheckoutBorrowers,
-  unavailableCheckoutLender,
-} from "@/node/config/sharedTaskCheckouts";
+import { listCheckoutBorrowers, sharedCheckoutOwner } from "@/node/config/sharedTaskCheckouts";
 import type { CoderWorkspaceArchiveBehavior } from "@/common/config/coderArchiveBehavior";
 import { DEFAULT_CODER_ARCHIVE_BEHAVIOR } from "@/common/config/coderArchiveBehavior";
 import type { WorktreeArchiveSnapshot } from "@/common/schemas/project";
@@ -2744,6 +2741,11 @@ function bashMonitorWakeAdmission(owner: {
   if (owner.atSettledStep && owner.streaming && !owner.pendingTurn) return "successor";
   if (owner.pendingTurn || owner.turnBusy) return "after-idle";
   return owner.streaming ? "wait" : "idle";
+}
+
+/** How a refusal names a workspace config row: its title, and its id. */
+function describeWorkspaceRow(row: Workspace): string {
+  return `"${row.title ?? row.name ?? "workspace"}" (${row.id ?? "no id"})`;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
@@ -13058,32 +13060,52 @@ export class WorkspaceService
   }
 
   /**
+   * A shared task target works in another workspace's checkout, so it unarchives only into one
+   * that is there. While the owner is archived or gone the checkout may not be (an archive
+   * snapshots or deletes it once no living target borrows it). An owner unarchived after a delete
+   * archive, or whose archived worktree was deleted, has none either, so the checkout itself is
+   * checked, on the target's own runtime (an SSH checkout on its host).
+   */
+  private async unarchiveCheckoutRefusal(workspaceId: string): Promise<string | undefined> {
+    const lent = sharedCheckoutOwner(this.config.loadConfigOrDefault().projects, workspaceId);
+    if (lent == null) return undefined;
+    const { owner } = lent;
+    if (owner == null) {
+      return 'Cannot unarchive: this workspace works in another workspace\'s checkout (isolation "none"), and that workspace was removed with its checkout. Remove this workspace instead.';
+    }
+    if (isWorkspaceArchived(owner.archivedAt, owner.unarchivedAt)) {
+      return `Cannot unarchive: this workspace works in the checkout of ${describeWorkspaceRow(owner)}, which is archived. Unarchive that workspace first.`;
+    }
+    const missing = await this.missingCheckout(workspaceId);
+    return missing == null
+      ? undefined
+      : `Cannot unarchive: this workspace works in the checkout of ${describeWorkspaceRow(owner)} at ${missing.path}, which is missing or unreachable (${missing.error}). Restore that checkout first, or remove this workspace.`;
+  }
+
+  /** This workspace's checkout and the error, when the workspace's own runtime cannot stat it. */
+  private async missingCheckout(
+    workspaceId: string
+  ): Promise<{ path: string; error: string } | undefined> {
+    const metadata = await this.config.findWorkspaceMetadata(workspaceId);
+    if (metadata?.namedWorkspacePath == null) return undefined;
+    try {
+      await createRuntimeForWorkspace(metadata).stat(metadata.namedWorkspacePath);
+      return undefined;
+    } catch (error) {
+      return { path: metadata.namedWorkspacePath, error: getErrorMessage(error) };
+    }
+  }
+
+  /**
    * Admission for committing an unarchive. Returns the release for whichever guard it took:
    * a workspace use lease for a keep-mode unarchive (#4871), or the structural mutation gate
    * when a snapshot must be restored (#4476).
    */
-  /**
-   * A shared task target works in another workspace's checkout. While that workspace is archived
-   * or gone, the checkout may be too (an archive snapshots or deletes it once no living target
-   * borrows it), so the target stays archived instead of becoming an active workspace with none.
-   */
-  private unarchiveLenderRefusal(workspaceId: string): string | undefined {
-    const unavailable = unavailableCheckoutLender(
-      this.config.loadConfigOrDefault().projects,
-      workspaceId
-    );
-    if (unavailable == null) return undefined;
-    const lender = unavailable.lender;
-    return lender == null
-      ? 'Cannot unarchive: this workspace works in another workspace\'s checkout (isolation "none"), and that workspace was removed with its checkout. Remove this workspace instead.'
-      : `Cannot unarchive: this workspace works in the checkout of "${lender.title ?? lender.name ?? "workspace"}" (${lender.id ?? "no id"}), which is archived. Unarchive that workspace first.`;
-  }
-
   private async acquireUnarchiveAdmission(
     workspaceId: string
   ): Promise<Result<() => Promise<void>>> {
-    const lenderRefusal = this.unarchiveLenderRefusal(workspaceId);
-    if (lenderRefusal != null) return Err(lenderRefusal);
+    const checkoutRefusal = await this.unarchiveCheckoutRefusal(workspaceId);
+    if (checkoutRefusal != null) return Err(checkoutRefusal);
     const hasSnapshot = () =>
       findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
         .worktreeArchiveSnapshot != null;
@@ -13294,7 +13316,7 @@ export class WorkspaceService
    * task(kind: "workspace") target with isolation "none" lives in it. Removal refuses while any
    * such target exists, archived or not, since the target would keep a creator link to a removed
    * row and unarchive into a deleted checkout. An archive or worktree deletion keeps this row, and
-   * an archived target unarchives only after it (unavailableCheckoutLender), so those refuse only
+   * an archived target unarchives only into a checkout that is there (unarchiveCheckoutRefusal), so those refuse only
    * while a target lives. The checks sit at the sinks, so no forced or cascading removal, and no
    * startup cleanup, gets past them.
    */
@@ -13310,10 +13332,11 @@ export class WorkspaceService
     );
     if (borrowers.length === 0) return undefined;
     const names = borrowers
-      .map((row) => {
-        const archived = isWorkspaceArchived(row.archivedAt, row.unarchivedAt) ? ", archived" : "";
-        return `"${row.title ?? row.name ?? "workspace"}" (${row.id ?? "no id"}${archived})`;
-      })
+      .map((row) =>
+        isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
+          ? `${describeWorkspaceRow(row)}, archived`
+          : describeWorkspaceRow(row)
+      )
       .join(", ");
     return deletion === "remove"
       ? `Cannot remove this workspace: ${names} works in its checkout (isolation "none") and would lose it. Remove that workspace first; archiving it is not enough.`
