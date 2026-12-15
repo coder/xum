@@ -75,6 +75,24 @@ describe("DesktopInputCoordinator", () => {
     });
   });
 
+  test("a borrower reaches its owner even when the owner's own creator was removed", async () => {
+    await withCoordinator(async (coordinator, write) => {
+      // relinkCreatedWorkspaces keeps a link to a removed creator when no higher creator exists:
+      // that row reads as top level, so ancestors above the desktop owner must not be required.
+      await write([
+        workspace("owner", { creatorWorkspaceId: "removed-creator" }),
+        borrower("child"),
+        workspace("created", {
+          creatorWorkspaceId: "owner",
+          taskDesktopOwnerWorkspaceId: "owner",
+        }),
+      ]);
+      for (const id of ["child", "created"]) {
+        expect(coordinator.resolveTarget(id).ownerWorkspaceId).toBe("owner");
+      }
+    });
+  });
+
   test("rejects missing, unrelated, cyclic, chained, archived, and unsupported targets", async () => {
     await withCoordinator(async (coordinator, write) => {
       const invalid: Array<{ entries: Workspace[]; message: string }> = [

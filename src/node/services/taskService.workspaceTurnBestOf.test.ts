@@ -422,6 +422,24 @@ describe("a best-of 3 of workspace turns", () => {
     expect(s.wakes()).toEqual([]);
   });
 
+  test("a task_await that times out after one candidate finished leaves the group's one wake naming all three", async () => {
+    const s = await setUp();
+    await s.runTask({ ...BEST_OF_3, run_in_background: true });
+    const [first, second, third] = await s.candidates();
+
+    // The first candidate settles while task_await waits on it, and the wait then runs out.
+    const awaited = s.taskAwait([first.handleId, second.handleId, third.handleId], 1);
+    await s.finish(first, "answer 0");
+    const timedOut = await awaited;
+    expect(timedOut.some((result) => "reportMarkdown" in result)).toBe(false);
+
+    await s.finish(second, "answer 1");
+    await s.finish(third, "answer 2");
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toHaveLength(1);
+    for (const record of [first, second, third]) expect(s.wakes()[0]).toContain(record.handleId);
+  });
+
   test("a background call wakes its creator once, after the last candidate settled", async () => {
     const s = await setUp();
     await s.runTask({ ...BEST_OF_3, run_in_background: true });
