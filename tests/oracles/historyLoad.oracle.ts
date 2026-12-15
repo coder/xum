@@ -4707,14 +4707,11 @@ const RECLAIM_STATES = [
   "batch append reclaimed before it changed the files",
   "batch append reclaimed after it changed the files",
   "boundary append reclaimed after it changed the files",
+  "boundary append reclaimed before it changed the files",
   "removal reclaimed before it changed the files",
   "rotation at load reclaimed",
 ];
-const RECLAIM_MEASURED = [
-  "boundary append reclaimed before it changed the files",
-  "removal reclaimed after it changed the files",
-  "reclaim never reached",
-];
+const RECLAIM_MEASURED = ["removal reclaimed after it changed the files", "reclaim never reached"];
 
 /** Where the reclaim landed in the last op, from its record. */
 function reclaimStates(plan: ReclaimPlan, trace: readonly Observation[]): string[] {
@@ -4896,6 +4893,14 @@ oracleProperty({
         enters: ["boundary append reclaimed after it changed the files"],
         build: (generated: ReclaimHistory) =>
           reclaimAt(generated, 28, op("append", appendNamed("compaction boundary"))),
+      },
+      {
+        name: "a reset boundary append reclaimed before its compaction fence writes",
+        enters: ["boundary append reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, 7, op("append", appendNamed("reset boundary"))),
+          chat: [],
+        }),
       },
       {
         name: "a restart's first provider read reclaimed while it rotates",
