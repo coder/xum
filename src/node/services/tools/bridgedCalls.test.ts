@@ -20,7 +20,7 @@ import { createTaskTool } from "./task";
 import { createTaskSendMessageTool } from "./task_send_message";
 import { createWorkflowRunTool } from "./workflow_run";
 import { BridgedHolders } from "@/node/services/xumToolBridge/bridgedHolders";
-import { createTestToolConfig, TestTempDir } from "./testHelpers";
+import { createTestToolConfig, noopWorkspaceTurnWakeHold, TestTempDir } from "./testHelpers";
 
 /** The bash call the bridged calls run under. */
 const BASH_CALL = { messageId: "msg-1", toolCallId: "bash-1" };
@@ -327,6 +327,7 @@ describe("bridged task with kind workspace", () => {
   it("returns the turn's result and records its wake as delivered", async () => {
     const turnManager = turnRecordDouble();
     const workspaceTurnManager = {
+      holdWorkspaceTurnWakes: noopWorkspaceTurnWakeHold,
       createWorkspaceTurnWhenSlotFree: () =>
         Promise.resolve(Ok({ taskId: "wst_ws", workspaceId: "ws-2", status: "running" })),
       waitForWorkspaceTurn: () => {

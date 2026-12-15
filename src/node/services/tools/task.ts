@@ -34,7 +34,18 @@ import {
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 
 import { formatParallelSlotWait } from "@/common/utils/tools/parallelSlotWait";
-import { buildTaskGroupLaunches } from "@/common/utils/tools/taskGroups";
+import {
+  buildTaskGroupLaunches,
+  type TaskGroupLaunchDescriptor,
+} from "@/common/utils/tools/taskGroups";
+import type { WorkspaceTurnFinalMessageRef } from "@/common/types/workspaceTurn";
+import { isActiveWorkspaceTurnTaskStatus } from "@/node/services/taskHandleStore";
+import type {
+  WorkspaceTurnCreateArgs,
+  WorkspaceTurnGroupSlot,
+  WorkspaceTurnWaitResult,
+  WorkspaceTurnWakeHold,
+} from "@/node/services/workspaceTurnManager";
 import { pageTaskReportForResult } from "@/common/utils/tools/pageToolText";
 import {
   emitChatEventBestEffort,
@@ -307,7 +318,13 @@ export function parseTaskAiOverrides(
   return overrides;
 }
 
-interface SpawnedTaskInfo {
+/** A workspace turn's handle names its workspace; a sub-agent's task ID is its workspace. */
+interface WorkspaceTurnTaskFields {
+  handleKind?: "workspace_turn";
+  workspaceId?: string;
+}
+
+interface SpawnedTaskInfo extends WorkspaceTurnTaskFields {
   taskId: string;
   status: "queued" | "starting" | "running";
   modelString?: string;
@@ -315,7 +332,7 @@ interface SpawnedTaskInfo {
   desktopOwnerWorkspaceId?: string;
 }
 
-interface PendingTaskInfo {
+interface PendingTaskInfo extends WorkspaceTurnTaskFields {
   taskId: string;
   status: "queued" | "starting" | "running" | "completed" | "interrupted";
   modelString?: string;
@@ -323,16 +340,19 @@ interface PendingTaskInfo {
   desktopOwnerWorkspaceId?: string;
 }
 
-interface CompletedTaskInfo {
+interface CompletedTaskInfo extends WorkspaceTurnTaskFields {
   taskId: string;
   reportMarkdown: string;
   structuredOutput?: unknown;
   title?: string;
-  agentId: string;
-  agentType: string;
+  /** A sub-agent's agent; a workspace turn reports none. */
+  agentId?: string;
+  agentType?: string;
   modelString?: string;
   thinkingLevel?: ThinkingLevel;
   desktopOwnerWorkspaceId?: string;
+  messageId?: string;
+  finalMessageRef?: WorkspaceTurnFinalMessageRef;
 }
 
 type ForegroundWaitOutcome =
@@ -486,6 +506,10 @@ function serializeCompletedReport(report: CompletedTaskInfo, paged = true) {
     modelString: report.modelString,
     thinkingLevel: report.thinkingLevel,
     desktopOwnerWorkspaceId: report.desktopOwnerWorkspaceId,
+    handleKind: report.handleKind,
+    workspaceId: report.workspaceId,
+    messageId: report.messageId,
+    finalMessageRef: report.finalMessageRef,
   };
 }
 
@@ -540,11 +564,13 @@ function buildPendingTaskResult(params: {
   note: string;
   reports?: readonly CompletedTaskInfo[];
   forceGrouped?: boolean;
+  /** false: each report whole, for a bash-only call that has no task_await to page with. */
+  paged?: boolean;
 }): z.infer<typeof TaskToolResultSchema> {
   const status = toAggregatePendingStatus(params.tasks.map((task) => task.status));
   const serializedReports =
     params.reports && params.reports.length > 0
-      ? serializeCompletedReports(params.reports)
+      ? serializeCompletedReports(params.reports, params.paged)
       : undefined;
 
   if (params.tasks.length === 1 && !params.forceGrouped) {
@@ -565,6 +591,8 @@ function buildPendingTaskResult(params: {
     tasks: params.tasks.map((task) => ({
       taskId: task.taskId,
       status: task.status,
+      handleKind: task.handleKind,
+      workspaceId: task.workspaceId,
       modelString: task.modelString,
       thinkingLevel: task.thinkingLevel,
       desktopOwnerWorkspaceId: task.desktopOwnerWorkspaceId,
@@ -854,6 +882,394 @@ async function waitForBridgedAgentReports(params: {
   );
 }
 
+type WorkspaceTurnManagerOf = ReturnType<typeof requireWorkspaceTurnManager>;
+
+/** The candidate turns a group call created, in candidate order. */
+interface CreatedWorkspaceTurn {
+  taskId: string;
+  workspaceId: string;
+  status: "queued" | "running";
+}
+
+function workspaceTurnTaskOf(turn: CreatedWorkspaceTurn): SpawnedTaskInfo {
+  return {
+    taskId: turn.taskId,
+    status: turn.status,
+    handleKind: "workspace_turn",
+    workspaceId: turn.workspaceId,
+  };
+}
+
+function workspaceTurnReportOf(
+  turn: CreatedWorkspaceTurn,
+  report: WorkspaceTurnWaitResult
+): CompletedTaskInfo {
+  return {
+    taskId: turn.taskId,
+    reportMarkdown: report.reportMarkdown,
+    title: report.title,
+    handleKind: "workspace_turn",
+    workspaceId: report.workspaceId,
+    messageId: report.messageId,
+    finalMessageRef: report.finalMessageRef,
+  };
+}
+
+/** A candidate's foreground wait, as the sub-agent group classifies its waits. */
+async function waitForWorkspaceTurnCandidate(
+  manager: WorkspaceTurnManagerOf,
+  workspaceId: string,
+  turn: CreatedWorkspaceTurn,
+  abortSignal: AbortSignal | undefined
+): Promise<ForegroundWaitOutcome> {
+  try {
+    const report = await manager.waitForWorkspaceTurn(turn.taskId, {
+      abortSignal,
+      requestingWorkspaceId: workspaceId,
+      backgroundOnMessageQueued: true,
+    });
+    return { kind: "completed", report: workspaceTurnReportOf(turn, report) };
+  } catch (error: unknown) {
+    if (abortSignal?.aborted) return { kind: "interrupted" };
+    if (error instanceof ForegroundWaitBackgroundedError) return { kind: "backgrounded" };
+    if (getErrorMessage(error) === "Timed out waiting for workspace turn") {
+      return { kind: "timed_out" };
+    }
+    // An interrupted or failed candidate is settled: the group can still return.
+    if (await settledWithoutAnswer(manager, workspaceId, turn.taskId)) {
+      return { kind: "task_interrupted" };
+    }
+    return { kind: "error", error };
+  }
+}
+
+/** Whether a candidate whose wait failed has settled (interrupted, e.g. archived, or failed). */
+async function settledWithoutAnswer(
+  manager: WorkspaceTurnManagerOf,
+  workspaceId: string,
+  taskId: string
+): Promise<boolean> {
+  const record = await manager.getWorkspaceTurnRecord(workspaceId, taskId);
+  return record != null && !isActiveWorkspaceTurnTaskStatus(record.status);
+}
+
+/**
+ * A settled group's one result: every candidate's report, and each candidate without one named
+ * interrupted. Every member of `outcomes` is "completed" or "task_interrupted".
+ */
+function buildSettledWorkspaceTurnGroupResult(
+  tasks: readonly SpawnedTaskInfo[],
+  outcomes: readonly ForegroundWaitOutcome[],
+  paged: boolean
+): unknown {
+  const reports = outcomes.flatMap((outcome) =>
+    outcome.kind === "completed" ? [outcome.report] : []
+  );
+  if (reports.length === tasks.length) {
+    return parseToolResult(
+      TaskToolResultSchema,
+      buildCompletedTaskResult({ reports, paged }),
+      "task"
+    );
+  }
+  const settled = tasks.map((task, index) => ({
+    ...task,
+    status:
+      outcomes[index].kind === "completed" ? ("completed" as const) : ("interrupted" as const),
+  }));
+  // An unpaged result goes to a bash-only call, which has no task_await: its group is final here.
+  const note = paged
+    ? buildInterruptedTaskNote(tasks.length)
+    : "Some candidates were interrupted before reporting; these are the group's final results.";
+  return buildGroupedPendingResult(settled, note, reports, paged);
+}
+
+/**
+ * A bridged best-of call (`xum tool task --kind workspace --n`): waits for every candidate with no
+ * backgrounding, as waitForBridgedAgentReports does for sub-agents. A failed candidate or the CLI
+ * process ending interrupts the others. Either way every candidate's wake is recorded as
+ * delivered: the CLI printed the group, or the call failed.
+ */
+async function waitForBridgedWorkspaceTurnGroup(params: {
+  bridged: BridgedCall;
+  manager: WorkspaceTurnManagerOf;
+  workspaceId: string;
+  created: readonly CreatedWorkspaceTurn[];
+  failures: readonly unknown[];
+  abortSignal: AbortSignal | undefined;
+}): Promise<unknown> {
+  const { manager, workspaceId, created } = params;
+  if (created.length > 0) {
+    await params.bridged.started({ kind: "tasks", taskIds: created.map((turn) => turn.taskId) });
+  }
+  const waits = created.map((turn) =>
+    manager.waitForWorkspaceTurn(turn.taskId, {
+      requestingWorkspaceId: workspaceId,
+      backgroundOnMessageQueued: false,
+      timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
+    })
+  );
+  for (const wait of waits) wait.catch(() => undefined);
+  const consumeWakes = () =>
+    Promise.all(
+      created.map((turn, index) =>
+        consumeBridgedTurnWake(
+          manager,
+          {
+            ownerWorkspaceId: workspaceId,
+            consumingWorkspaceId: workspaceId,
+            handleId: turn.taskId,
+            returnedWholeGroup: true,
+          },
+          waits[index]
+        )
+      )
+    );
+  const interruptAll = async () => {
+    await Promise.all(
+      created.map(async (turn) => {
+        const interrupted = await manager.interruptWorkspaceTurn(workspaceId, turn.taskId);
+        if (!interrupted.success) {
+          log.debug("[task tool] bridged workspace turn interrupt skipped", {
+            taskId: turn.taskId,
+            error: interrupted.error,
+          });
+        }
+      })
+    );
+    await consumeWakes();
+  };
+  if (params.failures.length > 0) {
+    await interruptAll();
+    throw params.failures[0];
+  }
+  // A candidate that settled without an answer (an archive interrupted it, or it failed) leaves
+  // the others running: the group returns once every candidate settled, naming it interrupted, as
+  // the foreground group does. Only a wait that fails on a running candidate ends the call.
+  const outcomes = created.map((turn, index) =>
+    waits[index].then(
+      (report): ForegroundWaitOutcome => ({
+        kind: "completed",
+        report: workspaceTurnReportOf(turn, report),
+      }),
+      async (error: unknown): Promise<ForegroundWaitOutcome> => {
+        if (await settledWithoutAnswer(manager, workspaceId, turn.taskId)) {
+          return { kind: "task_interrupted" };
+        }
+        throw error;
+      }
+    )
+  );
+  const outcome = await raceWithAbortAndTimeout(Promise.all(outcomes), {
+    signal: params.abortSignal,
+  }).catch(async (error: unknown) => {
+    await interruptAll();
+    throw error;
+  });
+  if (outcome.kind !== "ok") {
+    await interruptAll();
+    throw new Error(BRIDGED_CALL_ENDED);
+  }
+  await consumeWakes();
+  return buildSettledWorkspaceTurnGroupResult(
+    created.map(workspaceTurnTaskOf),
+    outcome.value,
+    false
+  );
+}
+
+interface WorkspaceTurnGroupParams {
+  manager: WorkspaceTurnManagerOf;
+  taskService: ReturnType<typeof requireTaskService>;
+  workspaceId: string;
+  groupId: string;
+  launches: readonly TaskGroupLaunchDescriptor[];
+  createArgs: (prompt: string, bestOf: WorkspaceTurnGroupSlot) => WorkspaceTurnCreateArgs;
+  bridged: BridgedCall | undefined;
+  runInBackground: boolean;
+  abortSignal: AbortSignal | undefined;
+  /** The call's card (or `xum tool` lines) while a candidate waits for a parallel slot. */
+  slotWait: ReturnType<typeof parallelSlotWaitDisplay>;
+}
+
+/**
+ * task(kind: "workspace", n > 1): n new workspaces, one candidate turn each, as one best-of group.
+ * The group reaches its creator once, after the last candidate settled: here when this call waits,
+ * else through task_await and the wake, which hold every candidate until the group settled
+ * (WorkspaceTurnManager.getWorkspaceTurnGroup).
+ */
+async function runWorkspaceTurnGroup(params: WorkspaceTurnGroupParams): Promise<unknown> {
+  // A bash-only call prints the group itself, so it holds every candidate's wake from the moment
+  // each handle exists until it recorded them delivered (holdWorkspaceTurnWakes).
+  using wakeHold =
+    params.bridged != null ? params.manager.holdWorkspaceTurnWakes(params.workspaceId) : undefined;
+  const { created, failures } = await createWorkspaceTurnCandidates(params, wakeHold);
+  if (params.bridged != null) {
+    return await waitForBridgedWorkspaceTurnGroup({
+      bridged: params.bridged,
+      manager: params.manager,
+      workspaceId: params.workspaceId,
+      created,
+      failures,
+      abortSignal: params.abortSignal,
+    });
+  }
+  const tasks = created.map(workspaceTurnTaskOf);
+  if (failures.length > 0) {
+    if (created.length === 0) throw failures[0];
+    const note =
+      `Grouped task creation spawned ${created.length} of ${params.launches.length} task(s); ${failures.length} failed: ${getErrorMessage(failures[0])}. ` +
+      "Use task_await on the returned task metadata before retrying, or you may duplicate work.";
+    return buildGroupedPendingResult(tasks, note);
+  }
+  if (params.runInBackground) {
+    return buildGroupedPendingResult(tasks, buildBackgroundStartNote(tasks.length));
+  }
+  return await waitForWorkspaceTurnGroup(params, created, tasks);
+}
+
+function buildGroupedPendingResult(
+  tasks: PendingTaskInfo[],
+  note: string,
+  reports?: CompletedTaskInfo[],
+  paged = true
+): unknown {
+  return parseToolResult(
+    TaskToolResultSchema,
+    buildPendingTaskResult({ tasks, reports, note, forceGrouped: true, paged }),
+    "task"
+  );
+}
+
+/** Creates every candidate at once; a failed one leaves the others running. */
+async function createWorkspaceTurnCandidates(
+  params: WorkspaceTurnGroupParams,
+  wakeHold: WorkspaceTurnWakeHold | undefined
+): Promise<{ created: CreatedWorkspaceTurn[]; failures: unknown[] }> {
+  const waits = frontOfLineSlotWaits(params.slotWait.onSlotWait);
+  const settlements = await params.slotWait.settled(
+    Promise.allSettled(
+      params.launches.map(async (launch) => {
+        // Until this create settles its candidate is no member, so the group holds every result.
+        using _creating = params.manager.beginWorkspaceTurnGroupCreate(
+          params.workspaceId,
+          params.groupId
+        );
+        try {
+          // Over maxParallelAgentTasks a candidate waits for a slot as a lone turn does, so the
+          // candidates that fit start now and the rest as slots free.
+          return await params.manager.createWorkspaceTurnWhenSlotFree({
+            ...params.createArgs(launch.prompt, {
+              groupId: params.groupId,
+              index: launch.index,
+              total: launch.total,
+            }),
+            wakeHold,
+            abortSignal: params.abortSignal,
+            onSlotWait: waits.of(launch.index),
+          });
+        } finally {
+          waits.settled(launch.index);
+        }
+      })
+    )
+  );
+  const created: CreatedWorkspaceTurn[] = [];
+  const failures: unknown[] = [];
+  for (const settlement of settlements) {
+    if (settlement.status === "rejected") failures.push(settlement.reason);
+    else if (!settlement.value.success) failures.push(new Error(settlement.value.error));
+    else
+      created.push({
+        ...settlement.value.data,
+        status: settlement.value.data.status === "queued" ? "queued" : "running",
+      });
+  }
+  return { created, failures };
+}
+
+/**
+ * One display for a group's slot waits: it shows the waiting candidate nearest the front of the
+ * line. parallelSlotWaitDisplay clears it once every create settled.
+ */
+function frontOfLineSlotWaits(show: (wait: ParallelSlotWait) => void) {
+  const waits = new Map<number, ParallelSlotWait>();
+  const showFront = () => {
+    const front = [...waits.values()].sort((a, b) => a.place - b.place)[0];
+    if (front != null) show(front);
+  };
+  return {
+    of: (index: number) => (wait: ParallelSlotWait) => {
+      waits.set(index, wait);
+      showFront();
+    },
+    settled: (index: number) => {
+      if (waits.delete(index)) showFront();
+    },
+  };
+}
+
+/** The foreground wait: one result for the whole group, never a report before it settled. */
+async function waitForWorkspaceTurnGroup(
+  params: WorkspaceTurnGroupParams,
+  created: readonly CreatedWorkspaceTurn[],
+  tasks: SpawnedTaskInfo[]
+): Promise<unknown> {
+  const outcomes = await Promise.all(
+    created.map((turn) =>
+      waitForWorkspaceTurnCandidate(params.manager, params.workspaceId, turn, params.abortSignal)
+    )
+  );
+  if (outcomes.some((outcome) => outcome.kind === "interrupted")) {
+    throw new Error("Interrupted");
+  }
+  const failure = outcomes.find(
+    (outcome): outcome is Extract<ForegroundWaitOutcome, { kind: "error" }> =>
+      outcome.kind === "error"
+  );
+  if (failure) throw failure.error;
+  if (
+    outcomes.every((outcome) => outcome.kind === "completed" || outcome.kind === "task_interrupted")
+  ) {
+    // Every candidate settled: the group returns now, its interrupted candidates named so.
+    return buildSettledWorkspaceTurnGroupResult(tasks, outcomes, true);
+  }
+  return await continueWorkspaceTurnGroupInBackground(params, created, tasks, outcomes);
+}
+
+/**
+ * Some candidate still runs: no report goes out before the group settled. Every candidate then
+ * wakes this creator with its group, a finished one too: its result went to this call's wait, so
+ * it owed no wake, and this call returns no report.
+ */
+async function continueWorkspaceTurnGroupInBackground(
+  params: WorkspaceTurnGroupParams,
+  created: readonly CreatedWorkspaceTurn[],
+  tasks: SpawnedTaskInfo[],
+  outcomes: readonly ForegroundWaitOutcome[]
+): Promise<unknown> {
+  await Promise.all(
+    created.map((turn) =>
+      params.taskService.markBackgroundWorkNotifyOnTerminal?.(turn.taskId, params.workspaceId)
+    )
+  );
+  const backgrounded = outcomes.some((outcome) => outcome.kind === "backgrounded");
+  return buildGroupedPendingResult(
+    tasks,
+    buildForegroundContinuationNote(tasks.length, backgrounded ? "backgrounded" : "timed_out")
+  );
+}
+
+/** A new workspace's desktop has the sub-agent default; an existing one keeps its own. */
+function newWorkspaceTurnDesktop(
+  mode: "new" | "fork" | "existing",
+  desktop: "shared" | "isolated" | null | undefined,
+  agentId: string | null | undefined
+): "shared" | "isolated" | undefined {
+  if (mode !== "new") return undefined;
+  return desktop ?? (agentId === "desktop" ? "shared" : undefined);
+}
+
 /**
  * A bridged `task` with kind "workspace": waits for the turn, and interrupts it on an abort.
  * Either way the turn's wake is then recorded as delivered.
@@ -993,10 +1409,15 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
       }
 
       if (kind === "workspace") {
-        const slotWait = parallelSlotWaitDisplay({ config, workspaceId, toolCallId, bridged });
-        const creating = workspaceTurnManager.createWorkspaceTurnWhenSlotFree({
+        const target: NonNullable<typeof workspace> = workspace ?? {};
+        const workspaceMode = target.mode ?? "new";
+        const workspaceDesktop = newWorkspaceTurnDesktop(workspaceMode, desktop, agentId);
+        const workspaceTurnArgs = (
+          turnPrompt: string,
+          bestOf?: WorkspaceTurnGroupSlot
+        ): WorkspaceTurnCreateArgs => ({
           ownerWorkspaceId: workspaceId,
-          prompt,
+          prompt: turnPrompt,
           title,
           // Agent mode for the launched turn (e.g. "plan"); createWorkspaceTurn defaults to exec.
           ...(agentId != null ? { agentId } : {}),
@@ -1007,23 +1428,49 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           serviceTier: aiOverrides.serviceTier,
           ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
           isolation,
-          // A turn over maxParallelAgentTasks waits for a slot before anything is created, as a
-          // sub-agent queues; interrupting this call ends the wait.
-          abortSignal,
-          onSlotWait: slotWait.onSlotWait,
           attentionPolicy,
           workspace: {
-            mode: workspace?.mode ?? "new",
-            ...(workspace?.workspaceId != null ? { workspaceId: workspace.workspaceId } : {}),
-            ...(workspace?.branchName != null ? { branchName: workspace.branchName } : {}),
-            ...(workspace?.trunkBranch != null ? { trunkBranch: workspace.trunkBranch } : {}),
-            ...(workspace?.queueDispatchMode != null
-              ? { queueDispatchMode: workspace.queueDispatchMode }
+            mode: workspaceMode,
+            ...(target.workspaceId != null ? { workspaceId: target.workspaceId } : {}),
+            ...(target.branchName != null ? { branchName: target.branchName } : {}),
+            ...(target.trunkBranch != null ? { trunkBranch: target.trunkBranch } : {}),
+            ...(target.queueDispatchMode != null
+              ? { queueDispatchMode: target.queueDispatchMode }
               : {}),
-            ...(workspace?.disposable != null ? { disposable: workspace.disposable } : {}),
+            ...(target.disposable != null ? { disposable: target.disposable } : {}),
           },
+          desktop: workspaceDesktop,
+          bestOf,
         });
-        const created = await slotWait.settled(creating);
+        const workspaceLaunches = buildTaskGroupLaunches({ prompt, n });
+        if (workspaceLaunches.length > 1) {
+          return await runWorkspaceTurnGroup({
+            manager: workspaceTurnManager,
+            taskService,
+            workspaceId,
+            groupId: buildTaskGroupId(workspaceId, toolCallId),
+            launches: workspaceLaunches,
+            createArgs: workspaceTurnArgs,
+            bridged,
+            runInBackground: run_in_background === true,
+            abortSignal,
+            slotWait: parallelSlotWaitDisplay({ config, workspaceId, toolCallId, bridged }),
+          });
+        }
+        // The call holds its turn's wake while it runs: no wake may announce a handle before this
+        // call returned it, and a bash-only call prints the result itself.
+        using wakeHold = workspaceTurnManager.holdWorkspaceTurnWakes(workspaceId);
+        const slotWait = parallelSlotWaitDisplay({ config, workspaceId, toolCallId, bridged });
+        const created = await slotWait.settled(
+          workspaceTurnManager.createWorkspaceTurnWhenSlotFree({
+            ...workspaceTurnArgs(prompt),
+            wakeHold,
+            // A turn over maxParallelAgentTasks waits for a slot before anything is created, as a
+            // sub-agent queues; interrupting this call ends the wait.
+            abortSignal,
+            onSlotWait: slotWait.onSlotWait,
+          })
+        );
         if (!created.success) {
           throw new Error(created.error);
         }

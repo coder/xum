@@ -3852,6 +3852,8 @@ interface TerminalWakeRevalidation extends TerminalDrainCandidates {
   readonly ownerBashOnly: boolean;
   /** The workspace-turn candidates' records, reread in one batch, by candidate index. */
   readonly candidateRecords: ReadonlyArray<WorkspaceTurnTaskHandleRecord | null>;
+  /** The owner's pending wakes, reread in the candidateRecords batch. */
+  readonly stillPendingNotificationIds: ReadonlySet<string>;
 }
 
 /**
@@ -3956,6 +3958,8 @@ function partitionWorkspaceTurnWakeCandidates(revalidation: TerminalWakeRevalida
   > = [];
   const suppressedNotificationIds: string[] = [];
   revalidation.workspaceTurnCandidates.forEach((candidate, index) => {
+    // Delivered or superseded since this drain's first read, by whoever named it: not this wake's.
+    if (!revalidation.stillPendingNotificationIds.has(candidate.notification.id)) return;
     const record = revalidation.candidateRecords[index];
     if (
       record != null &&
@@ -14568,7 +14572,12 @@ export class TaskService implements AgentTaskIntegration {
    */
   async stopAgentTaskForArchiveWhileTaskTreeLocked(workspaceId: string): Promise<void> {
     const workspace = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
-    if (workspace?.parentWorkspaceId == null) return;
+    if (workspace == null) return;
+    if (workspace.parentWorkspaceId == null) {
+      // A created workspace runs its creator's turns on handles, not on a task row.
+      await this.getWorkspaceTurnManager().interruptCreatorTurnsForArchive(workspaceId);
+      return;
+    }
     const isStreaming = (id: string) => this.aiService.isStreaming(id);
     if (!isActiveAgentTaskEntry(workspace, isStreaming) && !isStreaming(workspaceId)) return;
     // Its own jobs hold the report it wrote (holdForOwnProcesses). The archive ended them, so the
@@ -16686,6 +16695,12 @@ export class TaskService implements AgentTaskIntegration {
       (notification) => notification.sourceKind === "workspace_turn"
     );
     const workspaceTurnCandidates: TerminalWorkspaceTurnWakeCandidate[] = [];
+    // A held wake waits (listHeldWorkspaceTurnWakes): a bash-only call prints the turn itself, and
+    // a best-of candidate's wake waits for its group, so the group wakes its creator once.
+    const heldHandleIds = await this.getWorkspaceTurnManager().listHeldWorkspaceTurnWakes(
+      ownerWorkspaceId,
+      new Set(workspaceTurnNotifications.map((notification) => notification.sourceId))
+    );
     for (const notification of workspaceTurnNotifications) {
       const record = await this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
         ownerWorkspaceId,
@@ -16714,6 +16729,7 @@ export class TaskService implements AgentTaskIntegration {
         }
       }
 
+      if (record != null && heldHandleIds.has(record.handleId)) continue;
       workspaceTurnCandidates.push({
         notification,
         publicAwaitId: isPersistentChildContinuation ? record.workspaceId : notification.sourceId,
@@ -16863,19 +16879,27 @@ export class TaskService implements AgentTaskIntegration {
     // require holding settlement locks across delivery, which the drain must
     // not do; worst case is one redundant wake (fail toward notify, never a
     // lost wake).
-    const candidateRecords = await Promise.all(
-      candidates.workspaceTurnCandidates.map((candidate) =>
-        this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
-          ownerWorkspaceId,
-          candidate.notification.sourceId
+    // The same batch rereads the pending wakes: one this drain read as pending may have been
+    // delivered since by whoever named it (a bash-only call that printed it, task_await). A call
+    // lets go of a wake (listHeldWorkspaceTurnWakes) only after it recorded it delivered, so a drain
+    // that found no hold finds it delivered here.
+    const [candidateRecords, stillPending] = await Promise.all([
+      Promise.all(
+        candidates.workspaceTurnCandidates.map((candidate) =>
+          this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
+            ownerWorkspaceId,
+            candidate.notification.sourceId
+          )
         )
-      )
-    );
+      ),
+      this.terminalAttentionStore.listPending(ownerWorkspaceId),
+    ]);
     return this.selectTerminalWorkflowWakeGroup({
       ...candidates,
       wakeRestrictions,
       ownerBashOnly,
       candidateRecords,
+      stillPendingNotificationIds: new Set(stillPending.map((notification) => notification.id)),
     });
   }
 

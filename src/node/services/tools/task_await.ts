@@ -43,12 +43,14 @@ import {
 } from "@/node/services/taskHandleStore";
 import { buildWorkflowProgressSummary, formatWorkflowProgressNote } from "./workflowProgress";
 import type { AgentTaskStatus } from "@/node/services/taskWorkspaceSeam";
+import type { TaskService } from "@/node/services/taskService";
 import {
   ForegroundWaitBackgroundedError,
   type AgentTaskStatusLookup,
   type AgentTaskTimestamps,
 } from "@/node/services/taskService";
 import type {
+  WorkspaceTurnGroup,
   WorkspaceTurnManager,
   WorkspaceTurnSnapshot,
 } from "@/node/services/workspaceTurnManager";
@@ -400,6 +402,192 @@ async function waitForDelayOrAbort(
   });
 }
 
+/** A candidate's own result is final once its turn settled; the group's waits for all of them. */
+function isSettledCandidateResult(result: { status: string } | undefined): boolean {
+  return (
+    result?.status === "completed" || result?.status === "interrupted" || result?.status === "error"
+  );
+}
+
+/**
+ * The best-of groups of workspace turns among the awaited IDs (WorkspaceTurnGroup). Awaiting one
+ * candidate awaits its whole group, and a group is one unit toward min_completed, done once every
+ * candidate settled. Until then each settled candidate's result is held, so the group's results
+ * reach the creator together, once.
+ */
+class AwaitedWorkspaceTurnGroups {
+  /** Groups found not whole at refresh: still creating, or with a member not awaited. */
+  private readonly incompleteGroupIds = new Set<string>();
+  /** Candidates whose results this call held back (heldResult). */
+  private readonly heldTaskIds = new Set<string>();
+  /** Whether the user interrupted this call: what it returns then reaches nobody. */
+  private interrupted = false;
+
+  private constructor(
+    /** The awaited IDs; a group's members keep candidate order, at the first one asked for. */
+    readonly taskIds: readonly string[],
+    private readonly groupByTaskId: ReadonlyMap<string, WorkspaceTurnGroup>
+  ) {}
+
+  static async resolve(
+    manager: WorkspaceTurnManager,
+    ownerWorkspaceId: string,
+    requestedTaskIds: readonly string[]
+  ): Promise<AwaitedWorkspaceTurnGroups> {
+    const awaited = new Set<string>();
+    const groupByTaskId = new Map<string, WorkspaceTurnGroup>();
+    for (const taskId of requestedTaskIds) {
+      if (awaited.has(taskId)) continue;
+      const group = isWorkspaceTurnTaskId(taskId)
+        ? await manager.getWorkspaceTurnGroup?.(ownerWorkspaceId, taskId)
+        : null;
+      if (group == null) {
+        awaited.add(taskId);
+        continue;
+      }
+      for (const member of group.members) {
+        awaited.add(member.handleId);
+        groupByTaskId.set(member.handleId, group);
+      }
+    }
+    return new AwaitedWorkspaceTurnGroups([...awaited], groupByTaskId);
+  }
+
+  /**
+   * Holds the awaited turns' wakes while the call runs (holdWorkspaceTurnWakes): a wake would only
+   * repeat a result this call returns, and a candidate's wake is retired only once the call
+   * returned its whole group (retireReturnedCandidates).
+   */
+  holdWakes(manager: WorkspaceTurnManager, ownerWorkspaceId: string) {
+    const hold = manager.holdWorkspaceTurnWakes?.(ownerWorkspaceId);
+    for (const taskId of this.taskIds) {
+      if (isWorkspaceTurnTaskId(taskId)) hold?.add(taskId);
+    }
+    return hold;
+  }
+
+  get unitCount(): number {
+    return new Set(this.taskIds.map((taskId) => this.unitOf(taskId))).size;
+  }
+
+  /** Units whose every member is done: a lone task completed, a group's candidates all settled. */
+  countCompletedUnits(results: ReadonlyMap<string, { status: string }>): number {
+    const open = new Set<string>();
+    for (const taskId of this.taskIds) {
+      const result = results.get(taskId);
+      const done = this.groupByTaskId.has(taskId)
+        ? isSettledCandidateResult(result)
+        : result?.status === "completed";
+      if (!done) open.add(this.unitOf(taskId));
+    }
+    return this.unitCount - open.size;
+  }
+
+  /**
+   * Re-reads the groups once every awaited result is in. A group that still creates a candidate,
+   * or has a member this call did not await (created after it began), returns nothing yet: its
+   * results go out once, with the whole group. So does every group of an interrupted call. Its
+   * waits end as "error", which reads as settled, but its return reaches nobody.
+   */
+  async refresh(
+    manager: WorkspaceTurnManager,
+    ownerWorkspaceId: string,
+    abortSignal: AbortSignal | undefined
+  ): Promise<void> {
+    this.interrupted = abortSignal?.aborted === true;
+    const groups = new Map([...this.groupByTaskId.values()].map((group) => [group.groupId, group]));
+    for (const group of groups.values()) {
+      const current = await manager.getWorkspaceTurnGroup?.(
+        ownerWorkspaceId,
+        group.members[0].handleId
+      );
+      if (
+        current != null &&
+        (current.creating ||
+          current.members.some((member) => !this.groupByTaskId.has(member.handleId)))
+      ) {
+        this.incompleteGroupIds.add(group.groupId);
+      }
+    }
+  }
+
+  /**
+   * The result a candidate shows while its group's results are held: a settled one while another
+   * candidate of its group still runs, and every one after an interrupt. The group's wake brings
+   * them instead (rearmHeldWakes).
+   */
+  heldResult(taskId: string, results: ReadonlyMap<string, { status: string }>) {
+    const group = this.groupByTaskId.get(taskId);
+    if (group == null) return null;
+    if (!this.interrupted && !this.withholds(group, taskId, results)) return null;
+    this.heldTaskIds.add(taskId);
+    return {
+      status: "running" as const,
+      taskId,
+      handleKind: "workspace_turn" as const,
+      workspaceId: group.members.find((member) => member.handleId === taskId)?.workspaceId,
+      note: this.interrupted
+        ? `Interrupted; its result comes with its best-of group's wake (${group.total} candidates).`
+        : `Finished; held until every candidate of its best-of group settles (${group.total} candidates).`,
+    };
+  }
+
+  /** Whether a settled candidate's result waits for another candidate of its group. */
+  private withholds(
+    group: WorkspaceTurnGroup,
+    taskId: string,
+    results: ReadonlyMap<string, { status: string }>
+  ): boolean {
+    if (!isSettledCandidateResult(results.get(taskId))) return false;
+    return (
+      this.incompleteGroupIds.has(group.groupId) ||
+      !group.members.every((member) => isSettledCandidateResult(results.get(member.handleId)))
+    );
+  }
+
+  /**
+   * Owes a wake for each candidate this call held back. One that settled during this call's wait
+   * owed none, because its result went to the wait, so without this its group would wait for that
+   * wake forever. The group sends it with the others once every candidate settled.
+   */
+  async rearmHeldWakes(taskService: TaskService, ownerWorkspaceId: string): Promise<void> {
+    for (const taskId of this.heldTaskIds) {
+      await taskService.markBackgroundWorkNotifyOnTerminal(taskId, ownerWorkspaceId);
+    }
+  }
+
+  /**
+   * Retires the wakes of the candidates this call returned: a candidate's wake goes only with its
+   * whole group (markWorkspaceTurnTerminalAttentionConsumed), so a held group's keep waiting.
+   */
+  async retireReturnedCandidates(
+    manager: WorkspaceTurnManager,
+    workspaceId: string,
+    results: ReadonlyArray<{ status: string; taskId?: unknown }>
+  ): Promise<void> {
+    for (const result of results) {
+      const taskId = typeof result.taskId === "string" ? result.taskId : undefined;
+      if (taskId == null || !this.groupByTaskId.has(taskId)) continue;
+      if (!isSettledCandidateResult(result)) continue;
+      const record = await manager.getWorkspaceTurnRecord(workspaceId, taskId);
+      if (record == null) continue;
+      await manager.markWorkspaceTurnTerminalAttentionConsumed?.({
+        ownerWorkspaceId: workspaceId,
+        consumingWorkspaceId: workspaceId,
+        handleId: taskId,
+        status: record.status,
+        updatedAt: record.updatedAt,
+        returnedWholeGroup: true,
+      });
+    }
+  }
+
+  private unitOf(taskId: string): string {
+    const groupId = this.groupByTaskId.get(taskId)?.groupId;
+    return groupId != null ? `group:${groupId}` : taskId;
+  }
+}
+
 export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
   const clock = clockOf(config);
   return tool({
@@ -505,9 +693,13 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         suggestionWorkflowRunIdsPromise ??= listInScopeWorkflowRunIds().catch(() => []);
         return await suggestionWorkflowRunIdsPromise;
       };
-      const uniqueTaskIds = requestedIds
-        ? dedupeStrings(requestedIds)
-        : await listInScopeAwaitableTaskIds();
+      const awaitedGroups = await AwaitedWorkspaceTurnGroups.resolve(
+        workspaceTurnManager,
+        workspaceId,
+        requestedIds ? dedupeStrings(requestedIds) : await listInScopeAwaitableTaskIds()
+      );
+      const uniqueTaskIds = awaitedGroups.taskIds;
+      using _wakeHold = awaitedGroups.holdWakes(workspaceTurnManager, workspaceId);
 
       const agentTaskIds = uniqueTaskIds.filter(
         (taskId) =>
@@ -1076,13 +1268,15 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       };
 
       const requestedMinCompleted = typeof args.min_completed === "number" ? args.min_completed : 1;
-      // Clamp to [1, number of awaited tasks]; values above the count behave like "wait for all".
+      // Clamp to [1, number of awaited units]; values above the count behave like "wait for all".
+      // A best-of group of workspace turns is one unit (AwaitedWorkspaceTurnGroups).
       // timeout_secs=0 is an explicit non-blocking snapshot of every task, so never early-return
       // there — wait for all per-task results (which all resolve immediately) instead.
+      const unitCount = awaitedGroups.unitCount;
       const wantCount =
         timeoutMs === 0
-          ? Math.max(uniqueTaskIds.length, 1)
-          : Math.min(Math.max(requestedMinCompleted, 1), Math.max(uniqueTaskIds.length, 1));
+          ? Math.max(unitCount, 1)
+          : Math.min(Math.max(requestedMinCompleted, 1), Math.max(unitCount, 1));
 
       const taskControllers = new Map<string, AbortController>();
       for (const taskId of uniqueTaskIds) {
@@ -1118,9 +1312,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         // given promise.
         void promise.then((res) => {
           resultsByTaskId.set(taskId, res);
-          if (res.status === "completed") {
-            completedCount += 1;
-          }
+          completedCount = awaitedGroups.countCompletedUnits(resultsByTaskId);
         });
         return promise;
       });
@@ -1158,11 +1350,17 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       // those to land so every awaited task has a result before assembling the ordered array.
       await Promise.all(taskPromises);
 
+      await awaitedGroups.refresh(workspaceTurnManager, workspaceId, abortSignal);
       const results = uniqueTaskIds.map((taskId) => {
         const result = resultsByTaskId.get(taskId);
         assert(result != null, "every awaited task has a result once all promises settled");
+        // A candidate whose group still runs is held: its result goes out with the group's.
+        const held = awaitedGroups.heldResult(taskId, resultsByTaskId);
+        if (held != null) return held;
         return pageCompletedReport(withUserWaitNote(result), args.offset_chars);
       });
+      await awaitedGroups.retireReturnedCandidates(workspaceTurnManager, workspaceId, results);
+      await awaitedGroups.rearmHeldWakes(taskService, workspaceId);
 
       return parseToolResult(TaskAwaitToolResultSchema, { results }, "task_await");
     },
