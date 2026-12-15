@@ -180,6 +180,7 @@ type WorkspaceTurnSettlementCause =
         | "creation-validation-failure"
         | "launch-canceled"
         | "send-failure"
+        | "pre-stream-failure"
         | "stale-history-recovery"
         | "stale-restart"
         | "correlated-stream-end"
@@ -204,6 +205,7 @@ const WORKSPACE_TURN_SETTLEMENT_CAUSES: Record<WorkspaceTurnSettlementCause["kin
   "creation-validation-failure": true,
   "launch-canceled": true,
   "send-failure": true,
+  "pre-stream-failure": true,
   "stale-history-recovery": true,
   "stale-restart": true,
   "correlated-stream-end": true,
@@ -215,6 +217,20 @@ const WORKSPACE_TURN_SETTLEMENT_CAUSES: Record<WorkspaceTurnSettlementCause["kin
   "manual-supersession": true,
   "uncorrelated-conservative-fallback": true,
 };
+
+/**
+ * Settlements that run inside a callback of the target's own send: its acceptance or cancel, its
+ * failure before the stream starts, or its continuation's failure. That send's preparation still
+ * holds the target session's physical lease, and removing the session joins it, so the disposable
+ * target is removed after the callback returns (deferWorkspaceCleanup), never inside it: a removal
+ * there would wait on itself, so the send, the turn's creation and the task call that made it
+ * would never return (#5029).
+ */
+const SETTLED_INSIDE_TARGET_SEND: ReadonlySet<WorkspaceTurnSettlementCause["kind"]> = new Set([
+  "launch-canceled",
+  "pre-stream-failure",
+  "continuation-failure",
+]);
 
 interface WorkspaceLifecycleTarget {
   taskId?: string;
@@ -3205,7 +3221,7 @@ export class WorkspaceTurnManager {
             error,
           };
           await this.settleWorkspaceTurn({
-            cause: { kind: "send-failure" },
+            cause: { kind: "pre-stream-failure" },
             record: current,
             next,
             waiterSettlement: { status: "error", error: new Error(error) },
@@ -4138,9 +4154,8 @@ export class WorkspaceTurnManager {
           params.record.ownerWorkspaceId
         );
         this.taskHost.markTaskForegroundRelevant(params.record.handleId);
-        // A preparation/queue failure callback still owns the target session's physical
-        // lease. Removing that session here would join this very callback under the lock.
-        if (params.cause.kind !== "continuation-failure") {
+        // See SETTLED_INSIDE_TARGET_SEND: such a settlement removes the target after the lock.
+        if (!SETTLED_INSIDE_TARGET_SEND.has(params.cause.kind)) {
           await this.cleanupDisposableWorkspaceTurn(nextRecord);
         }
         this.taskHost.scheduleMaybeStartQueuedTasks();
@@ -4261,7 +4276,7 @@ export class WorkspaceTurnManager {
     } finally {
       // Register after lock release even when notification bookkeeping throws. The service
       // owns the original job independently; cleanup rechecks live successor ownership.
-      if (params.cause.kind === "continuation-failure" && settledRecord?.disposableWorkspace) {
+      if (SETTLED_INSIDE_TARGET_SEND.has(params.cause.kind) && settledRecord?.disposableWorkspace) {
         this.workspaceService.deferWorkspaceCleanup(() =>
           this.cleanupDisposableWorkspaceTurn(settledRecord)
         );
