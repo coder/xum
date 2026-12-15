@@ -12,17 +12,7 @@ minimumReleaseAge = 604800
 # it is a week old.
 # electron 44.10.0 (2026-10-27) bundles Node 24.22.1, the CVE-2026-111497 fix (#7358). Remove the
 # entry after 2026-11-03, when it is a week old.
-# @anomaly/tear 0.3.1 and its native CLI packages (2026-12-10) run the history tear pilot
-# (tests/tear/history.tear.ts); 0.3.0 has a different model-test CLI. Remove the
-# entries after 2026-12-17, when they are a week old.
 minimumReleaseAgeExcludes = [
   "happy-dom",
   "electron",
-  "@anomaly/tear",
-  "@anomaly/tear-cli-darwin-arm64",
-  "@anomaly/tear-cli-darwin-x64",
-  "@anomaly/tear-cli-linux-arm64",
-  "@anomaly/tear-cli-linux-x64",
-  "@anomaly/tear-cli-win32-arm64",
-  "@anomaly/tear-cli-win32-x64",
 ]
