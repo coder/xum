@@ -126,6 +126,10 @@ const PAST_ITS_LINE_AUTHORITY =
 const BELOW_AN_OPEN_VALUE_AUTHORITY =
   " The limit on a curl cookie whose single-quoted argument opens right before the header's name, below a quoted value that no quote of its kind closes on its own line: main's behavior (main keeps the same secret), the class of #8356. Approved as a limit by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09, on PR 8299. Narrowed by decision of Thomas Kosiewski (GitHub ThomasK33), 2026-12-14, to the half that still leaks, after PR 8682 fixed the rest: only a single-quoted curl cookie holding a key whose quoted value opens behind its argument's close and a double quote, in a note escaped twice, is above such a curl cookie in the limit (the verifier of PR 8686 found that the other value in a single-quoted argument that no `'` closes on its line no longer leaks there); below every other line, its value goes.";
 
+// Option A on the fix of #8684, #8702, #8703 and #8707: the cap law's limit on spliced layers.
+const DECISION_6 =
+  " Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15, Option A on the fix of #8684, #8702, #8703 and #8707: a text that splices two layers of escaping, lines joined by line breaks escaped more times than the escapes inside a credential's own line, is out of the cap law's domain, and the cap law draws no such text until a fix lands (#8737).";
+
 // Secret bodies: letters and digits without lowercase vowels, so no run of a secret can spell a
 // word of an ordinary line or of the `[redacted]` marker.
 const SECRET_CHARS = "BCDFGHJKLMNPQRSTVWXYZbcdfghjklmnpqrstvwxyz0123456789";
@@ -3230,6 +3234,51 @@ const capHistory: fc.Arbitrary<CapHistory> = fc.record({
   lineBreak: fc.constantFrom(...CAP_LINE_BREAKS),
 });
 
+// DECISION_6: where a break escaped twice or three times joins the lines, the credential's own line
+// holds no escape. Every cap shape that holds one holds it at one layer, so these are the shapes
+// whose line holds no backslash (no lead, secret or symbol holds one).
+const DEEPER_CAP_LINE_BREAKS: ReadonlySet<CapLineBreak> = new Set<CapLineBreak>([
+  "\\\\n",
+  "\\\\\\\\n",
+]);
+const SHAPES_WITHOUT_ESCAPES: readonly number[] = SHAPES.flatMap((shape, index) =>
+  shape.render(secretFor(index, SECRET_CHARS, 0)).includes("\\") ? [] : [index]
+);
+
+/**
+ * The cap law's histories (DECISION_6): over a deeper break, a shape that holds an escape gives way
+ * to one of SHAPES_WITHOUT_ESCAPES, drawn after the rest so that a seed keeps them. Every other draw
+ * stays as capHistory makes it, the line breaks too.
+ */
+const capHistoryInItsDomain: fc.Arbitrary<CapHistory> = fc
+  .tuple(capHistory, fc.nat({ max: SHAPES_WITHOUT_ESCAPES.length - 1 }))
+  .map(
+    ([history, instead]) =>
+      splicesLayers(history)
+        ? {
+            ...history,
+            credential: { ...history.credential, shape: SHAPES_WITHOUT_ESCAPES[instead] },
+          }
+        : history,
+    // A constructed history in the domain maps to itself, whatever shape would stand in.
+    (value) => {
+      const history = value as CapHistory;
+      if (splicesLayers(history)) throw new Error("the cap law draws no spliced layers");
+      return [history, 0];
+    }
+  );
+
+/** A credential's line that holds an escape, between lines a deeper break joins (DECISION_6). */
+function splicesLayers(
+  history: CapHistory
+): history is CapHistory & { credential: NonNullable<CapHistory["credential"]> } {
+  return (
+    history.credential !== null &&
+    DEEPER_CAP_LINE_BREAKS.has(history.lineBreak) &&
+    !SHAPES_WITHOUT_ESCAPES.includes(history.credential.shape)
+  );
+}
+
 function resolveCap(history: CapHistory): CapPlan {
   const head = history.head.map((piece) => PIECES[piece]).join("");
   const tail = history.tail.map((piece) => PIECES[piece]).join("");
@@ -3397,14 +3446,15 @@ oracleProperty({
     statement:
       "For every text, cap and cut flag, redactWithinCap(text, cap, { cut }) returns a prefix of redactSecretLike(text), all of it when the text fits in the cap, never a character that only the text past the cap holds, and never part of a credential that starts inside the cap and ends inside the text. It holds at least what redactSecretLike(text) and redactSecretLike of the text's first cap characters agree on (their common prefix), except that, with cut, it may stop where a run that could start a JWT (`eyJ`, letters, digits, `_`, `-` and at most one dot) ends the redacted text.",
     authority:
-      'memorySecretRedaction.ts redactWithinCap\'s JSDoc: "a secret that starts inside the cap is matched whole, and no output from past the cap is shown"; the text is "cut at its first `cap` characters", and "redacting its first `cap` characters alone shows only those"; with `cut`, "the output stops where a run that could be the start of a JWT begins". The lower bound: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04.',
+      'memorySecretRedaction.ts redactWithinCap\'s JSDoc: "a secret that starts inside the cap is matched whole, and no output from past the cap is shown"; the text is "cut at its first `cap` characters", and "redacting its first `cap` characters alone shows only those"; with `cut`, "the output stops where a run that could be the start of a JWT begins". The lower bound: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04.' +
+      DECISION_6,
     limits:
-      "A credential that goes on past the end of the window (a JWT the window cuts) is out of the domain: the text holds the whole credential. No JSON-escaped text.",
+      "A credential that goes on past the end of the window (a JWT the window cuts) is out of the domain: the text holds the whole credential. No JSON-escaped text. A text whose lines are joined by line breaks escaped more times than the escapes inside a credential's own line is out of the domain too: two layers of escaping spliced together, such as a raw `curl` line that holds `\\n` between lines joined by `\\\\n`. JSON.stringify never writes such a text.",
   },
   // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
   work: { ratio: 1 },
   histories: {
-    arbitrary: capHistory,
+    arbitrary: capHistoryInItsDomain,
     runs: 100,
     fixedSeeds: [1],
     states: ["secret crossing the cap", "character past the cap", "text fits the cap"],

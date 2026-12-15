@@ -2973,6 +2973,7 @@ describe("redactSecretLike", () => {
 describe("redactWithinCap", () => {
   const CAP = 100;
   const KEY = `ghp_${"a1B2".repeat(5)}`;
+  const SPLICED = "bcdfGHJK0123lmnpQRST4567wxyz";
 
   /** A scan that cuts a window `tail` characters before its end. */
   const cutBefore = (tail: number) => (window: string) =>
@@ -2994,6 +2995,34 @@ describe("redactWithinCap", () => {
   it("takes a secret that crosses the cap whole, and shows no part of it", () => {
     const text = `${"x".repeat(CAP - 11)} ${KEY} tail`;
     expect(redactWithinCap(text, CAP, { cut: true })).toBe(`${"x".repeat(CAP - 11)} [redacted]`);
+  });
+
+  // The calibration of DECISION_6, a limit of the cap law in tests/oracles (#8737): lines that a
+  // break escaped twice or three times joins, around a credential whose own line holds a one-layer
+  // escape. The law no longer draws these texts, so these rows show that the limit still covers a
+  // secret that shows, on main too. Once a fix hides them, drop the limit and draw them again.
+  it.each([
+    [
+      "a cookie header in a key's quoted value, between breaks escaped twice",
+      "\n" + String.raw`'Set-Cookie: \\n  password=:'Cookie:\n${SPLICED} token=:\\n `,
+    ],
+    [
+      "a cookie header in a key's quoted value, between breaks escaped three times",
+      "\n" + String.raw`'Set-Cookie: \\\\n  password=:'Cookie:\n${SPLICED} token=:\\\\n `,
+    ],
+    [
+      "a curl cookie behind paired quotes, between breaks escaped three times",
+      String.raw`\"Set-Cookie: .\\\\n- curl -H 'Cookie: a'b"c'd"'password='\nbar' ${SPLICED}' https://example.com\\\\neyJ`,
+    ],
+    [
+      "a curl cookie whose argument opens before its name, between breaks escaped twice",
+      String.raw`password=sk-; 'Cookie: [redacted][eyJAuthorization: Bearer =\\n- curl -H 'Cookie:''password='\n'' ${SPLICED}\\nx`,
+    ],
+  ])("still shows a secret over spliced layers of escaping: %s", (_label, text) => {
+    expect(redactSecretLike(text)).toContain(SPLICED);
+    // The cap law's own violation: a window that ends ten characters into the secret shows them.
+    const cap = text.indexOf(SPLICED) + 10;
+    expect(redactWithinCap(text, cap, { cut: true })).toContain(SPLICED.slice(0, 10));
   });
 
   // A secret that starts at the first character past the cap is not in the kept text, so no marker
