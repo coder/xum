@@ -67,11 +67,20 @@ const timing = {
   rollUpTimingIntoParent: () => Promise.resolve(),
 } as unknown as SessionTimingService;
 
-async function saveChain(config: Config, projectDir: string): Promise<void> {
+/**
+ * With `sharedCheckout`, B and C work in G's checkout (isolation "none", #8695): C borrows it
+ * through B, so B lends it while C exists and its removal refuses until C is gone.
+ */
+async function saveChain(
+  config: Config,
+  projectDir: string,
+  sharedCheckout = false
+): Promise<void> {
+  const shared = sharedCheckout ? { taskIsolation: "none" as const } : {};
   await saveWorkspaces(config, projectDir, [
     { path: projectDir, id: "G", name: "G" },
-    { path: projectDir, id: "B", name: "B", creatorWorkspaceId: "G" },
-    { path: projectDir, id: "C", name: "C", creatorWorkspaceId: "B" },
+    { path: projectDir, id: "B", name: "B", creatorWorkspaceId: "G", ...shared },
+    { path: projectDir, id: "C", name: "C", creatorWorkspaceId: "B", ...shared },
   ]);
 }
 
@@ -84,47 +93,84 @@ function connect(workspaceService: WorkspaceService, config: Config): TaskServic
 }
 
 describe("overlapping removals in a chain of created workspaces", () => {
-  test("in one backend they run one at a time, and G keeps every workspace's usage", async () => {
+  // In a shared checkout B lends it to C, so B's lent-checkout refusal (#8695) must run inside
+  // the same lock, after C's removal: run any earlier and it refuses B for a C that is leaving.
+  test.each([
+    ["their own checkouts", false],
+    ["G's checkout", true],
+  ])(
+    "in one backend, in %s, they run one at a time, and G keeps every workspace's usage",
+    async (_, sharedCheckout) => {
+      const projectDir = await fsPromises.mkdtemp(path.join(tmpdir(), "mux-remove-overlap-"));
+      // The ledgers read the config the harness creates with them.
+      const configRef: { current?: Config } = {};
+      const ledgers = usageLedgers(configRef, "C");
+      await using harness = await createWorkspaceServiceHarness({
+        sessionUsageService: ledgers.service,
+        sessionTimingService: timing,
+      });
+      configRef.current = harness.config;
+      const taskService = connect(harness.service, harness.config);
+      await saveChain(harness.config, projectDir, sharedCheckout);
+
+      // Signals when a removal would wait on a task-tree lock that another one holds.
+      const locks = (taskService as unknown as { workspaceTreeLifecycleLocks: MutexMap<string> })
+        .workspaceTreeLifecycleLocks;
+      const held = (locks as unknown as { locks: Map<string, unknown> }).locks;
+      const blocked = deferred();
+      const withLock = locks.withLock.bind(locks);
+      locks.withLock = (key, operation) => {
+        if (held.has(key)) blocked.resolve();
+        return withLock(key, operation);
+      };
+      const removed: string[] = [];
+      const removeWorkspace = harness.config.removeWorkspace.bind(harness.config);
+      harness.config.removeWorkspace = async (id, options) => {
+        const moved = await removeWorkspace(id, options);
+        removed.push(id);
+        return moved;
+      };
+
+      const removingC = harness.service.remove("C");
+      await ledgers.reached;
+      const removingB = harness.service.remove("B");
+      // C resumes once B waits for C's lock, or (without that lock) once B is already removed.
+      await Promise.race([blocked.promise, removingB]);
+      ledgers.release();
+
+      expect((await removingC).success).toBe(true);
+      expect((await removingB).success).toBe(true);
+      expect(removed).toEqual(["C", "B"]);
+      expect(ledgers.cost.G).toBe(111);
+      await fsPromises.rm(projectDir, { recursive: true, force: true });
+    }
+  );
+
+  test("in G's checkout, B refuses while C borrows it, and each usage still reaches G", async () => {
     const projectDir = await fsPromises.mkdtemp(path.join(tmpdir(), "mux-remove-overlap-"));
-    // The ledgers read the config the harness creates with them.
     const configRef: { current?: Config } = {};
-    const ledgers = usageLedgers(configRef, "C");
+    // No removal waits here: the ledger pauses a workspace that none of them removes.
+    const ledgers = usageLedgers(configRef, "none");
     await using harness = await createWorkspaceServiceHarness({
       sessionUsageService: ledgers.service,
       sessionTimingService: timing,
     });
     configRef.current = harness.config;
-    const taskService = connect(harness.service, harness.config);
-    await saveChain(harness.config, projectDir);
+    connect(harness.service, harness.config);
+    await saveChain(harness.config, projectDir, true);
+    const ids = () =>
+      [...harness.config.loadConfigOrDefault().projects.values()]
+        .flatMap((project) => project.workspaces)
+        .map((workspace) => workspace.id);
 
-    // Signals when a removal would wait on a task-tree lock that another one holds.
-    const locks = (taskService as unknown as { workspaceTreeLifecycleLocks: MutexMap<string> })
-      .workspaceTreeLifecycleLocks;
-    const held = (locks as unknown as { locks: Map<string, unknown> }).locks;
-    const blocked = deferred();
-    const withLock = locks.withLock.bind(locks);
-    locks.withLock = (key, operation) => {
-      if (held.has(key)) blocked.resolve();
-      return withLock(key, operation);
-    };
-    const removed: string[] = [];
-    const removeWorkspace = harness.config.removeWorkspace.bind(harness.config);
-    harness.config.removeWorkspace = async (id, options) => {
-      const moved = await removeWorkspace(id, options);
-      removed.push(id);
-      return moved;
-    };
+    expect((await harness.service.remove("B", true)).success).toBe(false);
+    expect(ids()).toEqual(["G", "B", "C"]);
+    expect(ledgers.cost).toEqual({ G: 1, B: 10, C: 100 });
 
-    const removingC = harness.service.remove("C");
-    await ledgers.reached;
-    const removingB = harness.service.remove("B");
-    // C resumes once B waits for C's lock, or (without that lock) once B is already removed.
-    await Promise.race([blocked.promise, removingB]);
-    ledgers.release();
-
-    expect((await removingC).success).toBe(true);
-    expect((await removingB).success).toBe(true);
-    expect(removed).toEqual(["C", "B"]);
+    expect((await harness.service.remove("C")).success).toBe(true);
+    expect(ledgers.cost.B).toBe(110);
+    expect((await harness.service.remove("B")).success).toBe(true);
+    expect(ids()).toEqual(["G"]);
     expect(ledgers.cost.G).toBe(111);
     await fsPromises.rm(projectDir, { recursive: true, force: true });
   });
