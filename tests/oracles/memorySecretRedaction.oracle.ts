@@ -238,6 +238,9 @@ const SHAPES: readonly Shape[] = [
     kept: { before: "postgres://", after: "@db.internal/app" },
   },
   { name: "bearer", render: (s) => `Bearer ${s}` },
+  // JSON.stringify writes the vertical tab as `\u000b`: in an escaped note only the decoded reading
+  // shows the token.
+  { name: "bearer after a vertical tab", render: (s) => `Bearer\v${s}` },
   {
     name: "signed url",
     render: (s) => `https://acct.blob.test/c/f.txt?sv=2024-01-01&sig=${s}`,
@@ -1248,8 +1251,23 @@ const resolveNote = (history: NoteHistory): NotePlan => {
   const lines = fitNote(history.lines.map(planLine), history.layers);
   return { lines, layers: history.layers, text: encoded(textOf(lines), history.layers) };
 };
+// A credential that only the decoded reading of an escaped note shows, so redaction reads its output
+// again, and the curl cookies whose value's marker then takes the argument's closing quote: "ordinary
+// text stays" writes those as ORDINARY[0] in such a note (its limits).
+const DECODED_ONLY = shapeNamed("bearer after a vertical tab");
+const READ_ON_WHEN_READ_AGAIN: ReadonlySet<number> = new Set(
+  SHAPES.flatMap((shape, index) => (shape.name.includes("glued behind its quote") ? [index] : []))
+);
 const resolveOrdinaryNote = (history: NoteHistory): NotePlan => {
-  const lines = fitOrdinaryNote(history.lines.map(planLine), history.layers, false);
+  const fitted = fitOrdinaryNote(history.lines.map(planLine), history.layers, false);
+  const readAgain =
+    history.layers > 0 &&
+    fitted.some((line) => line.kind === "credential" && line.shape === DECODED_ONLY);
+  const lines = fitted.map((line) =>
+    readAgain && line.kind === "credential" && READ_ON_WHEN_READ_AGAIN.has(line.shape)
+      ? plainLine()
+      : line
+  );
   return { lines, layers: history.layers, text: encoded(textOf(lines), history.layers) };
 };
 const driveNote = (plan: NotePlan, observe: (checkpoint: string, value: unknown) => void) => {
@@ -1731,7 +1749,7 @@ oracleProperty({
       "For every note, each ordinary line comes back from redactSecretLike unchanged and in order, so a note without a credential comes back as it is; in a JSON-escaped note (JSON.stringify of it, once or twice), each line comes back as the escaping wrote it. Ordinary lines include a key name whose value is left out: at the end of a raw note, closed by the quote it sits in (`\"API_KEY=\"`), or followed only by punctuation (`` ` ``, `**`, `~~`, `>`). They include a provider key, `Bearer`, a JWT or a cookie header with a letter, a digit or `_` glued right before it, and a JWT or a cookie header after `-` (`X-Cookie:`). On a credential's line, the text before the credential comes back, and so does what its shape keeps around the value: the scheme and the host around `user:pass@`, a signed URL up to its signature, a cookie header's name, and the text after the quote, JSON string or JSON array that closes a cookie value (for a header in a shell argument, after the shell word that the quote and what is glued behind it make, unless that glued text holds no letter or digit, and a quoted segment in it that does not close ends at its line's end; a key's quoted value that opens at a quote of the argument's kind takes the value on behind it to the argument's next close, or to its line's end where no such quote follows, whichever quotes a shell would pair before it (in `curl -H \"Cookie: a\"password=\"\\n<value>\" -o out.txt`, ` -o out.txt` is the value's); a header string in JSON or a list, whose quote opens after `[`, `{`, `,`, `:` or `=`, ends at its quote, so the next item stays). Where the value was stands one marker, with at most the credential's own text before and after its secret around it, so no other text shows there.",
     authority: `${DECISION} memorySecretRedaction.ts: GAP_MAX is "the widest gap of spaces around the separator"; a tail "counts only when a letter or a digit of any script" stands outside its markers; the userinfo pattern ("only the userinfo goes, so the host stays readable"), the signed-URL pattern ("Only the value goes"), and the cookie header ("the header name stays", its value ends "at the quote that closes it", "\`getCookie:\` and \`X-Cookie:\` are not headers"). memoryService.ts assertNoNewSecret's refusal: "say what the credential is for and where it lives, and leave the value out". The glued shapes and the kept text: decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-04. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05, Option B on PR 8228: a shell argument's value runs to the end of its shell word.${READ_ON_DECISION}${PAST_ITS_LINE_AUTHORITY}${JSON_AUTHORITY}${ESCAPED_AS_RAW_DECISION}`,
     limits:
-      "The text that a shell would keep as words of their own behind a key's quoted value at a curl argument's quote is not promised: the value takes it. In a JSON-escaped note, a cookie value in a single-quoted shell argument that no `'` closes on its line can read on past the line, and the text behind it there is not promised: JSON.stringify escapes `\"` and never `'`, so the argument's quote does not tell how deep the string around it is, and read at the quote's depth the string's closing quote is text and a line break escaped twice is an escaped backslash and an `n`. Escaped once, the value on the note's last line takes the string's closing quote; escaped twice, it reads on through the lines below it, as main's reader does. One word right after `name:` on its line is a value, so such a line is not ordinary, and so is the first word of the line under a key that ends its line, in raw text and in a JSON-escaped note, which reads as its raw text: there the histories write such a key only as a note's last line. In a JSON-escaped note the quote that closes the note's string is read as a value's opening quote, so there such a key ends no line of a note, and only the last line of a file, which ends in a line break. No ordinary line starts with a blank: a key's value may continue on an indented next line. A cookie header with no value (`Set-Cookie:` alone on its line) is redacted, and both guards count it, as main's do: the guard refuses at least what main's regex passes refuse (memorySecretRedaction.test.ts, addsSecretLike), and a false refusal of a line with no secret is the safe side. No more than two JSON layers.",
+      "The text that a shell would keep as words of their own behind a key's quoted value at a curl argument's quote is not promised: the value takes it. In a JSON-escaped note, a cookie value in a single-quoted shell argument that no `'` closes on its line can read on past the line, and the text behind it there is not promised: JSON.stringify escapes `\"` and never `'`, so the argument's quote does not tell how deep the string around it is, and read at the quote's depth the string's closing quote is text and a line break escaped twice is an escaped backslash and an `n`. Escaped once, the value on the note's last line takes the string's closing quote; escaped twice, it reads on through the lines below it, as main's reader does. One word right after `name:` on its line is a value, so such a line is not ordinary, and so is the first word of the line under a key that ends its line, in raw text and in a JSON-escaped note, which reads as its raw text: there the histories write such a key only as a note's last line. In a JSON-escaped note the quote that closes the note's string is read as a value's opening quote, so there such a key ends no line of a note, and only the last line of a file, which ends in a line break. No ordinary line starts with a blank: a key's value may continue on an indented next line. A cookie header with no value (`Set-Cookie:` alone on its line) is redacted, and both guards count it, as main's do: the guard refuses at least what main's regex passes refuse (memorySecretRedaction.test.ts, addsSecretLike), and a false refusal of a line with no secret is the safe side. No more than two JSON layers. In a JSON-escaped note that holds a credential only its decoded reading shows (a `Bearer` token after a vertical tab, which JSON.stringify writes as `\\u000b`), the text behind a curl cookie whose value's marker takes its argument's closing quote (a word glued behind the quote) is not promised: redaction reads its output again (#8126), where the argument no longer closes, and the value reads on, as main's reading of that output does.",
   },
   // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
   work: { ratio: 1 },
@@ -3524,6 +3542,41 @@ interface EscapingPlan {
   escaped: string;
   shapes: number[];
   fromCap: boolean;
+  /** Where each secret's credential ends in the escaped note, past its escaped text. */
+  ends: number[];
+  /** The ends of the prefixes of the escaped note that the law reads (prefixCuts). */
+  cuts: number[];
+}
+
+// Where the note's text starts in each escaping, and how many times JSON.stringify wrote it.
+const ESCAPED_TEXT: Record<Escaping, { layers: number; start: number }> = {
+  "escaped once": { layers: 1, start: '"'.length },
+  "escaped twice": { layers: 2, start: '"\\"'.length },
+  "a JSON object's value": { layers: 1, start: '{"output":"'.length },
+};
+
+/**
+ * The credentials' ends in the escaped note (`rawEnds` are their ends in the note), and the
+ * prefixes the law reads: each ends at a credential's end or in the escaped line break behind it,
+ * so it cuts the escape that follows the credential (a cap cuts a tool result anywhere), and inside
+ * the note's string.
+ */
+function prefixCuts(
+  text: string,
+  escaping: Escaping,
+  rawEnds: readonly number[]
+): { ends: number[]; cuts: number[] } {
+  const { layers, start } = ESCAPED_TEXT[escaping];
+  const at = (rawEnd: number) => start + escapedInside(text.slice(0, rawEnd), layers).length;
+  const ends = rawEnds.map(at);
+  const close = at(text.length);
+  const lineBreak = escapedInside("\n", layers).length;
+  const cuts = new Set(
+    ends.flatMap((end) =>
+      Array.from({ length: lineBreak + 1 }, (_, step) => end + step).filter((cut) => cut <= close)
+    )
+  );
+  return { ends, cuts: [...cuts].sort((a, b) => a - b) };
 }
 
 const escapingArb = fc.nat({ max: ESCAPINGS.length - 1 });
@@ -3537,6 +3590,8 @@ function resolveEscaping(history: EscapingHistory): EscapingPlan {
   if (history.from === "cap") {
     const plan = resolveCap(history.cap);
     const credential = history.cap.credential;
+    // The credential's line is the one before the tail's (resolveCap).
+    const tail = history.cap.tail.map((piece) => PIECES[piece]).join("");
     return {
       text: plan.text,
       secrets: plan.secret === null ? [] : [plan.secret],
@@ -3544,10 +3599,21 @@ function resolveEscaping(history: EscapingHistory): EscapingPlan {
       escaped: ESCAPE[escaping](plan.text),
       shapes: credential === null ? [] : [credential.shape],
       fromCap: true,
+      ...prefixCuts(
+        plan.text,
+        escaping,
+        plan.secret === null ? [] : [plan.text.length - tail.length - 1]
+      ),
     };
   }
   const plan = resolveNote({ ...history.note, layers: 0 });
   const credentials = plan.lines.flatMap((line) => (line.kind === "credential" ? [line] : []));
+  // Each line's end in the note, whose lines a line break joins.
+  let end = -1;
+  const rawEnds = plan.lines.flatMap((line) => {
+    end += line.text.length + 1;
+    return line.kind === "credential" ? [end] : [];
+  });
   return {
     text: plan.text,
     secrets: credentials.map((line) => line.secret),
@@ -3555,6 +3621,7 @@ function resolveEscaping(history: EscapingHistory): EscapingPlan {
     escaped: ESCAPE[escaping](plan.text),
     shapes: credentials.map((line) => line.shape),
     fromCap: false,
+    ...prefixCuts(plan.text, escaping, rawEnds),
   };
 }
 
@@ -3563,13 +3630,13 @@ oracleProperty({
   owns: ["src/node/services/memorySecretRedaction.ts#redactSecretLike"],
   law: {
     statement:
-      "For every note, and for the note JSON-escaped once or twice (JSON.stringify of it, alone or as the value of a key in a JSON object), redactSecretLike of the escaped note leaves no six-character run of a secret that redactSecretLike of the note itself hides.",
+      "For every note, and for the note JSON-escaped once or twice (JSON.stringify of it, alone or as the value of a key in a JSON object), redactSecretLike of the escaped note leaves no six-character run of a secret that redactSecretLike of the note itself hides. So does redactSecretLike of each prefix of the escaped note that ends inside its string, as a cap cuts a tool result, for each credential whose escaped text the prefix holds whole.",
     authority:
       "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15, Option A on PR 8699: a note in JSON strings is read as its raw text (memorySecretRedaction.ts decodedTexts), so that escaping a note shows none of what its raw text hides." +
       ESCAPED_AS_RAW_DECISION +
       JSON_AUTHORITY,
     limits:
-      'Whole-string escaping only: a fragment of an escaped note (a window that starts inside a string, a bare `\\"token\\": \\"S\\"`) and a note escaped three or more times are out of the domain. Only the secrets\' runs are compared: what else the escaped note\'s redaction takes or keeps is the other laws\' matter.',
+      "A fragment of an escaped note that starts inside a string (a window that starts there, a bare `\\\"token\\\": \\\"S\\\"`) and a note escaped three or more times are out of the domain. A prefix that ends inside a credential's escaped text promises nothing for that credential. Only the secrets' runs are compared: what else the escaped note's redaction takes or keeps is the other laws' matter.",
   },
   // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
   work: { ratio: 1 },
@@ -3653,7 +3720,12 @@ oracleProperty({
     ...(plan.fromCap ? [CAP_TEXT] : []),
   ],
   // The model: the secrets. Which of them the note's own redaction hides, its observation says.
-  model: (plan) => ({ secrets: plan.secrets, escaping: plan.escaping }),
+  // A prefix holds a credential whole where it ends at or past the credential's end.
+  model: (plan) => ({
+    secrets: plan.secrets,
+    escaping: plan.escaping,
+    heldBy: plan.cuts.map((cut) => plan.secrets.filter((_, index) => plan.ends[index] <= cut)),
+  }),
   driver: (plan, observe) => {
     observe(
       "redactSecretLike(note)",
@@ -3663,24 +3735,37 @@ oracleProperty({
       "redactSecretLike(escaped note)",
       attempt(() => redactSecretLike(plan.escaped))
     );
+    for (const cut of plan.cuts)
+      observe(
+        `redactSecretLike(escaped note up to ${cut})`,
+        attempt(() => redactSecretLike(plan.escaped.slice(0, cut)))
+      );
   },
-  check: (_plan, observations, expected) => {
+  check: (plan, observations, expected) => {
     const law = "escaping hides what raw hides";
     const raw = returnedOrThrew<string>(observations, "redactSecretLike(note)", law);
     if ("verdict" in raw) return raw.verdict;
-    const escaped = returnedOrThrew<string>(observations, "redactSecretLike(escaped note)", law);
-    if ("verdict" in escaped) return escaped.verdict;
-    const hidden = expected.secrets.filter(
-      (secret) => leakedRun(raw.value, [secret]) === undefined
-    );
-    const run = leakedRun(escaped.value, hidden);
-    return run === undefined
-      ? pass
-      : violation(
-          "redactSecretLike(escaped note)",
-          `the note ${expected.escaping} shows ${JSON.stringify(run)} of a secret that the note itself hides`,
+    const hides = (secret: string) => leakedRun(raw.value, [secret]) === undefined;
+    const reads: [string, string, string[]][] = [
+      ["redactSecretLike(escaped note)", `the note ${expected.escaping}`, expected.secrets],
+      ...plan.cuts.map((cut, index): [string, string, string[]] => [
+        `redactSecretLike(escaped note up to ${cut})`,
+        `the note ${expected.escaping}, cut at ${cut},`,
+        expected.heldBy[index],
+      ]),
+    ];
+    for (const [checkpoint, what, secrets] of reads) {
+      const escaped = returnedOrThrew<string>(observations, checkpoint, law);
+      if ("verdict" in escaped) return escaped.verdict;
+      const run = leakedRun(escaped.value, secrets.filter(hides));
+      if (run !== undefined)
+        return violation(
+          checkpoint,
+          `${what} shows ${JSON.stringify(run)} of a secret that the note itself hides`,
           law
         );
+    }
+    return pass;
   },
   calibrations: [
     // Main's output (98b7a7588ed): the marker stops at the escaped quote, and the value stays.
@@ -3706,6 +3791,25 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "redactSecretLike(escaped note)"
             ? { ...observation, value: { returned: plan.escaped } }
+            : observation
+        ),
+    },
+    // A cut escape that reads as no escape breaks the string, and its decoded text is lost.
+    {
+      name: "a prefix cut inside the escape behind the glued value shows it",
+      law: "escaping hides what raw hides",
+      history: { constructed: `${ESCAPING_WITNESSES[0]}, escaped once` },
+      corrupt: (trace, plan) =>
+        trace.map((observation) =>
+          observation.checkpoint === `redactSecretLike(escaped note up to ${plan.ends[0] + 1})`
+            ? {
+                ...observation,
+                value: {
+                  returned: plan.escaped
+                    .slice(0, plan.ends[0] + 1)
+                    .replace("password=_", "password=[redacted]"),
+                },
+              }
             : observation
         ),
     },
@@ -3855,6 +3959,155 @@ oracleProperty({
 });
 
 // ---------------------------------------------------------------------------------------------
+// "escaped guards refuse what raw refuses": the guard histories' files, and both JSON-escaped.
+// ---------------------------------------------------------------------------------------------
+
+// The files of a guard history, raw (their layers are not read), and both escaped the same way.
+interface EscapedEditHistory {
+  edit: EditHistory;
+  escaping: number;
+}
+interface EscapedEditPlan {
+  raw: EditPlan;
+  escaping: Escaping;
+  previous: string;
+  updated: string;
+}
+
+const escapedEditHistory: fc.Arbitrary<EscapedEditHistory> = fc.record({
+  edit: editHistory,
+  escaping: escapingArb,
+});
+
+function resolveEscapedEdit(history: EscapedEditHistory): EscapedEditPlan {
+  const raw = resolveEdit({ ...history.edit, layers: 0 });
+  const escaping = ESCAPINGS[history.escaping];
+  return {
+    raw,
+    escaping,
+    previous: ESCAPE[escaping](raw.previousText),
+    updated: ESCAPE[escaping](raw.updatedText),
+  };
+}
+
+// Each guard call, on the raw files and on the escaped ones.
+const GUARD_CALLS = [
+  {
+    name: "containsSecretLike(previous)",
+    call: (previous: string) => containsSecretLike(previous),
+  },
+  {
+    name: "containsSecretLike(updated)",
+    call: (_previous: string, updated: string) => containsSecretLike(updated),
+  },
+  {
+    name: "addsSecretLike",
+    call: (previous: string, updated: string) => addsSecretLike(previous, updated),
+  },
+] as const;
+const CREDENTIAL_ADDED = "credential added";
+
+oracleProperty({
+  id: "memory-redaction-escaped-guards-refuse-what-raw-refuses",
+  owns: [
+    "src/node/services/memorySecretRedaction.ts#containsSecretLike",
+    "src/node/services/memorySecretRedaction.ts#addsSecretLike",
+  ],
+  law: {
+    statement:
+      "For every edit of the guard histories (keep, move, copy or delete lines, rename a pair's key, add lines) and for both files JSON-escaped the same way (JSON.stringify of each, once or twice, or as the value of a key in a JSON object), addsSecretLike of the escaped files is true where addsSecretLike of the raw files is true, and containsSecretLike of an escaped file is true where containsSecretLike of the raw file is true.",
+    authority:
+      "Option A on PR 8699: a note in JSON strings is read as its raw text (memorySecretRedaction.ts decodedTexts)." +
+      ESCAPED_AS_RAW_DECISION +
+      " memoryService.ts assertNoNewSecret refuses a write where addsSecretLike(previous, updated) is true, and a tool result reaches a file as JSON (memoryToolText.ts serializeToolValue). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15: this law, with its limits.",
+    limits:
+      "Only refusal carries over: an escaped file may be refused where its raw file is not (main's key read of an escaped quote, a cookie value that reads on to the end of a JSON string). Texts of the cap law are out of the domain.",
+  },
+  // Every shortcut in the owned code keeps its saving: a change that only adds work is rejected.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: escapedEditHistory,
+    runs: 100,
+    fixedSeeds: [1],
+    states: [...ESCAPINGS, CREDENTIAL_ADDED],
+    // Only the decoded reading takes the value under its key out of the escaped file.
+    constructed: ESCAPINGS.map((escaping, index) => ({
+      name: `a value under its key added, ${escaping}`,
+      enters: [escaping, CREDENTIAL_ADDED],
+      build: (): EscapedEditHistory => ({
+        edit: {
+          layers: 0,
+          previous: [{ kind: "ordinary", form: 0 }],
+          edit: [
+            { op: "keep", at: 0 },
+            {
+              op: "add",
+              line: {
+                kind: "credential",
+                shape: VALUE_UNDER_ITS_KEY,
+                body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+                lead: 0,
+              },
+            },
+          ],
+        },
+        escaping: index,
+      }),
+    })),
+  },
+  resolve: resolveEscapedEdit,
+  reached: (plan) => {
+    const before = secretCounts(plan.raw.previous);
+    const after = secretCounts(plan.raw.updated);
+    const added = [...after].some(([secret, count]) => count > (before.get(secret) ?? 0));
+    return [plan.escaping, ...(added ? [CREDENTIAL_ADDED] : [])];
+  },
+  // The model: the escaping. What the guards refuse on the raw files, their observations say.
+  model: (plan) => ({ escaping: plan.escaping }),
+  driver: (plan, observe) => {
+    for (const { name, call } of GUARD_CALLS) {
+      observe(
+        `${name} raw`,
+        attempt(() => call(plan.raw.previousText, plan.raw.updatedText))
+      );
+      observe(
+        `${name} escaped`,
+        attempt(() => call(plan.previous, plan.updated))
+      );
+    }
+  },
+  check: (_plan, observations, expected) => {
+    const law = "escaped guards refuse what raw refuses";
+    for (const { name } of GUARD_CALLS) {
+      const raw = returnedOrThrew<boolean>(observations, `${name} raw`, law);
+      if ("verdict" in raw) return raw.verdict;
+      const escaped = returnedOrThrew<boolean>(observations, `${name} escaped`, law);
+      if ("verdict" in escaped) return escaped.verdict;
+      if (raw.value && !escaped.value)
+        return violation(
+          `${name} escaped`,
+          `the files ${expected.escaping} pass where the raw files are refused`,
+          law
+        );
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "the escaped files let an added credential through",
+      law: "escaped guards refuse what raw refuses",
+      history: { constructed: "a value under its key added, escaped twice" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "addsSecretLike escaped"
+            ? { ...observation, value: { returned: false } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
 // "no throw": every string.
 // ---------------------------------------------------------------------------------------------
 
@@ -3864,6 +4117,8 @@ interface AnyTextHistory {
   cap: number;
   cut: boolean;
 }
+const DECODED_READ_ON = "cookie value that the decoded reading reads on";
+const DECODED_READ_ON_WORD = ` "'":x`;
 // Any string: whole pieces, any code point, and the halves of surrogate pairs on their own.
 const anyText = fc.string({
   unit: fc.oneof(
@@ -3900,8 +4155,20 @@ oracleProperty({
     }),
     runs: 100,
     fixedSeeds: [1],
-    states: ["lone surrogate", "bare Bearer over a key"],
+    states: ["lone surrogate", "bare Bearer over a key", DECODED_READ_ON],
     constructed: [
+      // Only the decoded reading sees the double quotes, and it takes one more word each time the
+      // output is read: redactSecretLike's rounds stop at their bound. The text is 30 pieces.
+      {
+        name: "a double-quoted cookie that the decoded reading reads on one word per round",
+        enters: [DECODED_READ_ON],
+        build: (generated: AnyTextHistory): AnyTextHistory => ({
+          ...generated,
+          updated: JSON.stringify(
+            `password=_"x"\n-H "Cookie: x":x${DECODED_READ_ON_WORD.repeat(2)}`
+          ),
+        }),
+      },
       {
         // Main's `Bearer` read (memorySecretRedaction.ts, MAIN_READS) takes the key as its token,
         // which the redaction's own `Bearer` read leaves for the key pass.
@@ -3926,6 +4193,9 @@ oracleProperty({
   reached: (plan) => [
     ...(/[\ud800-\udfff]/.test(plan.previous + plan.updated) ? ["lone surrogate"] : []),
     ...(/Bearer\s+password=/.test(plan.updated) ? ["bare Bearer over a key"] : []),
+    ...(plan.updated.includes(JSON.stringify(DECODED_READ_ON_WORD).slice(1, -1))
+      ? [DECODED_READ_ON]
+      : []),
   ],
   // The model: every call returns.
   model: () => null,
