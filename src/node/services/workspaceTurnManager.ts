@@ -37,6 +37,7 @@ import {
   SUBAGENT_FAILURE_ENVELOPE_TAG,
   parseSubagentReportEnvelope,
 } from "@/common/utils/subagentReportEnvelope";
+import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import { WORKSPACE_TURN_TASK_TAGS } from "@/constants/workspaceTags";
 import { log } from "@/node/services/log";
 // Outside the agent loop: WorkspaceTurnManager passes the host's runtimes (nodeRuntimeFactory) to agent and skill reads.
@@ -53,7 +54,11 @@ import { resolveAgentInheritanceChain } from "@/node/services/agentDefinitions/r
 import { isAgentEffectivelyDisabled } from "@/node/services/agentDefinitions/agentEnablement";
 import { resolveAgentVisibility } from "@/node/services/agentDefinitions/agentVisibility";
 import { isWorkspaceProjectTrustedIn } from "@/node/utils/projectTrust";
-import { createRuntimeContextForWorkspace } from "@/node/runtime/runtimeHelpers";
+import {
+  createRuntimeContextForWorkspace,
+  createRuntimeForWorkspace,
+  type WorkspaceMetadataForRuntime,
+} from "@/node/runtime/runtimeHelpers";
 import {
   formatRuntimeUnreachableError,
   isRuntimeTransportError,
@@ -62,8 +67,10 @@ import {
 import {
   coerceNonEmptyString,
   readWorkspaceBranch,
+  runsInSharedCheckout,
   tryReadGitBranchMatchesOrigin,
   tryReadGitCurrentBranch,
+  tryReadGitHeadCommitSha,
   tryReadGitPathsClean,
   findWorkspaceEntry,
   getTaskDepthFromConfig,
@@ -182,6 +189,7 @@ type WorkspaceTurnSettlementCause =
         | "creation-validation-failure"
         | "launch-canceled"
         | "send-failure"
+        | "pre-stream-failure"
         | "stale-history-recovery"
         | "stale-restart"
         | "correlated-stream-end"
@@ -206,6 +214,7 @@ const WORKSPACE_TURN_SETTLEMENT_CAUSES: Record<WorkspaceTurnSettlementCause["kin
   "creation-validation-failure": true,
   "launch-canceled": true,
   "send-failure": true,
+  "pre-stream-failure": true,
   "stale-history-recovery": true,
   "stale-restart": true,
   "correlated-stream-end": true,
@@ -217,6 +226,20 @@ const WORKSPACE_TURN_SETTLEMENT_CAUSES: Record<WorkspaceTurnSettlementCause["kin
   "manual-supersession": true,
   "uncorrelated-conservative-fallback": true,
 };
+
+/**
+ * Settlements that run inside a callback of the target's own send: its acceptance or cancel, its
+ * failure before the stream starts, or its continuation's failure. That send's preparation still
+ * holds the target session's physical lease, and removing the session joins it, so the disposable
+ * target is removed after the callback returns (deferWorkspaceCleanup), never inside it: a removal
+ * there would wait on itself, so the send, the turn's creation and the task call that made it
+ * would never return (#5029).
+ */
+const SETTLED_INSIDE_TARGET_SEND: ReadonlySet<WorkspaceTurnSettlementCause["kind"]> = new Set([
+  "launch-canceled",
+  "pre-stream-failure",
+  "continuation-failure",
+]);
 
 interface WorkspaceLifecycleTarget {
   taskId?: string;
@@ -1297,6 +1320,26 @@ function remoteBoxDeletionRefusal(
     return 'Coder workspace archive behavior is set to "Delete", which would permanently delete the dedicated remote Coder workspace without user confirmation (unarchive cannot recreate it). Ask the user to archive this workspace manually or change the Coder archive behavior to "Keep" or "Stop".';
   }
   return undefined;
+}
+
+/**
+ * The runtime and checkout a turn target's base is read through: its config row's, on the runtime
+ * create() returned when the turn made it (a later edit of the row does not redirect the read).
+ */
+function baseReadTarget(
+  row: NonNullable<ReturnType<typeof findWorkspaceEntry>>,
+  createdRuntimeConfig: RuntimeConfig | undefined
+): (WorkspaceMetadataForRuntime & { namedWorkspacePath: string }) | undefined {
+  const name = coerceNonEmptyString(row.workspace.name);
+  const namedWorkspacePath = coerceNonEmptyString(row.workspace.path);
+  if (name == null || namedWorkspacePath == null) return undefined;
+  return {
+    id: row.workspace.id,
+    runtimeConfig: createdRuntimeConfig ?? row.workspace.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG,
+    projectPath: row.projectPath,
+    name,
+    namedWorkspacePath,
+  };
 }
 
 /**
@@ -2787,6 +2830,9 @@ export class WorkspaceTurnManager {
       ) {
         maySupersedeTaskId = activeWorkspaceTurn.handleId;
       }
+      // A target created before turns recorded their base: without one its patch would reach back
+      // to where it branched, past work its owner already took. Its HEAD now is this turn's base.
+      await this.recordTargetBase(ownerWorkspaceId, existingWorkspaceId);
     } else {
       let ownerContext: WorkspaceTurnAgentContext | undefined;
       // The requested agent's subagent.skip_init_hook (checkWorkspaceTurnAgentInOwner).
@@ -2914,6 +2960,7 @@ export class WorkspaceTurnManager {
       createdWorkspace = true;
       createdTargetBranch = createResult.data.createdBranch === true;
       if (args.workspace?.disposable !== true) this.creationConsentFinalizers.add(handleId);
+      await this.recordTargetBase(ownerWorkspaceId, targetWorkspaceId, createResult.data.metadata);
       if (requestedAgentId != null && ownerContext != null) {
         // Post-create stage: re-validate against the TARGET checkout — project-local agent
         // definitions can diverge across branches/worktrees, so owner-path resolution is not
@@ -3434,7 +3481,7 @@ export class WorkspaceTurnManager {
             error,
           };
           await this.settleWorkspaceTurn({
-            cause: { kind: "send-failure" },
+            cause: { kind: "pre-stream-failure" },
             record: current,
             next,
             waiterSettlement: { status: "error", error: new Error(error) },
@@ -3775,6 +3822,8 @@ export class WorkspaceTurnManager {
       return;
     }
     try {
+      // generate() reads the target's row and checkout: removing it mid-generation fails the patch.
+      await this.taskHost.waitForPatchGeneration(record.workspaceId);
       const removeResult = await this.workspaceService.remove(record.workspaceId, true);
       if (!removeResult.success) {
         log.error("Workspace turn cleanup: failed to remove disposable workspace", {
@@ -4093,6 +4142,138 @@ export class WorkspaceTurnManager {
     }
   }
 
+  /**
+   * Whether a turn's target runs in its owner's checkout, so its commits are already there and it
+   * has no patch: it runs in a shared checkout (isolation "none", or a project directory, as a new
+   * workspace on the local runtime is; runsInSharedCheckout) that is the owner's, since the target
+   * is the owner's own (a turn's, with no parent, or its child). A grandchild with isolation "none"
+   * runs in its parent's checkout instead.
+   */
+  workspaceTurnTargetSharesOwnerCheckout(workspaceId: string, ownerWorkspaceId: string): boolean {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    return (
+      target != null &&
+      (target.parentWorkspaceId == null || target.parentWorkspaceId === ownerWorkspaceId) &&
+      runsInSharedCheckout(target)
+    );
+  }
+
+  /**
+   * Whether a turn's target has had no turn but the owner's one turn that created it, so the
+   * target's patch in the owner's store (every commit since the base that turn recorded) is that
+   * turn's alone. It counts the owner's records: the owner rule admits a turn on a parentless
+   * target only when the owner's record of its creating turn exists, so another owner's turn never
+   * runs there, and no record is ever pruned while its owner lives. A record file the store cannot
+   * read, or a listing of the owner's records that fails, may hide another turn there, so either
+   * fails the check closed. A target with a parent (a sub-agent a turn continued) has had its own
+   * runs.
+   */
+  async workspaceTurnTargetHadOneTurn(
+    workspaceId: string,
+    ownerWorkspaceId: string
+  ): Promise<boolean> {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    if (target?.parentWorkspaceId != null) return false;
+    const turns = await this.taskHandleStore
+      .scanWorkspaceTurns(ownerWorkspaceId)
+      .catch((error: unknown) => {
+        log.warn("Counting a turn target's turns failed; it hands back no patch", {
+          ownerWorkspaceId,
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+        return { records: [], complete: false };
+      });
+    return (
+      turns.complete &&
+      turns.records.filter((turn) => turn.workspaceId === workspaceId).length === 1
+    );
+  }
+
+  /**
+   * A completed turn on a target with no parent (one a workspace turn created) refreshes that
+   * target's running patch in its owner's store, as a sub-agent's continuation refreshes its patch
+   * in its parent's (markDirectParentDeliveryOwed). Called before the terminal record is written,
+   * so a reader that sees the turn completed also sees the patch, pending or settled.
+   */
+  private async startOwnerPatchGeneration(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    if (record.status !== "completed") return;
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
+    if (
+      target == null ||
+      target.workspace.parentWorkspaceId != null ||
+      this.workspaceTurnTargetSharesOwnerCheckout(record.workspaceId, record.ownerWorkspaceId)
+    ) {
+      return;
+    }
+    await this.taskHost.maybeStartPatchGenerationForReportedTask(record.workspaceId, {
+      refreshForContinuation: true,
+      ownerWorkspaceId: record.ownerWorkspaceId,
+      agentId: record.finalMessageRef?.agentId,
+    });
+  }
+
+  /**
+   * Each target whose patch a completed workspace turn keeps in its owner's store, once per owner
+   * and target: startup recovery resumes a patch left pending. A sub-agent target's patch is its
+   * parent's (its own recovery), and one on its owner's checkout has none. A target that is gone
+   * stays, so its pending patch can fail.
+   */
+  async listCompletedTurnPatchTargets(): Promise<
+    Array<{ ownerWorkspaceId: string; workspaceId: string; archived: boolean }>
+  > {
+    const cfg = this.config.loadConfigOrDefault();
+    const records = await this.taskHandleStore.listAllWorkspaceTurns({ statuses: ["completed"] });
+    const targets = new Map<
+      string,
+      { ownerWorkspaceId: string; workspaceId: string; archived: boolean }
+    >();
+    for (const record of records) {
+      const target = findWorkspaceEntry(cfg, record.workspaceId)?.workspace;
+      if (
+        target?.parentWorkspaceId != null ||
+        this.workspaceTurnTargetSharesOwnerCheckout(record.workspaceId, record.ownerWorkspaceId)
+      ) {
+        continue;
+      }
+      targets.set(`${record.ownerWorkspaceId}/${record.workspaceId}`, {
+        ownerWorkspaceId: record.ownerWorkspaceId,
+        workspaceId: record.workspaceId,
+        archived: target != null && isWorkspaceArchived(target.archivedAt, target.unarchivedAt),
+      });
+    }
+    return [...targets.values()];
+  }
+
+  /**
+   * The key of the patch a task ID names in its owner's store. A workspace turn's patch is kept
+   * under its target workspace, so the handle ID a turn's result shows applies as given, but only
+   * when that patch is the turn's alone (workspaceTurnTargetHadOneTurn), as task_await hands it
+   * back; else the handle names its target, whose ID applies the patch. Any other ID (and a handle
+   * this owner does not own) names itself. So does a handle whose record cannot be read: as on
+   * main, where an apply never reads it, no patch is kept under that ID, so the apply refuses.
+   */
+  async resolveWorkspaceTurnPatchKey(
+    ownerWorkspaceId: string,
+    taskId: string
+  ): Promise<{ patchKey: string } | { sharedTargetWorkspaceId: string }> {
+    if (!isWorkspaceTurnTaskId(taskId)) return { patchKey: taskId };
+    const record = await this.taskHandleStore
+      .getWorkspaceTurn(ownerWorkspaceId, taskId)
+      .catch((error: unknown) => {
+        log.warn("Reading a workspace turn handle to apply its patch failed", {
+          ownerWorkspaceId,
+          taskId,
+          error: getErrorMessage(error),
+        });
+        return null;
+      });
+    if (record == null) return { patchKey: taskId };
+    return (await this.workspaceTurnTargetHadOneTurn(record.workspaceId, ownerWorkspaceId))
+      ? { patchKey: record.workspaceId }
+      : { sharedTargetWorkspaceId: record.workspaceId };
+  }
+
   private assertWorkspaceTurnSettlementCause(cause: WorkspaceTurnSettlementCause): void {
     assert(
       cause != null &&
@@ -4297,6 +4478,7 @@ export class WorkspaceTurnManager {
           nextRecord.terminalAttentionNotifiedAt ??= getIsoNow();
         }
         await this.markDirectParentDeliveryOwed(nextRecord, current, resettleStaleTerminal);
+        await this.startOwnerPatchGeneration(nextRecord);
         await using _publishing = this.deferTurnOwnerLockRelease(nextRecord.handleId);
         await this.taskHandleStore.upsertWorkspaceTurn(nextRecord);
         await this.updateAgentTaskExecutionState(
@@ -4320,9 +4502,8 @@ export class WorkspaceTurnManager {
           params.record.ownerWorkspaceId
         );
         this.taskHost.markTaskForegroundRelevant(params.record.handleId);
-        // A preparation/queue failure callback still owns the target session's physical
-        // lease. Removing that session here would join this very callback under the lock.
-        if (params.cause.kind !== "continuation-failure") {
+        // See SETTLED_INSIDE_TARGET_SEND: such a settlement removes the target after the lock.
+        if (!SETTLED_INSIDE_TARGET_SEND.has(params.cause.kind)) {
           await this.cleanupDisposableWorkspaceTurn(nextRecord);
         }
         this.taskHost.scheduleMaybeStartQueuedTasks();
@@ -4443,7 +4624,7 @@ export class WorkspaceTurnManager {
     } finally {
       // Register after lock release even when notification bookkeeping throws. The service
       // owns the original job independently; cleanup rechecks live successor ownership.
-      if (params.cause.kind === "continuation-failure" && settledRecord?.disposableWorkspace) {
+      if (SETTLED_INSIDE_TARGET_SEND.has(params.cause.kind) && settledRecord?.disposableWorkspace) {
         this.workspaceService.deferWorkspaceCleanup(() =>
           this.cleanupDisposableWorkspaceTurn(settledRecord)
         );
@@ -4612,6 +4793,8 @@ export class WorkspaceTurnManager {
     ) {
       const recovered = await this.recoverTerminalWorkspaceTurnFromHistory(record);
       if (recovered != null) {
+        // Before the record, as in settleWorkspaceTurn: a reader that sees it completed sees its patch.
+        await this.startOwnerPatchGeneration(recovered);
         await this.taskHandleStore.upsertWorkspaceTurn(recovered);
         await this.cleanupDisposableWorkspaceTurn(recovered);
         const active = this.activeWorkspaceTurnHandleByWorkspaceId.get(record.workspaceId);
@@ -4867,6 +5050,7 @@ export class WorkspaceTurnManager {
           refreshForContinuation: true,
         });
       }
+      await this.startOwnerPatchGeneration(recovered);
       log.debug("Workspace turn repaired from self-healed child history", {
         handleId: record.handleId,
         workspaceId: record.workspaceId,
@@ -6574,6 +6758,56 @@ export class WorkspaceTurnManager {
       }
     );
     return withInitWrites(created, newCheckoutInitWrites(owner.runtimeConfig, params.skipInitHook));
+  }
+
+  /**
+   * Records a target's HEAD as the base of its running patch (taskBaseCommitSha), as a sub-agent's
+   * launch reads it once its fork made the checkout: before the first prompt can commit. SSH and
+   * Docker make a created target's checkout in the init create() started, so the read waits for
+   * that checkout and every tool waits for the read (InitStateManager.runWhenCheckoutReady). A
+   * read that fails records nothing, and a target with no base makes no patch. One on its owner's
+   * checkout has no patch, and a scratch chat no HEAD.
+   */
+  private async recordTargetBase(
+    ownerWorkspaceId: string,
+    targetWorkspaceId: string,
+    created?: FrontendWorkspaceMetadata
+  ): Promise<void> {
+    if (!this.targetLacksBase(ownerWorkspaceId, targetWorkspaceId)) return;
+    const readBase = () => this.readTargetBase(targetWorkspaceId, created);
+    if (!this.initStateManager.runWhenCheckoutReady(targetWorkspaceId, readBase)) await readBase();
+  }
+
+  /** A turn's own target (no parent) off its owner's checkout, with no base recorded yet. */
+  private targetLacksBase(ownerWorkspaceId: string, targetWorkspaceId: string): boolean {
+    const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), targetWorkspaceId);
+    return (
+      target != null &&
+      target.workspace.parentWorkspaceId == null &&
+      coerceNonEmptyString(target.workspace.taskBaseCommitSha) == null &&
+      !this.workspaceTurnTargetSharesOwnerCheckout(targetWorkspaceId, ownerWorkspaceId)
+    );
+  }
+
+  private async readTargetBase(
+    targetWorkspaceId: string,
+    created: FrontendWorkspaceMetadata | undefined
+  ): Promise<void> {
+    const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), targetWorkspaceId);
+    const target = row != null ? baseReadTarget(row, created?.runtimeConfig) : undefined;
+    if (target == null) return;
+    const base = await tryReadGitHeadCommitSha(
+      createRuntimeForWorkspace(target),
+      target.namedWorkspacePath
+    );
+    if (base == null) return;
+    await this.taskHost.editWorkspaceEntry(
+      targetWorkspaceId,
+      (workspace) => {
+        workspace.taskBaseCommitSha = base;
+      },
+      { allowMissing: true }
+    );
   }
 
   async countActiveWorkspaceTurns(

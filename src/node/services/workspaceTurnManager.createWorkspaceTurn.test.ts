@@ -55,6 +55,39 @@ function makeCreateMockReturning(result: Result<{ metadata: WorkspaceMetadata }>
   return mock((): Promise<Result<{ metadata: WorkspaceMetadata }>> => Promise.resolve(result));
 }
 
+type SendCallbacks = Partial<
+  Record<"onAccepted", () => Promise<void> | void> &
+    Record<"onAcceptedPreStreamFailure", (error: SendMessageError) => Promise<void> | void> &
+    Record<"onCanceled", (reason: string) => Promise<void> | void>
+>;
+
+/**
+ * A send and a removal that waits for that send, as the real removal does (#5029): removal
+ * disposes the workspace's session (WorkspaceService.removeSingleWorkspaceUnlocked awaits
+ * disposeSession, which awaits AgentSession.dispose), and disposal drains the session's execution
+ * leases (TurnCoordinator.drain). AgentSession.completePreparation holds one of them while it runs
+ * the send's onAcceptedPreStreamFailure, and the preparation runs onCanceled under it too.
+ */
+function removalJoiningItsSend(
+  send: (callbacks: SendCallbacks | undefined) => Promise<Result<void, SendMessageError>>
+) {
+  let sendInFlight: Promise<unknown> = Promise.resolve();
+  const removed = Promise.withResolvers<string>();
+  return {
+    sendMessage: mock((...args: unknown[]) => {
+      const sent = send(args[3] as SendCallbacks | undefined);
+      sendInFlight = sent;
+      return sent;
+    }),
+    remove: mock(async (workspaceId: string): Promise<Result<void>> => {
+      await sendInFlight;
+      removed.resolve(workspaceId);
+      return Ok(undefined);
+    }),
+    removed: removed.promise,
+  };
+}
+
 describe("WorkspaceTurnManager", () => {
   let rootDir: string;
 
@@ -1073,6 +1106,7 @@ describe("WorkspaceTurnManager", () => {
       getInitState: mock((workspaceId: string) =>
         workspaceId === "childworkspace" ? { status: "running" } : undefined
       ),
+      runWhenCheckoutReady: mock(() => false),
       readInitStatus: mock(() => Promise.resolve(null)),
     } as unknown as InitStateManager;
     const { taskService } = createWorkspaceTurnManagerHarness(config, {
@@ -1690,6 +1724,62 @@ describe("WorkspaceTurnManager", () => {
       workspaceId: "childworkspace",
     });
   });
+
+  // A settlement inside a callback of the target's own send must not remove a disposable target
+  // there: the removal would wait on that send (removalJoiningItsSend), so the send, the turn's
+  // creation and the task tool call that made it would never return.
+  test.each<{
+    label: string;
+    status: WorkspaceTurnTaskHandleRecord["status"];
+    send: (callbacks: SendCallbacks | undefined) => Promise<Result<void, SendMessageError>>;
+  }>([
+    {
+      label: "fails before its stream starts",
+      status: "error",
+      send: async (callbacks) => {
+        await callbacks?.onAccepted?.();
+        await callbacks?.onAcceptedPreStreamFailure?.({
+          type: "unknown",
+          raw: "Runtime startup failed",
+        });
+        return Ok(undefined);
+      },
+    },
+    {
+      label: "is canceled",
+      status: "interrupted",
+      send: async (callbacks) => {
+        await callbacks?.onCanceled?.("Send refused before acceptance");
+        return Err({ type: "unknown", raw: "Send refused before acceptance" });
+      },
+    },
+  ])(
+    "a disposable turn whose send $label inside it returns and removes its target",
+    async ({ status, send }) => {
+      const config = await createTestConfig(rootDir);
+      stubStableIds(config, ["handle", "turn"]);
+      const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+      const removal = removalJoiningItsSend(send);
+      const workspaceMocks = createWorkspaceServiceMocks({
+        create: makeWorkspaceTurnCreateMock(config, projectPath),
+        sendMessage: removal.sendMessage,
+        remove: removal.remove,
+      });
+      const { taskService } = createWorkspaceTurnManagerHarness(config, {
+        workspaceService: workspaceMocks.workspaceService,
+      });
+
+      await taskService.createWorkspaceTurn({
+        ownerWorkspaceId: parentId,
+        prompt: "Summarize",
+        title: "Workspace turn",
+        workspace: { mode: "new", disposable: true },
+      });
+
+      expect((await workspaceTurnSnapshot(taskService, parentId))?.status).toBe(status);
+      expect(await removal.removed).toBe("childworkspace");
+    }
+  );
 
   test("createWorkspaceTurn reprompts only owner-created existing workspaces", async () => {
     const config = await createTestConfig(rootDir);

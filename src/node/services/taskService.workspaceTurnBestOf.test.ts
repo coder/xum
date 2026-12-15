@@ -3,6 +3,8 @@
 // creator once per group: in the foreground call, in task_await, in a background call's wake and in
 // a bash-only call. The group is keyed by the creator, which owns the candidates' handle records;
 // sub-agent groups keep their parent key and are held on their own.
+import * as path from "node:path";
+
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
 
@@ -49,6 +51,8 @@ import {
   createWorkspaceServiceForTest,
 } from "@/node/services/workspaceService.testHarness";
 import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
+import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import { upsertSubagentGitPatchArtifact } from "@/node/services/subagentGitPatchArtifacts";
 
 let rootDir: string;
 beforeEach(async () => {
@@ -170,6 +174,8 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
     config,
     creator,
     projectPath,
+    /** The creator's session dir, whose patch store task_await reads a turn's patch from. */
+    sessionDir: toolConfig.workspaceSessionDir ?? "",
     historyService,
     workspaceService,
     taskService,
@@ -420,6 +426,69 @@ describe("a best-of 3 of workspace turns", () => {
     // task_await delivered the group, so no wake follows.
     await flushTerminalAttentionDrains(s.taskService);
     expect(s.wakes()).toEqual([]);
+  });
+
+  // A candidate hands back its own patch, as a lone turn does: the one the creator's store keeps
+  // under its target workspace, also once a snapshot held its result for the group.
+  test("task_await returns each candidate's own patch, a held one's too", async () => {
+    const s = await setUp();
+    await s.runTask({ ...BEST_OF_3, run_in_background: true });
+    const candidates = await s.candidates();
+    // Each on a checkout of its own: on the creator's local runtime a candidate's workspace is the
+    // project directory, the creator's checkout, which hands back no patch.
+    await s.config.editConfig((cfg) => {
+      for (const workspace of cfg.projects.get(s.projectPath)?.workspaces ?? []) {
+        if (candidates.some((record) => record.workspaceId === workspace.id)) {
+          workspace.runtimeConfig = { type: "worktree", srcBaseDir: path.join(rootDir, "src") };
+        }
+      }
+      return cfg;
+    });
+    // Each candidate's settlement generates its patch into the creator's store, keyed by its target.
+    const patchStarts = spyOn(
+      s.taskService,
+      "maybeStartPatchGenerationForReportedTask"
+    ).mockImplementation(async (workspaceId, options) => {
+      const index = candidates.findIndex((record) => record.workspaceId === workspaceId);
+      if (index < 0 || options?.ownerWorkspaceId !== s.creator) return;
+      await upsertSubagentGitPatchArtifact({
+        locks: nodeSessionLocks,
+        workspaceId: s.creator,
+        workspaceSessionDir: s.sessionDir,
+        childTaskId: workspaceId,
+        updater: () => ({
+          childTaskId: workspaceId,
+          parentWorkspaceId: s.creator,
+          createdAtMs: 1,
+          updatedAtMs: Date.now(),
+          status: "ready",
+          projectArtifacts: [],
+          readyProjectCount: 0,
+          failedProjectCount: 0,
+          skippedProjectCount: 0,
+          totalCommitCount: index + 1,
+        }),
+      });
+    });
+    const [first, second, third] = candidates;
+
+    await s.finish(first, "answer 0");
+    expect((await s.taskAwait([first.handleId], 0)).map((result) => result.status)).toEqual([
+      "running",
+      "running",
+      "running",
+    ]);
+    const awaited = s.taskAwait([first.handleId], 60);
+    await s.finish(second, "answer 1");
+    await s.finish(third, "answer 2");
+
+    const handedBack = (await awaited).map((result) => {
+      const patch = (result.artifacts as { gitFormatPatch?: { childTaskId: string } } | undefined)
+        ?.gitFormatPatch;
+      return [result.taskId, patch?.childTaskId];
+    });
+    expect(handedBack).toEqual(candidates.map((record) => [record.handleId, record.workspaceId]));
+    patchStarts.mockRestore();
   });
 
   test("a task_await that times out after one candidate finished leaves the group's one wake naming all three", async () => {
