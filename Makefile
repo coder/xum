@@ -497,7 +497,7 @@ build-static: ## Copy static assets to dist
 	@# Not public/service-worker.js: build-renderer's Vite copy is stamped with the build (#6867).
 	@find public -mindepth 1 -maxdepth 1 ! -name service-worker.js -exec cp -r {} dist/ \;
 
-build-docker-runtime: build-main build-renderer build-static dist/runtime/server-bundle.js dist/runtime/tokenizer.worker.js dist/runtime/mcpIconDecode.js dist/runtime/analyticsWorker.js dist/runtime/historyIndexWorker.js dist/static/.copied ## Build Docker runtime artifacts
+build-docker-runtime: build-main build-renderer build-static dist/runtime/server-bundle.js dist/runtime/tokenizer.worker.js dist/runtime/mcpIconDecode.js dist/runtime/analyticsWorker.js dist/runtime/historyIndexWorker.js dist/runtime/emscripten-module.wasm dist/static/.copied ## Build Docker runtime artifacts
 
 verify-docker-runtime-artifacts: build-docker-runtime ## Verify required Docker runtime artifacts exist
 	@$(SERVICE_WORKER_STAMP_CHECK)
@@ -510,6 +510,7 @@ verify-docker-runtime-artifacts: build-docker-runtime ## Verify required Docker 
 	@test -f dist/runtime/mcpIconDecode.js
 	@test -f dist/runtime/analyticsWorker.js
 	@test -f dist/runtime/historyIndexWorker.js
+	@test -f dist/runtime/emscripten-module.wasm
 	@test -f dist/workers/staticRowTree.worker.js
 	@test -f dist/static/splash.html
 
@@ -554,6 +555,12 @@ dist/runtime/historyIndexWorker.js: build-main
 	@test -f dist/node/services/historyIndex/historyIndexWorker.js
 	@mkdir -p dist/runtime
 	@$(ESBUILD_BIN) dist/node/services/historyIndex/historyIndexWorker.js $(ESBUILD_HISTORY_INDEX_WORKER_FLAGS)
+
+# QuickJS (workflows, plugin hooks): server-bundle.js inlines the emscripten glue of
+# @jitl/quickjs-wasmfile-release-asyncify, and the glue reads its wasm from the bundle's directory.
+dist/runtime/emscripten-module.wasm: node_modules/.installed
+	@mkdir -p dist/runtime
+	@cp node_modules/@jitl/quickjs-wasmfile-release-asyncify/dist/emscripten-module.wasm $@
 
 .PHONY: test-mcp-icon-electron
 test-mcp-icon-electron: dist/runtime/mcpIconDecode.js ## Verify emitted and bundled icon workers with Electron's executable
