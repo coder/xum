@@ -360,9 +360,9 @@ export class TaskHandleStore {
 
   /**
    * listWorkspaceTurns plus whether every handle file of the owner was read. A file it skips
-   * (corrupt, refused by the strict schema, as a newer build's record is, or mismatched) may be any
-   * turn; `complete` lets a caller that must count every turn, such as the one-turn check of a
-   * turn's patch (workspaceTurnTargetHadOneTurn), fail closed instead.
+   * (corrupt, refused by the strict schema, as a newer build's record is, mismatched, or one it
+   * cannot read at all) may be any turn; `complete` lets a caller that must count every turn, such
+   * as the one-turn check of a turn's patch (workspaceTurnTargetHadOneTurn), fail closed instead.
    */
   async scanWorkspaceTurns(
     ownerWorkspaceId: string,
@@ -384,7 +384,7 @@ export class TaskHandleStore {
         .filter((entry) => entry.endsWith(".json"))
         .map((entry) => entry.slice(0, -".json".length))
         .filter(isWorkspaceTurnTaskId)
-        .map((handleId) => this.readWorkspaceTurnFile(ownerWorkspaceId, handleId))
+        .map((handleId) => this.readListedWorkspaceTurnFile(ownerWorkspaceId, handleId))
     );
     return {
       records: records
@@ -619,6 +619,28 @@ export class TaskHandleStore {
       `Invalid workspace turn handle record: ${parsed.success ? "" : parsed.error.message}`
     );
     assertValidWorkspaceTurnTaskId(record.handleId);
+  }
+
+  /**
+   * A listed handle file's record, or null when it cannot be read: a read error (a directory in
+   * its place, a file it may not read) skips the entry as a corrupt one is skipped, so one bad entry
+   * does not fail the listing of every other turn of its owner. A single handle's read
+   * (getWorkspaceTurn) still propagates such an error: its callers fail closed on it.
+   */
+  private async readListedWorkspaceTurnFile(
+    ownerWorkspaceId: string,
+    handleId: string
+  ): Promise<WorkspaceTurnTaskHandleRecord | null> {
+    try {
+      return await this.readWorkspaceTurnFile(ownerWorkspaceId, handleId);
+    } catch (error) {
+      log.warn("Skipping unreadable workspace turn task handle", {
+        ownerWorkspaceId,
+        handleId,
+        error,
+      });
+      return null;
+    }
   }
 
   private async readWorkspaceTurnFile(

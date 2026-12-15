@@ -38,6 +38,7 @@ import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { createTaskTool } from "@/node/services/tools/task";
 import { createTaskApplyGitPatchTool } from "@/node/services/tools/task_apply_git_patch";
 import { createTaskAwaitTool } from "@/node/services/tools/task_await";
+import { createTaskListTool } from "@/node/services/tools/task_list";
 import { createTestToolConfig, mockToolCallOptions } from "@/node/services/tools/testHelpers";
 import type { WorkspaceService } from "@/node/services/workspaceService";
 import {
@@ -433,6 +434,7 @@ async function setUpTurnStack(
   };
   const taskTool = createTaskTool(toolConfig);
   const awaitTool = createTaskAwaitTool(toolConfig);
+  const listTool = createTaskListTool(toolConfig);
   // The owner applies a patch into its own checkout, the project directory.
   const applyTool = createTaskApplyGitPatchTool({
     ...toolConfig,
@@ -485,6 +487,11 @@ async function setUpTurnStack(
           mockToolCallOptions
         )) as { results: Array<Record<string, unknown>> }
       ).results[0],
+    /** The owner's completed tasks, as task_list shows them. */
+    listCompleted: async () =>
+      (await listTool.execute!({ statuses: ["completed"] }, mockToolCallOptions)) as {
+        tasks: Array<{ taskId: string }>;
+      },
     applyPatch: async (taskId: string, options: { dryRun?: boolean } = {}) =>
       (await applyTool.execute!(
         { task_id: taskId, three_way: true, dry_run: options.dryRun },
@@ -827,37 +834,59 @@ describe("a workspace turn's patch, end to end", () => {
   });
 
   // A record the owner's store cannot read may be another turn on the target, so a turn whose owner
-  // has one hands back no patch and applies none: the count fails closed.
-  for (const [unreadable, contents] of [
-    ["a corrupt record", "{ not json"],
+  // has one hands back no patch and applies none: the count fails closed. One such entry must not
+  // fail the owner's other tools either (an await, an apply, a listing): each still answers.
+  const isRoot = process.getuid?.() === 0;
+  for (const [unreadable, writeEntry] of [
+    ["a corrupt record", (entry: string) => fsPromises.writeFile(entry, "{ not json")],
     [
       "a record its schema refuses",
-      JSON.stringify({ kind: "workspace_turn", fieldOfANewerBuild: true }),
+      (entry: string) =>
+        fsPromises.writeFile(
+          entry,
+          JSON.stringify({ kind: "workspace_turn", fieldOfANewerBuild: true })
+        ),
+    ],
+    ["a directory in a record's place", (entry: string) => fsPromises.mkdir(entry)],
+    [
+      "a record file it may not read",
+      async (entry: string) => {
+        await fsPromises.writeFile(entry, "{}");
+        await fsPromises.chmod(entry, 0o000);
+      },
     ],
   ] as const) {
-    test(`a turn whose owner has ${unreadable} hands back the note naming its target, not a patch`, async () => {
-      const s = await setUpTurnStack(rootDir, () => []);
-      await initOwnerCheckout(s);
-      const checkoutOf = giveNewTargetsOwnCheckouts(s, rootDir);
-      const { taskId } = await s.runTask({
-        agentId: "exec",
-        workspace: { mode: "new" },
-        run_in_background: true,
-      });
-      const target = await turnTarget(s, taskId);
-      await commitFile(checkoutOf(target), "turn.txt");
-      await s.finish(taskId);
-      await fsPromises.writeFile(
-        path.join(s.config.sessionsDir, s.owner, "task-handles", "wst_unreadable.json"),
-        contents
-      );
+    // Root reads a mode-000 file, so there the file is no unreadable entry.
+    const testUnlessRoot =
+      unreadable === "a record file it may not read" && isRoot ? test.skip : test;
+    testUnlessRoot(
+      `a turn whose owner has ${unreadable} hands back the note naming its target, not a patch`,
+      async () => {
+        const s = await setUpTurnStack(rootDir, () => []);
+        await initOwnerCheckout(s);
+        const checkoutOf = giveNewTargetsOwnCheckouts(s, rootDir);
+        const { taskId } = await s.runTask({
+          agentId: "exec",
+          workspace: { mode: "new" },
+          run_in_background: true,
+        });
+        const target = await turnTarget(s, taskId);
+        await commitFile(checkoutOf(target), "turn.txt");
+        await s.finish(taskId);
+        await writeEntry(
+          path.join(s.config.sessionsDir, s.owner, "task-handles", "wst_unreadable.json")
+        );
 
-      const result = await s.taskAwait(taskId);
-      expect(result?.status).toBe("completed");
-      expect(handedBackPatch(result)).toBeUndefined();
-      expect(result?.note).toContain(`task_id "${target}"`);
-      expect(await s.applyPatch(taskId)).toMatchObject({ success: false });
-    });
+        const result = await s.taskAwait(taskId);
+        expect(result?.status).toBe("completed");
+        expect(handedBackPatch(result)).toBeUndefined();
+        expect(result?.note).toContain(`task_id "${target}"`);
+        const refused = await s.applyPatch(taskId);
+        expect(refused.success).toBe(false);
+        expect(refused.note).toContain(`task_id "${target}"`);
+        expect((await s.listCompleted()).tasks.map((task) => task.taskId)).toContain(taskId);
+      }
+    );
   }
 
   test("task_apply_git_patch with a target's workspace ID applies the commits of every turn on it", async () => {
