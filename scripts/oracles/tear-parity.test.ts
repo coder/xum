@@ -4,8 +4,10 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { execFileSync } from "node:child_process";
 import {
   applyMutant,
+  changedSince,
   checkBaseline,
   classify,
   judge,
@@ -116,6 +118,38 @@ describe("placeMutants", () => {
     expect(() =>
       placeMutants(rows, selected, sitesOf, tree({ [SOURCE]: GUARD_BEFORE }), now)
     ).toThrow(/src\/other\.ts of the report is not in --commit/);
+  });
+});
+
+describe("changedSince", () => {
+  test("names every file the tree changed since --commit, committed or not, but the tear files", () => {
+    const repo = fs.mkdtempSync(path.join(scratch, "repo-"));
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: repo });
+    const write = (file: string, text: string) => {
+      fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+      fs.writeFileSync(path.join(repo, file), text);
+    };
+    git("init", "-q");
+    for (const file of ["src/target.ts", "src/dep.ts", "src/other.ts", "tests/t.tear.ts"])
+      write(file, "export {};\n");
+    git("add", "-A");
+    git("commit", "-qm", "report");
+    const commit = String(git("rev-parse", "HEAD")).trim();
+    expect(changedSince(commit, ["tests/t.tear.ts"], repo)).toEqual([]);
+
+    write("src/dep.ts", "export const changed = 1;\n");
+    git("commit", "-qam", "since");
+    write("src/other.ts", "export const uncommitted = 1;\n");
+    write("src/new.ts", "export {};\n");
+    write("tests/t.tear.ts", "export const edited = 1;\n");
+    write("src/target.ts", "export const back = 1;\n");
+    write("src/target.ts", "export {};\n");
+    expect(changedSince(commit, ["./tests/t.tear.ts"], repo)).toEqual([
+      "src/dep.ts",
+      "src/new.ts",
+      "src/other.ts",
+    ]);
   });
 });
 
@@ -313,13 +347,14 @@ describe("judge", () => {
   type Script = (run: {
     mutated: boolean;
     call: number;
+    order: number;
     twice: boolean;
   }) => { identity?: string; message?: string; identical?: boolean } | undefined;
 
   /**
    * Judges the sample's `+` swap with a scripted tear: `script` gives the failure of the call-th
-   * run on the mutated (or unchanged) tree, or undefined for a pass. Returns the verdict and the
-   * runs made.
+   * run on the mutated (or unchanged) tree, the order-th of all, or undefined for a pass. Returns
+   * the verdict and the runs made.
    */
   async function judged(script: Script, replays = 5) {
     const dir = fs.mkdtempSync(path.join(scratch, "copy-"));
@@ -328,6 +363,7 @@ describe("judge", () => {
     const site = sitesOf(SAMPLE, SOURCE).find((s) => s.operator === "arithmetic-swap");
     if (!site) throw new Error("the sample has no + site");
     const calls = { mutated: 0, unchanged: 0 };
+    let order = 0;
     const verdict = await judge({
       dir,
       ts,
@@ -341,7 +377,7 @@ describe("judge", () => {
         const mutated = fs.readFileSync(path.join(dir, SOURCE), "utf8") !== SAMPLE;
         const call = (calls[mutated ? "mutated" : "unchanged"] += 1);
         const twice = argv.includes("--twice");
-        const failure = script({ mutated, call, twice });
+        const failure = script({ mutated, call, order: (order += 1), twice });
         return Promise.resolve(
           tearRun(failure && { ...failure, ...(twice && { identical: failure.identical ?? true }) })
         );
@@ -368,6 +404,16 @@ describe("judge", () => {
     ).toMatchObject({ kind: "error" });
     // One replay each way, as --replays 1 asks, lets the first flake through.
     expect((await judged(flaky, 1)).verdict).toMatchObject({ kind: "caught" });
+  });
+
+  test("a bad stretch that fails every run while it lasts is never a catch, however long", async () => {
+    // A load spike, a held lock or a full disk: every run fails until the stretch ends, on either
+    // tree. One that covers the first run and every mutated replay must still fail an unchanged
+    // replay; a stretch that starts later leaves the first run passing, a miss.
+    for (let runs = 1; runs <= 12; runs += 1) {
+      const { verdict } = await judged(({ order }) => (order <= runs ? {} : undefined));
+      expect(`${runs}: ${verdict.kind}`).not.toBe(`${runs}: caught`);
+    }
   });
 
   test("a replay whose two traces differ, or that fails another way, is a nondeterministic catch", async () => {

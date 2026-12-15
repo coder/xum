@@ -8,9 +8,10 @@
 // every doubt counts against a catch:
 //
 // - caught: an invariant failed (`assert:<name>`, any of the test's invariants), and its token
-//   replays --replays times each way: on the mutated tree as `--replay --twice`, the same failure
-//   and two identical traces each time, and a pass on the unchanged tree. The row names the
-//   invariant and the token.
+//   replays --replays times each way, in turns: on the mutated tree as `--replay --twice`, the same
+//   failure and two identical traces each time, then a pass on the unchanged tree. The turns make a
+//   bad stretch of the host (load, a lock, a full disk) fail an unchanged replay too. The row names
+//   the invariant and the token.
 // - missed: every trial passed.
 // - error: the mutant does not parse or build, tear itself fails (exit 2 or 3), the run passes
 //   --timeout, a catch does not replay the same every time, or the failure is no invariant's: the
@@ -24,6 +25,8 @@
 // tool never places a mutant on another tree: every placement rule tried (by key, by twin count,
 // by `git diff`) had a refactor that put a mutant on the wrong statement, and so a false catch.
 // The approved migration plan measures each bar on a fresh scoped report of the migration branch.
+// Other files may differ (a module the source imports): the run warns and counts them in --out,
+// since a law may kill mutants on this tree that the report's bar lacks.
 //
 // Every scratch copy is the working tree's tracked and untracked files (git ls-files), so an
 // uncommitted tear file is the one judged, with node_modules linked. Each job owns one copy and
@@ -472,13 +475,20 @@ const trialsOf = (file, args) => [
 
 /**
  * Judges one mutant in the copy `dir`, where `tear(argv)` runs `tear` (runTear): each tear file in
- * turn, until one catches it. A catch counts only when its token replays `replays` times each way:
- * on the mutated tree as `--replay --twice`, each time the same invariant, the same message and two
- * identical traces, and on the unchanged tree a pass (the failure is the mutant's). Any difference
- * is a nondeterministic catch, an error. A failure that comes and goes between processes cannot be
- * ruled out by any number of runs; each replay halves its chance of passing, to 2^-(2 * replays + 1)
- * for one that fails in half the processes. The gate decides whether a law may go, so a false
- * catch costs coverage, and a false error only costs a look.
+ * turn, until one catches it. A catch counts only when its token replays `replays` times each way,
+ * in turns: on the mutated tree as `--replay --twice`, each time the same invariant, the same
+ * message and two identical traces, then on the unchanged tree a pass (the failure is the
+ * mutant's). It stops at the first replay that breaks, an error: a nondeterministic catch, or a
+ * failure without the mutant.
+ *
+ * What the replays rule out, for a failure that is not the mutant's:
+ * - one drawn anew in each tear process: each replay halves its chance of passing, to
+ *   2^-(2 * replays + 1) for one that fails in half the processes;
+ * - a condition that lasts longer than one replay pair (load, a held lock, a full disk): the
+ *   turns put an unchanged replay between every two mutated runs, and it fails there too.
+ * What is left is a condition that fails each mutated run and passes each unchanged replay, in
+ * step with the turns, 2 * replays times in a row. The gate decides whether a law may go, so a
+ * false catch costs coverage, and a false error only costs a look.
  *
  * @param {{dir: string, ts: TypeScript, site: Site, pristine: string, replays: number,
  *   tearFiles: string[], runs: number, seed: string,
@@ -510,18 +520,37 @@ export async function judge(job) {
     verdict.replay,
     ...more,
   ];
-  /** The first of `job.replays` replays (`argv`) that `holds` rejects. */
-  const firstBreak = async (argv, holds) => {
-    for (let i = 0; i < job.replays; i += 1) {
-      const again = await tear(argv);
-      if (!holds(again)) return again;
-    }
-    return undefined;
-  };
   const what = (v) =>
     v.kind === "caught"
       ? `${v.invariant}${v.identical === false ? ", traces differ" : ""}`
       : (v.reason ?? v.kind);
+  /**
+   * The catch, or the error of the first of its replays, in turns, that breaks.
+   *
+   * @template {Extract<ReturnType<typeof classify>, {kind: "caught"}> & {file: string}} C
+   * @param {C} caught
+   * @returns {Promise<C | {kind: "error", reason: string}>}
+   */
+  const replayInTurns = async (caught) => {
+    for (let i = 0; i < job.replays; i += 1) {
+      fs.writeFileSync(target, mutated);
+      const again = await tear(replay(caught, "--twice"));
+      const same =
+        again.kind === "caught" &&
+        again.invariant === caught.invariant &&
+        again.message === caught.message &&
+        again.identical === true;
+      if (!same) return { kind: "error", reason: `nondeterministic catch (${what(again)})` };
+      fs.writeFileSync(target, job.pristine);
+      const unchanged = await tear(replay(caught));
+      if (unchanged.kind !== "missed")
+        return {
+          kind: "error",
+          reason: `its replay fails without the mutant too (${what(unchanged)})`,
+        };
+    }
+    return caught;
+  };
   let verdict;
   try {
     fs.writeFileSync(target, mutated);
@@ -529,28 +558,9 @@ export async function judge(job) {
       verdict = { ...(await tear(trialsOf(file, job))), file };
       if (verdict.kind !== "missed") break;
     }
-    if (verdict.kind === "caught") {
-      const caught = verdict;
-      const again = await firstBreak(
-        replay(caught, "--twice"),
-        (v) =>
-          v.kind === "caught" &&
-          v.invariant === caught.invariant &&
-          v.message === caught.message &&
-          v.identical === true
-      );
-      if (again) verdict = { kind: "error", reason: `nondeterministic catch (${what(again)})` };
-    }
+    if (verdict.kind === "caught") verdict = await replayInTurns(verdict);
   } finally {
     fs.writeFileSync(target, job.pristine);
-  }
-  if (verdict.kind === "caught") {
-    const unchanged = await firstBreak(replay(verdict), (v) => v.kind === "missed");
-    if (unchanged)
-      verdict = {
-        kind: "error",
-        reason: `its replay fails without the mutant too (${what(unchanged)})`,
-      };
   }
   return { ...verdict, seconds };
 }
@@ -635,6 +645,28 @@ function git(args) {
   return execFileSync("git", args, { cwd: ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 }
 
+/**
+ * The files where the tree under test (in `cwd`) differs from `commit`, but for `tearFiles`:
+ * tracked files changed since, committed or not, and untracked ones. Each mutated source is the same
+ * at both, so no change here can make a false catch; a changed module it imports can make the bar
+ * stale, though: a law may kill a mutant on this tree that it did not kill at `commit`, and the
+ * report's bar lacks it. A changed tear file cannot, since no law reads one.
+ *
+ * @param {string} commit @param {string[]} tearFiles @param {string} [cwd]
+ */
+export function changedSince(commit, tearFiles, cwd = ROOT) {
+  const list = (args) =>
+    execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })
+      .split("\0")
+      .filter(Boolean);
+  const changed = new Set([
+    ...list(["diff", "-z", "--name-only", "--no-renames", commit, "--"]),
+    ...list(["ls-files", "-z", "--others", "--exclude-standard"]),
+  ]);
+  for (const file of tearFiles) changed.delete(path.relative(cwd, path.resolve(cwd, file)));
+  return [...changed].sort();
+}
+
 /** A file's bytes at `commit`, or undefined when the commit has none. */
 function showAt(commit, source) {
   try {
@@ -692,6 +724,11 @@ async function run(args, children, scratch) {
   log(
     `${selected.length} mutants from ${report}; its ${mutants.length} rows are the mutants of ${commit.slice(0, 11)}, and the tree under test holds their sources unchanged`
   );
+  const changed = changedSince(commit, args.tearFiles);
+  if (changed.length > 0)
+    log(
+      `warning: the tree under test differs from ${commit.slice(0, 11)} in ${changed.length} files besides the tear files (${changed.slice(0, 3).join(", ")}${changed.length > 3 ? ", ..." : ""}): a law may kill mutants here that the report's bar lacks; a fresh report of this tree has them`
+    );
 
   const files = git(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
     .split("\0")
@@ -760,6 +797,7 @@ async function run(args, children, scratch) {
         timeoutSeconds,
         head: git(["rev-parse", "HEAD"]).trim(),
         uncommitted: git(["status", "--porcelain"]).trim().split("\n").filter(Boolean).length,
+        changedSinceCommit: { files: changed.length, paths: changed },
         baselineSeconds: baseline,
         wallSeconds,
         ...summary,
