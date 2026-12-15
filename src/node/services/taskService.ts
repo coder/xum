@@ -16549,8 +16549,11 @@ export class TaskService implements AgentTaskIntegration {
       (notification) => notification.sourceKind === "workspace_turn"
     );
     const workspaceTurnCandidates: TerminalWorkspaceTurnWakeCandidate[] = [];
-    const batchHandleIds = new Set(
-      workspaceTurnNotifications.map((notification) => notification.sourceId)
+    // A held wake waits (listHeldWorkspaceTurnWakes): a bash-only call prints the turn itself, and
+    // a best-of candidate's wake waits for its group, so the group wakes its creator once.
+    const heldHandleIds = await this.getWorkspaceTurnManager().listHeldWorkspaceTurnWakes(
+      ownerWorkspaceId,
+      new Set(workspaceTurnNotifications.map((notification) => notification.sourceId))
     );
     for (const notification of workspaceTurnNotifications) {
       const record = await this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
@@ -16580,18 +16583,7 @@ export class TaskService implements AgentTaskIntegration {
         }
       }
 
-      // A held wake waits (isWorkspaceTurnWakeHeld): a bash-only call prints the turn itself, and
-      // a best-of candidate's wake waits for its group, so the group wakes its creator once.
-      if (
-        record != null &&
-        (await this.getWorkspaceTurnManager().isWorkspaceTurnWakeHeld(
-          ownerWorkspaceId,
-          record.handleId,
-          batchHandleIds
-        ))
-      ) {
-        continue;
-      }
+      if (record != null && heldHandleIds.has(record.handleId)) continue;
       workspaceTurnCandidates.push({
         notification,
         publicAwaitId: isPersistentChildContinuation ? record.workspaceId : notification.sourceId,
@@ -16743,7 +16735,7 @@ export class TaskService implements AgentTaskIntegration {
     // lost wake).
     // The same batch rereads the pending wakes: one this drain read as pending may have been
     // delivered since by whoever named it (a bash-only call that printed it, task_await). A call
-    // lets go of a wake (isWorkspaceTurnWakeHeld) only after it recorded it delivered, so a drain
+    // lets go of a wake (listHeldWorkspaceTurnWakes) only after it recorded it delivered, so a drain
     // that found no hold finds it delivered here.
     const [candidateRecords, stillPending] = await Promise.all([
       Promise.all(

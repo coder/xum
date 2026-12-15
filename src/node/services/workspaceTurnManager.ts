@@ -4704,29 +4704,47 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * Whether a drain leaves this handle's wake pending: a call holds it (holdWorkspaceTurnWakes),
-   * or its best-of group does, until the group's one wake can name every member that owes one.
-   * The group holds while a member still runs, a call holds a member's wake, or a settled member
-   * owes a wake that is not among `batchHandleIds`, the handles of the wakes the drain read: one
-   * not written yet, or written after the drain read the pending wakes.
+   * The handles among a drain's batch (`batchHandleIds`, the handles of the wakes it read) whose
+   * wakes it leaves pending. Decided once per best-of group, so one drain sends a group's wakes
+   * together or not at all: a hold let go while the drain reads cannot split a group across two
+   * wakes. A wake waits while a call holds it (holdWorkspaceTurnWakes) or its group holds.
    */
-  async isWorkspaceTurnWakeHeld(
+  async listHeldWorkspaceTurnWakes(
     ownerWorkspaceId: string,
-    handleId: string,
+    batchHandleIds: ReadonlySet<string>
+  ): Promise<Set<string>> {
+    const held = new Set<string>();
+    const decided = new Set<string>();
+    for (const handleId of batchHandleIds) {
+      if (decided.has(handleId)) continue;
+      const group = await this.getWorkspaceTurnGroup(ownerWorkspaceId, handleId);
+      const handleIds = group?.members.map((member) => member.handleId) ?? [handleId];
+      for (const id of handleIds) decided.add(id);
+      if (await this.areWakesHeld(ownerWorkspaceId, handleIds, group, batchHandleIds)) {
+        for (const id of handleIds) held.add(id);
+      }
+    }
+    return held;
+  }
+
+  /**
+   * Whether these wakes (a lone turn's, or every member's of `group`) wait: a call holds one, or
+   * the group holds until its one wake can name every member that owes one. It holds while a
+   * candidate is created or runs, or while a settled member owes a wake missing from the batch:
+   * one not written yet, or written after the drain read the pending wakes.
+   */
+  private async areWakesHeld(
+    ownerWorkspaceId: string,
+    handleIds: readonly string[],
+    group: WorkspaceTurnGroup | null,
     batchHandleIds: ReadonlySet<string>
   ): Promise<boolean> {
-    if (this.wakeHoldCountByHandleId.has(handleId)) return true;
-    const group = await this.getWorkspaceTurnGroup(ownerWorkspaceId, handleId);
+    if (handleIds.some((handleId) => this.wakeHoldCountByHandleId.has(handleId))) return true;
     if (group == null) return false;
-    if (
-      isWorkspaceTurnGroupHeld(group) ||
-      group.members.some((member) => this.wakeHoldCountByHandleId.has(member.handleId))
-    ) {
-      return true;
-    }
-    const outside = group.members.filter((member) => !batchHandleIds.has(member.handleId));
+    if (isWorkspaceTurnGroupHeld(group)) return true;
+    const outside = handleIds.filter((handleId) => !batchHandleIds.has(handleId));
     const owes = await Promise.all(
-      outside.map((member) => this.owesWakeOutsideBatch(ownerWorkspaceId, member.handleId))
+      outside.map((handleId) => this.owesWakeOutsideBatch(ownerWorkspaceId, handleId))
     );
     return owes.includes(true);
   }
