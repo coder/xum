@@ -50,9 +50,6 @@ function followPlaces(places: readonly number[], edits: readonly Edit[]): number
       shift += edits[next].added - edits[next].removed;
       next++;
     }
-    // mutation-equivalent: no edit starts at a place, as main's followPositions has it: a tracked `]`
-    // comes after its marker's head, and a place that placesAfter follows lies outside every span a
-    // pass took
     const replaced = place === -1 || (next < edits.length && edits[next].at <= place);
     followed.push(replaced ? -1 : place + shift);
   }
@@ -1764,12 +1761,6 @@ function overMarkers(text: string, span: Span): Span {
 }
 
 /**
- * How many times `redactSecretLike` reads a text, at most, once a decoded text's reading took a
- * character that the passes left.
- */
-const REDACTION_ROUNDS_MAX = 4;
-
-/**
  * How many layers of JSON `text` is: 0 for no JSON, 1 for JSON, 2 for a JSON string whose text is
  * JSON again. Each layer escapes every quote and backslash of the one inside it, so a text of `n`
  * characters has fewer than log2(n + 2) layers, and no cap is needed to bound the reads.
@@ -1796,16 +1787,23 @@ function jsonLayers(text: string): number {
  * argument), and the passes then read the output on past it. So once such a reading took something,
  * the output is read again until it stays as it is: what a second redaction would take, the first
  * already took (#8126). A text that no decoded reading adds to comes out of one round, as on main.
+ *
+ * The rounds end on their own. Each edit writes the marker over a span, and no edit gives back a
+ * character that a marker took, so a round that changes the text takes a character of the text
+ * that no marker held, or writes the marker into a cookie value that was empty (no edit empties
+ * one again), or joins markers into one. Each of these is finite in the text, so no bound on the
+ * rounds is needed.
  */
 export function redactSecretLike(text: string): string {
   const known: TakenByText = new Map();
   let round = redactOnce(text, known);
   if (!round.decodedTook) return round.text;
   const layers = jsonLayers(round.text);
-  for (let rounds = 1; rounds < REDACTION_ROUNDS_MAX; rounds++) {
-    const again = redactOnce(round.text, known);
-    // mutation-equivalent: a text that stays as it is stays so in every later round
-    if (again.text === round.text) break;
+  for (
+    let again = redactOnce(round.text, known);
+    again.text !== round.text;
+    again = redactOnce(round.text, known)
+  ) {
     // A memory file can hold JSON: a round that would make the text no longer parse is not taken.
     if (jsonLayers(again.text) < layers) break;
     round = again;
