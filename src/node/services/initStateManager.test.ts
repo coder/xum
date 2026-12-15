@@ -830,6 +830,78 @@ describe("InitStateManager", () => {
     });
   });
 
+  // runWhenCheckoutReady: a delegated turn reads its target's HEAD once the checkout exists. Each
+  // step runs at most once, and every waitForInit caller (the prompt's tools) waits for it.
+  describe("runWhenCheckoutReady", () => {
+    const workspaceId = "test-workspace";
+    const settledWithin = async (promise: Promise<unknown>) =>
+      await Promise.race([
+        promise.then(() => "settled"),
+        new Promise((resolve) => setTimeout(() => resolve("pending"), 100)),
+      ]);
+
+    it("runs a step once, at the hook phase, and holds waitForInit until it settles", async () => {
+      manager.startInit(workspaceId, "/path/to/hook");
+      const step = Promise.withResolvers<void>();
+      let runs = 0;
+      expect(
+        manager.runWhenCheckoutReady(workspaceId, () => {
+          runs++;
+          return step.promise;
+        })
+      ).toBe(true);
+      expect(runs).toBe(0);
+
+      manager.enterHookPhase(workspaceId);
+      expect(runs).toBe(1);
+      // Past the hook's timeout, which releases tools before init ends but never before the step.
+      const state = manager.getInitState(workspaceId);
+      if (state == null) throw new Error("Expected init state to exist");
+      state.hookStartTime = Date.now() - 5 * 60 * 1000 - 1000;
+      const waiting = manager.waitForInit(workspaceId);
+      expect(await settledWithin(waiting)).toBe("pending");
+
+      step.resolve();
+      expect(await settledWithin(waiting)).toBe("settled");
+      await manager.endInit(workspaceId, 0);
+      expect(runs).toBe(1);
+    });
+
+    it("runs the step of an init that fails before its hook phase when it ends", async () => {
+      manager.startInit(workspaceId, "/path/to/hook");
+      let runs = 0;
+      manager.runWhenCheckoutReady(workspaceId, () => {
+        runs++;
+        return Promise.reject(new Error("no checkout"));
+      });
+
+      await manager.endInit(workspaceId, 1);
+
+      expect(runs).toBe(1);
+      expect(manager.getInitState(workspaceId)?.status).toBe("error");
+      expect(await settledWithin(manager.waitForInit(workspaceId))).toBe("settled");
+    });
+
+    it("drops the step of an init that is cleared, and releases its waiters", async () => {
+      manager.startInit(workspaceId, "/path/to/hook");
+      let runs = 0;
+      manager.runWhenCheckoutReady(workspaceId, () => {
+        runs++;
+        return Promise.resolve();
+      });
+      const waiting = manager.waitForInit(workspaceId);
+
+      manager.clearInMemoryState(workspaceId);
+
+      expect(await settledWithin(waiting)).toBe("settled");
+      expect(runs).toBe(0);
+    });
+
+    it("leaves a step to its caller when no init runs", () => {
+      expect(manager.runWhenCheckoutReady(workspaceId, () => Promise.resolve())).toBe(false);
+    });
+  });
+
   describe("waitForInit with abortSignal", () => {
     it("should return immediately if abortSignal is already aborted", async () => {
       const workspaceId = "test-workspace";

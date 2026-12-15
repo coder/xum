@@ -306,6 +306,44 @@ describe("WorkspaceTurnManager turn results", () => {
 
     expect(findWorkspaceInConfig(config, "childworkspace")?.taskBaseCommitSha).toBe(checkoutHead);
   });
+
+  // An init that ends before it made the checkout, or one a removal or archive cancels, leaves the
+  // target with no base: its patch then fails (GitPatchArtifactService, "fails the patch of a
+  // workspace turn's target that has no base"), and no prompt waits on the read.
+  for (const ending of ["fails before its checkout exists", "is canceled"] as const) {
+    test(`a target whose init ${ending} records no base and holds no prompt`, async () => {
+      const config = await createTestConfig(rootDir);
+      stubStableIds(config, ["handle", "turn"]);
+      const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+      const initStateManager = new InitStateManager(config);
+      const createRow = makeWorkspaceTurnCreateMock(config, projectPath);
+      const create = mock(async (...args: Parameters<WorkspaceHost["create"]>) => {
+        const created = await createRow(...args);
+        await moveTargetToOwnCheckout(config);
+        initStateManager.startInit("childworkspace", "");
+        return created;
+      });
+      const { taskService } = createWorkspaceTurnManagerHarness(config, {
+        aiService: createAIServiceMocks(config).aiService,
+        workspaceService: createWorkspaceServiceMocks({ create }).workspaceService,
+        initStateManager,
+      });
+      const created = await taskService.createWorkspaceTurn({
+        ownerWorkspaceId: parentId,
+        prompt: "Change something",
+        title: "Workspace turn",
+        workspace: { mode: "new" },
+      });
+      expect(created.success).toBe(true);
+      const prompt = initStateManager.waitForInit("childworkspace");
+
+      if (ending === "is canceled") initStateManager.clearInMemoryState("childworkspace");
+      else await initStateManager.endInit("childworkspace", 1);
+
+      await prompt;
+      expect(findWorkspaceInConfig(config, "childworkspace")?.taskBaseCommitSha).toBeUndefined();
+    });
+  }
 });
 
 const gitAuthor = [
