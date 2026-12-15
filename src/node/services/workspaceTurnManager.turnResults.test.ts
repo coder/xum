@@ -811,7 +811,9 @@ describe("a workspace turn's patch, end to end", () => {
         expect((await s.taskAwait(handleId))?.note).toContain(String(refused.note));
       }
     }
-    await expect(fsPromises.access(path.join(s.projectPath, "edit.txt"))).rejects.toThrow();
+    // Nothing was applied: the owner's checkout has no file of the exec turn.
+    expect(gitIn(s.projectPath, "status", "--porcelain", "--", "edit.txt")).toBe("");
+    expect(gitIn(s.projectPath, "log", "--format=%s")).toBe("base");
 
     expect(await s.applyPatch(target)).toMatchObject({ success: true });
     expect(await fsPromises.readFile(path.join(s.projectPath, "edit.txt"), "utf-8")).toBe(
