@@ -53,7 +53,12 @@
  * Every runtime names the same file. A failed write leaves no folder of
  * its own: a local write that failed on a name longer than the file system allows, or on a NUL in
  * the file's name, used to leave the missing folders it had created (decision by the oracle
- * program lead under delegation from Thomas Kosiewski, 2026-12-06).
+ * program lead under delegation from Thomas Kosiewski, 2026-12-06). A write onto a folder fails
+ * and changes nothing: on SSH and Docker, writeFile of a path that names an existing folder fails
+ * and leaves every entry as it was, its temp file included, as LocalRuntime's rename fails with
+ * EISDIR (Runtime.ts writeFile: "Absolute or relative path to file"; decision by Thomas Kosiewski
+ * (GitHub ThomasK33), 2026-12-14); the remote write used to move its temp file into the folder
+ * and report success.
  * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06, settles the correction, the trim,
  * `..`, the backslash, the reported path and the Xum home behind an empty name.
  *
@@ -61,16 +66,18 @@
  * world plants a file holding its own name wherever a misreading would land (W/~/h.txt and
  * ~/h.txt, `src/main.ts` and `src/main.ts `, `~/a\b.txt` and `~/a/b.txt`, the Xum home and
  * ~/.xum, both ends of a folder link) and an empty folder a failed write must leave, so a read
- * shows which file came back and an lstat walk shows every entry an op changed. SSH and Docker run production's command strings in a local
- * bash whose HOME is the world's home, so only the transport is the oracle's.
+ * shows which file came back and an lstat walk shows every entry an op changed (the folder-write
+ * law's walk also keeps the `.mux-tmp.*` names the other laws leave out). SSH and Docker run
+ * production's command strings in a local bash whose HOME is the world's home, so only the
+ * transport is the oracle's.
  *
  * Limits: Linux file systems only (case-sensitive, no Unicode normalization). Windows is not
  * generated, so its separator and %USERPROFILE% arms go unjudged, and Git Bash `/c/...` paths are a
  * follow-up. Devcontainer is not generated; its `~` is the container user's home, which
  * DevcontainerRuntime.test.ts checks. HOME is always set; a world without a home is not generated.
  * Links are folder links before the last name, never dangling or looping. Writes run one at a
- * time: a folder a concurrent writer created is not generated. File modes and the atomic write's
- * temp siblings belong to other oracles.
+ * time: a folder a concurrent writer created is not generated. File modes, and the atomic write's
+ * temp siblings outside a write onto a folder, belong to other oracles.
  * The `~` arms of expandTildeForSSH serve SSH workspace management (projectDir, deletedPath,
  * baseRepoPath, transport workspacePath), are not reached by file tools, and are unowned here;
  * follow-up: an SSH workspace-path oracle. The oracle owns quoteForSSH, the arm file tools reach.
@@ -250,15 +257,19 @@ function plantWorld(w: World): void {
 
 /**
  * Every entry under the top (lstat, so a link is recorded, not followed). The atomic write's
- * `.mux-tmp.*` siblings are the atomic-write oracle's, so the walk leaves them out.
+ * `.mux-tmp.*` siblings are the atomic-write oracle's, so the walk leaves them out, except for
+ * the folder-write law (`temps`), which owes that a write onto a folder leaves no temp file
+ * anywhere. A temp's random suffix is recorded as `*`, so a trace holds no random name.
  */
-function snapshot(w: World): Map<string, Entry> {
+function snapshot(w: World, { temps = false }: { temps?: boolean } = {}): Map<string, Entry> {
   const entries = new Map<string, Entry>();
   const walk = (folder: string) => {
-    for (const name of fs.readdirSync(folder)) {
-      if (name.includes(".mux-tmp.")) continue;
-      const absolute = path.posix.join(folder, name);
-      const relative = path.posix.relative(w.top, absolute);
+    for (const found of fs.readdirSync(folder)) {
+      const temp = found.includes(".mux-tmp.");
+      if (temp && !temps) continue;
+      const name = temp ? found.replace(/\.mux-tmp\..*$/, ".mux-tmp.*") : found;
+      const absolute = path.posix.join(folder, found);
+      const relative = path.posix.relative(w.top, path.posix.join(folder, name));
       const stat = fs.lstatSync(absolute);
       if (stat.isSymbolicLink()) entries.set(relative, `link:${fs.readlinkSync(absolute)}`);
       else if (stat.isDirectory()) {
@@ -3311,6 +3322,200 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "relative 0"
             ? { ...observation, value: { outcome: { failed: true }, changes: [] } }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// A write onto a folder fails and changes nothing.
+// ---------------------------------------------------------------------------------------------
+
+const FOLDER_WRITE_LAW = "a write onto a folder fails and changes nothing";
+const FOLDER_WRITE_DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14";
+
+/** One writeFile in the planted world, so the planted folders are the ones that exist. */
+interface FolderWriteHistory {
+  runtime: RemoteKind;
+  request: RequestSpec;
+}
+
+/**
+ * The entry a remote member names, the text taken as given (members do not trim): a first name
+ * of `~` is the home, a leading `/` the root, any other path is under the base folder; `.` and
+ * empty names drop and `..` drops the name before it, as text; then folder links are followed.
+ */
+function memberNamed(text: string, kind: RemoteKind, w: World): { lexical: string; file: string } {
+  const fromHome = text === "~" || text.startsWith("~/");
+  const base = fromHome ? w.home : text.startsWith("/") ? "/" : baseFolder(kind, w);
+  const names = base.split("/").filter((name) => name !== "");
+  for (const name of (fromHome ? text.slice(1) : text).split("/")) {
+    if (name === "" || name === ".") continue;
+    if (name === "..") names.pop();
+    else names.push(name);
+  }
+  const lexical = `/${names.join("/")}`;
+  return { lexical, file: followLinks(lexical, w) };
+}
+
+/** Whether the planted world holds a folder at `file`: a planted one, or one the top sits in. */
+function plantedFolder(file: string, w: World): boolean {
+  const key = keyOf(file, w);
+  if (key !== null) return plantedEntries(w).get(key) === DIR;
+  return file === "/" || file === w.top || w.top.startsWith(`${file}/`);
+}
+
+interface FolderWriteExpectation {
+  text: string;
+  /** The path the text names before folder links are followed. */
+  lexical: string;
+  file: string;
+  /** Whether the write names an existing folder: the law judges only these. */
+  judged: boolean;
+}
+
+function folderWriteExpectation(plan: FolderWriteHistory): FolderWriteExpectation {
+  const text = requestText(plan.request, RECORDED_WORLD);
+  const { lexical, file } = memberNamed(text, plan.runtime, RECORDED_WORLD);
+  return { text, lexical, file, judged: plantedFolder(file, RECORDED_WORLD) };
+}
+
+const FOLDER_WRITE_STATES = {
+  "a write onto a folder on SSH": (plan: FolderWriteHistory, owed: FolderWriteExpectation) =>
+    owed.judged && plan.runtime === "ssh",
+  "a write onto a folder on Docker": (plan: FolderWriteHistory, owed: FolderWriteExpectation) =>
+    owed.judged && plan.runtime === "docker",
+  // W/empty: nothing in it, so any entry the write leaves there is its own.
+  "a write onto an empty folder": (_plan: FolderWriteHistory, owed: FolderWriteExpectation) =>
+    owed.judged && owed.file === `${RECORDED_WORLD.root}/ws/empty`,
+  "a write onto the home": (_plan: FolderWriteHistory, owed: FolderWriteExpectation) =>
+    owed.judged && owed.file === RECORDED_WORLD.home,
+  "a write onto a folder through a folder link": (
+    _plan: FolderWriteHistory,
+    owed: FolderWriteExpectation
+  ) => owed.judged && owed.lexical !== owed.file,
+} satisfies Record<string, (plan: FolderWriteHistory, owed: FolderWriteExpectation) => boolean>;
+type FolderWriteStateName = keyof typeof FOLDER_WRITE_STATES;
+const FOLDER_WRITE_STATE_NAMES = Object.keys(FOLDER_WRITE_STATES) as FolderWriteStateName[];
+
+/** Plants the world, hands the path to writeFile as asked, and records the result and changes. */
+async function driveFolderWrite(
+  plan: FolderWriteHistory,
+  observe: (checkpoint: string, value: unknown) => void
+): Promise<void> {
+  const w = worldFor(plan.runtime);
+  try {
+    plantWorld(w);
+    const runtime = runtimeFor(plan.runtime, w, false);
+    const before = snapshot(w, { temps: true });
+    const outcome = await callMember(runtime, "writeFile", requestText(plan.request, w), 0);
+    const record: MemberRecord = {
+      outcome,
+      changes: changesBetween(before, snapshot(w, { temps: true })),
+    };
+    observe("write", asRecorded(record, w));
+  } finally {
+    fs.rmSync(w.top, { recursive: true, force: true });
+    fs.rmSync(`${w.top}.tmp`, { recursive: true, force: true });
+  }
+}
+
+const folderWrite = (runtime: RemoteKind, request: RequestSpec): FolderWriteHistory => ({
+  runtime,
+  request,
+});
+
+oracleProperty({
+  id: "file-tool-path-folder-write",
+  owns: ["src/node/runtime/RemoteRuntime.ts#RemoteRuntime.buildWriteCommand"],
+  law: {
+    statement:
+      "For every path a caller hands writeFile on SSH or Docker that names an existing folder, the write fails and leaves every entry as it was, its temp file included, as on LocalRuntime.",
+    authority: `${FOLDER_WRITE_DECISION}. Runtime.ts writeFile takes an "Absolute or relative path to file" and "@throws RuntimeError if file cannot be written"; LocalRuntime's rename onto a folder fails with EISDIR and leaves no temp file.`,
+    limits: `${LINUX_LIMITS} Each history is one writeFile in the planted world, so a folder that an earlier call created, or one created between the resolve and the mv, is not generated. The folder a path names follows the relative-member law: the base folder (SSH's srcBaseDir, Docker's workspace) for a relative path, the home for \`~\`, \`..\` as text, then folder links. The law compares the failure and the changed entries, \`.mux-tmp.*\` names included, not the error text. Devcontainer's write in the container is DevcontainerRuntime.test.ts's.`,
+  },
+  histories: {
+    arbitrary: fc.record({
+      runtime: fc.constantFrom<RemoteKind>("ssh", "docker"),
+      request: requestArbWith(fc.constant(false)),
+    }),
+    runs: 40,
+    fixedSeeds: [1],
+    bases: 1,
+    states: FOLDER_WRITE_STATE_NAMES,
+    constructed: [
+      {
+        name: "a write of ./empty on Docker",
+        enters: ["a write onto a folder on Docker", "a write onto an empty folder"],
+        build: () => folderWrite("docker", req("./", ["empty"])),
+      },
+      {
+        name: "a write of ~ on SSH",
+        enters: ["a write onto a folder on SSH", "a write onto the home"],
+        build: () => folderWrite("ssh", req("~", [])),
+      },
+      {
+        name: "a write of W/src/ on SSH",
+        enters: ["a write onto a folder on SSH"],
+        build: () => folderWrite("ssh", req("W/", ["src"], { tail: "/" })),
+      },
+      {
+        name: "a write of link/f.txt/.. on Docker",
+        enters: ["a write onto a folder on Docker", "a write onto a folder through a folder link"],
+        build: () =>
+          folderWrite("docker", req("", ["link", "f.txt"], { extras: [{ at: 2, extra: ".." }] })),
+      },
+    ],
+  },
+  reached: (plan: FolderWriteHistory) => {
+    const owed = folderWriteExpectation(plan);
+    return FOLDER_WRITE_STATE_NAMES.filter((name) => FOLDER_WRITE_STATES[name](plan, owed));
+  },
+  // The model: the entry the path names, and whether the planted world holds a folder there.
+  model: (plan: FolderWriteHistory) => folderWriteExpectation(plan),
+  driver: driveFolderWrite,
+  check: (_plan, trace, owed) => {
+    if (!owed.judged) return pass;
+    const record = trace.find((observation) => observation.checkpoint === "write")?.value;
+    if (record === undefined) {
+      return violation("write", "the driver recorded no result", FOLDER_WRITE_LAW);
+    }
+    // LocalRuntime's answer: the rename fails, and no entry changes.
+    const refused: MemberRecord = { outcome: { failed: true }, changes: [] };
+    return (
+      differs(
+        "write",
+        FOLDER_WRITE_LAW,
+        record,
+        refused,
+        `${quote(owed.text)} names the folder ${owed.file}, and the write did not fail as a no-op`
+      ) ?? pass
+    );
+  },
+  calibrations: [
+    {
+      // What the remote write did before: mv moved its temp file into the folder and the write
+      // reported success.
+      name: "the write of ./empty on Docker succeeds and leaves its temp file in W/empty",
+      law: FOLDER_WRITE_LAW,
+      history: { constructed: "a write of ./empty on Docker" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "write"
+            ? {
+                ...observation,
+                value: {
+                  outcome: { done: true },
+                  changes: [
+                    {
+                      key: "r1/r2/r3/r4/ws/empty/.mux-tmp.*",
+                      before: null,
+                      after: fileEntry("WROTE0\n"),
+                    },
+                  ],
+                },
+              }
             : observation
         ),
     },
