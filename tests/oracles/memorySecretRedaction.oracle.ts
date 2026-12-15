@@ -3468,6 +3468,26 @@ oracleProperty({
           cut: generated.cut,
         }),
       })),
+      // A backslash before a letter escapes neither a quote nor a line break. The reader must step
+      // on past it to the escaped line break, to know the frame that the cookie header below sits
+      // in: read without it, the quoted cookie value ends at its quote and the window shows the
+      // secret behind it.
+      {
+        name: "a backslash before a word over an escaped line break and a cookie header whose name a quoted cookie value takes that the cap cuts",
+        enters: ["secret crossing the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          head: [PIECES.indexOf("\\"), PIECES.indexOf("xoxb-")],
+          lineBreak: "\\n",
+          credential: {
+            shape: shapeNamed("cookie header whose name a quoted cookie value takes"),
+            body: "BBBBBBBBBBBBBBBBBBBBBBBB",
+            lead: 0,
+          },
+          tail: [],
+          cap: 31,
+          cut: generated.cut,
+        }),
+      },
       {
         name: "a canary right past the cap",
         enters: ["character past the cap"],
