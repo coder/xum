@@ -2627,6 +2627,7 @@ export class HistoryService {
     try {
       const messages: MuxMessage[] = [];
       let summary: MuxMessage | undefined;
+      const lowerBound = metadata.previousBoundaryHistorySequence;
       const seenHistorySequences = new Set<number>();
 
       // The just-compacted epoch can straddle chat-archive.jsonl and chat.jsonl after
@@ -2648,14 +2649,16 @@ export class HistoryService {
               continue;
             }
 
-            // The epoch starts after the last boundary row above its summary in the file. The
-            // boundary's sequence cannot bound it: a row persisted before #8690 can sit at 1e300,
-            // above every row of the epoch after it.
+            // The epoch starts after the last boundary row above its summary in the file, and
+            // after the previous boundary's recorded sequence, which still holds once that row is
+            // deleted. Only a safe sequence bounds it: a row persisted before #8690 can sit at
+            // 1e300, above every row of the epoch after it.
             if (isDurableContextBoundaryMarker(message)) {
               if (summary === undefined) messages.length = 0;
               continue;
             }
             if (sequence >= metadata.summaryHistorySequence) continue;
+            if (isSafeNonNegativeInteger(lowerBound) && sequence <= lowerBound) continue;
             if (message.id === metadata.compactionRequestMessageId) continue;
             messages.push(message);
           }
