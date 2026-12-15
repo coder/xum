@@ -163,6 +163,34 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     await taskService.maybeStartQueuedTasks();
   }
 
+  /** Another backend's sub-agent under the owner, holding a slot while it runs. */
+  function setForeignTaskStatus(
+    config: Config,
+    parentId: string,
+    taskStatus: "running" | "reported"
+  ): Promise<void> {
+    return config.editConfig((cfg) => {
+      const project = [...cfg.projects.values()].find((candidate) =>
+        candidate.workspaces.some((workspace) => workspace.id === parentId)
+      );
+      const row = project?.workspaces.find((workspace) => workspace.id === "foreign-task");
+      if (row != null) row.taskStatus = taskStatus;
+      else {
+        project?.workspaces.push({
+          path: path.join(rootDir, "foreign-task"),
+          id: "foreign-task",
+          name: "foreign-task",
+          createdAt: "2026-12-15T00:00:00.000Z",
+          runtimeConfig: { type: "local" },
+          parentWorkspaceId: parentId,
+          agentId: "explore",
+          taskStatus,
+        });
+      }
+      return cfg;
+    });
+  }
+
   test("a call over the limit creates nothing while it waits, then starts its turn", async () => {
     const { parentId, taskService, manager, startTurn, sentPrompts, createdTitles, settle } =
       await setUp(1);
@@ -332,36 +360,79 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     const { config, parentId, manager, startTurn, sentPrompts, settle } = await setUp(1);
     manager.parallelSlotRecheckMs = 50;
     // Another backend's sub-agent holds the only slot, and finishes there.
-    const setForeignTaskStatus = (taskStatus: "running" | "reported") =>
-      config.editConfig((cfg) => {
-        const project = [...cfg.projects.values()].find((candidate) =>
-          candidate.workspaces.some((workspace) => workspace.id === parentId)
-        );
-        const row = project?.workspaces.find((workspace) => workspace.id === "foreign-task");
-        if (row != null) row.taskStatus = taskStatus;
-        else {
-          project?.workspaces.push({
-            path: path.join(rootDir, "foreign-task"),
-            id: "foreign-task",
-            name: "foreign-task",
-            createdAt: "2026-12-15T00:00:00.000Z",
-            runtimeConfig: { type: "local" },
-            parentWorkspaceId: parentId,
-            agentId: "explore",
-            taskStatus,
-          });
-        }
-        return cfg;
-      });
-    await setForeignTaskStatus("running");
+    await setForeignTaskStatus(config, parentId, "running");
     const first = track(startTurn("First"));
     await settle();
     expect(first.returned).toBe(false);
 
-    await setForeignTaskStatus("reported");
+    await setForeignTaskStatus(config, parentId, "reported");
 
     expect(await first.promise).toMatchObject({ success: true, data: { status: "running" } });
     expect(sentPrompts()).toEqual(["First"]);
+  });
+
+  test("a new call waits behind a waiting call even when it finds the slot free", async () => {
+    const { config, parentId, taskService, startTurn, sentPrompts, settle } = await setUp(1);
+    await setForeignTaskStatus(config, parentId, "running");
+    const waiter = track(startTurn("Waiter"));
+    await settle();
+    // Another backend's sub-agent frees the slot, which signals this backend nothing, and a new
+    // call arrives before the waiting call's recheck.
+    await setForeignTaskStatus(config, parentId, "reported");
+    const late = track(startTurn("Late"));
+    await settle();
+
+    expect(sentPrompts()).toEqual(["Waiter"]);
+    expect(late.returned).toBe(false);
+
+    await endTurn(taskService, parentId, await waiter.promise);
+    expect(await late.promise).toMatchObject({ success: true, data: { status: "running" } });
+    expect(sentPrompts()).toEqual(["Waiter", "Late"]);
+  });
+
+  test("a woken call that another creation beats to the slot keeps its place in line", async () => {
+    const { parentId, taskService, manager, startTurn, sentPrompts, settle } = await setUp(1);
+    const first = await startTurn("First");
+    const second = track(startTurn("Second"));
+    await settle();
+    const third = track(startTurn("Third"));
+    await settle();
+    // A creation that does not wait in line (a follow-up to an idle sub-agent, say) takes the
+    // slot First frees, after Second is woken and before Second claims it.
+    let intruder: TurnResult | undefined;
+    let intrusion: "idle" | "armed" | "done" = "idle";
+    const wake = manager.wakeParallelSlotWaiters.bind(manager);
+    spyOn(manager, "wakeParallelSlotWaiters").mockImplementation(async () => {
+      if (intrusion === "idle") intrusion = "armed";
+      await wake();
+    });
+    const acquire = taskService.acquireTaskCreationLock.bind(taskService);
+    spyOn(taskService, "acquireTaskCreationLock").mockImplementation(async () => {
+      if (intrusion === "armed") {
+        intrusion = "done";
+        intruder = await manager.createWorkspaceTurn({
+          ownerWorkspaceId: parentId,
+          prompt: "Intruder",
+          title: "Intruder",
+          workspace: { mode: "new" },
+        });
+      }
+      return acquire();
+    });
+
+    await endTurn(taskService, parentId, first);
+    await settle();
+    expect(sentPrompts()).toEqual(["First", "Intruder"]);
+    expect([second.returned, third.returned]).toEqual([false, false]);
+    if (intruder == null) throw new Error("the intruding creation never ran");
+
+    await endTurn(taskService, parentId, intruder);
+    await settle();
+    expect(sentPrompts()).toEqual(["First", "Intruder", "Second"]);
+    expect(third.returned).toBe(false);
+
+    await endTurn(taskService, parentId, await second.promise);
+    expect(await third.promise).toMatchObject({ success: true, data: { status: "running" } });
   });
 
   test("two backends on one config root wait for each other's slots without counting each other's waiting calls", async () => {
