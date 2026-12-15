@@ -359,6 +359,8 @@ async function createWorkflowContext(options: {
     });
     codexOauthService = new CodexOauthService(runProvidersStore, services.providerService);
     services.turnRequestBuilderBindings.codexOauthService = codexOauthService;
+    // No user can answer a question or an approval card in any workspace of this workflow.
+    services.turnRequestBuilderBindings.noInteractiveUser = true;
     // Bind Coder OAuth to the REAL config (not the ephemeral tempDir copy):
     // Coder rotates the refresh token on every use, so persisting rotations
     // only to tempDir would strand ~/.xum/providers.jsonc with a consumed

@@ -1811,7 +1811,7 @@ struct ChatView: View {
                     if fold.showsStackBadge, let stack = prBadge?.stack {
                         PRStackBadgeView(stack: stack)
                     }
-                    if let workspace, workspace.parentWorkspaceId == nil, fold.showsBell {
+                    if let workspace, !workspace.isSideChat, fold.showsBell {
                         WorkspaceNotifyMenu(workspace: workspace)
                     }
                     if fold.showsInfo {
@@ -1847,11 +1847,11 @@ struct ChatView: View {
                                       hasStackBadge: mainChat && prBadge?.stack != nil,
                                       stackBranchDigits: prBadge?.stack.map { String($0.branches.count).count } ?? 1,
                                       hasMenu: mainChat,
-                                      hasBell: workspace?.parentWorkspaceId == nil)
+                                      hasBell: workspace?.isSideChat != true)
     }
 
     private var showsTrailing: Bool {
-        (fold.showsBell && workspace?.parentWorkspaceId == nil) || fold.showsInfo || workspace?.isSideChat != true
+        fold.showsInfo || workspace?.isSideChat != true
     }
 
     private var infoButton: some View {
@@ -1882,7 +1882,7 @@ struct ChatView: View {
                 WorkspaceActionItems(workspace: workspace, surface: .chat, runtimeStatus: model.list?.runtimeStatuses[workspace.id])
                 Divider()
             }
-            if !fold.showsBell, let workspace, workspace.parentWorkspaceId == nil {
+            if !fold.showsBell, let workspace, !workspace.isSideChat {
                 Section("Notifications") {
                     NotifyMenuItems(workspace: workspace)
                 }

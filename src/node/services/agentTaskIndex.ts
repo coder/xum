@@ -174,9 +174,9 @@ export function isActiveAgentTaskEntry(
     return false;
   }
 
-  // Archiving a task stops its stream but intentionally leaves taskStatus untouched in
-  // persisted config. Treat archived, non-streaming tasks as inactive so stale status cannot
-  // keep ancestors/workspace-turn handles blocked forever.
+  // Archive stops an active task (TaskService.stopAgentTaskForArchiveWhileTaskTreeLocked), but a
+  // row archived before it did keeps its active taskStatus. Treat archived, non-streaming tasks as
+  // inactive so stale status cannot keep ancestors/workspace-turn handles blocked forever.
   if (isWorkspaceArchived(task.archivedAt, task.unarchivedAt)) {
     return task.id != null && isStreaming(task.id);
   }

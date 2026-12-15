@@ -499,6 +499,8 @@ export class StreamManager {
       getAggregatedProviderMetadata: (streamInfo) => this.getAggregatedProviderMetadata(streamInfo),
       buildPartialAssistantMessage: (streamInfo, options) =>
         this.buildPartialAssistantMessage(streamInfo, options),
+      flushPartialWrite: (workspaceId, streamInfo) =>
+        this.flushPartialWrite(workspaceId, streamInfo),
     });
     this.attemptLoop = new AttemptLoop({
       hostClock: this.hostClock,

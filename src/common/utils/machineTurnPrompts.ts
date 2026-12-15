@@ -26,15 +26,15 @@ export const BACKGROUND_WORK_WAKE_OPENINGS = {
 } as const;
 
 /**
- * Appended to a reported child's own monitor wake when its parent runs bash-only. That parent
- * learns results from its `xum tool` calls, which have all returned, so the late turn's end
- * reaches it as nothing (WorkspaceTurnCreateArgs.silentLate) and only the child's choice to
- * report reaches it.
+ * Appended to a reported child's own monitor wake, or to the user's answer to its question, when
+ * its parent runs bash-only. That parent learns results from its `xum tool` calls, which have all
+ * returned, so the late turn's end reaches it as nothing (WorkspaceTurnCreateArgs.silentLate) and
+ * only the child's choice to report reaches it.
  */
 export function silentLateTurnNote(childBashOnly: boolean): string {
   return (
     "You already sent your final report, and your creator does not see how this turn ends. If " +
-    "this wake changes your result or gives your creator something to act on, send that to it with " +
+    "this turn changes your result or gives your creator something to act on, send that to it with " +
     `${toolMention("task_send_message", childBashOnly)} before you end your turn.`
   );
 }

@@ -38,7 +38,23 @@ const incompleteToolPart: CompletedMessagePart = {
   state: "input-available",
   input: {},
 };
+const finishedToolPart: CompletedMessagePart = {
+  type: "dynamic-tool",
+  toolCallId: "call-0",
+  toolName: "bash",
+  state: "output-available",
+  input: {},
+  output: "ok",
+};
+// A provider-run tool call (Anthropic web search) the refusal cut off.
+const openServerToolPart: CompletedMessagePart = {
+  ...incompleteToolPart,
+  toolCallId: "srv-1",
+  toolName: "web_search",
+  providerExecuted: true,
+};
 const textPart: CompletedMessagePart = { type: "text", text: "partial" };
+const reasoningPart: CompletedMessagePart = { type: "reasoning", text: "thinking" };
 
 describe("withModelFallbackRecord", () => {
   test("keeps other metadata and snapshots the refused models", () => {
@@ -57,33 +73,65 @@ describe("withModelFallbackRecord", () => {
 
 describe("resolveNextFallbackModel", () => {
   test("picks the chain entry after the refusals so far", () => {
-    expect(resolveNextFallbackModel(chainState(["a"]), false, [])).toEqual({
+    expect(resolveNextFallbackModel(chainState(["a"]), [])).toEqual({
       kind: "next",
       modelString: "openai:gpt-5",
+      keptPartCount: 0,
     });
-    expect(resolveNextFallbackModel(chainState(["a", "b"]), false, [])).toEqual({
+    expect(resolveNextFallbackModel(chainState(["a", "b"]), [])).toEqual({
       kind: "next",
       modelString: "google:gemini-2.5-pro",
+      keptPartCount: 0,
     });
   });
 
   test("ends the chain with the refused models once every entry refused", () => {
-    expect(resolveNextFallbackModel(chainState(["a", "b", "c"]), true, [textPart])).toEqual({
+    expect(resolveNextFallbackModel(chainState(["a", "b", "c"]), [textPart])).toEqual({
       kind: "terminal",
       terminalNote: "Model fallback chain exhausted; refused models: a, b, c.",
     });
   });
 
-  test("skips the fallback for an incomplete tool call only when parts are preserved", () => {
-    expect(resolveNextFallbackModel(chainState(["a"]), true, [incompleteToolPart])).toMatchObject({
-      kind: "terminal",
-    });
-    expect(resolveNextFallbackModel(chainState(["a"]), true, [textPart])).toMatchObject({
-      kind: "next",
-    });
-    expect(resolveNextFallbackModel(chainState(["a"]), false, [incompleteToolPart])).toMatchObject({
-      kind: "next",
-    });
+  const keptCases: Array<{ name: string; parts: CompletedMessagePart[]; kept: number }> = [
+    { name: "a refused response without a tool call", parts: [reasoningPart, textPart], kept: 0 },
+    {
+      name: "output after the last finished tool call",
+      parts: [
+        textPart,
+        finishedToolPart,
+        textPart,
+        { ...finishedToolPart, toolCallId: "call-1" },
+        reasoningPart,
+        textPart,
+      ],
+      kept: 4,
+    },
+    {
+      name: "a provider-run tool call the refusal cut off",
+      parts: [finishedToolPart, textPart, openServerToolPart],
+      kept: 1,
+    },
+  ];
+  test.each(keptCases)(
+    "keeps the parts up to the last client tool call: $name",
+    ({ parts, kept }) => {
+      expect(resolveNextFallbackModel(chainState(["a"]), parts)).toMatchObject({
+        kind: "next",
+        keptPartCount: kept,
+      });
+    }
+  );
+
+  test("skips the fallback when a kept tool call has no result", () => {
+    const cases: CompletedMessagePart[][] = [
+      [incompleteToolPart, textPart],
+      [incompleteToolPart, finishedToolPart],
+    ];
+    for (const parts of cases) {
+      expect(resolveNextFallbackModel(chainState(["a"]), parts)).toMatchObject({
+        kind: "terminal",
+      });
+    }
   });
 });
 

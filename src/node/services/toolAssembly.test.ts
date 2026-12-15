@@ -257,7 +257,7 @@ describe("token budget history policy", () => {
 
 describe("models_list exposure", () => {
   // Built-in agents use `tools.add: [".*"]` with explicit removes, so the read-only
-  // catalog must survive every built-in policy, the sub-agent hard-deny and the
+  // catalog must survive every built-in policy, the sub-agent completion contract and the
   // depth-limit denial (which covers task* only).
   test.each([
     { agentId: "exec", isSubagent: false, disableTaskToolsForDepth: false },
@@ -281,15 +281,10 @@ describe("models_list exposure", () => {
       });
       const modelsList = executableTool("List models");
       const result = applyToolPolicyAndGrants({
-        allTools: { models_list: modelsList, ask_user_question: executableTool("Ask") },
+        allTools: { models_list: modelsList },
         effectiveToolPolicy: policy,
       });
       expect(result.models_list).toBe(modelsList);
-      // Sanity: the sub-agent hard-deny is active in the sub-agent rows (exec removes
-      // ask_user_question through its own definition, so only assert where the deny applies).
-      if (isSubagent) {
-        expect(result.ask_user_question).toBeUndefined();
-      }
     }
   );
 });
