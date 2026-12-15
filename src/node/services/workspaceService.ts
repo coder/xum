@@ -8040,7 +8040,7 @@ export class WorkspaceService
       let parentWorkspaceId: string | null = null;
       // The creator whose ledger this workspace's usage and timing fold into: a sub-agent's parent,
       // or the workspace that task(kind: "workspace") created it from (nearest one still there).
-      let rollupCreatorId: string | null = null;
+      let rollupCreatorId: string | undefined;
       // Memory owner resolved while the workspace was still fully registered
       // (metadata path); reused for the destructive step below.
       let verifiedSharedMemoryOwnerId: string | null = null;
@@ -8137,7 +8137,7 @@ export class WorkspaceService
           );
 
         parentWorkspaceId = metadata.parentWorkspaceId ?? null;
-        rollupCreatorId = rollupCreatorOf(configSnapshot, workspaceId) ?? null;
+        rollupCreatorId = rollupCreatorOf(configSnapshot, workspaceId);
         childTaskModelString = metadata.taskModelString;
         childTaskThinkingLevel = coerceThinkingLevel(metadata.taskThinkingLevel);
 
@@ -8832,15 +8832,7 @@ export class WorkspaceService
         metadata: null,
         ...(parentWorkspaceId ? { removedParentWorkspaceId: parentWorkspaceId } : {}),
       });
-      // Their new nesting reaches the sidebar. Best-effort: the removal is committed.
-      for (const movedId of movedWorkspaceIds) {
-        await this.refreshAndEmitMetadata(movedId).catch((error: unknown) => {
-          log.warn("Failed to publish a moved workspace's creator after removal", {
-            workspaceId: movedId,
-            error: getErrorMessage(error),
-          });
-        });
-      }
+      await this.publishMovedWorkspaces(movedWorkspaceIds);
 
       return {
         ...Ok(undefined),
@@ -10174,6 +10166,21 @@ export class WorkspaceService
     } catch (error) {
       const message = getErrorMessage(error);
       return Err(`Failed to set workspace goal defaults: ${message}`);
+    }
+  }
+
+  /**
+   * The workspaces a removal moved up to its creator (Config.removeWorkspace): their new nesting
+   * reaches the sidebar. Best-effort: the removal is committed.
+   */
+  private async publishMovedWorkspaces(workspaceIds: readonly string[]): Promise<void> {
+    for (const workspaceId of workspaceIds) {
+      await this.refreshAndEmitMetadata(workspaceId).catch((error: unknown) => {
+        log.warn("Failed to publish a moved workspace's creator after removal", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+      });
     }
   }
 

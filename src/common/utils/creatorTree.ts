@@ -62,13 +62,19 @@ function creatorCycleMembers(claims: ReadonlyMap<string, string | undefined>): S
   return onCycle;
 }
 
-export function buildCreatorTree(rows: Iterable<CreatorTreeRow>): CreatorTree {
+/** Each listed ID's claim, read from its first row. */
+function claimsOf(rows: Iterable<CreatorTreeRow>): Map<string, string | undefined> {
   const claims = new Map<string, string | undefined>();
   for (const row of rows) {
     const id = nonEmptyString(row.id);
     if (id == null || claims.has(id)) continue;
     claims.set(id, creatorClaimOf(row));
   }
+  return claims;
+}
+
+export function buildCreatorTree(rows: Iterable<CreatorTreeRow>): CreatorTree {
+  const claims = claimsOf(rows);
   const onCycle = creatorCycleMembers(claims);
   const creatorById = new Map<string, string>();
   const childrenById = new Map<string, string[]>();

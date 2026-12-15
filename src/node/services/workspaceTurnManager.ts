@@ -956,14 +956,20 @@ function claimedDelegatedCreator(
 }
 
 /**
- * R7 walks the creator chain: a new workspace sits one level below its owner, as a sub-agent does
- * (Task.create's maxTaskNestingDepth check), so a workspace turn no longer starts the depth again
- * at 0. Returns the refusal, or null.
+ * Why a workspace turn may not start, or null. Its project must be trusted. A new workspace sits
+ * one level below its owner (R7 walks the creator chain, as Task.create's maxTaskNestingDepth
+ * check does), so a workspace turn no longer starts the depth again at 0.
  */
-function refuseNewWorkspaceDepth(
+function refuseWorkspaceTurnCreation(
   cfg: ReturnType<Config["loadConfigOrDefault"]>,
-  ownerWorkspaceId: string
+  taskProjectConfig: { trusted?: boolean } | undefined,
+  ownerWorkspaceId: string,
+  mode: string
 ): string | null {
+  if (!taskProjectConfig?.trusted) {
+    return "This project must be trusted before creating workspaces. Trust the project in Settings → Project trust, or create a workspace from the project page.";
+  }
+  if (mode !== "new") return null;
   const { maxTaskNestingDepth } = cfg.taskSettings ?? DEFAULT_TASK_SETTINGS;
   const requestedDepth = getTaskDepthFromConfig(cfg, ownerWorkspaceId) + 1;
   return requestedDepth > maxTaskNestingDepth
@@ -1804,13 +1810,13 @@ export class WorkspaceTurnManager {
       // silently dropping secondary repos from a multi-project caller's task context.
       return Err("Task.createWorkspaceTurn: multi-project workspace turns are not supported yet");
     }
-    if (!taskProjectConfig?.trusted) {
-      return Err(
-        "This project must be trusted before creating workspaces. Trust the project in Settings → Project trust, or create a workspace from the project page."
-      );
-    }
-    const depthRefusal = mode === "new" ? refuseNewWorkspaceDepth(cfg, ownerWorkspaceId) : null;
-    if (depthRefusal != null) return Err(depthRefusal);
+    const creationRefusal = refuseWorkspaceTurnCreation(
+      cfg,
+      taskProjectConfig,
+      ownerWorkspaceId,
+      mode
+    );
+    if (creationRefusal != null) return Err(creationRefusal);
 
     // Closures in this function share one scope, and callbacks handed to sendMessage (onCanceled)
     // can outlive the turn. Capturing every owner's records pinned ~82 MB per copy in a long-lived
