@@ -140,9 +140,11 @@ describe("TaskService in a parent cycle", () => {
     });
   });
 
+  // The healthy child is the control: its report settles on any build.
   test.each([
     ["cycle-b", "cycle-a"],
     ["cycle-a", "cycle-b"],
+    ["healthy", "root"],
   ])("a report from %s settles and reaches its parent %s", async (child, parent) => {
     const { config, taskService } = await setUp();
 
@@ -156,10 +158,11 @@ describe("TaskService in a parent cycle", () => {
           type: "dynamic-tool",
           toolCallId: "agent-report-1",
           toolName: "agent_report",
-          input: { reportMarkdown: `report from ${child}` },
+          input: { reportMarkdown: `report from ${child}`, title: "Report" },
           state: "output-available",
           output: { success: true },
         },
+        { type: "text", text: `report from ${child}` },
       ] as unknown as StreamEndEvent["parts"],
     });
 
