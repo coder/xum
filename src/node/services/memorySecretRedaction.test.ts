@@ -2912,6 +2912,16 @@ describe("redactSecretLike", () => {
             ` "'":x`.repeat(Math.round(4_000 * fraction))
         ),
     ],
+    // A text that holds a U+2028 is read again with line feeds, and so is each decoded text that
+    // holds one: the same chain over one costs two readings of each.
+    [
+      "a double-quoted curl cookie read on one word per pass, over a U+2028",
+      (fraction: number) =>
+        JSON.stringify(
+          `password=_"${"B".repeat(24)}"\u2028curl -H "Cookie: sid=prefix":${"C".repeat(24)} {` +
+            ` "'":x`.repeat(Math.round(2_000 * fraction))
+        ),
+    ],
   ])(
     "scans %s in linear time",
     (_label, textAt) => {

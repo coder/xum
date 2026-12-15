@@ -1624,9 +1624,26 @@ function charOrigin(origin: (position: number) => number, position: number): Spa
   return { at, removed: origin(position + 1) - at };
 }
 
+// JavaScript and the key pass end a line at U+2028 and U+2029, as at a line feed, but the cookie
+// reader reads on over them: a header's value that ended its line took the next one, and a secret
+// there that a line feed hides stayed readable (#8684). So a text that holds one is read again with
+// a line feed for each, and its own reading stays in the union. Changing the reader instead would
+// show what its read over the separator hides only by taking the rest of the text: a key whose
+// value follows an escaped break in raw text (`password:\n<value>`), which main shows when a line
+// feed ends the header's line.
+const LINE_SEPARATORS = /[\u2028\u2029]/g;
+
+/** `decoded` with a line feed for each U+2028 and U+2029, if it holds one. */
+function withSeparatorsAsLineFeeds(decoded: DecodedText): DecodedText[] {
+  const lines = decoded.text.replace(LINE_SEPARATORS, "\n");
+  // One character for one, so each keeps its origin.
+  return lines === decoded.text ? [] : [{ text: lines, origin: decoded.origin }];
+}
+
 /**
  * The texts that the JSON strings of `text` hold, and those their own strings hold, by layer, and
- * the spans of the note that the quotes opening and closing those strings came from.
+ * the spans of the note that the quotes opening and closing those strings came from. Each of those
+ * texts, and `text` itself, is read with line feeds for its U+2028s and U+2029s too.
  */
 function decodedTexts(text: string): { texts: DecodedText[]; quotes: Span[] } {
   const texts: DecodedText[] = [];
@@ -1637,7 +1654,8 @@ function decodedTexts(text: string): { texts: DecodedText[]; quotes: Span[] } {
     if (depth === JSON_LAYERS_MAX) break;
     layer = layer.flatMap((outer) => decodeJsonStrings(outer.text, outer.origin, quotes));
   }
-  return { texts, quotes };
+  const own: DecodedText = { text, origin: (position) => position };
+  return { texts: [...texts, ...[own, ...texts].flatMap(withSeparatorsAsLineFeeds)], quotes };
 }
 
 /**
