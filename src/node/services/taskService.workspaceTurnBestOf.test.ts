@@ -457,6 +457,68 @@ describe("a best-of 3 of workspace turns", () => {
   });
 });
 
+describe("a best-of group over the parallel limit", () => {
+  // maxParallelAgentTasks 3 with one running sub-agent leaves 2 slots for 3 candidates: the
+  // third create waits, persisting nothing, and runs once a candidate's settlement frees a slot.
+  test.each([{ background: true }, { background: false }])(
+    "starts the candidates that fit, the rest as slots free, and reports once (background: $background)",
+    async ({ background }) => {
+      const s = await setUp();
+      await s.config.editConfig((cfg) => {
+        cfg.taskSettings = testTaskSettings(3);
+        cfg.projects
+          .get(s.projectPath)
+          ?.workspaces.push(subAgent(s.projectPath, "busy-sub-agent", s.creator));
+        return cfg;
+      });
+      // Only a settlement may wake the waiting create here, never the periodic recheck.
+      s.manager.parallelSlotRecheckMs = 3_600_000;
+
+      const call = s.runTask({ ...BEST_OF_3, run_in_background: background });
+      const [first, second] = await createdCandidates(s, 2, call);
+      expect(await isPending(call)).toBe(true);
+      expect(await s.candidates()).toHaveLength(2);
+
+      await s.finish(first, "answer 0");
+      const all = await createdCandidates(s, 3, call);
+      const third = all.find((record) => ![first, second].includes(record));
+      if (third == null) throw new Error("the third candidate was not created");
+      expect(s.wakes()).toEqual([]);
+      if (background) {
+        expect(((await call).taskIds as string[]).toSorted()).toEqual(
+          all.map((record) => record.handleId).toSorted()
+        );
+      }
+
+      await s.finish(second, "answer 1");
+      expect(s.wakes()).toEqual([]);
+      await s.finish(third, "answer 2");
+      const answers = [
+        { taskId: first.handleId, reportMarkdown: "answer 0" },
+        { taskId: second.handleId, reportMarkdown: "answer 1" },
+        { taskId: third.handleId, reportMarkdown: "answer 2" },
+      ];
+      if (background) {
+        expect(s.wakes()).toHaveLength(1);
+        for (const record of all) expect(s.wakes()[0]).toContain(record.handleId);
+        expect(await s.taskAwait([third.handleId], 0)).toEqual(
+          expect.arrayContaining(answers.map((answer) => expect.objectContaining(answer)))
+        );
+      } else {
+        const result = await call;
+        expect(result.status).toBe("completed");
+        expect(result.reports).toEqual(
+          expect.arrayContaining(answers.map((answer) => expect.objectContaining(answer)))
+        );
+        expect(s.wakes()).toEqual([]);
+      }
+      s.taskService.scheduleTerminalAttentionDrain(s.creator);
+      await flushTerminalAttentionDrains(s.taskService);
+      expect(s.wakes()).toHaveLength(background ? 1 : 0);
+    }
+  );
+});
+
 describe("archiving a candidate while its group is held", () => {
   // The archive ends the candidate's turn as interrupted whether or not it streams right then (a
   // turn between two streams has no stream to abort). The group then settles with it.
