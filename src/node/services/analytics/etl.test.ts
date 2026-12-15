@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import {
   appendEvents,
@@ -32,6 +32,17 @@ import {
 import { createDisplayUsage, PRICING_LOGIC_VERSION } from "@/common/utils/tokens/displayUsage";
 import modelsData from "@/common/utils/tokens/models.json";
 import { modelsExtra } from "@/common/utils/tokens/models-extra";
+import { createMuxMessage } from "@/common/types/message";
+import { Config } from "@/node/config";
+import {
+  backend,
+  boundary,
+  crashingTruncateRecovery,
+  gate,
+  type Hooks,
+} from "@/node/services/historyService.foreignBackend.testHarness";
+import { historyWriteLockPath } from "@/node/services/workspaceRemoval";
+import * as fileLock from "@/node/utils/concurrency/fileLock";
 
 const SUBAGENT_TRANSCRIPTS_DIR_NAME = "subagent-transcripts";
 
@@ -1306,6 +1317,115 @@ describe("ingestWorkspace", () => {
     await ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/proj" });
 
     expect(await queryEventCount(conn, workspaceId)).toBe(1);
+  });
+
+  // The desktop app and `xum server` share one Xum home (docs/config/server-access.mdx): one
+  // backend ingests a workspace while the other writes its history.
+  describe("while another backend writes the history", () => {
+    const workspaceId = "ws-foreign-writer";
+    let conn: DuckDBConnection;
+    let root: string;
+    let config: Config;
+    let sessionDir: string;
+    let hooks: Hooks;
+    let other: ReturnType<typeof backend>;
+
+    beforeEach(async () => {
+      conn = await createTestConn();
+      root = await fs.mkdtemp(path.join(os.tmpdir(), "mux-etl-foreign-"));
+      tempDirsToClean.push(root);
+      config = new Config(root);
+      sessionDir = path.join(config.sessionsDir, workspaceId);
+      hooks = {};
+      other = backend(config, workspaceId, hooks);
+      const usage = (inputTokens: number) => ({
+        model: "anthropic:claude-sonnet-4-20250514",
+        usage: { inputTokens, outputTokens: 5, totalTokens: inputTokens + 5 },
+      });
+      // The archive holds u1 and a1, chat.jsonl C1, u2 and a2.
+      for (const message of [
+        createMuxMessage("u1", "user", "first"),
+        createMuxMessage("a1", "assistant", "first reply", usage(11)),
+        boundary("C1"),
+        createMuxMessage("u2", "user", "second"),
+        createMuxMessage("a2", "assistant", "second reply", usage(33)),
+      ]) {
+        expect((await other.appendToHistory(workspaceId, message)).success).toBe(true);
+      }
+    });
+
+    const ingest = () => ingestWorkspace(conn, workspaceId, sessionDir, { projectPath: "/proj" });
+
+    const inputTokens = async () =>
+      (
+        await queryRows(
+          conn,
+          "SELECT input_tokens FROM events WHERE workspace_id = ? ORDER BY input_tokens",
+          [workspaceId]
+        )
+      ).map((row) => Number(row.input_tokens));
+
+    test("counts each assistant row once while the other backend rotates", async () => {
+      // The other backend's boundary C2 seals C1, u2 and a2. It stops after appending them to the
+      // archive, before it rewrites chat.jsonl without them, and goes on once the ingest has
+      // settled or asked for the history write lock, which it holds until that rewrite.
+      const step = gate();
+      hooks.afterClose = (file, flags) =>
+        file === path.join(sessionDir, "chat-archive.jsonl") && flags === "a+"
+          ? step.pass()
+          : undefined;
+      const rotation = other.appendToHistory(workspaceId, boundary("C2"));
+      await step.reached;
+      const asked = Promise.withResolvers<void>();
+      const acquire = fileLock.acquireProcessFileLock;
+      const lockRequests = spyOn(fileLock, "acquireProcessFileLock").mockImplementation(
+        (options) => {
+          if (options.lockPath === historyWriteLockPath(root, workspaceId)) asked.resolve();
+          return acquire(options);
+        }
+      );
+      try {
+        const ingesting = ingest();
+        await Promise.race([ingesting, asked.promise]);
+        step.release();
+        expect((await rotation).success).toBe(true);
+        await ingesting;
+      } finally {
+        lockRequests.mockRestore();
+      }
+
+      expect(await inputTokens()).toEqual([11, 33]);
+    });
+
+    // The other backend crashes inside truncateHistory(1.0) after it has moved the archive to its
+    // tombstone and before it removes chat.jsonl, so the truncation did not commit.
+    test("keeps the counts from before a truncation the other backend crashed inside", async () => {
+      await ingest();
+      const crash = new Error("backend crashed");
+      const crashing = backend(
+        config,
+        workspaceId,
+        {
+          beforeChange: (file) => {
+            if (file === path.join(sessionDir, "chat.jsonl")) throw crash;
+          },
+        },
+        { truncateRecovery: crashingTruncateRecovery(config) }
+      );
+      expect((await crashing.truncateHistory(workspaceId, 1.0)).success).toBe(false);
+
+      const refused = await ingest().then(
+        () => null,
+        (error: unknown) => error
+      );
+      expect(await inputTokens()).toEqual([11, 33]);
+      expect(refused).toBeInstanceOf(Error);
+
+      // A history read recovers the truncation, and the next ingest reads the recovered files.
+      expect((await other.getHistoryFromLatestBoundary(workspaceId)).success).toBe(true);
+      await ingest();
+      expect(await inputTokens()).toEqual([11, 33]);
+    });
   });
 });
 

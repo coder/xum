@@ -5,6 +5,8 @@
  * on the other backend that combines both files must see them as they were before that rotation or
  * after it. Between its steps each sealed row is in both files, and a forward read whose archive
  * part ends before the rotation and whose chat.jsonl part starts after it sees them in neither.
+ * A backend that crashes inside a truncation leaves the archive and chat.jsonl of two different
+ * histories until a backend recovers them, and a read must see the recovered one.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -12,85 +14,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Config } from "@/node/config";
-import { MutexMap } from "@/node/utils/concurrency/mutexMap";
-import { HistoryService } from "./historyService";
-import { nodeSessionFiles } from "./sessionFiles/nodeSessionFiles";
-import type { SessionFiles } from "./sessionFiles/sessionFiles";
-import { nodeSessionLocks } from "./sessionLocks/nodeSessionLocks";
-import { historyWriteLockPath } from "./workspaceRemoval";
+import type { HistoryService } from "./historyService";
+import {
+  backend,
+  boundary,
+  crashingTruncateRecovery,
+  gate,
+  type Hooks,
+} from "./historyService.foreignBackend.testHarness";
 
 const WS = "ws-foreign-rotation";
-
-const boundary = (id: string): MuxMessage =>
-  createMuxMessage(id, "assistant", "Compacted summary", {
-    compacted: "user",
-    compactionBoundary: true,
-    compactionEpoch: 1,
-    muxMetadata: { type: "compaction-summary" },
-  });
-
-/** Where one backend's file and lock calls stop, so the test can order two backends' steps. */
-interface Hooks {
-  /** Before a stat or open by path, and before a read on a handle of that path. */
-  beforeAccess?: (file: string) => Promise<void> | void;
-  /** After a handle opened with `flags` closes. */
-  afterClose?: (file: string, flags: unknown) => Promise<void> | void;
-  /** When the backend asks for this workspace's history write lock. */
-  onWriteLock?: () => void;
-}
-
-/** A point one call stops at until the test lets it go on. */
-function gate() {
-  let arrive!: () => void;
-  let release!: () => void;
-  const reached = new Promise<void>((resolve) => (arrive = resolve));
-  const released = new Promise<void>((resolve) => (release = resolve));
-  return {
-    reached,
-    release,
-    pass: () => {
-      arrive();
-      return released;
-    },
-  };
-}
-
-/**
- * One backend as its own process has it: its own in-process mutex, the shared files and the
- * shared history write lock file, with `hooks` on its file and lock calls.
- */
-function backend(config: Config, hooks: Hooks): HistoryService {
-  const base = nodeSessionFiles.promises;
-  const stat = (async (...args: Parameters<typeof base.stat>) => {
-    await hooks.beforeAccess?.(String(args[0]));
-    return base.stat(...args);
-  }) as typeof base.stat;
-  const open: typeof base.open = async (file, flags, mode) => {
-    await hooks.beforeAccess?.(String(file));
-    const handle = await base.open(file, flags, mode);
-    const read = handle.read.bind(handle);
-    handle.read = (async (...args: Parameters<typeof read>) => {
-      await hooks.beforeAccess?.(String(file));
-      return read(...args);
-    }) as typeof handle.read;
-    const close = handle.close.bind(handle);
-    handle.close = async () => {
-      await close();
-      await hooks.afterClose?.(String(file), flags);
-    };
-    return handle;
-  };
-  const files: SessionFiles = { ...nodeSessionFiles, promises: { ...base, stat, open } };
-  const lockPath = historyWriteLockPath(config.rootDir, WS);
-  return new HistoryService(config, files, {
-    ...nodeSessionLocks,
-    workspaceFiles: new MutexMap<string>(),
-    acquireProcessFileLock: (options) => {
-      if (options.lockPath === lockPath) hooks.onWriteLock?.();
-      return nodeSessionLocks.acquireProcessFileLock(options);
-    },
-  });
-}
 
 describe("reads during another backend's rotation", () => {
   let tempDir: string;
@@ -98,18 +31,19 @@ describe("reads during another backend's rotation", () => {
   let chatPath: string;
   let hooksA: Hooks;
   let hooksB: Hooks;
+  let config: Config;
   let a: HistoryService;
   let b: HistoryService;
 
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "xum-foreign-rotation-"));
-    const config = new Config(tempDir);
+    config = new Config(tempDir);
     archivePath = path.join(config.sessionsDir, WS, "chat-archive.jsonl");
     chatPath = path.join(config.sessionsDir, WS, "chat.jsonl");
     hooksA = {};
     hooksB = {};
-    a = backend(config, hooksA);
-    b = backend(config, hooksB);
+    a = backend(config, WS, hooksA);
+    b = backend(config, WS, hooksB);
   });
 
   afterEach(async () => {
@@ -210,6 +144,17 @@ describe("reads during another backend's rotation", () => {
       expect([before, after]).toContainEqual(last.success ? ids(last.data) : []);
     });
 
+    test("the read from two boundaries back returns each row once", async () => {
+      // A has run its one lazy rotation check, as a backend that has been up a while has.
+      expect((await a.getHistoryFromLatestBoundary(WS)).success).toBe(true);
+      // Two boundaries back from the latest is past the oldest one, so the read starts at C1.
+      const read = await readInsideForeignRotation(() => a.getHistoryFromEarlierBoundary(WS, 2));
+      expect([
+        ["C1", "u2", "a2"],
+        ["C1", "u2", "a2", "C2"],
+      ]).toContainEqual(read.success ? ids(read.data) : []);
+    });
+
     // Windows keeps the history write lock for the whole read, so B's rotation would wait for A.
     describe.skipIf(process.platform === "win32")("a rotation that lands mid-read", () => {
       test("a forward full read keeps the sealed rows", async () => {
@@ -235,6 +180,85 @@ describe("reads during another backend's rotation", () => {
           rows: ["u1", "a1"],
         });
       });
+    });
+  });
+
+  // Windows keeps the history write lock for the whole read, so B's rotation would wait for A.
+  describe.skipIf(process.platform === "win32")("the truncation preflight", () => {
+    // u2 outweighs every other row, so at 75% truncateHistory removes a proper prefix of the
+    // history before B's rotation and of the history after it. Without the rows B seals
+    // (C1, u2, a2) the same budget covers every row.
+    beforeEach(() =>
+      seed([
+        createMuxMessage("u1", "user", "first"),
+        createMuxMessage("a1", "assistant", "first reply"),
+        boundary("C1"),
+        createMuxMessage("u2", "user", "long question ".repeat(1500)),
+        createMuxMessage("a2", "assistant", "second reply"),
+      ])
+    );
+
+    test("classifies a rotation that lands mid-read as it would before or after it", async () => {
+      expect(await a.classifyTruncationRemoval(WS, 0.75)).toBe("partial");
+      expect(await readAcrossForeignRotation(() => a.classifyTruncationRemoval(WS, 0.75))).toBe(
+        "partial"
+      );
+      expect(await a.classifyTruncationRemoval(WS, 0.75)).toBe("partial");
+    });
+  });
+
+  // Another backend crashes inside truncateHistory(1.0) after it has moved the archive to its
+  // tombstone and before it removes chat.jsonl. The marker it wrote first names an empty history,
+  // and chat.jsonl still exists, so the transaction did not commit: recovery puts the archive
+  // back, and the history is the one from before the truncation.
+  describe("after another backend crashed inside a truncation", () => {
+    const before = ["u1", "a1", "C1", "u2", "a2"];
+
+    beforeEach(() =>
+      seed([
+        createMuxMessage("u1", "user", "first"),
+        createMuxMessage("a1", "assistant", "first reply"),
+        boundary("C1"),
+        createMuxMessage("u2", "user", "second"),
+        createMuxMessage("a2", "assistant", "second reply"),
+      ])
+    );
+
+    /**
+     * Runs `read` on backend A, and lets backend C crash inside its truncation when A first asks
+     * for the history write lock: after A's read-path recovery found nothing to recover, before
+     * A opens the files.
+     */
+    async function readAfterForeignCrash<T>(read: () => Promise<T>): Promise<T> {
+      const crash = new Error("backend C crashed");
+      const c = backend(
+        config,
+        WS,
+        {
+          beforeChange: (file) => {
+            if (file === chatPath) throw crash;
+          },
+        },
+        { truncateRecovery: crashingTruncateRecovery(config) }
+      );
+      hooksA.onWriteLock = async () => {
+        hooksA.onWriteLock = undefined;
+        const truncated = await c.truncateHistory(WS, 1.0);
+        expect(truncated.success ? truncated : truncated.error).toContain(crash.message);
+        expect(await fs.readdir(path.dirname(archivePath))).toContain(
+          "chat-archive.jsonl.truncate"
+        );
+      };
+      return read();
+    }
+
+    test("a full read returns the history from before the truncation", async () => {
+      expect(await readAfterForeignCrash(() => fullRead("forward"))).toEqual(before);
+    });
+
+    test("the last messages are the ones from before the truncation", async () => {
+      const last = await readAfterForeignCrash(() => a.getLastMessages(WS, 10));
+      expect(last.success ? ids(last.data) : last).toEqual(before);
     });
   });
 
