@@ -1237,8 +1237,9 @@ async function waitForWorkspaceTurnGroup(
 }
 
 /**
- * Some candidate still runs: no report goes out before the group settled. A candidate whose wait
- * ran out stops blocking this creator's turn and wakes it when the group settles instead.
+ * Some candidate still runs: no report goes out before the group settled. Every candidate then
+ * wakes this creator with its group, a finished one too: its result went to this call's wait, so
+ * it owed no wake, and this call returns no report.
  */
 async function continueWorkspaceTurnGroupInBackground(
   params: WorkspaceTurnGroupParams,
@@ -1247,15 +1248,8 @@ async function continueWorkspaceTurnGroupInBackground(
   outcomes: readonly ForegroundWaitOutcome[]
 ): Promise<unknown> {
   await Promise.all(
-    outcomes.flatMap((outcome, index) =>
-      outcome.kind === "timed_out"
-        ? [
-            params.taskService.markBackgroundWorkNotifyOnTerminal?.(
-              created[index].taskId,
-              params.workspaceId
-            ),
-          ]
-        : []
+    created.map((turn) =>
+      params.taskService.markBackgroundWorkNotifyOnTerminal?.(turn.taskId, params.workspaceId)
     )
   );
   const backgrounded = outcomes.some((outcome) => outcome.kind === "backgrounded");
