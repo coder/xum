@@ -1018,6 +1018,18 @@ export interface AgentTaskIntegration {
     prompt: string,
     send: WorkspaceTurnHost["sendMessage"]
   ): Promise<Result<void, string> | null>;
+  /**
+   * Run a user's answer to the question of a REPORTED sub-agent (no live continuation) as a
+   * late parent-owned continuation, as a bash-monitor wake runs: the turn's reply reaches the
+   * parent as a late report from the same child. `send` performs the answer's own send and is
+   * invoked at most once. Resolves null when the workspace is not such a child, so the caller
+   * sends the answer the plain way.
+   */
+  reactivateReportedAgentTaskForQuestionAnswer(
+    workspaceId: string,
+    prompt: string,
+    send: WorkspaceTurnHost["sendMessage"]
+  ): Promise<Result<void, string> | null>;
 }
 
 export interface WorkspaceTurnTaskHost {

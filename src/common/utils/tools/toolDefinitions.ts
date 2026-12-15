@@ -809,8 +809,9 @@ export const TaskAwaitToolCompletedResultSchema = z
     taskId: z.string(),
     reportMarkdown: z.string(),
     /**
-     * Set when this report came from a turn the sub-agent's own background monitor started after
-     * its final report (that report's ISO time). The parent never asked for it.
+     * Set when this report came from a turn the sub-agent's own background monitor, or the user's
+     * answer to its question, started after its final report (that report's ISO time). The parent
+     * never asked for it.
      */
     lateAfter: z.string().optional(),
     handleKind: TaskHandleKindSchema.optional(),

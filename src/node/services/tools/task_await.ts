@@ -102,8 +102,9 @@ function withElapsedMs(elapsedMs: number | undefined): { elapsed_ms?: number } {
 }
 
 /**
- * A completed workspace turn's note. A late sub-agent report (one its own background monitor
- * started after its final report) names that report's time and says so before the refetch hint.
+ * A completed workspace turn's note. A late sub-agent report (one its own background monitor or
+ * the user's answer to its question started after its final report) names that report's time and
+ * says so before the refetch hint.
  */
 function completedWorkspaceTurnNoteFields(
   lateAfter: string | undefined

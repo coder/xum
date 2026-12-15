@@ -715,6 +715,32 @@ function monitorWakeLateAfter(
   return laterIsoTime(child.reportedAt, answeredAt);
 }
 
+/**
+ * The parent of an inactive sub-agent that a late turn reactivates
+ * (TaskService.reactivateInactiveAgentTaskForLateTurn), or null: the workspace is no sub-agent, a
+ * workflow owns it (it reports through the runner's own journal path), it is archived, or its
+ * status is not one of `statuses`.
+ */
+function lateTurnParentWorkspaceId(
+  workspace: WorkspaceConfigEntry | undefined,
+  statuses: ReadonlyArray<WorkspaceConfigEntry["taskStatus"]>
+): string | null {
+  if (
+    workspace?.parentWorkspaceId == null ||
+    workspace.workflowTask != null ||
+    isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt) ||
+    !statuses.includes(workspace.taskStatus)
+  ) {
+    return null;
+  }
+  return workspace.parentWorkspaceId;
+}
+
+/** A send refusal as text: its message, else its code. */
+function sendAgentTaskMessageErrorText(error: SendAgentTaskMessageError): string {
+  return "message" in error && error.message != null ? error.message : error.code;
+}
+
 /** The removal after the background-process check; guardLiveWriters gates the hold (#4761). */
 interface GuardedInactiveTaskRemoval extends InactiveTaskRemovalUnderPatchLock {
   readonly guardLiveWriters: boolean;
@@ -11912,9 +11938,11 @@ export class TaskService implements AgentTaskIntegration {
      */
     stopFence: ReadonlyMap<string, number> | null;
     /**
-     * Bash-monitor wakes only: the identity CAS reads the row it claims (monitorWakeLateAfter),
-     * and a reported row makes the turn's reports reach the parent late. The modes the parent and
-     * the child ran in decide how such a late turn reaches the parent (silentLateTurnNote).
+     * Only for a turn the parent did not ask for, a bash-monitor wake or a user's answer to a
+     * reported child's question (reactivateInactiveAgentTaskForLateTurn): the identity CAS reads
+     * the row it claims (monitorWakeLateAfter), and a reported row makes the turn's reports reach
+     * the parent late. The modes the parent and the child ran in decide how such a late turn
+     * reaches the parent (silentLateTurnNote).
      */
     monitorWake?: {
       parentBashOnly: boolean;
@@ -12390,24 +12418,48 @@ export class TaskService implements AgentTaskIntegration {
     send: WorkspaceTurnHost["sendMessage"]
   ): Promise<Result<void, string> | null> {
     assert(workspaceId.length > 0, "reactivateInactiveAgentTaskFromBashMonitorWake: workspaceId");
+    return this.reactivateInactiveAgentTaskForLateTurn(workspaceId, prompt, send, [
+      "reported",
+      "interrupted",
+    ]);
+  }
+
+  /**
+   * Run a user's answer to the question of a sub-agent that already reported as a late turn, as
+   * a bash-monitor wake runs (reactivateInactiveAgentTaskFromBashMonitorWake): the answer can
+   * change that report, so the turn's reply reaches the parent as a late report. A running or
+   * interrupted child's own turn takes the answer, and its report then answers the parent.
+   */
+  async reactivateReportedAgentTaskForQuestionAnswer(
+    workspaceId: string,
+    prompt: string,
+    send: WorkspaceTurnHost["sendMessage"]
+  ): Promise<Result<void, string> | null> {
+    assert(workspaceId.length > 0, "reactivateReportedAgentTaskForQuestionAnswer: workspaceId");
+    return this.reactivateInactiveAgentTaskForLateTurn(workspaceId, prompt, send, ["reported"]);
+  }
+
+  /**
+   * A turn the parent did not ask for, aimed at an inactive sub-agent in one of `statuses`, runs
+   * as a fresh parent-owned continuation whose reports reach the parent late. Null when the
+   * workspace is not such a child, so the caller sends the turn the plain way.
+   */
+  private async reactivateInactiveAgentTaskForLateTurn(
+    workspaceId: string,
+    prompt: string,
+    send: WorkspaceTurnHost["sendMessage"],
+    statuses: ReadonlyArray<WorkspaceConfigEntry["taskStatus"]>
+  ): Promise<Result<void, string> | null> {
     // Event lock only: the wake dispatcher's removal counterpart nests task-tree -> bash-monitor
     // history locks, so taking the tree lock from a wake would invert that order. Removal and
     // archive races are caught by createWorkspaceTurn's own lifecycle admission instead.
     return this.workspaceEventLocks.withLock(workspaceId, async () => {
-      const cfg = this.config.loadConfigOrDefault();
-      const entry = findWorkspaceEntry(cfg, workspaceId);
-      const parentWorkspaceId = entry?.workspace.parentWorkspaceId;
-      if (
-        entry == null ||
-        parentWorkspaceId == null ||
-        // Workflow-owned children report through the runner's own journal path.
-        entry.workspace.workflowTask != null ||
-        isWorkspaceArchived(entry.workspace.archivedAt, entry.workspace.unarchivedAt)
-      ) {
-        return null;
-      }
-      const status = entry.workspace.taskStatus;
-      if (status !== "reported" && status !== "interrupted") {
+      const workspace = findWorkspaceEntry(
+        this.config.loadConfigOrDefault(),
+        workspaceId
+      )?.workspace;
+      const parentWorkspaceId = lateTurnParentWorkspaceId(workspace, statuses);
+      if (workspace == null || parentWorkspaceId == null) {
         return null;
       }
       const monitorWake = {
@@ -12416,11 +12468,11 @@ export class TaskService implements AgentTaskIntegration {
       };
       // A live continuation (any ancestor's) keeps owning the child's turns; the plain wake
       // continues it through history inheritance.
-      const currentExecution =
-        entry.workspace.taskExecutionId != null
-          ? (await this.getDescendantAgentTaskExecutionSnapshot(parentWorkspaceId, workspaceId))
-              ?.record
-          : undefined;
+      const currentExecution = await this.readLatestContinuation(
+        parentWorkspaceId,
+        workspaceId,
+        workspace
+      );
       if (isActiveWorkspaceTurnTaskStatus(currentExecution?.status)) {
         return null;
       }
@@ -12438,19 +12490,24 @@ export class TaskService implements AgentTaskIntegration {
         // descendant owed when the cascade latched it (#5377), and new monitor input stays
         // automatic after a Stop (AgentSession.isAutomaticSendBlocked), so a wake overlapping a
         // Stop is the wake-after-Stop order. The wake dispatcher retries a wake refused during
-        // a Stop instead of sending it plainly.
+        // a Stop instead of sending it plainly. A user's answer is the user's own input, which
+        // runs after a Stop as any manual send does; one refused during a Stop takes the plain
+        // path, which refuses it too.
         stopFence: null,
         monitorWake: { ...monitorWake, latestContinuation: currentExecution },
       });
-      if (result.success) {
-        return Ok(undefined);
-      }
-      return Err(
-        "message" in result.error && result.error.message != null
-          ? result.error.message
-          : result.error.code
-      );
+      return result.success ? Ok(undefined) : Err(sendAgentTaskMessageErrorText(result.error));
     });
+  }
+
+  /** The child's newest continuation, if it has one (taskExecutionId names it). */
+  private async readLatestContinuation(
+    parentWorkspaceId: string,
+    taskId: string,
+    workspace: WorkspaceConfigEntry
+  ): Promise<WorkspaceTurnSnapshot | undefined> {
+    if (workspace.taskExecutionId == null) return undefined;
+    return (await this.getDescendantAgentTaskExecutionSnapshot(parentWorkspaceId, taskId))?.record;
   }
 
   /**

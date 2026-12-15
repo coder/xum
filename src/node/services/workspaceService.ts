@@ -321,6 +321,7 @@ import {
   ASK_USER_QUESTION_NOT_WAITING_MESSAGE,
   buildAskUserQuestionSummary,
   isAsyncAskUserQuestionOutput,
+  parseAskUserQuestionAnswerMetadata,
 } from "@/common/utils/tools/askUserQuestionSummary";
 import {
   AskUserQuestionToolArgsSchema,
@@ -15936,10 +15937,94 @@ export class WorkspaceService
       return Err({ type: "unknown", raw: SEND_ID_REFUSED_MESSAGE });
     }
     using _inFlightSendIds = this.sendPreflight.trackInFlightSendIds(key, sendIds);
-    return await this.sendMessageWithIds(workspaceId, message, optionsWithoutSendId, {
-      ...internal,
-      sendIdentities,
-    });
+    return await this.sendManualMessage(
+      workspaceId,
+      message,
+      optionsWithoutSendId,
+      internal,
+      sendIdentities
+    );
+  }
+
+  /**
+   * A user's send under the ids sendMessage gave it. A user's answer to the question of a
+   * sub-agent that already reported can change that report, so it runs as a late turn of the
+   * parent when it can (sendQuestionAnswerAsLateTurn); every other send takes the plain path.
+   */
+  private async sendManualMessage(
+    workspaceId: string,
+    message: string,
+    options: SendMessageOptions & { fileParts?: FilePart[] },
+    internal: SendMessageInternalOptions | undefined,
+    sendIdentities: SendIdentity[]
+  ): Promise<Result<void, SendMessageError>> {
+    const lateTurn = (await this.answersReportedTask(workspaceId, options, sendIdentities))
+      ? await this.sendQuestionAnswerAsLateTurn(workspaceId, message, options, sendIdentities)
+      : undefined;
+    return (
+      lateTurn ??
+      (await this.sendMessageWithIds(workspaceId, message, options, {
+        ...internal,
+        sendIdentities,
+      }))
+    );
+  }
+
+  /** Whether a send is a new answer to the question of a sub-agent that already reported. */
+  private async answersReportedTask(
+    workspaceId: string,
+    options: SendMessageOptions,
+    sendIdentities: readonly SendIdentity[]
+  ): Promise<boolean> {
+    if (
+      parseAskUserQuestionAnswerMetadata(options.muxMetadata) == null ||
+      this.agentTaskIntegration?.getAgentTaskStatus(workspaceId) !== "reported"
+    ) {
+      return false;
+    }
+    // A resent answer that history already holds adds nothing: the plain path settles it with no
+    // turn, while a late turn would leave a continuation that no stream ever ends.
+    const sendIds = sendIdentities.map((identity) => identity.id);
+    return (await this.acceptedSendIds(workspaceId, sendIds)).size === 0;
+  }
+
+  /**
+   * Runs the answer as a late turn of the parent (TaskService
+   * reactivateReportedAgentTaskForQuestionAnswer), whose reply reaches the parent the way a
+   * monitor wake's does. The user's own send starts that turn under the turn's correlation, and
+   * its row keeps the answer metadata the question card reads. Undefined when the reactivation
+   * refused before the send ran, so the answer takes the plain path.
+   */
+  private async sendQuestionAnswerAsLateTurn(
+    workspaceId: string,
+    message: string,
+    options: SendMessageOptions & { fileParts?: FilePart[] },
+    sendIdentities: SendIdentity[]
+  ): Promise<Result<void, SendMessageError> | undefined> {
+    let sent: Result<void, SendMessageError> | undefined;
+    await this.agentTaskIntegration?.reactivateReportedAgentTaskForQuestionAnswer(
+      workspaceId,
+      message,
+      async (targetId, prompt, turnOptions, turnInternal) => {
+        const correlation = parseWorkspaceTurnTaskCorrelation(turnOptions.muxMetadata);
+        assert(
+          targetId === workspaceId && correlation != null,
+          "a question answer's late turn must be correlated and target the answered workspace"
+        );
+        sent = await this.sendMessageWithIds(
+          workspaceId,
+          prompt,
+          {
+            ...options,
+            muxMetadata: { ...options.muxMetadata, type: "workspace-turn-task", ...correlation },
+          },
+          // The user's input: a manual send under the ids its client gave it.
+          { ...turnInternal, acceptanceOrigin: "manual", sendIdentities }
+        );
+        return sent;
+      }
+    );
+    return sent;
   }
 
   /**

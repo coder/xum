@@ -454,8 +454,9 @@ export interface WorkspaceTurnCreateArgs {
    */
   agentPeerMessageTrigger?: AgentPeerMessageMeta;
   /**
-   * Internal-only: a reported sub-agent's own background monitor started this turn, after the
-   * final report at this time. The turn's reports reach the parent marked late.
+   * Internal-only: a reported sub-agent's own background monitor, or the user's answer to its
+   * question, started this turn, after the final report at this time. The turn's reports reach
+   * the parent marked late.
    */
   lateAfter?: string;
   /**

@@ -130,6 +130,7 @@ export function makeAgentTaskIntegrationFake(
     isWorkspaceTurnStopped: () => Promise.resolve(false),
     getWorkspaceStopEpoch: () => 0,
     reactivateInactiveAgentTaskFromBashMonitorWake: () => Promise.resolve(null),
+    reactivateReportedAgentTaskForQuestionAnswer: () => Promise.resolve(null),
     // Derived from the (possibly overridden) boolean rescue, so suites that script only
     // markInterruptedTaskRunning keep driving the outcome WorkspaceService consumes.
     reawakenInterruptedTask: async (workspaceId) =>

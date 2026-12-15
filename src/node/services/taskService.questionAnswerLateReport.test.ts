@@ -15,6 +15,7 @@ import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Ok } from "@/common/types/result";
 import { silentLateTurnNote } from "@/common/utils/machineTurnPrompts";
 import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
+import { parseAskUserQuestionAnswerMetadata } from "@/common/utils/tools/askUserQuestionSummary";
 import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import type { HistoryService } from "@/node/services/historyService";
 import type { TurnCompletion } from "@/node/services/streamManager";
@@ -397,6 +398,13 @@ describe("a user's answer to a reported sub-agent's question (real host)", () =>
       }
       await s.settle();
       expect(s.streamsOf(PARENT).slice(parentTurnsBefore)).toHaveLength(1);
+      // The answer row still closes the question card in the child's chat.
+      const answerRow = (await collectFullHistory(s.historyService, CHILD)).find(
+        (message) => message.role === "user" && textOf(message) === ANSWER
+      );
+      expect(parseAskUserQuestionAnswerMetadata(answerRow?.metadata?.muxMetadata)).toEqual([
+        { toolCallId: "ask-color", answers: { "Which color?": "BLUE" } },
+      ]);
       expect(
         (await childReportsInParentHistory(s.historyService)).map((report) => report.reportMarkdown)
       ).toEqual([GUESS_REPORT, ANSWERED_REPLY]);
@@ -486,6 +494,33 @@ describe("a user's answer to a reported sub-agent's question (real host)", () =>
       const reports = await childReportsInParentHistory(s.historyService);
       expect(reports.map((report) => report.reportMarkdown)).toEqual([ANSWERED_REPLY]);
       expect(reports[0]).not.toHaveProperty("lateAfter");
+    },
+    TEST_TIMEOUT_MS
+  );
+
+  // The card resends an unconfirmed answer under the same send id (useNonBlockingAnswerSender).
+  test(
+    "a resent answer that history already holds starts no second late turn",
+    async () => {
+      const s = await setUp();
+      await s.childReportsGuess();
+      await s.endStream(await answeredTurn(s), ANSWERED_REPLY);
+      await s.settle();
+      const childTurns = s.streamsOf(CHILD).length;
+      const parentTurns = s.streamsOf(PARENT).length;
+      const continuation = findWorkspaceInConfig(s.config, CHILD)?.taskExecutionId;
+
+      expect(await s.answerQuestion()).toEqual(Ok(undefined));
+      await s.settle();
+
+      expect(s.streamsOf(CHILD)).toHaveLength(childTurns);
+      expect(s.streamsOf(PARENT)).toHaveLength(parentTurns);
+      expect(findWorkspaceInConfig(s.config, CHILD)?.taskExecutionId).toBe(continuation);
+      const awaited = await s.awaitChild();
+      expect(awaited.results[0]).toMatchObject({
+        status: "completed",
+        reportMarkdown: ANSWERED_REPLY,
+      });
     },
     TEST_TIMEOUT_MS
   );
