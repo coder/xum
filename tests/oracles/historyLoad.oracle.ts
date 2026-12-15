@@ -97,6 +97,11 @@
  * SessionLocks that refuse a lock already held, and records every read, every append's result and
  * each file's lines.
  *
+ * Under umask 022, every history file a call creates or rewrites (chat.jsonl, chat-archive.jsonl,
+ * history-sequence-floor.json) has mode 0o600 when the call returns ("file modes"). The session
+ * directory's 0o700 keeps them from other users today, so this law is a second layer; the files a
+ * history starts with are written at 0o600, and only POSIX modes are judged.
+ *
  * Limits: reset floors come only from the two shapes above, so no other line holds reset evidence
  * and no reset row is over the line limit. An oversized message right after a garbage floor stays
  * excluded with the floor's unreadable run when its own JSON holds a `"reset"` value token or it
@@ -1275,19 +1280,22 @@ async function openRoot(plan: FilePlan): Promise<Root> {
         index < lines.length - 1 || newline ? [line.bytes, Buffer.from("\n")] : [line.bytes]
       )
     );
+  // The files a history starts with are private, as the service leaves its own ("file modes").
+  const PRIVATE = { mode: 0o600 } as const;
   if (plan.archive)
     await fs.writeFile(
       path.join(dir, CHAT_ARCHIVE_FILE_NAME),
-      joined(plan.archive, !(plan.archiveTornEnd ?? false))
+      joined(plan.archive, !(plan.archiveTornEnd ?? false)),
+      PRIVATE
     );
   if (plan.chat)
-    await fs.writeFile(path.join(dir, CHAT_FILE_NAME), joined(plan.chat, !plan.tornEnd));
+    await fs.writeFile(path.join(dir, CHAT_FILE_NAME), joined(plan.chat, !plan.tornEnd), PRIVATE);
   const floorPath = path.join(dir, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
   if (plan.floorName === "a directory") await fs.mkdir(floorPath);
   else if (plan.floorName === "a symlink" && plan.floor !== null) {
-    await fs.writeFile(path.join(dir, "floor-target.json"), plan.floor);
+    await fs.writeFile(path.join(dir, "floor-target.json"), plan.floor, PRIVATE);
     await fs.symlink("floor-target.json", floorPath);
-  } else if (plan.floor !== null) await fs.writeFile(floorPath, plan.floor);
+  } else if (plan.floor !== null) await fs.writeFile(floorPath, plan.floor, PRIVATE);
   const reentered: string[] = [];
   const counted = countedFiles(created.files);
   const locks = heldLocks(buildSessionLocks(SessionLocksNode), reentered);
@@ -2315,6 +2323,8 @@ interface Drive {
   files?: boolean;
   /** At the end, the calls that re-entered a lock or left a handle open. */
   audits?: boolean;
+  /** Each history file's mode at load and after each op (`<label>: modes`), under umask 022. */
+  modes?: boolean;
 }
 
 /** Each op at `op <i>`, and what `drive` asks for at `load` and after each op. */
@@ -2334,7 +2344,11 @@ async function driveOps(
         chat: fileTokens(files.chat),
       });
     }
+    if (drive.modes) observe(`${label}: modes`, await fileModes(root));
   };
+  // A umask of 022 lets a file the service creates without a mode come out group- and
+  // world-readable (0o644), so the mode law can see it; umask 077 would hide it.
+  const umask = drive.modes ? process.umask(0o022) : undefined;
   try {
     let service = root.service;
     let restarts = 0;
@@ -2398,8 +2412,28 @@ async function driveOps(
       observe("lock re-entries", root.audits.reentries);
       observe("open handles", root.audits.leaks);
     }
+    if (umask !== undefined) process.umask(umask);
     await root.cleanup();
   }
+}
+
+const HISTORY_FILES = [
+  CHAT_FILE_NAME,
+  CHAT_ARCHIVE_FILE_NAME,
+  HISTORY_SEQUENCE_FLOOR_FILE_NAME,
+] as const;
+
+/**
+ * Each history file's permission bits in octal, or null when it is absent or no regular file (a
+ * directory or a link in the floor's place is no file this build wrote).
+ */
+async function fileModes(root: Root): Promise<Record<string, string | null>> {
+  const modes: Record<string, string | null> = {};
+  for (const name of HISTORY_FILES) {
+    const stat = await fs.lstat(path.join(root.dir, name)).catch(() => null);
+    modes[name] = stat?.isFile() ? (stat.mode & 0o777).toString(8) : null;
+  }
+  return modes;
 }
 
 /** What the model knows: the files' lines and the newest sequence they held. */
@@ -4298,6 +4332,122 @@ oracleProperty({
             ? { ...observation, value: ["load: full: 1 left open"] }
             : observation
         ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "file modes": the history files stay private.
+// ---------------------------------------------------------------------------------------------
+
+const DECISION_FILE_MODES =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (Q2): history files stay 0o600.";
+
+/** The states the mode law needs: a call that creates chat.jsonl, and rotations that make the archive. */
+const MODE_STATES = [
+  "append to a missing or empty chat.jsonl",
+  "boundary appended",
+  "rotation at load",
+  "append after a restart",
+];
+const MODE_PATHS = [
+  {
+    name: "appends that create chat.jsonl, then a boundary append that makes the archive",
+    enters: ["append to a missing or empty chat.jsonl", "boundary appended"],
+    build: (generated: OpsHistory): OpsHistory => ({
+      ...withOps(
+        generated,
+        op("append"),
+        op("append", appendNamed("assistant text")),
+        op("append", appendNamed("compaction boundary")),
+        op("append")
+      ),
+      archive: [],
+      noChat: false,
+      chat: [],
+      tornEnd: false,
+    }),
+  },
+  AUDITED_PATHS[0],
+];
+
+/** Every regular history file at every checkpoint has mode 0o600; a call that threw or hung ends it. */
+function checkModes(observations: readonly Observation[]): Verdict {
+  for (const observation of observations) {
+    if (observation.checkpoint.endsWith(": modes")) {
+      const open = Object.entries(observation.value as Record<string, string | null>).filter(
+        ([, mode]) => mode !== null && mode !== "600"
+      );
+      if (open.length > 0)
+        return violation(
+          observation.checkpoint,
+          open.map(([name, mode]) => `${name} has mode 0o${mode}`).join(", "),
+          "file modes"
+        );
+      continue;
+    }
+    const outcome =
+      (observation.value as { outcome?: Outcome<unknown> } | null)?.outcome ??
+      (observation.value as Outcome<unknown>);
+    if (typeof outcome !== "object" || outcome === null) continue;
+    if ("threw" in outcome)
+      return violation(observation.checkpoint, `the call threw ${outcome.threw}`, "no brick");
+    if ("hung" in outcome) return violation(observation.checkpoint, outcome.hung, "no brick");
+  }
+  return pass;
+}
+
+oracleProperty({
+  id: "history-load-file-modes",
+  owns: [
+    "src/node/services/historyService.ts#HistoryService.appendToHistory",
+    "src/node/services/historyService.ts#HistoryService.rotateSealedHistoryUnlocked",
+    "src/node/services/historyService.ts#HistoryService.deleteMessages",
+    "src/node/services/historyService.ts#HistoryService.truncateAfterMessage",
+    "src/node/services/historyService.ts#HistoryService.truncateHistory",
+    "src/node/services/historyAppendProvenance.ts#HistoryAppendProvenance.appendChat",
+  ],
+  law: {
+    statement:
+      "For every chat.jsonl and archive of the grammar and every sequence of appends, restarts, this build's removals and rotations, run under umask 022, every history file a call creates or rewrites (chat.jsonl, chat-archive.jsonl, history-sequence-floor.json) has mode 0o600 when the call returns.",
+    authority: `${DECISION_FILE_MODES} historyService.ts, reserveRemovedHistorySequencesUnderWriteLock (it writes the floor with { mode: 0o600 }).`,
+    limits:
+      "The files a history starts with are written by the driver at 0o600 and judged only once a call rewrites them; the directory's mode is not judged, and a directory or a link in the floor's place is no file this build wrote. The session directory's 0o700 is what keeps these files from other users today, so this law is a second layer. POSIX only. No file system call fails.",
+  },
+  histories: {
+    arbitrary: freshOpsHistory,
+    runs: 10,
+    fixedSeeds: [1],
+    bases: 1,
+    states: MODE_STATES,
+    measured: [...new Set([...OPS_MEASURED, ...FRESH_STATES])].filter(
+      (state) => !MODE_STATES.includes(state)
+    ),
+    constructed: MODE_PATHS,
+  },
+  resolve: resolveOps,
+  reached: opsReached,
+  model: () => null,
+  driver: (plan, observe) => driveOps(plan, observe, { reads: READS, modes: true }),
+  check: (_plan, observations) => checkModes(observations),
+  calibrations: [
+    {
+      name: "the archive's mode after rotation reads 0o644",
+      law: "file modes",
+      history: {
+        constructed:
+          "appends that create chat.jsonl, then a boundary append that makes the archive",
+      },
+      corrupt: (trace) => {
+        let done = false;
+        return trace.map((observation) => {
+          const modes = observation.value as Record<string, string | null>;
+          if (done || !observation.checkpoint.endsWith(": modes") || !modes[CHAT_ARCHIVE_FILE_NAME])
+            return observation;
+          done = true;
+          return { ...observation, value: { ...modes, [CHAT_ARCHIVE_FILE_NAME]: "644" } };
+        });
+      },
     },
   ],
 });
