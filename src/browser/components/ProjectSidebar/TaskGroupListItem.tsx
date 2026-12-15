@@ -17,7 +17,8 @@ interface TaskGroupListItemProps {
   depth: number;
   totalCount: number;
   visibleCount: number;
-  completedCount: number;
+  /** Null when the group cannot count its finished members (created best-of candidates). */
+  completedCount: number | null;
   /** Workflow run is active between transient worker steps; does not imply a running member. */
   isRunActive?: boolean;
   runningCount: number;
@@ -44,13 +45,8 @@ function getAggregateVisualState(props: TaskGroupListItemProps): VisualState {
   return "idle";
 }
 
-export function TaskGroupListItem(props: TaskGroupListItemProps) {
-  const hasRunningWork = props.isRunActive === true || props.runningCount > 0;
-  const aggregateState = getAggregateVisualState(props);
-  const statusDescriptionId = `task-group-status-${props.groupId}`;
-  const paddingLeft = getSidebarItemPaddingLeft(props.depth);
-  const KindGlyph = props.kind === "workflow" ? Workflow : Layers3;
-  const showProgressFraction = props.kind !== "workflow";
+/** The group's status line: each nonzero member state, and how many of its members show. */
+function buildTaskGroupStatusParts(props: TaskGroupListItemProps): string[] {
   const statusParts: string[] = [];
   if (props.isRunActive === true) {
     statusParts.push("Workflow running");
@@ -61,7 +57,7 @@ export function TaskGroupListItem(props: TaskGroupListItemProps) {
   if (props.queuedCount > 0) {
     statusParts.push(`${props.queuedCount} queued`);
   }
-  if (props.completedCount > 0) {
+  if (props.completedCount != null && props.completedCount > 0) {
     statusParts.push(`${props.completedCount} completed`);
   }
   if (props.interruptedCount > 0) {
@@ -70,6 +66,17 @@ export function TaskGroupListItem(props: TaskGroupListItemProps) {
   if (props.visibleCount !== props.totalCount) {
     statusParts.push(`${props.visibleCount}/${props.totalCount} visible`);
   }
+  return statusParts;
+}
+
+export function TaskGroupListItem(props: TaskGroupListItemProps) {
+  const hasRunningWork = props.isRunActive === true || props.runningCount > 0;
+  const aggregateState = getAggregateVisualState(props);
+  const statusDescriptionId = `task-group-status-${props.groupId}`;
+  const paddingLeft = getSidebarItemPaddingLeft(props.depth);
+  const KindGlyph = props.kind === "workflow" ? Workflow : Layers3;
+  const showProgressFraction = props.kind !== "workflow" && props.completedCount != null;
+  const statusParts = buildTaskGroupStatusParts(props);
 
   return (
     <div
