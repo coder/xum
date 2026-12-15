@@ -1081,6 +1081,8 @@ interface WorkspaceTurnGroupParams {
   bridged: BridgedCall | undefined;
   runInBackground: boolean;
   abortSignal: AbortSignal | undefined;
+  /** The call's card (or `xum tool` lines) while a candidate waits for a parallel slot. */
+  slotWait: ReturnType<typeof parallelSlotWaitDisplay>;
 }
 
 /**
@@ -1136,22 +1138,33 @@ async function createWorkspaceTurnCandidates(
   params: WorkspaceTurnGroupParams,
   wakeHold: WorkspaceTurnWakeHold | undefined
 ): Promise<{ created: CreatedWorkspaceTurn[]; failures: unknown[] }> {
-  const settlements = await Promise.allSettled(
-    params.launches.map(async (launch) => {
-      // Until this create settles its candidate is no member, so the group holds every result.
-      using _creating = params.manager.beginWorkspaceTurnGroupCreate(
-        params.workspaceId,
-        params.groupId
-      );
-      return await params.manager.createWorkspaceTurn({
-        ...params.createArgs(launch.prompt, {
-          groupId: params.groupId,
-          index: launch.index,
-          total: launch.total,
-        }),
-        wakeHold,
-      });
-    })
+  const waits = frontOfLineSlotWaits(params.slotWait.onSlotWait);
+  const settlements = await params.slotWait.settled(
+    Promise.allSettled(
+      params.launches.map(async (launch) => {
+        // Until this create settles its candidate is no member, so the group holds every result.
+        using _creating = params.manager.beginWorkspaceTurnGroupCreate(
+          params.workspaceId,
+          params.groupId
+        );
+        try {
+          // Over maxParallelAgentTasks a candidate waits for a slot as a lone turn does, so the
+          // candidates that fit start now and the rest as slots free.
+          return await params.manager.createWorkspaceTurnWhenSlotFree({
+            ...params.createArgs(launch.prompt, {
+              groupId: params.groupId,
+              index: launch.index,
+              total: launch.total,
+            }),
+            wakeHold,
+            abortSignal: params.abortSignal,
+            onSlotWait: waits.of(launch.index),
+          });
+        } finally {
+          waits.settled(launch.index);
+        }
+      })
+    )
   );
   const created: CreatedWorkspaceTurn[] = [];
   const failures: unknown[] = [];
@@ -1165,6 +1178,27 @@ async function createWorkspaceTurnCandidates(
       });
   }
   return { created, failures };
+}
+
+/**
+ * One display for a group's slot waits: it shows the waiting candidate nearest the front of the
+ * line. parallelSlotWaitDisplay clears it once every create settled.
+ */
+function frontOfLineSlotWaits(show: (wait: ParallelSlotWait) => void) {
+  const waits = new Map<number, ParallelSlotWait>();
+  const showFront = () => {
+    const front = [...waits.values()].sort((a, b) => a.place - b.place)[0];
+    if (front != null) show(front);
+  };
+  return {
+    of: (index: number) => (wait: ParallelSlotWait) => {
+      waits.set(index, wait);
+      showFront();
+    },
+    settled: (index: number) => {
+      if (waits.delete(index)) showFront();
+    },
+  };
 }
 
 /** The foreground wait: one result for the whole group, never a report before it settled. */
@@ -1418,6 +1452,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
             bridged,
             runInBackground: run_in_background === true,
             abortSignal,
+            slotWait: parallelSlotWaitDisplay({ config, workspaceId, toolCallId, bridged }),
           });
         }
         // The call holds its turn's wake while it runs: no wake may announce a handle before this
