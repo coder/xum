@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as path from "node:path";
 import type { Config } from "@/node/config";
 import { Ok, type Result } from "@/common/types/result";
@@ -92,7 +92,7 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     });
     const create = createDistinctWorkspaces(config, projectPath);
     const { workspaceService } = createWorkspaceServiceMocks({ create, sendMessage });
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    const { taskService, aiService } = createTaskServiceHarness(config, { workspaceService });
     const manager = workspaceTurnManagerFor(taskService);
     const startTurn = (
       prompt: string,
@@ -120,6 +120,7 @@ describe("workspace turns over maxParallelAgentTasks", () => {
       config,
       parentId,
       taskService,
+      aiService,
       manager,
       startTurn,
       sentPrompts,
@@ -390,6 +391,52 @@ describe("workspace turns over maxParallelAgentTasks", () => {
     expect(inner.success ? "" : inner.error).toContain("maxParallelAgentTasks exceeded");
     expect(createdTitles()).toEqual(["Outer"]);
     expect(sentPrompts()).toEqual(["Outer"]);
+  });
+
+  test("a sub-agent that holds a slot is refused over the limit instead of waiting", async () => {
+    const { config, parentId, startTurn, createdTitles } = await setUp(1);
+    await config.editConfig((cfg) => {
+      const project = [...cfg.projects.values()].find((candidate) =>
+        candidate.workspaces.some((workspace) => workspace.id === parentId)
+      );
+      project?.workspaces.push({
+        path: path.join(rootDir, "sub-agent"),
+        id: "sub-agent",
+        name: "sub-agent",
+        createdAt: "2026-12-15T00:00:00.000Z",
+        runtimeConfig: { type: "local" },
+        parentWorkspaceId: parentId,
+        agentId: "exec",
+        taskStatus: "running",
+      });
+      return cfg;
+    });
+
+    const nested = await startTurn("Nested", { ownerWorkspaceId: "sub-agent" });
+
+    expect(nested.success ? "" : nested.error).toContain("maxParallelAgentTasks exceeded");
+    expect(createdTitles()).toEqual([]);
+  });
+
+  test("deciding to refuse a slot-holding owner never makes its slot look free", async () => {
+    const { taskService, aiService, startTurn } = await setUp(2);
+    const outer = await startTurn("Outer");
+    if (!outer.success) throw new Error(outer.error);
+    // A second turn fills the limit; counting it asks whether its workspace streams.
+    await startTurn("Other");
+    // Every count asks whether workspaces stream (none does here, as sends are stubbed): record
+    // whether the owner looked free at each of those moments.
+    const ownerLookedFree: boolean[] = [];
+    spyOn(aiService, "isStreaming").mockImplementation(() => {
+      ownerLookedFree.push(taskService.isForegroundAwaiting(outer.data.workspaceId));
+      return false;
+    });
+
+    const inner = await startTurn("Inner", { ownerWorkspaceId: outer.data.workspaceId });
+
+    expect(inner.success).toBe(false);
+    expect(ownerLookedFree.length).toBeGreaterThan(0);
+    expect(ownerLookedFree).not.toContain(true);
   });
 
   test("an owner that waits in the foreground frees its slot for a waiting call", async () => {
