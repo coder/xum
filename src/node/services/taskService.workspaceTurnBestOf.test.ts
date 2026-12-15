@@ -1518,17 +1518,18 @@ describe("the desktop of a workspace turn", () => {
   // The loan ends with the delegated turn. The user may then open the workspace and run turns of
   // their own there, and nothing marks such a turn active on the creator's desktop: it must drive
   // the workspace's own desktop, as any workspace does, and leave the creator's free.
-  test("a shared one's loan ends with its turn: a later turn there drives its own desktop", async () => {
+  test("a manual turn after the settle gets the workspace's own desktop", async () => {
     const s = await setUp();
     await s.runTask(SHARED, "call-first");
     const [first] = await s.candidates();
     await s.finish(first, "done");
 
     const desktops = new DesktopInputCoordinator(s.config);
-    expect(desktops.resolveTarget(first.workspaceId).ownerWorkspaceId).toBe(first.workspaceId);
+    // The desktop tools of the user's turn take input through withInput.
     expect(await desktops.withInput(first.workspaceId, () => Promise.resolve("typed"))).toBe(
       "typed"
     );
+    expect(desktops.resolveTarget(first.workspaceId).ownerWorkspaceId).toBe(first.workspaceId);
     expect(await desktops.withInput(s.creator, () => Promise.resolve("clicked"))).toBe("clicked");
     await s.runTask(SHARED, "call-second");
     const second = (await s.candidates())[1];
