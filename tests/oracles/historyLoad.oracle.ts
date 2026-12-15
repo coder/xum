@@ -87,10 +87,9 @@
  * a second live backend over the same files, and restarts. The rotation law adds crash-replay
  * copies of the archive's last lines before the seal, a repaired row that keeps the archive's
  * newest sequence in other bytes, and an archive whose last line has no newline (the early-stop
- * law's archive may also end in a row without one); the sequences
- * law adds this build's removals (deleteMessages and truncateAfterMessage of chat.jsonl's newest
- * row, truncateHistory at 1.0); the live-counter law adds an older build that removes chat.jsonl's
- * newest row.
+ * law's archive may also end in a row without one); the sequences law adds this build's removals
+ * (deleteMessages and truncateAfterMessage of chat.jsonl's newest row, truncateHistory at 1.0); the
+ * live-counter law adds an older build that removes chat.jsonl's newest row.
  * Constructed histories put the rotated BOM boundary, every non-message JSON value, sequences at
  * 2^53 - 2, 2^53 and 1e300 in a row, the floor file and the input, a floor that leaves just the
  * room the appends need, one at Number.MAX_SAFE_INTEGER and one of exactly 2^53, each removal of
@@ -99,11 +98,11 @@
  * backend's append between two appends, an oversized boundary, an oversized malformed one and one
  * that is no JSON, an oversized row among the unreadable lines after a garbage floor (the provider
  * scan never parses it), a newline at a scan chunk's first byte, both reset floors, a garbage-only
- * file, a boundary with malformed parts, a BOM-wrapped replay copy, an archive torn at its end
- * (for the early-stop law also after a row), an archive of lines but no rows, and
- * a load whose rotation seals the newest sequence ahead of an older one (past a linked floor file,
- * a floor directory, and at Number.MAX_SAFE_INTEGER, with rivals that seal it last, twice, in a
- * line that is no row, or ahead of no lower safe sequence) into every campaign. The driver runs
+ * file, a boundary with malformed parts, a BOM-wrapped replay copy, an archive torn at its end (for
+ * the early-stop law also after a row), an archive of lines but no rows, and a load whose rotation
+ * seals the newest sequence ahead of an older one (past a linked floor file, a floor directory, and
+ * at Number.MAX_SAFE_INTEGER, with rivals that seal it last, twice, in a line that is no row, or
+ * ahead of no lower safe sequence) into every campaign. The driver runs
  * real HistoryServices on a temporary root, through a SessionFiles that counts open handles and
  * SessionLocks that refuse a lock already held, and records every read, every append's result and
  * each file's lines.
@@ -113,8 +112,9 @@
  * excluded with the floor's unreadable run when its own JSON holds a `"reset"` value token or it
  * lies between a marker's key and its value (fail-closed). Outside the rotation law no row repeats
  * byte for byte across the archive and chat.jsonl, and outside it and the early-stop law the
- * archive ends in a newline, as rotation leaves it. How rows split into a visitor's calls is free. Safe sequences in the archive a history starts with increase in file order and stay
- * below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the
+ * archive ends in a newline, as rotation leaves it. How rows split into a visitor's calls is free.
+ * Safe sequences in the archive a history starts with increase in file order and stay below
+ * chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the
  * sequences it seals in the floor file), and outside the live-counter law no writer removes rows
  * without raising the floor. No history calls deleteMessage, truncateAfterMessage of an archived
  * row or truncateHistory below 1.0, so the sequences law owns their own branches without judging
