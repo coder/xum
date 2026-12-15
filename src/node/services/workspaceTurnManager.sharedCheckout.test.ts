@@ -246,6 +246,37 @@ describe("task(kind: workspace) with isolation none", () => {
     expectOwnerCheckoutIntact(renamedOwnerPath);
   });
 
+  test("a shared workspace that another shared workspace works through is removed after it", async () => {
+    stubStableIds(config, [
+      "sharedhandle",
+      "sharedturn",
+      "sharedtarget",
+      "nestedhandle",
+      "nestedturn",
+      "nestedtarget",
+    ]);
+    const { manager } = startManager();
+    const middle = await createSharedTarget(manager);
+    const nested = await manager.createWorkspaceTurn({
+      ownerWorkspaceId: middle.workspaceId,
+      prompt: "Read the draft too",
+      title: "Nested reader",
+      isolation: "none",
+      workspace: { mode: "new" },
+    });
+    if (!nested.success) throw new Error(nested.error);
+    expect(config.findWorkspace(nested.data.workspaceId)?.workspacePath).toBe(ownerPath);
+
+    // The nested workspace reaches the owner's checkout only through the middle one.
+    const refused = await harness.service.remove(middle.workspaceId, true);
+    expect(refused.success ? "" : refused.error).toContain(nested.data.workspaceId);
+    expect(config.findWorkspace(middle.workspaceId)).not.toBeNull();
+
+    expect((await harness.service.remove(nested.data.workspaceId, true)).success).toBe(true);
+    expect((await harness.service.remove(middle.workspaceId, true)).success).toBe(true);
+    expectOwnerCheckoutIntact();
+  });
+
   test("archiving the shared workspace of a dedicated Coder workspace neither stops nor deletes it", async () => {
     stubStableIds(config, ["coderhandle", "coderturn", "codertarget"]);
     const coderOwnerId = "coder-owner";
