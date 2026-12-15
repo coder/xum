@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { parentPort } from "node:worker_threads";
 import { DuckDBInstance, type DuckDBConnection } from "@duckdb/node-api";
 import { getErrorMessage } from "@/common/utils/errors";
+import type { HistoryPairDescriptors } from "@/node/services/historyService";
 import { log } from "@/node/services/log";
 import { decideSyncPlan, type SyncAction } from "./backfillDecision";
 import { shouldCheckpointAfterSync } from "./checkpointDecision";
@@ -10,7 +11,9 @@ import {
   clearWorkspaceAnalyticsState,
   deleteCorruptAnalyticsRows,
   getCurrentPricingFingerprint,
+  historyPairsByPath,
   ingestWorkspace,
+  type HistoryPairs,
   readStoredEtlSemanticsVersion,
   readStoredPricingFingerprint,
   rebuildAll,
@@ -26,6 +29,11 @@ import {
 } from "./schemaSql";
 import { discoverAllWorkspaces } from "./workspaceDiscovery";
 import { executeNamedQuery, executeRawQuery, type RawQueryResult } from "./queries";
+import type {
+  HistoryPairGrant,
+  HistoryPairRelease,
+  HistoryPairRequest,
+} from "./historyPairMessages";
 
 interface WorkerTaskRequest {
   messageId: number;
@@ -37,7 +45,7 @@ interface WorkerShutdownRequest {
   type: "shutdown";
 }
 
-type WorkerRequest = WorkerTaskRequest | WorkerShutdownRequest;
+type WorkerRequest = WorkerTaskRequest | WorkerShutdownRequest | HistoryPairGrant;
 
 interface WorkerSuccessResponse {
   messageId: number;
@@ -185,7 +193,13 @@ async function handleIngest(data: IngestData): Promise<void> {
   assert(data.workspaceId.trim().length > 0, "ingest requires workspaceId");
   assert(data.sessionDir.trim().length > 0, "ingest requires sessionDir");
 
-  await ingestWorkspace(getConn(), data.workspaceId, data.sessionDir, data.meta ?? {});
+  await ingestWorkspace(
+    getConn(),
+    data.workspaceId,
+    data.sessionDir,
+    data.meta ?? {},
+    mainThreadHistoryPairs
+  );
 }
 
 async function handleRebuildAll(data: RebuildAllData): Promise<{ workspacesIngested: number }> {
@@ -197,7 +211,12 @@ async function handleRebuildAll(data: RebuildAllData): Promise<{ workspacesInges
     );
   }
 
-  const result = await rebuildAll(getConn(), data.sessionsDir, data.workspaceMetaById ?? {});
+  const result = await rebuildAll(
+    getConn(),
+    data.sessionsDir,
+    data.workspaceMetaById ?? {},
+    mainThreadHistoryPairs
+  );
   await sweepCorruptRows("rebuildAll", result.failedWorkspaceIds);
   // A completed rebuild priced everything with the current tables and derived
   // all current ETL columns; refresh the fingerprint and semantics version so
@@ -430,7 +449,8 @@ async function handleSyncCheck(data: SyncCheckData): Promise<SyncCheckResult> {
     const { workspacesIngested, failedWorkspaceIds } = await rebuildAll(
       getConn(),
       data.sessionsDir,
-      data.workspaceMetaById
+      data.workspaceMetaById,
+      mainThreadHistoryPairs
     );
     await sweepCorruptRows("syncCheck full_rebuild", failedWorkspaceIds);
     if (pricingFingerprintChanged) {
@@ -476,7 +496,16 @@ async function handleSyncCheck(data: SyncCheckData): Promise<SyncCheckResult> {
     workspaceMeta ??= {};
 
     try {
-      await ingestWorkspace(getConn(), workspaceId, discoveredWorkspace.sessionDir, workspaceMeta);
+      await ingestWorkspace(
+        getConn(),
+        workspaceId,
+        discoveredWorkspace.sessionDir,
+        workspaceMeta,
+        // An archived sub-agent transcript has no HistoryService writing it.
+        discoveredWorkspace.parentWorkspaceId === undefined
+          ? mainThreadHistoryPairs
+          : historyPairsByPath
+      );
       workspacesIngested += 1;
     } catch (error) {
       process.stderr.write(
@@ -527,6 +556,10 @@ function isWorkerTaskRequest(message: unknown): message is WorkerTaskRequest {
 
 function isWorkerShutdownRequest(message: unknown): message is WorkerShutdownRequest {
   return isRecord(message) && message.type === "shutdown";
+}
+
+function isHistoryPairGrant(message: unknown): message is HistoryPairGrant {
+  return isRecord(message) && message.type === "historyPair";
 }
 
 function closeDuckDb(): void {
@@ -663,9 +696,68 @@ async function processMessage(message: WorkerTaskRequest): Promise<void> {
   }
 }
 
+/** The grants this worker waits for, by pairId. */
+const pendingHistoryPairs = new Map<
+  number,
+  { resolve: (pair: HistoryPairDescriptors) => void; reject: (error: Error) => void }
+>();
+let nextHistoryPairId = 0;
+
+/**
+ * The pair the main thread pins under the history write lock and lends by descriptor
+ * (historyPairMessages.ts): a lock taken on this thread would reclaim the main thread's.
+ */
+async function leaseHistoryPair<T>(
+  workspaceId: string,
+  sessionDir: string,
+  read: (pair: HistoryPairDescriptors) => Promise<T>
+): Promise<T> {
+  const pairId = nextHistoryPairId++;
+  const granted = Promise.withResolvers<HistoryPairDescriptors>();
+  pendingHistoryPairs.set(pairId, granted);
+  workerParentPort.postMessage({
+    type: "openHistoryPair",
+    pairId,
+    workspaceId,
+    sessionDir,
+  } satisfies HistoryPairRequest);
+  const pair = await granted.promise;
+  try {
+    return await read(pair);
+  } finally {
+    workerParentPort.postMessage({ type: "closeHistoryPair", pairId } satisfies HistoryPairRelease);
+  }
+}
+
+/** Settles a macrotask after the pair lent last has been given back. */
+let historyPairTurn: Promise<void> = Promise.resolve();
+
+/**
+ * One pair at a time. On Windows a lent pair holds its workspace's history write lock, and the
+ * worker reads one pair after another: with rebuildAll's pairs all lent at once, the last of 16
+ * 100 MB workspaces held its lock for 4.6 s (measured with the Windows rule forced on Linux).
+ */
+const mainThreadHistoryPairs: HistoryPairs = (workspaceId, sessionDir, read) => {
+  const lease = historyPairTurn.then(() => leaseHistoryPair(workspaceId, sessionDir, read));
+  // The turn ends a macrotask later: the caller's parse of this pair runs in the microtasks after
+  // the grant, and a pair asked for before it would wait for that parse inside its lease.
+  const turnEnds = () => new Promise<void>((resolve) => setImmediate(resolve));
+  historyPairTurn = lease.then(turnEnds, turnEnds);
+  return lease;
+};
+
 let messageQueue: Promise<void> = Promise.resolve();
 
 workerParentPort.on("message", (message: WorkerRequest) => {
+  // A grant answers a task that is running, so it never waits in the task queue.
+  if (isHistoryPairGrant(message)) {
+    const granted = pendingHistoryPairs.get(message.pairId);
+    pendingHistoryPairs.delete(message.pairId);
+    if ("error" in message) granted?.reject(new Error(message.error));
+    else granted?.resolve(message.pair);
+    return;
+  }
+
   // Serialize ETL/query tasks and shutdown so dispose can wait for in-flight
   // DuckDB work to finish before we disconnect and close the database.
   if (isWorkerShutdownRequest(message)) {

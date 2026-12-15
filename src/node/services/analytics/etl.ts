@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import type { Dirent } from "node:fs";
+import { fstatSync, readSync, type Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { LanguageModelV2Usage } from "@ai-sdk/provider";
@@ -16,6 +16,7 @@ import {
 } from "@/common/utils/tokens/displayUsage";
 import modelsData from "@/common/utils/tokens/models.json";
 import { modelsExtra } from "@/common/utils/tokens/models-extra";
+import type { HistoryFileDescriptor, HistoryPairDescriptors } from "@/node/services/historyService";
 import { log } from "@/node/services/log";
 import { toUtcDateString } from "@/node/services/analytics/dateUtils";
 import {
@@ -84,22 +85,81 @@ export async function statSessionChatHistory(
 }
 
 /**
- * Read full workspace history: sealed archive (older) followed by chat.jsonl.
- * Either file may be missing (uncompacted or archive-only sessions).
+ * Runs `read` on a session dir's history pair: chat-archive.jsonl and chat.jsonl as descriptors
+ * whose bytes up to their sizes are one history. The descriptors stay open until `read` settles.
  */
-async function readSessionChatHistoryContents(sessionDir: string): Promise<string> {
-  let contents = "";
-  for (const fileName of [CHAT_ARCHIVE_FILE_NAME, CHAT_FILE_NAME]) {
-    try {
-      contents += await fs.readFile(path.join(sessionDir, fileName), "utf-8");
-    } catch (error) {
-      if (!(isRecord(error) && error.code === "ENOENT")) {
-        throw error;
-      }
-    }
-  }
+export type HistoryPairs = <T>(
+  workspaceId: string,
+  sessionDir: string,
+  read: (pair: HistoryPairDescriptors) => Promise<T>
+) => Promise<T>;
 
-  return contents;
+/**
+ * The pair opened by path under no lock, for a session dir that no HistoryService writes (an
+ * archived sub-agent transcript). A live session dir's pair is the one HistoryService pins under
+ * the history write lock (withHistoryPairDescriptors), which the analytics worker gets from the
+ * main thread.
+ */
+export const historyPairsByPath: HistoryPairs = async (_workspaceId, sessionDir, read) => {
+  const handles: fs.FileHandle[] = [];
+  const open = async (fileName: string): Promise<HistoryFileDescriptor | null> => {
+    let handle: fs.FileHandle;
+    try {
+      handle = await fs.open(path.join(sessionDir, fileName), "r");
+    } catch (error) {
+      if (isRecord(error) && error.code === "ENOENT") return null;
+      throw error;
+    }
+    handles.push(handle);
+    const { size, dev, ino } = await handle.stat();
+    return { fd: handle.fd, size, dev, ino };
+  };
+  try {
+    return await read({
+      archive: await open(CHAT_ARCHIVE_FILE_NAME),
+      chat: await open(CHAT_FILE_NAME),
+    });
+  } finally {
+    await Promise.all(handles.map((handle) => handle.close()));
+  }
+};
+
+/**
+ * A pinned file's bytes up to its size, read by its descriptor. Synchronous: this runs on the
+ * analytics worker, and on Windows the pair's lease holds the history write lock until the read
+ * returns, so no other task of the worker may run inside it.
+ */
+function readHistoryFile(file: HistoryFileDescriptor): string {
+  const bytes = Buffer.alloc(file.size);
+  for (let offset = 0; offset < file.size; ) {
+    const bytesRead = readSync(file.fd, bytes, offset, file.size - offset, offset);
+    if (bytesRead === 0) throw new Error("History file ended before its pinned size");
+    offset += bytesRead;
+  }
+  // The lender closes a descriptor only once this thread can no longer read it. Should one close
+  // early anyway, its number goes to the next file opened, and these bytes would be that file's.
+  const { dev, ino } = fstatSync(file.fd);
+  if (dev !== file.dev || ino !== file.ino) {
+    throw new Error("History file descriptor no longer names the pinned file");
+  }
+  return bytes.toString("utf-8");
+}
+
+/**
+ * Full workspace history: the sealed archive (older) followed by chat.jsonl; either may be
+ * missing. HistoryService, in this backend or another one on the same Xum home, rotates sealed
+ * rows from chat.jsonl into the archive and truncates both, so the two are read as one pair.
+ */
+async function readSessionChatHistoryContents(
+  workspaceId: string,
+  sessionDir: string,
+  pairs: HistoryPairs
+): Promise<string> {
+  return pairs(workspaceId, sessionDir, (pair) =>
+    Promise.resolve(
+      [pair.archive, pair.chat].map((file) => (file === null ? "" : readHistoryFile(file))).join("")
+    )
+  );
 }
 const METADATA_FILE_NAME = "metadata.json";
 const SUBAGENT_TRANSCRIPTS_DIR_NAME = "subagent-transcripts";
@@ -1266,7 +1326,8 @@ export async function ingestWorkspace(
   conn: DuckDBConnection,
   workspaceId: string,
   sessionDir: string,
-  meta: WorkspaceMeta
+  meta: WorkspaceMeta,
+  pairs: HistoryPairs
 ): Promise<void> {
   assert(workspaceId.trim().length > 0, "ingestWorkspace: workspaceId is required");
   assert(sessionDir.trim().length > 0, "ingestWorkspace: sessionDir is required");
@@ -1307,7 +1368,7 @@ export async function ingestWorkspace(
     return;
   }
 
-  const chatContents = await readSessionChatHistoryContents(sessionDir);
+  const chatContents = await readSessionChatHistoryContents(workspaceId, sessionDir, pairs);
   const lines = chatContents.split("\n").filter((line) => line.trim().length > 0);
 
   let responseIndex = 0;
@@ -1578,7 +1639,13 @@ async function ingestArchivedSubagentTranscripts(
 
       // Pass parent's projectPath/projectName so the child inherits
       // project-level attribution even if its own metadata.json is incomplete.
-      await ingestWorkspace(conn, childWorkspaceId, archivedSessionDir, overrideMeta);
+      await ingestWorkspace(
+        conn,
+        childWorkspaceId,
+        archivedSessionDir,
+        overrideMeta,
+        historyPairsByPath
+      );
       ingested += 1;
     } catch (error) {
       log.warn("[analytics-etl] Failed to ingest archived sub-agent transcript", {
@@ -1806,7 +1873,8 @@ async function parseArchivedTranscriptsFromDisk(
       const parsed = await parseWorkspaceFromDisk(
         childWorkspaceId,
         archivedSessionDir,
-        overrideMeta
+        overrideMeta,
+        historyPairsByPath
       );
       if (parsed) {
         results.push(parsed);
@@ -1826,7 +1894,8 @@ async function parseArchivedTranscriptsFromDisk(
 export async function parseWorkspaceFromDisk(
   workspaceId: string,
   sessionDir: string,
-  suppliedMeta: WorkspaceMeta
+  suppliedMeta: WorkspaceMeta,
+  pairs: HistoryPairs
 ): Promise<ParsedWorkspaceData | null> {
   assert(workspaceId.trim().length > 0, "parseWorkspaceFromDisk: workspaceId is required");
   assert(sessionDir.trim().length > 0, "parseWorkspaceFromDisk: sessionDir is required");
@@ -1839,7 +1908,7 @@ export async function parseWorkspaceFromDisk(
   const persistedMeta = await readWorkspaceMetaFromDisk(sessionDir);
   const workspaceMeta = mergeWorkspaceMeta(persistedMeta, suppliedMeta);
 
-  const chatContents = await readSessionChatHistoryContents(sessionDir);
+  const chatContents = await readSessionChatHistoryContents(workspaceId, sessionDir, pairs);
   const lines = chatContents.split("\n").filter((line) => line.trim().length > 0);
 
   let responseIndex = 0;
@@ -1998,7 +2067,8 @@ export async function storeEtlSemanticsVersion(conn: DuckDBConnection): Promise<
 export async function rebuildAll(
   conn: DuckDBConnection,
   sessionsDir: string,
-  workspaceMetaById: WorkspaceMetaById = {}
+  workspaceMetaById: WorkspaceMetaById,
+  pairs: HistoryPairs
 ): Promise<{ workspacesIngested: number; failedWorkspaceIds: Set<string> }> {
   assert(sessionsDir.trim().length > 0, "rebuildAll: sessionsDir is required");
   assert(
@@ -2043,7 +2113,7 @@ export async function rebuildAll(
         const workspaceId = entry.name;
         const sessionDir = path.join(sessionsDir, workspaceId);
         const suppliedWorkspaceMeta = workspaceMetaById[workspaceId] ?? {};
-        return parseWorkspaceFromDisk(workspaceId, sessionDir, suppliedWorkspaceMeta);
+        return parseWorkspaceFromDisk(workspaceId, sessionDir, suppliedWorkspaceMeta, pairs);
       })
     );
 

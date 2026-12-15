@@ -658,6 +658,7 @@ export const DesktopWiringLive: Layer.Layer<
     const experimentsService = yield* Experiments;
 
     turnRequestBuilderBindings.analyticsService = analyticsService;
+    analyticsService.setHistoryService(yield* History);
     const historyIndexService = yield* HistoryIndex;
     turnRequestBuilderBindings.historyIndexService = historyIndexService;
     // The dream reads the transcripts that memory cites; the index is built after the dream service.

@@ -194,6 +194,24 @@ interface PinnedHistoryFile {
   size: number;
 }
 
+/**
+ * A history file lent to another thread of this process by its descriptor: the bytes from 0 to
+ * `size` are the file's at the pin. `dev` and `ino` name the file, so a reader can tell that the
+ * descriptor still refers to it.
+ */
+export interface HistoryFileDescriptor {
+  fd: number;
+  size: number;
+  dev: number;
+  ino: number;
+}
+
+/** chat-archive.jsonl and chat.jsonl pinned as one pair (withHistoryPair); a missing file is null. */
+export interface HistoryPairDescriptors {
+  archive: HistoryFileDescriptor | null;
+  chat: HistoryFileDescriptor | null;
+}
+
 export type CompactionFollowUpCleanupOutcome = "applied" | "skipped";
 
 interface CompactionReplacementEdit {
@@ -2175,6 +2193,26 @@ export class HistoryService {
     return this.withHistoryWriteFileLock(workspaceId, async (assertStillOwned) =>
       readPair(await openRecovered(assertStillOwned))
     );
+  }
+
+  /**
+   * `read` on the pinned pair (withHistoryPair) as descriptors, for a reader on another thread of
+   * this process: the analytics worker reads each file by its descriptor, up to its size. The
+   * descriptors close, and on Windows the lock is released, once `read` settles.
+   */
+  async withHistoryPairDescriptors<T>(
+    workspaceId: string,
+    read: (pair: HistoryPairDescriptors) => Promise<T>
+  ): Promise<T> {
+    return this.withHistoryPair(workspaceId, "take", async (files) => {
+      const describe = async (artifact: "archive" | "chat") => {
+        const file = files.get(artifact);
+        if (file === undefined) return null;
+        const { dev, ino } = await file.handle.stat();
+        return { fd: file.handle.fd, size: file.size, dev, ino };
+      };
+      return read({ archive: await describe("archive"), chat: await describe("chat") });
+    });
   }
 
   /**
