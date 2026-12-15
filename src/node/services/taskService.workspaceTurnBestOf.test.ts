@@ -941,6 +941,62 @@ describe("each settled turn reaches its creator once, whatever the order", () =>
     expect(s.wakes()).toEqual([]);
   });
 
+  // A candidate whose create has not settled is no member yet (slow provisioning, or a create that
+  // waits for a parallel slot): its group holds until every create settled.
+  test.each([
+    ["is created and completes", false],
+    ["fails", true],
+  ] as const)(
+    "a background group holds while one candidate's create runs, and when it %s the group reports once",
+    async (_label, createFails) => {
+      const s = await setUp();
+      const create = s.manager.createWorkspaceTurn.bind(s.manager);
+      const creatingLast = gate();
+      const othersCreated = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      spyOn(s.manager, "createWorkspaceTurn").mockImplementation(async (createArgs) => {
+        const index = createArgs.bestOf?.index ?? -1;
+        if (index === 2) {
+          await creatingLast.pass();
+          if (createFails) return Err("Task.createWorkspaceTurn: provisioning failed");
+        }
+        const created = await create(createArgs);
+        othersCreated[index]?.resolve();
+        return created;
+      });
+      const call = s.runTask({ ...BEST_OF_3, run_in_background: true });
+      await creatingLast.reached;
+      await Promise.all(othersCreated.map((created) => created.promise));
+      const [first, second] = await s.candidates();
+      await s.finish(first, "answer 0");
+      await s.finish(second, "answer 1");
+      expect(s.wakes()).toEqual([]);
+      const early = await s.taskAwait([first.handleId], 0);
+      expect(early.map((result) => [result.taskId, result.status])).toEqual([
+        [first.handleId, "running"],
+        [second.handleId, "running"],
+      ]);
+      expect(early.some((result) => "reportMarkdown" in result)).toBe(false);
+
+      creatingLast.open();
+      expect(await settles(call)).toBe(true);
+      await flushTerminalAttentionDrains(s.taskService);
+      const records = await s.candidates();
+      expect(records).toHaveLength(createFails ? 2 : 3);
+      if (!createFails) {
+        expect(s.wakes()).toEqual([]);
+        await s.finish(records[2], "answer 2");
+      }
+      expect(s.wakes()).toHaveLength(1);
+      for (const record of records) expect(s.wakes()[0]).toContain(record.handleId);
+      expect(
+        (await s.taskAwait([first.handleId], 0)).map((result) => [result.taskId, result.status])
+      ).toEqual(records.map((record) => [record.handleId, "completed"]));
+      s.taskService.scheduleTerminalAttentionDrain(s.creator);
+      await flushTerminalAttentionDrains(s.taskService);
+      expect(s.wakes()).toHaveLength(1);
+    }
+  );
+
   // A snapshot of a held group shows a finished candidate as running: it returned no result for
   // it, so it leaves that candidate's wake to the group's wake.
   test("a task_await snapshot of a held group leaves the finished candidate's wake to the group", async () => {
