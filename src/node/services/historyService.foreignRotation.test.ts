@@ -101,11 +101,6 @@ describe("reads during another backend's rotation", () => {
   let a: HistoryService;
   let b: HistoryService;
 
-  // Before B's rotation the archive holds u1, a1 and chat.jsonl C1, u2, a2. B's boundary C2
-  // seals C1, u2 and a2 into the archive.
-  const before = ["u1", "a1", "C1", "u2", "a2"];
-  const after = [...before, "C2"];
-
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "xum-foreign-rotation-"));
     const config = new Config(tempDir);
@@ -115,15 +110,6 @@ describe("reads during another backend's rotation", () => {
     hooksB = {};
     a = backend(config, hooksA);
     b = backend(config, hooksB);
-    for (const message of [
-      createMuxMessage("u1", "user", "first"),
-      createMuxMessage("a1", "assistant", "first reply"),
-      boundary("C1"),
-      createMuxMessage("u2", "user", "second"),
-      createMuxMessage("a2", "assistant", "second reply"),
-    ]) {
-      expect((await b.appendToHistory(WS, message)).success).toBe(true);
-    }
   });
 
   afterEach(async () => {
@@ -141,16 +127,25 @@ describe("reads during another backend's rotation", () => {
     return ids(rows);
   };
 
+  const seed = async (messages: readonly MuxMessage[]) => {
+    for (const message of messages) {
+      expect((await b.appendToHistory(WS, message)).success).toBe(true);
+    }
+  };
+
   /**
-   * Runs `read` on backend A while B's rotation sits between its archive append and its
-   * chat.jsonl rewrite. B goes on once A's read has either settled or asked for the history
-   * write lock, which B holds until its rewrite.
+   * Runs `read` on backend A while the rotation of B's boundary `boundaryId` sits between its
+   * archive append and its chat.jsonl rewrite. B goes on once A's read has either settled or
+   * asked for the history write lock, which B holds until its rewrite.
    */
-  async function readInsideForeignRotation<T>(read: () => Promise<T>): Promise<T> {
+  async function readInsideForeignRotation<T>(
+    read: () => Promise<T>,
+    boundaryId = "C2"
+  ): Promise<T> {
     const step = gate();
     hooksB.afterClose = (file, flags) =>
       file === archivePath && flags === "a+" ? step.pass() : undefined;
-    const rotation = b.appendToHistory(WS, boundary("C2"));
+    const rotation = b.appendToHistory(WS, boundary(boundaryId));
     await step.reached;
     const asked = new Promise<void>((resolve) => (hooksA.onWriteLock = resolve));
     const reading = read();
@@ -182,46 +177,86 @@ describe("reads during another backend's rotation", () => {
     return reading;
   }
 
-  test("a forward full read returns each row once", async () => {
-    expect([before, after]).toContainEqual(
-      await readInsideForeignRotation(() => fullRead("forward"))
+  describe("after a first compaction", () => {
+    // Before B's rotation the archive holds u1, a1 and chat.jsonl C1, u2, a2. B's boundary C2
+    // seals C1, u2 and a2 into the archive.
+    const before = ["u1", "a1", "C1", "u2", "a2"];
+    const after = [...before, "C2"];
+
+    beforeEach(() =>
+      seed([
+        createMuxMessage("u1", "user", "first"),
+        createMuxMessage("a1", "assistant", "first reply"),
+        boundary("C1"),
+        createMuxMessage("u2", "user", "second"),
+        createMuxMessage("a2", "assistant", "second reply"),
+      ])
     );
-  });
 
-  test("a backward full read returns each row once", async () => {
-    const reversed = [before.toReversed(), after.toReversed()];
-    expect(reversed).toContainEqual(await readInsideForeignRotation(() => fullRead("backward")));
-  });
-
-  test("the last messages hold each row once when chat.jsonl has fewer than asked", async () => {
-    const last = await readInsideForeignRotation(() => a.getLastMessages(WS, 10));
-    expect(last.success).toBe(true);
-    expect([before, after]).toContainEqual(last.success ? ids(last.data) : []);
-  });
-
-  // Windows keeps the history write lock for the whole read, so B's rotation would wait for A.
-  describe.skipIf(process.platform === "win32")("a rotation that lands mid-read", () => {
-    test("a forward full read keeps the sealed rows", async () => {
+    test("a forward full read returns each row once", async () => {
       expect([before, after]).toContainEqual(
-        await readAcrossForeignRotation(() => fullRead("forward"))
+        await readInsideForeignRotation(() => fullRead("forward"))
       );
     });
 
-    test("the compaction-epoch read still finds its summary and rows", async () => {
-      const epoch = await readAcrossForeignRotation(() =>
-        a.getMessagesForCompactionEpoch(WS, {
-          workspaceId: WS,
-          summaryMessageId: "C1",
-          summaryHistorySequence: 2,
-          compactionEpoch: 1,
-          compactionRequestMessageId: "none",
-        })
-      );
+    test("a backward full read returns each row once", async () => {
+      const reversed = [before.toReversed(), after.toReversed()];
+      expect(reversed).toContainEqual(await readInsideForeignRotation(() => fullRead("backward")));
+    });
+
+    test("the last messages hold each row once when chat.jsonl has fewer than asked", async () => {
+      const last = await readInsideForeignRotation(() => a.getLastMessages(WS, 10));
+      expect(last.success).toBe(true);
+      expect([before, after]).toContainEqual(last.success ? ids(last.data) : []);
+    });
+
+    // Windows keeps the history write lock for the whole read, so B's rotation would wait for A.
+    describe.skipIf(process.platform === "win32")("a rotation that lands mid-read", () => {
+      test("a forward full read keeps the sealed rows", async () => {
+        expect([before, after]).toContainEqual(
+          await readAcrossForeignRotation(() => fullRead("forward"))
+        );
+      });
+
+      test("the compaction-epoch read still finds its summary and rows", async () => {
+        const epoch = await readAcrossForeignRotation(() =>
+          a.getMessagesForCompactionEpoch(WS, {
+            workspaceId: WS,
+            summaryMessageId: "C1",
+            summaryHistorySequence: 2,
+            compactionEpoch: 1,
+            compactionRequestMessageId: "none",
+          })
+        );
+        expect(
+          epoch.success ? { summary: epoch.data.summary.id, rows: ids(epoch.data.messages) } : epoch
+        ).toEqual({
+          summary: "C1",
+          rows: ["u1", "a1"],
+        });
+      });
+    });
+  });
+
+  // chat.jsonl holds u1 and a1 and no archive exists; B's boundary C1 seals both into it.
+  describe("on the first rotation", () => {
+    beforeEach(async () => {
+      await seed([
+        createMuxMessage("u1", "user", "first"),
+        createMuxMessage("a1", "assistant", "first reply"),
+      ]);
+      // A has run its one lazy rotation check, as a backend that has been up a while has.
+      expect((await a.getHistoryFromLatestBoundary(WS)).success).toBe(true);
+    });
+
+    test("Load More above the first boundary returns each older row once", async () => {
+      // u1 and a1 hold sequences 0 and 1, so the cursor at C1 is sequence 2.
+      const page = await readInsideForeignRotation(() => a.getHistoryBoundaryWindow(WS, 2), "C1");
       expect(
-        epoch.success ? { summary: epoch.data.summary.id, rows: ids(epoch.data.messages) } : epoch
+        page.success ? { rows: ids(page.data.messages), hasOlder: page.data.hasOlder } : page
       ).toEqual({
-        summary: "C1",
         rows: ["u1", "a1"],
+        hasOlder: false,
       });
     });
   });
