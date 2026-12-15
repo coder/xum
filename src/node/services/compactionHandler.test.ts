@@ -1169,6 +1169,50 @@ describe("CompactionHandler", () => {
       expect(appendedMsg.metadata?.compactionEpoch).toBe(1);
     });
 
+    // A row at 1e300 counts for nothing when history allocates the next sequence (1e300 + 1 is
+    // 1e300), so the boundary takes the one after the newest safe row and must still commit.
+    describe("with a persisted row at 1e300", () => {
+      const appendHugeRow = () =>
+        fsPromises.appendFile(
+          historyPath,
+          JSON.stringify({
+            ...createMuxMessage("assistant-huge", "assistant", "Huge", { historySequence: 1e300 }),
+            workspaceId,
+          }) + "\n"
+        );
+      const boundarySequences = async () =>
+        (await historyRows())
+          .filter((row) => row.metadata?.compactionBoundary === true)
+          .map((row) => row.metadata?.historySequence);
+
+      it("handleCompletion commits the boundary after the newest safe sequence", async () => {
+        await seedHistory(
+          createMuxMessage("user-1", "user", "Earlier", { historySequence: 4 }),
+          createMuxMessage("req-1", "user", "Please summarize", {
+            historySequence: 5,
+            muxMetadata: { type: "compaction-request", rawCommand: "/compact", parsed: {} },
+          })
+        );
+        await appendHugeRow();
+
+        expect(await handler.handleCompletion(createStreamEndEvent("Summary"))).toBe(true);
+        expect(await boundarySequences()).toEqual([6]);
+      });
+
+      it("appendHeartbeatContextResetBoundary commits the boundary after the newest safe sequence", async () => {
+        await seedHistory(createMuxMessage("user-1", "user", "Earlier", { historySequence: 4 }));
+        await appendHugeRow();
+
+        const result = await handler.appendHeartbeatContextResetBoundary({
+          boundaryText: "Heartbeat context reset boundary",
+          pendingFollowUp: { text: "heartbeat follow-up", model: "openai:gpt-4o", agentId: "exec" },
+        });
+
+        expect(result.success).toBe(true);
+        expect(await boundarySequences()).toEqual([5]);
+      });
+    });
+
     it("should derive next compaction epoch from legacy compacted summaries", async () => {
       const legacySummary = createMuxMessage("summary-legacy", "assistant", "Older summary", {
         historySequence: 2,
