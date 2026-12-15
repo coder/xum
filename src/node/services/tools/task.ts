@@ -954,6 +954,7 @@ async function waitForBridgedWorkspaceTurnGroup(params: {
             ownerWorkspaceId: workspaceId,
             consumingWorkspaceId: workspaceId,
             handleId: turn.taskId,
+            returnedWholeGroup: true,
           },
           waits[index]
         )

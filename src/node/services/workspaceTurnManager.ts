@@ -2894,6 +2894,8 @@ export class WorkspaceTurnManager {
     handleId: string;
     status: WorkspaceTurnTaskStatus;
     updatedAt: string;
+    /** The consumer returned every candidate of the handle's best-of group. */
+    returnedWholeGroup?: boolean;
   }): Promise<void> {
     assert(
       params.ownerWorkspaceId.length > 0,
@@ -2917,6 +2919,15 @@ export class WorkspaceTurnManager {
     if (
       params.consumingWorkspaceId !== params.ownerWorkspaceId ||
       !this.isTerminalWorkspaceTurnStatus(params.status)
+    ) {
+      return;
+    }
+    // A best-of candidate's wake is the group's: only a call that returned the whole group (the
+    // group's task_await, its bash-only call) retires it. A task_await of a held group shows the
+    // candidate as running and returned nothing of it.
+    if (
+      params.returnedWholeGroup !== true &&
+      (await this.getWorkspaceTurnGroup(params.ownerWorkspaceId, params.handleId)) != null
     ) {
       return;
     }
@@ -4573,7 +4584,11 @@ export class WorkspaceTurnManager {
     const turns = await this.listWorkspaceTurnTasks(creatorId, {
       statuses: ["queued", "starting", "running"],
     });
+    // The interrupt writes an explicit Stop, which owes no wake, and the wake follows it: held in
+    // between, so a drain cannot release the turn's group without that wake.
+    using wakeHold = this.holdWorkspaceTurnWakes(creatorId);
     for (const turn of turns.filter((record) => record.workspaceId === workspaceId)) {
+      wakeHold.add(turn.handleId);
       const interrupted = await this.interruptWorkspaceTurn(creatorId, turn.handleId, {
         suppressDisposableCleanup: true,
       });
@@ -4690,15 +4705,56 @@ export class WorkspaceTurnManager {
 
   /**
    * Whether a drain leaves this handle's wake pending: a call holds it (holdWorkspaceTurnWakes),
-   * or its best-of group does, while a member still runs or a call holds a member's wake.
+   * or its best-of group does, until the group's one wake can name every member that owes one.
+   * The group holds while a member still runs, a call holds a member's wake, or a settled member
+   * owes a wake that is not among `batchHandleIds`, the handles of the wakes the drain read: one
+   * not written yet, or written after the drain read the pending wakes.
    */
-  async isWorkspaceTurnWakeHeld(ownerWorkspaceId: string, handleId: string): Promise<boolean> {
+  async isWorkspaceTurnWakeHeld(
+    ownerWorkspaceId: string,
+    handleId: string,
+    batchHandleIds: ReadonlySet<string>
+  ): Promise<boolean> {
     if (this.wakeHoldCountByHandleId.has(handleId)) return true;
     const group = await this.getWorkspaceTurnGroup(ownerWorkspaceId, handleId);
+    if (group == null) return false;
+    if (
+      isWorkspaceTurnGroupHeld(group) ||
+      group.members.some((member) => this.wakeHoldCountByHandleId.has(member.handleId))
+    ) {
+      return true;
+    }
+    const outside = group.members.filter((member) => !batchHandleIds.has(member.handleId));
+    const owes = await Promise.all(
+      outside.map((member) => this.owesWakeOutsideBatch(ownerWorkspaceId, member.handleId))
+    );
+    return owes.includes(true);
+  }
+
+  /**
+   * Whether a settled turn owes its owner a wake that a drain's batch did not contain. A wake of its
+   * outcome that is written decides: pending, it is owed (written after the drain's read); delivered
+   * or superseded, it is not. With none written, it is owed when its settlement queues one
+   * (settlementQueuesWake) and none was recorded yet. An archive writes its wake after an explicit
+   * Stop, which queues none, so only the written wake can tell.
+   */
+  private async owesWakeOutsideBatch(ownerWorkspaceId: string, handleId: string): Promise<boolean> {
+    const record = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
+    if (record == null || !this.isTerminalWorkspaceTurnStatus(record.status)) return false;
+    const [, versionedId] = this.workspaceTurnTerminalAttentionIds(record);
+    const wake = await this.terminalAttentionStore.get(ownerWorkspaceId, versionedId);
+    if (wake != null) return wake.status === "pending";
+    return this.settlementQueuesWake(record) && record.terminalAttentionNotifiedAt == null;
+  }
+
+  /** Whether this settled record's settlement queues a wake for its owner (settleWorkspaceTurn). */
+  private settlementQueuesWake(record: WorkspaceTurnTaskHandleRecord): boolean {
     return (
-      group != null &&
-      (isWorkspaceTurnGroupHeld(group) ||
-        group.members.some((member) => this.wakeHoldCountByHandleId.has(member.handleId)))
+      resolveBackgroundWorkAttentionPolicy(record.attentionPolicy) === "notify_on_terminal" &&
+      !workspaceTurnTerminalAttentionSuppressed(record) &&
+      !this.silentLateHandleIds.has(record.handleId) &&
+      // An explicit Stop's record carries no error, and the Stop wakes nobody.
+      !(record.status === "interrupted" && record.error == null)
     );
   }
 

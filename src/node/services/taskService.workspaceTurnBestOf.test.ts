@@ -903,6 +903,44 @@ describe("each settled turn reaches its creator once, whatever the order", () =>
     for (const record of [archived, sibling]) expect(s.wakes()[0]).toContain(record.handleId);
   });
 
+  // A task_await retires a candidate's wake only once it returned the whole group, so a drain
+  // that runs after the group settled but before that retire must still leave the wakes alone.
+  // The candidate archived while task_await waits is an explicit Stop: it owes no wake that could
+  // hold the group, so only the task_await's hold does.
+  test("a drain while task_await returns a settled group wakes nobody", async () => {
+    const s = await setUp();
+    await s.runTask({ ...BEST_OF_3, n: 2, run_in_background: true });
+    const [archived, sibling] = await s.candidates();
+    await s.finish(sibling, "the kept answer");
+    const consume = s.manager.markWorkspaceTurnTerminalAttentionConsumed.bind(s.manager);
+    const retiring = gate();
+    spyOn(s.manager, "markWorkspaceTurnTerminalAttentionConsumed").mockImplementation(
+      async (params) => {
+        if (params.returnedWholeGroup === true) await retiring.pass();
+        await consume(params);
+      }
+    );
+
+    const awaited = s.taskAwait([archived.handleId], 60);
+    await waitForCondition(() => s.taskService.isForegroundAwaiting(s.creator));
+    expect(await s.workspaceService.archive(archived.workspaceId)).toEqual(
+      Ok({ kind: "archived" })
+    );
+    await retiring.reached;
+    s.taskService.scheduleTerminalAttentionDrain(s.creator);
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+
+    retiring.open();
+    expect((await awaited).map((result) => [result.taskId, result.status])).toEqual([
+      [archived.handleId, "interrupted"],
+      [sibling.handleId, "completed"],
+    ]);
+    s.taskService.scheduleTerminalAttentionDrain(s.creator);
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+  });
+
   // A snapshot of a held group shows a finished candidate as running: it returned no result for
   // it, so it leaves that candidate's wake to the group's wake.
   test("a task_await snapshot of a held group leaves the finished candidate's wake to the group", async () => {

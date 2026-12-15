@@ -366,6 +366,19 @@ class AwaitedWorkspaceTurnGroups {
     return new AwaitedWorkspaceTurnGroups([...awaited], groupByTaskId);
   }
 
+  /**
+   * Holds the awaited turns' wakes while the call runs (holdWorkspaceTurnWakes): a wake would only
+   * repeat a result this call returns, and a candidate's wake is retired only once the call
+   * returned its whole group (retireReturnedCandidates).
+   */
+  holdWakes(manager: WorkspaceTurnManager, ownerWorkspaceId: string) {
+    const hold = manager.holdWorkspaceTurnWakes?.(ownerWorkspaceId);
+    for (const taskId of this.taskIds) {
+      if (isWorkspaceTurnTaskId(taskId)) hold?.add(taskId);
+    }
+    return hold;
+  }
+
   get unitCount(): number {
     return new Set(this.taskIds.map((taskId) => this.unitOf(taskId))).size;
   }
@@ -397,6 +410,32 @@ class AwaitedWorkspaceTurnGroups {
       workspaceId: group.members.find((member) => member.handleId === taskId)?.workspaceId,
       note: `Finished; held until every candidate of its best-of group settles (${group.members.length} candidates).`,
     };
+  }
+
+  /**
+   * Retires the wakes of the candidates this call returned: a candidate's wake goes only with its
+   * whole group (markWorkspaceTurnTerminalAttentionConsumed), so a held group's keep waiting.
+   */
+  async retireReturnedCandidates(
+    manager: WorkspaceTurnManager,
+    workspaceId: string,
+    results: ReadonlyArray<{ status: string; taskId?: unknown }>
+  ): Promise<void> {
+    for (const result of results) {
+      const taskId = typeof result.taskId === "string" ? result.taskId : undefined;
+      if (taskId == null || !this.groupByTaskId.has(taskId)) continue;
+      if (!isSettledCandidateResult(result)) continue;
+      const record = await manager.getWorkspaceTurnRecord(workspaceId, taskId);
+      if (record == null) continue;
+      await manager.markWorkspaceTurnTerminalAttentionConsumed?.({
+        ownerWorkspaceId: workspaceId,
+        consumingWorkspaceId: workspaceId,
+        handleId: taskId,
+        status: record.status,
+        updatedAt: record.updatedAt,
+        returnedWholeGroup: true,
+      });
+    }
   }
 
   private unitOf(taskId: string): string {
@@ -516,6 +555,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         requestedIds ? dedupeStrings(requestedIds) : await listInScopeAwaitableTaskIds()
       );
       const uniqueTaskIds = awaitedGroups.taskIds;
+      using _wakeHold = awaitedGroups.holdWakes(workspaceTurnManager, workspaceId);
 
       const agentTaskIds = uniqueTaskIds.filter(
         (taskId) =>
@@ -1166,6 +1206,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         if (held != null) return held;
         return pageCompletedReport(withUserWaitNote(result), args.offset_chars);
       });
+      await awaitedGroups.retireReturnedCandidates(workspaceTurnManager, workspaceId, results);
 
       return parseToolResult(TaskAwaitToolResultSchema, { results }, "task_await");
     },

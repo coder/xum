@@ -16549,6 +16549,9 @@ export class TaskService implements AgentTaskIntegration {
       (notification) => notification.sourceKind === "workspace_turn"
     );
     const workspaceTurnCandidates: TerminalWorkspaceTurnWakeCandidate[] = [];
+    const batchHandleIds = new Set(
+      workspaceTurnNotifications.map((notification) => notification.sourceId)
+    );
     for (const notification of workspaceTurnNotifications) {
       const record = await this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
         ownerWorkspaceId,
@@ -16583,7 +16586,8 @@ export class TaskService implements AgentTaskIntegration {
         record != null &&
         (await this.getWorkspaceTurnManager().isWorkspaceTurnWakeHeld(
           ownerWorkspaceId,
-          record.handleId
+          record.handleId,
+          batchHandleIds
         ))
       ) {
         continue;
