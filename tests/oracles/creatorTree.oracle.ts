@@ -22,7 +22,9 @@
  * spend leaves root's Costs tab and, on target's own removal, rolls up nowhere.
  *
  * Three parts make the behavior. The claim: a row names its creator with `creatorWorkspaceId`
- * when that is a non-empty string, else, as a legacy sub-agent, with `parentWorkspaceId`. The
+ * when that is a non-empty string, else, as a legacy sub-agent, with `parentWorkspaceId` when
+ * that is a non-empty string; a row with an empty id names no workspace, so no claim reaches it,
+ * and it sits at top level. The
  * tree: a claim is an edge when it names another listed row and the row is on no claim cycle, so
  * a creator that is gone, the row itself and every cycle member read as top level, and a row that
  * only points into a cycle still nests under the member it names. The move: removing a row moves
@@ -50,14 +52,16 @@
  * point, `Config.removeWorkspace` (which moves the links), the session directory's deletion, and
  * the projections again. Constructed histories bring created workspaces, sub-agents under them,
  * legacy sub-agents, gone creators, cycles, self-links, rows whose creator and parent differ,
- * malformed creators, hidden sub-agents, creators removed first and refused removals.
+ * malformed creators, empty parents beside a row with an empty id, hidden sub-agents, creators
+ * removed first and refused removals.
  *
  * Limits. One project key, no repeated id and no side chat (a different link). Sibling order in
  * the sidebar is not judged, only each row's creator and depth. A removal that the sub-agent rule
  * refuses (a row names the removed one as its parent) is not driven: removal refuses it before any
  * effect. The removal steps run without `WorkspaceService.remove` and its runtime; the timing
  * rollup and the archive's per-row effects are not observed, and the cascade's active check reads
- * live state this driver does not have.
+ * live state this driver does not have. A row with an empty id records no usage and is not
+ * removed, and the readers other than the sidebar are not asked about it.
  */
 
 import * as fs from "node:fs/promises";
@@ -82,11 +86,14 @@ import {
 
 const DECISION =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14: decision 5 of the sub-agent unification design, section 4 (the creatorTree oracle and its two laws), with decision 3 (former kind: workspace targets join the creator's tree for cost, depth, cascade and messaging)";
+const EMPTY_IDS_DECISION =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15: a parent link counts only when a non-empty string, and a row with an empty id names no workspace";
+const EMPTY_ID_LIMIT = "A row with an empty id records no usage and is not removed.";
 const TREE_RULES =
   'CREATOR_WORKSPACE_ID_DESCRIPTION (src/common/orpc/schemas/workspace.ts) and the design\'s section 4: "a missing or cyclic creator reads as top level"; #8687 (merged): the sidebar hides a sub-agent without a listed creator and shows any other such row at top level';
 const ONE_TREE = "one tree";
 const ONE_TREE_STATEMENT =
-  "For every config, nesting, depth, the archive cascade and cost rollup read the same acyclic creator tree: a row's creator is its creatorWorkspaceId when a non-empty string, else its parentWorkspaceId, and that link counts when it names another listed row on no claim cycle. The sidebar shows the tree restricted to its shown rows (a sub-agent without a shown creator is hidden, any other such row sits at top level); getTaskDepthFromConfig is the number of creator hops; listArchiveCascadeOrder lists exactly the descendants, each before its creator; rollupCreatorOf is the creator; and getOpenSubagentUsage holds, per direct child, its subtree's workspace count and ledgers.";
+  "For every config, nesting, depth, the archive cascade and cost rollup read the same acyclic creator tree: a row's creator is its creatorWorkspaceId when a non-empty string, else its parentWorkspaceId when a non-empty string, and that link counts when it names another listed row on no claim cycle. A row with an empty id names no workspace: it is no row's creator, it sits at top level in the sidebar, and the other readers are not asked about it. The sidebar shows the tree restricted to its shown rows (a sub-agent without a shown creator is hidden, any other such row sits at top level); getTaskDepthFromConfig is the number of creator hops; listArchiveCascadeOrder lists exactly the descendants, each before its creator; rollupCreatorOf is the creator; and getOpenSubagentUsage holds, per direct child, its subtree's workspace count and ledgers.";
 const REACHES = "usage reaches the nearest living creator";
 
 // ---------------------------------------------------------------------------------------------
@@ -103,16 +110,25 @@ const ROW_KINDS = [
 ] as const;
 type RowKind = (typeof ROW_KINDS)[number];
 /**
+ * What a "malformed" row gets wrong: a number for `creatorWorkspaceId` beside a parent, an empty
+ * `parentWorkspaceId` (a blanked sub-agent marker), or an empty `id` (a row that names no
+ * workspace; the plan keeps one per history, since ids do not repeat).
+ */
+const FLAWS = ["number creator", "empty parent", "empty id"] as const;
+type Flaw = (typeof FLAWS)[number];
+/**
  * One config row. `creator` and `parent` index the rows; an index past the last row is a creator
  * that is gone. Which fields the row writes follows its kind: a user-made row writes none, a
  * created one (a task(kind: "workspace") target) only `creatorWorkspaceId`, a sub-agent both
  * with one value, a legacy sub-agent only `parentWorkspaceId`, an "apart" row both with different
- * values, and a "malformed" row a number for `creatorWorkspaceId` beside a parent.
+ * values, and a "malformed" row what its `flaw` says.
  */
 interface RowHistory {
   kind: RowKind;
   creator: number;
   parent: number;
+  /** Read only by a "malformed" row. */
+  flaw: Flaw;
   recency: number;
   /**
    * Whether the workspace ran: "idle" for one that never did (no ledger), "unreadable" for one
@@ -132,6 +148,7 @@ const rowArb: fc.Arbitrary<RowHistory> = fc.record({
   kind: fc.constantFrom(...ROW_KINDS),
   creator: fc.nat({ max: MAX_ROWS }),
   parent: fc.nat({ max: MAX_ROWS }),
+  flaw: fc.constantFrom(...FLAWS),
   recency: fc.nat({ max: 40 }),
   session: fc.constantFrom(...SESSIONS),
 });
@@ -146,6 +163,7 @@ const removalHistoryArb: fc.Arbitrary<History> = fc.record({
       kind: fc.constantFrom(...ROW_KINDS),
       creator: fc.nat({ max: MAX_ROWS }),
       parent: fc.nat({ max: MAX_ROWS }),
+      flaw: fc.constantFrom(...FLAWS),
       recency: fc.nat({ max: 40 }),
       session: fc.constantFrom("ran" as const, "idle" as const),
     }),
@@ -162,7 +180,10 @@ const goneIdOf = (index: number): string => `gon${String(index).padStart(7, "0")
 
 /** A config row as the plan writes it to config.json. */
 interface PlanRow {
+  /** "" for a row with an empty id; the model and the checks key rows by it. */
   id: string;
+  /** The row's own name, also its checkout's folder: unique, unlike an empty id. */
+  name: string;
   creatorWorkspaceId?: string | number;
   parentWorkspaceId?: string;
   recency: number;
@@ -186,6 +207,9 @@ function linksOf(
   row: RowHistory,
   rowCount: number
 ): Pick<PlanRow, "creatorWorkspaceId" | "parentWorkspaceId"> {
+  if (row.kind === "malformed" && row.flaw === "empty parent") return { parentWorkspaceId: "" };
+  // A row with an empty id writes no link: it sits at top level wherever load leaves it.
+  if (row.kind === "malformed" && row.flaw === "empty id") return {};
   const link = (index: number) => (index < rowCount ? idOf(index) : goneIdOf(index));
   switch (row.kind) {
     case "user":
@@ -209,15 +233,27 @@ function linksOf(
  * DESCENDANT_WORKSPACE_REMOVE_ERROR). Every other removal is admitted.
  */
 function resolve(history: History): Plan {
-  const rows = history.rows.map(
-    (row, index): PlanRow => ({
-      id: idOf(index),
+  // Ids do not repeat, so only the first row whose flaw is an empty id gets one; a later one
+  // writes the number creator instead.
+  const blankIndex = history.rows.findIndex(
+    (row) => row.kind === "malformed" && row.flaw === "empty id"
+  );
+  const rows = history.rows.map((generated, index): PlanRow => {
+    const blank = index === blankIndex;
+    const row: RowHistory =
+      generated.kind === "malformed" && generated.flaw === "empty id" && !blank
+        ? { ...generated, flaw: "number creator" }
+        : generated;
+    return {
+      id: blank ? "" : idOf(index),
+      name: idOf(index),
       ...linksOf(row, history.rows.length),
       recency: row.recency,
-      tokens: row.session === "ran" ? 2 ** index : 0,
-      unreadable: row.session === "unreadable",
-    })
-  );
+      // EMPTY_ID_LIMIT: a row with an empty id records no usage.
+      tokens: row.session === "ran" && !blank ? 2 ** index : 0,
+      unreadable: row.session === "unreadable" && !blank,
+    };
+  });
   const living = new Set(rows.map((row) => row.id));
   const removals: string[] = [];
   let refused = 0;
@@ -240,13 +276,21 @@ function resolve(history: History): Plan {
 // ---------------------------------------------------------------------------------------------
 // Model
 
-/** The creator a row names (TREE_RULES): its creator when a non-empty string, else its parent. */
+const nonEmpty = (value: unknown): string | undefined =>
+  typeof value === "string" && value.length > 0 ? value : undefined;
+
+/**
+ * The creator a row names (TREE_RULES, EMPTY_IDS_DECISION): its creator when a non-empty string,
+ * else its parent when a non-empty string.
+ */
 function claimOf(
   row: Pick<PlanRow, "creatorWorkspaceId" | "parentWorkspaceId">
 ): string | undefined {
-  const creator = row.creatorWorkspaceId;
-  return typeof creator === "string" && creator.length > 0 ? creator : row.parentWorkspaceId;
+  return nonEmpty(row.creatorWorkspaceId) ?? nonEmpty(row.parentWorkspaceId);
 }
+
+/** The rows that name a workspace: every row but one with an empty id (EMPTY_IDS_DECISION). */
+const listedRows = (rows: readonly PlanRow[]): PlanRow[] => rows.filter((row) => row.id !== "");
 
 /**
  * The tree over the listed rows' claims (TREE_RULES): a claim is an edge when it names another
@@ -334,13 +378,13 @@ interface Readers {
 }
 
 function claimsOfRows(rows: readonly PlanRow[]): Map<string, string | undefined> {
-  return new Map(rows.map((row) => [row.id, claimOf(row)]));
+  return new Map(listedRows(rows).map((row) => [row.id, claimOf(row)]));
 }
 
 /** What every reader owes for the plan's rows, all from the one tree (law "one tree"). */
 function expectedReaders(plan: Plan): Readers {
   const tree = treeOf(claimsOfRows(plan.rows));
-  const ids = plan.rows.map((row) => row.id);
+  const ids = listedRows(plan.rows).map((row) => row.id);
   const ledgers = new Map(plan.rows.map((row) => [row.id, row.tokens]));
   const rowById = new Map(plan.rows.map((row) => [row.id, row]));
   // The sidebar shows a row under its creator when that creator is shown; without one, a
@@ -358,6 +402,8 @@ function expectedReaders(plan: Plan): Readers {
     return true;
   };
   for (const id of ids) shown(id);
+  // A row with an empty id is no row's creator and sits at top level (EMPTY_IDS_DECISION).
+  if (plan.rows.some((row) => row.id === "")) sidebar[""] = { depth: 0, creator: null };
   return {
     depth: Object.fromEntries(ids.map((id) => [id, depthIn(tree, id)])),
     cascade: Object.fromEntries(
@@ -448,8 +494,7 @@ async function openRoot(plan: Plan): Promise<Root> {
   const workspaces = plan.rows.map(
     ({ recency: _recency, tokens: _tokens, unreadable: _u, ...row }) => ({
       ...row,
-      name: row.id,
-      path: path.join(dir, "src", row.id),
+      path: path.join(dir, "src", row.name),
       createdAt: CREATED_AT,
       runtimeConfig: { type: "local" },
     })
@@ -500,15 +545,19 @@ function sidebarOfMetadata(metadata: FrontendWorkspaceMetadata[], plan: Plan): R
   const recency = Object.fromEntries(plan.rows.map((row) => [row.id, row.recency]));
   const rows = buildSortedWorkspacesFlat(metadata, recency);
   const depths = computeWorkspaceDepthMap(rows);
+  // A row with an empty id lists under "" or under the id that a load gives it; the law does not
+  // say which, so any id that no plan row has is read as that row's.
+  const planIds = new Set(plan.rows.map((row) => row.id));
+  const keyOf = (id: string): string => (planIds.has(id) ? id : "");
   const sidebar: Readers["sidebar"] = {};
   rows.forEach((row, index) => {
     const depth = depths[row.id];
     // The rows are a pre-order walk: a row sits under the nearest earlier row one level up.
     let creator: string | null = null;
     for (let at = index - 1; depth > 0 && creator == null && at >= 0; at--) {
-      if (depths[rows[at].id] === depth - 1) creator = rows[at].id;
+      if (depths[rows[at].id] === depth - 1) creator = keyOf(rows[at].id);
     }
-    sidebar[row.id] = { depth, creator };
+    sidebar[keyOf(row.id)] = { depth, creator };
   });
   return sidebar;
 }
@@ -540,7 +589,8 @@ const threw = (outcome: unknown): outcome is { threw: string } =>
 
 async function observeReaders(root: Root, plan: Plan, observe: (c: string, v: unknown) => void) {
   const cfg = root.config.loadConfigOrDefault();
-  const ids = plan.rows.map((row) => row.id);
+  // The readers other than the sidebar are not asked about a row with an empty id.
+  const ids = listedRows(plan.rows).map((row) => row.id);
   const eachRow = <T>(read: (id: string) => T) =>
     Object.fromEntries(ids.map((id) => [id, read(id)]));
   observe("sidebar", await settle(() => sidebarOf(root, plan)));
@@ -571,7 +621,7 @@ async function snapshotOf(root: Root, living: readonly string[]): Promise<Snapsh
  * A step that throws is the last one observed: the root's state after it is not removal's.
  */
 async function driveRemovals(root: Root, plan: Plan, observe: (c: string, v: unknown) => void) {
-  let living = plan.rows.map((row) => row.id);
+  let living = listedRows(plan.rows).map((row) => row.id);
   for (const [step, removed] of plan.removals.entries()) {
     const rolledUp = await settle(async () => {
       const creator = rollupCreatorOf(root.config.loadConfigOrDefault(), removed);
@@ -728,6 +778,8 @@ const STATES = {
   self: "a row that names itself",
   apart: "a creator and a parent apart",
   malformed: "a malformed creator beside its parent",
+  emptyParent: "an empty parent",
+  emptyId: "a row with an empty id",
   hidden: "a sub-agent the sidebar hides",
   underHidden: "a workspace under a hidden sub-agent",
   cycleSplit: "a cycle that a hidden sub-agent breaks in two",
@@ -800,6 +852,8 @@ function readerStates(plan: Plan): string[] {
         row.parentWorkspaceId != null &&
         tree.has(row.id)
     ),
+    [STATES.emptyParent]: plan.rows.some((row) => row.parentWorkspaceId === ""),
+    [STATES.emptyId]: plan.rows.some((row) => row.id === ""),
     [STATES.hidden]: plan.rows.some((row) => !(row.id in sidebar)),
     [STATES.underHidden]: plan.rows.some(
       (row) => tree.has(row.id) && sidebar[row.id]?.creator === null
@@ -871,14 +925,17 @@ const row = (
   kind: RowKind,
   creator = GONE,
   parent = GONE,
-  session: Session = "ran"
+  session: Session = "ran",
+  flaw: Flaw = "number creator"
 ): RowHistory => ({
   kind,
   creator,
   parent,
+  flaw,
   recency: 0,
   session,
 });
+const flawed = (flaw: Flaw): RowHistory => row("malformed", GONE, GONE, "ran", flaw);
 /** The rows first, then the generated ones, which cannot change the rows' own links. */
 const withRows = (base: History, rows: RowHistory[]): History => ({
   rows: [...rows, ...base.rows].slice(0, MAX_ROWS),
@@ -939,6 +996,14 @@ const READER_CONSTRUCTED = [
     name: "a malformed creator beside its parent",
     enters: [STATES.malformed],
     build: (base: History): History => withRows(base, [row("user"), row("malformed", GONE, 0)]),
+  },
+  {
+    // An empty parent must not name the row whose id is empty: the sidebar hides the row with the
+    // empty parent, as a sub-agent without a shown creator, and the other row sits at top level.
+    name: "an empty parent beside an empty id",
+    enters: [STATES.emptyId, STATES.emptyParent, STATES.hidden],
+    build: (base: History): History =>
+      withRows(base, [flawed("empty id"), flawed("empty parent"), row("created", 1)]),
   },
   {
     name: "a workspace under a hidden sub-agent",
@@ -1056,9 +1121,8 @@ oracleProperty({
   ],
   law: {
     statement: ONE_TREE_STATEMENT,
-    authority: `${DECISION}. ${TREE_RULES}. The archive cascades deepest first (workspaceService.ts archiveWithDescendants, #4477).`,
-    limits:
-      "One project key, no repeated id and no side chat. Sibling order in the sidebar is not judged. The cascade's active check and the archive itself are not driven; only the order it walks.",
+    authority: `${DECISION}. ${EMPTY_IDS_DECISION}. ${TREE_RULES}. The archive cascades deepest first (workspaceService.ts archiveWithDescendants, #4477).`,
+    limits: `One project key, no repeated id and no side chat. Sibling order in the sidebar is not judged. The cascade's active check and the archive itself are not driven; only the order it walks. ${EMPTY_ID_LIMIT}`,
   },
   histories: {
     arbitrary: historyArb,
@@ -1126,6 +1190,16 @@ oracleProperty({
         replaced(trace, "depth", () => ({ threw: "TypeError: claims is undefined" })),
     },
     {
+      name: "a sidebar that nests an empty parent under the row with an empty id",
+      law: ONE_TREE,
+      history: { constructed: "an empty parent beside an empty id" },
+      corrupt: (trace) =>
+        replaced(trace, "sidebar", (value) => ({
+          ...(value as object),
+          [CREATED]: { depth: 1, creator: "" },
+        })),
+    },
+    {
       name: "a sidebar that nests a cycle member",
       law: ONE_TREE,
       history: { constructed: "a cycle with a row under it" },
@@ -1162,9 +1236,8 @@ oracleProperty({
   law: {
     statement:
       "For every removal order, each workspace's usage reaches its nearest living creator exactly once: removing a workspace moves its ledger (its own usage and every removal it received) into its creator in the tree, its nearest creator still there, or nowhere when it has none, and every row that named it then nests under that creator, which removal reports as moved; between the rollup and the config write, every projection counts the removed workspace's usage once, through that creator.",
-    authority: `${DECISION}. ${TREE_RULES}. Removal folds usage into the creator once per child (sessionUsageService.ts rollUpUsageIntoParent's rolledUpFrom ledger); removal refuses a workspace with sub-agents (workspaceService.ts DESCENDANT_WORKSPACE_REMOVE_ERROR).`,
-    limits:
-      "Removals that the sub-agent rule refuses are skipped, not driven. The steps run in removal's order without WorkspaceService.remove; timing rollup is not observed. One project key, no repeated id, and no workspace whose history cannot be read (removal reads the removed ledger).",
+    authority: `${DECISION}. ${EMPTY_IDS_DECISION}. ${TREE_RULES}. Removal folds usage into the creator once per child (sessionUsageService.ts rollUpUsageIntoParent's rolledUpFrom ledger); removal refuses a workspace with sub-agents (workspaceService.ts DESCENDANT_WORKSPACE_REMOVE_ERROR).`,
+    limits: `Removals that the sub-agent rule refuses are skipped, not driven. The steps run in removal's order without WorkspaceService.remove; timing rollup is not observed. One project key, no repeated id, and no workspace whose history cannot be read (removal reads the removed ledger). ${EMPTY_ID_LIMIT}`,
   },
   histories: {
     arbitrary: removalHistoryArb,
@@ -1248,7 +1321,9 @@ oracleProperty({
  * walk) change no result, only work, so this property reads the sidebar alone, on metadata built
  * in memory in the form a server lists it. A legacy sub-agent names only its parent, as a server
  * from before #8687 lists every sub-agent (the VS Code dock reads this tree from any server
- * version). A malformed creator never reaches metadata, since a load drops it.
+ * version). A malformed creator never reaches metadata, since a load drops it (metadataOf leaves
+ * a number out). An empty parent does (a load keeps it as a child marker), and so does an empty
+ * id from a server before #8705, whose load did not give that row its generated id.
  */
 const LISTED_KINDS = [
   "user",
@@ -1256,6 +1331,7 @@ const LISTED_KINDS = [
   "sub-agent",
   "legacy sub-agent",
   "apart",
+  "malformed",
 ] as const satisfies readonly RowKind[];
 const listedHistoryArb: fc.Arbitrary<History> = fc.record({
   rows: fc.array(
@@ -1263,6 +1339,7 @@ const listedHistoryArb: fc.Arbitrary<History> = fc.record({
       kind: fc.constantFrom(...LISTED_KINDS),
       creator: fc.nat({ max: MAX_ROWS }),
       parent: fc.nat({ max: MAX_ROWS }),
+      flaw: fc.constantFrom(...FLAWS),
       recency: fc.nat({ max: 40 }),
       session: fc.constant("ran" as const),
     }),
@@ -1287,10 +1364,10 @@ const SIDEBAR_CONSTRUCTED = READER_CONSTRUCTED.filter((history) =>
 function metadataOf(plan: Plan): FrontendWorkspaceMetadata[] {
   return plan.rows.map((row) => ({
     id: row.id,
-    name: row.id,
+    name: row.name,
     projectName: "project",
     projectPath: "/oracle/project",
-    namedWorkspacePath: path.join("/oracle/src", row.id),
+    namedWorkspacePath: path.join("/oracle/src", row.name),
     createdAt: CREATED_AT,
     runtimeConfig: DEFAULT_RUNTIME_CONFIG,
     ...(typeof row.creatorWorkspaceId === "string"
@@ -1310,7 +1387,7 @@ oracleProperty({
   ],
   law: {
     statement: ONE_TREE_STATEMENT,
-    authority: `${DECISION}. ${TREE_RULES}.`,
+    authority: `${DECISION}. ${EMPTY_IDS_DECISION}. ${TREE_RULES}.`,
     limits:
       "The sidebar alone, on metadata built in memory in the form a server lists it, so its shortcuts are judged by the work bound: legacy sub-agents as a server from before #8687 lists them, no malformed creator (a load drops it), one project key, no repeated id and no side chat. Sibling order in the sidebar is not judged.",
   },
@@ -1350,6 +1427,16 @@ oracleProperty({
         replaced(trace, "sidebar", (value) => ({
           ...(value as object),
           [CREATOR]: { depth: 1, creator: CREATED },
+        })),
+    },
+    {
+      name: "a sidebar that nests an empty parent under the row with an empty id",
+      law: ONE_TREE,
+      history: { constructed: "an empty parent beside an empty id" },
+      corrupt: (trace) =>
+        replaced(trace, "sidebar", (value) => ({
+          ...(value as object),
+          [CREATED]: { depth: 1, creator: "" },
         })),
     },
     {
