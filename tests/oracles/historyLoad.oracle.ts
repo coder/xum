@@ -2462,6 +2462,9 @@ function appendStates(
   return states;
 }
 
+/** The numbers a text holds, each as `String(n)` spells it (-1, 2.5, 1e+300, Infinity, NaN). */
+const NUMBER_TOKENS = /-?(?:\d+(?:\.\d+)?(?:e[+-]\d+)?|Infinity)|NaN/g;
+
 /** A violation when a refused append was accepted, changed the files or names no reason. */
 function checkRefusal(
   checkpoint: string,
@@ -2474,7 +2477,10 @@ function checkRefusal(
   if (record.filesChanged)
     return violation(checkpoint, "a refused append changed the history files", law);
   const err = "err" in record.outcome ? record.outcome.err : "";
-  const missing = refusal.names.map(String).filter((name) => !err.includes(name));
+  // An Err names a sequence when it holds it as a whole number: "next sequence is 1e+300" names
+  // neither 3 nor 30, and "12" does not name 2.
+  const numbers = new Set(err.match(NUMBER_TOKENS) ?? []);
+  const missing = refusal.names.map(String).filter((name) => !numbers.has(name));
   if (missing.length > 0)
     return violation(
       checkpoint,
@@ -3273,6 +3279,25 @@ oracleProperty({
             : observation
         );
       },
+    },
+    {
+      // The 1e+300 class of #8690: a wrong next sequence whose digits hold the right one.
+      name: "a stale refusal names a longer next sequence",
+      law: "sequences are fresh",
+      history: { constructed: "a stale sequence after a restart" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          const record = observation.value as AppendRecord;
+          return observation.checkpoint === "op 2: append" && "err" in record.outcome
+            ? {
+                ...observation,
+                value: {
+                  ...record,
+                  outcome: { err: record.outcome.err.replace(/\d+$/, (next) => `${next}1`) },
+                },
+              }
+            : observation;
+        }),
     },
     {
       name: "a refused append still writes",
