@@ -2927,7 +2927,29 @@ interface CreatorTreeView {
   /** The members the caller may see, in tree order, with their creator hops below the root. */
   readonly members: ReadonlyArray<{ id: string; depth: number }>;
   readonly relationshipOf: (workspaceId: string) => TreeAgentRelationship;
+  /**
+   * Whether the caller reaches the member on the lifecycle path, which can restore and reawaken
+   * it: the caller itself, or a sub-agent down the caller's parent chain. sendAgentTreeMessage
+   * takes that path only down a parent chain, so a sub-agent of a workspace that the caller's
+   * task(kind: "workspace") created is a descendant reached on the peer path, as a sibling is.
+   */
+  readonly onLifecyclePath: (workspaceId: string) => boolean;
   readonly isolation: ReadonlyMap<string, MessagingIsolation>;
+}
+
+/** Whether `ancestorId` is up `workspaceId`'s parent chain; false past a parent cycle. */
+function isUpParentChain(
+  parentById: ReadonlyMap<string, string>,
+  ancestorId: string,
+  workspaceId: string
+): boolean {
+  const seen = new Set<string>([workspaceId]);
+  for (let id = parentById.get(workspaceId); id != null; id = parentById.get(id)) {
+    if (id === ancestorId) return true;
+    if (seen.has(id)) return false;
+    seen.add(id);
+  }
+  return false;
 }
 
 /**
@@ -19592,12 +19614,13 @@ export class TaskService implements AgentTaskIntegration {
     const tasks = this.listTreeAgentTasks(cfg, view).filter((task) => {
       // Archived state is independent of taskStatus (legacy archived rows can still read
       // "running"), and the peer relation leg unconditionally refuses archived targets — hide
-      // them from PEER discovery so the note's addressability claim stays true. Archived
-      // DESCENDANTS stay visible: their delivery routes through the trusted
+      // them from PEER discovery so the note's addressability claim stays true. Archived rows on
+      // the lifecycle path stay visible: their delivery routes through the trusted
       // sendMessageToDescendantAgentTask path, which can restore and reawaken an inactive
-      // child, so hiding them would strand a valid reusable task ID after compaction.
-      if (task.relationship === "descendant" || task.relationship === "self") return true;
-      if (callerRestricted) return false;
+      // child, so hiding them would strand a valid reusable task ID after compaction. A restricted
+      // caller still reaches its other descendants on the peer path (guidance from above).
+      if (view.onLifecyclePath(task.taskId)) return true;
+      if (callerRestricted && task.relationship !== "descendant") return false;
       const entry = findWorkspaceEntry(cfg, task.taskId)?.workspace;
       return entry == null || !isWorkspaceArchived(entry.archivedAt, entry.unarchivedAt);
     });
@@ -19634,6 +19657,7 @@ export class TaskService implements AgentTaskIntegration {
   private creatorTreeView(cfg: ProjectsConfig, workspaceId: string): CreatorTreeView {
     const tree = buildConfigCreatorTree(cfg);
     const isolation = this.buildMessagingIsolation(cfg);
+    const { parentById } = this.buildAgentTaskIndex(cfg);
     const { rootWorkspaceId, members } = creatorTreeMembers(cfg, tree, workspaceId);
     return {
       tree,
@@ -19642,6 +19666,7 @@ export class TaskService implements AgentTaskIntegration {
         isVisibleInCreatorTree(tree, isolation, workspaceId, member.id)
       ),
       relationshipOf: (id) => creatorTreeRelationship(tree, workspaceId, id),
+      onLifecyclePath: (id) => id === workspaceId || isUpParentChain(parentById, workspaceId, id),
       isolation,
     };
   }
@@ -19668,9 +19693,7 @@ export class TaskService implements AgentTaskIntegration {
           ...(bestOf != null ? { bestOf } : {}),
           relationship,
         };
-        if (relationship === "sibling" || relationship === "ancestor") {
-          this.dropUnbackedExecutionMirror(info);
-        }
+        if (!view.onLifecyclePath(task.taskId)) this.dropUnbackedExecutionMirror(info);
         return info;
       });
   }
