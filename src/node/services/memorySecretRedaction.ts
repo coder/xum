@@ -1391,42 +1391,49 @@ function placesAfter(positions: readonly number[], passes: Passes): number[] {
   );
 }
 
+/** How far a walk through the markers that a pass wrote has come: the next one, and the shift before it. */
+interface MarkerWalk {
+  next: number;
+  shift: number;
+}
+
+/**
+ * Where the character at `position` of the text that `edits` wrote came from: the edit whose marker
+ * holds it, or its place in the text before them. `walk` moves past the markers before it, so the
+ * positions it is asked about must ascend.
+ */
+function sourceOf(
+  walk: MarkerWalk,
+  edits: readonly Edit[],
+  position: number
+): { marker: Edit | null; place: number } {
+  while (
+    walk.next < edits.length &&
+    edits[walk.next].at + walk.shift + edits[walk.next].added <= position
+  ) {
+    walk.shift += edits[walk.next].added - edits[walk.next].removed;
+    walk.next++;
+  }
+  const edit = walk.next < edits.length ? edits[walk.next] : null;
+  const marker = edit !== null && edit.at + walk.shift <= position ? edit : null;
+  return { marker, place: position - walk.shift };
+}
+
 /**
  * The ascending, apart `spans` of the text that `edits` wrote as spans of the text before them: an
  * end inside a marker goes to that end of what the marker replaced. One pass over both lists.
  */
 function spansBeforeEdits(spans: readonly Span[], edits: readonly Edit[]): Span[] {
-  const before: Span[] = [];
-  // The first edit whose marker the start (or the end) is not past yet, and the shift before it.
-  let startNext = 0;
-  let startShift = 0;
-  let endNext = 0;
-  let endShift = 0;
-  const written = (index: number, shift: number): number => edits[index].at + shift;
-  for (const span of spans) {
-    const end = span.at + span.removed;
-    while (
-      startNext < edits.length &&
-      written(startNext, startShift) + edits[startNext].added <= span.at
-    ) {
-      startShift += edits[startNext].added - edits[startNext].removed;
-      startNext++;
-    }
-    while (endNext < edits.length && written(endNext, endShift) + edits[endNext].added < end) {
-      endShift += edits[endNext].added - edits[endNext].removed;
-      endNext++;
-    }
-    const at =
-      startNext < edits.length && written(startNext, startShift) <= span.at
-        ? edits[startNext].at
-        : span.at - startShift;
-    const to =
-      endNext < edits.length && written(endNext, endShift) < end
-        ? edits[endNext].at + edits[endNext].removed
-        : end - endShift;
-    before.push({ at, removed: to - at });
-  }
-  return before;
+  const starts: MarkerWalk = { next: 0, shift: 0 };
+  const ends: MarkerWalk = { next: 0, shift: 0 };
+  return spans.map((span) => {
+    const first = sourceOf(starts, edits, span.at);
+    // The span's last character, so that a marker that ends where the span ends holds it.
+    const last = sourceOf(ends, edits, span.at + span.removed - 1);
+    const at = first.marker === null ? first.place : first.marker.at;
+    const to = last.marker === null ? last.place + 1 : last.marker.at + last.marker.removed;
+    return { at, removed: to - at };
+  });
 }
 
 /** `spans` in order, with those that overlap or touch as one. */
@@ -1502,47 +1509,54 @@ function nextOpeningQuote(text: string, from: number): number {
   return open;
 }
 
+/** What an escape in a JSON string stands for and how long it is, or how it is not one. */
+type JsonEscape = { meaning: string; length: number } | "cut" | "invalid";
+
+/** The escape at `at` of `text`: `cut` where the end of the text cuts it, `invalid` where JSON has none. */
+function readEscape(text: string, at: number): JsonEscape {
+  const escape = text.charAt(at + 1);
+  const length = escape === "u" ? 2 + UNICODE_ESCAPE_DIGITS : 2;
+  const digits = text.slice(at + 2, at + length);
+  const meaning =
+    escape !== "u"
+      ? JSON_ESCAPES.get(escape)
+      : digits.length === UNICODE_ESCAPE_DIGITS && HEX_DIGITS.test(digits)
+        ? String.fromCharCode(Number.parseInt(digits, 16))
+        : undefined;
+  if (meaning !== undefined) return { meaning, length };
+  return at + length > text.length && HEX_DIGITS.test(digits) ? "cut" : "invalid";
+}
+
+/** A JSON string read from its content's start: its text, or null where it breaks the grammar. */
+interface JsonString {
+  decoded: DecodedText | null;
+  /** Where the next string can open: past its close, or where it broke the grammar. */
+  resume: number;
+}
+
 /**
- * The text of the JSON string whose content starts at `start` and holds an escape at `escapeAt`, and
- * where it ends (its close, or where the end of the text cuts it), or null where it breaks the
- * grammar, with the position it broke at.
+ * The JSON string whose content starts at `start`, read one character at a time: it ends at its
+ * close, or where the end of the text cuts it (an escape that the end cuts ends it before the
+ * escape).
  */
 function decodeEscapes(
   text: string,
   start: number,
-  escapeAt: number,
   origin: (position: number) => number
-): { decoded: DecodedText | null; end: number } {
+): JsonString {
   const chars: string[] = [];
   const starts: number[] = [];
-  for (let at = start; at < escapeAt; at++) {
-    chars.push(text.charAt(at));
-    starts.push(origin(at));
-  }
-  let at = escapeAt;
-  for (;;) {
+  let at = start;
+  while (at < text.length && text.charAt(at) !== '"') {
     const char = text.charAt(at);
-    if (at === text.length || char === '"') break;
-    if (char < " ") return { decoded: null, end: at };
-    if (char !== "\\") {
-      chars.push(char);
-      starts.push(origin(at));
-      at++;
-      continue;
-    }
-    const escape = text.charAt(at + 1);
-    const length = escape === "u" ? 2 + UNICODE_ESCAPE_DIGITS : 2;
-    const digits = text.slice(at + 2, at + length);
-    const meaning =
-      escape !== "u"
-        ? JSON_ESCAPES.get(escape)
-        : digits.length === UNICODE_ESCAPE_DIGITS && HEX_DIGITS.test(digits)
-          ? String.fromCharCode(Number.parseInt(digits, 16))
-          : undefined;
-    if (meaning === undefined) {
-      // An escape that the end of the text cuts ends the string before it.
-      if (at + length > text.length && HEX_DIGITS.test(digits)) break;
-      return { decoded: null, end: at };
+    if (char < " ") return { decoded: null, resume: at };
+    let meaning = char;
+    let length = 1;
+    if (char === "\\") {
+      const escape = readEscape(text, at);
+      if (escape === "invalid") return { decoded: null, resume: at };
+      if (escape === "cut") break;
+      ({ meaning, length } = escape);
     }
     chars.push(meaning);
     starts.push(origin(at));
@@ -1551,8 +1565,30 @@ function decodeEscapes(
   const end = origin(at);
   return {
     decoded: { text: chars.join(""), origin: (position) => starts[position] ?? end },
-    end: at,
+    resume: at + 1,
   };
+}
+
+/**
+ * The JSON string whose content starts at `start`. One without an escape is a slice of `text`, and
+ * an empty one holds nothing to read.
+ */
+function readJsonString(
+  text: string,
+  start: number,
+  origin: (position: number) => number
+): JsonString {
+  STRING_STOP.lastIndex = start;
+  const stop = STRING_STOP.exec(text);
+  if (stop?.[0] === "\\") return decodeEscapes(text, start, origin);
+  // mutation-equivalent: a stop of none and a stop at the end of the text both resume past it
+  const end = stop?.index ?? text.length;
+  if (stop !== null && stop[0] !== '"') return { decoded: null, resume: end };
+  const decoded =
+    end > start
+      ? { text: text.slice(start, end), origin: (position: number) => origin(start + position) }
+      : null;
+  return { decoded, resume: end + 1 };
 }
 
 /**
@@ -1566,30 +1602,10 @@ function decodeEscapes(
  */
 function decodeJsonStrings(text: string, origin: (position: number) => number): DecodedText[] {
   const decoded: DecodedText[] = [];
-  let open = nextOpeningQuote(text, 0);
-  while (open !== -1) {
-    const start = open + 1;
-    STRING_STOP.lastIndex = start;
-    const stop = STRING_STOP.exec(text);
-    let end = stop?.index ?? text.length;
-    if (stop !== null && stop[0] === "\\") {
-      const string = decodeEscapes(text, start, end, origin);
-      end = string.end;
-      if (string.decoded === null) {
-        open = nextOpeningQuote(text, end);
-        continue;
-      }
-      decoded.push(string.decoded);
-    } else if (stop !== null && stop[0] !== '"') {
-      open = nextOpeningQuote(text, end);
-      continue;
-    } else if (end > start) {
-      decoded.push({
-        text: text.slice(start, end),
-        origin: (position) => origin(start + position),
-      });
-    }
-    open = end >= text.length ? -1 : nextOpeningQuote(text, end + 1);
+  for (let open = nextOpeningQuote(text, 0); open !== -1; ) {
+    const string = readJsonString(text, open + 1, origin);
+    if (string.decoded !== null) decoded.push(string.decoded);
+    open = nextOpeningQuote(text, string.resume);
   }
   return decoded;
 }
@@ -1640,21 +1656,38 @@ function takenFromDecodedTexts(decoded: readonly DecodedText[], known: TakenByTe
   return mergeSpans(taken);
 }
 
+/** The spans between the ascending, apart `spans`, and all of the text after the last. */
+function gapsBetween(spans: readonly Span[]): Span[] {
+  const gaps: Span[] = [];
+  let at = 0;
+  for (const span of spans) {
+    if (span.at > at) gaps.push({ at, removed: span.at - at });
+    at = span.at + span.removed;
+  }
+  gaps.push({ at, removed: Number.POSITIVE_INFINITY });
+  return gaps;
+}
+
+/** Where the ascending, apart spans of `a` and those of `b` overlap. */
+function overlaps(a: readonly Span[], b: readonly Span[]): Span[] {
+  const both: Span[] = [];
+  let inA = 0;
+  let inB = 0;
+  while (inA < a.length && inB < b.length) {
+    const at = Math.max(a[inA].at, b[inB].at);
+    const endA = a[inA].at + a[inA].removed;
+    const endB = b[inB].at + b[inB].removed;
+    const end = Math.min(endA, endB);
+    if (end > at) both.push({ at, removed: end - at });
+    if (endA <= endB) inA++;
+    else inB++;
+  }
+  return both;
+}
+
 /** What of the ascending, apart `spans` lies outside the ascending, apart `taken`. */
 function spansOutside(spans: readonly Span[], taken: readonly Span[]): Span[] {
-  const outside: Span[] = [];
-  let next = 0;
-  for (const span of spans) {
-    let at = span.at;
-    const end = span.at + span.removed;
-    while (next < taken.length && taken[next].at + taken[next].removed <= at) next++;
-    for (let index = next; at < end && index < taken.length && taken[index].at < end; index++) {
-      if (taken[index].at > at) outside.push({ at, removed: taken[index].at - at });
-      at = Math.max(at, taken[index].at + taken[index].removed);
-    }
-    if (at < end) outside.push({ at, removed: end - at });
-  }
-  return outside;
+  return overlaps(spans, gapsBetween(taken));
 }
 
 /**
