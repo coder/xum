@@ -17839,6 +17839,24 @@ export class WorkspaceService
     return userStop;
   }
 
+  /**
+   * The hard Stop's mark: synchronous in memory, then the row write it returns. Persisted after
+   * the mark, against the persist-first default: a result that lands during the row write already
+   * reads the creator stopped and joins its history quietly, so the order fails closed.
+   * interruptStream returns only once the write settled, and a restart reads the stop back from
+   * the row (Workspace.hardStoppedAt).
+   */
+  private markHardStop(workspaceId: string): Promise<void> | undefined {
+    this.agentTaskIntegration?.markParentWorkspaceInterrupted(workspaceId);
+    return this.agentTaskIntegration?.persistHardStop(workspaceId);
+  }
+
+  /** A hard Stop that did not take: clears the mark, and the row write it returns lifts it. */
+  private undoHardStop(workspaceId: string): Promise<void> | undefined {
+    this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
+    return this.agentTaskIntegration?.liftHardStop(workspaceId);
+  }
+
   async interruptStream(
     workspaceId: string,
     options?: {
@@ -17859,12 +17877,7 @@ export class WorkspaceService
       if (!options?.soft) {
         // Mark before attempting the session interrupt to close races where a child
         // could report between stop initiation and descendant cascade termination.
-        this.agentTaskIntegration?.markParentWorkspaceInterrupted(workspaceId);
-        // Persisted after the mark, against the persist-first default: a result that lands
-        // during the row write already reads the creator stopped and joins its history
-        // quietly, so the order fails closed. The Stop returns only once the write settled
-        // (finally below), and a restart reads the stop back from the row.
-        hardStopStamp = this.agentTaskIntegration?.persistHardStop(workspaceId);
+        hardStopStamp = this.markHardStop(workspaceId);
         // Latch synchronously at the request boundary, BEFORE the session-interrupt await
         // below: the suppression mark above is level-triggered (a user resume clears it), so
         // a peer send from a still-running descendant entering during that await — or during
@@ -18070,8 +18083,7 @@ export class WorkspaceService
         }
         // Interrupt failed, so clear hard-interrupt suppression we set above.
         if (!options?.soft) {
-          this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
-          hardStopStamp = this.agentTaskIntegration?.liftHardStop(workspaceId);
+          hardStopStamp = this.undoHardStop(workspaceId);
         }
         log.error("Failed to stop stream:", stopResult.error);
         return Err(stopResult.error);
@@ -18097,8 +18109,7 @@ export class WorkspaceService
     } catch (error) {
       if (!options?.soft) {
         // Keep suppression state consistent if interrupt setup/stop throws.
-        this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
-        hardStopStamp = this.agentTaskIntegration?.liftHardStop(workspaceId);
+        hardStopStamp = this.undoHardStop(workspaceId);
       }
       const errorMessage = getErrorMessage(error);
       log.error("Unexpected error in interruptStream handler:", error);
