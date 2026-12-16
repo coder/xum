@@ -1,15 +1,27 @@
 import * as path from "path";
-import { describe, test, expect, beforeEach, afterEach, type mock } from "bun:test";
+import { describe, test, expect, mock, beforeEach, afterEach } from "bun:test";
+import * as fsPromises from "fs/promises";
+import * as os from "os";
+import assert from "node:assert";
+import type { Config } from "@/node/config";
+import { Ok, type Result } from "@/common/types/result";
 import type { StreamEndEvent } from "@/common/types/stream";
+import type { WorkspaceMetadata } from "@/common/types/workspace";
 import type { TaskService } from "@/node/services/taskService";
+import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import {
+  createAIServiceMocks,
   createTestConfig,
   createWorkspaceServiceMocks,
+  createWorkspaceTurnMetadata,
   findWorkspaceInConfig,
   projectWorkspace,
+  saveLocalParentWorkspace,
   saveWorkspaces,
   streamEnd,
+  stubStableIds,
   testTaskSettings,
+  workspaceTurnManagerFor,
   workspaceTurnMuxMetadata,
   workspaceTurnSnapshot,
 } from "@/node/services/taskService.testHarness";
@@ -20,6 +32,8 @@ import {
   removeTaskServiceTestRoot,
   startWorkspaceTurnForTest,
 } from "@/node/services/taskService.shared.testHarness";
+import { createTaskAwaitTool } from "@/node/services/tools/task_await";
+import { createTestToolConfig, mockToolCallOptions } from "@/node/services/tools/testHelpers";
 
 // A creator delegates work either as a sub-agent (task kind "subagent") or as a turn in a
 // workspace (task kind "workspace", a wst_ handle). How the delegated work ends must not depend on
@@ -176,5 +190,269 @@ describe("delegated turn completion parity", () => {
       ),
       status: await work.readStatus(),
     }).toEqual({ askedToFinish: true, status: work.openStatus });
+  });
+
+  // ---------------------------------------------------------------------------------------------
+  // Plans
+
+  const PLAN_TEXT = "# Proposed plan\n\nDo the tiny safe change.\n";
+  const CUSTOM_PLAN_AGENT_ID = "custom_plan_runner";
+
+  async function writeCustomPlanAgent(agentsRoot: string): Promise<void> {
+    const agentsDir = path.join(agentsRoot, ".mux", "agents");
+    await fsPromises.mkdir(agentsDir, { recursive: true });
+    await fsPromises.writeFile(
+      path.join(agentsDir, `${CUSTOM_PLAN_AGENT_ID}.md`),
+      [
+        "---",
+        "name: Custom Plan Agent",
+        "base: plan",
+        "subagent:",
+        "  runnable: true",
+        "---",
+        "Custom plan-like agent used by the delegated turn completion tests.",
+        "",
+      ].join("\n")
+    );
+  }
+
+  /** Writes a plan file at `planPath`, removed again by the returned dispose. */
+  async function writePlan(planPath: string, content: string) {
+    await fsPromises.mkdir(path.dirname(planPath), { recursive: true });
+    await fsPromises.writeFile(planPath, content, "utf-8");
+    return { [Symbol.asyncDispose]: () => fsPromises.rm(planPath, { force: true }) };
+  }
+
+  /** The creator's view of a handle: one non-blocking task_await, as the creator's tool runs it. */
+  async function creatorAwait(
+    config: Config,
+    taskService: TaskService,
+    creatorWorkspaceId: string,
+    taskId: string
+  ): Promise<Record<string, unknown> | undefined> {
+    const awaitTool = createTaskAwaitTool({
+      ...createTestToolConfig(rootDir, {
+        workspaceId: creatorWorkspaceId,
+        sessionsDir: path.join(config.sessionsDir, creatorWorkspaceId),
+      }),
+      taskService,
+      workspaceTurnManager: workspaceTurnManagerFor(taskService),
+    });
+    const awaited = (await awaitTool.execute!(
+      { task_ids: [taskId], timeout_secs: 0 },
+      mockToolCallOptions
+    )) as { results: Array<Record<string, unknown>> };
+    return awaited.results[0];
+  }
+
+  /**
+   * A stream end in which the agent's propose_plan succeeded. A plan agent requires propose_plan,
+   * so its stream stops at the tool's result (a required-tool stop) with no text after it.
+   */
+  function proposePlanStreamEnd(
+    workspaceId: string,
+    metadata: Partial<StreamEndEvent["metadata"]>
+  ): StreamEndEvent {
+    return {
+      type: "stream-end",
+      workspaceId,
+      messageId: "assistant-plan-output",
+      metadata: {
+        model: "openai:gpt-4o-mini",
+        finishReason: "tool-calls",
+        stopCause: { kind: "required-tool" },
+        ...metadata,
+      },
+      parts: [
+        {
+          type: "dynamic-tool",
+          toolCallId: "propose-plan-call-1",
+          toolName: "propose_plan",
+          state: "output-available",
+          output: { success: true, planPath: "/tmp/test-plan.md" },
+          input: { plan: "test plan" },
+        },
+      ],
+    };
+  }
+
+  /** A plan run whose propose_plan stream end a test delivers. */
+  interface PlanRun {
+    config: Config;
+    taskService: TaskService;
+    creatorWorkspaceId: string;
+    /** The ID the creator awaits: the sub-agent's workspace ID, or the turn's wst_ handle. */
+    taskId: string;
+    /** The workspace the plan agent runs in. */
+    workspaceId: string;
+    streamMetadata: Partial<StreamEndEvent["metadata"]>;
+    /** Where the plan agent's plan file lives (its workspace's canonical plan path). */
+    planPath: string;
+  }
+
+  /** A running plan-like sub-agent (mirrors the handoffAndCleanup plan harness). */
+  async function startPlanSubAgent(agentId: string): Promise<PlanRun> {
+    const config = await createTestConfig(rootDir);
+    const projectPath = path.join(rootDir, "repo");
+    const projectName = "repo";
+    const parentId = "parent-111";
+    const childId = "child-plan-222";
+    const childName = "agent_plan_child";
+    const runtimeConfig = { type: "worktree" as const, srcBaseDir: config.srcDir };
+    const parentWorkspacePath = path.join(projectPath, "parent");
+    const childWorkspacePath = path.join(projectPath, "child-plan");
+    if (agentId === CUSTOM_PLAN_AGENT_ID) await writeCustomPlanAgent(parentWorkspacePath);
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        { path: parentWorkspacePath, id: parentId, name: "parent", runtimeConfig },
+        {
+          path: childWorkspacePath,
+          id: childId,
+          name: childName,
+          parentWorkspaceId: parentId,
+          agentId,
+          agentType: agentId,
+          taskStatus: "running",
+          aiSettings: { model: "anthropic:claude-opus-4-6", thinkingLevel: "max" },
+          taskModelString: "openai:gpt-4o-mini",
+          runtimeConfig,
+        },
+      ],
+      { taskSettings: { maxParallelAgentTasks: 3, maxTaskNestingDepth: 3 } }
+    );
+    const getInfo = mock(() => ({
+      id: childId,
+      name: childName,
+      projectName,
+      projectPath,
+      runtimeConfig,
+      namedWorkspacePath: childWorkspacePath,
+    }));
+    const { workspaceService } = createWorkspaceServiceMocks({ getInfo });
+    const { aiService } = createAIServiceMocks(config);
+    const { taskService } = createTaskServiceHarness(config, { workspaceService, aiService });
+    return {
+      config,
+      taskService,
+      creatorWorkspaceId: parentId,
+      taskId: childId,
+      workspaceId: childId,
+      streamMetadata: { agentId },
+      planPath: path.join(os.homedir(), ".xum", "plans", projectName, `${childName}.md`),
+    };
+  }
+
+  /** A running plan-like turn in a new workspace of a root workspace. */
+  async function startPlanTurn(agentId: string): Promise<PlanRun> {
+    const config = await createTestConfig(rootDir);
+    stubStableIds(config, ["handle", "turn"]);
+    const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+    // The target is a project-directory local workspace: its checkout is the project root, where
+    // the custom agent's definition lives.
+    if (agentId === CUSTOM_PLAN_AGENT_ID) await writeCustomPlanAgent(projectPath);
+    const target = createWorkspaceTurnMetadata(projectPath);
+    const create = mock(async (): Promise<Result<{ metadata: WorkspaceMetadata }>> => {
+      await config.editConfig((cfg) => {
+        const project = cfg.projects.get(projectPath);
+        assert(project, "test project must exist");
+        project.workspaces.push({
+          path: projectPath,
+          id: target.id,
+          name: target.name,
+          title: target.title,
+          createdAt: target.createdAt,
+          runtimeConfig: target.runtimeConfig,
+        });
+        return cfg;
+      });
+      return Ok({ metadata: target });
+    });
+    const getInfo = mock((workspaceId: string) =>
+      Promise.resolve(
+        workspaceId === target.id ? { ...target, namedWorkspacePath: projectPath } : null
+      )
+    );
+    const sendMessage = mock(async (...args: unknown[]): Promise<Result<void>> => {
+      const [workspaceId, , options, internal] = args as [
+        string,
+        string,
+        { agentId?: string; skipAiSettingsPersistence?: boolean } | undefined,
+        { onAccepted?: () => Promise<void> | void } | undefined,
+      ];
+      // As a real send does, it saves its agent on the workspace unless told not to.
+      if (options?.agentId != null && options.skipAiSettingsPersistence !== true) {
+        await config.editConfig((cfg) => {
+          const row = cfg.projects
+            .get(projectPath)
+            ?.workspaces.find((workspace) => workspace.id === workspaceId);
+          if (row != null) row.agentId = options.agentId;
+          return cfg;
+        });
+      }
+      await internal?.onAccepted?.();
+      return Ok(undefined);
+    });
+    const { workspaceService } = createWorkspaceServiceMocks({ create, getInfo, sendMessage });
+    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    const created = await workspaceTurnManagerFor(taskService).createWorkspaceTurn({
+      ownerWorkspaceId: parentId,
+      agentId,
+      prompt: "Plan a small change",
+      title: "Plan turn",
+      workspace: { mode: "new" },
+    });
+    assert(created.success, `createWorkspaceTurn failed: ${JSON.stringify(created)}`);
+    const record = await new TaskHandleStore(config).getWorkspaceTurn(
+      parentId,
+      created.data.taskId
+    );
+    assert(record, "the turn's handle record must exist");
+    return {
+      config,
+      taskService,
+      creatorWorkspaceId: parentId,
+      taskId: created.data.taskId,
+      workspaceId: created.data.workspaceId,
+      streamMetadata: {
+        agentId,
+        muxMetadata: workspaceTurnMuxMetadata(parentId, created.data.taskId, record.turnId),
+      },
+      planPath: path.join(os.homedir(), ".xum", "plans", target.projectName, `${target.name}.md`),
+    };
+  }
+
+  const startPlanRun: Record<DelegationPath, (agentId: string) => Promise<PlanRun>> = {
+    "sub-agent": startPlanSubAgent,
+    "workspace turn": startPlanTurn,
+  };
+
+  // A delegated plan turn that ends with a successful propose_plan reports its plan, as a plan
+  // sub-agent does: the creator's result has the plan file's text as reportMarkdown and the title
+  // "Proposed plan".
+  test.each(
+    DELEGATION_PATHS.flatMap((delegation) => [
+      { delegation, agent: "plan", agentId: "plan" },
+      { delegation, agent: "custom plan-like", agentId: CUSTOM_PLAN_AGENT_ID },
+    ])
+  )("$delegation: a $agent agent's propose_plan reports its plan to the creator", async (row) => {
+    const run = await startPlanRun[row.delegation](row.agentId);
+    await using _plan = await writePlan(run.planPath, PLAN_TEXT);
+
+    await streamEnd(run.taskService, proposePlanStreamEnd(run.workspaceId, run.streamMetadata));
+    await flushTerminalAttentionDrains(run.taskService);
+
+    const result = await creatorAwait(
+      run.config,
+      run.taskService,
+      run.creatorWorkspaceId,
+      run.taskId
+    );
+    expect({
+      status: result?.status,
+      reportMarkdown: result?.reportMarkdown,
+      title: result?.title,
+    }).toEqual({ status: "completed", reportMarkdown: PLAN_TEXT, title: "Proposed plan" });
   });
 });
