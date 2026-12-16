@@ -209,7 +209,11 @@ export function resolveTurnToolMode(input: {
   agentId: string;
   planLike: boolean;
   desktop: boolean;
-  isSubagentWorkspace: boolean;
+  /**
+   * The stream runs delegated work (ToolConfiguration.delegatedWork): a sub-agent or a delegated
+   * turn runs flat, so only the root chat's own turns keep the bash-only tools block.
+   */
+  delegatedWork: boolean;
   /** The agent's policy with the caller's applied. */
   effectiveToolPolicy: ToolPolicy | undefined;
   callerToolPolicy: ToolPolicy | undefined;
@@ -222,7 +226,7 @@ export function resolveTurnToolMode(input: {
     bashAllowed,
   });
   const refusal =
-    isBashOnlyWorkspace(input.workspace) && !input.isSubagentWorkspace
+    isBashOnlyWorkspace(input.workspace) && !input.delegatedWork
       ? bashOnlyAgentRefusal({
           agentId: input.agentId,
           planLike: input.planLike,

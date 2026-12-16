@@ -651,6 +651,11 @@ export interface TurnAdmissionHost {
    */
   getContextMutationEpoch(workspaceId: string): number;
   /**
+   * A context-discarding mutation (reset, full clear, destructive replace) of the workspace is in
+   * flight: a row written now could land in the context it is replacing.
+   */
+  isContextMutating(workspaceId: string): boolean;
+  /**
    * Fires when an admitted turn generation ends for good (finished, preempted, or failed before
    * any stream), emitted by the owning session's coordinator transition — the authoritative
    * settlement of that turn, never inferred from an idle probe.
@@ -1117,6 +1122,11 @@ export interface WorkspaceTurnTaskHost {
     taskId: string
   ): boolean;
   isForegroundAwaiting(workspaceId: string): boolean;
+  /**
+   * Whether `agentId` is plan-like (has propose_plan in its chain) as the workspace resolves it:
+   * the probe a sub-agent's stream end uses, applied to the agent a delegated turn's stream ran.
+   */
+  isPlanLikeAgentInWorkspace(workspaceId: string, agentId: string): Promise<boolean>;
   latchWorkspaceStopsInProgress(workspaceIds: readonly string[]): () => void;
   listActiveBackgroundWorkflowRunIds(
     workspaceId: string,
@@ -1154,6 +1164,15 @@ export interface WorkspaceTurnTaskHost {
     workspaceId: string,
     waiter: BackgroundableForegroundWaiter
   ): void;
+  /**
+   * The workspace's plan for a successful propose_plan: the non-empty file at the workspace's own
+   * canonical plan path (never `proposedPlanPath`, the model's claim), or null without one. The
+   * read a plan sub-agent's report uses.
+   */
+  readProposedPlan(
+    workspaceId: string,
+    proposedPlanPath: string
+  ): Promise<{ content: string; path: string } | null>;
   releaseRetainedStopLatches(workspaceId: string): void;
   resolveWorkspaceAISettings(
     workspace: {
@@ -1173,7 +1192,7 @@ export interface WorkspaceTurnTaskHost {
 
 export type WorkspaceTurnManagerHost = Pick<
   AgentTaskIntegration,
-  "withTaskTreeLifecycleLock" | "heldWorkspaceTurnCorrelation"
+  "withTaskTreeLifecycleLock" | "heldWorkspaceTurnCorrelation" | "getWorkspaceStopEpoch"
 > &
   WorkspaceTurnTaskHost;
 

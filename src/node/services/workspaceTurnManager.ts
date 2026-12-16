@@ -18,6 +18,7 @@ import {
   formatSubagentReportUserMessage,
   getIsoNow,
   resolveTaskAgentIdForResume,
+  TASK_RECOVERY_FALLBACK_AGENT_ID,
   terminalAttentionOutcome,
   type BackgroundableForegroundWaiter,
   type QueueCutAttributionSnapshot,
@@ -149,6 +150,21 @@ import type {
   StreamEndEvent,
 } from "@/common/types/stream";
 import { formatSendMessageError } from "@/node/services/utils/sendMessageError";
+import type { SendMessageError } from "@/common/types/errors";
+import type { SendMessageOptions } from "@/common/orpc/types";
+import { SendMessageOptionsSchema } from "@/common/orpc/schemas/stream";
+import { taskRecoveryPromptDedupeKey } from "@/constants/agentMessaging";
+import {
+  findFinalAssistantResponseInParts,
+  findProposePlanSuccessInParts,
+} from "@/node/services/agentReportParts";
+import {
+  buildTaskCompletionRecoveryMessage,
+  MAX_TASK_RECOVERY_ATTEMPTS,
+  PROPOSED_PLAN_REPORT_TITLE,
+  recoveryLimitErrorMessage,
+  type CompletionKind,
+} from "@/node/services/taskStructuredOutput";
 import { getErrorMessage } from "@/common/utils/errors";
 import { resolveWorkspaceTurnOwners } from "@/node/services/workspaceTurnOwners";
 import { isNonRetryableStreamError } from "@/common/utils/messages/retryEligibility";
@@ -844,6 +860,66 @@ export interface WorkspaceTurnWaitResult {
 
 type WorkspaceTurnMuxMetadata = Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
 
+/**
+ * A correlated stream end that may let its live turn go on (see
+ * WorkspaceTurnManager.classifyTurnEnding): whether it ended with a final response, and the
+ * successful propose_plan it ended with.
+ */
+interface OpenTurnEnding {
+  finished: boolean;
+  proposedPlan: { planPath: string } | null;
+}
+
+/** The prompt that asks a live turn's work to finish (WorkspaceTurnManager.askTurnToFinish). */
+interface TurnRecoveryPrompt {
+  completionKind: CompletionKind;
+  /** The agent the ended stream ran; the prompt runs it again. */
+  agentId: string | undefined;
+  /** Runs after the attempt is charged, before the prompt is sent (beforeRecoveryPrompt). */
+  beforeSend: (() => void) | undefined;
+}
+
+/**
+ * Whether a stream ended with its work's outcome: a required-tool stop, or an explicit "stop" with
+ * text after its last tool part (the final response a sub-agent's report needs too).
+ */
+function endsWithFinalResponse(event: StreamEndEvent): boolean {
+  return (
+    event.metadata.stopCause?.kind === "required-tool" ||
+    (event.metadata.finishReason === "stop" &&
+      findFinalAssistantResponseInParts(event.parts) != null)
+  );
+}
+
+/**
+ * How a stream end leaves its turn by the stream's own ending: null when the ending settles the
+ * turn as before (a final response, a required-tool stop, or a tool-boundary stop, which keeps
+ * its own cut or continuation-failure outcome), or the ending that may let the turn go on. As for
+ * a sub-agent (TaskService.readChildStreamEndReport), only an explicit "stop" with text after the
+ * last tool part is a final response: a missing finish reason is no proof of a clean stop. A
+ * successful propose_plan may be a plan turn's report, whatever the finish.
+ */
+function classifyStreamEnding(event: StreamEndEvent): OpenTurnEnding | null {
+  const proposedPlan = findProposePlanSuccessInParts(event.parts);
+  const finished = endsWithFinalResponse(event);
+  if (isIntermediateToolStopMetadata(event.metadata) || (finished && proposedPlan == null)) {
+    return null;
+  }
+  return { finished, proposedPlan };
+}
+
+/** A tool-boundary stop: finish reason "tool-calls" without a required-tool stop. */
+function isIntermediateToolStopMetadata(
+  metadata: Pick<StreamEndEvent["metadata"], "finishReason" | "stopCause"> | undefined
+): boolean {
+  return metadata?.finishReason === "tool-calls" && metadata.stopCause?.kind !== "required-tool";
+}
+
+/** True when both history sequences are known and `later` comes after `earlier`. */
+function isLaterHistorySequence(later: unknown, earlier: unknown): boolean {
+  return typeof later === "number" && typeof earlier === "number" && later > earlier;
+}
+
 /** How a target's stream end settles its delegated turn (see finalizeWorkspaceTurnFromStreamEnd). */
 export interface WorkspaceTurnStreamEndOptions {
   /**
@@ -866,6 +942,12 @@ export interface WorkspaceTurnStreamEndOptions {
   readonly beforeCompletion?: () => string | undefined;
   /** Settle a stream end that was deferred: a report hold's release of the reply it kept. */
   readonly settleDeferred?: true;
+  /**
+   * Runs once the stream end asks the turn's work to finish, before the prompt is sent. An agent
+   * task's stream end owes its attempt a decision, and WorkspaceService refuses a send under that
+   * attempt while the decision is pending, so TaskService decides the stream a nonreport here.
+   */
+  readonly beforeRecoveryPrompt?: () => void;
 }
 
 interface WorkspaceTurnWaiter extends BackgroundableForegroundWaiter {
@@ -1224,6 +1306,25 @@ function retireSettledOutcomeFields(next: WorkspaceTurnTaskHandleRecord): void {
  * target workspace's *current* stream, e.g. the manual message or /compact that superseded the
  * delegated turn. A restart-recovery interrupt gets no answer here (isSupersededRestartInterrupt).
  */
+/** interruptWorkspaceTurn's afterInterruptPersisted, for a record this call interrupted. */
+async function runAfterInterruptPersisted(
+  record: WorkspaceTurnTaskHandleRecord | undefined,
+  options:
+    | { afterInterruptPersisted?: (record: WorkspaceTurnTaskHandleRecord) => Promise<void> }
+    | undefined
+): Promise<void> {
+  const hook = options?.afterInterruptPersisted;
+  if (record == null || hook == null) return;
+  try {
+    await hook(record);
+  } catch (error: unknown) {
+    log.warn("interruptWorkspaceTurn: afterInterruptPersisted failed", {
+      handleId: record.handleId,
+      error: getErrorMessage(error),
+    });
+  }
+}
+
 function settledInterruptResult(
   record: WorkspaceTurnTaskHandleRecord
 ): Result<{ workspaceId: string }, string> | undefined {
@@ -1569,6 +1670,37 @@ function storeDelegatedTargetCreators(
     filledIds.push(row.id);
   }
   return filledIds;
+}
+
+/**
+ * The pin a turn's prompt to finish resolves its agent with, from the retry snapshots of the turn's
+ * anchor rows, oldest first. Every user row of the session gets a snapshot, and a later row of the
+ * turn (a peer message) never sets the pin, so the pin comes from the newest snapshot that pins
+ * strictly (isStrictPin), and it fails closed (a strict pin by ID) wherever that pin is unknown:
+ * - that pin does not parse;
+ * - no snapshot pins strictly, and the newest is missing or not an object.
+ * Otherwise the newest snapshot pins nothing (no pin) or false.
+ */
+function turnLaunchAgentPin(
+  snapshots: ReadonlyArray<{ strictAgentResolution?: unknown } | undefined>
+): Pick<SendMessageOptions, "strictAgentResolution"> {
+  const newest = snapshots.findLast((snapshot) => snapshot != null);
+  const launch =
+    snapshots.findLast(
+      (snapshot) => isPlainObject(snapshot) && isStrictPin(snapshot.strictAgentResolution)
+    ) ?? newest;
+  // A snapshot that is not an object cannot show what the launch pinned.
+  if (!isPlainObject(launch)) return { strictAgentResolution: true };
+  const parsed = SendMessageOptionsSchema.shape.strictAgentResolution.safeParse(
+    launch.strictAgentResolution
+  );
+  if (!parsed.success) return { strictAgentResolution: true };
+  return parsed.data == null ? {} : { strictAgentResolution: parsed.data };
+}
+
+/** Any pin other than none or an explicit false, malformed ones included, counts as strict. */
+function isStrictPin(pin: unknown): boolean {
+  return pin != null && pin !== false;
 }
 
 export class WorkspaceTurnManager {
@@ -4904,7 +5036,7 @@ export class WorkspaceTurnManager {
             deferredMessageIds: [event.messageId],
           });
         }
-        const recovered = this.buildTerminalWorkspaceTurnRecordFromEvent(record, event, {
+        const recovered = await this.repairFromHistoryEnding(record, event, {
           // Explicit stop causes survive recovery. Without one, preserve only the same final's
           // existing supersession; later unrelated history cannot prove a queue stop.
           supersedeEvidence:
@@ -5246,6 +5378,12 @@ export class WorkspaceTurnManager {
        * subsequent archive call.
        */
       suppressDisposableCleanup?: boolean;
+      /**
+       * Runs once this call persisted the interrupt, before the stream stop and the disposable
+       * cleanup, which may not settle: what must hold once the record reads interrupted (a
+       * suppressed wake) holds even when the stop never returns.
+       */
+      afterInterruptPersisted?: (record: WorkspaceTurnTaskHandleRecord) => Promise<void>;
     }
   ): Promise<Result<WorkspaceTurnInterruptResult, string>> {
     let workspaceId: string | undefined;
@@ -5348,6 +5486,7 @@ export class WorkspaceTurnManager {
       if (!result.success) {
         return result;
       }
+      await runAfterInterruptPersisted(interruptedRecord, options);
 
       if (shouldClearQueuedPrompt && workspaceId != null) {
         // Targeted removal: the queue can hold unrelated user messages before/behind
@@ -7061,12 +7200,50 @@ export class WorkspaceTurnManager {
         },
       };
     }
+    return this.buildCompletedWorkspaceTurnRecord(
+      baseRecord,
+      event,
+      this.buildWorkspaceTurnReportMarkdown(event)
+    );
+  }
+
+  /** The record of a turn this stream end completes with `reportMarkdown`. */
+  private buildCompletedWorkspaceTurnRecord(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent,
+    reportMarkdown: string
+  ): WorkspaceTurnTaskHandleRecord {
+    const baseRecord = { ...record };
+    delete baseRecord.error;
+    delete baseRecord.deferredMessageIds;
     return {
       ...baseRecord,
       status: "completed",
       updatedAt: getIsoNow(),
       messageId: event.messageId,
-      reportMarkdown: this.buildWorkspaceTurnReportMarkdown(event),
+      reportMarkdown,
+      finalMessageRef: this.buildWorkspaceTurnFinalMessageRef(event),
+      finalMessage: {
+        messageId: event.messageId,
+        metadata: event.metadata,
+      },
+    };
+  }
+
+  /** The record of a turn this stream end fails with `error`. */
+  private buildErroredWorkspaceTurnRecord(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent,
+    error: string
+  ): WorkspaceTurnTaskHandleRecord {
+    const baseRecord = { ...record };
+    delete baseRecord.deferredMessageIds;
+    return {
+      ...baseRecord,
+      status: "error",
+      updatedAt: getIsoNow(),
+      messageId: event.messageId,
+      error,
       finalMessageRef: this.buildWorkspaceTurnFinalMessageRef(event),
       finalMessage: {
         messageId: event.messageId,
@@ -7078,7 +7255,7 @@ export class WorkspaceTurnManager {
   private isIntermediateToolStop(
     metadata: Pick<StreamEndEvent["metadata"], "finishReason" | "stopCause"> | undefined
   ): boolean {
-    return metadata?.finishReason === "tool-calls" && metadata.stopCause?.kind !== "required-tool";
+    return isIntermediateToolStopMetadata(metadata);
   }
 
   private describeIncompleteToolStop(event: StreamEndEvent): string {
@@ -7142,7 +7319,10 @@ export class WorkspaceTurnManager {
           this.hasSameTurnContinuation(event, correlation)
         )
           return null;
-        return this.buildTerminalWorkspaceTurnRecordFromEvent(record, event, { supersedeEvidence });
+        // An unfinished ending recovers nothing: the caller settles the turn interrupted.
+        return await this.buildTerminalRecordFromHistoryEnding(record, event, {
+          supersedeEvidence,
+        });
       }
     }
     return null;
@@ -7647,11 +7827,28 @@ export class WorkspaceTurnManager {
       }
     }
 
+    return await this.settleCorrelatedStreamEnd(record, event, metadata, queueCutSnapshot, options);
+  }
+
+  /**
+   * Settles a correlated stream end that no continuation defers, unless its live turn goes on: a
+   * stream that ended without a final response asks the work to finish (see resolveTurnEnding).
+   */
+  private async settleCorrelatedStreamEnd(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent,
+    metadata: WorkspaceTurnTaskCorrelation,
+    queueCutSnapshot: QueueCutAttributionSnapshot,
+    options: WorkspaceTurnStreamEndOptions
+  ): Promise<true> {
     const supersedeEvidence = this.getQueueCutSupersedeEvidence(event, record, queueCutSnapshot);
-    const next = this.buildTerminalWorkspaceTurnRecordFromEvent(record, event, {
-      supersedeEvidence,
-    });
-    if (this.holdsSettlement(next, metadata, event, options)) {
+    const ending = this.classifyTurnEnding(record, event);
+    // A final ending settles in this tick, as it did before turns could go on.
+    const next =
+      ending == null
+        ? this.buildTerminalWorkspaceTurnRecordFromEvent(record, event, { supersedeEvidence })
+        : await this.resolveTurnEnding(record, event, ending, options);
+    if (next == null || this.holdsSettlement(next, metadata, event, options)) {
       return true;
     }
     const disposableOwnershipTransferred = await this.transferDisposableWorkspaceAtStreamEnd(
@@ -7669,21 +7866,302 @@ export class WorkspaceTurnManager {
         next.status === "completed"
           ? { status: "completed", result: this.buildWorkspaceTurnWaitResult(next) }
           : { status: "error", error: new Error(next.error ?? "Workspace turn failed") },
-      // This stream-end is strictly correlated (workspaceId + turnId), so it proves the
-      // delegated turn's real outcome. A handle that settled interrupted/error from a
-      // transient failure (provider error, restart) may have self-healed via auto-retry
-      // of the same turn; let this settlement correct that stale record.
-      // An intermediate stop cannot replace a concrete continuation failure.
-      allowTerminalResettle:
-        !this.isIntermediateToolStop(event.metadata) ||
-        (record.messageId === event.messageId &&
-          record.finalMessage?.metadata?.finishReason === "tool-calls") ||
-        (typeof event.metadata.historySequence === "number" &&
-          typeof record.finalMessage?.metadata?.historySequence === "number" &&
-          event.metadata.historySequence > record.finalMessage.metadata.historySequence),
+      allowTerminalResettle: this.streamEndMayResettle(record, event),
       disposableOwnershipTransferred,
     });
     return true;
+  }
+
+  /**
+   * This stream-end is strictly correlated (workspaceId + turnId), so it proves the delegated
+   * turn's real outcome. A handle that settled interrupted/error from a transient failure
+   * (provider error, restart) may have self-healed via auto-retry of the same turn; let this
+   * settlement correct that stale record. An intermediate stop cannot replace a concrete
+   * continuation failure.
+   */
+  private streamEndMayResettle(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent
+  ): boolean {
+    const settledEnd = record.finalMessage?.metadata;
+    return (
+      !this.isIntermediateToolStop(event.metadata) ||
+      (record.messageId === event.messageId && settledEnd?.finishReason === "tool-calls") ||
+      isLaterHistorySequence(event.metadata.historySequence, settledEnd?.historySequence)
+    );
+  }
+
+  /**
+   * How a correlated stream end that no continuation defers leaves a live turn: null when it
+   * settles the turn as before (a final response, a required-tool stop, or a tool-boundary stop,
+   * which keeps its own cut or continuation-failure outcome), or the ending that may let the turn
+   * go on. As for a sub-agent (TaskService.readChildStreamEndReport), only an explicit "stop" with
+   * text after the last tool part is a final response: a missing finish reason is no proof of a
+   * clean stop. A successful propose_plan may be a plan turn's report, whatever the finish.
+   */
+  private classifyTurnEnding(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent
+  ): OpenTurnEnding | null {
+    return this.turnCanGoOn(record) ? classifyStreamEnding(event) : null;
+  }
+
+  /**
+   * A live turn without a reply yet. A report hold that keeps the turn's reply while the target's
+   * own jobs run (TaskService) already has its answer: a later stream end settles it as before,
+   * which sends the kept reply.
+   */
+  private turnCanGoOn(record: WorkspaceTurnTaskHandleRecord): boolean {
+    return (
+      isActiveWorkspaceTurnTaskStatus(record.status) &&
+      this.taskHost.heldWorkspaceTurnCorrelation(record.workspaceId)?.taskHandleId !==
+        record.handleId
+    );
+  }
+
+  /**
+   * The record an open ending settles its turn with, or null when the work goes on. The agent is
+   * the one the stream ran (its metadata.agentId, recorded by TurnRequestBuilder for every stream,
+   * a recovery prompt's included): a turn's agent override is never saved on its target, and the
+   * handle does not record it. A plan-like agent's propose_plan reports the workspace's own plan,
+   * as a plan sub-agent's does; without a readable plan the work is asked for its plan again.
+   */
+  private async resolveTurnEnding(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent,
+    ending: OpenTurnEnding,
+    options: WorkspaceTurnStreamEndOptions
+  ): Promise<WorkspaceTurnTaskHandleRecord | null> {
+    const planLike = await this.ranPlanLikeAgent(record, event);
+    const prompt: TurnRecoveryPrompt = {
+      completionKind: planLike ? "propose_plan" : "final_response",
+      agentId: coerceNonEmptyString(event.metadata.agentId),
+      beforeSend: options.beforeRecoveryPrompt,
+    };
+    if (planLike && ending.proposedPlan != null) {
+      return (
+        (await this.buildProposedPlanRecord(record, event, ending.proposedPlan)) ??
+        (await this.askTurnToFinish(record, event, prompt))
+      );
+    }
+    if (ending.finished) {
+      return this.buildTerminalWorkspaceTurnRecordFromEvent(record, event, {
+        supersedeEvidence: null,
+      });
+    }
+    return this.askTurnToFinish(record, event, prompt);
+  }
+
+  /**
+   * The record a correlated ending read back from history settles its turn with, by the rules of
+   * a live stream end (classifyStreamEnding, resolveTurnEnding): an ending that is no final
+   * response never reads as completed (null: it proves no outcome; a failure it proves, such as a
+   * length finish, stands), and a plan-like agent's propose_plan reports the workspace's plan (null
+   * without one). History repair and stale recovery read turns this way.
+   */
+  private async buildTerminalRecordFromHistoryEnding(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent,
+    options: { supersedeEvidence: QueueCutSupersedeEvidence }
+  ): Promise<WorkspaceTurnTaskHandleRecord | null> {
+    const ending = classifyStreamEnding(event);
+    if (ending?.proposedPlan != null && (await this.ranPlanLikeAgent(record, event))) {
+      return await this.buildProposedPlanRecord(record, event, ending.proposedPlan);
+    }
+    const terminal = this.buildTerminalWorkspaceTurnRecordFromEvent(record, event, options);
+    return ending != null && !ending.finished && terminal.status === "completed" ? null : terminal;
+  }
+
+  /**
+   * What a correlated history ending repairs a settled turn to: the settled record itself when the
+   * ending is no final response, which proves no outcome (a turn that used up its recovery budget
+   * stays failed).
+   */
+  private async repairFromHistoryEnding(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent,
+    options: { supersedeEvidence: QueueCutSupersedeEvidence }
+  ): Promise<WorkspaceTurnTaskHandleRecord> {
+    return (await this.buildTerminalRecordFromHistoryEnding(record, event, options)) ?? record;
+  }
+
+  /** Whether the agent the stream ran (its metadata.agentId) is plan-like in its workspace. */
+  private async ranPlanLikeAgent(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent
+  ): Promise<boolean> {
+    const agentId = coerceNonEmptyString(event.metadata.agentId);
+    return (
+      agentId != null &&
+      (await this.taskHost.isPlanLikeAgentInWorkspace(record.workspaceId, agentId))
+    );
+  }
+
+  /** A plan turn's report: its workspace's plan file, titled as a sub-agent's, or null without. */
+  private async buildProposedPlanRecord(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent,
+    proposedPlan: { planPath: string }
+  ): Promise<WorkspaceTurnTaskHandleRecord | null> {
+    const plan = await this.taskHost.readProposedPlan(record.workspaceId, proposedPlan.planPath);
+    if (plan == null) return null;
+    return {
+      ...this.buildCompletedWorkspaceTurnRecord(record, event, plan.content),
+      title: PROPOSED_PLAN_REPORT_TITLE,
+    };
+  }
+
+  /**
+   * Asks a live turn's work to finish on the same handle, as a sub-agent's recovery prompt does,
+   * within the same budget (MAX_TASK_RECOVERY_ATTEMPTS). Null while the work goes on; the record
+   * that fails the turn once the budget is spent, or when the prompt cannot be sent.
+   */
+  private async askTurnToFinish(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent,
+    prompt: TurnRecoveryPrompt
+  ): Promise<WorkspaceTurnTaskHandleRecord | null> {
+    const charge = await this.chargeWorkspaceTurnRecovery(record, event);
+    if (charge === "exhausted") {
+      return this.buildErroredWorkspaceTurnRecord(
+        record,
+        event,
+        recoveryLimitErrorMessage(prompt.completionKind, undefined)
+      );
+    }
+    if (charge === "stale") return null;
+    prompt.beforeSend?.();
+    const sent = await this.sendWorkspaceTurnRecoveryPrompt(record, event, prompt, charge);
+    return sent.success
+      ? null
+      : this.buildErroredWorkspaceTurnRecord(
+          record,
+          event,
+          formatSendMessageError(sent.error).message
+        );
+  }
+
+  /**
+   * Charges one recovery prompt to a live turn and defers the stream end that asked for it, under
+   * the turn's settlement lock: `exhausted` once the budget is spent, `stale` when the turn moved
+   * on (settled, or another turn), else the target's stop generation the charge saw, which the
+   * prompt's admission checks (a Stop that ends between the charge and the send wins). A
+   * redelivered stream end never gets here (skipsDeferredStreamEnd); a report hold's release of one
+   * it held does, and is decided again.
+   */
+  private async chargeWorkspaceTurnRecovery(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent
+  ): Promise<{ stopEpoch: number } | "exhausted" | "stale"> {
+    return await this.workspaceTurnSettlementLocks.withLock(record.handleId, async () => {
+      const current = await this.taskHandleStore.getWorkspaceTurn(
+        record.ownerWorkspaceId,
+        record.handleId
+      );
+      if (current?.turnId !== record.turnId || !isActiveWorkspaceTurnTaskStatus(current.status)) {
+        return "stale";
+      }
+      const attempts = current.recoveryAttempts ?? 0;
+      if (attempts >= MAX_TASK_RECOVERY_ATTEMPTS) return "exhausted";
+      // Charged before the send, so a crash mid-send still counts the attempt.
+      await this.taskHandleStore.upsertWorkspaceTurn({
+        ...current,
+        updatedAt: getIsoNow(),
+        recoveryAttempts: attempts + 1,
+        deferredMessageIds: [...new Set([...(current.deferredMessageIds ?? []), event.messageId])],
+      });
+      return { stopEpoch: this.taskHost.getWorkspaceStopEpoch(record.workspaceId) };
+    });
+  }
+
+  /**
+   * The strict-agent pin the turn was launched with (turnLaunchAgentPin), from the turn's anchor
+   * rows in the target's history: the prompt resolves its agent as strictly as the launch did, so a
+   * changed or vanished definition fails loudly instead of widening to another definition or the
+   * exec fallback.
+   */
+  private async readTurnLaunchAgentPin(
+    record: WorkspaceTurnTaskHandleRecord
+  ): Promise<Pick<SendMessageOptions, "strictAgentResolution">> {
+    const history = await this.historyService.getHistoryFromLatestBoundary(record.workspaceId);
+    const anchors = history.success
+      ? history.data.filter(
+          (message) =>
+            message.role === "user" &&
+            this.isWorkspaceTurnAnchorForRecord(record, {
+              role: message.role,
+              metadata: message.metadata as Record<string, unknown> | undefined,
+            })
+        )
+      : [];
+    return turnLaunchAgentPin(anchors.map((anchor) => anchor.metadata?.retrySendOptions));
+  }
+
+  /**
+   * The admission probe of a turn's prompt to finish, which WorkspaceService checks at every gate
+   * before the turn starts: a Stop since the charge (its stop generation moved), or the end of the
+   * turn's live registration, refuses the prompt.
+   */
+  private recoveryPromptAdmissionStale(
+    record: WorkspaceTurnTaskHandleRecord,
+    stopEpoch: number
+  ): () => boolean {
+    return () =>
+      this.taskHost.getWorkspaceStopEpoch(record.workspaceId) !== stopEpoch ||
+      this.activeWorkspaceTurnHandleByWorkspaceId.get(record.workspaceId)?.handleId !==
+        record.handleId;
+  }
+
+  /**
+   * The sub-agent's recovery prompt, sent into the turn: it carries the turn's correlation, so the
+   * stream it starts continues this handle, and the model, thinking level and agent the ended
+   * stream ran.
+   */
+  private async sendWorkspaceTurnRecoveryPrompt(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent,
+    prompt: TurnRecoveryPrompt,
+    charge: { stopEpoch: number }
+  ): Promise<Result<void, SendMessageError>> {
+    const launchPin = await this.readTurnLaunchAgentPin(record);
+    const result = await this.workspaceService.sendMessage(
+      record.workspaceId,
+      buildTaskCompletionRecoveryMessage(prompt.completionKind, false, { reason: "stream_end" }),
+      {
+        ...launchPin,
+        model: coerceNonEmptyString(event.metadata.model) ?? record.modelString ?? defaultModel,
+        agentId: prompt.agentId ?? TASK_RECOVERY_FALLBACK_AGENT_ID,
+        ...(event.metadata.thinkingLevel != null
+          ? { thinkingLevel: event.metadata.thinkingLevel }
+          : {}),
+        ...(prompt.completionKind === "propose_plan"
+          ? { toolPolicy: [{ regex_match: "^propose_plan$", action: "require" as const }] }
+          : {}),
+        muxMetadata: this.buildWorkspaceTurnMuxMetadata(record),
+        // The prompt continues the turn: it must not save the turn's agent on its target.
+        skipAiSettingsPersistence: true,
+        // A tool-end prompt would cut the next turn after one step and re-enter this path.
+        queueDispatchMode: "turn-end",
+      },
+      {
+        acceptanceOrigin: "automatic",
+        synthetic: true,
+        agentInitiated: true,
+        queueDedupeKey: taskRecoveryPromptDedupeKey(record.workspaceId, "completion"),
+        // Queued behind another turn, the prompt loses the correlation (MessageQueue), so its
+        // reply cannot settle this turn after that turn changed the workspace.
+        workspaceTurnContinuation: true,
+        admissionStale: this.recoveryPromptAdmissionStale(record, charge.stopEpoch),
+      }
+    );
+    if (!result.success) {
+      log.warn("Workspace turn recovery prompt was not sent", {
+        handleId: record.handleId,
+        workspaceId: record.workspaceId,
+        error: formatSendMessageError(result.error).message,
+      });
+    }
+    return result;
   }
 
   async finalizeWorkspaceTurnFromStreamAbort(event: StreamAbortEvent): Promise<boolean> {

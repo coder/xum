@@ -5,6 +5,7 @@ import { createMuxMessage } from "@/common/types/message";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import {
   streamEnd,
+  streamError,
   workspaceTurnManagerFor,
   workspaceTurnManagerInternals,
   workspaceTurnSnapshot,
@@ -195,11 +196,15 @@ describe("TaskService delegated-turn peer delivery (#4997)", () => {
   const settle = {
     completed: (s: Setup) =>
       streamEnd(s.taskService, workspaceTurnStreamEndEvent(s.parentId, "msg_done", "Done")),
+    // A stream that failed with an error no retry recovers fails the turn.
     error: (s: Setup) =>
-      streamEnd(
-        s.taskService,
-        workspaceTurnStreamEndEvent(s.parentId, "msg_cut", "Partial", { finishReason: "length" })
-      ),
+      streamError(s.taskService, {
+        type: "error",
+        workspaceId: "childworkspace",
+        messageId: "msg_failed",
+        error: "Authentication failed",
+        errorType: "authentication",
+      }),
     interrupted: async (s: Setup) => {
       const result = await workspaceTurnManagerFor(s.taskService).interruptWorkspaceTurn(
         s.parentId,

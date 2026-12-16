@@ -18572,6 +18572,10 @@ export class WorkspaceService
     return this.contextMutationGate.epoch(workspaceId);
   }
 
+  isContextMutating(workspaceId: string): boolean {
+    return this.contextMutationGate.isMutating(workspaceId);
+  }
+
   onWorkspaceTurnSettled(
     listener: (workspaceId: string, turnGeneration: symbol) => void
   ): () => void {
