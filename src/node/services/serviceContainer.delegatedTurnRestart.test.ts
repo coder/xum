@@ -46,7 +46,7 @@ afterEach(async () => {
 async function previousRun(disposable: boolean) {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "delegated-turn-restart-"));
   const projectPath = path.join(tempDir, "repo");
-  fs.mkdirSync(path.join(projectPath, "target"), { recursive: true });
+  await fs.promises.mkdir(path.join(projectPath, "target"), { recursive: true });
   const stores = createConfigStores(tempDir);
   const createdAt = new Date(Date.now() - 60_000).toISOString();
   await stores.config.editConfig((cfg) => {
