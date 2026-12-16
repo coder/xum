@@ -90,6 +90,7 @@ import {
   isSameWorkspaceTurnTaskCorrelation,
   parseWorkspaceTurnTaskCorrelation,
   type MuxMessage,
+  type StartupRetrySendOptions,
   type MuxMessageMetadata,
   type WorkspaceTurnTaskCorrelation,
 } from "@/common/types/message";
@@ -1063,6 +1064,25 @@ function claimParallelSlot(
 const WORKSPACE_TURN_RESTART_PROMPT =
   "Xum restarted while this turn was running. Continue where you left off. " +
   "When you have a final answer, return it in your final assistant message.";
+
+/** The model, agent and thinking level a turn's launch ran with: its last anchor row's. */
+function restartLaunchOf(
+  anchors: readonly MuxMessage[]
+): Partial<Pick<StartupRetrySendOptions, "model" | "agentId" | "thinkingLevel">> {
+  const launch = anchors.at(-1)?.metadata?.retrySendOptions;
+  return {
+    model: coerceNonEmptyString(launch?.model),
+    agentId: coerceNonEmptyString(launch?.agentId),
+    thinkingLevel: launch?.thinkingLevel,
+  };
+}
+
+/** An active record; null (a record that is gone) is none. */
+function isActiveWorkspaceTurnRecord(
+  record: WorkspaceTurnTaskHandleRecord | null
+): record is WorkspaceTurnTaskHandleRecord {
+  return record != null && isActiveWorkspaceTurnTaskStatus(record.status);
+}
 
 /** Marker persisted by settleStaleWorkspaceTurn when restart recovery interrupts a handle. */
 const WORKSPACE_TURN_STALE_RESTART_ERROR = "Workspace turn interrupted after restart";
@@ -6717,9 +6737,7 @@ export class WorkspaceTurnManager {
     staleRecord: WorkspaceTurnTaskHandleRecord
   ): Promise<"keep" | undefined> {
     const record = await this.afterRestartRedrive(staleRecord);
-    if (record == null || !isActiveWorkspaceTurnTaskStatus(record.status)) {
-      return;
-    }
+    if (!isActiveWorkspaceTurnRecord(record)) return;
     // Admission exclusion also covers sends whose user row is not durable yet.
     const admission = this.workspaceService.acquireIdleTurnExclusion(record.workspaceId);
     if (!admission.success) return await this.keepIfOwnedElsewhere(record.handleId);
@@ -6850,46 +6868,40 @@ export class WorkspaceTurnManager {
       return;
     }
     const anchors = await this.restartRedriveAnchors(record);
-    if (anchors.length === 0) return;
-    if ((await this.recoverTerminalWorkspaceTurnFromHistory(record)) != null) return;
-    if ((await this.acquireTurnOwnerLock(record.handleId)) !== "held") return;
+    if (anchors == null) return;
     const charge = await this.chargeRestartRedrive(record);
     if (charge === "stale") return;
-    if (charge === "exhausted") {
-      const error = recoveryLimitErrorMessage("final_response", undefined);
-      await this.settleWorkspaceTurn({
-        cause: { kind: "stale-restart" },
-        record,
-        next: { ...record, status: "error", updatedAt: getIsoNow(), error },
-        waiterSettlement: { status: "error", error: new Error(error) },
-      });
-      return;
-    }
+    if (charge === "exhausted") return this.settleSpentRestartRedrive(record);
     this.registerRestartedTurn(record);
     const sent = await this.sendRestartPrompt(record, anchors, charge);
-    if (
-      !sent.success &&
-      this.activeWorkspaceTurnHandleByWorkspaceId.get(record.workspaceId)?.handleId ===
-        record.handleId
-    ) {
-      this.activeWorkspaceTurnHandleByWorkspaceId.delete(record.workspaceId);
-    }
+    if (!sent.success) this.unregisterRestartedTurn(record);
   }
 
-  /** The turn's anchor rows when its target, owner and the owner's stop allow a re-drive. */
+  /**
+   * The turn's anchor rows, when its target, owner and the owner's stop allow a re-drive, history
+   * holds no ending of it yet, and this backend owns it; else null.
+   */
   private async restartRedriveAnchors(
     record: WorkspaceTurnTaskHandleRecord
-  ): Promise<MuxMessage[]> {
+  ): Promise<MuxMessage[] | null> {
+    if (!(await this.restartRedriveAllowed(record))) return null;
+    const anchors = await this.readTurnAnchors(record);
+    if (anchors.length === 0) return null;
+    if ((await this.recoverTerminalWorkspaceTurnFromHistory(record)) != null) return null;
+    return (await this.acquireTurnOwnerLock(record.handleId)) === "held" ? anchors : null;
+  }
+
+  /** The target is there and not archived, the owner is there, and no hard Stop holds it. */
+  private async restartRedriveAllowed(record: WorkspaceTurnTaskHandleRecord): Promise<boolean> {
     const cfg = this.config.loadConfigOrDefault();
     const target = findWorkspaceEntry(cfg, record.workspaceId)?.workspace;
-    if (
-      target == null ||
-      isWorkspaceArchived(target.archivedAt, target.unarchivedAt) ||
-      findWorkspaceEntry(cfg, record.ownerWorkspaceId) == null ||
-      (await this.taskHost.isWorkspaceHardStopped(record.ownerWorkspaceId))
-    ) {
-      return [];
-    }
+    if (target == null || isWorkspaceArchived(target.archivedAt, target.unarchivedAt)) return false;
+    if (findWorkspaceEntry(cfg, record.ownerWorkspaceId) == null) return false;
+    return !(await this.taskHost.isWorkspaceHardStopped(record.ownerWorkspaceId));
+  }
+
+  /** The turn's anchor rows in its target's history (isWorkspaceTurnAnchorForRecord). */
+  private async readTurnAnchors(record: WorkspaceTurnTaskHandleRecord): Promise<MuxMessage[]> {
     const history = await this.historyService.getHistoryFromLatestBoundary(record.workspaceId);
     if (!history.success) return [];
     return history.data.filter(
@@ -6900,6 +6912,17 @@ export class WorkspaceTurnManager {
           metadata: message.metadata as Record<string, unknown> | undefined,
         })
     );
+  }
+
+  /** A turn whose restarts spent its recovery budget ends with an error. */
+  private async settleSpentRestartRedrive(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    const error = recoveryLimitErrorMessage("final_response", undefined);
+    await this.settleWorkspaceTurn({
+      cause: { kind: "stale-restart" },
+      record,
+      next: { ...record, status: "error", updatedAt: getIsoNow(), error },
+      waiterSettlement: { status: "error", error: new Error(error) },
+    });
   }
 
   /** Charges the re-drive to the turn's recovery budget before the send (as askTurnToFinish does). */
@@ -6925,6 +6948,15 @@ export class WorkspaceTurnManager {
     });
   }
 
+  private unregisterRestartedTurn(record: WorkspaceTurnTaskHandleRecord): void {
+    if (
+      this.activeWorkspaceTurnHandleByWorkspaceId.get(record.workspaceId)?.handleId ===
+      record.handleId
+    ) {
+      this.activeWorkspaceTurnHandleByWorkspaceId.delete(record.workspaceId);
+    }
+  }
+
   private registerRestartedTurn(record: WorkspaceTurnTaskHandleRecord): void {
     this.activeWorkspaceTurnHandleByWorkspaceId.set(record.workspaceId, {
       handleId: record.handleId,
@@ -6945,15 +6977,15 @@ export class WorkspaceTurnManager {
     anchors: readonly MuxMessage[],
     charge: { stopEpoch: number }
   ): Promise<Result<void, SendMessageError>> {
-    const launch = anchors.at(-1)?.metadata?.retrySendOptions;
+    const launch = restartLaunchOf(anchors);
     const result = await this.workspaceService.sendMessage(
       record.workspaceId,
       WORKSPACE_TURN_RESTART_PROMPT,
       {
         ...turnLaunchAgentPin(anchors.map((anchor) => anchor.metadata?.retrySendOptions)),
-        model: coerceNonEmptyString(launch?.model) ?? record.modelString ?? defaultModel,
-        agentId: coerceNonEmptyString(launch?.agentId) ?? TASK_RECOVERY_FALLBACK_AGENT_ID,
-        ...(launch?.thinkingLevel != null ? { thinkingLevel: launch.thinkingLevel } : {}),
+        model: launch.model ?? record.modelString ?? defaultModel,
+        agentId: launch.agentId ?? TASK_RECOVERY_FALLBACK_AGENT_ID,
+        ...(launch.thinkingLevel != null ? { thinkingLevel: launch.thinkingLevel } : {}),
         muxMetadata: this.buildWorkspaceTurnMuxMetadata(record),
         // The prompt continues the turn: it must not save the turn's agent on its target.
         skipAiSettingsPersistence: true,
