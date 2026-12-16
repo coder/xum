@@ -1,7 +1,7 @@
 import { AsyncIteratorClass } from "@orpc/server";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import type { SpeechEvent, SpeechInput } from "@/common/orpc/schemas/api";
-import type { Result } from "@/common/types/result";
+import { Err, Ok, type Result } from "@/common/types/result";
 import { getErrorMessage } from "@/common/utils/errors";
 import { isProviderDisabledInConfig } from "@/common/utils/providers/isProviderDisabled";
 import { resolveProviderCredentials } from "@/node/utils/providerRequirements";
@@ -15,6 +15,15 @@ interface OpenAITranscriptionConfig {
   baseUrl?: string;
   baseURL?: string;
   enabled?: unknown;
+}
+
+function speechAudioBody(
+  response: Response,
+  signal: AbortSignal
+): ReadableStream<Uint8Array> | null {
+  if (!response.ok || signal.aborted) return null;
+  const contentType = response.headers.get("content-type") ?? "";
+  return /json|^text\//i.test(contentType) ? null : response.body;
 }
 
 async function* readSpeechAudio(
@@ -71,6 +80,25 @@ export class VoiceService {
     );
   }
 
+  private resolveSpeechProvider(
+    experiments: ExperimentsService
+  ): Result<{ url: URL; apiKey: string }> {
+    if (!experiments.isExperimentEnabled(EXPERIMENT_IDS.VOICE_ASSISTANT)) {
+      return Err("Enable Voice assistant in Settings → Experiments.");
+    }
+    const config = this.providersConfigStore.loadProvidersConfig()?.openai ?? {};
+    if (isProviderDisabledInConfig(config)) {
+      return Err("Enable OpenAI in Settings → Providers to use speech.");
+    }
+    const { apiKey, baseUrl } = resolveProviderCredentials("openai", config);
+    if (!apiKey) {
+      return Err("Configure an OpenAI API key in Settings → Providers to use speech.");
+    }
+    const url = new URL(baseUrl ?? OPENAI_BASE_URL);
+    url.pathname = `${url.pathname.replace(/\/+$/, "")}/audio/speech`;
+    return Ok({ url, apiKey });
+  }
+
   private async *streamSpeech(
     input: SpeechInput,
     experiments: ExperimentsService,
@@ -78,26 +106,12 @@ export class VoiceService {
   ): AsyncGenerator<SpeechEvent, void> {
     if (signal.aborted) return;
     try {
-      if (!experiments.isExperimentEnabled(EXPERIMENT_IDS.VOICE_ASSISTANT)) {
-        yield { type: "error", message: "Enable Voice assistant in Settings → Experiments." };
+      const provider = this.resolveSpeechProvider(experiments);
+      if (!provider.success) {
+        yield { type: "error", message: provider.error };
         return;
       }
-      const config = this.providersConfigStore.loadProvidersConfig()?.openai ?? {};
-      if (isProviderDisabledInConfig(config)) {
-        yield { type: "error", message: "Enable OpenAI in Settings → Providers to use speech." };
-        return;
-      }
-      const { apiKey, baseUrl } = resolveProviderCredentials("openai", config);
-      if (!apiKey) {
-        yield {
-          type: "error",
-          message: "Configure an OpenAI API key in Settings → Providers to use speech.",
-        };
-        return;
-      }
-
-      const url = new URL(baseUrl ?? OPENAI_BASE_URL);
-      url.pathname = `${url.pathname.replace(/\/+$/, "")}/audio/speech`;
+      const { url, apiKey } = provider.data;
       const response = await fetch(url, {
         method: "POST",
         headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
@@ -110,12 +124,8 @@ export class VoiceService {
         signal,
         redirect: "error",
       });
-      if (
-        !response.ok ||
-        !response.body ||
-        signal.aborted ||
-        /json|^text\//i.test(response.headers.get("content-type") ?? "")
-      ) {
+      const audio = speechAudioBody(response, signal);
+      if (!audio) {
         await response.body?.cancel();
         if (!signal.aborted) {
           yield {
@@ -126,7 +136,7 @@ export class VoiceService {
         return;
       }
 
-      yield* readSpeechAudio(response.body, signal);
+      yield* readSpeechAudio(audio, signal);
     } catch {
       if (!signal.aborted) {
         yield {
