@@ -116,6 +116,7 @@ import {
   convertMessagesForProvider,
   reportProviderMessages,
   requestAgentTransition,
+  requireProviderRows,
   type PrepareMessagesOptions,
 } from "./messagePipeline";
 import { planSystemSections, sendSystemSections } from "./turnSystemSections";
@@ -758,7 +759,10 @@ export async function buildRequestMessages(
   const pipeline: PrepareMessagesOptions = {
     ...options,
     ...wire,
-    messagesWithSentinel: [...historyWithSentinel, ...sectionRows],
+    messagesWithSentinel: requireProviderRows(
+      [...historyWithSentinel, ...sectionRows],
+      "buildRequestMessages"
+    ),
     replayReceiptMessages,
     agentTransitionRowId: userRow ?? newestRowId,
     agentTransitionBefore: userRow !== undefined,

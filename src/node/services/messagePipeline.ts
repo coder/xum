@@ -57,10 +57,31 @@ import {
 } from "@/node/utils/messages/anthropicServerToolReplay";
 import { log } from "./log";
 
+/** The rows of one provider request: never none, since a request sends at least one message. */
+export type ProviderRows = [MuxMessage, ...MuxMessage[]];
+
+/** A request builder found no row to send, so no provider request is made. */
+export class NoProviderRowsError extends Error {
+  constructor(builder: string) {
+    super(`${builder}: no message to send`);
+    this.name = "NoProviderRowsError";
+  }
+}
+
+/**
+ * The rows a request builder sends, refused before any provider request when there are none.
+ * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-16 (Q11): no law; the pipeline's
+ * input is typed non-empty at its callers.
+ */
+export function requireProviderRows(rows: MuxMessage[], builder: string): ProviderRows {
+  if (rows.length === 0) throw new NoProviderRowsError(builder);
+  return rows as ProviderRows;
+}
+
 /** Options for the full message preparation pipeline. */
 export interface PrepareMessagesOptions {
-  /** Pre-filtered messages (with interrupted-sentinel already added). */
-  messagesWithSentinel: MuxMessage[];
+  /** Pre-filtered messages (with interrupted-sentinel already added); requireProviderRows. */
+  messagesWithSentinel: ProviderRows;
   /** Active agent ID for transition injection. */
   effectiveAgentId: string;
   /** Tool names for mode-transition sentinel detection. */
@@ -195,8 +216,9 @@ export function requestAgentTransition(
     opts.planContentForTransition,
     opts.planContentForTransition ? opts.planFilePath : undefined
   );
-  const rowId = opts.agentTransitionRowId ?? opts.messagesWithSentinel.at(-1)?.id;
-  if (text === undefined || rowId === undefined) return undefined;
+  if (text === undefined) return undefined;
+  const rows = opts.messagesWithSentinel;
+  const rowId = opts.agentTransitionRowId ?? rows[rows.length - 1].id;
   const record = { agentId: opts.effectiveAgentId, text };
   return {
     rowId,

@@ -106,7 +106,7 @@ import {
   AgentPeerMessageBroker,
   type AgentMessageRouteRelation,
 } from "@/node/services/agentPeerMessageBroker";
-import { prepareMessagesForProvider } from "@/node/services/messagePipeline";
+import { prepareMessagesForProvider, requireProviderRows } from "@/node/services/messagePipeline";
 import { createFamilyMessageId } from "@/node/services/utils/messageIds";
 import {
   neutralizeAgentEnvelopeLookalikesForProvider,
@@ -1431,7 +1431,7 @@ function historyDriver(needs: Needs) {
     if (!needs.request && !needs.sameTurn) return;
     const request = await attemptAsync(() =>
       prepareMessagesForProvider({
-        messagesWithSentinel: persisted.rows,
+        messagesWithSentinel: requireProviderRows(persisted.rows, "test"),
         effectiveAgentId: "exec",
         toolNamesForSentinel: [],
         providerForMessages: plan.provider,
