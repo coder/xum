@@ -846,17 +846,22 @@ describe("WorkspaceStore", () => {
     store.dispose();
   });
 
-  it("speaks only new live assistant prose, including progress before a tool", async () => {
-    const workspaceId = "speech";
-    const messageId = "reply";
-    const send = openChat(workspaceId);
-    createAndAddWorkspace(store, workspaceId);
+  function captureSpeech(workspaceId: string) {
     const spoken: string[] = [];
     const unsubscribe = store.subscribeToSpeech(workspaceId, {
       text: (text) => spoken.push(text),
       flush: () => spoken.push("flush"),
       interrupt: () => spoken.push("stop"),
     });
+    return { spoken, unsubscribe };
+  }
+
+  it("speaks only new live assistant prose, including progress before a tool", async () => {
+    const workspaceId = "speech";
+    const messageId = "reply";
+    const send = openChat(workspaceId);
+    createAndAddWorkspace(store, workspaceId);
+    const { spoken, unsubscribe } = captureSpeech(workspaceId);
     const part = { workspaceId, messageId, tokens: 1, timestamp: 1000 };
     const delta = (text: string): ChatEvent<"stream-delta"> => ({
       ...part,
@@ -892,14 +897,23 @@ describe("WorkspaceStore", () => {
     expect(spoken).toEqual(["progress", "flush", "refusal", "stop", "answer", "flush"]);
     spoken.length = 0;
     await send(
-      createUserMessageEvent("user", "follow-up", 3, 2000),
-      streamStartEvent(workspaceId, "next", { historySequence: 4 })
+      streamStartEvent(workspaceId, "compact", {
+        agentId: "compact",
+        mode: "compact",
+        historySequence: 3,
+      }),
+      { ...delta("internal summary"), messageId: "compact" },
+      streamEndEvent(workspaceId, "compact", {
+        metadata: { model: TEST_MODEL, historySequence: 3 },
+      }),
+      createUserMessageEvent("user", "follow-up", 4, 2000),
+      streamStartEvent(workspaceId, "next", { historySequence: 5 })
     );
     store.setInterrupting(workspaceId);
     await send({ ...delta("too late"), messageId: "next" });
     expect(spoken).toEqual(["stop", "stop"]);
     unsubscribe();
-    await send(createUserMessageEvent("muted", "quiet", 5, 3000));
+    await send(createUserMessageEvent("muted", "quiet", 6, 3000));
     expect(spoken).toEqual(["stop", "stop"]);
   });
 
@@ -6360,6 +6374,42 @@ describe("WorkspaceStore", () => {
       );
       expect(await waitUntil(() => state().isTranscriptCaughtUp)).toBe(true);
     }
+
+    it("stops stale audio on reconnect but speaks fresh deltas of the resumed reply", async () => {
+      const first = await attempt(1);
+      await fullReplay(first, [1]);
+      const { spoken, unsubscribe } = captureSpeech(workspaceId);
+      const messageId = "live";
+      const delta = (text: string, timestamp: number): ChatEvent<"stream-delta"> => ({
+        type: "stream-delta",
+        workspaceId,
+        messageId,
+        delta: text,
+        tokens: 1,
+        timestamp,
+      });
+      first.push(streamStartEvent(workspaceId, messageId, { historySequence: 2, startTime: 100 }));
+      first.push(delta("before", 101));
+      expect(await waitUntil(() => spoken.length === 1)).toBe(true);
+      const retry = await attempt(2);
+      retry.push(createHistoryMessageEvent("h1", 1));
+      retry.push(
+        streamStartEvent(workspaceId, messageId, {
+          historySequence: 2,
+          startTime: 100,
+          replay: true,
+        })
+      );
+      retry.push({ ...delta("missed", 102), replay: true });
+      retry.push(sinceCaughtUpEvent(1, "h1", { messageId, lastTimestamp: 102 }));
+      retry.push(delta("after", 103));
+      retry.push(streamEndEvent(workspaceId, messageId));
+      expect(await waitUntil(() => state().isTranscriptCaughtUp && !state().canInterrupt)).toBe(
+        true
+      );
+      expect(spoken).toEqual(["before", "stop", "after", "flush"]);
+      unsubscribe();
+    });
 
     it("shows the seed's todos and pins, keeps them on since, and drops them on a full replay without one", async () => {
       await fullReplay(await attempt(1), [100, 101], { windowSeed: seed });

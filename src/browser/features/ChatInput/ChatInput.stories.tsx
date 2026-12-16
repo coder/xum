@@ -52,7 +52,8 @@ export const VoiceInputNoApiKey: AppStory = {
   },
 };
 
-let sendReply: ((text: string) => void) | undefined;
+let sendReply: ((text: string, done?: boolean) => void) | undefined;
+let queuedAfterTurn = false;
 const speechRequests: string[] = [];
 
 export const VoiceAssistant: AppStory = {
@@ -62,6 +63,7 @@ export const VoiceAssistant: AppStory = {
     <AppWithMocks
       setup={() => {
         speechRequests.length = 0;
+        queuedAfterTurn = false;
         const client = setupSimpleChatStory({
           workspaceId: "ws-spoken-replies",
           messages: [
@@ -70,34 +72,42 @@ export const VoiceAssistant: AppStory = {
           experiments: { [EXPERIMENT_IDS.VOICE_ASSISTANT]: true },
           providersConfig: { openai: { apiKeySet: true, isEnabled: true, isConfigured: true } },
           onChat: (workspaceId, emit) => {
-            let historySequence = 1;
-            sendReply = (text) => {
-              historySequence++;
-              const stream = { workspaceId, messageId: `reply-${historySequence}` };
-              const model = "mock-model";
-              emit({
-                type: "stream-start",
-                ...stream,
-                model,
-                historySequence,
-                startTime: STABLE_TIMESTAMP,
-              });
+            const stream = { workspaceId, messageId: "reply" };
+            const model = "mock-model";
+            let reply = "";
+            sendReply = (delta, done) => {
+              if (!reply) {
+                emit({
+                  type: "stream-start",
+                  ...stream,
+                  model,
+                  historySequence: 2,
+                  startTime: STABLE_TIMESTAMP,
+                });
+              }
+              reply += delta;
               emit({
                 type: "stream-delta",
                 ...stream,
-                delta: text,
+                delta,
                 tokens: 3,
-                timestamp: STABLE_TIMESTAMP,
+                timestamp: STABLE_TIMESTAMP + reply.length,
               });
-              emit({
-                type: "stream-end",
-                ...stream,
-                metadata: { model },
-                parts: [{ type: "text", text }],
-              });
+              if (done) {
+                emit({
+                  type: "stream-end",
+                  ...stream,
+                  metadata: { model },
+                  parts: [{ type: "text", text: reply }],
+                });
+              }
             };
           },
         });
+        client.workspace.sendMessage = ({ options }) => {
+          queuedAfterTurn = options.queueDispatchMode === "turn-end";
+          return Promise.resolve({ success: true, data: {} });
+        };
         client.voice = {
           ...client.voice,
           speak: ({ text }) => {
@@ -122,11 +132,16 @@ export const VoiceAssistant: AppStory = {
     await expect(mute).toHaveAttribute("aria-pressed", "true");
     sendReply("Tests passed.");
     await waitFor(() => expect(speechRequests).toEqual(["Tests passed."]));
+    await userEvent.type(canvas.getByRole("textbox", { name: "Message" }), "What about lint?");
+    await userEvent.keyboard("{Control>}{Enter}{/Control}");
+    await waitFor(() => expect(queuedAfterTurn).toBe(true));
+    sendReply(" Lint passed.");
+    await waitFor(() => expect(speechRequests).toEqual(["Tests passed.", "Lint passed."]));
     await userEvent.click(mute);
     await expect(listen).toHaveAttribute("aria-pressed", "false");
-    sendReply("Build finished.");
-    await canvas.findByText("Build finished.");
-    await expect(speechRequests).toEqual(["Tests passed."]);
+    sendReply(" Build finished.", true);
+    await canvas.findByText(/Build finished\./);
+    await expect(speechRequests).toEqual(["Tests passed.", "Lint passed."]);
   },
 };
 

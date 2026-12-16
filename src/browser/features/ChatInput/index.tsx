@@ -2271,7 +2271,6 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
       return;
     }
 
-    store.interruptSpeech(workspaceId);
     closeSendModeMenu();
     // #6405: past the send gate only, so a refused Enter never moves the mark of a send in flight.
     getDraftStore().markSendStart(draftScope, input);
@@ -3591,6 +3590,7 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
                       onFiles={handleAttachFiles}
                       disabled={disabled || sendLocksTyping || !!editingMessageForUi}
                     />
+                    {/* Remount to end listening when switching chats, recording or losing the provider or connection. */}
                     {speech.workspaceId && (
                       <SpeechButton
                         key={`${speech.workspaceId}:${voiceInput.state === "idle"}:${voiceAvailable}:${liveApi != null}`}

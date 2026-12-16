@@ -3847,7 +3847,7 @@ export class WorkspaceStore {
     };
   }
 
-  interruptSpeech(workspaceId: string | null): void {
+  private interruptSpeech(workspaceId: string): void {
     if (this.speech?.workspaceId !== workspaceId) return;
     this.speech.interruptedId = this.aggregators
       .get(this.speech.workspaceId)
@@ -5146,7 +5146,7 @@ export class WorkspaceStore {
       this.currentOnChatAttempts.delete(workspaceId);
     }
     if (!this.isWorkspaceRegistered(workspaceId)) return;
-    this.interruptSpeech(workspaceId);
+    if (this.speech?.workspaceId === workspaceId) this.speech.sink.interrupt();
     this.clearReplayBuffers(workspaceId);
     // An attempt that ended without caught-up (transport error, stall watchdog) opens
     // the replay gate anyway, so deferred git/PR probes cannot wait forever on retries.
