@@ -708,7 +708,7 @@ describe("attach_file and the workspace's scratch dir", () => {
       ]);
       notices.push(JSON.stringify(result.value[0]));
     }
-    // A call's result is the same in both modes (bashOnlyParity), so the notice names no tool.
+    // A call's result is the same in both modes (the bash-only parity rule), so the notice names no tool.
     expect(notices[1]).toBe(notices[0]);
     expect(notices[0]).not.toContain("file_read");
   });
