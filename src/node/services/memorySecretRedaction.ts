@@ -1164,7 +1164,6 @@ const KEY_VALUE_AT = new RegExp(SECRET_KEY_VALUE_PATTERN.source, "iy");
  */
 function keysFrom(text: string, from: number): KeyAt {
   let last: Span | undefined;
-  let valueEnd = 0;
   let pos = from;
   return (at) => {
     for (;;) {
@@ -1176,16 +1175,9 @@ function keysFrom(text: string, from: number): KeyAt {
         pos += name.index + 1;
         continue;
       }
-      // A key inside the segments glued to the last key's value is part of that value (see
-      // `keyValueSpans`): the names are searched from the value's end, which lies past the key.
-      if (match.index < valueEnd) {
-        pos = valueEnd;
-        continue;
-      }
       const valueAt = match.index + match[1].length;
-      valueEnd = keyValueEnd(text, match);
-      last = { at: valueAt, removed: valueEnd - valueAt };
-      pos = match.index + match[0].length;
+      pos = keyValueEnd(text, match);
+      last = { at: valueAt, removed: pos - valueAt };
     }
     // A key read before the last ends before the last one's name, so before `at`.
     return last !== undefined && last.at <= at ? last : undefined;
@@ -2087,19 +2079,12 @@ function markerTails(redacted: string): string[] {
   const tails: string[] = [];
   if (!MARKER_ANYWHERE.test(redacted)) return tails;
   for (const [start, valueEnd] of TAIL_STARTS) {
-    // The next start is searched for from the tail's end, past the last start, whatever
-    // `scanTail` returns, so the loop ends.
-    let tailEnd = 0;
     start.lastIndex = 0;
     for (let match = start.exec(redacted); match !== null; match = start.exec(redacted)) {
-      if (match.index < tailEnd) {
-        start.lastIndex = tailEnd;
-        continue;
-      }
       const from = match.index + match[0].length;
       const tail = scanTail(redacted, from, valueEnd);
       if (tail.counts) tails.push(redacted.slice(from, tail.end));
-      tailEnd = tail.end;
+      start.lastIndex = tail.end;
     }
   }
   return tails;
