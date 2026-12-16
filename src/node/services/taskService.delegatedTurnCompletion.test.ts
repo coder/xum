@@ -64,6 +64,28 @@ interface DelegatedWork {
   readStatus: () => Promise<string | undefined>;
   /** The status the handle has while the work is still asked to finish. */
   openStatus: string;
+  /** Called as a stream of the work ends, before Xum handles that end. */
+  onStreamEnd?: () => void;
+}
+
+/**
+ * The live work a turn's target has, as WorkspaceService reports it: an accepted send leaves the
+ * target a pending turn until that turn's stream ends. A turn handle that is waiting for a prompt
+ * it sent reads live only while that pending turn exists (see isLiveWorkspaceTurn).
+ */
+function pendingTurnsOf(targetWorkspaceId: string) {
+  let pending = false;
+  return {
+    sent: (workspaceId: string) => {
+      if (workspaceId === targetWorkspaceId) pending = true;
+    },
+    hasPendingQueuedOrPreparingTurn: mock((workspaceId: string) =>
+      workspaceId === targetWorkspaceId ? pending : false
+    ),
+    streamEnded: () => {
+      pending = false;
+    },
+  };
 }
 
 /** One stream end of the work: its metadata defaults to the work's own (see endStream). */
@@ -76,6 +98,7 @@ interface Ending {
 }
 
 async function endStream(work: DelegatedWork, ending: Ending): Promise<void> {
+  work.onStreamEnd?.();
   await streamEnd(work.taskService, {
     type: "stream-end",
     workspaceId: work.workspaceId,
@@ -162,8 +185,17 @@ describe("delegated turn completion parity", () => {
 
   /** A running exec turn in a new workspace of a root workspace, with its Xum root under `root`. */
   async function startTurn(root = rootDir): Promise<DelegatedWork> {
+    // startWorkspaceTurnForTest's target.
+    const pendingTurns = pendingTurnsOf("childworkspace");
+    const sendMessage = mock((...args: unknown[]): Promise<Result<void>> => {
+      pendingTurns.sent(args[0] as string);
+      return Promise.resolve(Ok(undefined));
+    });
     const { config, parentId, taskService, workspaceMocks, created } =
-      await startWorkspaceTurnForTest(root);
+      await startWorkspaceTurnForTest(root, {
+        sendMessage,
+        hasPendingQueuedOrPreparingTurn: pendingTurns.hasPendingQueuedOrPreparingTurn,
+      });
     // Only the turn's own prompt so far; what follows is the stream end's doing.
     workspaceMocks.sendMessage.mockClear();
     return {
@@ -180,6 +212,7 @@ describe("delegated turn completion parity", () => {
       readStatus: async () =>
         (await workspaceTurnSnapshot(taskService, parentId, created.taskId))?.status,
       openStatus: "running",
+      onStreamEnd: pendingTurns.streamEnded,
     };
   }
 
@@ -447,7 +480,9 @@ describe("delegated turn completion parity", () => {
         workspaceId === target.id ? { ...target, namedWorkspacePath: projectPath } : null
       )
     );
+    const pendingTurns = pendingTurnsOf(target.id);
     const sendMessage = mock(async (...args: unknown[]): Promise<Result<void>> => {
+      pendingTurns.sent(args[0] as string);
       const [workspaceId, , options, internal] = args as [
         string,
         string,
@@ -467,7 +502,12 @@ describe("delegated turn completion parity", () => {
       await internal?.onAccepted?.();
       return Ok(undefined);
     });
-    const { workspaceService } = createWorkspaceServiceMocks({ create, getInfo, sendMessage });
+    const { workspaceService } = createWorkspaceServiceMocks({
+      create,
+      getInfo,
+      sendMessage,
+      hasPendingQueuedOrPreparingTurn: pendingTurns.hasPendingQueuedOrPreparingTurn,
+    });
     const { taskService } = createTaskServiceHarness(config, { workspaceService });
     const created = await workspaceTurnManagerFor(taskService).createWorkspaceTurn({
       ownerWorkspaceId: parentId,
@@ -499,6 +539,7 @@ describe("delegated turn completion parity", () => {
       readStatus: async () =>
         (await workspaceTurnSnapshot(taskService, parentId, created.data.taskId))?.status,
       openStatus: "running",
+      onStreamEnd: pendingTurns.streamEnded,
       planPath: path.join(os.homedir(), ".xum", "plans", target.projectName, `${target.name}.md`),
     };
   }
