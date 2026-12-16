@@ -95,8 +95,8 @@ function commonXumToolCommandsLine(tools: readonly CommonXumTool[]): string {
 
 // The external-wait sentence: agents already wait for such events with a background watcher, but
 // poll every 15-20 s and run one watcher per event. Naming one watcher that checks every few seconds
-// cut the time from the event to the agent's answer by 4.5 s of 13.7 s (n=24 paired, CI 2.1-6.8 s;
-// polling-prompt autoresearch, 2026-12-16).
+// cut the time from the event to the agent's answer by 5.1 s of 14.5 s (n=36 pairs over three runs,
+// CI 3.1-7.2 s; polling-prompt autoresearch, 2026-12-16).
 // Bash-only prompts say what exists and where, and leave the how to the agent: each `xum tool`
 // command describes itself, so the head names no tool the agent cannot call. Its <memory>
 // section follows it, as the prelude's does in flat mode.
