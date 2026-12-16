@@ -19,7 +19,9 @@ import type { Config } from "@/node/config";
 import { createStartedTurnHandle } from "@/node/services/agentSession.testHarness";
 import { HistoryService } from "@/node/services/historyService";
 import { TaskHandleStore } from "@/node/services/taskHandleStore";
+import type { TaskService } from "@/node/services/taskService";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
+import type { StopStreamOptions } from "@/node/services/turnEngine/types";
 import type { WorkspaceTurnCreateArgs } from "@/node/services/workspaceTurnManager";
 import {
   createAIServiceMocks,
@@ -29,6 +31,7 @@ import {
   findWorkspaceInConfig,
   projectWorkspace,
   saveWorkspaces,
+  streamAbort,
   streamEnd,
   testTaskSettings,
   workspaceTurnManagerFor,
@@ -154,10 +157,24 @@ async function createFixture(rootDir: string) {
   const projectPath = await createTestProject(rootDir, "repo", { initGit: false });
   await saveCreator(config, projectPath);
   const live = new Set<string>();
+  // A stopped stream reports its abort afterwards, as StreamManager does: a stop that names no
+  // reason is a "system" abort, which keeps a workspace turn resumable.
+  const aborts: Array<Promise<void>> = [];
+  const services: { taskService?: TaskService } = {};
+  const reportAbort = async (workspaceId: string, options: StopStreamOptions | undefined) => {
+    await Promise.resolve();
+    assert(services.taskService != null, "the stack must exist before a stream stops");
+    await streamAbort(services.taskService, {
+      type: "stream-abort",
+      workspaceId,
+      messageId: `${workspaceId}-stream`,
+      abortReason: options?.abortReason ?? "system",
+    });
+  };
   const ai = createAIServiceMocks(config, {
     isStreaming: mock((workspaceId: string) => live.has(workspaceId)),
-    stopStream: mock((workspaceId: string): Promise<Result<void>> => {
-      live.delete(workspaceId);
+    stopStream: mock((workspaceId: string, options?: StopStreamOptions): Promise<Result<void>> => {
+      if (live.delete(workspaceId)) aborts.push(reportAbort(workspaceId, options));
       return Promise.resolve(Ok(undefined));
     }),
   });
@@ -171,6 +188,7 @@ async function createFixture(rootDir: string) {
     workspaceService: host.workspaceService,
     historyService,
   });
+  services.taskService = taskService;
   // The creator's next turn streams until the test ends.
   const creatorTurn = new AbortController();
   const creatorHost = createRealHostWorkspaceService({
@@ -194,6 +212,10 @@ async function createFixture(rootDir: string) {
     taskService,
     creatorHost,
     toolCall,
+    /** Waits until every stopped stream reported its abort. */
+    abortsReported: async () => {
+      while (aborts.length > 0) await Promise.all(aborts.splice(0));
+    },
     dispose: async () => {
       toolCall.abort();
       creatorTurn.abort();
@@ -429,6 +451,7 @@ async function runStop(
   if (settles === "before") await settleAll(children);
   await flushTerminalAttentionDrains(fx.taskService);
   await stopCreator(fx, stop, settles === "during" ? () => settleAll(children) : undefined);
+  await fx.abortsReported();
   const outcomes = await readChildren(children, fx);
   const next = await fx.creatorHost.service.sendMessage(CREATOR, "Next", {
     model: MODEL,
@@ -437,6 +460,7 @@ async function runStop(
   expect(next.success).toBe(true);
   const wakesBefore = wakesOf(fx).length;
   if (settles === "after") await settleAll(children);
+  await fx.abortsReported();
   fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
   await flushTerminalAttentionDrains(fx.taskService);
   return { children: outcomes, wakesAfterNextSend: wakesOf(fx).slice(wakesBefore) };
