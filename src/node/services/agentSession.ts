@@ -7456,6 +7456,7 @@ export class AgentSession {
     if (signal?.aborted) cancelAdmission();
     else signal?.addEventListener("abort", cancelAdmission, { once: true });
     const optionsMuxMetadata = options?.muxMetadata as MuxMessageMetadata | undefined;
+    const lastUserMessage = findLastRetryUserMessage(messages);
     let prepared: Result<PreparedStreamMessage, SendMessageError>;
     try {
       prepared = await this.aiService.prepareStreamMessage({
@@ -7489,9 +7490,12 @@ export class AgentSession {
           extractAcpDelegatedTools(optionsMuxMetadata),
         muxMetadata: resolveStreamMuxMetadata(
           optionsMuxMetadata,
-          findLastRetryUserMessage(messages)?.metadata?.muxMetadata,
+          lastUserMessage?.metadata?.muxMetadata,
           messages
         ),
+        // The prepared request builds its tools now, so it needs the origin streamWithHistory
+        // resolves for the same turn: a process wake's window runs as the wake did.
+        turnOrigin: resolveTurnOrigin(optionsMuxMetadata, lastUserMessage, agentInitiated),
         recordFileState: this.fileChangeTracker.record.bind(this.fileChangeTracker),
         recordProposedPlan: this.recordProposedPlan,
         postCompactionAttachments: null,

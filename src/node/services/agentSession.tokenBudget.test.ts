@@ -2466,9 +2466,13 @@ describe("AgentSession token-budget lifecycle", () => {
         )
       ).success
     ).toBe(true);
+    // The fresh window's request is prepared before it streams, and its tools are built then.
+    const prepare = spyOn(h.aiService, "prepareStreamMessage");
     expect((await h.requests[0].onStepSettled?.(step(127_000)))?.decision).toBe("rollover");
     await h.finishAndDispatch();
-    expect(h.requests[1].turnOrigin).toEqual({ kind: "process-wake", delegatedWork: true });
+    const wakeOrigin = { kind: "process-wake", delegatedWork: true } as const;
+    expect(prepare.mock.calls.map(([request]) => request.turnOrigin)).toEqual([wakeOrigin]);
+    expect(h.requests[1].turnOrigin).toEqual(wakeOrigin);
     expect((await allRows(h)).at(-1)?.metadata?.muxMetadata?.type).not.toBe("bash-monitor-wake");
   });
 
