@@ -4943,6 +4943,10 @@ const MODE_PATHS = [
       noChat: false,
       chat: [],
       tornEnd: false,
+      // No floor: one near Number.MAX_SAFE_INTEGER lets only the first append through, so no
+      // rotation makes the archive whose mode the calibration reads.
+      floor: floorNamed("absent"),
+      base: 0,
     }),
   },
   AUDITED_PATHS[0],
