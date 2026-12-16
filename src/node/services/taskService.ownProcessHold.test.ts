@@ -27,6 +27,8 @@ import {
 } from "@/node/services/backgroundProcessManager";
 import type { RetiredExitWake } from "@/node/services/bashMonitorWakeReconciler";
 import type { HistoryService } from "@/node/services/historyService";
+import type { StreamEndLedger } from "@/node/services/streamEndLedger";
+import { taskRecoveryPromptDedupeKey } from "@/constants/agentMessaging";
 import type { TaskService } from "@/node/services/taskService";
 import type { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import type { JobActivity } from "@/node/utils/processGroupActivity";
@@ -990,8 +992,8 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         expect(reports[1]).toStartWith(HELD_REPLY);
       });
 
-      // Only a reply waits: a turn cut off before it completed fails the delegated turn at once,
-      // as it would with no job running.
+      // Only a reply waits: a turn cut off before it completed has none to hold, so its work is
+      // asked to finish on the same handle at once, as it would be with no job running.
       test("a turn cut off at the output limit is no reply to hold", async () => {
         const ctx = await setUp();
         await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
@@ -1010,10 +1012,65 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
           parts: [{ type: "text", text: "The API check is runn" }],
         });
         await ctx.settle();
-        expect(await turn.status()).toBe("error");
+        const prompt = ctx.sendMessage.mock.calls.find(
+          ([workspaceId, content]) =>
+            workspaceId === CHILD &&
+            content.includes("Your stream ended without a final assistant response")
+        );
+        // The prompt continues the same delegated turn, and its turn is the child's live work.
+        expect(prompt?.[2]).toMatchObject({ muxMetadata: turn.muxMetadata });
+        ctx.runtime.busy = true;
+        expect(await turn.status()).toBe("running");
         expect(ctx.taskService.heldWorkspaceTurnCorrelation(CHILD)).toBeUndefined();
         await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
         expect(ctx.nudges()).toHaveLength(0);
+      });
+
+      // An agent task's stream end owes its attempt a decision, and WorkspaceService refuses a
+      // send under that attempt while the decision is still pending. So the prompt that asks a
+      // reactivated child's turn to finish goes out only once the stream is decided a nonreport.
+      test("a turn's prompt to finish goes out once its stream is decided a nonreport", async () => {
+        // Whether the attempt fence refuses the prompt, read as it reads it (AttemptLedger): the
+        // attempt's decision exists and is not a nonreport.
+        const refusedAtPrompt: boolean[] = [];
+        const box: { ctx?: Awaited<ReturnType<typeof setUp>> } = {};
+        const ctx = await setUp({
+          attemptId: "att_00000000000000c1",
+          onChildSend: (internal) => {
+            const atPrompt = box.ctx;
+            if (
+              atPrompt != null &&
+              internal?.queueDedupeKey === taskRecoveryPromptDedupeKey(CHILD, "completion")
+            ) {
+              const attemptId = findWorkspaceInConfig(atPrompt.config, CHILD)?.taskAttemptId;
+              assert(attemptId, "the reactivated child must run under an attempt");
+              const ledger = (
+                atPrompt.taskService as unknown as { streamEndLedger: StreamEndLedger }
+              ).streamEndLedger;
+              const decision = ledger.findStreamEndDecision(CHILD, attemptId);
+              refusedAtPrompt.push(decision != null && decision.outcome !== "nonreport");
+            }
+            return Promise.resolve();
+          },
+        });
+        box.ctx = ctx;
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+
+        await streamEnd(ctx.taskService, {
+          type: "stream-end",
+          workspaceId: CHILD,
+          messageId: "child-cut-off",
+          metadata: {
+            model: "anthropic:claude-sonnet-4-6",
+            finishReason: "length",
+            muxMetadata: turn.muxMetadata,
+          },
+          parts: [{ type: "text", text: "The API check is runn" }],
+        });
+        await ctx.settle();
+
+        expect(refusedAtPrompt).toEqual([false]);
       });
 
       // As in a first report, the jobs that exited during the turn are named in its reply.

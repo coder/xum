@@ -292,13 +292,13 @@ describe("WorkspaceTurnManager", () => {
     const old = intermediateStopEvent(parentId);
     old.metadata.stopCause = { kind: "queued-input", entryId: "old-replacement" };
     old.metadata.historySequence = 10;
+    // A newer terminal failure: a stream that stopped at the step limit with no continuation.
     const newer: StreamEndEvent = {
       ...old,
       messageId: "newer-failure",
       metadata: {
         ...old.metadata,
-        stopCause: undefined,
-        finishReason: "length",
+        stopCause: { kind: "step-limit" },
         historySequence: 20,
       },
     };

@@ -123,12 +123,12 @@ describe("WorkspaceTurnManager turn results", () => {
       }
       const patchStart = spyOn(taskHost, "maybeStartPatchGenerationForReportedTask");
 
-      await finalizeWorkspaceTurnStreamEndForTest(
-        taskService,
-        workspaceTurnStreamEndEvent(parentId, "msg_done", "Done", {
-          ...(scenario === "failed" ? { finishReason: "length" as const } : {}),
-        })
-      );
+      const end = workspaceTurnStreamEndEvent(parentId, "msg_done", "Done", {
+        ...(scenario === "failed" ? { finishReason: "tool-calls" as const } : {}),
+      });
+      // A failed turn: its stream stopped at the step limit with no continuation.
+      if (scenario === "failed") end.metadata.stopCause = { kind: "step-limit" };
+      await finalizeWorkspaceTurnStreamEndForTest(taskService, end);
 
       expect(
         (await new TaskHandleStore(config).getWorkspaceTurn(parentId, "wst_handle"))?.status
