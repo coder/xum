@@ -9050,7 +9050,7 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
       const target = delegation.targetId;
       const peerMessage = sendOf(
         "<quoted_mux_agent_message>Check CI</quoted_mux_agent_message>",
-        { type: "agent-peer-message", fromWorkspaceId: SUB_AGENT, relationship: "creator" },
+        { type: "agent-peer-message", fromWorkspaceId: SUB_AGENT, relationship: "ancestor" },
         { synthetic: true, agentInitiated: true }
       );
       const goalContinuation = sendOf("Continue the goal", undefined, {
@@ -9113,13 +9113,23 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
     // was spawned by it, as not delegated only when every one says so, and otherwise (a row
     // from an older build) as the row stamp says: the stamped workspace shows that fallback.
     it.each([
-      { rule: "any record true gives true", flags: [true, false], target: "unstamped" },
-      { rule: "all records false give false", flags: [false, false], target: "stamped" },
+      {
+        rule: "any record true gives true",
+        flags: [true, false],
+        target: "unstamped",
+        expected: "refused",
+      },
+      {
+        rule: "all records false give false",
+        flags: [false, false],
+        target: "stamped",
+        expected: "allowed",
+      },
       {
         rule: "a record without the flag falls back to the stamp",
         flags: [false, undefined],
         target: "stamped",
-        refused: true,
+        expected: "refused",
       },
     ] as const)("a batched wake: $rule", async (row) => {
       using root = new DisposableTempDir("process-flag-batched");
@@ -9140,9 +9150,8 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
         settledTurn(delegation),
         wakeSend(wake)
       );
-      const refused = "refused" in row || row.flags.includes(true);
       expect(await heartbeatOutcome(root.path, delegation.targetId, streamed)).toBe(
-        OUTCOMES[refused ? "refused" : "allowed"]
+        OUTCOMES[row.expected]
       );
     });
 
