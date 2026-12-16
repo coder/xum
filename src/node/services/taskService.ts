@@ -13,6 +13,7 @@ import type { z } from "zod";
 import {
   TASK_CREATE_WAIT_WARNING_MS,
   TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS,
+  TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS,
   TASK_TERMINATION_WORKSPACE_REMOVE_TIMEOUT_MS,
 } from "@/constants/terminationTimeouts";
 import { SLOW_STARTUP_WARN_THRESHOLD_MS } from "@/constants/startup";
@@ -369,7 +370,6 @@ import { hasCompletedAgentReport } from "@/common/utils/agentTaskCompletion";
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import {
   creatorClaimOf,
-  creatorDepthOf,
   creatorRootOf,
   isCreatorDescendant,
   listCreatorDescendants,
@@ -15507,22 +15507,20 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * Deepest target first, after the cascade stopped the sub-agents below them: a disposable target,
-   * removed once its turn settles, goes only when nothing below it runs.
+   * Every turn at once, each bounded as Phase B bounds a sub-agent's stop: a target whose stream
+   * never stops costs the Stop at most TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS.
    */
   private async interruptActiveTurnsOfCreatorTree(
     rootId: string,
     retireBashMonitorAttention: ((workspaceId: string) => void) | undefined
   ): Promise<void> {
     const turns = await this.listActiveTurnsOfCreatorTree(rootId);
-    for (const turn of turns) {
-      retireBashMonitorAttention?.(turn.workspaceId);
-      await this.interruptTreeStopTurn(turn);
-    }
+    for (const turn of turns) retireBashMonitorAttention?.(turn.workspaceId);
+    await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
     if (turns.length > 0) this.scheduleMaybeStartQueuedTasks();
   }
 
-  /** The active turns `rootId` and its creator tree own, deepest target first. */
+  /** The active turns `rootId` and its creator tree own. */
   private async listActiveTurnsOfCreatorTree(
     rootId: string
   ): Promise<WorkspaceTurnTaskHandleRecord[]> {
@@ -15534,9 +15532,28 @@ export class TaskService implements AgentTaskIntegration {
         manager.listWorkspaceTurnTasks(owner, { statuses: ["queued", "starting", "running"] })
       )
     );
-    return perOwner
-      .flat()
-      .sort((a, b) => creatorDepthOf(tree, b.workspaceId) - creatorDepthOf(tree, a.workspaceId));
+    return perOwner.flat();
+  }
+
+  /**
+   * A timed-out interrupt keeps running: its record already reads interrupted, and the target
+   * stays latched until its stream stops (interruptWorkspaceTurn releases the latch then).
+   */
+  private async interruptTreeStopTurnWithinBound(
+    turn: WorkspaceTurnTaskHandleRecord
+  ): Promise<void> {
+    const outcome = await raceWithAbortAndTimeout(this.interruptTreeStopTurn(turn), {
+      timeoutMs: TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS,
+    });
+    if (outcome.kind !== "ok") {
+      log.warn(
+        "terminateAllDescendantAgentTasks: interruptWorkspaceTurn timed out; retaining stop latch",
+        {
+          handleId: turn.handleId,
+          workspaceId: turn.workspaceId,
+        }
+      );
+    }
   }
 
   /** One turn of a tree Stop, as stopDescendantAgentTask ends a sub-agent's turn handle. */

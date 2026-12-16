@@ -329,7 +329,10 @@ async function turnPhase(
   const manager = workspaceTurnManagerFor(fx.taskService);
   // Stopped for good: interrupted without an error, so a restart does not resume it.
   if (await manager.isWorkspaceTurnStopped(workspaceId, correlation)) return "stopped";
-  const record = await manager.getWorkspaceTurnRecord(CREATOR, correlation.taskHandleId);
+  const record = await manager.getWorkspaceTurnRecord(
+    correlation.ownerWorkspaceId,
+    correlation.taskHandleId
+  );
   const status = record?.status ?? "missing";
   return TURN_PHASES[status] ?? `other:${status}`;
 }
@@ -348,7 +351,11 @@ async function endTurnStream(
       model: MODEL,
       agentId: "exec",
       finishReason: "stop",
-      muxMetadata: workspaceTurnMuxMetadata(CREATOR, correlation.taskHandleId, correlation.turnId),
+      muxMetadata: workspaceTurnMuxMetadata(
+        correlation.ownerWorkspaceId,
+        correlation.taskHandleId,
+        correlation.turnId
+      ),
     },
     parts: [{ type: "text", text: turnResult(workspaceId) }],
   };
@@ -356,17 +363,18 @@ async function endTurnStream(
 }
 
 /**
- * A running task(kind: "workspace") turn of the creator, through the real createWorkspaceTurn.
- * `foreground`: the creator's non-bridged task call awaits it (tools/task.ts).
+ * A running task(kind: "workspace") turn of `owner` (the creator by default), through the real
+ * createWorkspaceTurn. `foreground`: the creator's non-bridged task call awaits it (tools/task.ts).
  */
 async function startTurn(
   fx: Fixture,
   workspace: WorkspaceTurnCreateArgs["workspace"],
-  foreground = false
+  foreground = false,
+  owner = CREATOR
 ): Promise<Child> {
   const manager = workspaceTurnManagerFor(fx.taskService);
   const created = await manager.createWorkspaceTurn({
-    ownerWorkspaceId: CREATOR,
+    ownerWorkspaceId: owner,
     prompt: "Continue.",
     title: "Workspace turn",
     attentionPolicy: foreground ? "blocking_until_terminal" : "notify_on_terminal",
@@ -379,14 +387,14 @@ async function startTurn(
   });
   assert(created.success, `createWorkspaceTurn failed: ${JSON.stringify(created)}`);
   const { taskId, workspaceId } = created.data;
-  const record = await manager.getWorkspaceTurnRecord(CREATOR, taskId);
+  const record = await manager.getWorkspaceTurnRecord(owner, taskId);
   assert(record?.status === "running", "the turn must be running");
-  const correlation = { ownerWorkspaceId: CREATOR, taskHandleId: taskId, turnId: record.turnId };
+  const correlation = { ownerWorkspaceId: owner, taskHandleId: taskId, turnId: record.turnId };
   fx.live.add(workspaceId);
   const wait = foreground
     ? manager.waitForWorkspaceTurn(taskId, {
         abortSignal: fx.toolCall.signal,
-        requestingWorkspaceId: CREATOR,
+        requestingWorkspaceId: owner,
         backgroundOnMessageQueued: true,
       })
     : undefined;
@@ -719,6 +727,16 @@ describe("a creator's Stop and the work it delegated", () => {
         "workspace turn": async (fx) => {
           const target = await startTurn(fx, { mode: "new", disposable: true });
           return [target, await startSubAgent(fx, target.workspaceId, "grandchild")];
+        },
+      },
+    },
+    // A disposable target's own task(kind: "workspace") turn runs in a workspace it created.
+    "a turn running under a running disposable child's own turn": {
+      children: [{ foreground: false }, { foreground: false }],
+      paths: {
+        "workspace turn": async (fx) => {
+          const target = await startTurn(fx, { mode: "new", disposable: true });
+          return [target, await startTurn(fx, { mode: "new" }, false, target.workspaceId)];
         },
       },
     },
