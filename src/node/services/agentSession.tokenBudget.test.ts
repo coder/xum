@@ -44,9 +44,11 @@ import * as contextLimits from "@/common/utils/compaction/contextLimit";
 import { CompactionPendingState } from "./compactionPendingState";
 import { POST_COMPACTION_STATE_FILENAME } from "@/constants/compaction";
 import { log } from "./log";
+import { applyBoundedToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
 import {
   launchBoundFor,
   readTurnLaunch,
+  recordTurnLaunch,
   type LaunchRecordStore,
   type LaunchToolPolicy,
 } from "./launchToolPolicy";
@@ -3995,19 +3997,33 @@ describe("AgentSession token-budget lifecycle", () => {
 
   // AIService's launch rule over an in-memory record whose previous launch disabled
   // session_history. `record` stores a row's launch, as TurnRequestBuilder's start() does.
-  function boundByNarrowLaunch(h: AgentSessionHarness) {
-    const noHistory = [{ regex_match: "session_history", action: "disable" as const }];
+  const noHistory = [{ regex_match: "session_history", action: "disable" as const }];
+  function boundByNarrowLaunch(
+    h: AgentSessionHarness,
+    narrow: LaunchToolPolicy["toolPolicy"] = noHistory
+  ) {
     let stored: LaunchToolPolicy = {
       agentId: "narrow",
-      toolPolicy: noHistory,
+      toolPolicy: narrow,
       turnUserRowId: "earlier",
     };
-    const store: LaunchRecordStore = { read: () => stored, write: () => Promise.resolve() };
+    const store: LaunchRecordStore = {
+      read: () => stored,
+      write: (_id, launch) => {
+        stored = launch;
+        return Promise.resolve();
+      },
+    };
+    const cfg = { projects: new Map() };
     spyOn(h.aiService, "sendResolutionConfig").mockImplementation((id, row) => {
-      const cfg = { projects: new Map() };
       const launch = readTurnLaunch(store, row ? [row] : [], row?.id, cfg, id);
       return { cfg, launchBound: launchBoundFor(store, cfg, id, launch.launchesTurn) };
     });
+    spyOn(h.aiService, "recordSendLaunch").mockImplementation((id, row, resolved) =>
+      recordTurnLaunch(store, id, readTurnLaunch(store, [row], row.id, cfg, id), resolved, {
+        compaction: false,
+      })
+    );
     return {
       record: (turnUserRowId: string) => {
         stored = { agentId: "exec", toolPolicy: noHistory, turnUserRowId };
@@ -4047,6 +4063,41 @@ describe("AgentSession token-budget lifecycle", () => {
     expect(result.success).toBe(true);
     await h.secondRequest.promise;
     expect(rolloverRows(await allRows(h))).toHaveLength(1);
+  });
+
+  // The retry of a launch refused at final assembly runs on a copy of its row (new id, the
+  // source's launchId); the bound the builder applies to that copy is the one asserted.
+  async function recoveryCopyBound(launchesTurn: boolean, narrow?: LaunchToolPolicy["toolPolicy"]) {
+    const h = await setup({ failure: (attempt) => (attempt === 1 ? exceeded : undefined) });
+    boundByNarrowLaunch(h, narrow);
+    await seedHistory(h, 20_000);
+    const result = await h.session.sendMessage(
+      "Too large after final assembly",
+      options,
+      launchesTurn ? { launchesTurn } : undefined
+    );
+    expect(result.success).toBe(true);
+    const retry = await h.secondRequest.promise;
+    expect(rolloverRows(await allRows(h))).toHaveLength(1);
+    const copy = retry.messages.findLast((row) => row.role === "user" && !isHandoffRow(row));
+    assert(copy);
+    return { copy, bound: h.aiService.sendResolutionConfig(workspaceId, copy).launchBound };
+  }
+
+  test("after a narrower launch, the rollover copy of a launch refused at final assembly runs with the new agent's tools", async () => {
+    const { copy, bound } = await recoveryCopyBound(true);
+    expect(copy.metadata?.launchId).toBeDefined();
+    expect(copy.id).not.toBe(copy.metadata?.launchId);
+    expect(applyBoundedToolPolicyToNames(["session_history"], undefined, bound)).toEqual([
+      "session_history",
+    ]);
+  });
+
+  test("the rollover copy of an automatic send stays within the stored launch", async () => {
+    const noBash = [{ regex_match: "bash", action: "disable" as const }];
+    const { copy, bound } = await recoveryCopyBound(false, noBash);
+    expect(copy.metadata?.launchId).toBeUndefined();
+    expect(bound).toEqual(noBash);
   });
 
   test("a stream-phase recovery of a launch stays within the launch it recorded", async () => {

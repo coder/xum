@@ -207,8 +207,8 @@ export class TokenBudgetStrategy {
     options: SendMessageOptions | undefined,
     // The user row of the send this check guards: a launch is checked with its own agent's tools.
     turnRow: MuxMessage | undefined
-  ): Promise<Result<void, SendMessageError>> {
-    const blocked: Result<void, SendMessageError> = Err({
+  ): Promise<Result<AgentResolutionResult, SendMessageError>> {
+    const blocked: Result<AgentResolutionResult, SendMessageError> = Err({
       type: "context_budget_blocked",
       message:
         "Context budget reached, but session_history is disabled. Enable it, use /compact, or /clear --soft.",
@@ -226,7 +226,7 @@ export class TokenBudgetStrategy {
       effectiveToolPolicy,
       launchBound
     );
-    return sessionHistory.length === 0 ? blocked : Ok(undefined);
+    return sessionHistory.length === 0 ? blocked : Ok(resolved.data);
   }
 
   private async resolveContextBudgetAdvisoryPermissions(
@@ -757,6 +757,26 @@ export class TokenBudgetStrategy {
     return !stream.contextBudgetRetried && this.resolveThreshold(model) < 1;
   }
 
+  /**
+   * The recovered send's history access, and its launch recorded before the copy is built: a
+   * launch refused at final assembly never started, so nothing recorded it. The copy keeps the
+   * row's launchId and must find the user's new launch stored, not the previous one. A recovery
+   * no longer current writes nothing, so it cannot replace a newer send's launch.
+   */
+  private async recoveryHistoryAccess(
+    options: SendMessageOptions | undefined,
+    user: MuxMessage,
+    isCurrent: () => boolean
+  ): Promise<Result<AgentResolutionResult, SendMessageError>> {
+    const access = await this.checkContextBudgetHistoryAccess(options, user);
+    if (!access.success || !isCurrent()) return access;
+    await this.deps.aiService.recordSendLaunch(this.host.workspaceId, user, {
+      agentId: access.data.effectiveAgentId,
+      toolPolicy: access.data.agentToolPolicy,
+    });
+    return access;
+  }
+
   async prepareRecovery(
     input: ContextRecoveryInput
   ): Promise<Result<ContextRecovery | undefined, SendMessageError>> {
@@ -781,7 +801,7 @@ export class TokenBudgetStrategy {
     // The recovered send's own row: a launch refused at final assembly never started, so its
     // launch is not recorded and it is checked with its own agent's tools. Once the request
     // starts, the record names this row and a stream-phase recovery stays within it.
-    const access = await this.checkContextBudgetHistoryAccess(context.options, user);
+    const access = await this.recoveryHistoryAccess(context.options, user, () => input.isCurrent());
     if (!input.isCurrent()) return Ok(undefined);
     if (!access.success) return access;
     const captured = await this.captureRolloverRequestAssembly();

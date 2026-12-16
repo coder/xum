@@ -3,6 +3,7 @@ import {
   configLaunchRecordStore,
   launchBoundFor,
   readTurnLaunch,
+  recordTurnLaunch,
   type LaunchRecordStore,
 } from "@/node/services/launchToolPolicy";
 import { createAssistantMessageId } from "@/node/services/utils/messageIds";
@@ -1159,6 +1160,26 @@ export class AIService extends EventEmitter {
       cfg,
       launchBound: launchBoundFor(this.launchRecords, cfg, workspaceId, launch.launchesTurn),
     };
+  }
+
+  /**
+   * Records the launch of a send whose request never started: a refusal at final assembly comes
+   * before the builder's start() records it. The token budget's recovery copy keeps the source
+   * row's launchId, which then names the stored record, so the copy runs within this launch, as
+   * a stream-phase copy does. A row that is no launch, or that the record names, writes nothing;
+   * a compaction turn records nothing, as in the builder.
+   */
+  async recordSendLaunch(
+    workspaceId: string,
+    turnRow: MuxMessage,
+    resolved: Parameters<typeof recordTurnLaunch>[3]
+  ): Promise<void> {
+    const cfg = this.config.loadConfigOrDefault();
+    const launch = readTurnLaunch(this.launchRecords, [turnRow], turnRow.id, cfg, workspaceId);
+    const compaction =
+      resolved.agentId === "compact" ||
+      turnRow.metadata?.muxMetadata?.type === "compaction-request";
+    await recordTurnLaunch(this.launchRecords, workspaceId, launch, resolved, { compaction });
   }
 
   /** Build a candidate without publishing stream ownership or touching accepted history. */

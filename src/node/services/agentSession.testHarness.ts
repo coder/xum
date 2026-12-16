@@ -177,6 +177,7 @@ export function createAgentSessionAIServiceFake(
     runtimeFactory: nodeRuntimeFactory,
     // No stored launch: the fake's automatic resolutions run without a launch bound.
     sendResolutionConfig: () => ({ cfg: { projects: new Map() }, launchBound: null }),
+    recordSendLaunch: () => Promise.resolve(),
     // Real implementations report failures as Err results, never rejections.
     createModelWithPinnedOptions: mock(() =>
       Promise.resolve(

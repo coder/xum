@@ -1109,6 +1109,7 @@ export interface AgentSessionStreamManager {
 export interface AgentSessionAIService {
   getWorkspaceMetadata: AIService["getWorkspaceMetadata"];
   sendResolutionConfig: AIService["sendResolutionConfig"];
+  recordSendLaunch: AIService["recordSendLaunch"];
   /** Builds the session's runtimes. Test doubles of AIService pass one too (nodeRuntimeFactory). */
   readonly runtimeFactory: RuntimeFactory;
   createModelWithPinnedOptions: AIService["createModelWithPinnedOptions"];
