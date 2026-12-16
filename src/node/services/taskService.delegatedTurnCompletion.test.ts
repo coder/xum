@@ -370,6 +370,52 @@ describe("delegated turn completion parity", () => {
     }
   );
 
+  // Upgrade and downgrade (see WorkspaceTurnTaskHandleRecord.recoveryAttempts): a running turn's
+  // handle file has no recoveryAttempts until its first recovery prompt, so a handle a build before
+  // the field wrote is the same file, and this build asks its work to finish. Settlement removes the
+  // field, so an older build, whose strict schema refuses an unknown field, reads every settled
+  // handle; only a handle whose work is being asked to finish carries it.
+  test("workspace turn: a handle file without recoveryAttempts is asked to finish, and settling removes the field", async () => {
+    const work = await startTurn();
+    const handleFile = path.join(
+      work.config.sessionsDir,
+      work.creatorWorkspaceId,
+      "task-handles",
+      `${work.taskId}.json`
+    );
+    const readHandleFile = async () =>
+      JSON.parse(await fsPromises.readFile(handleFile, "utf-8")) as Record<string, unknown>;
+
+    const beforePrompt = (await readHandleFile()).recoveryAttempts;
+    await endStream(work, { messageId: "msg-unfinished", finishReason: "stop", parts: [] });
+    const whilePrompted = (await readHandleFile()).recoveryAttempts;
+    const prompt = promptsTo(work, RECOVERY_PROMPT_MARKER).at(-1);
+    assert(prompt, "the work must be asked to finish");
+    const sent = prompt[2] as Pick<StreamEndEvent["metadata"], "agentId" | "muxMetadata">;
+    await endStream(work, {
+      messageId: "msg-recovered",
+      finishReason: "stop",
+      parts: [{ type: "text", text: "Recovered final answer" }],
+      metadata: {
+        ...(sent.agentId != null ? { agentId: sent.agentId } : {}),
+        ...(sent.muxMetadata != null ? { muxMetadata: sent.muxMetadata } : {}),
+      },
+    });
+    const settled = await readHandleFile();
+
+    expect({
+      beforePrompt,
+      whilePrompted,
+      settledStatus: settled.status,
+      settledRecoveryAttempts: settled.recoveryAttempts,
+    }).toEqual({
+      beforePrompt: undefined,
+      whilePrompted: 1,
+      settledStatus: "completed",
+      settledRecoveryAttempts: undefined,
+    });
+  });
+
   // ---------------------------------------------------------------------------------------------
   // Plans
 
