@@ -758,6 +758,7 @@ export const KEYBINDS = {
   // macOS: Cmd+D, Win/Linux: Ctrl+D
   // "D" for Dictate - intuitive and available
   TOGGLE_VOICE_INPUT: { key: "d", ctrl: true },
+  TOGGLE_SPEECH: { key: "L", code: "KeyL", ctrl: true, alt: true, shift: true },
 
   /** Navigate back in history */
   // macOS: Cmd+[, Win/Linux: Ctrl+[

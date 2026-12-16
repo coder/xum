@@ -846,6 +846,56 @@ describe("WorkspaceStore", () => {
     store.dispose();
   });
 
+  it("speaks only new live assistant prose, including progress before a tool", async () => {
+    const workspaceId = "speech";
+    const messageId = "reply";
+    const send = openChat(workspaceId);
+    createAndAddWorkspace(store, workspaceId);
+    const spoken: string[] = [];
+    const unsubscribe = store.subscribeToSpeech(workspaceId, {
+      text: (text) => spoken.push(text),
+      flush: () => spoken.push("flush"),
+      interrupt: () => spoken.push("stop"),
+    });
+    const part = { workspaceId, messageId, tokens: 1, timestamp: 1000 };
+    const delta = (text: string): ChatEvent<"stream-delta"> => ({
+      ...part,
+      type: "stream-delta",
+      delta: text,
+    });
+    await send(
+      createHistoryMessageEvent("history", 1),
+      streamStartEvent(workspaceId, messageId, { replay: true, historySequence: 2 }),
+      delta("buffered"),
+      caughtUpEvent(),
+      { ...delta("replayed"), replay: true },
+      { ...part, type: "reasoning-delta", delta: "hidden" },
+      delta("progress"),
+      {
+        ...part,
+        type: "tool-call-start",
+        toolCallId: "call",
+        toolName: "bash",
+        args: { script: "pwd" },
+      },
+      bashOutputEvent(workspaceId, "call", "private output")
+    );
+    expect(spoken).toEqual(["progress", "flush"]);
+    await send(delta("answer"), streamEndEvent(workspaceId, messageId));
+    expect(spoken).toEqual(["progress", "flush", "answer", "flush"]);
+    spoken.length = 0;
+    await send(
+      createUserMessageEvent("user", "follow-up", 3, 2000),
+      streamStartEvent(workspaceId, "next", { historySequence: 4 })
+    );
+    store.setInterrupting(workspaceId);
+    await send({ ...delta("too late"), messageId: "next" });
+    expect(spoken).toEqual(["stop", "stop"]);
+    unsubscribe();
+    await send(createUserMessageEvent("muted", "quiet", 5, 3000));
+    expect(spoken).toEqual(["stop", "stop"]);
+  });
+
   describe("toast-only events through the store", () => {
     const notice = (workspaceId: string, message: string): WorkspaceChatMessage => ({
       type: "plugin-hook-notice",

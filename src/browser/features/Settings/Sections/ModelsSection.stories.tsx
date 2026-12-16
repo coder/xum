@@ -6,6 +6,7 @@
  */
 import { updatePersistedState } from "@/browser/hooks/usePersistedState";
 import { PIXEL_DISABLED, lightweightMeta } from "@/browser/stories/meta.js";
+import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import { LAST_CUSTOM_MODEL_PROVIDER_KEY } from "@/common/constants/storage";
 import type { ProviderModelEntry } from "@/common/orpc/types";
 import type { Meta, StoryObj } from "@storybook/react-vite";
@@ -21,6 +22,18 @@ const meta: Meta = {
 
 export default meta;
 type Story = StoryObj<typeof meta>;
+
+export const SpokenReplies: Story = {
+  render: () => (
+    <SettingsSectionStory
+      setup={() => setupSettingsStory({ experiments: { [EXPERIMENT_IDS.VOICE_ASSISTANT]: true } })}
+    >
+      <ModelsSection />
+    </SettingsSectionStory>
+  ),
+  globals: { viewport: { value: "mobile1", isRotated: false } },
+  parameters: { pixel: { matrix: { viewports: ["phone", "laptop"] } } },
+};
 
 export const ModelsEmpty: Story = {
   render: () => (

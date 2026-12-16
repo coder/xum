@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useId, useRef, useState } from "react";
 import { SettingsMark } from "../Components/SettingsLayout";
+import { useExperimentValue } from "@/browser/hooks/useExperiments";
+import { useSpeechPreferences } from "@/browser/hooks/useSpeechPreferences";
+import { EXPERIMENT_IDS } from "@/common/constants/experiments";
+import { SPEECH_MODELS, SPEECH_VOICES } from "@/common/constants/speech";
 import { AutoModelRoutingGroup } from "./AutoModelRoutingExperimentConfig";
 import { ArrowRight, ChevronDown, Info, Loader2, Plus, Search } from "lucide-react";
 import { useProviderOptions } from "@/browser/hooks/useProviderOptions";
@@ -52,6 +56,42 @@ import {
 import { stopKeyboardPropagation } from "@/browser/utils/events";
 import { getModelIdLengthError } from "@/browser/utils/boundedPersistedValue";
 import { ModelRow } from "./ModelRow";
+
+function SpeechSettings() {
+  const { model, voice, setModel, setVoice } = useSpeechPreferences();
+  return (
+    <section className="space-y-2">
+      <SettingsMark id="voice-assistant" />
+      <h3 className="text-muted text-xs font-medium tracking-wide uppercase">Voice assistant</h3>
+      <p className="text-muted text-xs">
+        Use the speaker in a chat to listen. New assistant text goes to your configured OpenAI
+        provider for AI-generated speech. Charges may apply.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        {[
+          { label: "Speech model", value: model, choices: SPEECH_MODELS, set: setModel },
+          { label: "Voice", value: voice, choices: SPEECH_VOICES, set: setVoice },
+        ].map(({ label, value, choices, set }) => (
+          <div key={label} className="space-y-1 text-xs">
+            <span>{label}</span>
+            <Select value={value} onValueChange={set}>
+              <SelectTrigger aria-label={label} className="h-8 gap-2 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {choices.map((option) => (
+                  <SelectItem key={option} value={option}>
+                    {option}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
 
 // Shared header cell styles
 const headerCellBase = "py-1.5 pr-2 text-xs font-medium text-muted";
@@ -130,6 +170,7 @@ export function ModelsSection() {
   const { api } = useAPI();
   const liveApi = useLiveAPI();
   const { open: openSettings, close: closeSettings } = useSettings();
+  const voiceAssistant = useExperimentValue(EXPERIMENT_IDS.VOICE_ASSISTANT);
   const { config, loading, updateModelsOptimistically } = useProvidersConfig();
   const [lastProvider, setLastProvider] = usePersistedState(LAST_CUSTOM_MODEL_PROVIDER_KEY, "");
   const [newModelId, setNewModelId] = useState("");
@@ -742,6 +783,8 @@ export function ModelsSection() {
           className="bg-background border-border-medium focus:border-accent h-8 w-full rounded border py-1 pr-2 pl-7 text-xs focus:outline-none"
         />
       </div>
+
+      {voiceAssistant && <SpeechSettings />}
 
       {/* Custom Models */}
       <div className="space-y-3">

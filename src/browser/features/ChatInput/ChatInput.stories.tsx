@@ -51,6 +51,32 @@ export const VoiceInputNoApiKey: AppStory = {
   },
 };
 
+export const VoiceAssistant: AppStory = {
+  globals: { viewport: { value: "mobile1", isRotated: false } },
+  parameters: { ...appMeta.parameters, pixel: { matrix: { viewports: ["phone", "laptop"] } } },
+  render: () => (
+    <AppWithMocks
+      setup={() =>
+        setupSimpleChatStory({
+          workspaceId: "ws-spoken-replies",
+          messages: [],
+          experiments: { [EXPERIMENT_IDS.VOICE_ASSISTANT]: true },
+          providersConfig: { openai: { apiKeySet: true, isEnabled: true, isConfigured: true } },
+        })
+      }
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const listen = await canvas.findByRole("button", { name: "Listen to spoken replies" });
+    await userEvent.click(listen);
+    const mute = await canvas.findByRole("button", { name: "Mute spoken replies" });
+    await expect(mute).toHaveAttribute("aria-pressed", "true");
+    await userEvent.click(mute);
+    await expect(listen).toHaveAttribute("aria-pressed", "false");
+  },
+};
+
 // Set by VoiceInputEnvApiKey's mock client; its play calls it to drop the key mid-story.
 let leaveOnlyCodexOauth: (() => void) | undefined;
 
@@ -90,6 +116,7 @@ export const VoiceInputEnvApiKey: AppStory = {
     const mic = await canvas.findByRole("button", { name: /^Voice input/ });
     await waitFor(() => expect(mic).toHaveAccessibleName("Voice input"));
     await expect(mic).toBeEnabled();
+    await expect(canvas.queryByRole("button", { name: /spoken replies/ })).toBeNull();
 
     if (!leaveOnlyCodexOauth) throw new Error("mock client was not set up");
     leaveOnlyCodexOauth();

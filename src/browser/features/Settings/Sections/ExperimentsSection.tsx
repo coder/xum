@@ -718,6 +718,7 @@ const EXPERIMENT_CONFIG_SETTINGS: Partial<Record<ExperimentId, SettingId>> = {
   [EXPERIMENT_IDS.MEMORY_CONSOLIDATION]: "dream-cost-ceiling",
   [EXPERIMENT_IDS.ARTIFACTS]: "artifacts-cdn",
   [EXPERIMENT_IDS.AUTO_MODEL_ROUTING]: "auto-routing",
+  [EXPERIMENT_IDS.VOICE_ASSISTANT]: "voice-assistant",
 };
 
 /**

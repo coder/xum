@@ -1179,6 +1179,12 @@ export function buildOnChatInput(
   return { input, legacyAutoRetryEnabled };
 }
 
+interface SpeechSink {
+  text(delta: string): void;
+  flush(): void;
+  interrupt(): void;
+}
+
 /**
  * External store for workspace aggregators and streaming state.
  *
@@ -1242,6 +1248,12 @@ export class WorkspaceStore {
 
   // Workspace selected in the UI (set from WorkspaceContext routing state).
   private activeWorkspaceId: string | null = null;
+  private speech?: {
+    workspaceId: string;
+    sink: SpeechSink;
+    interruptedId?: string;
+  };
+
   private toolCardsPreloadScheduled = false;
   // Split tabsets can show several side chats at once. Count their mounted owners so closing
   // one pane never unsubscribes another, without keeping hidden background chats subscribed.
@@ -2165,6 +2177,7 @@ export class WorkspaceStore {
     }
 
     const previousActiveId = this.activeWorkspaceId;
+    if (previousActiveId) this.interruptSpeech(previousActiveId);
     this.activeWorkspaceId = workspaceId;
     if (workspaceId) {
       // Chat-switch User Timing origin (#4504): every switch milestone is measured from here.
@@ -3784,12 +3797,65 @@ export class WorkspaceStore {
     this.settleTranscriptRefresh(workspaceId, { kind: "target-not-found" });
   }
 
+  subscribeToSpeech(workspaceId: string, sink: SpeechSink): () => void {
+    this.speech = { workspaceId, sink };
+    return () => {
+      if (this.speech?.sink === sink) this.speech = undefined;
+    };
+  }
+
+  interruptSpeech(workspaceId: string): void {
+    if (this.speech?.workspaceId !== workspaceId) return;
+    this.speech.interruptedId = this.aggregators.get(workspaceId)?.getActiveStreamMessageId();
+    this.speech.sink.interrupt();
+  }
+
+  private forwardLiveSpeech(
+    workspaceId: string,
+    aggregator: StreamingMessageAggregator,
+    event: WorkspaceChatMessage
+  ): void {
+    const speech = this.speech;
+    if (
+      speech?.workspaceId !== workspaceId ||
+      this.activeWorkspaceId !== workspaceId ||
+      isSessionTapeReplayRenderer()
+    )
+      return;
+    if ("replay" in event && event.replay === true) return;
+    if (
+      isStreamAbort(event) ||
+      isStreamError(event) ||
+      (isMuxMessage(event) && event.role === "user" && !event.metadata?.synthetic)
+    ) {
+      this.interruptSpeech(workspaceId);
+      return;
+    }
+    if (
+      event.type !== "stream-delta" &&
+      event.type !== "tool-call-start" &&
+      event.type !== "stream-end"
+    )
+      return;
+    if (
+      event.workspaceId !== workspaceId ||
+      event.messageId === speech.interruptedId ||
+      event.messageId !== aggregator.getActiveStreamMessageId() ||
+      aggregator.isCompacting() ||
+      aggregator.hasInterruptingStream()
+    )
+      return;
+    if (event.type === "stream-delta") speech.sink.text(event.delta);
+    else speech.sink.flush();
+  }
+
   /**
    * Mark the current active stream as "interrupting" (transient state).
    * Call this before invoking interruptStream so the UI shows "interrupting..."
    * immediately, avoiding a visual flash when the backend confirmation arrives.
    */
   setInterrupting(workspaceId: string): void {
+    this.interruptSpeech(workspaceId);
     const aggregator = this.aggregators.get(workspaceId);
     if (aggregator) {
       aggregator.setInterrupting();
@@ -5060,6 +5126,7 @@ export class WorkspaceStore {
       this.currentOnChatAttempts.delete(workspaceId);
     }
     if (!this.isWorkspaceRegistered(workspaceId)) return;
+    this.interruptSpeech(workspaceId);
     this.clearReplayBuffers(workspaceId);
     // An attempt that ended without caught-up (transport error, stall watchdog) opens
     // the replay gate anyway, so deferred git/PR probes cannot wait forever on retries.
@@ -5885,6 +5952,9 @@ export class WorkspaceStore {
       }
       return;
     }
+
+    // Buffered events also pass through processStreamEvent. Only this path is live.
+    if (this.speech && transient.caughtUp) this.forwardLiveSpeech(workspaceId, aggregator, data);
 
     // Process event immediately (already caught up or not a stream event)
     this.processStreamEvent(workspaceId, aggregator, data);

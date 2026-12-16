@@ -1,6 +1,7 @@
 import type { APIClient } from "@/browser/contexts/API";
 import { SPEECH_MAX_CHARS, type SpeechModel, type SpeechVoice } from "@/common/constants/speech";
 
+const MAX_PENDING_CHARS = 16_000;
 const PHRASE_DELAY_MS = 300;
 const PHRASE_TARGET = 96;
 const SAMPLE_RATE = 24_000;
@@ -46,18 +47,18 @@ export class LiveSpeech {
     private readonly onError: (message: string) => void
   ) {
     const unavailable = "Could not start audio. Allow playback in this browser and try again.";
-    try {
-      this.context = new AudioContext();
-      this.context.resume().catch(() => {
-        if (this.context) this.fail(unavailable);
-      });
-    } catch {
-      this.fail(unavailable);
-    }
+    this.context = new AudioContext();
+    this.context.resume().catch(() => {
+      if (this.context) this.fail(unavailable);
+    });
   }
 
   text(delta: string): void {
     if (!this.context) return;
+    if (this.pending.length + delta.length > MAX_PENDING_CHARS) {
+      this.fail("Speech fell too far behind. Press Listen to resume with new replies.");
+      return;
+    }
     this.pending += delta;
     this.pump();
   }
