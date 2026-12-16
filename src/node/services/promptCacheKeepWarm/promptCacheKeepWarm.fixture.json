@@ -82,9 +82,7 @@
                 "type": "number"
               }
             },
-            "required": [
-              "path"
-            ],
+            "required": ["path"],
             "additionalProperties": false
           },
           "eager_input_streaming": true
@@ -102,9 +100,7 @@
                 "type": "number"
               }
             },
-            "required": [
-              "script"
-            ],
+            "required": ["script"],
             "additionalProperties": false
           },
           "eager_input_streaming": true
@@ -166,9 +162,7 @@
       }
     },
     "stopReason": "end_turn",
-    "contentTypes": [
-      "text"
-    ]
+    "contentTypes": ["text"]
   },
   "refreshRequest": {
     "url": "http://127.0.0.1:22769/anthropic/v1/messages",
@@ -252,9 +246,7 @@
                 "type": "number"
               }
             },
-            "required": [
-              "path"
-            ],
+            "required": ["path"],
             "additionalProperties": false
           },
           "eager_input_streaming": true
@@ -272,9 +264,7 @@
                 "type": "number"
               }
             },
-            "required": [
-              "script"
-            ],
+            "required": ["script"],
             "additionalProperties": false
           },
           "eager_input_streaming": true

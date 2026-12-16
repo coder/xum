@@ -42,8 +42,10 @@ BOT_LOGIN_REGEX="${CODER_AGENTS_REVIEW_BOT_LOGIN_REGEX:-^coder-agents-review(\[b
 CODER_AGENTS_BOT_APPROVAL_REGEX="^(no (issues|problems)( found)?[.]?|no major issues( found)?[.]?|didn.t find (any )?(major )?(issues|problems)[.]?|review complete(d)?[.]?|zero open findings[.]?|zero open findings across .* (coder-agents-review |review )?complete[.]?|Round [0-9]+[.] zero open findings[.] (coder-agents-review |review )?complete[.]?|Round [0-9]+[.] zero open findings across .* (coder-agents-review |review )?complete[.]?|All [0-9]+ findings.*No open findings[.]?|No new code since .*All [0-9]+ findings remain resolved[.].*Nothing to review[.].*)$"
 CODER_AGENTS_BOT_NEGATIVE_BEFORE_APPROVAL_REGEX="^(Round [0-9]+ is blocked|Review failed|Failed to review|Unable to review|Cannot review|Could not review|Review timed out|Request timed out|Review cancelled|Request cancelled)"
 CODER_AGENTS_BOT_PROGRESS_REGEX="^(queued|started|running|in progress|reviewing|will review)[[:space:][:punct:]]*$"
-POLL_INTERVAL_SECS=30
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=./lib/poll_interval.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/poll_interval.sh"
 SKIP_FETCH_SYNC="${MUX_SKIP_FETCH_SYNC:-0}"
 # shellcheck source=./lib/coder_agents_review.sh
 # shellcheck disable=SC1091
@@ -764,7 +766,8 @@ while true; do
       ;;
     "$RC_PENDING")
       echo -ne "\r⏳ Waiting for coder-agents-review response... (requested at ${LAST_REQUEST_AT})  "
-      sleep "$POLL_INTERVAL_SECS"
+      pr_poll_pause
+      sleep "$PR_POLL_PAUSE_SECS"
       ;;
     "$RC_SKIPPED")
       echo "ℹ️ Optional coder-agents-review gate is inactive; skipping."

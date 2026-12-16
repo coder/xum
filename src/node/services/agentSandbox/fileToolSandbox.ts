@@ -9,6 +9,7 @@ import {
   agentSandboxPolicyAllows,
 } from "@/node/runtime/sandbox/agentSandboxTargets";
 import { isPathAtOrUnder } from "@/node/runtime/sandbox/sandboxPaths";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /** What the file tools of one workspace add to the runtime's sandbox policy. */
 export interface FileToolSandboxContext {
@@ -204,9 +205,11 @@ async function realPathFollowingLinks(target: string, hops = 0): Promise<string 
   }
 }
 
+// The walk writeFile resolves with too: under Bun, fs.realpath reads `a\b` as `a/b`, so the gate
+// would judge an in-workspace decoy while the write follows an `a\b` link out (Codex review).
 async function realpathOrUndefined(target: string): Promise<string | undefined> {
   try {
-    return await fs.realpath(target);
+    return await realpathKeepingBackslash(target);
   } catch {
     return undefined;
   }

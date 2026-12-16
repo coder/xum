@@ -124,6 +124,8 @@ export function makeAgentTaskIntegrationFake(
     admitTaskWorkspaceTurn: () => ({ kind: "not-a-task" as const }),
     restoreInterruptedTaskAfterResumeFailure: () => Promise.resolve(),
     markParentWorkspaceInterrupted: () => undefined,
+    persistHardStop: () => Promise.resolve(),
+    liftHardStop: () => Promise.resolve(),
     latchHardInterruptCascade: () => undefined,
     terminateAllDescendantAgentTasks: () => Promise.resolve([]),
     noteWorkspaceUnarchived: () => Promise.resolve(),

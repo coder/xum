@@ -30,6 +30,7 @@ import { roundToBase2 } from "@/common/telemetry/utils";
 import type { MCPServerOAuthConfig } from "@/common/types/mcp";
 import {
   MCP_OAUTH_SERVER_CALLBACK_PATH,
+  XUM_MCP_OAUTH_CLIENT_METADATA,
   clientDocumentCandidates,
   flowIdOfState,
   relayState,
@@ -2249,7 +2250,11 @@ export class McpOauthService {
           response_types: ["code"],
           grant_types: ["authorization_code", "refresh_token"],
           token_endpoint_auth_method: "none",
-          client_name: "Xum",
+          // A registered client names itself as Xum's metadata document does. client_uri is
+          // sent because Figma asks for a client's name and site before it lets a private MCP
+          // app register clients, so a registration should carry both.
+          client_name: XUM_MCP_OAUTH_CLIENT_METADATA.client_name,
+          client_uri: XUM_MCP_OAUTH_CLIENT_METADATA.client_uri,
           scope: flow.scope,
         };
       },

@@ -34,8 +34,9 @@
 #   entry is final only when two polls in a row read the same removal or no queue event.
 #
 # A PR keeps its first final state. The watch ends when every PR has one, or before the
-# next poll would pass the deadline (default 120 minutes). It polls once per 60 s with one
-# GraphQL query for all PRs, because every agent shares the GraphQL rate limit. A read
+# next poll would pass the deadline (default 120 minutes). It polls every 30-40 s
+# (scripts/lib/poll_interval.sh) with one GraphQL query for all PRs, because every agent
+# shares the GraphQL rate limit. A read
 # that takes longer than 30 s is an error, so a hung read cannot hold the watch open.
 #
 # Exit: 0 every PR ended ready or merged, 1 a PR ended in another final state, 2 usage
@@ -45,12 +46,14 @@ set -euo pipefail
 # bypass what this script prints, so it runs gh without them.
 unset GH_DEBUG DEBUG
 
-POLL_SECS=60
 READ_TIMEOUT_SECS=30
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=./lib/pr_check_filters.sh
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/pr_check_filters.sh"
+# shellcheck source=./lib/poll_interval.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/poll_interval.sh"
 
 PRS=()
 STATE=()
@@ -282,7 +285,7 @@ poll() {
 
 now=$(date +%s)
 deadline=$((now + DEADLINE_MINS * 60))
-echo "Watching ${PRS[*]} ($MODE) for up to $DEADLINE_MINS min, one poll per ${POLL_SECS}s." >&2
+echo "Watching ${PRS[*]} ($MODE) for up to $DEADLINE_MINS min, one poll every ${PR_POLL_FLOOR_SECS}-$((PR_POLL_FLOOR_SECS + PR_POLL_JITTER_SECS))s." >&2
 while :; do
   poll
   outcome=ok
@@ -298,9 +301,10 @@ while :; do
     fail) finish fail 1 ;;
   esac
   now=$(date +%s)
-  if ((now + POLL_SECS > deadline)); then
+  pr_poll_pause
+  if ((now + PR_POLL_PAUSE_SECS > deadline)); then
     echo "⏰ The deadline passes before the next poll." >&2
     finish timeout 3
   fi
-  sleep "$POLL_SECS"
+  sleep "$PR_POLL_PAUSE_SECS"
 done

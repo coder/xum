@@ -22,6 +22,7 @@ import {
   backgroundOutputLogPath,
 } from "./backgroundProcessExecutor";
 import { execBuffered } from "@/node/utils/runtime/helpers";
+import { KILL_GROUP_GRACE_MS } from "@/node/runtime/backgroundCommands";
 import { Ok, Err, type Result } from "@/common/types/result";
 import assert from "@/common/utils/assert";
 import { getErrorMessage } from "@/common/utils/errors";
@@ -51,7 +52,7 @@ import {
   type ProcessIdentity,
 } from "@/node/utils/concurrency/processLiveness";
 import { checkProcessGroup } from "@/node/utils/processGroup";
-import { delegatedWorkField } from "@/node/config/delegatedWork";
+import { delegatedWorkField, workspaceTurnHandleField } from "@/node/config/delegatedWork";
 
 interface SpawnRecordMeta {
   pid: number;
@@ -65,8 +66,8 @@ const MAX_BACKGROUND_BASH_TAIL_BYTES = 1_000_000;
 // Host file lock serializing background spawns per workspace across backends (#4873).
 // A regular file inside the workspace records root: record scanners only read directories.
 export const SPAWN_NAME_LOCK_FILENAME = ".spawn-name.lock";
-// Matches the SIGTERM grace of buildKillGroupCommand.
-const ORPHAN_KILL_GRACE_MS = 2_000;
+// The SIGTERM grace of buildKillGroupCommand, so an orphan's stop waits as a record's does.
+const ORPHAN_KILL_GRACE_MS = KILL_GROUP_GRACE_MS;
 // `ps -o etime=` has whole seconds, and a record's startTime is taken just after the spawn.
 const ORPHAN_START_TOLERANCE_MS = 5_000;
 // Held from the name probe until the new record's meta.json is written (one local spawn).
@@ -370,6 +371,15 @@ export interface MonitorArmedPayload {
 }
 
 /** A background process that wakes its workspace when it exits (see listRunningExitWakeProcesses). */
+/**
+ * Which of a workspace's exit-wake processes a caller counts: only those a stream of this
+ * delegated workspace turn spawned (BackgroundProcess.workspaceTurnHandleId). A root target is
+ * also the user's workspace, so its user's own processes are never a delegated turn's.
+ */
+export interface ExitWakeScope {
+  readonly workspaceTurnHandleId: string;
+}
+
 export interface RunningExitWakeProcess {
   processId: string;
   /** Process group ID; absent when Xum has none (see BashMonitorExitWake). */
@@ -546,6 +556,11 @@ export interface BackgroundProcess {
    * workspace's row says.
    */
   delegatedWork?: boolean;
+  /**
+   * The delegated workspace turn whose stream spawned it (ToolConfiguration.workspaceTurnHandleId).
+   * In memory only, like the rest of this record: only a live hold of that turn reads it.
+   */
+  workspaceTurnHandleId?: string;
   /** Its monitor reached max_events: a durable watcher ends once the last match's wake is accepted. */
   eventLimitReached?: true;
   /** Tracks read position for incremental output retrieval */
@@ -1258,6 +1273,16 @@ function formatPollingNote(
   );
 }
 
+/** Whether `proc` is one of the workspace's processes in `scope` (ExitWakeScope); all without one. */
+function inExitWakeScope(
+  proc: BackgroundProcess,
+  workspaceId: string,
+  scope: ExitWakeScope | undefined
+): boolean {
+  if (proc.workspaceId !== workspaceId) return false;
+  return scope == null || proc.workspaceTurnHandleId === scope.workspaceTurnHandleId;
+}
+
 export class BackgroundProcessManager extends EventEmitter<BackgroundProcessManagerEvents> {
   // NOTE: This map is in-memory only. Background processes use nohup/setsid so they
   // could survive app restarts, but we kill all tracked processes on shutdown via
@@ -1431,10 +1456,15 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * until then nothing records whether, and with which code, it wakes. A canceled wake (a Stop)
    * or a settled one is not listed.
    */
-  listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[] {
+  listRunningExitWakeProcesses(
+    workspaceId: string,
+    scope?: ExitWakeScope
+  ): RunningExitWakeProcess[] {
     const running: RunningExitWakeProcess[] = [];
     for (const proc of this.processes.values()) {
-      const exitWake = proc.workspaceId === workspaceId ? pendingExitWake(proc) : undefined;
+      const exitWake = inExitWakeScope(proc, workspaceId, scope)
+        ? pendingExitWake(proc)
+        : undefined;
       if (exitWake == null) continue;
       running.push({
         processId: proc.id,
@@ -1444,6 +1474,15 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       });
     }
     return running;
+  }
+
+  /** The IDs of the workspace's processes in `scope`, exited ones whose record remains included. */
+  listExitWakeScopeProcessIds(workspaceId: string, scope: ExitWakeScope): Set<string> {
+    const ids = new Set<string>();
+    for (const proc of this.processes.values()) {
+      if (inExitWakeScope(proc, workspaceId, scope)) ids.add(proc.id);
+    }
+    return ids;
   }
 
   private emitMonitorMatch(proc: BackgroundProcess, monitor: BackgroundProcessMonitorState): void {
@@ -2535,6 +2574,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       exitWake?: boolean;
       /** BackgroundProcess.delegatedWork. */
       delegatedWork?: boolean;
+      /** BackgroundProcess.workspaceTurnHandleId. */
+      workspaceTurnHandleId?: string;
       /** Auto-terminate after this many seconds (background processes only) */
       timeoutSecs?: number;
       /** "off" only for a bash call the user approved to run outside the macOS agent sandbox. */
@@ -2723,6 +2764,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       displayName: config.displayName,
       isForeground: config.isForeground ?? false,
       ...delegatedWorkField(config.delegatedWork),
+      ...workspaceTurnHandleField(config.workspaceTurnHandleId),
       outputBytesRead: 0,
       shownThroughOffset: 0,
       terminalStatusShownToAgent: false,
@@ -2856,8 +2898,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     /**
      * exitWake: wake the owner when the process exits on its own (bash-only calls).
      * delegatedWork: BackgroundProcess.delegatedWork.
+     * workspaceTurnHandleId: BackgroundProcess.workspaceTurnHandleId.
      */
-    options?: { exitWake?: boolean; delegatedWork?: boolean }
+    options?: { exitWake?: boolean; delegatedWork?: boolean; workspaceTurnHandleId?: string }
   ): void {
     // Process start time: stored in meta.json, shown and compared with wake origins (#7282).
     const startTime = nodeClock.nowMs();
@@ -2875,6 +2918,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       displayName,
       isForeground: false, // Now in background
       ...delegatedWorkField(options?.delegatedWork),
+      ...workspaceTurnHandleField(options?.workspaceTurnHandleId),
       outputBytesRead: 0,
       shownThroughOffset: 0,
       terminalStatusShownToAgent: false,
@@ -3059,6 +3103,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         createdAt: monitor.armMetadata.createdAt,
         ...(monitor.armMetadata.exitWake != null ? { exitWake: monitor.armMetadata.exitWake } : {}),
         ...delegatedWorkField(monitor.armMetadata.delegatedWork),
+        // From the process, never the registry row: a restarted process has none.
+        ...workspaceTurnHandleField(proc.workspaceTurnHandleId),
         ...(throughOffset != null ? { match: { throughOffset } } : {}),
         ...(monitor.settlementDisposition != null
           ? {
