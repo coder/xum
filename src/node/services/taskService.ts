@@ -15508,7 +15508,10 @@ export class TaskService implements AgentTaskIntegration {
 
   /**
    * Every turn at once, each bounded as Phase B bounds a sub-agent's stop: a target whose stream
-   * never stops costs the Stop at most TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS.
+   * never stops costs the Stop at most TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS, not that bound
+   * per level of the tree. This assumes no turn's interrupt depends on another's: a disposable
+   * target's removal only moves the workspaces it created up to its owner, while their own turns
+   * stop beside it. No test covers a real worktree removal racing a deeper turn's interrupt.
    */
   private async interruptActiveTurnsOfCreatorTree(
     rootId: string,
