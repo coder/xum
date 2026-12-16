@@ -2159,6 +2159,8 @@ describe("redactSecretLike", () => {
     it.each(
       [
         [`"d"secret:",secret:" SEKRITSEKRIT9`, `"d"secret:`],
+        [`"d"secret:",secret:" "SEKRITSEKRIT9"`, `"d"secret:`],
+        [`"d"secret:",secret:" "a"'SEKRITSEKRIT9'`, `"d"secret:`],
         [`'d'password=', token: ' SEKRITSEKRIT9 -o out.txt`, `'d'password=`],
         [`curl -H 'Cookie: 'g'token: ',password='\n;' SEKRITSEKRIT9`, `curl -H 'Cookie: `],
         [`curl -H "Cookie: a"secret:",secret:"\n;"" SEKRITSEKRIT9`, `curl -H "Cookie: `],
@@ -3146,6 +3148,10 @@ describe("redactSecretLike", () => {
     [
       "glued curl segments with one-layer escapes, between U+2028s",
       repeated(String.raw`curl -H 'Cookie:''password='\n'' x ` + "\u2028", 2_800),
+    ],
+    [
+      "cookie headers of keys whose quoted values hold key names",
+      repeated(`Cookie: secret:"secret:"`, 3_500),
     ],
   ])(
     "scans %s in linear time",
