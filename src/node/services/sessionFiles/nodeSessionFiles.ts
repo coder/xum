@@ -11,7 +11,7 @@ import * as nodeFs from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as nodeFsPromises from "node:fs/promises";
 import { SessionFilesTag } from "@/node/services/di/tags";
-import { ensurePrivateDir } from "@/node/utils/fs";
+import { ensurePrivateDir, realpathKeepingBackslash } from "@/node/utils/fs";
 import writeFileAtomic, { fsyncParentDirectory } from "@/node/utils/writeFileAtomic";
 import type { SessionFiles } from "./sessionFiles";
 
@@ -85,6 +85,7 @@ export const nodeSessionFiles: SessionFiles = {
   fsyncParentDirectory: (target) =>
     relaxedDurability ? Promise.resolve() : fsyncParentDirectory(target),
   ensurePrivateDir: (dirPath) => ensurePrivateDir(dirPath),
+  realpathKeepingBackslash: (target) => realpathKeepingBackslash(target),
 };
 
 /** The app's SessionFiles (StoresLive provides it). */

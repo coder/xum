@@ -108,7 +108,7 @@ export async function isSameHostDirectory(
   files: HostFiles = nodeHostFiles
 ): Promise<boolean> {
   const [realA, realB] = await Promise.all(
-    [a, b].map((target) => files.promises.realpath(target).catch(() => path.resolve(target)))
+    [a, b].map((target) => files.realpathKeepingBackslash(target).catch(() => path.resolve(target)))
   );
   return realA === realB;
 }
@@ -120,10 +120,10 @@ export async function ensurePathContained(
   /** As in isSameHostDirectory. */
   files: HostFiles = nodeHostFiles
 ): Promise<string> {
-  const containmentRootReal = await files.promises.realpath(containmentRoot);
+  const containmentRootReal = await files.realpathKeepingBackslash(containmentRoot);
   const candidateReal = options?.allowMissing
     ? await resolveRealPathAllowMissing(candidatePath, files)
-    : await files.promises.realpath(candidatePath);
+    : await files.realpathKeepingBackslash(candidatePath);
 
   if (!isPathInsideRoot(containmentRootReal, candidateReal)) {
     throw new Error("Path resolves outside containment root after symlink resolution.");
@@ -141,7 +141,7 @@ async function resolveRealPathAllowMissing(
 
   while (true) {
     try {
-      const realPath = await files.promises.realpath(currentPath);
+      const realPath = await files.realpathKeepingBackslash(currentPath);
       return missingSegments.length === 0 ? realPath : path.join(realPath, ...missingSegments);
     } catch (error) {
       if (!hasErrorCode(error, "ENOENT")) {
@@ -171,12 +171,12 @@ export async function resolveContainedSkillFilePath(
 
   const rootReal = options?.allowMissingLeaf
     ? await resolveRealPathAllowMissing(skillDir)
-    : await nodeHostFiles.promises.realpath(skillDir);
+    : await nodeHostFiles.realpathKeepingBackslash(skillDir);
   const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`;
 
   const targetReal = options?.allowMissingLeaf
     ? await resolveRealPathAllowMissing(requestedPath)
-    : await nodeHostFiles.promises.realpath(requestedPath);
+    : await nodeHostFiles.realpathKeepingBackslash(requestedPath);
 
   if (targetReal !== rootReal && !targetReal.startsWith(rootPrefix)) {
     throw new Error(

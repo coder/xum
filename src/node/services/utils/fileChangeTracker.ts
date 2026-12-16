@@ -1,8 +1,9 @@
 import { constants } from "fs";
-import { open, realpath, stat } from "fs/promises";
+import { open, stat } from "fs/promises";
 import assert from "@/common/utils/assert";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { createFileChangeNotificationMessageId } from "@/node/services/utils/messageIds";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /**
  * Represents a file's content and modification timestamp.
@@ -115,7 +116,7 @@ export class FileChangeTracker {
 
   private async canonicalize(filePath: string): Promise<string> {
     try {
-      return await realpath(filePath);
+      return await realpathKeepingBackslash(filePath);
     } catch {
       return filePath;
     }

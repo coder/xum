@@ -15,6 +15,7 @@ import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { acquireCrossProcessLock } from "@/node/utils/main/crossProcessLock";
 import writeFileAtomic from "@/node/utils/writeFileAtomic";
 import { parseArtifactRelativePath } from "./artifactStore";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /**
  * Cross-workspace artifact shelf (Artifacts M5c): pinned artifact copies shared by every
@@ -159,7 +160,10 @@ async function assertRealDirWithin(root: string, target: string): Promise<boolea
   try {
     const stat = await fs.lstat(target);
     if (!stat.isDirectory()) return false;
-    const [realRoot, realTarget] = await Promise.all([fs.realpath(root), fs.realpath(target)]);
+    const [realRoot, realTarget] = await Promise.all([
+      realpathKeepingBackslash(root),
+      realpathKeepingBackslash(target),
+    ]);
     const rel = path.relative(realRoot, realTarget);
     return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
   } catch {

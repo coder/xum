@@ -1359,6 +1359,24 @@
       }
     },
     {
+      "files": ["src/**/*.{ts,tsx}"],
+      "jsPlugins": [
+        {
+          "name": "local",
+          "specifier": "./eslint-local-rules.mjs"
+        }
+      ],
+      "rules": {
+        "local/no-raw-realpath": "error"
+      }
+    },
+    {
+      "files": ["**/*.test.ts", "**/*.test.tsx", "**/*.testHarness.ts", "src/node/utils/fs.ts"],
+      "rules": {
+        "local/no-raw-realpath": "off"
+      }
+    },
+    {
       "files": [
         "src/node/services/agentSession.ts",
         "src/node/services/aiService.ts",
@@ -1401,7 +1419,12 @@
               "@/node/utils/writeFileAtomic",
               {
                 "module": "@/node/utils/fs",
-                "names": ["ensurePrivateDir", "ensurePrivateDirSync"]
+                "names": [
+                  "ensurePrivateDir",
+                  "ensurePrivateDirSync",
+                  "realpathKeepingBackslash",
+                  "realpathKeepingBackslashSync"
+                ]
               },
               "@/node/runtime/CoderSSHRuntime",
               "@/node/runtime/DevcontainerRuntime",

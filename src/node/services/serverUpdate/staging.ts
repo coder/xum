@@ -20,6 +20,7 @@ import {
 import { verifyStagedDependencies } from "./lockfile";
 import { downloadArtifact, fetchArtifact, type RegistryRequest } from "./registry";
 import { nestShrinkwrap, pinnedDigests, shrinkwrapSchema, type Shrinkwrap } from "./shrinkwrap";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /**
  * Installs the stage's package.json and npm package-lock.json, which hold the already verified
@@ -180,11 +181,14 @@ export async function stageUpdate(
   if (resolveCliEntry(layout.launcher) !== layout.entry)
     throw new Error("Server launcher changed since startup");
   const parent = path.dirname(layout.workdir);
-  const active = await fs.realpath(layout.workdir);
+  const active = await realpathKeepingBackslash(layout.workdir);
   for (const entry of await fs.readdir(parent, { withFileTypes: true })) {
     if (!entry.isDirectory() || !entry.name.startsWith(SERVER_UPDATE_STAGING_PREFIX)) continue;
     const candidate = path.join(parent, entry.name);
-    if ((await fs.realpath(candidate)) !== active && (await ownsStage(candidate, layout)))
+    if (
+      (await realpathKeepingBackslash(candidate)) !== active &&
+      (await ownsStage(candidate, layout))
+    )
       await fs.rm(candidate, { recursive: true });
   }
   // A fresh, uniquely named directory: a foreign directory sharing the version's name can neither

@@ -3,6 +3,7 @@ import { constants as fsConstants, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ensurePathContained } from "@/node/services/tools/skillFileUtils";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /**
  * One entry of a plugin tree. `path` is relative to the plugin folder, with forward slashes, so a
@@ -154,11 +155,11 @@ async function walkPluginTree(
   quota: PluginTreeQuota,
   options: PluginTreeWalkOptions
 ): Promise<{ rootReal: string; records: PluginTreeRecord[] }> {
-  const rootReal = await fs.realpath(root);
+  const rootReal = await realpathKeepingBackslash(root);
   if (!(await fs.lstat(rootReal)).isDirectory()) throw treeChanged();
   const walk = new PluginTreeWalk(rootReal, quota, options);
   await walk.run();
-  if ((await fs.realpath(root)) !== rootReal) throw treeChanged();
+  if ((await realpathKeepingBackslash(root)) !== rootReal) throw treeChanged();
   return { rootReal, records: walk.records };
 }
 
