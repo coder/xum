@@ -289,6 +289,52 @@ describe("delegated turn completion parity", () => {
     expect(turn).toEqual(subAgent);
   });
 
+  // Known limit, kept for its own change (followups.md): a stream that stops at a tool boundary
+  // with no continuation left (finish reason "tool-calls" with a step-limit stop or a blocking
+  // context budget) asks a sub-agent to finish but still fails a turn, with no prompt and no
+  // budget charged. These rows pin both outcomes, so the change that brings a turn into recovery
+  // turns its rows red on purpose instead of drifting.
+  const TOOL_BOUNDARY_STOPS = [
+    {
+      stop: "a step-limit stop",
+      stopCause: { kind: "step-limit" as const },
+      turnError: "Workspace turn incomplete: step limit reached.",
+    },
+    {
+      stop: "a blocking context-budget stop",
+      stopCause: { kind: "context-budget" as const, decision: "block" as const },
+      turnError: "Workspace turn incomplete: context budget block; no continuation remains.",
+    },
+  ];
+  const TOOL_BOUNDARY_OUTCOME: Record<
+    DelegationPath,
+    (turnError: string) => { askedToFinish: boolean; status: string; error: unknown }
+  > = {
+    "sub-agent": () => ({ askedToFinish: true, status: "awaiting_report", error: undefined }),
+    "workspace turn": (turnError) => ({ askedToFinish: false, status: "error", error: turnError }),
+  };
+
+  test.each(
+    DELEGATION_PATHS.flatMap((delegation) =>
+      TOOL_BOUNDARY_STOPS.map((row) => ({ delegation, ...row }))
+    )
+  )("$delegation: $stop keeps its current outcome", async (row) => {
+    const work = await startDelegatedWork[row.delegation]();
+
+    await endStream(work, {
+      messageId: "msg-tool-boundary",
+      finishReason: "tool-calls",
+      parts: [],
+      metadata: { ...work.streamMetadata, stopCause: row.stopCause },
+    });
+
+    expect({
+      askedToFinish: promptsTo(work, RECOVERY_PROMPT_MARKER).length > 0,
+      status: await work.readStatus(),
+      error: (await creatorAwait(work))?.error,
+    }).toEqual(TOOL_BOUNDARY_OUTCOME[row.delegation](row.turnError));
+  });
+
   // The prompt continues the same delegated work: a turn's prompt carries the turn's correlation
   // (its wst_ handle and turn ID), so the stream it starts ends the same handle, and that stream's
   // final response is the work's report. The recovered stream carries only what the prompt's send
