@@ -261,9 +261,9 @@ describe("delegated turn completion parity", () => {
   // (its wst_ handle and turn ID), so the stream it starts ends the same handle, and that stream's
   // final response is the work's report. The recovered stream carries only what the prompt's send
   // carried, so a prompt without the correlation would leave the handle unsettled.
-  test.each(DELEGATION_PATHS)(
-    "%s: the final response after a recovery prompt is the work's report",
-    async (delegation) => {
+  test.each(DELEGATION_PATHS.map((delegation) => ({ delegation })))(
+    "$delegation: the final response after a recovery prompt is the work's report",
+    async ({ delegation }) => {
       const work = await startDelegatedWork[delegation]();
       await endStream(work, {
         messageId: "msg-unfinished",
