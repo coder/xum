@@ -1224,6 +1224,25 @@ function retireSettledOutcomeFields(next: WorkspaceTurnTaskHandleRecord): void {
  * target workspace's *current* stream, e.g. the manual message or /compact that superseded the
  * delegated turn. A restart-recovery interrupt gets no answer here (isSupersededRestartInterrupt).
  */
+/** interruptWorkspaceTurn's afterInterruptPersisted, for a record this call interrupted. */
+async function runAfterInterruptPersisted(
+  record: WorkspaceTurnTaskHandleRecord | undefined,
+  options:
+    | { afterInterruptPersisted?: (record: WorkspaceTurnTaskHandleRecord) => Promise<void> }
+    | undefined
+): Promise<void> {
+  const hook = options?.afterInterruptPersisted;
+  if (record == null || hook == null) return;
+  try {
+    await hook(record);
+  } catch (error: unknown) {
+    log.warn("interruptWorkspaceTurn: afterInterruptPersisted failed", {
+      handleId: record.handleId,
+      error: getErrorMessage(error),
+    });
+  }
+}
+
 function settledInterruptResult(
   record: WorkspaceTurnTaskHandleRecord
 ): Result<{ workspaceId: string }, string> | undefined {
@@ -5246,6 +5265,12 @@ export class WorkspaceTurnManager {
        * subsequent archive call.
        */
       suppressDisposableCleanup?: boolean;
+      /**
+       * Runs once this call persisted the interrupt, before the stream stop and the disposable
+       * cleanup, which may not settle: what must hold once the record reads interrupted (a
+       * suppressed wake) holds even when the stop never returns.
+       */
+      afterInterruptPersisted?: (record: WorkspaceTurnTaskHandleRecord) => Promise<void>;
     }
   ): Promise<Result<WorkspaceTurnInterruptResult, string>> {
     let workspaceId: string | undefined;
@@ -5348,6 +5373,7 @@ export class WorkspaceTurnManager {
       if (!result.success) {
         return result;
       }
+      await runAfterInterruptPersisted(interruptedRecord, options);
 
       if (shouldClearQueuedPrompt && workspaceId != null) {
         // Targeted removal: the queue can hold unrelated user messages before/behind

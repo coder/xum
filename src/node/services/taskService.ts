@@ -15559,25 +15559,33 @@ export class TaskService implements AgentTaskIntegration {
     }
   }
 
-  /** One turn of a tree Stop, as stopDescendantAgentTask ends a sub-agent's turn handle. */
+  /**
+   * One turn of a tree Stop, as stopDescendantAgentTask ends a sub-agent's turn handle. The turn
+   * owes its owner no wake, as a sub-agent the Stop ends does not: the suppression is written as
+   * soon as the interrupt is, before the stream stop that may never return, as Phase A writes a
+   * sub-agent's before Phase B stops its stream. Otherwise a restart while the stream hangs would
+   * recover the interrupted turn's wake and start the owner for work the user stopped.
+   */
   private async interruptTreeStopTurn(turn: WorkspaceTurnTaskHandleRecord): Promise<void> {
     const interrupted = await this.getWorkspaceTurnManager().interruptWorkspaceTurn(
       turn.ownerWorkspaceId,
       turn.handleId,
-      { scheduleQueueDrain: false }
+      {
+        scheduleQueueDrain: false,
+        afterInterruptPersisted: () =>
+          this.terminalAttention.suppressTerminalAttention({
+            ownerWorkspaceId: turn.ownerWorkspaceId,
+            sourceKind: "workspace_turn",
+            sourceId: turn.handleId,
+          }),
+      }
     );
     if (!interrupted.success) {
       log.warn("terminateAllDescendantAgentTasks: interruptWorkspaceTurn failed", {
         handleId: turn.handleId,
         error: interrupted.error,
       });
-      return;
     }
-    await this.terminalAttention.suppressTerminalAttention({
-      ownerWorkspaceId: turn.ownerWorkspaceId,
-      sourceKind: "workspace_turn",
-      sourceId: turn.handleId,
-    });
   }
 
   private async rollbackFailedTaskCreate(
@@ -17274,28 +17282,43 @@ export class TaskService implements AgentTaskIntegration {
 
   /**
    * A quiet delivery (TerminalWakeDeliveryMode): the wake's prompt joins the owner's history as
-   * the synthetic row a sent wake would be, and starts no turn. A prompt-free wake writes nothing:
-   * the sub-agent reports it is for are rows already. A failed write leaves the wake pending.
+   * a synthetic row the chat shows, as a sub-agent's report row does, and starts no turn. A
+   * prompt-free wake writes nothing: the sub-agent reports it is for are rows already. A failed
+   * write leaves the wake pending.
+   *
+   * The write is fenced as a sent wake's send is: no await separates the drain's revalidation
+   * from the context-mutation check and the append's write-lock request, so a reset or clear
+   * admitted later clears this row with the rest, and one in flight leaves the wake pending.
+   * Only a user-started turn reads the row, with the agent and tool policy the user chose; the
+   * wake's launch restrictions bound only the turn a wake starts, and this one starts none.
    */
   private async writeTerminalWakeIntoHistory(wake: TerminalWakeDelivery): Promise<void> {
-    const { ownerWorkspaceId } = wake;
+    if (wake.prompt.length > 0 && !(await this.appendQuietWakeRow(wake))) return;
     await this.markSuppressedTerminalWakesSuperseded(wake);
-    if (wake.prompt.length > 0) {
-      const message = createMuxMessage(createUserMessageId(), "user", wake.prompt, {
-        timestamp: Date.now(),
-        synthetic: true,
-      });
-      const appended = await this.historyService.appendToHistory(ownerWorkspaceId, message);
-      if (!appended.success) {
-        log.warn("Failed to write a stopped owner's wake into its history", {
-          ownerWorkspaceId,
-          error: appended.error,
-        });
-        return;
-      }
-      this.workspaceService.emitChatEvent(ownerWorkspaceId, { ...message, type: "message" });
-    }
     await this.markTerminalWakeDelivered(wake);
+  }
+
+  /** writeTerminalWakeIntoHistory's row; false when it was not written (the wake stays pending). */
+  private async appendQuietWakeRow(wake: TerminalWakeDelivery): Promise<boolean> {
+    const { ownerWorkspaceId } = wake;
+    // Left pending, as a refused send leaves a wake: a later drain revalidates it against the
+    // context the mutation leaves (a clear retires the workflow references it removes).
+    if (this.workspaceService.isContextMutating(ownerWorkspaceId)) return false;
+    const message = createMuxMessage(createUserMessageId(), "user", wake.prompt, {
+      timestamp: Date.now(),
+      synthetic: true,
+      uiVisible: true,
+    });
+    const appended = await this.historyService.appendToHistory(ownerWorkspaceId, message);
+    if (!appended.success) {
+      log.warn("Failed to write a stopped owner's wake into its history", {
+        ownerWorkspaceId,
+        error: appended.error,
+      });
+      return false;
+    }
+    this.workspaceService.emitChatEvent(ownerWorkspaceId, { ...message, type: "message" });
+    return true;
   }
 
   /** Nothing to send: marks the suppressed wakes superseded, and re-pokes when that changed state. */

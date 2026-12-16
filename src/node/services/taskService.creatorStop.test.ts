@@ -507,6 +507,20 @@ async function sendNext(fx: Fixture, results: readonly string[]): Promise<boolea
   return results.map((result) => seen.includes(result));
 }
 
+/**
+ * The creator's history rows that carry `text`, each read as the chat reads a row: a synthetic
+ * row is shown only when it is uiVisible (StreamingMessageAggregator's transcript filter).
+ */
+async function rowsCarrying(fx: Fixture, text: string): Promise<Array<{ shown: boolean }>> {
+  const history = await fx.historyService.getHistoryFromLatestBoundary(CREATOR);
+  assert(history.success, "the creator's history must be readable");
+  return history.data
+    .filter((message) => rowText(message).includes(text))
+    .map((message) => ({
+      shown: message.metadata?.synthetic !== true || message.metadata.uiVisible === true,
+    }));
+}
+
 /** A finished notify_on_terminal workflow run of the creator, as its durable run store holds it. */
 async function saveFinishedWorkflowRun(fx: Fixture, report: string): Promise<string> {
   const runId = "wfr_creator_stop";
@@ -576,6 +590,9 @@ interface ExpectedStopOutcome {
 
 /** Where the rule leaves open how a child's result reached the creator. */
 const OPEN: unknown = expect.any(Boolean);
+
+/** Rows a sent wake leaves to the session that runs it: the fake send here writes none. */
+const OPEN_ROWS: unknown = expect.any(Array);
 
 /**
  * Whether the creator's next user turn finds the child's result in its history. A result that
@@ -831,11 +848,22 @@ describe("a creator's Stop and the work it delegated", () => {
   test.each(rowsOf({ "a running background child": SCENARIOS["a running background child"] }))(
     "a hard Stop ends within the stop bound when $name's stream never stops on the $path path",
     async (row) => {
-      expect(await runHungStop(await fixture("hung"), row.launch)).toEqual({
+      const fx = await fixture("hung");
+      const outcome = await runHungStop(fx, row.launch);
+      // A restart while the stream still hangs: recovery re-enqueues the wake of every
+      // interrupted turn its owner was not told of, so the Stop must have suppressed it already.
+      const wakesBefore = wakesOf(fx).length;
+      await workspaceTurnManagerFor(
+        fx.taskService
+      ).recoverTerminalWorkspaceTurnAttentionNotifications();
+      fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+      await flushTerminalAttentionDrains(fx.taskService);
+      expect({ ...outcome, wakesAfterRestart: wakesOf(fx).slice(wakesBefore) }).toEqual({
         stop: "ended",
         phase: "stopped",
         latched: true,
         nextSend: "admitted",
+        wakesAfterRestart: [],
       });
     },
     ROW_TIMEOUT_MS
@@ -865,8 +893,8 @@ describe("a creator's Stop and the work it delegated", () => {
   // creator joins its history quietly, where the creator's next user turn reads it, and starts no
   // turn. Without a Stop, it wakes the creator.
   test.each([
-    { stop: "hard" as const, wakes: [], heard: true },
-    { stop: "none" as const, wakes: [`message:${CREATOR}`], heard: OPEN },
+    { stop: "hard" as const, wakes: [], heard: true, rows: [{ shown: true }] },
+    { stop: "none" as const, wakes: [`message:${CREATOR}`], heard: OPEN, rows: OPEN_ROWS },
   ])("a workflow run that ends after a $stop Stop of the idle creator", async (row) => {
     const fx = await fixture(`workflow-${row.stop}`);
     const report = "Workflow finished";
@@ -883,10 +911,39 @@ describe("a creator's Stop and the work it delegated", () => {
     // Delivered once: a drain after the next send owes the run nothing.
     fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
     await flushTerminalAttentionDrains(fx.taskService);
-    expect<unknown>({ wakes: wakesOf(fx).slice(wakesBefore), heard }).toEqual({
-      wakes: row.wakes,
-      heard: row.heard,
+    expect<unknown>({
+      wakes: wakesOf(fx).slice(wakesBefore),
+      heard,
+      rows: await rowsCarrying(fx, report),
+    }).toEqual({ wakes: row.wakes, heard: row.heard, rows: row.rows });
+  });
+
+  // A quiet row is fenced as a sent wake is: while a reset or clear of the creator's context is
+  // in flight, the row could land in the context it replaces, so the result waits; the drain
+  // after the clear writes it.
+  test("a workflow run's result waits out a context clear in flight while the creator is stopped", async () => {
+    const fx = await fixture("workflow-clear");
+    const report = "Workflow finished";
+    const runId = await saveFinishedWorkflowRun(fx, report);
+    await stopCreator(fx, "hard", undefined);
+    let mutating = true;
+    spyOn(fx.host.workspaceService, "isContextMutating").mockImplementation(() => mutating);
+    const wakesBefore = wakesOf(fx).length;
+    fx.taskService.noteWorkflowRunTerminalAttention({
+      ownerWorkspaceId: CREATOR,
+      runId,
+      status: "completed",
     });
+    await flushTerminalAttentionDrains(fx.taskService);
+    const duringClear = await rowsCarrying(fx, report);
+    mutating = false;
+    fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+    await flushTerminalAttentionDrains(fx.taskService);
+    expect<unknown>({
+      duringClear,
+      afterClear: await rowsCarrying(fx, report),
+      wakes: wakesOf(fx).slice(wakesBefore),
+    }).toEqual({ duringClear: [], afterClear: [{ shown: true }], wakes: [] });
   });
 
   // A workflow step's hard timeout ends what the run owns, its sub-agents, and nothing of its
