@@ -45,6 +45,19 @@ export const createUnknownSendMessageError = (raw: string): SendMessageError => 
   };
 };
 
+/** The errors that show their own message under the stream error type of the same name. */
+const SELF_TYPED_MESSAGE_TYPES = [
+  "context_budget_blocked",
+  "session_tape_replay",
+  "nothing_to_send",
+] as const satisfies ReadonlyArray<SendMessageError["type"] & StreamErrorType>;
+type SelfTypedMessageError = Extract<
+  SendMessageError,
+  { type: (typeof SELF_TYPED_MESSAGE_TYPES)[number] }
+>;
+const isSelfTypedMessageError = (error: SendMessageError): error is SelfTypedMessageError =>
+  (SELF_TYPED_MESSAGE_TYPES as readonly string[]).includes(error.type);
+
 /**
  * Formats a SendMessageError into a user-visible message and StreamErrorType
  * for display in the chat UI as a stream-error event.
@@ -52,6 +65,7 @@ export const createUnknownSendMessageError = (raw: string): SendMessageError => 
 export const formatSendMessageError = (
   error: SendMessageError
 ): { message: string; errorType: StreamErrorType } => {
+  if (isSelfTypedMessageError(error)) return { message: error.message, errorType: error.type };
   switch (error.type) {
     case "api_key_not_found": {
       const setupCopy = getCredentialSetupCopy(error.provider);
@@ -122,8 +136,6 @@ export const formatSendMessageError = (
         message: `Workspace is starting: ${error.message}`,
         errorType: "runtime_start_failed",
       };
-    case "context_budget_blocked":
-      return { message: error.message, errorType: "context_budget_blocked" };
     case "context_budget_exceeded": {
       // Share the display formatter so early-stop counts never appear as exact request sizes.
       const formatted = formatSendMessageErrorForDisplay(error);
@@ -145,8 +157,6 @@ export const formatSendMessageError = (
       return { message: EDIT_HISTORY_CHANGED_MESSAGE, errorType: "unknown" };
     case "plan_review_feedback_edit_blocked":
       return { message: error.message, errorType: "unknown" };
-    case "session_tape_replay":
-      return { message: error.message, errorType: "session_tape_replay" };
     case "plugin_blocked":
       return {
         message: formatPluginBlockedMessage(error.plugin, error.reason),

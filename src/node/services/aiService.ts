@@ -75,6 +75,7 @@ import { log } from "./log";
 import { nodeClock } from "@/node/utils/hostClock";
 import { resolveAgentForStream } from "./agentResolution";
 import { formatSendMessageError } from "./utils/sendMessageError";
+import { NOTHING_TO_SEND_MESSAGE, NoProviderRowsError } from "./messagePipeline";
 import {
   StreamManager,
   type TurnCompletion,
@@ -171,6 +172,14 @@ function attachedSnapshotBytes(requestBytes: number | undefined, response: unkno
   return responseBytes == null
     ? undefined
     : requestBytes + RESPONSE_FIELD_JSON_BYTES + responseBytes;
+}
+
+/** A build that found no row to send names that cause; any other throw stays unknown. */
+function buildFailure(error: unknown, context: string): SendMessageError {
+  if (error instanceof NoProviderRowsError) {
+    return { type: "nothing_to_send", message: NOTHING_TO_SEND_MESSAGE };
+  }
+  return { type: "unknown", raw: `${context}: ${getErrorMessage(error)}` };
 }
 
 export class AIService extends EventEmitter {
@@ -1170,7 +1179,7 @@ export class AIService extends EventEmitter {
         [Symbol.asyncDispose]: () => result.request[Symbol.asyncDispose](),
       });
     } catch (error) {
-      return Err({ type: "unknown", raw: "Failed to prepare request: " + getErrorMessage(error) });
+      return Err(buildFailure(error, "Failed to prepare request"));
     }
   }
 
@@ -1312,7 +1321,7 @@ export class AIService extends EventEmitter {
       const errorMessage = getErrorMessage(error);
       startupState.logSlowStreamStartup?.({ outcome: "error", errorMessage });
       log.error("Stream message error:", error);
-      return Err({ type: "unknown", raw: "Failed to stream message: " + errorMessage });
+      return Err(buildFailure(error, "Failed to stream message"));
     } finally {
       combinedAbortSignal.removeEventListener("abort", forwardCancellation);
       pendingStart.finish();

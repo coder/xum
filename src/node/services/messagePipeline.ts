@@ -60,6 +60,10 @@ import { log } from "./log";
 /** The rows of one provider request: never none, since a request sends at least one message. */
 export type ProviderRows = [MuxMessage, ...MuxMessage[]];
 
+/** What the user reads when a send has no row to send (SendMessageError `nothing_to_send`). */
+export const NOTHING_TO_SEND_MESSAGE =
+  "This chat has nothing to send: none of its messages reach the model. Send a message, or run /clear to start over.";
+
 /** A request builder found no row to send, so no provider request is made. */
 export class NoProviderRowsError extends Error {
   constructor(builder: string) {

@@ -9990,6 +9990,23 @@ describe("per-agent prompt cache TTL", () => {
     return { wireTtls: markerTtls(bodies[0]), envelopeTtl: envelope.data.anthropicCacheTtl };
   }
 
+  it("an empty send fails as nothing_to_send, with what to do, before any provider request", async () => {
+    using xumHome = new DisposableTempDir("ai-service-nothing-to-send");
+    const { service, workspaceId, modelString, bodies } = await createWireHarness(xumHome.path, {});
+    const result = await service.streamMessage({
+      messages: [],
+      workspaceId,
+      modelString,
+      thinkingLevel: "off",
+      agentId: "exec",
+    });
+    expect(result).toEqual({
+      success: false,
+      error: { type: "nothing_to_send", message: messagePipeline.NOTHING_TO_SEND_MESSAGE },
+    });
+    expect(bodies).toHaveLength(0);
+  });
+
   /** Sends one headless continuous-compaction summary, a Compact run, and returns its markers' ttls. */
   async function summarizeHead(input: WireInput): Promise<Array<string | undefined>> {
     using xumHome = new DisposableTempDir("ai-service-compact-cache-ttl");

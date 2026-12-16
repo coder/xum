@@ -60,6 +60,7 @@ struct StreamFailure: Hashable, Sendable {
         case "rate_limit": "Rate limited"
         case "context_exceeded", "context_budget_blocked": "Context window is full"
         case "model_refusal": "The model refused"
+        case "nothing_to_send": "Nothing to send"
         default: "Something went wrong"
         }
     }
