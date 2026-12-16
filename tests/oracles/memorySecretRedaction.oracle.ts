@@ -3567,6 +3567,23 @@ oracleProperty({
           },
         }),
       },
+      // A cut window stops before a run that could start a JWT and ends the text.
+      {
+        name: "a key pair that the cap cuts, above an open JWT run",
+        enters: ["secret crossing the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          ...generated,
+          head: [],
+          credential: {
+            shape: shapeNamed("password pair"),
+            body: "bcdfghjklmnpqrstvwxyz012",
+            lead: 0,
+          },
+          tail: [PIECES.indexOf("eyJhbGciOi")],
+          cut: true,
+          lineBreak: "\n",
+        }),
+      },
       // A quote that a key's line leaves open (`password="`) reads on to the quote of the curl
       // argument on the next line, and the key's value takes the header name glued behind it. The
       // cookie's value still runs through the word the shell joins behind its close, across the cap.
