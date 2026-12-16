@@ -3268,17 +3268,19 @@ export function checkReload(plan: Plan, observations: readonly Observation[]): V
 }
 
 /**
- * Each call whose streamed input Xum rejected, with the turn and step that made it (null: the
- * step a Stop came during, which no request of its turn follows).
+ * Each call whose streamed input Xum rejected, with the turn and step that made it (null: no
+ * request of its turn follows the step: a Stop came during it, or the request after it fails to
+ * build, PlanEnd `rejected`).
  */
 function rejectedInputCalls(plan: Plan): { turn: number; step: number | null; call: PlanCall }[] {
-  return plan.turns.flatMap((turn) =>
-    [...turn.steps, ...(turn.partial ? [turn.partial] : [])].flatMap((step, k) =>
+  return plan.turns.flatMap((turn) => {
+    const followed = turn.end.kind === "rejected" ? turn.steps.length - 1 : turn.steps.length;
+    return [...turn.steps, ...(turn.partial ? [turn.partial] : [])].flatMap((step, k) =>
       step.calls
         .filter((call) => REJECTED_INPUT_KINDS[call.kind] != null)
-        .map((call) => ({ turn: turn.index, step: k < turn.steps.length ? k : null, call }))
-    )
-  );
+        .map((call) => ({ turn: turn.index, step: k < followed ? k : null, call }))
+    );
+  });
 }
 
 /**

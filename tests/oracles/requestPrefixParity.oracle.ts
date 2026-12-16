@@ -331,6 +331,7 @@ import { replayChat, replayFailedWrite } from "./requestPrefixParityDriver";
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
 const DECISION_Q = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
 const DECISION_R7 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10";
+const DECISION_1512 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15";
 const L7_RULE =
   "For every chat whose native web searches ran on Anthropic Messages, the first request to another client sends each search as the client tool call and result Xum sent before #5887: the call's input, its results without `encrypted_content`, a failed search's error output, and an open one answered as interrupted.";
 /** Decision 10's clause for a request that no history row reaches (L5 judges it). */
@@ -944,6 +945,13 @@ const STATES = {
   "a deep key other than input and output": (plan: Plan) =>
     deepCalls(plan).some((call) => call.extra != null),
   "a streamed tool input over the bound": (plan: Plan) => calls(plan, "deep_input"),
+  // F2 in-turn: no request of its turn carries the call; the next turn's rebuild sends it first.
+  "a streamed tool input over the bound beside an untitled web search result": (plan: Plan) =>
+    plan.turns.some(
+      (turn) =>
+        turn.end.kind === "rejected" &&
+        turn.steps.at(-1)?.calls.some((call) => call.kind === "deep_input") === true
+    ),
   "a retry after a 413": (plan: Plan) =>
     after(plan, (previous, turn) => tooLarge(previous) && turn.start === "resume"),
   "a message after a 413": (plan: Plan) =>
@@ -2718,6 +2726,22 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
+    // The request after the step fails to build (F2 in-turn): the message's rebuild is the first
+    // request that carries the call.
+    name: "a streamed tool input over the bound beside an untitled web search result, then a message",
+    enters: [
+      "a streamed tool input over the bound beside an untitled web search result",
+      "a streamed tool input over the bound",
+      "a message after an untitled web search result",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        untitledSearch: true,
+        turns: [turn({ steps: [step({ calls: ["deep_input", "web_search"] })], next: "message" })],
+      }),
+  },
+  {
     // OpenAI names the step's reasoning and text by item_reference in-turn, its calls inline.
     name: "a streamed tool input over the bound after reasoning, on OpenAI",
     enters: ["a streamed tool input over the bound", "OpenAI item references"],
@@ -4241,8 +4265,8 @@ oracleProperty({
   law: {
     statement:
       "For every persisted row whose tool payload nests deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text in place of that payload, and nothing else changes; for every tool input the model streams deeper than that bound, every request sends the call's input as `{}` and its result carries the rejection text.",
-    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION}: (D4) for every persisted row whose tool payload nests deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text in place of that payload, and nothing else changes; L1's domain excludes such rows (Option A). ${DECISION_Q}: (Q1) a tool input Xum rejected (nested too deep) goes out as \`{}\` in-turn and on rebuild, and the oracle checks the rejection text in the result (D4 extended to inputs, Option A). MAX_TOOL_PAYLOAD_JSON_DEPTH counts the outermost container (src/constants/json.ts).`,
-    limits: `${SCOPE} L7's switched wake (a wake on OpenAI Responses after an Anthropic chat's final wake) is outside its domain: its model renders one client's requests, and L7 judges what that request sends of the chat's native web searches. A call's input travels only as an object (Anthropic's tool_use \`input\` is an object, https://docs.anthropic.com/en/api/messages; the OpenAI provider stringifies it into \`arguments\`), so the request carries a rejected input as \`{}\`, the form sanitizeToolInputs gives every input that is no object: the rejection text itself is seen in a result. A nested call's payload (code_execution's nestedCalls) and a key other than input and output never reach a request (convertToModelMessages reads a part's input and output), so this law sees only that they change nothing; the transcript's rejection of them is the UI's (ToolMessage.depthRejection.test.tsx). A payload at the bound goes out as any payload does: an input as written, an output in the provider sanitizer's form (providerOutputSanitization.ts). A streamed input past the bound is judged by its result's text, not its whole content: the rest is the AI SDK's invalid-input message, which L1-L3 hold to what the turn sent. Not generated: a deep payload in partial.json, a deep part of another tool than bash, a streamed input at the bound or of arrays, a deep output a tool returns today (StreamManager persists the depth-bounded form the turn sent, decision 7). ${EXCEPTIONS} ${NOT_GENERATED}`,
+    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION}: (D4) for every persisted row whose tool payload nests deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text in place of that payload, and nothing else changes; L1's domain excludes such rows (Option A). ${DECISION_Q}: (Q1) a tool input Xum rejected (nested too deep) goes out as \`{}\` in-turn and on rebuild, and the oracle checks the rejection text in the result (D4 extended to inputs, Option A). MAX_TOOL_PAYLOAD_JSON_DEPTH counts the outermost container (src/constants/json.ts). A streamed input beside an untitled web search result is judged first in the next turn's rebuild: ${DECISION_1512}.`,
+    limits: `${SCOPE} L7's switched wake (a wake on OpenAI Responses after an Anthropic chat's final wake) is outside its domain: its model renders one client's requests, and L7 judges what that request sends of the chat's native web searches. A call's input travels only as an object (Anthropic's tool_use \`input\` is an object, https://docs.anthropic.com/en/api/messages; the OpenAI provider stringifies it into \`arguments\`), so the request carries a rejected input as \`{}\`, the form sanitizeToolInputs gives every input that is no object: the rejection text itself is seen in a result. A nested call's payload (code_execution's nestedCalls) and a key other than input and output never reach a request (convertToModelMessages reads a part's input and output), so this law sees only that they change nothing; the transcript's rejection of them is the UI's (ToolMessage.depthRejection.test.tsx). A payload at the bound goes out as any payload does: an input as written, an output in the provider sanitizer's form (providerOutputSanitization.ts). A streamed input past the bound is judged by its result's text, not its whole content: the rest is the AI SDK's invalid-input message, which L1-L3 hold to what the turn sent. Beside an untitled web search result, no request of its turn carries it: the request after its step fails to build (${DECISION_R7}, F2 in-turn), so the next turn's rebuild is the first request judged. Not generated: a deep payload in partial.json, a deep part of another tool than bash, a streamed input at the bound or of arrays, a deep output a tool returns today (StreamManager persists the depth-bounded form the turn sent, decision 7). ${EXCEPTIONS} ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -4266,6 +4290,25 @@ oracleProperty({
       history: { constructed: "an older build's output over the bound, on Anthropic" },
       corrupt: (trace) =>
         deepResultSent(trace, "deep0", () => '{"deep":"[redacted deeply nested provider output]"}'),
+    },
+    {
+      // The message's rebuild is the only request that carries the call: its step's next request
+      // fails to build.
+      name: "a rebuild that answers a rejected input beside an untitled search without the rejection text",
+      law: "an over-deep payload becomes the rejection text",
+      history: {
+        constructed:
+          "a streamed tool input over the bound beside an untitled web search result, then a message",
+      },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) =>
+          rewrite(
+            body,
+            (block) => block.type === "tool_result" && block.tool_use_id === "t0s0c0",
+            "content",
+            (content) => content.replace(PAYLOAD_REJECTION, "invalid JSON")
+          )
+        ),
     },
     {
       // The SDK's invalid-input error about another text than the rejection: the call still never runs.

@@ -373,6 +373,13 @@ export interface ToolConfiguration {
   jsonSchemaChecker?: JsonSchemaChecker;
   /** A sub-agent (child task) workspace. */
   isSubagent?: boolean;
+  /**
+   * This stream runs work another agent delegated: a sub-agent's, a turn sent with
+   * task(kind: "workspace"), or any turn in a workspace a sub-agent's work created. Unlike
+   * isSubagent it holds per stream, so a workspace a top-level owner created serves the user's
+   * own turns as any workspace does. Such work arms no durable watcher.
+   */
+  delegatedWork?: boolean;
   /** A scratch chat (no repository). */
   scratchWorkspace?: boolean;
   /** Experiments inherited from parent (for subagent spawning) */

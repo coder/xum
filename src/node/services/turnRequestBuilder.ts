@@ -63,7 +63,11 @@ import type {
   SystemSectionRecords,
 } from "@/common/types/message";
 import type { AutoModelRoutingRecord } from "@/common/types/autoModelRouting";
-import { createMuxMessage, SYSTEM_SECTION_RECORD_FIELDS } from "@/common/types/message";
+import {
+  createMuxMessage,
+  parseWorkspaceTurnTaskCorrelation,
+  SYSTEM_SECTION_RECORD_FIELDS,
+} from "@/common/types/message";
 import type { MuxProviderOptions } from "@/common/types/providerOptions";
 import { secretsToRecord } from "@/common/types/secrets";
 import type { XumToolScope } from "@/common/types/toolScope";
@@ -129,6 +133,7 @@ import type {
 import type { ComputerUseService } from "@/node/services/computerUse/computerUseService";
 import type { DevToolsService } from "@/node/services/devToolsService";
 import type { ExperimentsService } from "@/node/services/experimentsService";
+import { isDelegatedWorkspace } from "@/node/config/delegatedWork";
 import { resolveWorkspaceModelFallbackChain } from "@/node/services/taskUtils";
 import type { TelemetryService } from "@/node/services/telemetryService";
 import {
@@ -1106,6 +1111,25 @@ function expectedCommonXumTools(
  */
 function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boolean): unknown {
   return legacyInvalid ? undefined : resolveTaskOutputSchema(metadata);
+}
+
+/**
+ * Whether the stream runs delegated work (ToolConfiguration.delegatedWork): the workspace is a
+ * sub-agent, the stream carries a delegated workspace turn's correlation, or the workspace's row
+ * says a sub-agent's work created it (isDelegatedWorkspace). The last also refuses the user's own
+ * turns there: a delegated turn's processes can wake the workspace after the turn settled, without
+ * its correlation, and nothing yet tells such a wake from the user's turn.
+ */
+function runsDelegatedWork(
+  metadata: WorkspaceMetadata,
+  muxMetadata: MuxMessageMetadata | undefined,
+  cfg: ReturnType<Config["loadConfigOrDefault"]>
+): boolean {
+  return (
+    Boolean(metadata.parentWorkspaceId) ||
+    parseWorkspaceTurnTaskCorrelation(muxMetadata) != null ||
+    isDelegatedWorkspace(cfg, metadata.id)
+  );
 }
 
 /**
@@ -2696,6 +2720,7 @@ export class TurnRequestBuilder {
       effectiveAgentId === "compact" ||
       muxMetadata?.type === "compaction-request" ||
       latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request";
+    const delegatedWork = runsDelegatedWork(metadata, muxMetadata, cfg);
     const turnToolMode = resolveTurnToolMode({
       workspace: bashOnlyWorkspaceInputOf({
         experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
@@ -2707,7 +2732,7 @@ export class TurnRequestBuilder {
       agentId: effectiveAgentId,
       planLike: agentIsPlanLike,
       desktop: isDesktopAgentChain(agentInheritanceChain),
-      isSubagentWorkspace,
+      delegatedWork,
       effectiveToolPolicy,
       callerToolPolicy: toolPolicy,
     });
@@ -3563,6 +3588,7 @@ export class TurnRequestBuilder {
       statusUpdateFallbackModel: modelString,
       goalToolContext,
       isSubagent: Boolean(metadata.parentWorkspaceId),
+      delegatedWork,
       scratchWorkspace: metadata.kind === "scratch",
       workflowAgentOutputSchema: agentReportOutputSchema(
         metadata,

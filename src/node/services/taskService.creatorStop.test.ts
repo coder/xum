@@ -1,0 +1,1063 @@
+/**
+ * A creator's hard Stop stops every delegated turn it owns, as it stops its sub-agents: a turn
+ * that task(kind: "workspace") sent, in a workspace it created or one it continues, and the
+ * sub-agents running under a workspace it created. A soft Stop stops neither.
+ *
+ * The Stop runs through the real WorkspaceService.interruptStream, which decides hard or soft and
+ * calls the real TaskService and WorkspaceTurnManager. Only the streams are fakes: a child streams
+ * until a stopStream ends it or it ends on its own with its result.
+ *
+ * Run: bun test ./src/node/services/taskService.creatorStop.test.ts
+ */
+import * as path from "path";
+import assert from "node:assert";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { Ok, type Result } from "@/common/types/result";
+import { TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS } from "@/constants/terminationTimeouts";
+import type { MuxMessage, WorkspaceTurnTaskCorrelation } from "@/common/types/message";
+import type { StreamEndEvent } from "@/common/types/stream";
+import type { Config } from "@/node/config";
+import { createStartedTurnHandle } from "@/node/services/agentSession.testHarness";
+import { HistoryService } from "@/node/services/historyService";
+import { TaskHandleStore } from "@/node/services/taskHandleStore";
+import type { TaskService } from "@/node/services/taskService";
+import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
+import type { StopStreamOptions } from "@/node/services/turnEngine/types";
+import type { WorkspaceTurnCreateArgs } from "@/node/services/workspaceTurnManager";
+import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
+import {
+  createAIServiceMocks,
+  createTestConfig,
+  createTestProject,
+  createWorkspaceServiceMocks,
+  findWorkspaceInConfig,
+  projectWorkspace,
+  saveWorkspaces,
+  streamAbort,
+  streamEnd,
+  testTaskSettings,
+  workspaceTurnManagerFor,
+  workspaceTurnMuxMetadata,
+  workspaceTurnRecord,
+} from "@/node/services/taskService.testHarness";
+import {
+  createConfigBackedRemoveMock,
+  createTaskServiceHarness,
+  createTaskServiceTestRoot,
+  flushTerminalAttentionDrains,
+  removeTaskServiceTestRoot,
+} from "@/node/services/taskService.shared.testHarness";
+import {
+  createFrontendWorkspaceMetadata,
+  createRealHostWorkspaceService,
+} from "@/node/services/workspaceService.testHarness";
+
+const CREATOR = "creator";
+/** A workspace an earlier turn of the creator created: mode "existing" may only target one. */
+const EXISTING = "existing";
+const MODEL = "anthropic:claude-opus-4-6";
+const ROW_TIMEOUT_MS = 30_000;
+
+/** What a user reads of a child: still running, ended with its result, or stopped for good. */
+type Phase = "running" | "settled" | "stopped" | `other:${string}`;
+type WaiterState = "none" | "pending" | "resolved" | "rejected";
+type StopKind = "hard" | "soft";
+/** When the child ends on its own, relative to the creator's Stop. */
+type Settles = "before" | "during" | "after";
+
+interface ChildOutcome {
+  /** Its stream is still live right after the Stop. */
+  live: boolean;
+  phase: Phase;
+  /** The creator's foreground wait on it, right after the Stop. */
+  waiter: WaiterState;
+  /** The creator's history holds its result before the creator's next user message. */
+  heardWithNextSend: boolean;
+}
+
+interface StopOutcome {
+  children: ChildOutcome[];
+  /** Turns the task tree started from the Stop on: wakes, reports, resumes. */
+  wakesSinceStop: string[];
+}
+
+interface Child {
+  workspaceId: string;
+  /** The text of its result, as the creator would read it. */
+  result: string;
+  /** Ends the child's stream on its own, with its result, when it still streams. */
+  settle: () => Promise<void>;
+  phase: () => Promise<Phase>;
+  waiter: () => WaiterState;
+}
+
+function track(wait: Promise<unknown> | undefined): () => WaiterState {
+  if (wait == null) return () => "none";
+  let state: WaiterState = "pending";
+  wait.then(
+    () => {
+      state = "resolved";
+    },
+    () => {
+      state = "rejected";
+    }
+  );
+  return () => state;
+}
+
+/** task(kind: "workspace") targets as WorkspaceService.create writes them: linked to the creator. */
+function createdTargetMock(config: Config, projectPath: string) {
+  let created = 0;
+  return mock(async (...args: Parameters<WorkspaceHost["create"]>) => {
+    const id = `made${created++}`;
+    const delegated = args[8]?.delegatedCreation;
+    await config.editConfig((cfg) => {
+      cfg.projects.get(projectPath)?.workspaces.push({
+        ...projectWorkspace(projectPath, id, id, { runtimeConfig: { type: "local" } }),
+        tags: args[7],
+        ...(delegated != null
+          ? { delegatedCreation: delegated, creatorWorkspaceId: delegated.ownerWorkspaceId }
+          : {}),
+      });
+      return cfg;
+    });
+    const metadata = createFrontendWorkspaceMetadata({
+      id,
+      name: id,
+      projectName: "repo",
+      projectPath,
+      namedWorkspacePath: path.join(projectPath, id),
+    });
+    return Ok({ metadata });
+  });
+}
+
+async function saveCreator(config: Config, projectPath: string): Promise<void> {
+  await saveWorkspaces(
+    config,
+    projectPath,
+    [
+      {
+        path: projectPath,
+        id: CREATOR,
+        name: "creator",
+        runtimeConfig: { type: "local" },
+        aiSettings: { model: MODEL, thinkingLevel: "high" },
+      },
+      projectWorkspace(projectPath, EXISTING, EXISTING, {
+        runtimeConfig: { type: "local" },
+        creatorWorkspaceId: CREATOR,
+      }),
+    ],
+    testTaskSettings()
+  );
+  await new TaskHandleStore(config).upsertWorkspaceTurn(
+    workspaceTurnRecord(CREATOR, EXISTING, "wst_made_existing", "completed", {
+      createdWorkspace: true,
+    })
+  );
+}
+
+async function createFixture(rootDir: string) {
+  const config = await createTestConfig(rootDir);
+  const projectPath = await createTestProject(rootDir, "repo", { initGit: false });
+  await saveCreator(config, projectPath);
+  const live = new Set<string>();
+  // A stop of one of these streams never settles while the run lasts: dispose releases it.
+  const hung = new Set<string>();
+  const hungStops = Promise.withResolvers<Result<void>>();
+  // A stopped stream reports its abort afterwards, as StreamManager does: a stop that names no
+  // reason is a "system" abort, which keeps a workspace turn resumable.
+  const aborts: Array<Promise<void>> = [];
+  // The creator's Stops, which dispose lets finish before it closes the creator's session.
+  const stops: Array<Promise<unknown>> = [];
+  const services: { taskService?: TaskService } = {};
+  const reportAbort = async (workspaceId: string, options: StopStreamOptions | undefined) => {
+    await Promise.resolve();
+    assert(services.taskService != null, "the stack must exist before a stream stops");
+    await streamAbort(services.taskService, {
+      type: "stream-abort",
+      workspaceId,
+      messageId: `${workspaceId}-stream`,
+      abortReason: options?.abortReason ?? "system",
+    });
+  };
+  const ai = createAIServiceMocks(config, {
+    isStreaming: mock((workspaceId: string) => live.has(workspaceId)),
+    stopStream: mock((workspaceId: string, options?: StopStreamOptions): Promise<Result<void>> => {
+      if (hung.has(workspaceId)) return hungStops.promise;
+      if (live.delete(workspaceId)) aborts.push(reportAbort(workspaceId, options));
+      return Promise.resolve(Ok(undefined));
+    }),
+  });
+  const host = createWorkspaceServiceMocks({
+    create: createdTargetMock(config, projectPath),
+    remove: createConfigBackedRemoveMock(config),
+  });
+  const historyService = new HistoryService(config);
+  const { taskService } = createTaskServiceHarness(config, {
+    aiService: ai.aiService,
+    workspaceService: host.workspaceService,
+    historyService,
+  });
+  services.taskService = taskService;
+  // The creator's next turn streams until the test ends.
+  const creatorTurn = new AbortController();
+  const creatorHost = createRealHostWorkspaceService({
+    config,
+    historyService,
+    aiServiceOverrides: {
+      streamMessage: mock(() =>
+        Promise.resolve(Ok(createStartedTurnHandle(creatorTurn.signal, "creator-next")))
+      ),
+    },
+  });
+  creatorHost.service.setAgentTaskIntegration(taskService);
+  // The creator's in-flight task tool call: a hard Stop aborts the creator's stream and with it
+  // this call's wait.
+  const toolCall = new AbortController();
+  return {
+    config,
+    projectPath,
+    live,
+    hung,
+    stops,
+    host,
+    historyService,
+    taskService,
+    creatorHost,
+    toolCall,
+    /** Waits until every stopped stream reported its abort. */
+    abortsReported: async () => {
+      while (aborts.length > 0) await Promise.all(aborts.splice(0));
+    },
+    dispose: async () => {
+      hungStops.resolve(Ok(undefined));
+      toolCall.abort();
+      await Promise.allSettled(stops);
+      creatorTurn.abort();
+      await creatorHost.dispose();
+    },
+  };
+}
+
+type Fixture = Awaited<ReturnType<typeof createFixture>>;
+
+const SUB_AGENT_PHASES: Record<string, Phase> = {
+  queued: "running",
+  running: "running",
+  awaiting_report: "running",
+  reported: "settled",
+  interrupted: "stopped",
+};
+
+const subAgentResult = (workspaceId: string) => `Report from ${workspaceId}`;
+const turnResult = (workspaceId: string) => `Answer from ${workspaceId}`;
+
+async function endSubAgentStream(fx: Fixture, workspaceId: string): Promise<void> {
+  if (!fx.live.delete(workspaceId)) return;
+  const reportMarkdown = subAgentResult(workspaceId);
+  await streamEnd(fx.taskService, {
+    type: "stream-end",
+    workspaceId,
+    messageId: `${workspaceId}-report`,
+    metadata: { model: MODEL, finishReason: "stop" },
+    parts: [
+      {
+        type: "dynamic-tool",
+        toolCallId: `${workspaceId}-report`,
+        toolName: "agent_report",
+        input: { reportMarkdown },
+        state: "output-available",
+        output: { success: true, report: { reportMarkdown } },
+      },
+      { type: "text", text: reportMarkdown },
+    ],
+  });
+}
+
+/** A running sub-agent of `parentWorkspaceId`; `foreground`: the creator's task call awaits it. */
+async function startSubAgent(
+  fx: Fixture,
+  parentWorkspaceId: string,
+  workspaceId: string,
+  foreground = false
+): Promise<Child> {
+  await fx.config.editConfig((cfg) => {
+    cfg.projects.get(fx.projectPath)?.workspaces.push(
+      projectWorkspace(fx.projectPath, workspaceId, workspaceId, {
+        runtimeConfig: { type: "local" },
+        parentWorkspaceId,
+        creatorWorkspaceId: parentWorkspaceId,
+        taskStatus: "running",
+        agentType: "explore",
+      })
+    );
+    return cfg;
+  });
+  fx.live.add(workspaceId);
+  const wait = foreground
+    ? fx.taskService.waitForAgentReport(workspaceId, {
+        abortSignal: fx.toolCall.signal,
+        requestingWorkspaceId: parentWorkspaceId,
+        backgroundOnMessageQueued: true,
+      })
+    : undefined;
+  return {
+    workspaceId,
+    result: subAgentResult(workspaceId),
+    settle: () => endSubAgentStream(fx, workspaceId),
+    phase: () => {
+      const status = findWorkspaceInConfig(fx.config, workspaceId)?.taskStatus ?? "missing";
+      return Promise.resolve(SUB_AGENT_PHASES[status] ?? `other:${status}`);
+    },
+    waiter: track(wait),
+  };
+}
+
+const TURN_PHASES: Record<string, Phase> = {
+  queued: "running",
+  starting: "running",
+  running: "running",
+  completed: "settled",
+};
+
+async function turnPhase(
+  fx: Fixture,
+  workspaceId: string,
+  correlation: WorkspaceTurnTaskCorrelation
+): Promise<Phase> {
+  const manager = workspaceTurnManagerFor(fx.taskService);
+  // Stopped for good: interrupted without an error, so a restart does not resume it.
+  if (await manager.isWorkspaceTurnStopped(workspaceId, correlation)) return "stopped";
+  const record = await manager.getWorkspaceTurnRecord(
+    correlation.ownerWorkspaceId,
+    correlation.taskHandleId
+  );
+  const status = record?.status ?? "missing";
+  return TURN_PHASES[status] ?? `other:${status}`;
+}
+
+async function endTurnStream(
+  fx: Fixture,
+  workspaceId: string,
+  correlation: WorkspaceTurnTaskCorrelation
+): Promise<void> {
+  if (!fx.live.delete(workspaceId)) return;
+  const event: StreamEndEvent = {
+    type: "stream-end",
+    workspaceId,
+    messageId: `${correlation.taskHandleId}-answer`,
+    metadata: {
+      model: MODEL,
+      agentId: "exec",
+      finishReason: "stop",
+      muxMetadata: workspaceTurnMuxMetadata(
+        correlation.ownerWorkspaceId,
+        correlation.taskHandleId,
+        correlation.turnId
+      ),
+    },
+    parts: [{ type: "text", text: turnResult(workspaceId) }],
+  };
+  await streamEnd(fx.taskService, event);
+}
+
+/**
+ * A running task(kind: "workspace") turn of `owner` (the creator by default), through the real
+ * createWorkspaceTurn. `foreground`: the creator's non-bridged task call awaits it (tools/task.ts).
+ */
+async function startTurn(
+  fx: Fixture,
+  workspace: WorkspaceTurnCreateArgs["workspace"],
+  foreground = false,
+  owner = CREATOR
+): Promise<Child> {
+  const manager = workspaceTurnManagerFor(fx.taskService);
+  const created = await manager.createWorkspaceTurn({
+    ownerWorkspaceId: owner,
+    prompt: "Continue.",
+    title: "Workspace turn",
+    attentionPolicy: foreground ? "blocking_until_terminal" : "notify_on_terminal",
+    workspace,
+    // The target's session accepts the prompt at once.
+    sendMessage: async (_workspaceId, _message, _options, internal) => {
+      await internal?.onAccepted?.();
+      return Ok(undefined);
+    },
+  });
+  assert(created.success, `createWorkspaceTurn failed: ${JSON.stringify(created)}`);
+  const { taskId, workspaceId } = created.data;
+  const record = await manager.getWorkspaceTurnRecord(owner, taskId);
+  assert(record?.status === "running", "the turn must be running");
+  const correlation = { ownerWorkspaceId: owner, taskHandleId: taskId, turnId: record.turnId };
+  fx.live.add(workspaceId);
+  const wait = foreground
+    ? manager.waitForWorkspaceTurn(taskId, {
+        abortSignal: fx.toolCall.signal,
+        requestingWorkspaceId: owner,
+        backgroundOnMessageQueued: true,
+      })
+    : undefined;
+  return {
+    workspaceId,
+    result: turnResult(workspaceId),
+    settle: () => endTurnStream(fx, workspaceId, correlation),
+    phase: () => turnPhase(fx, workspaceId, correlation),
+    waiter: track(wait),
+  };
+}
+
+/** A child that does not end on its own in this run: only a Stop ends it. */
+function keepsRunning(child: Child): Child {
+  return { ...child, settle: () => Promise.resolve() };
+}
+
+async function settleAll(children: readonly Child[]): Promise<void> {
+  // Leaves first, as a tree ends.
+  for (const child of [...children].reverse()) await child.settle();
+}
+
+/**
+ * The creator's Stop through WorkspaceService.interruptStream, with the options the Stop button
+ * sends for a hard Stop. `during` runs once the Stop began, before the creator's own stream
+ * stops; a hard Stop then aborts that stream, which ends the creator's in-flight tool call.
+ */
+function beginStop(
+  fx: Fixture,
+  stop: StopKind,
+  during: (() => Promise<void>) | undefined
+): ReturnType<Fixture["creatorHost"]["service"]["interruptStream"]> {
+  const session = fx.creatorHost.session(CREATOR);
+  const interrupt = session.interruptStream.bind(session);
+  const spy = spyOn(session, "interruptStream").mockImplementation(async (options) => {
+    await during?.();
+    if (options?.soft !== true) fx.toolCall.abort();
+    return interrupt(options);
+  });
+  const stopped = fx.creatorHost.service
+    .interruptStream(
+      CREATOR,
+      stop === "hard" ? { retireBashMonitorAttention: true } : { soft: true }
+    )
+    .finally(() => spy.mockRestore());
+  fx.stops.push(stopped);
+  return stopped;
+}
+
+async function stopCreator(
+  fx: Fixture,
+  stop: StopKind | "none",
+  during: (() => Promise<void>) | undefined
+): Promise<void> {
+  if (stop === "none") {
+    await during?.();
+    return;
+  }
+  const stopped = await beginStop(fx, stop, during);
+  expect(stopped.success).toBe(true);
+}
+
+/** Every turn the task tree started in a workspace: a message (wake, report) or a resume. */
+function wakesOf(fx: Fixture): string[] {
+  return [
+    ...fx.host.sendMessage.mock.calls.map((call) => `message:${String(call[0])}`),
+    ...fx.host.resumeStream.mock.calls.map((call) => `resume:${String(call[0])}`),
+  ];
+}
+
+async function readChildren(
+  children: readonly Child[],
+  fx: Fixture
+): Promise<Array<Omit<ChildOutcome, "heardWithNextSend">>> {
+  const outcomes: Array<Omit<ChildOutcome, "heardWithNextSend">> = [];
+  for (const child of children) {
+    outcomes.push({
+      live: fx.live.has(child.workspaceId),
+      phase: await child.phase(),
+      waiter: child.waiter(),
+    });
+  }
+  return outcomes;
+}
+
+type Launch = (fx: Fixture) => Promise<Child[]>;
+
+/** The text of a history row. */
+function rowText(message: MuxMessage): string {
+  return message.parts.map((part) => (part.type === "text" ? part.text : "")).join("\n");
+}
+
+/**
+ * The creator's next user send, through the real WorkspaceService; returns, per result, whether
+ * the history that send's turn sees holds it before the user's message.
+ */
+async function sendNext(fx: Fixture, results: readonly string[]): Promise<boolean[]> {
+  const next = await fx.creatorHost.service.sendMessage(CREATOR, "Next", {
+    model: MODEL,
+    agentId: "exec",
+  });
+  expect(next.success).toBe(true);
+  const history = await fx.historyService.getHistoryFromLatestBoundary(CREATOR);
+  assert(history.success, "the creator's history must be readable");
+  const userMessage = history.data.findLastIndex(
+    (message) => message.role === "user" && rowText(message) === "Next"
+  );
+  const seen = history.data.slice(0, userMessage).map(rowText).join("\n");
+  return results.map((result) => seen.includes(result));
+}
+
+/**
+ * The creator's history rows that carry `text`, each read as the chat reads a row: a synthetic
+ * row is shown only when it is uiVisible (StreamingMessageAggregator's transcript filter).
+ */
+async function rowsCarrying(fx: Fixture, text: string): Promise<Array<{ shown: boolean }>> {
+  const history = await fx.historyService.getHistoryFromLatestBoundary(CREATOR);
+  assert(history.success, "the creator's history must be readable");
+  return history.data
+    .filter((message) => rowText(message).includes(text))
+    .map((message) => ({
+      shown: message.metadata?.synthetic !== true || message.metadata.uiVisible === true,
+    }));
+}
+
+/** A finished notify_on_terminal workflow run of the creator, as its durable run store holds it. */
+async function saveFinishedWorkflowRun(fx: Fixture, report: string): Promise<string> {
+  const runId = "wfr_creator_stop";
+  const runStore = new WorkflowRunStore({ sessionDir: path.join(fx.config.sessionsDir, CREATOR) });
+  await runStore.createRun({
+    id: runId,
+    workspaceId: CREATOR,
+    workflow: {
+      name: "research",
+      description: "Research workflow",
+      scope: "built-in",
+      executable: true,
+    },
+    source: "export default function workflow() { return { reportMarkdown: 'done' }; }\n",
+    args: {},
+    attentionPolicy: "notify_on_terminal",
+    now: "2026-06-19T00:00:00.000Z",
+  });
+  await runStore.appendStatus(runId, "running", "2026-06-19T00:00:01.000Z");
+  await runStore.appendNextEvent(runId, {
+    type: "result",
+    at: "2026-06-19T00:00:02.000Z",
+    result: { reportMarkdown: report },
+  });
+  await runStore.appendStatus(runId, "completed", "2026-06-19T00:00:03.000Z");
+  return runId;
+}
+
+/**
+ * Launch, Stop, then the creator's next send once the backend settled what the Stop left, then
+ * for "after" the children end on their own, and the creator goes idle, which drains what is
+ * owed to it.
+ */
+async function runStop(
+  fx: Fixture,
+  launch: Launch,
+  stop: StopKind | "none",
+  settles: Settles
+): Promise<StopOutcome> {
+  const children = await launch(fx);
+  if (settles === "before") await settleAll(children);
+  await flushTerminalAttentionDrains(fx.taskService);
+  const wakesBefore = wakesOf(fx).length;
+  await stopCreator(fx, stop, settles === "during" ? () => settleAll(children) : undefined);
+  await fx.abortsReported();
+  const afterStop = await readChildren(children, fx);
+  await flushTerminalAttentionDrains(fx.taskService);
+  const heard = await sendNext(
+    fx,
+    children.map((child) => child.result)
+  );
+  if (settles === "after") await settleAll(children);
+  await fx.abortsReported();
+  fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+  await flushTerminalAttentionDrains(fx.taskService);
+  return {
+    children: afterStop.map((outcome, index) => ({ ...outcome, heardWithNextSend: heard[index] })),
+    wakesSinceStop: wakesOf(fx).slice(wakesBefore),
+  };
+}
+
+/** A StopOutcome where the rule leaves a field open: it holds a matcher (expect.any) there. */
+interface ExpectedStopOutcome {
+  children: Array<Record<keyof ChildOutcome, unknown>>;
+  wakesSinceStop: string[];
+}
+
+/** Where the rule leaves open how a child's result reached the creator. */
+const OPEN: unknown = expect.any(Boolean);
+
+/** Rows a sent wake leaves to the session that runs it: the fake send here writes none. */
+const OPEN_ROWS: unknown = expect.any(Array);
+
+/**
+ * Whether the creator's next user turn finds the child's result in its history. A result that
+ * came before the Stop reached the creator then, by its path's own means (a wake, a report row),
+ * as did one a foreground wait received (its tool result): both are left open.
+ */
+const HEARD_WITH_NEXT_SEND: Record<Settles, (foreground: boolean) => unknown> = {
+  before: () => OPEN,
+  during: (foreground) => (foreground ? OPEN : true),
+  after: () => false,
+};
+
+/**
+ * The hard-Stop rule: after a hard Stop no delegated result starts a creator turn, and a result
+ * that finished before or during the Stop reaches the creator with its next user-started turn. No
+ * child still streams. A child still running when the Stop reaches it reads stopped for good,
+ * and the creator's wait on it was rejected. A child that ended on its own keeps its result.
+ */
+function hardStopOutcome(children: readonly ChildSpec[], settles: Settles): ExpectedStopOutcome {
+  return {
+    children: children.map((child) =>
+      hardStopChildOutcome(child.foreground, child.settles ?? settles)
+    ),
+    wakesSinceStop: [],
+  };
+}
+
+function hardStopChildOutcome(
+  foreground: boolean,
+  settles: Settles
+): ExpectedStopOutcome["children"][number] {
+  const endedOnItsOwn = settles !== "after";
+  return {
+    live: false,
+    phase: endedOnItsOwn ? "settled" : "stopped",
+    waiter: foreground ? (endedOnItsOwn ? "resolved" : "rejected") : "none",
+    heardWithNextSend: HEARD_WITH_NEXT_SEND[settles](foreground),
+  };
+}
+
+/**
+ * A child of a scenario: whether the creator's task call awaits it, and, when it ends at another
+ * moment than the run's, that moment ("after": still running when the Stop reaches it).
+ */
+interface ChildSpec {
+  foreground: boolean;
+  settles?: Settles;
+}
+
+/**
+ * How long a step of a hung-stop row may run before the row reads it as hung. The Stop's own
+ * bound fires at once there (withImmediateStopBound), so a bounded step ends well within it.
+ */
+const HUNG_GUARD_MS = 5_000;
+
+type Guarded<T> = { settled: true; value: T } | { settled: false };
+
+async function guarded<T>(promise: Promise<T>): Promise<Guarded<T>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const hung = new Promise<Guarded<T>>((resolve) => {
+    timer = setTimeout(() => resolve({ settled: false }), HUNG_GUARD_MS);
+  });
+  try {
+    return await Promise.race([promise.then((value) => ({ settled: true as const, value })), hung]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Runs `body` with the Stop's per-stream bound (TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS) firing on
+ * a 0 ms macrotask, as taskService.lifecycle's hung-stop tests do: a stop that settles wins the
+ * race to it, and only one that never settles loses.
+ */
+async function withImmediateStopBound<T>(body: () => Promise<T>): Promise<T> {
+  const originalSetTimeout = globalThis.setTimeout;
+  const spy = spyOn(globalThis, "setTimeout").mockImplementation(((
+    handler: () => void,
+    timeout?: number
+  ) =>
+    originalSetTimeout(
+      handler,
+      timeout === TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS ? 0 : timeout
+    )) as typeof setTimeout);
+  try {
+    return await body();
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+/** A hard Stop of the creator while a child's stream never stops, and the creator's next send. */
+async function runHungStop(fx: Fixture, launch: Launch) {
+  const [child] = await launch(fx);
+  fx.hung.add(child.workspaceId);
+  return withImmediateStopBound(async () => {
+    const stop = await guarded(beginStop(fx, "hard", undefined));
+    const next = await guarded(
+      fx.creatorHost.service.sendMessage(CREATOR, "Next", { model: MODEL, agentId: "exec" })
+    );
+    return {
+      stop: stop.settled ? (stop.value.success ? "ended" : `failed: ${stop.value.error}`) : "hung",
+      phase: await child.phase(),
+      /** It keeps its stop latch: nothing starts a turn there before its stream stops. */
+      latched: fx.taskService.isWorkspaceStopInProgress(child.workspaceId),
+      nextSend: next.settled
+        ? next.value.success
+          ? "admitted"
+          : `refused: ${JSON.stringify(next.value.error)}`
+        : "hung",
+    };
+  });
+}
+
+describe("a creator's Stop and the work it delegated", () => {
+  let rootDir: string;
+  const fixtures: Fixture[] = [];
+  beforeEach(async () => {
+    rootDir = await createTaskServiceTestRoot();
+  });
+  afterEach(async () => {
+    for (const fx of fixtures.splice(0)) await fx.dispose();
+    await removeTaskServiceTestRoot(rootDir);
+  });
+
+  async function fixture(name: string): Promise<Fixture> {
+    const fx = await createFixture(path.join(rootDir, name));
+    fixtures.push(fx);
+    return fx;
+  }
+
+  /** Soft: nothing changes, so the outcome is that of the same run without a Stop. */
+  async function expectSoftStopChangesNothing(launch: Launch, settles: Settles): Promise<void> {
+    const stopped = await runStop(await fixture("soft"), launch, "soft", settles);
+    const unstopped = await runStop(await fixture("none"), launch, "none", settles);
+    expect(stopped).toEqual(unstopped);
+  }
+
+  type Path = "sub-agent" | "workspace turn";
+  interface Scenario {
+    /** The children, in launch order. */
+    children: ChildSpec[];
+    paths: Partial<Record<Path, Launch>>;
+  }
+
+  // Each scenario on the sub-agent path and on the workspace-turn path, with the same expected
+  // outcome. The workspace-turn children are what task(kind: "workspace") starts.
+  const SCENARIOS: Record<string, Scenario> = {
+    "a running background child": {
+      children: [{ foreground: false }],
+      paths: {
+        "sub-agent": async (fx) => [await startSubAgent(fx, CREATOR, "sub")],
+        "workspace turn": async (fx) => [await startTurn(fx, { mode: "new" })],
+      },
+    },
+    "a running child the creator awaits": {
+      children: [{ foreground: true }],
+      paths: {
+        "sub-agent": async (fx) => [await startSubAgent(fx, CREATOR, "sub", true)],
+        "workspace turn": async (fx) => [await startTurn(fx, { mode: "new" }, true)],
+      },
+    },
+    "a sub-agent running under a running child": {
+      children: [{ foreground: false }, { foreground: false }],
+      paths: {
+        "sub-agent": async (fx) => [
+          await startSubAgent(fx, CREATOR, "sub"),
+          await startSubAgent(fx, "sub", "grandchild"),
+        ],
+        "workspace turn": async (fx) => {
+          const target = await startTurn(fx, { mode: "new" });
+          return [target, await startSubAgent(fx, target.workspaceId, "grandchild")];
+        },
+      },
+    },
+    // Workspace turns only: a sub-agent has no disposable workspace. A disposable target is
+    // removed once its turn settles, so the Stop must reach the sub-agent below it first.
+    "a sub-agent running under a running disposable child": {
+      children: [{ foreground: false }, { foreground: false }],
+      paths: {
+        "workspace turn": async (fx) => {
+          const target = await startTurn(fx, { mode: "new", disposable: true });
+          return [target, await startSubAgent(fx, target.workspaceId, "grandchild")];
+        },
+      },
+    },
+    // A disposable target's own task(kind: "workspace") turn runs in a workspace it created.
+    "a turn running under a running disposable child's own turn": {
+      children: [{ foreground: false }, { foreground: false }],
+      paths: {
+        "workspace turn": async (fx) => {
+          const target = await startTurn(fx, { mode: "new", disposable: true });
+          return [target, await startTurn(fx, { mode: "new" }, false, target.workspaceId)];
+        },
+      },
+    },
+  };
+
+  /** One row per scenario and path. */
+  function rowsOf(scenarios: Record<string, Scenario>) {
+    return Object.entries(scenarios).flatMap(([name, scenario]) =>
+      Object.entries(scenario.paths).map(([pathName, launch]) => ({
+        name,
+        path: pathName,
+        children: scenario.children,
+        launch,
+      }))
+    );
+  }
+  const PARITY_ROWS = rowsOf(SCENARIOS);
+
+  test.each(PARITY_ROWS)(
+    "a hard Stop stops $name on the $path path, and starts no creator turn",
+    async (row) => {
+      const outcome = await runStop(await fixture("hard"), row.launch, "hard", "after");
+      expect<unknown>(outcome).toEqual(hardStopOutcome(row.children, "after"));
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // The creator's rule for a result that lands while its hard Stop runs: it starts no creator turn
+  // and reaches the creator with its next user-started turn. With a child the creator awaits still
+  // running, the result waits for the Stop to end that child before it can be delivered.
+  const DURING_SCENARIOS: Record<string, Scenario> = {
+    "a background child": SCENARIOS["a running background child"],
+    "a background child, while a child the creator awaits still runs,": {
+      children: [{ foreground: false }, { foreground: true, settles: "after" }],
+      paths: {
+        "sub-agent": async (fx) => [
+          await startSubAgent(fx, CREATOR, "sub"),
+          keepsRunning(await startSubAgent(fx, CREATOR, "awaited", true)),
+        ],
+        "workspace turn": async (fx) => [
+          await startTurn(fx, { mode: "new" }),
+          keepsRunning(await startTurn(fx, { mode: "new" }, true)),
+        ],
+      },
+    },
+  };
+
+  test.each(rowsOf(DURING_SCENARIOS))(
+    "$name that ends during a hard Stop reaches the creator with its next send on the $path path",
+    async (row) => {
+      const outcome = await runStop(await fixture("hard"), row.launch, "hard", "during");
+      expect<unknown>(outcome).toEqual(hardStopOutcome(row.children, "during"));
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A child whose stream never stops costs the creator's Stop at most the bound a sub-agent's
+  // stop has (TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS): the Stop ends, the child reads stopped
+  // for good and keeps its stop latch, and the creator's next send is admitted.
+  test.each(rowsOf({ "a running background child": SCENARIOS["a running background child"] }))(
+    "a hard Stop ends within the stop bound when $name's stream never stops on the $path path",
+    async (row) => {
+      const fx = await fixture("hung");
+      const outcome = await runHungStop(fx, row.launch);
+      // A restart while the stream still hangs: recovery re-enqueues the wake of every
+      // interrupted turn its owner was not told of, so the Stop must have suppressed it already.
+      const wakesBefore = wakesOf(fx).length;
+      await workspaceTurnManagerFor(
+        fx.taskService
+      ).recoverTerminalWorkspaceTurnAttentionNotifications();
+      fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+      await flushTerminalAttentionDrains(fx.taskService);
+      expect({ ...outcome, wakesAfterRestart: wakesOf(fx).slice(wakesBefore) }).toEqual({
+        stop: "ended",
+        phase: "stopped",
+        latched: true,
+        nextSend: "admitted",
+        wakesAfterRestart: [],
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // Startup recovery re-enqueues the wake of every interrupted turn its owner was not told of; the
+  // turns a hard Stop ended owe none (suppressTerminalAttention), so a restart wakes nobody.
+  test("a restart after a hard Stop starts no creator turn for the turns it stopped", async () => {
+    const fx = await fixture("restart");
+    const outcome = await runStop(
+      fx,
+      async (stopped) => [await startTurn(stopped, { mode: "new" })],
+      "hard",
+      "after"
+    );
+    expect<unknown>(outcome).toEqual(hardStopOutcome([{ foreground: false }], "after"));
+    const wakesBefore = wakesOf(fx).length;
+    await workspaceTurnManagerFor(
+      fx.taskService
+    ).recoverTerminalWorkspaceTurnAttentionNotifications();
+    fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+    await flushTerminalAttentionDrains(fx.taskService);
+    expect(wakesOf(fx).slice(wakesBefore)).toEqual([]);
+  });
+
+  // A workflow run's result is delegated work too: one that ends while a hard Stop holds the idle
+  // creator joins its history quietly, where the creator's next user turn reads it, and starts no
+  // turn. Without a Stop, it wakes the creator.
+  test.each([
+    { stop: "hard" as const, wakes: [], heard: true, rows: [{ shown: true }] },
+    { stop: "none" as const, wakes: [`message:${CREATOR}`], heard: OPEN, rows: OPEN_ROWS },
+  ])("a workflow run that ends after a $stop Stop of the idle creator", async (row) => {
+    const fx = await fixture(`workflow-${row.stop}`);
+    const report = "Workflow finished";
+    const runId = await saveFinishedWorkflowRun(fx, report);
+    const wakesBefore = wakesOf(fx).length;
+    await stopCreator(fx, row.stop, undefined);
+    fx.taskService.noteWorkflowRunTerminalAttention({
+      ownerWorkspaceId: CREATOR,
+      runId,
+      status: "completed",
+    });
+    await flushTerminalAttentionDrains(fx.taskService);
+    const [heard] = await sendNext(fx, [report]);
+    // Delivered once: a drain after the next send owes the run nothing.
+    fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+    await flushTerminalAttentionDrains(fx.taskService);
+    expect<unknown>({
+      wakes: wakesOf(fx).slice(wakesBefore),
+      heard,
+      rows: await rowsCarrying(fx, report),
+    }).toEqual({ wakes: row.wakes, heard: row.heard, rows: row.rows });
+  });
+
+  // A quiet row is fenced as a sent wake is: while a reset or clear of the creator's context is
+  // in flight, the row could land in the context it replaces, so the result waits; the drain
+  // after the clear writes it.
+  test("a workflow run's result waits out a context clear in flight while the creator is stopped", async () => {
+    const fx = await fixture("workflow-clear");
+    const report = "Workflow finished";
+    const runId = await saveFinishedWorkflowRun(fx, report);
+    await stopCreator(fx, "hard", undefined);
+    let mutating = true;
+    spyOn(fx.host.workspaceService, "isContextMutating").mockImplementation(() => mutating);
+    const wakesBefore = wakesOf(fx).length;
+    fx.taskService.noteWorkflowRunTerminalAttention({
+      ownerWorkspaceId: CREATOR,
+      runId,
+      status: "completed",
+    });
+    await flushTerminalAttentionDrains(fx.taskService);
+    const duringClear = await rowsCarrying(fx, report);
+    mutating = false;
+    fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+    await flushTerminalAttentionDrains(fx.taskService);
+    expect<unknown>({
+      duringClear,
+      afterClear: await rowsCarrying(fx, report),
+      wakes: wakesOf(fx).slice(wakesBefore),
+    }).toEqual({ duringClear: [], afterClear: [{ shown: true }], wakes: [] });
+  });
+
+  // The drain reads "quiet" before its awaits. A user send that lands meanwhile resumes the
+  // creator (resetAutoResumeCount, then its turn's stream), and that turn has already read its
+  // history: the result waits for the drain after the turn, which wakes the creator with it.
+  test("a workflow run's result that the creator's resumed turn cannot read stays owed", async () => {
+    const fx = await fixture("workflow-resumed");
+    const report = "Workflow finished";
+    const runId = await saveFinishedWorkflowRun(fx, report);
+    await stopCreator(fx, "hard", undefined);
+    spyOn(fx.host.workspaceService, "getWorkflowInvocationCurrentness").mockImplementation(() => {
+      // The user's next send, while the drain revalidates the run.
+      fx.taskService.resetAutoResumeCount(CREATOR);
+      fx.live.add(CREATOR);
+      return Promise.resolve("current");
+    });
+    const wakesBefore = wakesOf(fx).length;
+    fx.taskService.noteWorkflowRunTerminalAttention({
+      ownerWorkspaceId: CREATOR,
+      runId,
+      status: "completed",
+    });
+    await flushTerminalAttentionDrains(fx.taskService);
+    const duringTurn = {
+      rows: await rowsCarrying(fx, report),
+      wakes: wakesOf(fx).slice(wakesBefore),
+    };
+    // The resumed turn ends; the drain after it wakes the creator.
+    fx.live.delete(CREATOR);
+    fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+    await flushTerminalAttentionDrains(fx.taskService);
+    expect<unknown>({ duringTurn, wakes: wakesOf(fx).slice(wakesBefore) }).toEqual({
+      duringTurn: { rows: [], wakes: [] },
+      wakes: [`message:${CREATOR}`],
+    });
+  });
+
+  // A workflow step's hard timeout ends what the run owns, its sub-agents, and nothing of its
+  // creator tree: its delegated turns, and the sub-agents under the workspaces they run in, keep
+  // running. Pinned: whether a workflow-scoped Stop ends them is a decision of its own.
+  test("a workflow step's hard timeout ends its sub-agent and leaves its delegated work running", async () => {
+    const fx = await fixture("timeout");
+    await startSubAgent(fx, CREATOR, "step");
+    await fx.config.editConfig((cfg) => {
+      const step = cfg.projects.get(fx.projectPath)?.workspaces.find(({ id }) => id === "step");
+      if (step != null) step.workflowTask = { runId: "run1", stepId: "slow" };
+      return cfg;
+    });
+    const child = await startSubAgent(fx, "step", "child");
+    const turn = await startTurn(fx, { mode: "new" }, false, "step");
+    const under = await startSubAgent(fx, turn.workspaceId, "under");
+    await fx.taskService.failAgentTaskForHardTimeout("step", {
+      workflowRunId: "run1",
+      stepId: "slow",
+      inputHash: "hash",
+      reason: "timed out",
+    });
+    await fx.abortsReported();
+    const [childAfter, turnAfter, underAfter] = await readChildren([child, turn, under], fx);
+    expect({ child: childAfter, turn: turnAfter, under: underAfter }).toEqual({
+      child: { live: false, phase: "stopped", waiter: "none" },
+      turn: { live: true, phase: "running", waiter: "none" },
+      under: { live: true, phase: "running", waiter: "none" },
+    });
+  });
+
+  test.each(PARITY_ROWS)(
+    "a soft Stop leaves $name running on the $path path",
+    async (row) => {
+      await expectSoftStopChangesNothing(row.launch, "after");
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // The rule over every Stop kind, child kind and moment the child ends on its own. Calibration: a
+  // hard Stop that stops sub-agents but leaves delegated turns running fails the "after" row of
+  // every turn kind; one that also holds a background turn's result for a wake after the creator's
+  // next send fails their "during" rows. Every other row passes on it.
+  const CHILD_KINDS: Record<string, { foreground: boolean; launch: Launch }> = {
+    "sub-agent": {
+      foreground: false,
+      launch: async (fx) => [await startSubAgent(fx, CREATOR, "sub")],
+    },
+    "background turn": {
+      foreground: false,
+      launch: async (fx) => [await startTurn(fx, { mode: "new" })],
+    },
+    "foreground turn": {
+      foreground: true,
+      launch: async (fx) => [await startTurn(fx, { mode: "new" }, true)],
+    },
+    'mode "existing" turn': {
+      foreground: false,
+      launch: async (fx) => [await startTurn(fx, { mode: "existing", workspaceId: EXISTING })],
+    },
+  };
+  const STOP_KINDS: StopKind[] = ["hard", "soft"];
+  const SETTLES: Settles[] = ["before", "during", "after"];
+  const RULE_ROWS = STOP_KINDS.flatMap((stop) =>
+    Object.entries(CHILD_KINDS).flatMap(([kind, child]) =>
+      SETTLES.map((settles) => ({ stop, kind, settles, ...child }))
+    )
+  );
+
+  test.each(RULE_ROWS)(
+    "rule: a $stop Stop of the creator of a $kind that ends $settles it",
+    async (row) => {
+      if (row.stop === "soft") {
+        await expectSoftStopChangesNothing(row.launch, row.settles);
+        return;
+      }
+      const outcome = await runStop(await fixture("hard"), row.launch, "hard", row.settles);
+      expect<unknown>(outcome).toEqual(hardStopOutcome([row], row.settles));
+    },
+    ROW_TIMEOUT_MS
+  );
+});

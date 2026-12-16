@@ -864,6 +864,15 @@ const TaskAwaitToolArtifactsSchema = z
 export const COMPLETED_REPORT_REFETCH_NOTE =
   'Report persisted on disk; re-fetch anytime (even after context compaction) with task_await(task_ids: ["<id>"], timeout_secs: 0).';
 
+/**
+ * Why a workspace turn's handle hands back and applies no patch: its owner keeps one patch per
+ * target, made from every commit since the target's base, and here that patch may hold other
+ * turns' commits too. The target's own ID applies it.
+ */
+export function workspaceTurnSharedTargetNote(targetWorkspaceId: string): string {
+  return `This turn's commits cannot be told apart from others on workspace ${targetWorkspaceId}, so no patch is handed back for it; task_apply_git_patch with task_id "${targetWorkspaceId}" applies that workspace's whole patch, if it has one.`;
+}
+
 export const TaskAwaitToolCompletedResultSchema = z
   .object({
     status: z.literal("completed"),

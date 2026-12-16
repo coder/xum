@@ -64,6 +64,7 @@ export function createMockInitStateManager(): InitStateManager {
     endInit: mock(() => Promise.resolve()),
     clearInMemoryState: mock(() => undefined),
     getInitState: mock(() => undefined),
+    runWhenCheckoutReady: mock(() => false),
     readInitStatus: mock(() => Promise.resolve(null)),
     markCheckoutUnsanitized: mock(() => undefined),
     getUnsanitizedCheckoutError: mock(() => undefined),

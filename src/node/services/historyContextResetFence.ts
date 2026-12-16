@@ -20,11 +20,16 @@ export interface ContextResetFencePublication {
  * reset invalidates.
  */
 export interface HistoryContextResetFence {
-  /** Call under the history lock, after admission and before `messages` are appended. */
+  /**
+   * Call under the history lock, after admission and before `messages` are appended. Without a
+   * publication, `assertStillOwned` is the lock's own check, so a holder that lost the lock stops
+   * before it advances the generation of the successor's journal.
+   */
   beforeAppend(
     workspaceId: string,
     messages: readonly MuxMessage[],
-    publication?: ContextResetFencePublication
+    publication?: ContextResetFencePublication,
+    assertStillOwned?: () => Promise<void>
   ): Promise<void>;
 }
 
@@ -37,7 +42,8 @@ export class JournalContextResetFence implements HistoryContextResetFence {
   async beforeAppend(
     workspaceId: string,
     messages: readonly MuxMessage[],
-    publication?: ContextResetFencePublication
+    publication?: ContextResetFencePublication,
+    assertStillOwned?: () => Promise<void>
   ): Promise<void> {
     if (
       !messages.some((message) => getContextBoundaryKind(message) === CONTEXT_BOUNDARY_KINDS.RESET)
@@ -47,7 +53,7 @@ export class JournalContextResetFence implements HistoryContextResetFence {
     // recomputing a summary, but only the history receipt accepts input.
     await this.journalFor(workspaceId).advanceGenerationUnderHistoryLock(
       publication?.onGenerationAdvanced,
-      publication?.assertStillOwned,
+      publication?.assertStillOwned ?? assertStillOwned,
       publication?.isCurrent
     );
   }
