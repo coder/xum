@@ -48,40 +48,45 @@ export function applyToolPolicyToNames(toolNames: string[], policy?: ToolPolicy)
 }
 
 /**
- * `policy` limited to the tools `bound` enables: a tool stays enabled only where both enable it.
- * An automatic send applies the tool policy its turn launched with this way, so an edit to the
- * agent definition can narrow the next send's tools but cannot add any.
- *
- * The result is an ordinary policy, so every consumer applies it unchanged: `policy`'s rules come
- * first, then one `disable` rule for each `disable` rule of `bound`, matching the tools whose last
- * matching rule in `bound` it is. A `require` rule of `policy` keeps only the tools `bound`
- * enables: a required tool that `bound` disables is not offered and not required, so the stream
- * ends as it would without that requirement. `bound`'s own `require` rules count as `enable`.
+ * `names` that `policy` enables and `bound` enables too. An automatic send runs within the tool
+ * policy its turn launched with this way (launchToolPolicy.ts), so an edit to the agent definition
+ * can narrow the send's tools but cannot add any. The two policies are applied apart, each with its
+ * own regexes, never merged into one. A bound with a rule that does not compile enables nothing:
+ * the send runs without the bound's tools rather than with a guess at what the rule covered.
  */
-export function boundToolPolicy(policy: ToolPolicy | undefined, bound: ToolPolicy): ToolPolicy {
-  const group = (patterns: readonly string[]): string =>
-    patterns.map((pattern) => `(?:${pattern})`).join("|");
-  const disabledByBound = bound.flatMap((filter, index) => {
-    if (filter.action !== "disable") return [];
-    // A later enable or require rule of `bound` that matches the tool wins over this one.
-    const later = bound.slice(index + 1).filter((rule) => rule.action !== "disable");
-    const laterPatterns = later.map((rule) => rule.regex_match);
-    return [
-      laterPatterns.length === 0
-        ? `(?:${filter.regex_match})`
-        : `(?!(?:${group(laterPatterns)})$)(?:${filter.regex_match})`,
-    ];
-  });
-  if (disabledByBound.length === 0) return policy ?? [];
-  const anyDisabled = group(disabledByBound);
-  return [
-    ...(policy ?? []).map((filter) =>
-      filter.action === "require"
-        ? { ...filter, regex_match: `(?!(?:${anyDisabled})$)(?:${filter.regex_match})` }
-        : filter
-    ),
-    ...disabledByBound.map((regex_match) => ({ regex_match, action: "disable" as const })),
-  ];
+export function applyBoundedToolPolicyToNames(
+  names: string[],
+  policy: ToolPolicy | undefined,
+  bound: ToolPolicy | undefined
+): string[] {
+  const enabled = applyToolPolicyToNames(names, policy);
+  if (bound == null) return enabled;
+  const allowed = new Set(boundEnabledNames(enabled, bound));
+  return enabled.filter((name) => allowed.has(name));
+}
+
+function boundEnabledNames(names: string[], bound: ToolPolicy): string[] {
+  try {
+    return applyToolPolicyToNames(names, bound);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * `policy`'s require patterns, keeping under a bound only those that still name a tool among
+ * `offered` that both policies enable: a required tool the bound disables is not offered, so it
+ * is not required either. Without a bound this is buildRequiredToolPatterns.
+ */
+export function buildBoundedRequiredToolPatterns(
+  policy: ToolPolicy | undefined,
+  bound: ToolPolicy | undefined,
+  offered: string[]
+): RegExp[] {
+  const patterns = buildRequiredToolPatterns(policy);
+  if (bound == null) return patterns;
+  const callable = applyBoundedToolPolicyToNames(offered, policy, bound);
+  return patterns.filter((pattern) => callable.some((name) => pattern.test(name)));
 }
 
 /**
@@ -109,9 +114,12 @@ export function buildRequiredToolPatterns(policy?: ToolPolicy): RegExp[] {
  */
 export function applyToolPolicy(
   tools: Record<string, Tool>,
-  policy?: ToolPolicy
+  policy?: ToolPolicy,
+  bound?: ToolPolicy
 ): Record<string, Tool> {
-  const enabledToolNames = new Set(applyToolPolicyToNames(Object.keys(tools), policy));
+  const enabledToolNames = new Set(
+    applyBoundedToolPolicyToNames(Object.keys(tools), policy, bound)
+  );
   // new_context only makes sense when the agent can save its checkpoint (memory) and read the
   // sealed window back (session_history): without either, a fresh window could not recover.
   if (!enabledToolNames.has("session_history") || !enabledToolNames.has("memory")) {

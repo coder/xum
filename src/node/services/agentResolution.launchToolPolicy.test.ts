@@ -6,7 +6,7 @@ import { describe, expect, test } from "bun:test";
 import type { ProjectsConfig } from "@/common/types/project";
 import type { WorkspaceMetadata } from "@/common/types/workspace";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
-import { applyToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
+import { applyBoundedToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { nodeRuntimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
@@ -103,13 +103,17 @@ async function setUp(tempDir: DisposableTempDir, shape: Shape) {
       emitError: () => undefined,
       ...extra,
     });
-  return { agentFile, resolve, record };
+  return { agentFile, resolve, record, entry };
 }
 
 function toolsOf(result: Awaited<ReturnType<typeof resolveAgentForStream>>): string[] {
   expect(result.success).toBe(true);
   if (!result.success) return [];
-  return applyToolPolicyToNames(TOOLS, result.data.effectiveToolPolicy);
+  return applyBoundedToolPolicyToNames(
+    TOOLS,
+    result.data.effectiveToolPolicy,
+    result.data.launchBound
+  );
 }
 
 describe("an automatic send keeps the tool policy its turn launched with", () => {
@@ -197,6 +201,33 @@ describe("an automatic send keeps the tool policy its turn launched with", () =>
     const finish = await resolve({ requestedAgentId: "exec", strictAgentResolution: true });
     expect(toolsOf(finish)).toEqual(TOOLS);
   });
+
+  // A stored launch that fails the schema, or whose regex does not compile, bounds to no tools:
+  // dropping it would run the automatic send unbounded. The user's next launch replaces it.
+  const MALFORMED: Array<[string, unknown]> = [
+    ["only an agent id", { agentId: "editor" }],
+    ["a string tool policy", { agentId: "editor", toolPolicy: "bash" }],
+    ["a null rule", { agentId: "editor", toolPolicy: [null] }],
+    [
+      "a regex that does not compile",
+      { agentId: "editor", toolPolicy: [{ regex_match: "(", action: "enable" }] },
+    ],
+  ];
+  for (const [name, stored] of MALFORMED) {
+    test(`a stored launch with ${name} bounds the automatic send to no tools until the next launch`, async () => {
+      using tempDir = new DisposableTempDir("launch-tool-policy");
+      const { resolve, record, entry } = await setUp(tempDir, "goal continuation");
+      Object.assign(entry, { launchToolPolicy: stored });
+      expect(toolsOf(await resolve({ automaticGoalTurn: true }))).toEqual([]);
+      const launch = await resolve({ launchesTurn: true });
+      expect(toolsOf(launch)).toEqual(["file_read", "file_edit_replace_string"]);
+      record(launch);
+      expect(toolsOf(await resolve({ automaticGoalTurn: true }))).toEqual([
+        "file_read",
+        "file_edit_replace_string",
+      ]);
+    });
+  }
 
   test("the user's next turn reads the edited definition", async () => {
     using tempDir = new DisposableTempDir("launch-tool-policy");

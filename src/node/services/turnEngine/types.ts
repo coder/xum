@@ -317,6 +317,8 @@ export interface StreamRequestConfig {
   /** Step 0's budget anchor: the previous turn's provider count (createTurnBudgetAnchor). */
   contextBudgetTurnAnchor?: TurnBudgetAnchor;
   toolPolicy?: ToolPolicy;
+  /** The launch policy the turn runs within, applied apart from toolPolicy (launchToolPolicy.ts). */
+  toolPolicyBound?: ToolPolicy;
   /**
    * Tool-search deferral state. Owned and mutated by
    * aiService/tool_catalog_search.execute; prepareStep reads it each step to

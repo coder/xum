@@ -9,26 +9,59 @@ import { isDeepStrictEqual } from "node:util";
 
 import type { ProjectsConfig, Workspace as WorkspaceConfigEntry } from "@/common/types/project";
 import type { MuxMessage } from "@/common/types/message";
-import { boundToolPolicy, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
+import { WorkspaceConfigSchema } from "@/common/schemas/project";
+import { applyToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import { CONFIG_UNCHANGED, type Config } from "@/node/config";
 import { log } from "@/node/services/log";
 import { findWorkspaceEntry } from "@/node/services/taskUtils";
 
 export type LaunchToolPolicy = NonNullable<WorkspaceConfigEntry["launchToolPolicy"]>;
 
+/** A launch policy that enables no tool: what a stored record that fails to parse bounds to. */
+const NO_TOOLS: ToolPolicy = [{ regex_match: ".*", action: "disable" }];
+
 /**
- * The agent's policy for this send: as the definition reads when the send launches its turn,
- * else limited to the workspace's stored launch policy (none stored: the definition's).
+ * The workspace's stored launch. A stored value that fails the schema, or holds a rule whose regex
+ * does not compile, reads as a launch whose bound enables no tool: dropping it would let the
+ * next automatic send run unbounded. The user's next launch overwrites it.
  */
-export function launchBoundToolPolicy(
-  definitionToolPolicy: ToolPolicy,
-  send: { launchesTurn?: boolean; cfg: ProjectsConfig; workspaceId: string }
-): ToolPolicy {
-  if (send.launchesTurn === true) return definitionToolPolicy;
-  const stored = findWorkspaceEntry(send.cfg, send.workspaceId)?.workspace.launchToolPolicy;
-  return stored == null
-    ? definitionToolPolicy
-    : boundToolPolicy(definitionToolPolicy, stored.toolPolicy);
+export function storedLaunchToolPolicy(
+  cfg: ProjectsConfig,
+  workspaceId: string
+): LaunchToolPolicy | undefined {
+  const raw: unknown = findWorkspaceEntry(cfg, workspaceId)?.workspace.launchToolPolicy;
+  if (raw == null) return undefined;
+  const parsed = WorkspaceConfigSchema.shape.launchToolPolicy.safeParse(raw);
+  if (parsed.success && parsed.data != null && compiles(parsed.data.toolPolicy)) return parsed.data;
+  return { agentId: agentIdOf(raw), toolPolicy: NO_TOOLS };
+}
+
+function compiles(policy: ToolPolicy): boolean {
+  try {
+    // Compiles every rule's regex; an empty name list matches nothing.
+    applyToolPolicyToNames([], policy);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function agentIdOf(raw: unknown): string {
+  const agentId = (raw as { agentId?: unknown } | null)?.agentId;
+  return typeof agentId === "string" ? agentId : "";
+}
+
+/**
+ * The bound this send runs within: none when the send launches its turn (its tools come from the
+ * definition as read now), else the workspace's stored launch policy (none stored: none).
+ */
+export function launchBoundOf(send: {
+  launchesTurn?: boolean;
+  cfg: ProjectsConfig;
+  workspaceId: string;
+}): ToolPolicy | undefined {
+  if (send.launchesTurn === true) return undefined;
+  return storedLaunchToolPolicy(send.cfg, send.workspaceId)?.toolPolicy;
 }
 
 /** A send's view of its turn's launch: its user row, the stored launch, and whether it launches. */
@@ -45,23 +78,24 @@ export function readTurnLaunch(
   workspaceId: string
 ): TurnLaunch {
   const turnUserRow = findTurnUserRow(messages, turnUserRowId);
-  const stored = findWorkspaceEntry(cfg, workspaceId)?.workspace.launchToolPolicy;
+  const stored = storedLaunchToolPolicy(cfg, workspaceId);
   return { turnUserRow, stored, launchesTurn: sendLaunchesTurn(turnUserRow, stored) };
 }
 
 /**
  * Records a launching send's agent policy before its turn streams, so the turn's automatic sends
- * find it. A compaction turn records nothing (its follow-up is the launch's working turn and
- * records its own agent), and neither does an admission-only build, which streams nothing.
+ * find it. Called when a prepared request starts, so a request prepared ahead of its start (an
+ * on-send rollover) records too. A compaction turn records nothing: its follow-up is the launch's
+ * working turn and records its own agent.
  */
 export async function recordTurnLaunch(
   config: Pick<Config, "editConfigIfChanged">,
   workspaceId: string,
   launch: TurnLaunch,
   resolved: { agentId: string; toolPolicy: ToolPolicy },
-  turn: { compaction: boolean; admissionOnly: boolean | undefined }
+  turn: { compaction: boolean }
 ): Promise<void> {
-  if (!launch.launchesTurn || turn.compaction || turn.admissionOnly === true) return;
+  if (!launch.launchesTurn || turn.compaction) return;
   await recordLaunchToolPolicy(
     config,
     workspaceId,

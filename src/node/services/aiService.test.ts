@@ -19,6 +19,7 @@ import { createTestHistoryService } from "./testHistoryService";
 import { createMemoryHost } from "@/node/services/hostFiles/memoryHostFiles.testHarness";
 import { fakeRuntimeFactory } from "@/node/services/runtimeFactory/fakeRuntimeFactory.testHarness";
 import {
+  applyBoundedToolPolicyToNames,
   applyToolPolicyToNames,
   buildRequiredToolPatterns,
   type ToolPolicy,
@@ -418,6 +419,7 @@ function resolvedAgentResultFor(
     data: {
       effectiveAgentId: "exec",
       agentToolPolicy: [],
+      launchBound: undefined,
       agentDefinition: {
         id: "exec",
         scope: "built-in",
@@ -3331,9 +3333,10 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         expect(harness.startStreamCalls).toHaveLength(before + 1);
         // Tools outside the active policy stay advertised but refuse at execution (#5253).
         const started = harness.startStreamCalls[before];
-        return applyToolPolicyToNames(
+        return applyBoundedToolPolicyToNames(
           Object.keys(started?.tools ?? {}),
-          started?.toolPolicy
+          started?.toolPolicy,
+          started?.toolPolicyBound
         ).sort();
       };
       const recorded = () =>
@@ -3341,7 +3344,21 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
           .loadConfigOrDefault()
           .projects.get(projectPath)
           ?.workspaces.find((entry) => entry.id === workspaceId)?.launchToolPolicy;
-      return { xumHome, agentFile, stream, recorded };
+      // The on-send rollover path: the request is prepared first, then started (C1).
+      const prepareThenStart = async (messages: Array<ReturnType<typeof createMuxMessage>>) => {
+        const opts = {
+          messages,
+          workspaceId,
+          modelString: "openai:gpt-5.2",
+          thinkingLevel: "off" as const,
+          agentId: "editor",
+        };
+        const prepared = await harness.service.prepareStreamMessage(opts);
+        if (!prepared.success) throw new Error("prepare failed");
+        await using request = prepared.data;
+        expect((await request.start(opts)).success).toBe(true);
+      };
+      return { xumHome, agentFile, stream, recorded, prepareThenStart };
     }
 
     it("a goal continuation after an edit that adds bash runs without bash; the user's next send gets it", async () => {
@@ -3363,6 +3380,16 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         "file_read",
       ]);
       expect(recorded()).toMatchObject({ agentId: "editor", turnUserRowId: "next" });
+    });
+
+    it("a launch prepared ahead of its start records when it starts", async () => {
+      const { xumHome, stream, recorded, prepareThenStart } = await setUp("prepared");
+      using _home = xumHome;
+      const first = createMuxMessage("first", "user", "edit the file", { launchId: "first" });
+      expect(await stream([first], false)).toEqual(["file_read"]);
+      const second = createMuxMessage("second", "user", "and this one", { launchId: "second" });
+      await prepareThenStart([first, second]);
+      expect(recorded()?.turnUserRowId).toBe("second");
     });
 
     it("a retry of the launch row after the edit runs without bash", async () => {

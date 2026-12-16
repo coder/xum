@@ -45,7 +45,7 @@ import { resolveAgentAiSettingsChain } from "@/node/services/agentDefinitions/re
 import { resolveToolPolicyForAgent } from "@/node/services/agentDefinitions/resolveToolPolicy";
 import { log } from "./log";
 import { getTaskDepthFromConfig } from "./taskUtils";
-import { launchBoundToolPolicy } from "./launchToolPolicy";
+import { launchBoundOf } from "./launchToolPolicy";
 import { createAssistantMessageId } from "./utils/messageIds";
 import { isCompactionRequestMetadata } from "./contextManagement/compactionRequests";
 import type { MuxMessage } from "@/common/types/message";
@@ -125,6 +125,11 @@ export interface AgentResolutionResult {
   shouldDisableTaskToolsForDepth: boolean;
   /** The agent's own tool policy, before the caller's: what a launch records (launchesTurn). */
   agentToolPolicy: ToolPolicy;
+  /**
+   * The launch policy this send runs within, applied apart from effectiveToolPolicy: a tool is
+   * enabled only where both enable it (applyBoundedToolPolicyToNames). None for a launch.
+   */
+  launchBound: ToolPolicy | undefined;
   /** Composed tool policy: agent → caller (in application order). */
   effectiveToolPolicy: ToolPolicy | undefined;
   /**
@@ -628,8 +633,9 @@ export async function resolveAgentForStream(
     isSubagent: isSubagentWorkspace,
     disableTaskToolsForDepth: shouldDisableTaskToolsForDepth,
   });
+  const agentToolPolicy = definitionToolPolicy;
   // A send that launches no turn runs with at most its launch's tools (see launchesTurn).
-  const agentToolPolicy = launchBoundToolPolicy(definitionToolPolicy, opts);
+  const launchBound = launchBoundOf(opts);
 
   const { composeWithCallerPolicy, composeForUnion } =
     createCallerPolicyComposers(callerToolPolicy);
@@ -746,6 +752,7 @@ export async function resolveAgentForStream(
   return Ok({
     effectiveAgentId,
     agentToolPolicy,
+    launchBound,
     agentDefinition,
     agentDiscoveryRuntime,
     agentDiscoveryPath,

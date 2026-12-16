@@ -550,6 +550,7 @@ export class RefusalFallback {
       maxOutputTokens: fallbackState.original.maxOutputTokens,
       callSettingsOverrides: prepared.callSettingsOverrides,
       toolPolicy: streamInfo.request.toolPolicy,
+      toolPolicyBound: streamInfo.request.toolPolicyBound,
       hasQueuedMessages: streamInfo.request.hasQueuedMessages,
       getQueuedInputStopCause: streamInfo.request.getQueuedInputStopCause,
       queueSettledStepInput: streamInfo.request.queueSettledStepInput,

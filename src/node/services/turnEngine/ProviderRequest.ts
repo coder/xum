@@ -73,6 +73,7 @@ export interface StreamRequestOptions {
   maxOutputTokens?: number;
   callSettingsOverrides?: ResolvedCallSettingsOverrides;
   toolPolicy?: ToolPolicy;
+  toolPolicyBound?: ToolPolicy;
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   getQueuedInputStopCause?: () => QueuedInputStopCause | undefined;
   queueSettledStepInput?: () => Promise<void>;
@@ -318,6 +319,7 @@ export class ProviderRequest {
       maxOutputTokens,
       callSettingsOverrides,
       toolPolicy,
+      toolPolicyBound,
       hasQueuedMessages,
       getQueuedInputStopCause,
       queueSettledStepInput,
@@ -389,6 +391,7 @@ export class ProviderRequest {
       contextBudgetLimit,
       contextBudgetTurnAnchor,
       toolPolicy,
+      toolPolicyBound,
       toolSearchState,
       bridgedTools,
       thinkingOverrideState,

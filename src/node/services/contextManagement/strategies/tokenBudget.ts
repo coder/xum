@@ -1,6 +1,6 @@
 import type { CompactionHandler } from "../../compactionHandler";
 import { nodeClock } from "@/node/utils/hostClock";
-import { applyToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
+import { applyBoundedToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
 import { NO_BRIDGED_CALLS } from "@/common/utils/tools/bridgeCalls";
 import { providerVisibleUserText } from "@/common/utils/messages/pluginHookContext";
 import { getRequestPreludeMessageIds } from "@/common/utils/messages/requestPrelude";
@@ -218,7 +218,13 @@ export class TokenBudgetStrategy {
     // history, including after restart or switching agents between turns.
     const resolved = await this.resolveAgentForBudgetChecks(options);
     if (!resolved.success) return resolved;
-    return isSessionHistoryDisabled(resolved.data.effectiveToolPolicy) ? blocked : Ok(undefined);
+    const { effectiveToolPolicy, launchBound } = resolved.data;
+    const sessionHistory = applyBoundedToolPolicyToNames(
+      ["session_history"],
+      effectiveToolPolicy,
+      launchBound
+    );
+    return sessionHistory.length === 0 ? blocked : Ok(undefined);
   }
 
   private async resolveContextBudgetAdvisoryPermissions(
@@ -234,9 +240,10 @@ export class TokenBudgetStrategy {
     // Resolve the dispatching turn once; an inconclusive lookup must not claim an optional advisory.
     const resolved = await this.resolveAgentForBudgetChecks(options);
     if (!resolved.success) return undefined;
-    const allowed = applyToolPolicyToNames(
+    const allowed = applyBoundedToolPolicyToNames(
       ["memory", "session_history", "new_context"],
-      resolved.data.effectiveToolPolicy
+      resolved.data.effectiveToolPolicy,
+      resolved.data.launchBound
     );
     return {
       sessionHistoryAvailable: allowed.includes("session_history"),
