@@ -51,7 +51,7 @@ import {
   type ProcessIdentity,
 } from "@/node/utils/concurrency/processLiveness";
 import { checkProcessGroup } from "@/node/utils/processGroup";
-import { delegatedWorkField } from "@/node/config/delegatedWork";
+import { delegatedWorkField, workspaceTurnHandleField } from "@/node/config/delegatedWork";
 
 interface SpawnRecordMeta {
   pid: number;
@@ -1270,12 +1270,6 @@ function formatPollingNote(
     "Try a broader pattern like: filter='\\\\.|\\\\d+%|running|progress|pending|⏳|waiting'. " +
     "Wait for the FULL timeout before checking again."
   );
-}
-
-function workspaceTurnHandleField(handleId: string | undefined): {
-  workspaceTurnHandleId?: string;
-} {
-  return handleId != null ? { workspaceTurnHandleId: handleId } : {};
 }
 
 /** Whether `proc` is one of the workspace's processes in `scope` (ExitWakeScope); all without one. */
@@ -3108,6 +3102,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         createdAt: monitor.armMetadata.createdAt,
         ...(monitor.armMetadata.exitWake != null ? { exitWake: monitor.armMetadata.exitWake } : {}),
         ...delegatedWorkField(monitor.armMetadata.delegatedWork),
+        // From the process, never the registry row: a restarted process has none.
+        ...workspaceTurnHandleField(proc.workspaceTurnHandleId),
         ...(throughOffset != null ? { match: { throughOffset } } : {}),
         ...(monitor.settlementDisposition != null
           ? {

@@ -111,6 +111,32 @@ export function delegatedWorkField(value: boolean | undefined): { delegatedWork?
   return value === undefined ? {} : { delegatedWork: value };
 }
 
+/** The `workspaceTurnHandleId` key of a process, signal or wake: none without a handle. */
+export function workspaceTurnHandleField(handleId: string | undefined): {
+  workspaceTurnHandleId?: string;
+} {
+  return handleId != null ? { workspaceTurnHandleId: handleId } : {};
+}
+
+/**
+ * The delegated turn a wake runs for (BackgroundProcess.workspaceTurnHandleId): the handle of
+ * the processes that woke it when they all name the same one, else none. A wake row's or a
+ * continuation's value is read one way: anything but a non-empty string (a row an older build
+ * wrote, a restarted process, corruption) is none, so its turn's jobs join no hold.
+ */
+export function batchedWorkspaceTurnHandle(
+  handleIds: ReadonlyArray<string | undefined>
+): string | undefined {
+  const [first] = handleIds;
+  return handleIds.every((handleId) => handleId === first)
+    ? readWorkspaceTurnHandle(first)
+    : undefined;
+}
+
+function readWorkspaceTurnHandle(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
 /**
  * The answer of one wake that batches several processes: delegated when any of them was spawned
  * by delegated work, not delegated only when every one says so, and unknown otherwise (a record
@@ -137,7 +163,10 @@ export function streamContinuationMuxMetadata(stream: {
   if (stream.turnOrigin?.kind !== "process-wake") return stream.workspaceTurnMetadata;
   return {
     ...(stream.workspaceTurnMetadata ?? { type: "normal" }),
-    processWakeContinuation: delegatedWorkField(stream.turnOrigin.delegatedWork),
+    processWakeContinuation: {
+      ...delegatedWorkField(stream.turnOrigin.delegatedWork),
+      ...workspaceTurnHandleField(stream.turnOrigin.workspaceTurnHandleId),
+    },
   };
 }
 
@@ -149,12 +178,18 @@ export function streamContinuationMuxMetadata(stream: {
  */
 export function processWakeAnswer(
   muxMetadata: MuxMessageMetadata | undefined
-): { delegatedWork?: boolean } | undefined {
+): { delegatedWork?: boolean; workspaceTurnHandleId?: string } | undefined {
   if (muxMetadata?.type === "bash-monitor-wake") {
-    return delegatedWorkField(readDelegatedWorkFlag(muxMetadata.delegatedWork));
+    return {
+      ...delegatedWorkField(readDelegatedWorkFlag(muxMetadata.delegatedWork)),
+      ...workspaceTurnHandleField(readWorkspaceTurnHandle(muxMetadata.workspaceTurnHandleId)),
+    };
   }
   const continuation: unknown = muxMetadata?.processWakeContinuation;
   if (continuation == null) return undefined;
-  const flag = isPlainObject(continuation) ? continuation.delegatedWork : true;
-  return delegatedWorkField(readDelegatedWorkFlag(flag));
+  if (!isPlainObject(continuation)) return delegatedWorkField(readDelegatedWorkFlag(true));
+  return {
+    ...delegatedWorkField(readDelegatedWorkFlag(continuation.delegatedWork)),
+    ...workspaceTurnHandleField(readWorkspaceTurnHandle(continuation.workspaceTurnHandleId)),
+  };
 }

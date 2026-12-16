@@ -646,7 +646,7 @@ interface MuxMessageMetadataBase {
    * delegatedWork answer, absent when its records predate it, so the continuation runs as the
    * wake did (streamContinuationMuxMetadata). Not a wake itself: no delivery scan reads it.
    */
-  processWakeContinuation?: { delegatedWork?: boolean };
+  processWakeContinuation?: { delegatedWork?: boolean; workspaceTurnHandleId?: string };
   /** Display-only insertion point within an assistant message that was streaming. */
   transcriptAnchor?: TranscriptAnchor;
 }
@@ -782,6 +782,12 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
          * wake then runs as the workspace's row says (isDelegatedWorkspace).
          */
         delegatedWork?: boolean;
+        /**
+         * The delegated turn whose streams spawned the woken processes, when they all name the
+         * same one (batchedWorkspaceTurnHandle): the wake turn's processes are that turn's own.
+         * Absent for any other wake (the user's processes, a restart, an older build's row).
+         */
+        workspaceTurnHandleId?: string;
         /**
          * Present when the wake reactivates an inactive sub-agent (reported or interrupted,
          * no live continuation): the fresh parent-owned continuation the woken turn runs
