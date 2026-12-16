@@ -87,6 +87,7 @@ import {
 } from "./parseAgentDefinitionMarkdown";
 import { formatPluginAgentRefusal, PluginAgentRefusalError } from "./pluginAgentRefusal";
 import { listProjectMetadataRelativePaths } from "@/common/compat/legacyMux";
+import { isDelegatedWorkspace } from "@/node/config/delegatedWork";
 
 export const MAX_INHERITANCE_DEPTH = 10;
 
@@ -1702,9 +1703,13 @@ function bashOnlyPickerRefusal(
   runtime: Runtime,
   metadata: WorkspaceMetadata | undefined
 ): (agentId: AgentId, aiChain: AiChainHop[]) => { bashOnlyRefusal?: string } {
+  // The user's turns in a workspace a sub-agent's work created run flat, as delegated work does
+  // (runsDelegatedWork), so they get no refusal either; the row's stamp keeps that once the
+  // sub-agent is removed.
   const bashOnlyRootChat =
     metadata != null &&
     metadata.parentWorkspaceId == null &&
+    !isDelegatedWorkspace(context.config.loadConfigOrDefault(), metadata.id) &&
     isBashOnlyWorkspace(
       bashOnlyWorkspaceInputOf({
         experimentEnabled:

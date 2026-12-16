@@ -651,6 +651,11 @@ export interface TurnAdmissionHost {
    */
   getContextMutationEpoch(workspaceId: string): number;
   /**
+   * A context-discarding mutation (reset, full clear, destructive replace) of the workspace is in
+   * flight: a row written now could land in the context it is replacing.
+   */
+  isContextMutating(workspaceId: string): boolean;
+  /**
    * Fires when an admitted turn generation ends for good (finished, preempted, or failed before
    * any stream), emitted by the owning session's coordinator transition — the authoritative
    * settlement of that turn, never inferred from an idle probe.
