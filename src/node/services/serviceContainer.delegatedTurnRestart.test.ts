@@ -265,20 +265,22 @@ test("a restart continues an owner's two running turns, each in its disposable t
 test("a restart settles a turn whose target's history never answers and continues the next one", async () => {
   let answer = () => undefined as void;
   const answered = new Promise<void>((resolve) => (answer = resolve));
-  const read = HistoryService.prototype.getHistoryFromLatestBoundary;
-  spyOn(HistoryService.prototype, "getHistoryFromLatestBoundary").mockImplementation(
-    async function (this: HistoryService, ...args: Parameters<typeof read>) {
-      if (args[0] === TARGET) await answered;
-      return await read.apply(this, args);
-    }
-  );
   const outcome = await restart([TURN, SIBLING_TURN], true, (manager) => {
     manager.restartRedriveDecisionMs = 1_000;
+    // The container's one HistoryService, which the manager and the workspace services share.
+    const history = (manager as unknown as { historyService: HistoryService }).historyService;
+    const read = history.getHistoryFromLatestBoundary.bind(history);
+    spyOn(history, "getHistoryFromLatestBoundary").mockImplementation(async (...args) => {
+      if (args[0] === TARGET) await answered;
+      return await read(...args);
+    });
   });
-  const { store, live, ...seen } = outcome;
-  expect(seen).toEqual({
+  const { store, live, turnStreams, ...seen } = outcome;
+  expect({ ...seen, turnStreams: [...new Set(turnStreams)] }).toEqual({
     startupSettled: true,
     statuses: { [HANDLE]: "interrupted", [SIBLING_HANDLE]: "running" },
+    // Which turns stream, not how often: the next turn is reached a bound late, after its
+    // target's own startup auto-retry has armed, and that retry resumes the same turn again.
     turnStreams: [`${SIBLING_TARGET}:${SIBLING_HANDLE}`],
     sent: [`${OWNER}:uncorrelated`, `${SIBLING_TARGET}:${SIBLING_HANDLE}`],
     removed: [TARGET],

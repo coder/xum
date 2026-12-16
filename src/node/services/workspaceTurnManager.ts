@@ -96,6 +96,7 @@ import {
 } from "@/common/types/message";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS } from "@/constants/terminationTimeouts";
+import { STARTUP_RECOVERY_PROBE_TIMEOUT_MS } from "@/constants/startupRecovery";
 import {
   createTaskFailureMessageId,
   createTaskReportMessageId,
@@ -1757,6 +1758,11 @@ export class WorkspaceTurnManager {
   private readonly startedAtMs = Date.now();
   /** This backend's one pass over the turns a restart left running in disposable targets. */
   private restartRedrives: Promise<void> | undefined;
+  /**
+   * How long the restart pass waits for one candidate's decision. A target whose history read
+   * never answers (a FIFO chat.jsonl) would otherwise hold that candidate and every later one.
+   */
+  restartRedriveDecisionMs = STARTUP_RECOVERY_PROBE_TIMEOUT_MS;
   /** Handles of the pass's candidates it has decided (they went on, or it settled them). */
   private readonly restartRedrivesDecided = new Set<string>();
   /** The pass has ended: it decided every candidate it listed. */
@@ -6732,7 +6738,8 @@ export class WorkspaceTurnManager {
    * as active (a new turn would otherwise queue behind it until a later call settles it).
    */
   private async settleStaleWorkspaceTurn(
-    record: WorkspaceTurnTaskHandleRecord
+    record: WorkspaceTurnTaskHandleRecord,
+    options: { historyStalled?: boolean } = {}
   ): Promise<"keep" | undefined> {
     if (this.restartRedrivePending(record)) return "keep";
     // Admission exclusion also covers sends whose user row is not durable yet.
@@ -6760,18 +6767,14 @@ export class WorkspaceTurnManager {
     // Not live in THIS backend's memory proves nothing about another backend that runs the turn
     // (#4446): settle only a handle whose live-owner lock this manager holds or can take now.
     if ((await this.acquireTurnOwnerLock(record.handleId)) !== "held") return "keep";
-    const recovered = await this.recoverTerminalWorkspaceTurnFromHistory(record);
+    // historyStalled: the restart pass timed out on this target's history read; reading it again
+    // would wait on the same read.
+    const recovered =
+      options.historyStalled === true
+        ? null
+        : await this.recoverTerminalWorkspaceTurnFromHistory(record);
     if (recovered != null) {
-      await this.settleWorkspaceTurn({
-        cause: { kind: "stale-history-recovery" },
-        releaseRecoveryLock,
-        record,
-        next: recovered,
-        waiterSettlement:
-          recovered.status === "completed"
-            ? { status: "completed", result: this.buildWorkspaceTurnWaitResult(recovered) }
-            : { status: "error", error: new Error(recovered.error ?? "Workspace turn failed") },
-      });
+      await this.settleRecoveredWorkspaceTurn(record, recovered, releaseRecoveryLock);
       return;
     }
 
@@ -6793,6 +6796,24 @@ export class WorkspaceTurnManager {
         status: "error",
         error: new Error(WORKSPACE_TURN_STALE_RESTART_ERROR),
       },
+    });
+  }
+
+  /** Settles a stale turn with the ending its target's history holds. */
+  private async settleRecoveredWorkspaceTurn(
+    record: WorkspaceTurnTaskHandleRecord,
+    recovered: WorkspaceTurnTaskHandleRecord,
+    releaseRecoveryLock: () => Promise<void>
+  ): Promise<void> {
+    await this.settleWorkspaceTurn({
+      cause: { kind: "stale-history-recovery" },
+      releaseRecoveryLock,
+      record,
+      next: recovered,
+      waiterSettlement:
+        recovered.status === "completed"
+          ? { status: "completed", result: this.buildWorkspaceTurnWaitResult(recovered) }
+          : { status: "error", error: new Error(recovered.error ?? "Workspace turn failed") },
     });
   }
 
@@ -6857,17 +6878,10 @@ export class WorkspaceTurnManager {
    * outcome never waits for a later sweep.
    */
   private async decideRestartedTurn(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
-    let outcome: "decided" | "left" = "left";
-    try {
-      outcome = await this.redriveRestartedTurn(record);
-    } catch (error: unknown) {
-      log.warn("Workspace turn restart re-drive failed", {
-        handleId: record.handleId,
-        error: getErrorMessage(error),
-      });
-    }
+    const outcome = await this.boundedRestartRedrive(record);
     this.restartRedrivesDecided.add(record.handleId);
     if (outcome === "decided") return;
+    if (outcome === "timeout") return await this.settleStalledRestartRedrive(record);
     // The pass's own record may be older than the store's (a failed send wrote its charge).
     const current = await this.taskHandleStore.getWorkspaceTurn(
       record.ownerWorkspaceId,
@@ -6875,6 +6889,55 @@ export class WorkspaceTurnManager {
     );
     if (current == null || !isActiveWorkspaceTurnTaskStatus(current.status)) return;
     await this.settleStaleWorkspaceTurn(current);
+  }
+
+  /**
+   * The candidate's re-drive, bounded by restartRedriveDecisionMs. A decision that times out goes
+   * on in the background, but once the candidate is decided it can no longer charge or take the
+   * turn's owner lock (restartRedriveAnchors, chargeRestartRedrive), so it neither sends nor
+   * writes the record.
+   */
+  private async boundedRestartRedrive(
+    record: WorkspaceTurnTaskHandleRecord
+  ): Promise<"decided" | "left" | "timeout"> {
+    try {
+      const raced = await raceWithAbortAndTimeout(this.redriveRestartedTurn(record), {
+        timeoutMs: this.restartRedriveDecisionMs,
+      });
+      return raced.kind === "ok" ? raced.value : "timeout";
+    } catch (error: unknown) {
+      log.warn("Workspace turn restart re-drive failed", {
+        handleId: record.handleId,
+        error: getErrorMessage(error),
+      });
+      return "left";
+    }
+  }
+
+  /**
+   * A candidate whose decision timed out settles interrupted as a stale restart, without reading
+   * its target's history again (that read is what stalled), when the record is still the pass's
+   * snapshot. A changed record means its charge landed: the turn is registered and its send
+   * goes on, as any send does.
+   */
+  private async settleStalledRestartRedrive(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    log.warn("Workspace turn restart re-drive timed out; settling the turn", {
+      handleId: record.handleId,
+      workspaceId: record.workspaceId,
+      timeoutMs: this.restartRedriveDecisionMs,
+    });
+    // Under the settlement lock, so a charge already under way lands first and is seen.
+    const unchanged = await this.workspaceTurnSettlementLocks.withLock(
+      record.handleId,
+      async () => {
+        const current = await this.taskHandleStore.getWorkspaceTurn(
+          record.ownerWorkspaceId,
+          record.handleId
+        );
+        return current?.turnId === record.turnId && current.updatedAt === record.updatedAt;
+      }
+    );
+    if (unchanged) await this.settleStaleWorkspaceTurn(record, { historyStalled: true });
   }
 
   /**
@@ -6917,6 +6980,8 @@ export class WorkspaceTurnManager {
     const anchors = await this.readTurnAnchors(record);
     if (anchors.length === 0) return null;
     if ((await this.recoverTerminalWorkspaceTurnFromHistory(record)) != null) return null;
+    // Decided already: this decision timed out, and the pass settled the turn without it.
+    if (this.restartRedrivesDecided.has(record.handleId)) return null;
     return (await this.acquireTurnOwnerLock(record.handleId)) === "held" ? anchors : null;
   }
 
@@ -6959,6 +7024,8 @@ export class WorkspaceTurnManager {
     record: WorkspaceTurnTaskHandleRecord
   ): Promise<{ stopEpoch: number } | "exhausted" | "stale"> {
     return await this.workspaceTurnSettlementLocks.withLock(record.handleId, async () => {
+      // A decision that timed out never charges: the pass has settled the turn or will.
+      if (this.restartRedrivesDecided.has(record.handleId)) return "stale";
       const current = await this.taskHandleStore.getWorkspaceTurn(
         record.ownerWorkspaceId,
         record.handleId
