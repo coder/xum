@@ -150,6 +150,16 @@ import {
 
 /** `{ "next": N }` is a few dozen bytes; anything larger is not a floor this build wrote. */
 const HISTORY_SEQUENCE_FLOOR_MAX_BYTES = 256;
+/**
+ * The codes of a floor open that finds no floor file: nothing at the path, a link that O_NOFOLLOW
+ * refuses, or a socket, which no open reads (Linux fails it with ENXIO, macOS with EOPNOTSUPP).
+ */
+const NO_FLOOR_FILE_OPEN_ERRORS: ReadonlySet<string | undefined> = new Set([
+  "ENOENT",
+  "ELOOP",
+  "ENXIO",
+  "EOPNOTSUPP",
+]);
 
 /**
  * The `next` a removal of the row at Number.MAX_SAFE_INTEGER writes: every safe sequence is taken.
@@ -2008,8 +2018,9 @@ export class HistoryService {
     file: string | PinnedHistoryFile | undefined,
     n: number
   ): Promise<MuxMessage[]> {
-    const pinned =
-      typeof file === "string" ? await this.openHistoryFile(file, () => true) : (file ?? null);
+    // Only a missing file has no tail: a stat that fails otherwise must not read as an empty
+    // history, or appendToHistoryIfTailMatches reports a tail mismatch for a tail that matches.
+    const pinned = typeof file === "string" ? await this.openHistoryFile(file) : (file ?? null);
     if (pinned === null) return [];
     const { handle: fh, size: fileSize } = pinned;
     try {
@@ -2496,26 +2507,46 @@ export class HistoryService {
     return next;
   }
 
-  /** Self-healing: a missing, unreadable or malformed floor file reads as 0 and never throws. */
+  /**
+   * A missing floor file, or a link that O_NOFOLLOW refuses, reads as 0, and so does a directory,
+   * FIFO, socket (ENXIO on Linux, EOPNOTSUPP on macOS), oversized or malformed file in its place
+   * (self-healing): none of them holds a floor. Any other failure to read it (EACCES, EPERM, EIO,
+   * EMFILE) throws, so the call fails: the file may hold sequences that removed rows held, and a
+   * caller that went on without it could issue one of them again. The error names the file, so the
+   * user can fix it and retry.
+   */
   private async readHistorySequenceFloor(workspaceId: string): Promise<number> {
-    let handle: fs.FileHandle | undefined;
+    const floorPath = path.join(this.getSessionDir(workspaceId), HISTORY_SEQUENCE_FLOOR_FILE_NAME);
+    const unreadable = (error: unknown) =>
+      new Error(
+        `Cannot read the history sequence floor ${floorPath} (${getErrorMessage(error)}). ` +
+          "Fix the permissions of that file, or the disk it is on, then retry.",
+        { cause: error }
+      );
+    let handle: fs.FileHandle;
     try {
       // Like the append-provenance receipt: never follow a link or block on a FIFO.
       handle = await this.files.promises.open(
-        path.join(this.getSessionDir(workspaceId), HISTORY_SEQUENCE_FLOOR_FILE_NAME),
+        floorPath,
         this.files.constants.O_RDONLY |
           (this.files.constants.O_NOFOLLOW ?? 0) |
           (this.files.constants.O_NONBLOCK ?? 0)
       );
+    } catch (error) {
+      // A directory or a FIFO opens, and the stat below finds it is no file.
+      if (NO_FLOOR_FILE_OPEN_ERRORS.has((error as NodeJS.ErrnoException).code)) return 0;
+      throw unreadable(error);
+    }
+    try {
       const stat = await handle.stat();
       if (!stat.isFile() || stat.size > HISTORY_SEQUENCE_FLOOR_MAX_BYTES) return 0;
       const buffer = Buffer.alloc(HISTORY_SEQUENCE_FLOOR_MAX_BYTES);
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
       return parseHistorySequenceFloor(buffer.subarray(0, bytesRead).toString("utf8"));
-    } catch {
-      return 0;
+    } catch (error) {
+      throw unreadable(error);
     } finally {
-      await handle?.close().catch(() => undefined);
+      await handle.close().catch(() => undefined);
     }
   }
 
