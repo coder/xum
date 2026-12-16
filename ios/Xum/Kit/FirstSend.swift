@@ -15,6 +15,34 @@ enum FirstSend {
         var attachments: [DraftAttachment]
     }
 
+    enum SkillDiscovery {
+        case loading, failed, loaded([InvocableSkill])
+
+        enum Action { case wait, retry, send }
+
+        func action(for message: String) -> Action {
+            if case .loaded = self { return .send }
+            guard !InlineSkills.candidates(message).isEmpty else { return .send }
+            if case .failed = self { return .retry }
+            return .wait
+        }
+
+        var skills: [InvocableSkill] {
+            if case .loaded(let skills) = self { return skills }
+            return []
+        }
+    }
+
+    static func options(_ selection: [String: JSONValue], message: String, skills: [InvocableSkill]) -> [String: JSONValue] {
+        let refs = InlineSkills.refs(in: message, skills: skills)
+        guard let metadata = InlineSkills.metadata(selection["muxMetadata"], adding: refs) else { return selection }
+        var options = selection
+        options["muxMetadata"] = metadata
+        // A project skill the creation composer offered may not exist in the new worktree.
+        if refs.contains(where: { $0.scope == "project" }) { options["disableWorkspaceAgents"] = true }
+        return options
+    }
+
     /// `PendingFileStagingFailure`'s message (pendingFileAttachments.ts), fail closed like the
     /// web: a partial notice would misrepresent the workspace contents.
     nonisolated static func stagingError(_ failures: [(filename: String, error: String)]) -> String {
