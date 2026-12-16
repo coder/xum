@@ -160,6 +160,12 @@ function expectLinearScan(scan: (text: string) => unknown, textAt: TextAt): void
   expect(judgedMs).toBeLessThan(SCAN_CPU_CEILING_MS);
 }
 
+/** The six-character runs of `secret` that `text` shows. */
+const runsShown = (text: string, secret: string): string[] =>
+  Array.from({ length: secret.length - 5 }, (_, at) => secret.slice(at, at + 6)).filter((run) =>
+    text.includes(run)
+  );
+
 describe("redactSecretLike", () => {
   const FAKE = {
     github: `gho_${"Q7w3".repeat(9)}`,
@@ -383,12 +389,6 @@ describe("redactSecretLike", () => {
   // way, and so does the rest of a multi-line value behind a line that holds a key.
   describe("a key's quoted value left open above a line that holds a key", () => {
     const SECRET = "SECRETVALUE1234567890ABCD";
-    /** The six-character runs of `secret` that `text` shows. */
-    const runsShown = (text: string, secret: string): string[] =>
-      Array.from({ length: secret.length - 5 }, (_, at) => secret.slice(at, at + 6)).filter((run) =>
-        text.includes(run)
-      );
-
     it.each([
       ["a JSON value that starts with a delimiter", `password="\n{"password": ", ${SECRET}"}`],
       ["a JSON key that ends in a separator", `api_key: "\n{"password=": "${SECRET}"}`],
@@ -685,12 +685,6 @@ describe("redactSecretLike", () => {
   // Windows path) stays literal, and an item of a list of strings is a text of its own.
   describe("a note in JSON strings", () => {
     const SECRET = "SYNTHETICxSECRETx0123456789";
-    /** The six-character runs of `secret` that `text` shows. */
-    const runsShown = (text: string, secret: string): string[] =>
-      Array.from({ length: secret.length - 5 }, (_, at) => secret.slice(at, at + 6)).filter((run) =>
-        text.includes(run)
-      );
-
     it.each([
       // A backslash and an `n` or `r` in a Windows path, inside a cookie header (main hides these).
       [
@@ -2076,6 +2070,68 @@ describe("redactSecretLike", () => {
       }
     );
 
+    // #8741: the same with a raw line break, where a shell's double-quoted string goes on to the
+    // next line: the word glued behind its close is still the header's argument.
+    it.each(
+      ["\n", "\r\n", "\u2028", "\u2029"].flatMap((lineBreak) =>
+        [`'SEKRITSEKRIT'`, `"SEKRITSEKRIT"`, `SEKRITSEKRIT`].map(
+          (glue) => [`curl -H "Cookie: a"password="${lineBreak}bar"${glue} -o out.txt`] as const
+        )
+      )
+    )("hides the word glued behind a quoted segment over a raw line break in %j", (note) => {
+      expect(redactSecretLike(note)).not.toContain("SEKRIT");
+    });
+
+    // #8741: a quoted segment glued behind a key's quoted value is part of the value's word, as a
+    // shell reads it, whatever the value holds and whatever comes before the key.
+    it("hides a quoted segment glued behind a key's quoted value", () => {
+      const secret = "bcdfGHJK0123lmnpQRST4567wxyz";
+      const values = [
+        ...["bar", "", " bar", "x bar", "bar ", " ", "\tbar"],
+        ...["\nbar", "foo\nbar", "\n", "\u2028bar", "\r\nbar"],
+      ];
+      const words = [`"`, `'`].flatMap((quote) =>
+        values.flatMap((value) =>
+          [`"`, `'`, ""].map((glue) => `${quote}${value}${quote}${glue}${secret}${glue}`)
+        )
+      );
+      const notes = ["", `curl -H "Cookie: a"`, "x "].flatMap((lead) =>
+        ["password=", "token: ", "api_key=", "secret="].flatMap((key) =>
+          words.flatMap((word) => ["", " -o out.txt"].map((tail) => `${lead}${key}${word}${tail}`))
+        )
+      );
+
+      expect(notes.filter((note) => runsShown(redactSecretLike(note), secret).length > 0)).toEqual(
+        []
+      );
+    });
+
+    // A key glued behind another key's quoted value and the segments glued to it is a key pair of
+    // its own: its value lies past them (#8751's review). With no glued segment, main's glue takes
+    // a key name glued straight to the quote where a blank comes before its value
+    // (`password="decoy"secret: <value>`), and that value shows on main too.
+    it("hides the value of a key glued behind another key's quoted value", () => {
+      const secret = "SENSITIVEZQ7XK9WM2";
+      const behindBlank = [": ", " = ", ":\t"].map((separator) => `secret${separator}${secret}`);
+      const pairs = [...behindBlank, `password: ${secret}`, `token: ${secret}`];
+      const glued = [`secret=${secret}`, `api_key=${secret}`, `"secret": "${secret}"`];
+      const words = [`"decoy"`, `'decoy'`].flatMap((value) => [
+        ...["'glue'", '"glue"', `'g'"h"`].flatMap((glue) =>
+          [...pairs, ...glued].map((pair) => `${value}${glue}${pair}`)
+        ),
+        ...glued.map((pair) => `${value}${pair}`),
+      ]);
+      const notes = ["", "{", "- ", "curl -H "].flatMap((lead) =>
+        ["password=", "token: ", "api_key=", "secret="].flatMap((key) =>
+          words.flatMap((word) => ["", " more", "}"].map((tail) => `${lead}${key}${word}${tail}`))
+        )
+      );
+
+      expect(notes.filter((note) => runsShown(redactSecretLike(note), secret).length > 0)).toEqual(
+        []
+      );
+    });
+
     // A header name inside a key's quoted value reads on over the name of a curl cookie behind it,
     // so only the key pass's output shows that header: its value goes with the word glued to it.
     it.each(
@@ -2980,6 +3036,34 @@ describe("redactSecretLike", () => {
           )
         ),
     ],
+    // #8741: quoted segments glued behind a key's quoted value, read past the key patterns.
+    [
+      "glued quoted segments behind a key's quoted value, the last one open",
+      repeated(`'b'`, 30_000, { head: `password="a"`, tail: `'` }),
+    ],
+    [
+      "a long run behind a glued quoted segment",
+      repeated("c", 100_000, { head: `password="a"'b'`, tail: `"` }),
+    ],
+    // A key inside the segments glued to a key's quoted value gets none of its own, so they are
+    // read once.
+    [
+      "keys inside the segments glued to a key's quoted value, before a run of dots",
+      (fraction: number) =>
+        `password="a"${`'y'token="z"`.repeat(Math.round(3_000 * fraction))}` +
+        ".".repeat(Math.round(30_000 * fraction)),
+    ],
+    // Keys whose values glue to the next key: a marker to the end of the glued segments for each
+    // key made the passes over the markers read the segments once per key.
+    [
+      "key pairs whose quoted values each have a glued segment",
+      repeated(`password="a"'b'`, 10_000),
+    ],
+    ["keys behind words, each value glued to the next word", repeated(`a"password="b"c`, 10_000)],
+    [
+      "keys behind words whose quoted values cross a line",
+      repeated(`a"password="\nb"'x'\n`, 2_500),
+    ],
   ])(
     "scans %s in linear time",
     (_label, textAt) => {
@@ -3031,6 +3115,17 @@ describe("redactWithinCap", () => {
       "a cookie header in a key's quoted value, between breaks escaped three times",
       "\n" + String.raw`'Set-Cookie: \\\\n  password=:'Cookie:\n${SPLICED} token=:\\\\n `,
     ],
+  ])("still shows a secret over spliced layers of escaping: %s", (_label, text) => {
+    expect(redactSecretLike(text)).toContain(SPLICED);
+    // The cap law's own violation: a window that ends ten characters into the secret shows them.
+    const cap = text.indexOf(SPLICED) + 10;
+    expect(redactWithinCap(text, cap, { cut: true })).toContain(SPLICED.slice(0, 10));
+  });
+
+  // Two more of DECISION_6's calibration notes, which main shows too: the key's own quote sits
+  // behind a closing quote, where it cannot open a string, so the quote behind the key opens the
+  // value, which takes the secret (#8741). The limit still covers the two notes above.
+  it.each([
     [
       "a curl cookie behind paired quotes, between breaks escaped three times",
       String.raw`\"Set-Cookie: .\\\\n- curl -H 'Cookie: a'b"c'd"'password='\nbar' ${SPLICED}' https://example.com\\\\neyJ`,
@@ -3039,12 +3134,15 @@ describe("redactWithinCap", () => {
       "a curl cookie whose argument opens before its name, between breaks escaped twice",
       String.raw`password=sk-; 'Cookie: [redacted][eyJAuthorization: Bearer =\\n- curl -H 'Cookie:''password='\n'' ${SPLICED}\\nx`,
     ],
-  ])("still shows a secret over spliced layers of escaping: %s", (_label, text) => {
-    expect(redactSecretLike(text)).toContain(SPLICED);
-    // The cap law's own violation: a window that ends ten characters into the secret shows them.
-    const cap = text.indexOf(SPLICED) + 10;
-    expect(redactWithinCap(text, cap, { cut: true })).toContain(SPLICED.slice(0, 10));
-  });
+  ])(
+    "hides a secret over spliced layers of escaping behind a key whose quote opens no string: %s",
+    (_label, text) => {
+      expect(runsShown(redactSecretLike(text), SPLICED)).toEqual([]);
+      for (let cap = 1; cap <= text.length; cap++) {
+        expect(runsShown(redactWithinCap(text, cap, { cut: true }), SPLICED)).toEqual([]);
+      }
+    }
+  );
 
   // A secret that starts at the first character past the cap is not in the kept text, so no marker
   // for it is either: the first `cap` characters redacted alone are a prefix of the redacted whole,
