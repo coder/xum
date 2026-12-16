@@ -377,14 +377,24 @@ const withEscapedBreaksAsSeparators = (text: string): string =>
   text.replace(ESCAPED_BREAK_LETTER, "\u2028");
 const ANY_LINE_BREAK = new RegExp(String.raw`[${LINE_BREAK_CHARS}]|\\[nr]`);
 
-/** Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. */
+/**
+ * Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. A
+ * key inside the segments glued to the last value is part of that value, so the search goes on
+ * from the value's end. Each search starts past the last match's start, whatever `keyValueEnd`
+ * returns, so the loop ends.
+ */
 function keyValueSpans(text: string, pattern: RegExp): Span[] {
   const spans: Span[] = [];
+  let valueEnd = 0;
   pattern.lastIndex = 0;
   for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    if (match.index < valueEnd) {
+      pattern.lastIndex = valueEnd;
+      continue;
+    }
     const at = match.index + match[1].length;
-    pattern.lastIndex = keyValueEnd(text, match);
-    spans.push({ at, removed: pattern.lastIndex - at });
+    valueEnd = keyValueEnd(text, match);
+    spans.push({ at, removed: valueEnd - at });
   }
   return spans;
 }
@@ -398,7 +408,7 @@ function keyValueSpans(text: string, pattern: RegExp): Span[] {
 const GLUED_SEGMENT = String.raw`(?:"[^"\s]*"|'[^'\s]*')`;
 const LAST_GLUED_SEGMENT = String.raw`(?:"[^"\s]*(?=")|'[^'\s]*(?='))`;
 const GLUED_SEGMENTS = new RegExp(
-  String.raw`(?:[^${UNQUOTED_VALUE_END}]*(?:${GLUED_SEGMENT}[^${UNQUOTED_VALUE_END}]*)*(?:[^${UNQUOTED_VALUE_END}.\u3002]|${LAST_GLUED_SEGMENT}))?`,
+  String.raw`[^${UNQUOTED_VALUE_END}]*(?:${GLUED_SEGMENT}[^${UNQUOTED_VALUE_END}]*)*(?:[^${UNQUOTED_VALUE_END}.\u3002]|${LAST_GLUED_SEGMENT})`,
   "y"
 );
 // Only a quoted value starts with a quote, or with the backslash of an escaped one.
@@ -409,7 +419,7 @@ function keyValueEnd(text: string, match: RegExpExecArray): number {
   const end = match.index + match[0].length;
   if (!QUOTED_VALUE_START.test(text.charAt(match.index + match[1].length))) return end;
   GLUED_SEGMENTS.lastIndex = end;
-  return end + (GLUED_SEGMENTS.exec(text)?.[0].length ?? 0);
+  return GLUED_SEGMENTS.test(text) ? GLUED_SEGMENTS.lastIndex : end;
 }
 
 /**
@@ -1154,6 +1164,7 @@ const KEY_VALUE_AT = new RegExp(SECRET_KEY_VALUE_PATTERN.source, "iy");
  */
 function keysFrom(text: string, from: number): KeyAt {
   let last: Span | undefined;
+  let valueEnd = 0;
   let pos = from;
   return (at) => {
     for (;;) {
@@ -1165,9 +1176,16 @@ function keysFrom(text: string, from: number): KeyAt {
         pos += name.index + 1;
         continue;
       }
+      // A key inside the segments glued to the last key's value is part of that value (see
+      // `keyValueSpans`): the names are searched from the value's end, which lies past the key.
+      if (match.index < valueEnd) {
+        pos = valueEnd;
+        continue;
+      }
       const valueAt = match.index + match[1].length;
-      pos = keyValueEnd(text, match);
-      last = { at: valueAt, removed: pos - valueAt };
+      valueEnd = keyValueEnd(text, match);
+      last = { at: valueAt, removed: valueEnd - valueAt };
+      pos = match.index + match[0].length;
     }
     // A key read before the last ends before the last one's name, so before `at`.
     return last !== undefined && last.at <= at ? last : undefined;
@@ -2069,12 +2087,19 @@ function markerTails(redacted: string): string[] {
   const tails: string[] = [];
   if (!MARKER_ANYWHERE.test(redacted)) return tails;
   for (const [start, valueEnd] of TAIL_STARTS) {
+    // The next start is searched for from the tail's end, past the last start, whatever
+    // `scanTail` returns, so the loop ends.
+    let tailEnd = 0;
     start.lastIndex = 0;
     for (let match = start.exec(redacted); match !== null; match = start.exec(redacted)) {
+      if (match.index < tailEnd) {
+        start.lastIndex = tailEnd;
+        continue;
+      }
       const from = match.index + match[0].length;
       const tail = scanTail(redacted, from, valueEnd);
       if (tail.counts) tails.push(redacted.slice(from, tail.end));
-      start.lastIndex = tail.end;
+      tailEnd = tail.end;
     }
   }
   return tails;
