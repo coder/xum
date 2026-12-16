@@ -3896,7 +3896,7 @@ function listTurnsDelegatedBeyond(
 interface SubAgentStopOutcome {
   stoppedTaskIds: string[];
   latchedTaskIds: readonly string[];
-  /** listStopReach of the stopped sub-agent. */
+  /** listStopReach of the stopped sub-agent, or none when the Stop reaches only sub-agents. */
   reach: readonly string[];
   /** The agent tasks the Stop ended, a turn on which ends with that task's stop. */
   reachedTaskIds: readonly string[];
@@ -14758,7 +14758,9 @@ export class TaskService implements AgentTaskIntegration {
       this.stopDescendantAgentTaskUnderLifecycleLock(
         ancestorWorkspaceId,
         taskId,
-        options.drainQueue ?? true
+        options.drainQueue ?? true,
+        "Task stopped",
+        "delegated work"
       )
     );
     if (!stopped.success) return stopped;
@@ -14827,7 +14829,15 @@ export class TaskService implements AgentTaskIntegration {
     taskId: string,
     drainQueue = true,
     /** What the stopped tasks' report waiters reject with. */
-    waiterRejection = "Task stopped"
+    waiterRejection = "Task stopped",
+    /**
+     * "delegated work": the Stop also ends the sub-agents under the workspaces the sub-agent's
+     * turns created (listStopReach), for a caller that then ends those turns once the lock is
+     * released (stopDescendantAgentTask). "sub-agents": only the sub-agent and its sub-agent
+     * descendants, for a caller that ends no delegated turn (an archive, startup recovery), so it
+     * never stops the sub-agents under a turn that keeps running.
+     */
+    stopReach: "sub-agents" | "delegated work" = "sub-agents"
   ): Promise<Result<SubAgentStopOutcome, string>> {
     const stoppedTaskIds: string[] = [];
     const metadataToEmit = new Set<string>();
@@ -14852,7 +14862,7 @@ export class TaskService implements AgentTaskIntegration {
         return Err("Task is not a descendant of this workspace");
       }
 
-      reach = listStopReach(cfg, [taskId]);
+      reach = stopReach === "delegated work" ? listStopReach(cfg, [taskId]) : [];
       const taskIds = this.listSubAgentStopTaskIds(index, taskId, reach);
       reachedTaskIds = taskIds;
       taskIds.sort(

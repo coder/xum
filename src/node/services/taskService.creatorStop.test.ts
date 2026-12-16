@@ -1031,6 +1031,31 @@ describe("a creator's Stop and the work it delegated", () => {
     ROW_TIMEOUT_MS
   );
 
+  // An archive stops an active sub-agent and its sub-agent descendants, and ends no turn the
+  // sub-agent delegated: it also leaves the sub-agents under that turn's workspace running, so no
+  // turn keeps running over a stopped part of its tree.
+  test(
+    "archiving a sub-agent leaves its delegated turn and the sub-agent under that turn's workspace running",
+    async () => {
+      const fx = await fixture("archive-delegated");
+      const sub = await startSubAgent(fx, CREATOR, "sub");
+      const turn = await startTurn(fx, { mode: "new" }, false, "sub");
+      const under = await startSubAgent(fx, turn.workspaceId, "under");
+      // WorkspaceService.archiveUnlocked, under the sub-agent's task-tree lock.
+      await fx.taskService.withTaskTreeLifecycleLock("sub", () =>
+        fx.taskService.stopAgentTaskForArchiveWhileTaskTreeLocked("sub")
+      );
+      await fx.abortsReported();
+      const [subAfter, turnAfter, underAfter] = await readChildren([sub, turn, under], fx);
+      expect({ sub: subAfter, turn: turnAfter, under: underAfter }).toEqual({
+        sub: { live: false, phase: "stopped", waiter: "none" },
+        turn: { live: true, phase: "running", waiter: "none" },
+        under: { live: true, phase: "running", waiter: "none" },
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
   // The turns of one Stop end together: two turns whose streams never stop cost it one bound, not
   // one each. Calibration: interrupting them one by one requests the second stream stop only after
   // the first bound passed.
