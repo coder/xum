@@ -309,14 +309,17 @@ struct APIClient: Sendable {
         return e?["provider"]?.string.map { "\(readable): \($0)" } ?? readable
     }
 
+    static let speechProcedure = "voice/speak"
+
     /// Subscription: yields each SSE `data:` payload as JSON. Ends when the server closes the
     /// stream or the consuming task is cancelled. `opened` runs once the server accepted it,
     /// before any event is read.
     /// `buffering` bounds the events waiting for a slow consumer; the default keeps them all.
     func subscribe(_ procedure: String, _ body: JSONValue? = nil,
                    buffering: AsyncThrowingStream<JSONValue, Error>.Continuation.BufferingPolicy = .unbounded,
-                   finite: Bool = false,
                    opened: (@MainActor @Sendable () async -> Void)? = nil) -> AsyncThrowingStream<JSONValue, Error> {
+        // Speech ends normally at EOF, but losing even one PCM chunk corrupts playback.
+        let isSpeech = procedure == Self.speechProcedure
         let req = request(procedure, body: body, stream: true)
         let session = Self.streamSession
         let open: HTTPTransport.Stream? = if let coder {
@@ -343,7 +346,7 @@ struct APIClient: Sendable {
                         await opened?()
                     }
                     let emit: (JSONValue) -> Void = { event in
-                        if case .dropped = continuation.yield(event), finite {
+                        if case .dropped = continuation.yield(event), isSpeech {
                             continuation.finish(throwing: APIError.transport("The response exceeded the stream buffer."))
                         }
                     }
@@ -357,7 +360,7 @@ struct APIClient: Sendable {
                         try await Self.readEvents(bytes, emit)
                     }
                     // A stream the server closed can mean it went away.
-                    if !finite, !Task.isCancelled { await onTransportFailure?() }
+                    if !isSpeech, !Task.isCancelled { await onTransportFailure?() }
                     continuation.finish()
                 } catch {
                     if !Task.isCancelled, !(error is APIError), !Self.isCancellation(error) { await onTransportFailure?() }

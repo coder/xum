@@ -21,6 +21,17 @@ struct VoiceAssistantTests {
         #expect(sent.allSatisfy { !$0.isEmpty && $0.utf16.count <= 400 })
     }
 
+    @Test func decimalsStayTogetherWithinAndAcrossDeltasUntilANumberEndsTheSentence() {
+        var phrases = SpeechPhrases()
+        var sent: [String] = []
+        phrases.append("Coverage 93.75%. Was 81.") { sent.append($0) }
+        #expect(sent == ["Coverage 93.75%."])
+        phrases.append("5%. Passed 42. Failed 3.") { sent.append($0) }
+        #expect(sent == ["Coverage 93.75%.", "Was 81.5%.", "Passed 42."])
+        phrases.flush(.deadline) { sent.append($0) }
+        #expect(sent.last == "Failed 3.")
+    }
+
     @Test func splitLittleEndianSamplesArePlayableBeforeTheResponseEnds() throws {
         var pcm = SpeechPCM()
         #expect(try pcm.read(Data([0x00])) == nil)

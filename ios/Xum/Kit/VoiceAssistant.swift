@@ -20,10 +20,16 @@ struct SpeechPhrases {
     mutating func append(_ delta: String, emit: (String) -> Void) {
         // The server's limit counts JavaScript UTF-16 code units, not graphemes.
         for scalar in delta.unicodeScalars {
+            // Only a period after a digit waits for the next scalar, possibly in another delta.
+            if pending.unicodeScalars.last == ".", scalar.properties.numericType != .decimal {
+                flush(emit: emit)
+            }
             if pending.utf16.count + scalar.utf16.count > Self.limit {
                 flush(.limit, emit: emit)
             }
+            let possibleDecimal = scalar == "." && pending.unicodeScalars.last?.properties.numericType == .decimal
             pending.unicodeScalars.append(scalar)
+            if possibleDecimal { continue }
             if ".!?。！？\n".unicodeScalars.contains(scalar) ||
                 (pending.utf16.count >= 32 && ",;:，；：".unicodeScalars.contains(scalar)) {
                 flush(emit: emit)
@@ -33,7 +39,8 @@ struct SpeechPhrases {
 
     mutating func flush(_ reason: FlushReason = .boundary, emit: (String) -> Void) {
         let text = pending.trimmingCharacters(in: .whitespacesAndNewlines)
-        if reason != .boundary, pending.last?.isWhitespace == false {
+        let sentenceEnd = reason == .deadline && pending.last == "."
+        if reason != .boundary, !sentenceEnd, pending.last?.isWhitespace == false {
             if let space = text.lastIndex(where: \.isWhitespace) {
                 pending = String(text[text.index(after: space)...])
                 emit(String(text[..<space]).trimmingCharacters(in: .whitespacesAndNewlines))
@@ -142,7 +149,7 @@ final class VoiceAssistant {
         let voice = SpeechVoice(rawValue: defaults.string(forKey: SpeechVoice.key) ?? "") ?? .alloy
         let body: JSONValue = ["text": .string(text), "model": .string(model.rawValue), "voice": .string(voice.rawValue)]
         var decoder = SpeechPCM()
-        let events = client.subscribe("voice/speak", body, buffering: .bufferingOldest(1024), finite: true)
+        let events = client.subscribe(APIClient.speechProcedure, body, buffering: .bufferingOldest(1024))
         for try await event in events {
             try Task.checkCancellation()
             if event["type"]?.string == "error" {

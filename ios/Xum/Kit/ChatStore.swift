@@ -765,7 +765,7 @@ final class ChatStore {
             streamingMessageId = id
             let meta = ev["metadata"] ?? ev
             let kind = meta["muxMetadata"]?["type"]?.string
-            let maintenance = ["context-budget-warning", "context-window-lead-in", "compaction-request", "workflow-result"].contains(kind)
+            let maintenance = ["context-budget-warning", "context-window-lead-in", "compaction-request"].contains(kind)
             let hidden = SpecialMessage.isHidden(role: "assistant", meta: meta)
             spokenStream = m.compaction == nil && !maintenance && !hidden ? id : nil
             startingSendArrived()
@@ -779,7 +779,7 @@ final class ChatStore {
             }
             if lastErrorFromStream { lastError = nil }
         case "stream-delta":
-            if caughtUp, voice.listening, let spokenStream, spokenStream == ev["messageId"]?.string,
+            if caughtUp, let spokenStream, spokenStream == ev["messageId"]?.string,
                ev["replay"]?.bool != true, (ev["workspaceId"]?.string ?? workspaceId) == workspaceId,
                let delta = ev["delta"]?.string {
                 voice.append(delta)
