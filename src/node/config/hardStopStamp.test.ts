@@ -12,9 +12,11 @@ function row(id: string, fields: Record<string, unknown> = {}): Workspace {
   return { id, name: id, path: path.join("/tmp/src/project", id), ...fields };
 }
 
-// Workspace.hardStoppedAt through the real config load and save. A build that knows no such key
-// keeps it the same way: rows are the JSON objects config.json holds, carried through the
-// normalizers by spread, and only Config.addWorkspace's metadata round trip rebuilds a row.
+// Workspace.hardStoppedAt through the real config load and save. Rows are the JSON objects
+// config.json holds, carried through the normalizers by spread; only Config.addWorkspace's
+// metadata round trip rebuilds a row, and keeps the key. A build that knows no such key keeps it
+// through a load and save, and drops it in that round trip (measured on c64eee52e64): its creator
+// then wakes after a restart, as before the stop was persisted.
 describe("a workspace row's hard Stop in config.json", () => {
   let tempDir: string;
   let configFile: string;
