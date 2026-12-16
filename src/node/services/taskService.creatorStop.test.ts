@@ -252,7 +252,11 @@ type Fixture = Awaited<ReturnType<typeof createFixture>>;
  * runs its startup; the old one starts nothing more. Returns the turns the new backend
  * starts in a workspace, as wakesOf does.
  */
-async function restartBackend(fx: Fixture) {
+async function restartBackend(
+  fx: Fixture,
+  /** Runs on the new backend before its startup: the work startup begins first. */
+  beforeStartup?: (taskService: TaskService) => Promise<void>
+) {
   const config = await createTestConfig(fx.config.rootDir);
   const ai = createAIServiceMocks(config);
   const host = createWorkspaceServiceMocks({
@@ -264,6 +268,7 @@ async function restartBackend(fx: Fixture) {
     workspaceService: host.workspaceService,
     historyService: new HistoryService(config),
   });
+  await beforeStartup?.(taskService);
   // Desktop startup: restart recovery, then the housekeeping that re-queues what is owed.
   await taskService.initialize();
   await flushTerminalAttentionDrains(taskService);
@@ -1032,6 +1037,34 @@ describe("a creator's Stop and the work it delegated", () => {
       wakes: restarted.wakes(),
       rows: await rowsCarrying(fx, turn.result),
     }).toEqual({ beforeRestart: [], wakes: [], rows: [{ shown: true }] });
+  });
+
+  // Startup starts the durable watchers before task recovery (ServiceContainer.startupCoreSteps,
+  // on the server and the desktop path), so a watcher of the stopped creator can wake it, and its
+  // wake turn end, before recovery reads the stop back. A watcher's wake is no delegated result
+  // and runs, as in the run that stopped the creator; the stream end drains what is owed to the
+  // creator (TaskService.admitStreamEnd), and that drain must read the persisted stop too.
+  test("a delegated turn's result owed at a restart stays quiet when a watcher's wake turn of the creator ends first", async () => {
+    const fx = await fixture("turn-restart-watcher");
+    const turn = await startTurn(fx, { mode: "new" });
+    spyOn(fx.host.workspaceService, "isContextMutating").mockImplementation(() => true);
+    await stopCreator(fx, "hard", () => turn.settle());
+    await flushTerminalAttentionDrains(fx.taskService);
+
+    const restarted = await restartBackend(fx, async (taskService) => {
+      await streamEnd(taskService, {
+        type: "stream-end",
+        workspaceId: CREATOR,
+        messageId: "watcher-wake-reply",
+        metadata: { model: MODEL, finishReason: "stop" },
+        parts: [{ type: "text", text: "The watched job is still running." }],
+      });
+      await flushTerminalAttentionDrains(taskService);
+    });
+    expect<unknown>({
+      wakes: restarted.wakes(),
+      rows: await rowsCarrying(fx, turn.result),
+    }).toEqual({ wakes: [], rows: [{ shown: true }] });
   });
 
   // A Stop that did not take, or whose row write failed, leaves no stop on the creator's row: the
