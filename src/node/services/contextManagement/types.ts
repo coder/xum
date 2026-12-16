@@ -7,6 +7,7 @@ import type { MuxMessage, MuxMessageMetadata } from "@/common/types/message";
 import type { CompactionReplacementCapture } from "../compactionCancellation";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
 import type { AutoModelRoutingRecord } from "@/common/types/autoModelRouting";
+import type { StreamTurnOrigin } from "../turnRequestBuilder";
 
 /** The original session object is the identity receipt; never clone it across an awaited hook. */
 export interface StreamContextSnapshot {
@@ -22,6 +23,8 @@ export interface StreamContextSnapshot {
   goalId?: string;
   taskTurnKind?: TaskTurnKind;
   workspaceTurnMetadata?: Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
+  /** Who sent the stream's turn: its continuations run as it did (streamContinuationMuxMetadata). */
+  turnOrigin?: StreamTurnOrigin;
   /** AgentSession.autoRetryStops when this stream started: a Stop since then arms no retry. */
   admissionAutoRetryStops?: number;
 }
