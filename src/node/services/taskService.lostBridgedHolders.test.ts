@@ -18,15 +18,19 @@ import {
   createTaskServiceTestRoot,
   flushTerminalAttentionDrains,
   removeTaskServiceTestRoot,
+  withStopBoundsPassed,
 } from "@/node/services/taskService.shared.testHarness";
 import {
+  createAIServiceMocks,
   createTestConfig,
   createWorkspaceServiceMocks,
   findWorkspaceInConfig,
   projectWorkspace,
   saveWorkspaces,
   testTaskSettings,
+  workspaceTurnRecord,
 } from "@/node/services/taskService.testHarness";
+import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { workspaceUseLeasesFor } from "@/node/services/workspaceUseLeases";
 import { getSelfIdentity, linuxBirth } from "@/node/utils/concurrency/processLiveness";
@@ -182,6 +186,12 @@ async function restartOver(
     turnDuringFirstNotice?: { to: string; toolPolicy: ToolPolicy };
     /** The user resets this workspace's context while the first notice to it is on its way. */
     resetDuringFirstNoticeTo?: string;
+    /**
+     * The parent's follow-up turn on this child runs: the child streams again in the new process
+     * before task recovery (a durable watcher's wake can start first), and its stream stop never
+     * returns.
+     */
+    hungTurnOn?: string;
   } = {}
 ) {
   const config = await createTestConfig(rootDir);
@@ -288,7 +298,23 @@ async function restartOver(
     onWorkspaceTurnSettled,
     getContextMutationEpoch: mock(() => contextEpoch),
   });
-  const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
+  const hungTurnOn = options.hungTurnOn;
+  if (hungTurnOn != null) {
+    await new TaskHandleStore(config).upsertWorkspaceTurn(
+      workspaceTurnRecord(PARENT, hungTurnOn, "wst_followup", "running")
+    );
+  }
+  const { aiService } = createAIServiceMocks(config, {
+    isStreaming: mock((workspaceId: string) => workspaceId === hungTurnOn),
+    stopStream: mock(
+      (workspaceId: string): Promise<Result<void>> =>
+        workspaceId === hungTurnOn ? new Promise(() => undefined) : Promise.resolve(Ok(undefined))
+    ),
+  });
+  const { historyService, taskService } = createTaskServiceHarness(config, {
+    workspaceService,
+    aiService,
+  });
   late.historyService = historyService;
   const onIdleWait = options.onIdleWait;
   if (onIdleWait != null) idle.wait = () => onIdleWait(historyService, resetContext);
@@ -366,6 +392,30 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
       expect(sendsTo(PARENT)).toHaveLength(1);
     }
   );
+
+  // The child's stop interrupts the parent's follow-up turn on it first, and that turn's stream
+  // stop never returns: each turn costs the stop at most the stop bound, so startup still finishes
+  // and the parent is told. Calibration: an unbounded turn interrupt never lets recovery end.
+  test("a child with a follow-up turn whose stream never stops is stopped, and startup recovery finishes", async () => {
+    const { config, taskService, sendsTo } = await restartOver(
+      [child(CHILD, PARENT, { taskStatus: "running" })],
+      [{ holder: PARENT, taskId: CHILD }],
+      { hungTurnOn: CHILD }
+    );
+
+    const recovered = await withStopBoundsPassed(() =>
+      Promise.race([
+        taskService.recoverInterruptedTasks().then(() => "finished"),
+        Bun.sleep(5_000).then(() => "hung"),
+      ])
+    );
+
+    expect({
+      recovered,
+      status: findWorkspaceInConfig(config, CHILD)?.taskStatus,
+      notices: sendsTo(PARENT).length,
+    }).toEqual({ recovered: "finished", status: "interrupted", notices: 1 });
+  }, 30_000);
 
   // Two backends can share one root (the desktop app beside a `xum server`), and both start over
   // the same cut call: one of them tells the parent, once.
