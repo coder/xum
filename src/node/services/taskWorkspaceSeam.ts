@@ -651,6 +651,11 @@ export interface TurnAdmissionHost {
    */
   getContextMutationEpoch(workspaceId: string): number;
   /**
+   * A context-discarding mutation (reset, full clear, destructive replace) of the workspace is in
+   * flight: a row written now could land in the context it is replacing.
+   */
+  isContextMutating(workspaceId: string): boolean;
+  /**
    * Fires when an admitted turn generation ends for good (finished, preempted, or failed before
    * any stream), emitted by the owning session's coordinator transition — the authoritative
    * settlement of that turn, never inferred from an idle probe.
@@ -832,8 +837,12 @@ export interface WorkspaceProvisioningHost {
       awaitMaterialization?: boolean;
       defaultUnrelatedConsent?: "after-setup" | "caller-finalizes" | "none";
       delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
+      /** Run no .xum/init hook (the turn's agent sets subagent.skip_init_hook). */
+      skipInitHook?: boolean;
     }
-  ): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }>>;
+  ): Promise<
+    Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean; branchName?: string }>
+  >;
   /** Project-less create for scratch owners; same consent/crash-binding options as create(). */
   createScratch(
     title?: string,
@@ -929,6 +938,12 @@ export interface AgentTaskIntegration {
   resetAutoResumeCount(workspaceId: string): void;
   /** The workspace left the config: drop the task's in-memory marks (#5028). */
   noteWorkspaceRemoved(workspaceId: string): void;
+  /**
+   * Resolves once this process's patch jobs that need the workspace settled: its own patch (a
+   * workspace turn's target's, kept in its owner's store) and the patches generating into its
+   * store (its own workspace turns' targets'). Never throws.
+   */
+  waitForPatchJobsOf(workspaceId: string): Promise<void>;
   backgroundForegroundWaitsForWorkspace(workspaceId: string): number;
   markInterruptedTaskRunning(workspaceId: string): Promise<boolean>;
   /**
@@ -1107,6 +1122,11 @@ export interface WorkspaceTurnTaskHost {
     taskId: string
   ): boolean;
   isForegroundAwaiting(workspaceId: string): boolean;
+  /**
+   * Whether `agentId` is plan-like (has propose_plan in its chain) as the workspace resolves it:
+   * the probe a sub-agent's stream end uses, applied to the agent a delegated turn's stream ran.
+   */
+  isPlanLikeAgentInWorkspace(workspaceId: string, agentId: string): Promise<boolean>;
   latchWorkspaceStopsInProgress(workspaceIds: readonly string[]): () => void;
   listActiveBackgroundWorkflowRunIds(
     workspaceId: string,
@@ -1124,12 +1144,35 @@ export interface WorkspaceTurnTaskHost {
   markTaskForegroundRelevant(taskId: string): void;
   maybeStartPatchGenerationForReportedTask(
     workspaceId: string,
-    options?: { refreshForContinuation?: boolean }
+    options?: {
+      refreshForContinuation?: boolean;
+      /**
+       * The store a workspace with no parent (a target a workspace turn created) keeps its patch
+       * in: its owner's. A sub-agent's patch stays in its parent's store.
+       */
+      ownerWorkspaceId?: string;
+      /**
+       * The agent the turn ran, which decides whether it makes a patch. A workspace turn's
+       * per-turn agent is never saved on its target, so the target's saved one can differ.
+       */
+      agentId?: string;
+    }
   ): Promise<void>;
+  /** Resolves once the workspace's patch generation in this process settled (none: at once). */
+  waitForPatchGeneration(workspaceId: string): Promise<void>;
   registerBackgroundableForegroundWaiter(
     workspaceId: string,
     waiter: BackgroundableForegroundWaiter
   ): void;
+  /**
+   * The workspace's plan for a successful propose_plan: the non-empty file at the workspace's own
+   * canonical plan path (never `proposedPlanPath`, the model's claim), or null without one. The
+   * read a plan sub-agent's report uses.
+   */
+  readProposedPlan(
+    workspaceId: string,
+    proposedPlanPath: string
+  ): Promise<{ content: string; path: string } | null>;
   releaseRetainedStopLatches(workspaceId: string): void;
   resolveWorkspaceAISettings(
     workspace: {
@@ -1149,7 +1192,7 @@ export interface WorkspaceTurnTaskHost {
 
 export type WorkspaceTurnManagerHost = Pick<
   AgentTaskIntegration,
-  "withTaskTreeLifecycleLock" | "heldWorkspaceTurnCorrelation"
+  "withTaskTreeLifecycleLock" | "heldWorkspaceTurnCorrelation" | "getWorkspaceStopEpoch"
 > &
   WorkspaceTurnTaskHost;
 

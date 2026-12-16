@@ -8,7 +8,7 @@ struct WorkspaceTaskGroup: Hashable, Sendable {
     /// The web's persisted-expansion key: `task:<parent>:<groupId>` or `workflow:<parent>:<runId>`.
     var storageKey: String
     var kind: Kind
-    /// The raw parent (`parentWorkspaceId`) and group id (best-of group or workflow run).
+    /// The raw parent (a best-of group's creator, a workflow run's `parentWorkspaceId`) and group id.
     var parentId = ""
     var groupId = ""
     var title: String
@@ -255,14 +255,16 @@ enum WorkspaceTree {
         return a?.isLiveActive == true
     }
 
-    /// getGroupDescriptor: leaf members only; best-of wins over a workflow run.
+    /// getGroupDescriptor: leaf members only; best-of wins over a workflow run. Best-of candidates
+    /// group under their creator, since created ones have no parent; workflow tasks are sub-agents.
     static func groupKey(_ w: Workspace, hasChildren: Bool) -> String? {
-        guard let parent = w.parentWorkspaceId, !hasChildren else { return nil }
+        guard !hasChildren else { return nil }
         let bestOf = w.raw["bestOf"]
-        if let id = bestOf?["groupId"]?.string, !id.isEmpty {
+        if let id = bestOf?["groupId"]?.string, !id.isEmpty, let creator = w.treeParentId {
             guard (bestOf?["total"]?.double ?? 1) >= 2 else { return nil }
-            return "task:\(parent):\(id)"
+            return "task:\(creator):\(id)"
         }
+        guard let parent = w.parentWorkspaceId else { return nil }
         if let run = w.raw["workflowTask"]?["runId"]?.string, !run.isEmpty { return "workflow:\(parent):\(run)" }
         return nil
     }
@@ -307,7 +309,7 @@ enum WorkspaceTree {
                 func byIndex(_ a: Workspace, _ b: Workspace) -> Bool { bestOfIndex(a) != bestOfIndex(b) ? bestOfIndex(a) < bestOfIndex(b) : a.id < b.id }
                 let sortedAll = all.sorted(by: byIndex)
                 let total = max(Int(sortedAll.first?.raw["bestOf"]?["total"]?.double ?? Double(all.count)), all.count)
-                g = WorkspaceTaskGroup(storageKey: key, kind: .bestOf, parentId: visible[0].parentWorkspaceId ?? "",
+                g = WorkspaceTaskGroup(storageKey: key, kind: .bestOf, parentId: visible[0].treeParentId ?? "",
                                        groupId: visible[0].raw["bestOf"]?["groupId"]?.string ?? "", title: sortedAll.first?.displayName ?? "Task group",
                                        totalCount: total, members: visible.sorted(by: byIndex))
             }

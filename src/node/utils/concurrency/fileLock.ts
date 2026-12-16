@@ -57,6 +57,7 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import { log } from "@/node/services/log";
 import {
+  assertLockOnMainThread,
   getSelfIdentity,
   judgeHolder,
   parseProcessIdentity,
@@ -279,6 +280,7 @@ export async function acquireProcessFileLock(
   const { lockPath, timeoutMs, label } = options;
   assert(lockPath.length > 0, "acquireProcessFileLock requires a lock path");
   assert(timeoutMs > 0, "acquireProcessFileLock timeoutMs must be positive");
+  assertLockOnMainThread(lockPath);
   const { token, nonce } = makeOwnershipToken();
   const tempPath = `${lockPath}.tmp-${process.pid}-${nonce}`;
   const deadline = Date.now() + timeoutMs;

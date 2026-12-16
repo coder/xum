@@ -214,6 +214,15 @@ interface ActiveStream {
   toolCallRelease?: ReturnType<typeof Promise.withResolvers<void>>;
 }
 
+/**
+ * The finish reason of a reply that played to its end: one that ends in its text finished cleanly,
+ * and a provider reports that as "stop" (delegated work reads only an explicit "stop" with final
+ * text as its final response). A reply that ends at a tool part keeps no finish reason.
+ */
+function cleanTextFinish(parts: readonly CompletedMessagePart[]): { finishReason?: "stop" } {
+  return parts.at(-1)?.type === "text" ? { finishReason: "stop" } : {};
+}
+
 export class MockAiStreamPlayer {
   private readonly streamStartGates = new Map<string, StreamStartGate>();
   private readonly releasedStreamStartGates = new Set<string>();
@@ -1144,12 +1153,14 @@ export class MockAiStreamPlayer {
           active.partialWriteTimer = null;
         }
         const completedParts = this.buildCompletedParts(active, event.parts);
+        const finish = cleanTextFinish(completedParts);
         const payload: StreamEndEvent = {
           type: "stream-end",
           workspaceId,
           messageId,
           metadata: {
             model: event.metadata.model,
+            ...finish,
             ...(active.mode && { mode: active.mode }),
             ...(active.agentId && { agentId: active.agentId }),
             ...(active.thinkingLevel && { thinkingLevel: active.thinkingLevel }),
@@ -1174,6 +1185,7 @@ export class MockAiStreamPlayer {
               metadata: {
                 ...existingMessage.metadata,
                 model: event.metadata.model,
+                ...finish,
                 systemMessageTokens: event.metadata.systemMessageTokens,
               },
             };

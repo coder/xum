@@ -97,7 +97,18 @@ function bestCpuMilliseconds(run: () => void, runs: number): number {
 }
 
 /** A row's text at a fraction of its full size (1 is the full text), in the row's own shape. */
-type TextAt = (fraction: number) => string;
+type TextAt = ((fraction: number) => string) & {
+  /** The fraction whose cost the ceiling judges: the full text, unless the row says otherwise. */
+  ceilingAt?: number;
+};
+
+/**
+ * `textAt` with the ceiling judging half of its full text. A row whose note is read more than once
+ * costs near the ceiling at a size where a quadratic cost barely shows in the growth, so its growth
+ * is measured on texts up to twice that size, where it does.
+ */
+const ceilingAtHalf = (textAt: TextAt): TextAt =>
+  Object.assign((fraction: number) => textAt(fraction), { ceilingAt: 1 / 2 });
 
 /** `head`, `count` repeats of `unit` and then `tail`, at a fraction of the repeats. */
 const repeated =
@@ -105,11 +116,22 @@ const repeated =
   (fraction) =>
     `${ends.head ?? ""}${unit.repeat(Math.round(count * fraction))}${ends.tail ?? ""}`;
 
-/** The CPU time of the whole text, and the median growth of the cost per character per doubling. */
+/** `count` JSON strings, each a key with a value of its own, each behind a comma. */
+function keyStrings(count: number): string {
+  return Array.from(
+    { length: Math.round(count) },
+    (_, index) => `"token: ${index.toString(36)}", `
+  ).join("");
+}
+
+/**
+ * The CPU time of the text the ceiling judges, and the median growth of the cost per character per
+ * doubling.
+ */
 function measureScan(
   scan: (text: string) => unknown,
   textAt: TextAt
-): { fullMs: number; growth: number } {
+): { judgedMs: number; growth: number } {
   const parts = SCAN_SIZE_DIVISORS.map((divisor) => textAt(1 / divisor));
   const timesMs = parts.map((part, i) => {
     scan(part);
@@ -123,16 +145,26 @@ function measureScan(
         next / parts[i + 1].length / (Math.max(timesMs[i], SCAN_CPU_FLOOR_MS) / parts[i].length)
     )
     .sort((a, b) => a - b);
+  const judged = SCAN_SIZE_DIVISORS.indexOf(1 / (textAt.ceilingAt ?? 1));
   // Four sizes give three growths, so the middle one is the median.
-  return { fullMs: timesMs[timesMs.length - 1], growth: growths[Math.floor(growths.length / 2)] };
+  return { judgedMs: timesMs[judged], growth: growths[Math.floor(growths.length / 2)] };
 }
 
-/** Fails when `scan` costs 300 ms or more on the text, or more than linear time as it grows. */
+/**
+ * Fails when `scan` costs more than linear time as the text grows, or 300 ms or more on the text
+ * the ceiling judges. The growth comes first: it does not depend on the host's load.
+ */
 function expectLinearScan(scan: (text: string) => unknown, textAt: TextAt): void {
-  const { fullMs, growth } = measureScan(scan, textAt);
-  expect(fullMs).toBeLessThan(SCAN_CPU_CEILING_MS);
+  const { judgedMs, growth } = measureScan(scan, textAt);
   expect(growth).toBeLessThan(SCAN_GROWTH_PER_DOUBLING_LIMIT);
+  expect(judgedMs).toBeLessThan(SCAN_CPU_CEILING_MS);
 }
+
+/** The six-character runs of `secret` that `text` shows. */
+const runsShown = (text: string, secret: string): string[] =>
+  Array.from({ length: secret.length - 5 }, (_, at) => secret.slice(at, at + 6)).filter((run) =>
+    text.includes(run)
+  );
 
 describe("redactSecretLike", () => {
   const FAKE = {
@@ -357,12 +389,6 @@ describe("redactSecretLike", () => {
   // way, and so does the rest of a multi-line value behind a line that holds a key.
   describe("a key's quoted value left open above a line that holds a key", () => {
     const SECRET = "SECRETVALUE1234567890ABCD";
-    /** The six-character runs of `secret` that `text` shows. */
-    const runsShown = (text: string, secret: string): string[] =>
-      Array.from({ length: secret.length - 5 }, (_, at) => secret.slice(at, at + 6)).filter((run) =>
-        text.includes(run)
-      );
-
     it.each([
       ["a JSON value that starts with a delimiter", `password="\n{"password": ", ${SECRET}"}`],
       ["a JSON key that ends in a separator", `api_key: "\n{"password=": "${SECRET}"}`],
@@ -653,6 +679,170 @@ describe("redactSecretLike", () => {
     );
   });
 
+  // A note in JSON strings redacts as its raw text does: the redaction decodes up to three layers of
+  // JSON string escaping, redacts each decoded text with the rules it uses on raw text, and takes the
+  // union of what every reading redacts. Escaping that a run of backslashes only seems to have (a
+  // Windows path) stays literal, and an item of a list of strings is a text of its own.
+  describe("a note in JSON strings", () => {
+    const SECRET = "SYNTHETICxSECRETx0123456789";
+    it.each([
+      // A backslash and an `n` or `r` in a Windows path, inside a cookie header (main hides these).
+      [
+        "a Windows path in a cookie header",
+        JSON.stringify(String.raw`Cookie: a=b; p=C:\new; session=${SECRET}`),
+      ],
+      [
+        "a Windows path in a curl cookie",
+        JSON.stringify(String.raw`curl -H 'Cookie: a=b; p=C:\repo; sid=${SECRET}' https://x.test`),
+      ],
+      // A list or an object of `name: value` strings: each item is a value of its own.
+      ["a raw list of key strings", `["password: x", "token: ${SECRET}"]`],
+      ["a list of key strings", JSON.stringify(`["password: x", "token: ${SECRET}"]`)],
+      [
+        "an object of key strings",
+        JSON.stringify(`{"cmd": "password: x", "out": "api_key: ${SECRET}"}`),
+      ],
+      [
+        "a list of key strings behind prose",
+        JSON.stringify(`["a secret key renamed", "password: x", "token: ${SECRET}"]`),
+      ],
+      // A value glued behind a key's value of punctuation, which main hides only in raw text.
+      ["a glued value escaped once", JSON.stringify(`password=_"${SECRET}"`)],
+      ["a glued value escaped twice", JSON.stringify(JSON.stringify(`password=_"${SECRET}"`))],
+      [
+        "a glued value on a line of a tool result",
+        JSON.stringify({ output: `\tpassword=_"${SECRET}"\n` }),
+      ],
+      // A value with a character that a serializer writes as a `\u` escape (Python's json.dumps).
+      ["a value with a \\u escape", `{"note": "token: caf\\u00e9${SECRET}"}`],
+      ["a key name written with a \\u escape", `{"note": "\\u0074oken: ${SECRET}"}`],
+    ])("hides the secret in %s", (_label, note) => {
+      expect(runsShown(redactSecretLike(note), SECRET)).toEqual([]);
+    });
+
+    // #8702: escaped, the line break is no whitespace, and a URL's userinfo read on into the next
+    // line's password; decoded, the break ends the userinfo and the key's value goes.
+    it("hides a password of symbols below a URL's userinfo in a JSON string", () => {
+      const password = "%+?^@(!#$%+?^@(!#$%+?^@(!!!!!!";
+      const note = JSON.stringify(`postgres://u:\npassword=${password}`);
+
+      expect(runsShown(redactSecretLike(note), password)).toEqual([]);
+    });
+
+    // The notes of the verifier's FAIL on PR 8699 at 15717b32 (main hides them all).
+    it.each([
+      [
+        "\"\\\"Cookie: session=abc\u2028curl -H 'Cookie: a=b; \\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\\\\\\\\\n'' zqncsog9mMmZUhuNWAPPhFCevHbmowvJuQM\\\\\\\"}\\\"\"",
+        "zqncsog9mMmZUhuNWAPPhFCevHbmowvJuQM",
+      ],
+      [
+        "\"\\\"Cookie: a=b; \u2028curl -H 'Cookie: a=b; \\\\\\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\\\\\\\\\n'' zqmcpNYwr8eHVuN8HCrtzww8Xv\\\"\"",
+        "zqmcpNYwr8eHVuN8HCrtzww8Xv",
+      ],
+      [
+        "\"\\\"Cookie: session=abc\u2028const a = \\\\\\\"x\\\\\\\";\u2029curl -H 'Cookie: a=b; \\\\r\\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\\\\\\\\\n'' zqb58SxaPArTqaY3f2hj4xWYFmxZD4ShjWwf\\\"\"",
+        "zqb58SxaPArTqaY3f2hj4xWYFmxZD4ShjWwf",
+      ],
+      [
+        "\"\\\"- item one\\\\\\\\r\\\\\\\\nCookie: session=abc\u2028curl -H 'Cookie: a=b; \\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\\\\\\\\\n'' zqynRAbv5hnnPSSpreWXYbTjFvcAr9rF\\\"\"",
+        "zqynRAbv5hnnPSSpreWXYbTjFvcAr9rF",
+      ],
+      [
+        "curl -H 'Cookie: a=b; \u2028curl -H 'Cookie: a=b; \\\\ncurl -H 'Cookie:''auth_token='\\\\n'' zq6WH2QRDRQBw3UHxwkjUcnJNVm2",
+        "zq6WH2QRDRQBw3UHxwkjUcnJNVm2",
+      ],
+      [
+        "\"Cookie: session=abc\u2029curl -H 'Cookie: a=b; \\\\r\\\\ncurl -H 'Cookie:''auth_token='\\\\\\\\n'' zqoAgpAgA9Gt7HNhaft9BpLdT8yWEu54Sn\\nall done\"",
+        "zqoAgpAgA9Gt7HNhaft9BpLdT8yWEu54Sn",
+      ],
+      [
+        "Cookie: a=b; \u2029curl -H 'Cookie: a=b; \\\\ncurl -H 'Cookie:''auth_token='\\\\n'' zqXfAVQ8jEhLPnqQrfv8dhgfpAU5 and more",
+        "zqXfAVQ8jEhLPnqQrfv8dhgfpAU5",
+      ],
+      [
+        '"curl -H \'Cookie: a=b; \u2029api_key:\\"\\\\r\\\\nCookie: a=b; \\\\\\\\ncurl -H \\"Cookie: sid=a\\"b\\",zqfYf2yJ9zfpCVMFxMhRzDwbDkUzsApZKtnLo4x"',
+        "zqfYf2yJ9zfpCVMFxMhRzDwbDkUzsApZKtnLo4x",
+      ],
+    ])("hides the secret in the verifier's note %#", (note, secret) => {
+      expect(runsShown(redactSecretLike(note), secret)).toEqual([]);
+    });
+
+    // Backslashes outside a JSON string, and an escape that JSON does not have, are literal text.
+    it.each([
+      String.raw`cd C:\new\folder && ls`,
+      String.raw`echo "C:\q" and C:\new`,
+      String.raw`a "path\to\file" here`,
+    ])("leaves %s as it is", (text) => {
+      expect(redactSecretLike(text)).toBe(text);
+      expect(containsSecretLike(text)).toBe(false);
+    });
+
+    // #8126: a second redaction finds nothing left to take.
+    it.each([
+      `["password: x", "token: ${SECRET}"]`,
+      JSON.stringify(`password=_"${SECRET}"`),
+      JSON.stringify({ output: `["password: x", "token: ${SECRET}"]` }),
+      `{"note": "token: caf\\u00e9${SECRET}"}`,
+    ])("redacts %s once and for all", (note) => {
+      const redacted = redactSecretLike(note);
+
+      expect(redactSecretLike(redacted)).toBe(redacted);
+      expect(containsSecretLike(redacted)).toBe(false);
+    });
+
+    // The marker over what a JSON string's reading takes can join what a frame kept apart (the
+    // segments of a curl argument, here behind a quote that opens a JSON string to the end of the
+    // note), and the note's own reading of the output then reads on past it. The guards refuse the
+    // output, as main's do: `Cookie: [redacted]` reads as a cookie's value.
+    it("redacts a note once and for all where its marker joins two frames", () => {
+      const note = String.raw`curl -H "Cookie: sid=a"b", -H "Cookie: x"Authorization: Bearer\r\ncurl -H 'Cookie: auth_token=${SECRET}' https://x.test`;
+      const redacted = redactSecretLike(note);
+
+      expect(redactSecretLike(redacted)).toBe(redacted);
+    });
+
+    // Below a key that ends its line, the reading of the note's string takes the next line's first
+    // word, a JSON key, and the key's value ends at the marker that the note's own reading wrote
+    // over the cookie's value, before its `]`. The marker goes over all of that marker, so no `]`
+    // is left behind it to grow with each redaction.
+    it("writes a marker whose head a reading takes once", () => {
+      const note = JSON.stringify(`API_KEY=\n"cookie": "sid=${SECRET}"`);
+      const redacted = redactSecretLike(note);
+
+      expect(redacted).not.toContain("]]");
+      expect(redactSecretLike(redacted)).toBe(redacted);
+      expect(runsShown(redacted, SECRET)).toEqual([]);
+    });
+
+    // Main's reading takes a string's closing quote where a cookie value in a single-quoted argument
+    // reads to the end of its line. Where main's reading keeps a note JSON, the readings of its
+    // strings keep their quotes, and a second round that would take one is not taken: a memory
+    // file that holds JSON still parses. Main shows the secret in both.
+    it.each([
+      [
+        JSON.stringify(
+          String.raw`curl -H 'Cookie: a=b; \r\ncurl -H 'Cookie:''auth_token='\\n'' ${SECRET} and more`
+        ),
+        1,
+      ],
+      [
+        JSON.stringify(
+          JSON.stringify(
+            `curl -H 'Cookie: a=b; \r\ncurl -H "Cookie: sid=a"b",\\r\\ncurl -H 'Cookie:''auth_token='\\\\n'' ${SECRET}`
+          )
+        ),
+        2,
+      ],
+    ])("keeps %s JSON of %i layers", (note, layers) => {
+      const redacted = redactSecretLike(note);
+      let text = redacted;
+      for (let layer = 1; layer < layers; layer++) text = JSON.parse(text) as string;
+
+      expect(() => JSON.parse(text) as unknown).not.toThrow();
+      expect(runsShown(redacted, SECRET)).toEqual([]);
+    });
+  });
+
   // A session cookie is a bearer credential with no keyword and no token shape of its own. The
   // value of a `Cookie` / `Set-Cookie` header goes to the end of its frame (a raw line, a quoted
   // string, a JSON string at some depth), never to a quote or bracket of its own; the name stays.
@@ -794,6 +984,23 @@ describe("redactSecretLike", () => {
       expect(redactSecretLike(text)).toBe(
         "Note on the cookie: [redacted]\nSession cookie: [redacted]"
       );
+    });
+
+    // No layer of escaping writes a raw line break, so behind a key's value that crosses one the
+    // value of a header in an escaped string, or under an escaped key, goes on in raw text (#8707).
+    it.each([
+      [
+        "an escaped header",
+        String.raw`\"Cookie: x'password="` +
+          `\ncurl -H "Cookie: sid=p",${SESSION} https://example.com`,
+      ],
+      [
+        "an escaped cookie key",
+        String.raw`\"cookie\": x\"password="` +
+          `\n{"cookie": "theme=dark" sid=${SESSION}, "host": "h"}`,
+      ],
+    ])("hides a cookie behind a key's value over a raw line break, under %s", (_label, note) => {
+      expect(redactSecretLike(note)).not.toContain(SESSION.slice(0, 12));
     });
 
     // A cookie pair is a credential wherever the header sits: the frames a tool or a model wraps it
@@ -1863,6 +2070,68 @@ describe("redactSecretLike", () => {
       }
     );
 
+    // #8741: the same with a raw line break, where a shell's double-quoted string goes on to the
+    // next line: the word glued behind its close is still the header's argument.
+    it.each(
+      ["\n", "\r\n", "\u2028", "\u2029"].flatMap((lineBreak) =>
+        [`'SEKRITSEKRIT'`, `"SEKRITSEKRIT"`, `SEKRITSEKRIT`].map(
+          (glue) => [`curl -H "Cookie: a"password="${lineBreak}bar"${glue} -o out.txt`] as const
+        )
+      )
+    )("hides the word glued behind a quoted segment over a raw line break in %j", (note) => {
+      expect(redactSecretLike(note)).not.toContain("SEKRIT");
+    });
+
+    // #8741: a quoted segment glued behind a key's quoted value is part of the value's word, as a
+    // shell reads it, whatever the value holds and whatever comes before the key.
+    it("hides a quoted segment glued behind a key's quoted value", () => {
+      const secret = "bcdfGHJK0123lmnpQRST4567wxyz";
+      const values = [
+        ...["bar", "", " bar", "x bar", "bar ", " ", "\tbar"],
+        ...["\nbar", "foo\nbar", "\n", "\u2028bar", "\r\nbar"],
+      ];
+      const words = [`"`, `'`].flatMap((quote) =>
+        values.flatMap((value) =>
+          [`"`, `'`, ""].map((glue) => `${quote}${value}${quote}${glue}${secret}${glue}`)
+        )
+      );
+      const notes = ["", `curl -H "Cookie: a"`, "x "].flatMap((lead) =>
+        ["password=", "token: ", "api_key=", "secret="].flatMap((key) =>
+          words.flatMap((word) => ["", " -o out.txt"].map((tail) => `${lead}${key}${word}${tail}`))
+        )
+      );
+
+      expect(notes.filter((note) => runsShown(redactSecretLike(note), secret).length > 0)).toEqual(
+        []
+      );
+    });
+
+    // A key glued behind another key's quoted value and the segments glued to it is a key pair of
+    // its own: its value lies past them (#8751's review). With no glued segment, main's glue takes
+    // a key name glued straight to the quote where a blank comes before its value
+    // (`password="decoy"secret: <value>`), and that value shows on main too.
+    it("hides the value of a key glued behind another key's quoted value", () => {
+      const secret = "SENSITIVEZQ7XK9WM2";
+      const behindBlank = [": ", " = ", ":\t"].map((separator) => `secret${separator}${secret}`);
+      const pairs = [...behindBlank, `password: ${secret}`, `token: ${secret}`];
+      const glued = [`secret=${secret}`, `api_key=${secret}`, `"secret": "${secret}"`];
+      const words = [`"decoy"`, `'decoy'`].flatMap((value) => [
+        ...["'glue'", '"glue"', `'g'"h"`].flatMap((glue) =>
+          [...pairs, ...glued].map((pair) => `${value}${glue}${pair}`)
+        ),
+        ...glued.map((pair) => `${value}${pair}`),
+      ]);
+      const notes = ["", "{", "- ", "curl -H "].flatMap((lead) =>
+        ["password=", "token: ", "api_key=", "secret="].flatMap((key) =>
+          words.flatMap((word) => ["", " more", "}"].map((tail) => `${lead}${key}${word}${tail}`))
+        )
+      );
+
+      expect(notes.filter((note) => runsShown(redactSecretLike(note), secret).length > 0)).toEqual(
+        []
+      );
+    });
+
     // A header name inside a key's quoted value reads on over the name of a curl cookie behind it,
     // so only the key pass's output shows that header: its value goes with the word glued to it.
     it.each(
@@ -2659,9 +2928,12 @@ describe("redactSecretLike", () => {
       repeated('x "Cookie: a"b Cookie: c" ', 4_000),
     ],
     // Main's read of each value goes on behind the key's marker, past where the shared read ends.
+    // Each segment holds an escaped line break outside any JSON string, so the note is read twice,
+    // with line feeds too: the ceiling judges 2,000 segments, which cost what the slowest other rows
+    // do, and the growth runs to 4,000, where a cost of breaks times length shows.
     [
       "single-quoted curl cookies whose keys open at a glued segment's close",
-      repeated(String.raw`curl -H 'Cookie:''password='\n'' x `, 3_000),
+      ceilingAtHalf(repeated(String.raw`curl -H 'Cookie:''password='\n'' x `, 4_000)),
     ],
     [
       "curl cookies in a JSON string that each take the next name",
@@ -2691,6 +2963,121 @@ describe("redactSecretLike", () => {
       "a marker and a tail of 50 Ki astral letters",
       repeated("𝒜", 50 * 1024, { head: "password=[redacted]" }),
     ],
+    // Every JSON string is a text of its own, read once per layer of escaping, and each holds a
+    // value of its own: a string that repeats is read once.
+    [
+      "short JSON strings that each hold a key",
+      (fraction: number) => `[${keyStrings(5_000 * fraction)}`,
+    ],
+    [
+      "short key strings escaped three times",
+      (fraction: number) =>
+        JSON.stringify(JSON.stringify(JSON.stringify(`[${keyStrings(2_000 * fraction)}]`))),
+    ],
+    [
+      "short key strings, each escaped three times",
+      (fraction: number) =>
+        `[${Array.from({ length: Math.round(2_500 * fraction) }, (_, index) =>
+          JSON.stringify(JSON.stringify(JSON.stringify(`token: ${index.toString(36)}`)))
+        ).join(", ")}]`,
+    ],
+    ["a JSON string of backslashes", repeated("\\\\", 50_000, { head: '"', tail: '"' })],
+    ["a JSON string of escaped quotes", repeated('\\"', 50_000, { head: '"' })],
+    ["a JSON string of escaped backslashes and quotes", repeated('\\\\\\"', 30_000, { head: '"' })],
+    // The note's own reading takes one more `':x` each time it reads its output, and a decoded
+    // reading (the glued value) makes the output read again: a round per step would be quadratic.
+    [
+      "a single-quoted curl cookie that reads on one shell word per pass, escaped twice",
+      (fraction: number) =>
+        JSON.stringify(
+          JSON.stringify(
+            `password=_"${"B".repeat(24)}"\ncurl -H 'Cookie: sid=prefix':${"C".repeat(24)} {` +
+              " ':x".repeat(Math.round(10_000 * fraction))
+          )
+        ),
+    ],
+    // The same in double quotes, which only the decoded reading sees as quotes: it takes one more
+    // `"'":x` per pass, so the rounds go on until they fail closed.
+    [
+      "a double-quoted curl cookie that the decoded reading reads on one word per pass",
+      (fraction: number) =>
+        JSON.stringify(
+          `password=_"${"B".repeat(24)}"\ncurl -H "Cookie: sid=prefix":${"C".repeat(24)} {` +
+            ` "'":x`.repeat(Math.round(4_000 * fraction))
+        ),
+    ],
+    // A text that holds a U+2028 is read again with line feeds, and so is each decoded text that
+    // holds one: the same chain over one costs two readings of each.
+    [
+      "a double-quoted curl cookie read on one word per pass, over a U+2028",
+      (fraction: number) =>
+        JSON.stringify(
+          `password=_"${"B".repeat(24)}"\u2028curl -H "Cookie: sid=prefix":${"C".repeat(24)} {` +
+            ` "'":x`.repeat(Math.round(2_000 * fraction))
+        ),
+    ],
+    // Main reads one value to the end of the text here, and the reading with line feeds reads a
+    // header on each line: the shape where the two readings differ most in cost.
+    [
+      "cookie headers that each end at a U+2028, escaped twice",
+      (fraction: number) =>
+        JSON.stringify(JSON.stringify("Cookie: a\u2028".repeat(Math.round(2_500 * fraction)))),
+    ],
+    // The costliest shape at the cap: a key's value that crosses a raw line under an escaped
+    // header (a second read of the cookie headers, #8707), a U+2028 and escaped breaks (a reading
+    // with line feeds of each text), and glued curl segments, escaped twice.
+    [
+      "glued curl segments below an escaped header's open key and a U+2028, escaped twice",
+      (fraction: number) =>
+        JSON.stringify(
+          JSON.stringify(
+            `\\"Cookie: x'password="\ncurl -H "Cookie: sid=p",${"C".repeat(24)} x\u2028` +
+              String.raw`curl -H 'Cookie:''password='\n'' x `.repeat(Math.round(200 * fraction))
+          )
+        ),
+    ],
+    // #8741: quoted segments glued behind a key's quoted value, read past the key patterns.
+    [
+      "glued quoted segments behind a key's quoted value, the last one open",
+      repeated(`'b'`, 30_000, { head: `password="a"`, tail: `'` }),
+    ],
+    [
+      "a long run behind a glued quoted segment",
+      repeated("c", 100_000, { head: `password="a"'b'`, tail: `"` }),
+    ],
+    // A key inside the segments glued to a key's quoted value gets none of its own, so they are
+    // read once.
+    [
+      "keys inside the segments glued to a key's quoted value, before a run of dots",
+      (fraction: number) =>
+        `password="a"${`'y'token="z"`.repeat(Math.round(3_000 * fraction))}` +
+        ".".repeat(Math.round(30_000 * fraction)),
+    ],
+    // Keys whose values glue to the next key: a marker to the end of the glued segments for each
+    // key made the passes over the markers read the segments once per key.
+    [
+      "key pairs whose quoted values each have a glued segment",
+      repeated(`password="a"'b'`, 10_000),
+    ],
+    ["keys behind words, each value glued to the next word", repeated(`a"password="b"c`, 10_000)],
+    [
+      "keys behind words whose quoted values cross a line",
+      repeated(`a"password="\nb"'x'\n`, 2_500),
+    ],
+    // #8737: a text whose breaks are of two kinds is read once more, with line feeds at the kind
+    // that joins its lines only.
+    [
+      "escaped headers with open values over U+2028s, above cookie headers behind keys",
+      repeated(`\\'Set-Cookie: token='\u2028password=:'Cookie:\\nx token=:\u2028`, 1_800),
+    ],
+    [
+      "cookie headers behind keys, between lines that a deeper escaped break joins",
+      repeated(String.raw`"Cookie: x\\npassword=:'Cookie:\nx token=:\\n`, 2_500),
+    ],
+    [
+      "glued curl segments with one-layer escapes, between U+2028s",
+      repeated(String.raw`curl -H 'Cookie:''password='\n'' x ` + "\u2028", 2_800),
+    ],
   ])(
     "scans %s in linear time",
     (_label, textAt) => {
@@ -2705,6 +3092,7 @@ describe("redactSecretLike", () => {
 describe("redactWithinCap", () => {
   const CAP = 100;
   const KEY = `ghp_${"a1B2".repeat(5)}`;
+  const SPLICED = "bcdfGHJK0123lmnpQRST4567wxyz";
 
   /** A scan that cuts a window `tail` characters before its end. */
   const cutBefore = (tail: number) => (window: string) =>
@@ -2727,6 +3115,89 @@ describe("redactWithinCap", () => {
     const text = `${"x".repeat(CAP - 11)} ${KEY} tail`;
     expect(redactWithinCap(text, CAP, { cut: true })).toBe(`${"x".repeat(CAP - 11)} [redacted]`);
   });
+
+  // The calibration of DECISION_6, a limit of the cap law in tests/oracles (#8737): lines that a
+  // break escaped twice or three times joins, around a credential whose own line holds a one-layer
+  // escape. The law no longer draws these texts, so these rows show that the limit still covers a
+  // secret that shows, on main too. Here a `"` opens the first line, and the end of the text cuts
+  // that string: the text it holds reads the deeper breaks as one-layer escapes and the
+  // credential's own escape as a raw line break, so no reading keeps the credential's line whole.
+  // Once a fix hides them, drop the limit and draw them again.
+  it.each([
+    [
+      "a cookie header in a key's quoted value, below a cut string, between breaks escaped twice",
+      "\n" + String.raw`"Cookie: x\\npassword=:'Cookie:\n${SPLICED} token=:\\n `,
+    ],
+    [
+      "a cookie header in a key's quoted value, below a cut string, between breaks escaped three times",
+      "\n" + String.raw`"Set-Cookie: x\\\\npassword=:'Cookie:\n${SPLICED} token=:\\\\n `,
+    ],
+  ])("still shows a secret over spliced layers of escaping: %s", (_label, text) => {
+    expect(redactSecretLike(text)).toContain(SPLICED);
+    // The cap law's own violation: a window that ends ten characters into the secret shows them.
+    const cap = text.indexOf(SPLICED) + 10;
+    expect(redactWithinCap(text, cap, { cut: true })).toContain(SPLICED.slice(0, 10));
+  });
+
+  // Two of DECISION_6's calibration notes that main shows: the text is read once more with line
+  // feeds only at the deeper breaks that join its lines, which keeps the credential's line whole
+  // (#8737).
+  it.each([
+    [
+      "a cookie header in a key's quoted value, between breaks escaped twice",
+      "\n" + String.raw`'Set-Cookie: \\n  password=:'Cookie:\n${SPLICED} token=:\\n `,
+    ],
+    [
+      "a cookie header in a key's quoted value, between breaks escaped three times",
+      "\n" + String.raw`'Set-Cookie: \\\\n  password=:'Cookie:\n${SPLICED} token=:\\\\n `,
+    ],
+  ])("hides a secret over spliced layers of escaping at the deeper breaks: %s", (_label, text) => {
+    expect(runsShown(redactSecretLike(text), SPLICED)).toEqual([]);
+    for (let cap = 1; cap <= text.length; cap++) {
+      expect(runsShown(redactWithinCap(text, cap, { cut: true }), SPLICED)).toEqual([]);
+    }
+  });
+
+  // #8737: an escaped header's open value reads over a U+2028 or U+2029 to the escape in the next
+  // line and takes the name of the cookie header there. Read with line feeds at the separators
+  // only, that line stays whole, and its cookie header's value goes on over the escape to the
+  // secret.
+  it.each([
+    ["a U+2028", "\u2028"],
+    ["a U+2029", "\u2029"],
+  ])("hides a secret below an escaped header's open value across %s", (_label, separator) => {
+    const text =
+      String.raw`\'Set-Cookie: token='` +
+      separator +
+      String.raw`password=:'Cookie:\n${SPLICED} token=: eyJhbGciOi` +
+      "\\";
+    expect(runsShown(redactSecretLike(text), SPLICED)).toEqual([]);
+    for (let cap = 1; cap <= text.length; cap++) {
+      expect(runsShown(redactWithinCap(text, cap, { cut: true }), SPLICED)).toEqual([]);
+    }
+  });
+
+  // Two more of DECISION_6's calibration notes, which main shows too: the key's own quote sits
+  // behind a closing quote, where it cannot open a string, so the quote behind the key opens the
+  // value, which takes the secret (#8741). The limit still covers the two notes above.
+  it.each([
+    [
+      "a curl cookie behind paired quotes, between breaks escaped three times",
+      String.raw`\"Set-Cookie: .\\\\n- curl -H 'Cookie: a'b"c'd"'password='\nbar' ${SPLICED}' https://example.com\\\\neyJ`,
+    ],
+    [
+      "a curl cookie whose argument opens before its name, between breaks escaped twice",
+      String.raw`password=sk-; 'Cookie: [redacted][eyJAuthorization: Bearer =\\n- curl -H 'Cookie:''password='\n'' ${SPLICED}\\nx`,
+    ],
+  ])(
+    "hides a secret over spliced layers of escaping behind a key whose quote opens no string: %s",
+    (_label, text) => {
+      expect(runsShown(redactSecretLike(text), SPLICED)).toEqual([]);
+      for (let cap = 1; cap <= text.length; cap++) {
+        expect(runsShown(redactWithinCap(text, cap, { cut: true }), SPLICED)).toEqual([]);
+      }
+    }
+  );
 
   // A secret that starts at the first character past the cap is not in the kept text, so no marker
   // for it is either: the first `cap` characters redacted alone are a prefix of the redacted whole,
@@ -2947,6 +3418,11 @@ describe("containsSecretLike", () => {
 
   // The passes still write `[redacted]]` after the head of a marker, and only the output drops that
   // `]`, so the verdict is main's. So is a marker that the cookie rule reads and puts back.
+  // A credential that only the decoded text shows: the key's name is a `\u` escape.
+  it("flags a credential in a JSON string that only its decoded text shows", () => {
+    expect(containsSecretLike('{"note": "\\u0074oken: SEKRIT"}')).toBe(true);
+  });
+
   it("flags a marker that the signed-URL or the cookie pattern reads", () => {
     expect(containsSecretLike("?sig=[redacted]")).toBe(true);
     expect(containsSecretLike("?sig=[redacted]]")).toBe(true);
@@ -2976,6 +3452,18 @@ describe("addsSecretLike", () => {
   ])("judges %j then %j as main's guard does: %p", (previous, updated, expected) => {
     expect(addsSecretLike(previous, updated)).toBe(expected);
     expect(addsSecretLike(updated, updated)).toBe(false);
+  });
+
+  // A value that only a decoded JSON string shows counts as the regex passes' values do.
+  it("refuses a credential in a JSON string that only its decoded text shows", () => {
+    const held = '{"note": "\\u0074oken: SEKRIT"}';
+
+    expect(addsSecretLike('{"note": "hello"}', held)).toBe(true);
+    expect(addsSecretLike(held, held)).toBe(false);
+    expect(addsSecretLike(held, '{"note": "\\u0074oken: SEKRIT", "more": "notes"}')).toBe(false);
+    expect(addsSecretLike(held, '{"note": "\\u0074oken: SEKRIT", "more": "token: OTHER"}')).toBe(
+      true
+    );
   });
 
   // The same value taken out by the other source excuses nothing. Only the reader sees a name behind

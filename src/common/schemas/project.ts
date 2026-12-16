@@ -194,6 +194,10 @@ export const WorkspaceConfigSchema = z.object({
     description:
       'If set, this workspace is an ephemeral /side chat forked from the given workspace: its `path` points at that workspace\'s checkout (with taskIsolation "none"), and it is discarded when the user leaves it or the backend restarts.',
   }),
+  createdByDelegatedWork: z.literal(true).optional().meta({
+    description:
+      "Monotone: this workspace was created by another agent's delegated work, a sub-agent's or a workspace below one in the creator tree, so no turn in it may arm a durable watcher. Written in the same config write that registers a delegated target whose owner runs delegated work, and by workspace removal on the workspaces such a removed workspace created, which removal moves up to a creator that may run none. Never cleared.",
+  }),
   inheritedMessagingIsolation: MessagingIsolationSchema.optional().meta({
     description:
       'Messaging isolation this workspace kept when the isolated task that created it, or one of that task\'s creators, was removed: a workflow task ("workflow") or a best-of candidate ("best-of"). Removal moves the workspace up to its creator\'s own creator, which carries no workflowTask or bestOf, so the isolation is written here in the same config write. task_send_message then refuses its peer messages as before. Set only by workspace removal.',

@@ -108,6 +108,8 @@ describe("HeartbeatService", () => {
       name: string;
       path: string;
       parentWorkspaceId: string;
+      creatorWorkspaceId: string;
+      createdByDelegatedWork: true;
       // Nullish members mirror the schema type so setIdleHeartbeatWorkspace's
       // NonNullable<Workspace["heartbeat"]> flows through unchanged.
       heartbeat: {
@@ -368,6 +370,19 @@ describe("HeartbeatService", () => {
           ),
         eligible: false,
         reason: "child_workspace",
+      },
+      // Delegated work cannot set a heartbeat (the heartbeat tool refuses it), but one already
+      // persisted on a workspace a sub-agent's work created keeps firing: Xum cannot tell
+      // whether the user set it.
+      {
+        name: "workspace a sub-agent's work created keeps its persisted heartbeat",
+        setup: () =>
+          setProjectsConfig(
+            makeProjectsConfig([
+              makeWorkspaceEntry({ creatorWorkspaceId: "subagent", createdByDelegatedWork: true }),
+            ])
+          ),
+        eligible: true,
       },
       {
         name: "workspace is streaming",

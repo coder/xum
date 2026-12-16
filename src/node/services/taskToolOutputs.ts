@@ -243,18 +243,19 @@ interface RecoveredTaskToolInput {
 /**
  * Persisted partials may contain the removed `variants` input. Keep that field out of the
  * model-facing schema while accepting it narrowly during crash recovery so completed legacy
- * siblings can still finalize their parent tool call.
+ * siblings can still finalize their parent tool call. A kind="workspace" call starts no
+ * sub-agent, so no sub-agent report may finalize it: it reads as no recoverable call (null).
  */
 export function parseTaskToolInputForRecovery(input: unknown): RecoveredTaskToolInput | null {
   const current = TaskToolArgsSchema.safeParse(input);
-  if (current.success) {
-    return {
-      data: current.data,
-      groupCount: getTaskGroupCount(current.data),
-      legacyVariants: false,
-    };
-  }
+  const recovered = current.success
+    ? { data: current.data, groupCount: getTaskGroupCount(current.data), legacyVariants: false }
+    : parseLegacyVariantsTaskToolInput(input);
+  return recovered?.data.kind === "workspace" ? null : recovered;
+}
 
+/** A task input from before `variants` was removed; null unless it parses as one. */
+function parseLegacyVariantsTaskToolInput(input: unknown): RecoveredTaskToolInput | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     return null;
   }
@@ -274,20 +275,28 @@ export function parseTaskToolInputForRecovery(input: unknown): RecoveredTaskTool
       legacyVariants: false,
     };
   }
-  if (!Array.isArray(variants) || variants.length < 1 || variants.length > 20) {
-    return null;
-  }
-
-  const labels = variants.map((variant) => (typeof variant === "string" ? variant.trim() : ""));
-  if (labels.some((label) => label.length === 0) || new Set(labels).size !== labels.length) {
+  const labelCount = countLegacyVariantLabels(variants);
+  if (labelCount == null) {
     return null;
   }
 
   return {
     data: parsed.data,
-    groupCount: labels.length,
+    groupCount: labelCount,
     legacyVariants: true,
   };
+}
+
+/** How many candidates legacy `variants` named: 1 to 20 distinct non-empty labels, else null. */
+function countLegacyVariantLabels(variants: unknown): number | null {
+  if (!Array.isArray(variants) || variants.length < 1 || variants.length > 20) {
+    return null;
+  }
+  const labels = variants.map((variant) => (typeof variant === "string" ? variant.trim() : ""));
+  if (labels.some((label) => label.length === 0) || new Set(labels).size !== labels.length) {
+    return null;
+  }
+  return labels.length;
 }
 
 function collectWorkflowRunIdsFromTaskAwaitInput(input: unknown): string[] {

@@ -64,6 +64,7 @@ import {
   workspacesSharingPlanDirectory,
   type Config,
 } from "@/node/config";
+import { delegatedWorkStampOf } from "@/node/config/delegatedWork";
 import type { ProjectConfig, ProjectsConfig, Workspace } from "@/common/types/project";
 import type { Result } from "@/common/types/result";
 import { Ok, Err } from "@/common/types/result";
@@ -2790,6 +2791,14 @@ function admitCreatedWorkspace(
   });
 }
 
+/** A created workspace's tags: each key non-empty, each value a string. */
+function assertWorkspaceTags(tags: Record<string, string> | undefined): void {
+  for (const [tagKey, tagValue] of Object.entries(tags ?? {})) {
+    assert(tagKey.trim().length > 0, "Workspace tag keys must be non-empty");
+    assert(typeof tagValue === "string", "Workspace tag values must be strings");
+  }
+}
+
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
 export class WorkspaceService
   extends EventEmitter
@@ -4489,6 +4498,15 @@ export class WorkspaceService
 
   setWorktreeArchiveSnapshotService(service: WorktreeArchiveSnapshotLifecycleService): void {
     this.worktreeArchiveSnapshotService = service;
+  }
+
+  /**
+   * A patch job can still read a removed workspace's checkout (a workspace turn's target) or write
+   * into its store (its own turns' targets): removal lets those settle first, so the patch is
+   * whole and the roll-up carries it, not its pending marker.
+   */
+  private async waitForPatchJobsOf(workspaceId: string): Promise<void> {
+    await this.agentTaskIntegration?.waitForPatchJobsOf(workspaceId);
   }
 
   setAgentTaskIntegration(integration: AgentTaskIntegration): void {
@@ -6377,12 +6395,7 @@ export class WorkspaceService
         (delegatedCreation.handleId.length > 0 && delegatedCreation.ownerWorkspaceId.length > 0),
       "createScratch: a delegated creation names its handle and owner"
     );
-    if (tags != null) {
-      for (const [tagKey, tagValue] of Object.entries(tags)) {
-        assert(tagKey.trim().length > 0, "Workspace tag keys must be non-empty");
-        assert(typeof tagValue === "string", "Workspace tag values must be strings");
-      }
-    }
+    assertWorkspaceTags(tags);
     const workspaceId = this.config.generateStableId();
     const workspaceName = `scratch-${workspaceId}`;
     const workspacePath = this.getScratchWorkdir(workspaceId);
@@ -6427,6 +6440,7 @@ export class WorkspaceService
                   ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
                 },
                 creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
+                ...delegatedWorkStampOf(config, delegatedCreation.ownerWorkspaceId),
               }
             : // #5569: born without delegation, so no workspace turn can ever target it.
               { bornWithoutDelegation: true as const }),
@@ -6514,8 +6528,15 @@ export class WorkspaceService
        * provisional random name, and its branch is renamed before the init hook runs.
        */
       nameGeneration?: WorkspaceNameGenerationRequest;
+      /**
+       * Run no .xum/init hook: the delegated turn's agent asks for none (subagent.skip_init_hook),
+       * as a sub-agent's does. Provisioning still runs. Internal only; never from the API.
+       */
+      skipInitHook?: boolean;
     }
-  ): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }>> {
+  ): Promise<
+    Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean; branchName?: string }>
+  > {
     const defaultConsent = options?.defaultUnrelatedConsent ?? "after-setup";
     const delegatedCreation = options?.delegatedCreation;
     const nameGeneration = options?.nameGeneration;
@@ -6529,12 +6550,7 @@ export class WorkspaceService
       defaultConsent !== "caller-finalizes" || options?.awaitMaterialization === true,
       'create: defaultUnrelatedConsent "caller-finalizes" requires awaitMaterialization'
     );
-    if (tags != null) {
-      for (const [tagKey, tagValue] of Object.entries(tags)) {
-        assert(tagKey.trim().length > 0, "Workspace tag keys must be non-empty");
-        assert(typeof tagValue === "string", "Workspace tag values must be strings");
-      }
-    }
+    assertWorkspaceTags(tags);
     const configSnapshot = this.config.loadConfigOrDefault();
     const requestedProjectPath = stripTrailingSlashes(projectPath);
     const requestedProjectConfig = configSnapshot.projects.get(requestedProjectPath);
@@ -6926,6 +6942,7 @@ export class WorkspaceService
                   },
                   // The creator link outlives the mark, which goes once the handle persists.
                   creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
+                  ...delegatedWorkStampOf(config, delegatedCreation.ownerWorkspaceId),
                 }
               : // #5569: the same birth fact as createScratch's stamp.
                 { bornWithoutDelegation: true as const }),
@@ -7025,6 +7042,7 @@ export class WorkspaceService
           initLogger,
           env: createEnv,
           abortSignal: initAbortController.signal,
+          skipInitHook: options?.skipInitHook,
           // SSH+None: the host directory is not the local project, so it needs its own trust too.
           trusted: isInitHookTrusted(
             this.config,
@@ -7083,6 +7101,9 @@ export class WorkspaceService
         metadata: this.enrichFrontendMetadata(completeMetadata),
         // Lets a caller that undoes this creation keep a branch it merely reused (#4819).
         createdBranch,
+        // The branch it checked out, which the directory name may only sanitize; a nameGeneration
+        // rename changes it later.
+        branchName: finalBranchName,
       });
     } catch (error) {
       initLogger.logComplete(-1);
@@ -8195,6 +8216,7 @@ export class WorkspaceService
 
       // Raw terminal listeners may enqueue timing writes; join those before rollup/removal.
       await this.sessionTimingService?.waitForIdle(workspaceId);
+      await this.waitForPatchJobsOf(workspaceId);
       const sessionDir = path.join(this.config.sessionsDir, workspaceId);
 
       let parentWorkspaceId: string | null = null;
@@ -18548,6 +18570,10 @@ export class WorkspaceService
 
   getContextMutationEpoch(workspaceId: string): number {
     return this.contextMutationGate.epoch(workspaceId);
+  }
+
+  isContextMutating(workspaceId: string): boolean {
+    return this.contextMutationGate.isMutating(workspaceId);
   }
 
   onWorkspaceTurnSettled(

@@ -43,6 +43,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import * as os from "node:os";
+import { isMainThread } from "node:worker_threads";
 
 /**
  * Identity of the process occupying `pid` right now, uncached, or null when
@@ -221,6 +222,20 @@ function judgeLinuxPidDomain(record: ProcessIdentity, self: ProcessIdentity): Ve
 /** Whether a holder's PID names a process of this PID domain (judgeHolder steps 1, 2 and 3a). */
 export function sharesPidDomain(holder: HolderEvidence): boolean {
   return holder.identity === undefined || judgePidDomain(holder.identity) === undefined;
+}
+
+/**
+ * Throws on a worker thread, before an acquire writes anything. Each lock kit keeps its registry of
+ * live tokens as module state, so every thread has its own, and judgeHolder takes a token with this
+ * pid that the caller's registry lacks for a leak: a worker thread's lock and the main thread's
+ * would each reclaim the other's. A worker that needs a lock asks the main thread to hold it.
+ */
+export function assertLockOnMainThread(lockPath: string): void {
+  if (!isMainThread) {
+    throw new Error(
+      `Cannot take the lock ${lockPath} on a worker thread: only the main thread may hold process locks`
+    );
+  }
 }
 
 /**
