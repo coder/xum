@@ -13,6 +13,7 @@ import * as path from "path";
 import assert from "node:assert";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { Ok, type Result } from "@/common/types/result";
+import { TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS } from "@/constants/terminationTimeouts";
 import type { MuxMessage, WorkspaceTurnTaskCorrelation } from "@/common/types/message";
 import type { StreamEndEvent } from "@/common/types/stream";
 import type { Config } from "@/node/config";
@@ -161,9 +162,14 @@ async function createFixture(rootDir: string) {
   const projectPath = await createTestProject(rootDir, "repo", { initGit: false });
   await saveCreator(config, projectPath);
   const live = new Set<string>();
+  // A stop of one of these streams never settles while the run lasts: dispose releases it.
+  const hung = new Set<string>();
+  const hungStops = Promise.withResolvers<Result<void>>();
   // A stopped stream reports its abort afterwards, as StreamManager does: a stop that names no
   // reason is a "system" abort, which keeps a workspace turn resumable.
   const aborts: Array<Promise<void>> = [];
+  // The creator's Stops, which dispose lets finish before it closes the creator's session.
+  const stops: Array<Promise<unknown>> = [];
   const services: { taskService?: TaskService } = {};
   const reportAbort = async (workspaceId: string, options: StopStreamOptions | undefined) => {
     await Promise.resolve();
@@ -178,6 +184,7 @@ async function createFixture(rootDir: string) {
   const ai = createAIServiceMocks(config, {
     isStreaming: mock((workspaceId: string) => live.has(workspaceId)),
     stopStream: mock((workspaceId: string, options?: StopStreamOptions): Promise<Result<void>> => {
+      if (hung.has(workspaceId)) return hungStops.promise;
       if (live.delete(workspaceId)) aborts.push(reportAbort(workspaceId, options));
       return Promise.resolve(Ok(undefined));
     }),
@@ -212,6 +219,8 @@ async function createFixture(rootDir: string) {
     config,
     projectPath,
     live,
+    hung,
+    stops,
     host,
     historyService,
     taskService,
@@ -222,7 +231,9 @@ async function createFixture(rootDir: string) {
       while (aborts.length > 0) await Promise.all(aborts.splice(0));
     },
     dispose: async () => {
+      hungStops.resolve(Ok(undefined));
       toolCall.abort();
+      await Promise.allSettled(stops);
       creatorTurn.abort();
       await creatorHost.dispose();
     },
@@ -403,6 +414,28 @@ async function settleAll(children: readonly Child[]): Promise<void> {
  * sends for a hard Stop. `during` runs once the Stop began, before the creator's own stream
  * stops; a hard Stop then aborts that stream, which ends the creator's in-flight tool call.
  */
+function beginStop(
+  fx: Fixture,
+  stop: StopKind,
+  during: (() => Promise<void>) | undefined
+): ReturnType<Fixture["creatorHost"]["service"]["interruptStream"]> {
+  const session = fx.creatorHost.session(CREATOR);
+  const interrupt = session.interruptStream.bind(session);
+  const spy = spyOn(session, "interruptStream").mockImplementation(async (options) => {
+    await during?.();
+    if (options?.soft !== true) fx.toolCall.abort();
+    return interrupt(options);
+  });
+  const stopped = fx.creatorHost.service
+    .interruptStream(
+      CREATOR,
+      stop === "hard" ? { retireBashMonitorAttention: true } : { soft: true }
+    )
+    .finally(() => spy.mockRestore());
+  fx.stops.push(stopped);
+  return stopped;
+}
+
 async function stopCreator(
   fx: Fixture,
   stop: StopKind | "none",
@@ -412,22 +445,8 @@ async function stopCreator(
     await during?.();
     return;
   }
-  const session = fx.creatorHost.session(CREATOR);
-  const interrupt = session.interruptStream.bind(session);
-  const spy = spyOn(session, "interruptStream").mockImplementation(async (options) => {
-    await during?.();
-    if (options?.soft !== true) fx.toolCall.abort();
-    return interrupt(options);
-  });
-  try {
-    const stopped = await fx.creatorHost.service.interruptStream(
-      CREATOR,
-      stop === "hard" ? { retireBashMonitorAttention: true } : { soft: true }
-    );
-    expect(stopped.success).toBe(true);
-  } finally {
-    spy.mockRestore();
-  }
+  const stopped = await beginStop(fx, stop, during);
+  expect(stopped.success).toBe(true);
 }
 
 /** Every turn the task tree started in a workspace: a message (wake, report) or a resume. */
@@ -566,6 +585,71 @@ interface ChildSpec {
   settles?: Settles;
 }
 
+/**
+ * How long a step of a hung-stop row may run before the row reads it as hung. The Stop's own
+ * bound fires at once there (withImmediateStopBound), so a bounded step ends well within it.
+ */
+const HUNG_GUARD_MS = 5_000;
+
+type Guarded<T> = { settled: true; value: T } | { settled: false };
+
+async function guarded<T>(promise: Promise<T>): Promise<Guarded<T>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const hung = new Promise<Guarded<T>>((resolve) => {
+    timer = setTimeout(() => resolve({ settled: false }), HUNG_GUARD_MS);
+  });
+  try {
+    return await Promise.race([promise.then((value) => ({ settled: true as const, value })), hung]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Runs `body` with the Stop's per-stream bound (TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS) firing on
+ * a 0 ms macrotask, as taskService.lifecycle's hung-stop tests do: a stop that settles wins the
+ * race to it, and only one that never settles loses.
+ */
+async function withImmediateStopBound<T>(body: () => Promise<T>): Promise<T> {
+  const originalSetTimeout = globalThis.setTimeout;
+  const spy = spyOn(globalThis, "setTimeout").mockImplementation(((
+    handler: () => void,
+    timeout?: number
+  ) =>
+    originalSetTimeout(
+      handler,
+      timeout === TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS ? 0 : timeout
+    )) as typeof setTimeout);
+  try {
+    return await body();
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+/** A hard Stop of the creator while a child's stream never stops, and the creator's next send. */
+async function runHungStop(fx: Fixture, launch: Launch) {
+  const [child] = await launch(fx);
+  fx.hung.add(child.workspaceId);
+  return withImmediateStopBound(async () => {
+    const stop = await guarded(beginStop(fx, "hard", undefined));
+    const next = await guarded(
+      fx.creatorHost.service.sendMessage(CREATOR, "Next", { model: MODEL, agentId: "exec" })
+    );
+    return {
+      stop: stop.settled ? (stop.value.success ? "ended" : `failed: ${stop.value.error}`) : "hung",
+      phase: await child.phase(),
+      /** It keeps its stop latch: nothing starts a turn there before its stream stops. */
+      latched: fx.taskService.isWorkspaceStopInProgress(child.workspaceId),
+      nextSend: next.settled
+        ? next.value.success
+          ? "admitted"
+          : `refused: ${JSON.stringify(next.value.error)}`
+        : "hung",
+    };
+  });
+}
+
 describe("a creator's Stop and the work it delegated", () => {
   let rootDir: string;
   const fixtures: Fixture[] = [];
@@ -687,6 +771,22 @@ describe("a creator's Stop and the work it delegated", () => {
     async (row) => {
       const outcome = await runStop(await fixture("hard"), row.launch, "hard", "during");
       expect<unknown>(outcome).toEqual(hardStopOutcome(row.children, "during"));
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A child whose stream never stops costs the creator's Stop at most the bound a sub-agent's
+  // stop has (TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS): the Stop ends, the child reads stopped
+  // for good and keeps its stop latch, and the creator's next send is admitted.
+  test.each(rowsOf({ "a running background child": SCENARIOS["a running background child"] }))(
+    "a hard Stop ends within the stop bound when $name's stream never stops on the $path path",
+    async (row) => {
+      expect(await runHungStop(await fixture("hung"), row.launch)).toEqual({
+        stop: "ended",
+        phase: "stopped",
+        latched: true,
+        nextSend: "admitted",
+      });
     },
     ROW_TIMEOUT_MS
   );
