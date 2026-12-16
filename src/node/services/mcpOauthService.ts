@@ -2900,38 +2900,42 @@ export class McpOauthService {
     if (this.store && stamp === this.storeStamp) {
       return this.store;
     }
-    this.store = null;
-    this.storeStamp = stamp;
+    // Credential reads outside the lock (getValidStoredCredentials) use the cached store once
+    // its stamp matches the file. The old store and stamp stay until the new store is read: a
+    // store cleared during the read made such a read find no credentials, and its connection
+    // asked for a sign-in.
+    const cache = (store: McpOauthStoreFile): McpOauthStoreFile => {
+      this.store = store;
+      this.storeStamp = stamp;
+      return store;
+    };
 
     try {
       const raw = await fsPromises.readFile(this.storeFilePath, "utf-8");
       const parsed = parseStoreFile(raw);
       if (!parsed) {
         log.warn("[MCP OAuth] Invalid store file; resetting", { filePath: this.storeFilePath });
-        this.store = createEmptyStore();
-        await this.persistStoreBestEffortLocked(this.store);
-        return this.store;
+        const reset = cache(createEmptyStore());
+        await this.persistStoreBestEffortLocked(reset);
+        return reset;
       }
 
       if (parsed.version === 1) {
-        const migrated = migrateStoreV1ToV2(parsed);
-        this.store = migrated;
+        const migrated = cache(migrateStoreV1ToV2(parsed));
         await this.persistStoreBestEffortLocked(migrated);
         return migrated;
       }
 
-      this.store = parsed;
-      return parsed;
+      return cache(parsed);
     } catch (error) {
       if (hasErrorCode(error, "ENOENT")) {
-        this.store = createEmptyStore();
-        return this.store;
+        return cache(createEmptyStore());
       }
 
       log.warn("[MCP OAuth] Failed to read store file; resetting", { error });
-      this.store = createEmptyStore();
-      await this.persistStoreBestEffortLocked(this.store);
-      return this.store;
+      const reset = cache(createEmptyStore());
+      await this.persistStoreBestEffortLocked(reset);
+      return reset;
     }
   }
 

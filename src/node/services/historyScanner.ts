@@ -715,7 +715,8 @@ export async function findProviderHistoryStart(
   fileSize: number,
   skip: number,
   includeReadableResetFloor: boolean,
-  visit?: (row: ScannedHistoryRow) => boolean
+  visit?: (row: ScannedHistoryRow) => boolean,
+  boundaryRowCeiling = SESSION_HISTORY_MAX_BOUNDARY_ROW_BYTES
 ): Promise<ProviderHistoryStart> {
   const probe: HistoryResetProbe = { resetProbe: "", resetStage: 0, possibleReset: false };
   let parts: Buffer[] = [];
@@ -756,7 +757,7 @@ export async function findProviderHistoryStart(
    * already treats it as the epoch start, and skipping it here would bring the sealed epoch back
    * from the archive. Re-read just that row and classify it unchanged, accepting only a durable
    * compaction boundary. The raw probe picks candidates in any JSON spelling (F3), so the classifier
-   * decides; memory stays bounded by SESSION_HISTORY_MAX_BOUNDARY_ROW_BYTES as before. Reset
+   * decides; memory stays bounded by the boundary row ceiling as before. Reset
    * evidence keeps the row an unreadable floor (the classifier also treats reset keys in oversized
    * text as ambiguous).
    */
@@ -768,7 +769,7 @@ export async function findProviderHistoryStart(
     // Local reset evidence floors an oversized row exactly like a classified one.
     probe.possibleReset ||= evidence.reset;
     if (!evidence.boundary || probe.possibleReset) return null;
-    if (size > SESSION_HISTORY_MAX_BOUNDARY_ROW_BYTES) {
+    if (size > boundaryRowCeiling) {
       log.warn("Oversized compaction boundary row exceeds the recovery ceiling", {
         offset: start,
         bytes: size,
@@ -901,7 +902,21 @@ interface HistorySnapshotFile {
   handle: fs.FileHandle;
   size: number;
   stamp: string;
+  /** The largest oversized compaction boundary the scan re-reads (HistoryScanLimits). */
+  boundaryRowCeiling: number;
 }
+
+/**
+ * Bounds of a scan that a HistoryService may lower for its tests (HistoryServiceParts); every
+ * production caller keeps the defaults.
+ */
+export interface HistoryScanLimits {
+  /** The largest oversized compaction boundary row the scan re-reads to recognize it (#4551). */
+  boundaryRowCeiling: number;
+}
+export const DEFAULT_HISTORY_SCAN_LIMITS: HistoryScanLimits = {
+  boundaryRowCeiling: SESSION_HISTORY_MAX_BOUNDARY_ROW_BYTES,
+};
 
 /**
  * Open descriptors of both history files, pinned with their stamps at open time. The status read
@@ -918,11 +933,15 @@ export interface OpenHistorySnapshot {
 
 export async function openHistorySnapshot(
   paths: Record<HistoryArtifact, string>,
-  sessionFiles: SessionFiles
+  sessionFiles: SessionFiles,
+  limits: HistoryScanLimits = DEFAULT_HISTORY_SCAN_LIMITS
 ): Promise<OpenHistorySnapshot> {
+  const { boundaryRowCeiling } = limits;
   const files = new Map<HistoryArtifact, HistorySnapshotFile>();
+  // Every descriptor this opened, so a snapshot whose stat fails still closes it.
+  const handles: fs.FileHandle[] = [];
   const close = async () => {
-    await Promise.all([...files.values()].map((file) => file.handle.close()));
+    await Promise.all(handles.map((handle) => handle.close()));
   };
   try {
     for (const artifact of ["chat", "archive"] as const) {
@@ -933,10 +952,14 @@ export async function openHistorySnapshot(
         if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
         throw error;
       }
-      // Register before stat so a failed snapshot still closes its descriptor.
-      files.set(artifact, { handle, size: 0, stamp: "missing" });
+      handles.push(handle);
       const stat = await handle.stat();
-      files.set(artifact, { handle, size: stat.size, stamp: historyFileStamp(stat) });
+      files.set(artifact, {
+        handle,
+        size: stat.size,
+        stamp: historyFileStamp(stat),
+        boundaryRowCeiling,
+      });
     }
   } catch (error) {
     await close();
@@ -967,9 +990,10 @@ export async function openHistorySnapshot(
 async function withVerifiedHistorySnapshot<T>(
   paths: Record<HistoryArtifact, string>,
   sessionFiles: SessionFiles,
+  limits: HistoryScanLimits,
   read: (files: ReadonlyMap<HistoryArtifact, HistorySnapshotFile>) => Promise<T>
 ): Promise<T> {
-  const snapshot = await openHistorySnapshot(paths, sessionFiles);
+  const snapshot = await openHistorySnapshot(paths, sessionFiles, limits);
   try {
     const result = await read(snapshot.files);
     await snapshot.verify();
@@ -981,16 +1005,18 @@ async function withVerifiedHistorySnapshot<T>(
 
 /**
  * `read` on a pair opened under the history write lock (HistoryService.withHistoryPair) as it is,
- * since its reads stop at the sizes it captured, or on a verified snapshot of the paths.
+ * since its reads stop at the sizes it captured, or on a verified snapshot of the paths. A pair's
+ * files carry the limits they were opened with; `limits` applies to a snapshot of the paths.
  */
 function withHistoryFiles<T>(
   history: Record<HistoryArtifact, string> | OpenHistorySnapshot["files"],
   sessionFiles: SessionFiles,
+  limits: HistoryScanLimits,
   read: (files: OpenHistorySnapshot["files"]) => Promise<T>
 ): Promise<T> {
   return "get" in history
     ? read(history)
-    : withVerifiedHistorySnapshot(history, sessionFiles, read);
+    : withVerifiedHistorySnapshot(history, sessionFiles, limits, read);
 }
 
 /** Keep raw location and projected tail reads on one verified snapshot, without write-lock re-entry. */
@@ -1001,10 +1027,11 @@ async function readHistoryProjectionFromLatestBoundary<Row>(
   project?: (value: unknown) => Row | null,
   includeReadableResetFloor = false,
   clampToOldest = true,
-  onBytesRead?: (bytes: number) => void
+  onBytesRead?: (bytes: number) => void,
+  limits: HistoryScanLimits = DEFAULT_HISTORY_SCAN_LIMITS
 ): Promise<{ messages: Row[]; boundary: PendingBoundary; boundaryPublicationId?: string }> {
   assert(Number.isSafeInteger(skip) && skip >= 0, "provider boundary skip must be non-negative");
-  return withHistoryFiles(history, sessionFiles, async (files) => {
+  return withHistoryFiles(history, sessionFiles, limits, async (files) => {
     const locate = async (
       artifact: HistoryArtifact,
       skipCount: number
@@ -1012,7 +1039,14 @@ async function readHistoryProjectionFromLatestBoundary<Row>(
       const file = files.get(artifact);
       if (!file) return { kind: "exhausted", oldestBoundary: null, boundaryCount: 0 };
       // Without a visitor the scan never stops, so "exhausted" means the whole file.
-      return findProviderHistoryStart(file.handle, file.size, skipCount, includeReadableResetFloor);
+      return findProviderHistoryStart(
+        file.handle,
+        file.size,
+        skipCount,
+        includeReadableResetFloor,
+        undefined,
+        file.boundaryRowCeiling
+      );
     };
     const readTail = async (artifact: HistoryArtifact, offset: number): Promise<Row[]> => {
       const file = files.get(artifact);
@@ -1083,7 +1117,8 @@ export function readProviderHistoryFromLatestBoundary(
     /** Replay timing (#4504): raw tail bytes read from disk, reported per file read. */
     onBytesRead?: (bytes: number) => void;
   },
-  sessionFiles: SessionFiles = nodeSessionFiles
+  sessionFiles: SessionFiles = nodeSessionFiles,
+  limits: HistoryScanLimits = DEFAULT_HISTORY_SCAN_LIMITS
 ): Promise<MuxMessage[]> {
   return readHistoryProjectionFromLatestBoundary(
     history,
@@ -1092,7 +1127,8 @@ export function readProviderHistoryFromLatestBoundary(
     (value) => (isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null),
     options?.includeReadableResetFloor,
     undefined,
-    options?.onBytesRead
+    options?.onBytesRead,
+    limits
   ).then((view) => view.messages);
 }
 
@@ -1142,9 +1178,10 @@ export async function readStatusHistorySuffix(
 export function readProviderHistory(
   paths: Record<HistoryArtifact, string>,
   options?: { onBytesRead?: (bytes: number) => void },
-  sessionFiles: SessionFiles = nodeSessionFiles
+  sessionFiles: SessionFiles = nodeSessionFiles,
+  limits: HistoryScanLimits = DEFAULT_HISTORY_SCAN_LIMITS
 ): Promise<MuxMessage[]> {
-  return withVerifiedHistorySnapshot(paths, sessionFiles, (files) =>
+  return withVerifiedHistorySnapshot(paths, sessionFiles, limits, (files) =>
     scanHistorySnapshot(files, undefined, options?.onBytesRead, false)
   );
 }
@@ -1186,13 +1223,20 @@ async function scanHistorySnapshot(
     const file = files.get(artifact);
     if (!file) continue;
     const rows: ScannedHistoryRow[] = [];
-    const location = await findProviderHistoryStart(file.handle, file.size, 0, false, (row) => {
-      rows.push(row);
-      // Only rows the full read projects count; oversized rows are parsed below.
-      if (stop && row.message !== null && stop.matches(row.message)) matching++;
-      // Monotonic: the stop stays requested across unreadable rows until a safe one.
-      return stop !== undefined && matching >= stop.minMatching;
-    });
+    const location = await findProviderHistoryStart(
+      file.handle,
+      file.size,
+      0,
+      false,
+      (row) => {
+        rows.push(row);
+        // Only rows the full read projects count; oversized rows are parsed below.
+        if (stop && row.message !== null && stop.matches(row.message)) matching++;
+        // Monotonic: the stop stays requested across unreadable rows until a safe one.
+        return stop !== undefined && matching >= stop.minMatching;
+      },
+      file.boundaryRowCeiling
+    );
     scanned.push({ file, rows, from: location.kind === "start" ? location.offset : 0 });
     // A start ends the read, and so does a full window (whose stop leaves the file
     // "exhausted"). An exhausted file keeps all its rows (no older file can exclude them);
@@ -1302,9 +1346,10 @@ export type HistoryPage =
 export async function readProviderHistoryWindow(
   paths: Record<HistoryArtifact, string>,
   caps: HistoryWindowCaps,
-  sessionFiles: SessionFiles = nodeSessionFiles
+  sessionFiles: SessionFiles = nodeSessionFiles,
+  limits: HistoryScanLimits = DEFAULT_HISTORY_SCAN_LIMITS
 ): Promise<HistoryWindow> {
-  const tail = await readActiveEpochTail(paths, sessionFiles, caps, undefined);
+  const tail = await readActiveEpochTail(paths, sessionFiles, limits, caps, undefined);
   return tail.kind === "page" ? { ...tail, kind: "window" } : { kind: "not-windowable" };
 }
 
@@ -1312,10 +1357,11 @@ export function readProviderHistoryPage(
   paths: Record<HistoryArtifact, string>,
   caps: HistoryWindowCaps,
   beforeHistorySequence: number,
-  sessionFiles: SessionFiles = nodeSessionFiles
+  sessionFiles: SessionFiles = nodeSessionFiles,
+  limits: HistoryScanLimits = DEFAULT_HISTORY_SCAN_LIMITS
 ): Promise<HistoryPage> {
   assert(isNonNegativeInteger(beforeHistorySequence), "page cursor must be a sequence");
-  return readActiveEpochTail(paths, sessionFiles, caps, beforeHistorySequence);
+  return readActiveEpochTail(paths, sessionFiles, limits, caps, beforeHistorySequence);
 }
 
 export type HistorySinceRange =
@@ -1326,11 +1372,12 @@ export async function readProviderHistorySince(
   paths: Record<HistoryArtifact, string>,
   caps: HistoryWindowCaps,
   since: { floor: number; anchor: number },
-  sessionFiles: SessionFiles = nodeSessionFiles
+  sessionFiles: SessionFiles = nodeSessionFiles,
+  limits: HistoryScanLimits = DEFAULT_HISTORY_SCAN_LIMITS
 ): Promise<HistorySinceRange> {
   assert(isNonNegativeInteger(since.floor), "since floor must be a sequence");
   assert(isNonNegativeInteger(since.anchor), "since anchor must be a sequence");
-  const tail = await readActiveEpochTail(paths, sessionFiles, caps, undefined, since);
+  const tail = await readActiveEpochTail(paths, sessionFiles, limits, caps, undefined, since);
   return tail.kind === "page"
     ? { kind: "range", messages: tail.messages }
     : { kind: "not-in-range" };
@@ -1343,11 +1390,12 @@ export async function readProviderHistorySince(
 function readActiveEpochTail(
   paths: Record<HistoryArtifact, string>,
   sessionFiles: SessionFiles,
+  limits: HistoryScanLimits,
   caps: HistoryWindowCaps,
   before: number | undefined,
   since?: { floor: number; anchor: number }
 ): Promise<HistoryPage> {
-  return withVerifiedHistorySnapshot(paths, sessionFiles, async (files) => {
+  return withVerifiedHistorySnapshot(paths, sessionFiles, limits, async (files) => {
     // Newest first, like scanHistorySnapshot: rows starting before a file's located start are
     // not part of full replay, and the archive is read only after chat.jsonl is exhausted.
     const kept: Array<{ file: HistorySnapshotFile; row: ScannedHistoryRow }> = [];
@@ -1365,40 +1413,47 @@ function readActiveEpochTail(
       const file = files.get(artifact);
       if (!file) continue;
       const fileRows: ScannedHistoryRow[] = [];
-      const location = await findProviderHistoryStart(file.handle, file.size, 0, false, (row) => {
-        if (before !== undefined && row.message) {
-          const sequence = row.message.metadata?.historySequence;
-          if (!isNonNegativeInteger(sequence)) unpageable = true;
-          else {
-            oldestSequence = sequence;
-            if (sequence === before) {
-              if (cursor) unpageable = true;
-              cursor = { file, start: row.start };
-              return false;
+      const location = await findProviderHistoryStart(
+        file.handle,
+        file.size,
+        0,
+        false,
+        (row) => {
+          if (before !== undefined && row.message) {
+            const sequence = row.message.metadata?.historySequence;
+            if (!isNonNegativeInteger(sequence)) unpageable = true;
+            else {
+              oldestSequence = sequence;
+              if (sequence === before) {
+                if (cursor) unpageable = true;
+                cursor = { file, start: row.start };
+                return false;
+              }
             }
           }
-        }
-        if (before !== undefined && !cursor) return unpageable;
-        const rowSequence = row.message?.metadata?.historySequence;
-        if (since && rowSequence === since.anchor) {
-          if (anchorSeen) unpageable = true;
-          anchorSeen = true;
-        }
-        // Since: the delta (rows newer than the anchor row) fits one window, the whole range two.
-        const limit = since && anchorSeen ? sinceRange : caps;
-        if (!overBudget && rows < limit.maxRows && bytes + row.size <= limit.maxBytes) {
-          rows++;
-          bytes += row.size;
-          fileRows.push(row);
-        } else overBudget = true;
-        if (since && rowSequence === since.floor && !overBudget) {
-          cursor = { file, start: row.start };
-          return true;
-        }
-        // Monotonic: the locator honors the stop at the next readable row. Every row visited up
-        // to there is in full replay, and rows past the budget were counted, never kept.
-        return overBudget || unpageable;
-      });
+          if (before !== undefined && !cursor) return unpageable;
+          const rowSequence = row.message?.metadata?.historySequence;
+          if (since && rowSequence === since.anchor) {
+            if (anchorSeen) unpageable = true;
+            anchorSeen = true;
+          }
+          // Since: the delta (rows newer than the anchor row) fits one window, the whole range two.
+          const limit = since && anchorSeen ? sinceRange : caps;
+          if (!overBudget && rows < limit.maxRows && bytes + row.size <= limit.maxBytes) {
+            rows++;
+            bytes += row.size;
+            fileRows.push(row);
+          } else overBudget = true;
+          if (since && rowSequence === since.floor && !overBudget) {
+            cursor = { file, start: row.start };
+            return true;
+          }
+          // Monotonic: the locator honors the stop at the next readable row. Every row visited up
+          // to there is in full replay, and rows past the budget were counted, never kept.
+          return overBudget || unpageable;
+        },
+        file.boundaryRowCeiling
+      );
       const from = location.kind === "start" ? location.offset : 0;
       // A cursor row below the file's epoch start is not a row of full replay.
       if (cursor?.file === file && cursor.start < from) unpageable = true;
@@ -1448,7 +1503,8 @@ function readActiveEpochTail(
 export async function readCompactionPendingHistoryObservation(
   paths: Record<HistoryArtifact, string>,
   skip = 0,
-  sessionFiles: SessionFiles = nodeSessionFiles
+  sessionFiles: SessionFiles = nodeSessionFiles,
+  limits: HistoryScanLimits = DEFAULT_HISTORY_SCAN_LIMITS
 ) {
   const { boundary, boundaryPublicationId } = await readHistoryProjectionFromLatestBoundary(
     paths,
@@ -1456,7 +1512,9 @@ export async function readCompactionPendingHistoryObservation(
     skip,
     undefined,
     false,
-    false
+    false,
+    undefined,
+    limits
   );
   return { boundary, boundaryPublicationId };
 }
@@ -1465,7 +1523,8 @@ export async function readCompactionPendingHistoryObservation(
 export async function readCompactionPendingHistoryBoundary(
   paths: Record<HistoryArtifact, string>,
   skip = 0,
-  sessionFiles: SessionFiles = nodeSessionFiles
+  sessionFiles: SessionFiles = nodeSessionFiles,
+  limits: HistoryScanLimits = DEFAULT_HISTORY_SCAN_LIMITS
 ): Promise<PendingBoundary> {
   // Known absence requires exhausting BOTH files; an unreadable reset never becomes absence.
   // No row projection is needed, so the verified location does not re-read the active tail.
@@ -1477,7 +1536,9 @@ export async function readCompactionPendingHistoryBoundary(
       skip,
       undefined,
       false,
-      false
+      false,
+      undefined,
+      limits
     )
   ).boundary;
 }
@@ -1492,18 +1553,28 @@ export interface HistoryControlRow {
 export function readHistoryControlEvidenceFromLatestBoundary(
   paths: Record<HistoryArtifact, string>,
   skip: number,
-  sessionFiles: SessionFiles
+  sessionFiles: SessionFiles,
+  limits: HistoryScanLimits = DEFAULT_HISTORY_SCAN_LIMITS
 ): Promise<HistoryControlRow[]> {
-  return readHistoryProjectionFromLatestBoundary(paths, sessionFiles, skip, (row) => {
-    if (!isPlainObject(row)) return null;
-    if (row.role !== "user" && row.role !== "assistant" && row.role !== "system") return null;
-    // Damaged metadata cannot hide recognized control input or establish synthetic status.
-    return normalizeLegacyMuxMetadata<HistoryControlRow>({
-      ...("id" in row ? { id: row.id } : {}),
-      role: row.role,
-      ...(isPlainObject(row.metadata) ? { metadata: row.metadata } : {}),
-    });
-  }).then((view) => view.messages);
+  return readHistoryProjectionFromLatestBoundary(
+    paths,
+    sessionFiles,
+    skip,
+    (row) => {
+      if (!isPlainObject(row)) return null;
+      if (row.role !== "user" && row.role !== "assistant" && row.role !== "system") return null;
+      // Damaged metadata cannot hide recognized control input or establish synthetic status.
+      return normalizeLegacyMuxMetadata<HistoryControlRow>({
+        ...("id" in row ? { id: row.id } : {}),
+        role: row.role,
+        ...(isPlainObject(row.metadata) ? { metadata: row.metadata } : {}),
+      });
+    },
+    false,
+    true,
+    undefined,
+    limits
+  ).then((view) => view.messages);
 }
 
 export interface BoundedHistoryRow {

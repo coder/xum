@@ -50,7 +50,8 @@ import {
   createWorkspaceServiceForTest,
 } from "./workspaceService.testHarness";
 import { createTaskServiceHarness } from "./taskService.shared.testHarness";
-import { findWorkspaceInConfig } from "./taskService.testHarness";
+import { findWorkspaceInConfig, workspaceTurnRecord } from "./taskService.testHarness";
+import { TaskHandleStore } from "./taskHandleStore";
 import type { WorkspaceHost } from "./taskWorkspaceSeam";
 
 describe("WorkspaceService bash monitor wake reconciler wiring", () => {
@@ -2933,9 +2934,14 @@ describe("tree Stop and descendant bash monitor attention", () => {
   const CHILD = "monitor-tree-child";
   const model = "anthropic:claude-sonnet-4-5";
 
+  const DELEGATED_TURN = "wst_monitor_tree_turn";
+
   // A real TaskService behind the real WorkspaceService. CHILD is a running sub-agent of ROOT that
   // streams until the Stop cascade stops it, so its monitor attention is owed (deferred) meanwhile.
-  async function createTreeHarness(childStatus: "running" | "reported" = "running") {
+  // "delegated turn": CHILD is instead the workspace a task(kind: "workspace") turn of ROOT runs in.
+  async function createTreeHarness(
+    childStatus: "running" | "reported" | "delegated turn" = "running"
+  ) {
     const { config, historyService, cleanup } = await createTestHistoryService();
     for (const id of [ROOT, CHILD]) {
       await config.addWorkspace("/tmp/monitor-tree-project", {
@@ -2950,11 +2956,20 @@ describe("tree Stop and descendant bash monitor attention", () => {
       for (const project of cfg.projects.values()) {
         const child = project.workspaces.find((w) => w.id === CHILD);
         if (child == null) continue;
+        if (childStatus === "delegated turn") {
+          child.creatorWorkspaceId = ROOT;
+          continue;
+        }
         child.parentWorkspaceId = ROOT;
         child.taskStatus = childStatus;
       }
       return cfg;
     });
+    if (childStatus === "delegated turn") {
+      await new TaskHandleStore(config).upsertWorkspaceTurn(
+        workspaceTurnRecord(ROOT, CHILD, DELEGATED_TURN, "running", { createdWorkspace: true })
+      );
+    }
     const signals: BashMonitorProcessSnapshot[] = [];
     const shown = 0;
     const events = new EventEmitter();
@@ -3031,6 +3046,8 @@ describe("tree Stop and descendant bash monitor attention", () => {
         return { entered: entered.promise, release: () => release.resolve() };
       },
       childStatus: () => findWorkspaceInConfig(config, CHILD)?.taskStatus,
+      turnStatus: async () =>
+        (await new TaskHandleStore(config).getWorkspaceTurn(ROOT, DELEGATED_TURN))?.status,
       addChildAttention: async (offset: number) => {
         signals.splice(
           0,
@@ -3102,6 +3119,28 @@ describe("tree Stop and descendant bash monitor attention", () => {
       }
     }
   );
+
+  // A delegated turn's target is retired as a sub-agent is: the tree Stop ends its turn, and the
+  // attention owed then must not start a turn in the stopped target once its latch drops.
+  test("a tree Stop retires the owed attention of a delegated turn's target it stops; later input still wakes it", async () => {
+    const h = await createTreeHarness("delegated turn");
+    try {
+      await h.addChildAttention(10);
+      expect(await h.pendingChildWakes()).toBe(2);
+      const dispatch = spyOn(h.internal, "dispatchBashMonitorWake").mockResolvedValue("deferred");
+      expect(await h.service.interruptStream(ROOT, { retireBashMonitorAttention: true })).toEqual(
+        Ok(undefined)
+      );
+      expect(await h.turnStatus()).toBe("interrupted");
+      await h.reconciler.reconcile(CHILD);
+      expect(await h.pendingChildWakes()).toBe(0);
+      expect(dispatch).not.toHaveBeenCalled();
+      await h.addChildAttention(20);
+      expect(dispatch).toHaveBeenCalled();
+    } finally {
+      await h.finish();
+    }
+  });
 
   test("a tree Stop whose descendant retirement failed reports it and retires before any wake", async () => {
     const h = await createTreeHarness();

@@ -13,6 +13,7 @@ import type { z } from "zod";
 import {
   TASK_CREATE_WAIT_WARNING_MS,
   TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS,
+  TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS,
   TASK_TERMINATION_WORKSPACE_REMOVE_TIMEOUT_MS,
 } from "@/constants/terminationTimeouts";
 import { SLOW_STARTUP_WARN_THRESHOLD_MS } from "@/constants/startup";
@@ -210,6 +211,7 @@ import { waitsForUserAnswer } from "@/node/services/pendingUserAnswer";
 import {
   createTaskFailureMessageId,
   createTaskReportMessageId,
+  createUserMessageId,
 } from "@/node/services/utils/messageIds";
 import { defaultModel, normalizeSelectedModel } from "@/common/utils/ai/models";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
@@ -378,9 +380,10 @@ import { assertParentAdmitsChild, type LegacyParentRow } from "@/node/services/c
 import { LegacyTodoNudgePolicyTrace, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import { bridgeCallsByBashCall } from "@/common/utils/tools/bridgeCalls";
 import {
+  findFinalAssistantResponseInParts,
   findLatestAgentReportInHistory,
   findLatestAgentReportOutcomeInParts,
-  isSuccessfulToolResult,
+  findProposePlanSuccessInParts,
   reportPartsOf,
 } from "@/node/services/agentReportParts";
 import {
@@ -439,6 +442,9 @@ import {
   buildTaskCompletionRecoveryMessage,
   checkReportStructuredOutput,
   getTaskCompletionInstruction,
+  MAX_TASK_RECOVERY_ATTEMPTS,
+  PROPOSED_PLAN_REPORT_TITLE,
+  recoveryLimitErrorMessage,
   resolveTaskOutputSchema,
 } from "@/node/services/taskStructuredOutput";
 
@@ -1255,8 +1261,12 @@ interface BashOnlyWakeTurn {
   record: WorkspaceTurnTaskHandleRecord | null;
 }
 
-/** The bash-only workspace-turn wake with each turn's output cut to `budget` escaped characters. */
-function bashOnlyWorkspaceTurnWake(turns: readonly BashOnlyWakeTurn[], budget: number): string {
+/** A workspace-turn wake that carries each turn's output, cut to `budget` escaped characters. */
+function workspaceTurnOutputWake(
+  turns: readonly BashOnlyWakeTurn[],
+  budget: number,
+  framing: string
+): string {
   const results = turns.map(({ publicAwaitId, notification, record }) => ({
     taskId: publicAwaitId,
     status: record?.status ?? notification.terminalOutcome,
@@ -1265,22 +1275,54 @@ function bashOnlyWorkspaceTurnWake(turns: readonly BashOnlyWakeTurn[], budget: n
   return (
     `${BACKGROUND_WORK_WAKE_OPENINGS.workspaceTurnsTerminal} ` +
     `${turns.map((turn) => turn.publicAwaitId).join(", ")}. ` +
-    "No `xum tool` call waits for them any more, so their terminal output follows; integrate it " +
-    `into your work.\n\n${JSON.stringify({ results }, null, 2)}`
+    `${framing}\n\n${JSON.stringify({ results }, null, 2)}`
   );
 }
 
 /**
- * The bash-only form of buildCompletedWorkspaceTurnPrompt: a bash-only turn has no task_await, so
- * the wake carries each turn's terminal output itself, framed as JSON like a task_await result.
- * Nor can it page them, so the whole prompt as sent fits one page: the framing, measured with
- * every output cut to nothing (each omittedChars then at its widest), leaves the rest to share.
+ * A wake that carries each turn's terminal output itself, framed as JSON like a task_await result.
+ * It cannot page them, so the whole prompt fits one page: the framing, measured with every output
+ * cut to nothing (each omittedChars then at its widest), leaves the rest to share.
  */
+function buildWorkspaceTurnOutputPrompt(
+  turns: readonly BashOnlyWakeTurn[],
+  framing: string
+): string {
+  assert(turns.length > 0, "buildWorkspaceTurnOutputPrompt requires at least one turn");
+  const framed = workspaceTurnOutputWake(turns, 0, framing).length;
+  const share = Math.floor(Math.max(0, TOOL_TEXT_PAGE_MAX_CHARS - framed) / turns.length);
+  return workspaceTurnOutputWake(turns, share, framing);
+}
+
+/** The bash-only form of buildCompletedWorkspaceTurnPrompt: a bash-only turn has no task_await. */
 function buildBashOnlyCompletedWorkspaceTurnPrompt(turns: readonly BashOnlyWakeTurn[]): string {
-  assert(turns.length > 0, "buildBashOnlyCompletedWorkspaceTurnPrompt requires at least one turn");
-  const framing = bashOnlyWorkspaceTurnWake(turns, 0).length;
-  const share = Math.floor(Math.max(0, TOOL_TEXT_PAGE_MAX_CHARS - framing) / turns.length);
-  return bashOnlyWorkspaceTurnWake(turns, share);
+  return buildWorkspaceTurnOutputPrompt(
+    turns,
+    "No `xum tool` call waits for them any more, so their terminal output follows; integrate it " +
+      "into your work."
+  );
+}
+
+/**
+ * The row a hard-stopped owner gets for the turns that ended while it was stopped. It starts no
+ * turn: the owner's next user-started turn reads it, so it carries their output.
+ */
+function buildStoppedOwnerWorkspaceTurnPrompt(turns: readonly BashOnlyWakeTurn[]): string {
+  return buildWorkspaceTurnOutputPrompt(
+    turns,
+    "They ended while you were stopped, so they did not wake you; their terminal output follows."
+  );
+}
+
+/** The workspace-turn section of a drain's wake (see TerminalWakeDeliveryMode). */
+function workspaceTurnWakePrompt(
+  turns: readonly BashOnlyWakeTurn[],
+  owner: { delivery: TerminalWakeDeliveryMode; ownerBashOnly: boolean }
+): string {
+  if (owner.delivery === "quiet") return buildStoppedOwnerWorkspaceTurnPrompt(turns);
+  return owner.ownerBashOnly
+    ? buildBashOnlyCompletedWorkspaceTurnPrompt(turns)
+    : buildCompletedWorkspaceTurnPrompt(turns.map((turn) => turn.publicAwaitId));
 }
 
 /**
@@ -3281,18 +3323,6 @@ const REMOVED_AGENT_TASKS_DIR = "removed-agent-tasks";
 const MAX_CONSECUTIVE_PARENT_AUTO_RESUMES = 3;
 
 /**
- * Maximum completion-tool recovery prompts for a child task (since it last
- * completed successfully) before the task is interrupted instead of prompted
- * again. Unlike the in-memory
- * parent auto-resume counter above, this budget is persisted on the workspace
- * config entry (taskRecoveryAttempts) so crash/restart recovery loops stay
- * bounded across app restarts. Covers terminal-but-unclassified outcomes such
- * as repeated empty_output errors, repeated length-truncated turns, and models
- * that never call their completion tool.
- */
-const MAX_TASK_RECOVERY_ATTEMPTS = 5;
-
-/**
  * Upper bound a child's stream-end arbitration waits for the session's goal accounting of the
  * same stream (see WorkspaceGoalService.waitForStreamAccountingReceipt).
  */
@@ -3382,7 +3412,7 @@ interface ChildStreamEndState extends ChildStreamEndContext {
    * with neither a final response nor a propose_plan result, and a reported row's final response.
    */
   readonly isPlanLike: boolean;
-  readonly proposePlanResult: ReturnType<TaskService["findProposePlanSuccessInParts"]>;
+  readonly proposePlanResult: ReturnType<typeof findProposePlanSuccessInParts>;
 }
 
 /** A child's non-blocking background work, which still holds its final report back. */
@@ -3560,15 +3590,6 @@ function findAwaitingReportTaskEntry(
     return null;
   }
   return entry;
-}
-
-/** The terminal failure message of a task that used up its recovery budget. */
-function recoveryLimitErrorMessage(
-  completionKind: CompletionPromptPlan["completionKind"],
-  error: CompletionPromptOptions["error"]
-): string {
-  const lastError = error ? ` Last error (${error.errorType ?? "unknown"}): ${error.error}` : "";
-  return `Task interrupted after ${MAX_TASK_RECOVERY_ATTEMPTS} recovery attempts without a successful ${completionKind === "propose_plan" ? "propose_plan" : "final assistant response"}.${lastError} The task model may be unable to complete this request; try a different model or a simpler prompt.`;
 }
 
 /** Logs a completion prompt's send; true when the send was accepted. */
@@ -3830,14 +3851,31 @@ interface TerminalDrainSnapshot {
   readonly queuedWorkflowRunIds: readonly string[];
 }
 
+/** terminateAllDescendantAgentTasks's options. */
+interface TreeStopOptions {
+  /** Keeps the Stop to this workflow run's own tasks. */
+  workflowRunId?: string;
+  onStopsReleased?: () => Promise<void>;
+  /** Each workspace the Stop ends work in, sub-agent or turn target, as it latches or ends it. */
+  retireBashMonitorAttention?: (workspaceId: string) => void;
+}
+
 /** A drain's snapshot plus the owner's config entry, which exists and is not archived. */
 interface TerminalDrainOwner extends TerminalDrainSnapshot {
   readonly cfg: ReturnType<Config["loadConfigOrDefault"]>;
   readonly entry: NonNullable<ReturnType<typeof findWorkspaceEntry>>;
 }
 
+/**
+ * How a drain delivers what its owner is owed. "wake" starts a turn. "quiet" is for an idle owner
+ * a hard Stop stopped, until its next send: no delegated result starts a turn of it, so the wake
+ * joins its history, where its next user-started turn reads it, as a sub-agent's report row does.
+ */
+type TerminalWakeDeliveryMode = "wake" | "quiet";
+
 /** A drain's owner after its agent reports were acknowledged and their messages ensured. */
 interface TerminalDrainAgentAttention extends TerminalDrainOwner {
+  readonly delivery: TerminalWakeDeliveryMode;
   readonly taskIndex: AgentTaskIndex;
   readonly agentNotifications: readonly TerminalAttentionNotification[];
   readonly deliverableAgentNotificationIds: ReadonlySet<string>;
@@ -6474,6 +6512,23 @@ export class TaskService implements AgentTaskIntegration {
     );
     if (oneShot == null) return saved;
     return { agentId: saved.agentId, ...oneShot, skipAiSettingsPersistence: true };
+  }
+
+  async isPlanLikeAgentInWorkspace(workspaceId: string, agentId: string): Promise<boolean> {
+    const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
+    if (entry == null) return false;
+    // The agent a stream ran, not the row's saved one: a turn's agent override is never saved.
+    return this.isPlanLikeTaskWorkspace({
+      projectPath: entry.projectPath,
+      workspace: { ...entry.workspace, agentId, agentType: undefined },
+    });
+  }
+
+  readProposedPlan(
+    workspaceId: string,
+    proposedPlanPath: string
+  ): Promise<{ content: string; path: string } | null> {
+    return this.readProposedPlanSummary(workspaceId, proposedPlanPath);
   }
 
   private async isPlanLikeTaskWorkspace(entry: {
@@ -15239,11 +15294,7 @@ export class TaskService implements AgentTaskIntegration {
    */
   async terminateAllDescendantAgentTasks(
     workspaceId: string,
-    options?: {
-      workflowRunId?: string;
-      onStopsReleased?: () => Promise<void>;
-      retireBashMonitorAttention?: (taskId: string) => void;
-    }
+    options?: TreeStopOptions
   ): Promise<string[]> {
     assert(
       workspaceId.length > 0,
@@ -15267,11 +15318,7 @@ export class TaskService implements AgentTaskIntegration {
 
       const cfg = this.config.loadConfigOrDefault();
       const index = this.buildAgentTaskIndex(cfg);
-      const descendants = this.listDescendantAgentTaskIdsFromIndex(index, workspaceId).filter(
-        (taskId) =>
-          options?.workflowRunId == null ||
-          this.isWorkflowRunDescendant(index, taskId, options.workflowRunId)
-      );
+      const descendants = this.listStoppedAgentTaskIds(cfg, index, workspaceId, options);
       if (descendants.length === 0) {
         return interruptedTaskIds;
       }
@@ -15378,6 +15425,9 @@ export class TaskService implements AgentTaskIntegration {
           capturedExecutionsById,
         });
       }
+      // After Phase B, which stopped the sub-agents below them; on every exit, a tree without
+      // sub-agents included.
+      await this.interruptDelegatedTurnsOfTree(workspaceId, options);
     }
     let stopsReleasedError: { error: unknown } | undefined;
     if (options?.onStopsReleased != null) {
@@ -15408,6 +15458,134 @@ export class TaskService implements AgentTaskIntegration {
 
     if (stopsReleasedError != null) throw stopsReleasedError.error;
     return interruptedTaskIds;
+  }
+
+  /**
+   * The agent tasks a Stop of `workspaceId` ends. A workflow run's Stop keeps to the run's own
+   * sub-agent descendants. A tree Stop also ends every sub-agent in the workspace's creator tree:
+   * those beneath the workspaces its task(kind: "workspace") calls created, whose turns it ends
+   * too (interruptDelegatedTurnsOfTree).
+   */
+  private listStoppedAgentTaskIds(
+    cfg: ReturnType<Config["loadConfigOrDefault"]>,
+    index: AgentTaskIndex,
+    workspaceId: string,
+    options: { workflowRunId?: string } | undefined
+  ): string[] {
+    const descendants = this.listDescendantAgentTaskIdsFromIndex(index, workspaceId);
+    const workflowRunId = options?.workflowRunId;
+    if (workflowRunId != null) {
+      return descendants.filter((taskId) =>
+        this.isWorkflowRunDescendant(index, taskId, workflowRunId)
+      );
+    }
+    const created = listCreatorDescendants(buildConfigCreatorTree(cfg), workspaceId)
+      .map((descendant) => descendant.id)
+      .filter((id) => index.byId.has(id));
+    return [...new Set([...descendants, ...created])];
+  }
+
+  /**
+   * A tree Stop's delegated turns: every active turn that `rootId` or a workspace in its creator
+   * tree owns ends with an explicit interrupt, on any target (mode "existing" included), so a
+   * restart does not resume it and it owes no wake, as task_stop's does. A user's hard Stop then
+   * drains what its root is owed while the root reads stopped, so a result that landed during the
+   * Stop joins the root's history quietly (TerminalWakeDeliveryMode). Never throws: it runs in the
+   * cascade's finally.
+   */
+  private async interruptDelegatedTurnsOfTree(
+    rootId: string,
+    options: TreeStopOptions | undefined
+  ): Promise<void> {
+    if (options?.workflowRunId != null) return;
+    try {
+      await this.interruptActiveTurnsOfCreatorTree(rootId, options?.retireBashMonitorAttention);
+    } catch (error: unknown) {
+      log.error("Failed to interrupt the delegated turns of a stopped tree", { rootId, error });
+    }
+    if (this.interruptedParentWorkspaceIds.has(rootId)) this.scheduleTerminalAttentionDrain(rootId);
+  }
+
+  /**
+   * Every turn at once, each bounded as Phase B bounds a sub-agent's stop: a target whose stream
+   * never stops costs the Stop at most TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS, not that bound
+   * per level of the tree. This assumes no turn's interrupt depends on another's: a disposable
+   * target's removal only moves the workspaces it created up to its owner, while their own turns
+   * stop beside it. No test covers a real worktree removal racing a deeper turn's interrupt.
+   */
+  private async interruptActiveTurnsOfCreatorTree(
+    rootId: string,
+    retireBashMonitorAttention: ((workspaceId: string) => void) | undefined
+  ): Promise<void> {
+    const turns = await this.listActiveTurnsOfCreatorTree(rootId);
+    for (const turn of turns) retireBashMonitorAttention?.(turn.workspaceId);
+    await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
+    if (turns.length > 0) this.scheduleMaybeStartQueuedTasks();
+  }
+
+  /** The active turns `rootId` and its creator tree own. */
+  private async listActiveTurnsOfCreatorTree(
+    rootId: string
+  ): Promise<WorkspaceTurnTaskHandleRecord[]> {
+    const tree = buildConfigCreatorTree(this.config.loadConfigOrDefault());
+    const owners = [rootId, ...listCreatorDescendants(tree, rootId).map(({ id }) => id)];
+    const manager = this.getWorkspaceTurnManager();
+    const perOwner = await Promise.all(
+      owners.map((owner) =>
+        manager.listWorkspaceTurnTasks(owner, { statuses: ["queued", "starting", "running"] })
+      )
+    );
+    return perOwner.flat();
+  }
+
+  /**
+   * A timed-out interrupt keeps running: its record already reads interrupted, and the target
+   * stays latched until its stream stops (interruptWorkspaceTurn releases the latch then).
+   */
+  private async interruptTreeStopTurnWithinBound(
+    turn: WorkspaceTurnTaskHandleRecord
+  ): Promise<void> {
+    const outcome = await raceWithAbortAndTimeout(this.interruptTreeStopTurn(turn), {
+      timeoutMs: TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS,
+    });
+    if (outcome.kind !== "ok") {
+      log.warn(
+        "terminateAllDescendantAgentTasks: interruptWorkspaceTurn timed out; retaining stop latch",
+        {
+          handleId: turn.handleId,
+          workspaceId: turn.workspaceId,
+        }
+      );
+    }
+  }
+
+  /**
+   * One turn of a tree Stop, as stopDescendantAgentTask ends a sub-agent's turn handle. The turn
+   * owes its owner no wake, as a sub-agent the Stop ends does not: the suppression is written as
+   * soon as the interrupt is, before the stream stop that may never return, as Phase A writes a
+   * sub-agent's before Phase B stops its stream. Otherwise a restart while the stream hangs would
+   * recover the interrupted turn's wake and start the owner for work the user stopped.
+   */
+  private async interruptTreeStopTurn(turn: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    const interrupted = await this.getWorkspaceTurnManager().interruptWorkspaceTurn(
+      turn.ownerWorkspaceId,
+      turn.handleId,
+      {
+        scheduleQueueDrain: false,
+        afterInterruptPersisted: () =>
+          this.terminalAttention.suppressTerminalAttention({
+            ownerWorkspaceId: turn.ownerWorkspaceId,
+            sourceKind: "workspace_turn",
+            sourceId: turn.handleId,
+          }),
+      }
+    );
+    if (!interrupted.success) {
+      log.warn("terminateAllDescendantAgentTasks: interruptWorkspaceTurn failed", {
+        handleId: turn.handleId,
+        error: interrupted.error,
+      });
+    }
   }
 
   private async rollbackFailedTaskCreate(
@@ -16656,7 +16834,10 @@ export class TaskService implements AgentTaskIntegration {
     return this.deferTerminalDrainWhileOwnerBusy({ ...snapshot, cfg, entry });
   }
 
-  /** A busy owner keeps its wakes pending; the drain may cut its live turn for fresh reports. */
+  /**
+   * A busy owner keeps its wakes pending; the drain may cut its live turn for fresh reports. An
+   * idle owner that a hard Stop stopped gets them quietly (TerminalWakeDeliveryMode).
+   */
   private async deferTerminalDrainWhileOwnerBusy(owner: TerminalDrainOwner): Promise<void> {
     const { ownerWorkspaceId } = owner;
     // Defer-until-idle: never inject ahead of an active stream or a queued/preparing user turn.
@@ -16666,27 +16847,27 @@ export class TaskService implements AgentTaskIntegration {
       this.workspaceService.isBusyForMessage(ownerWorkspaceId) ||
       this.workspaceService.hasQueuedMessages(ownerWorkspaceId) ||
       ownerHasPendingQueuedPreparingOrRetry;
-    if (
-      this.aiService.isStreaming(ownerWorkspaceId) ||
-      ownerHasBusyQueuedOrRetry ||
-      this.interruptedParentWorkspaceIds.has(ownerWorkspaceId)
-    ) {
+    const stopped = this.interruptedParentWorkspaceIds.has(ownerWorkspaceId);
+    if (this.aiService.isStreaming(ownerWorkspaceId) || ownerHasBusyQueuedOrRetry) {
       await this.cutBusyOwnerTurnForSubagentAttention(
         ownerWorkspaceId,
         owner.entry,
         owner.pending,
         owner.freshSubagentAttentionTurns
       );
-      if (ownerHasBusyQueuedOrRetry && !this.interruptedParentWorkspaceIds.has(ownerWorkspaceId)) {
+      if (ownerHasBusyQueuedOrRetry && !stopped) {
         this.terminalAttention.scheduleTerminalAttentionDrainAfterIdle(ownerWorkspaceId);
       }
       return;
     }
-    return this.acknowledgeTerminalDrainReports(owner);
+    return this.acknowledgeTerminalDrainReports(owner, stopped ? "quiet" : "wake");
   }
 
   /** Acknowledges the agent reports already in history, and ensures the rest have messages. */
-  private async acknowledgeTerminalDrainReports(owner: TerminalDrainOwner): Promise<void> {
+  private async acknowledgeTerminalDrainReports(
+    owner: TerminalDrainOwner,
+    delivery: TerminalWakeDeliveryMode
+  ): Promise<void> {
     const { ownerWorkspaceId } = owner;
     const taskIndex = this.buildAgentTaskIndex(owner.cfg);
     if (await this.hasBlockingActiveWorkForTerminalDrain(ownerWorkspaceId, taskIndex)) {
@@ -16710,6 +16891,7 @@ export class TaskService implements AgentTaskIntegration {
     // The acknowledged subset replaces the snapshot's pending list for every later step.
     return this.collectWorkspaceTurnWakeCandidates({
       ...owner,
+      delivery,
       pending,
       taskIndex,
       agentNotifications,
@@ -17055,11 +17237,7 @@ export class TaskService implements AgentTaskIntegration {
     // directly instead of injecting a second user turn that merely tells the model they exist.
     const promptSections: string[] = [];
     if (deliveredTurns.length > 0) {
-      promptSections.push(
-        revalidation.ownerBashOnly
-          ? buildBashOnlyCompletedWorkspaceTurnPrompt(deliveredTurns)
-          : buildCompletedWorkspaceTurnPrompt(deliveredTurns.map((turn) => turn.publicAwaitId))
-      );
+      promptSections.push(workspaceTurnWakePrompt(deliveredTurns, revalidation));
     }
     promptSections.push(...selection.currentWorkflowPrompts.map((candidate) => candidate.prompt));
     const prompt = promptSections.join("\n\n");
@@ -17094,11 +17272,70 @@ export class TaskService implements AgentTaskIntegration {
     if (wake.effectivePending.length === 0 && wake.currentWorkflowPrompts.length === 0) {
       return this.exitTerminalWakeWithoutDelivery(wake);
     }
+    if (wake.delivery === "quiet") return this.writeTerminalWakeIntoHistory(wake);
     const sendOptions = this.buildTerminalWakeSendOptions(wake);
     if (wake.prompt.length === 0) {
       return this.resumeTerminalWakeWithoutPrompt(wake, sendOptions);
     }
     return this.sendTerminalWakePrompt(wake, sendOptions);
+  }
+
+  /** The owner still reads hard-stopped, with no turn, queued message or send under way. */
+  private ownerStillStoppedAndIdle(ownerWorkspaceId: string): boolean {
+    return (
+      this.interruptedParentWorkspaceIds.has(ownerWorkspaceId) &&
+      !this.aiService.isStreaming(ownerWorkspaceId) &&
+      !this.workspaceService.isBusyForMessage(ownerWorkspaceId) &&
+      !this.workspaceService.hasQueuedMessages(ownerWorkspaceId)
+    );
+  }
+
+  /**
+   * A quiet delivery (TerminalWakeDeliveryMode): the wake's prompt joins the owner's history as
+   * a synthetic row the chat shows, as a sub-agent's report row does, and starts no turn. A
+   * prompt-free wake writes nothing: the sub-agent reports it is for are rows already. A failed
+   * write leaves the wake pending.
+   *
+   * The write is fenced as a sent wake's send is: no await separates the drain's revalidation
+   * from the context-mutation check and the append's write-lock request, so a reset or clear
+   * admitted later clears this row with the rest, and one in flight leaves the wake pending.
+   * Only a user-started turn reads the row, with the agent and tool policy the user chose; the
+   * wake's launch restrictions bound only the turn a wake starts, and this one starts none.
+   */
+  private async writeTerminalWakeIntoHistory(wake: TerminalWakeDelivery): Promise<void> {
+    if (wake.prompt.length > 0 && !(await this.appendQuietWakeRow(wake))) return;
+    await this.markSuppressedTerminalWakesSuperseded(wake);
+    await this.markTerminalWakeDelivered(wake);
+  }
+
+  /** writeTerminalWakeIntoHistory's row; false when it was not written (the wake stays pending). */
+  private async appendQuietWakeRow(wake: TerminalWakeDelivery): Promise<boolean> {
+    const { ownerWorkspaceId } = wake;
+    // The drain read "quiet" before its awaits. An owner the user resumed since then may already
+    // have loaded its history for the new turn, which would never read a row written now: the
+    // wake stays pending for the idle drain after that turn, which sends it.
+    if (!this.ownerStillStoppedAndIdle(ownerWorkspaceId)) {
+      this.terminalAttention.scheduleTerminalAttentionDrainAfterIdle(ownerWorkspaceId);
+      return false;
+    }
+    // Left pending, as a refused send leaves a wake: a later drain revalidates it against the
+    // context the mutation leaves (a clear retires the workflow references it removes).
+    if (this.workspaceService.isContextMutating(ownerWorkspaceId)) return false;
+    const message = createMuxMessage(createUserMessageId(), "user", wake.prompt, {
+      timestamp: Date.now(),
+      synthetic: true,
+      uiVisible: true,
+    });
+    const appended = await this.historyService.appendToHistory(ownerWorkspaceId, message);
+    if (!appended.success) {
+      log.warn("Failed to write a stopped owner's wake into its history", {
+        ownerWorkspaceId,
+        error: appended.error,
+      });
+      return false;
+    }
+    this.workspaceService.emitChatEvent(ownerWorkspaceId, { ...message, type: "message" });
+    return true;
   }
 
   /** Nothing to send: marks the suppressed wakes superseded, and re-pokes when that changed state. */
@@ -22112,6 +22349,7 @@ export class TaskService implements AgentTaskIntegration {
           return step !== "settle";
         },
         beforeCompletion: () => this.retireExitWakesNote(ctx.workspaceId),
+        beforeRecoveryPrompt: () => this.decideChildStreamNonreport(ctx),
       })
     ) {
       // Defers this stream end, not the later one a tool step's end may settle for from history:
@@ -22147,7 +22385,7 @@ export class TaskService implements AgentTaskIntegration {
             ),
           })
         : null;
-    const proposePlanResult = this.findProposePlanSuccessInParts(event.parts);
+    const proposePlanResult = findProposePlanSuccessInParts(event.parts);
     // The probe reads agent definitions from the user's home, which takes seconds on a host with
     // many skills, and a send that arrives while the stream's decision waits is refused as stale.
     // So the decision does not wait for it where its answer changes nothing: a stream with neither
@@ -22170,6 +22408,22 @@ export class TaskService implements AgentTaskIntegration {
     };
     this.decideNonreportBeforeContinuation(state);
     return this.settleInterruptedOrReportedChild(state);
+  }
+
+  /**
+   * Resolves the stream's decision `nonreport`: its attempt goes on. A delegated turn's prompt to
+   * finish needs it first, or the attempt fence refuses that prompt (see beforeRecoveryPrompt).
+   */
+  private decideChildStreamNonreport(ctx: ChildStreamEndContext): void {
+    this.streamEndLedger.resolveStreamEndDecision(
+      ctx.workspaceId,
+      this.streamEndLedger.findPendingStreamEndDecision(
+        ctx.workspaceId,
+        ctx.taskOrigin.ownedAttempt,
+        ctx.taskOrigin.unownedAttemptId
+      ),
+      "nonreport"
+    );
   }
 
   /** Resolves the stream's decision `nonreport` when the stream carried no terminal report. */
@@ -24438,7 +24692,7 @@ export class TaskService implements AgentTaskIntegration {
       args.entry,
       {
         reportMarkdown: planSummary.content,
-        title: "Proposed plan",
+        title: PROPOSED_PLAN_REPORT_TITLE,
         planFilePath: planSummary.path,
       },
       args.reportedAttempt,
@@ -25534,49 +25788,6 @@ export class TaskService implements AgentTaskIntegration {
     this.waiters.rejectWaiters(taskId, error);
   }
 
-  private findProposePlanSuccessInParts(parts: readonly unknown[]): { planPath: string } | null {
-    for (let i = parts.length - 1; i >= 0; i--) {
-      const part = parts[i];
-      if (!isDynamicToolPart(part)) continue;
-      if (part.toolName !== "propose_plan") continue;
-      if (part.state !== "output-available") continue;
-      if (!isSuccessfulToolResult(part.output)) continue;
-
-      const planPath =
-        typeof part.output === "object" &&
-        part.output !== null &&
-        "planPath" in part.output &&
-        typeof (part.output as { planPath?: unknown }).planPath === "string"
-          ? (part.output as { planPath: string }).planPath.trim()
-          : "";
-      if (!planPath) continue;
-
-      return { planPath };
-    }
-    return null;
-  }
-
-  private findFinalAssistantResponseInParts(
-    parts: readonly unknown[]
-  ): { reportMarkdown: string } | null {
-    const lastToolIndex = parts.findLastIndex((part) => isDynamicToolPart(part));
-    let reportMarkdown = "";
-    for (let index = lastToolIndex + 1; index < parts.length; index += 1) {
-      const part = parts[index];
-      if (!part || typeof part !== "object") continue;
-      const maybeText = part as { type?: unknown; text?: unknown };
-      if (maybeText.type !== "text" || typeof maybeText.text !== "string") continue;
-      reportMarkdown += maybeText.text;
-    }
-
-    const trimmedReport = reportMarkdown.trim();
-    if (trimmedReport.length === 0) {
-      return null;
-    }
-
-    return { reportMarkdown: trimmedReport };
-  }
-
   private async findLatestAgentReportArgsInHistory(
     workspaceId: string,
     bridgedCalls: () => Promise<BridgedCallsByBashCall>,
@@ -25599,7 +25810,7 @@ export class TaskService implements AgentTaskIntegration {
     event: Pick<StreamEndEvent, "messageId" | "parts" | "metadata">,
     options: { acceptSchemaShapedWorkflowReport?: boolean } = {}
   ): Promise<{ reportMarkdown: string; title?: string; structuredOutput?: unknown } | null> {
-    const finalResponse = this.findFinalAssistantResponseInParts(event.parts);
+    const finalResponse = findFinalAssistantResponseInParts(event.parts);
     if (finalResponse == null) {
       return null;
     }

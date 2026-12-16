@@ -285,8 +285,11 @@ const UNQUOTED_VALUE_END = String.raw`\s"'\\,;&}\])`;
 // `'token:'`) leaves the value out. Read as a value's opening quote, it would pair with the next
 // quote of its kind in the text: the value would take the text up to it, and a quoted value that
 // the next quote opens (`credential: "<value>"` on a later line) would stay readable. A quote that
-// a value character follows opens a value even there (`"password: "<value>"`).
-const NOT_THE_KEYS_CLOSING_QUOTE = String.raw`(?!(?<=(?<keyQuote>\\{0,${ESCAPE_RUN_MAX}}["'])[\w-]{1,${NAME_RUN_MAX}}${BLANK_CHAR}{0,${GAP_MAX}}[:=]${BLANK_CHAR}{0,${GAP_MAX}})\k<keyQuote>(?=[\s.,;:!?)\]}>\x60]|$))`;
+// a value character follows opens a value even there (`"password: "<value>"`). So does one behind
+// a key whose own quote cannot open a string, after a word, a marker or a closing quote
+// (`"Cookie: a"password="<LF>bar"'<value>'`, #8741): as the reader pairs quotes
+// (QUOTE_OPENS_AFTER), that quote closes a string, and none holds the key.
+const NOT_THE_KEYS_CLOSING_QUOTE = String.raw`(?!(?<=(?<![^\s=([{,:])(?<keyQuote>\\{0,${ESCAPE_RUN_MAX}}["'])[\w-]{1,${NAME_RUN_MAX}}${BLANK_CHAR}{0,${GAP_MAX}}[:=]${BLANK_CHAR}{0,${GAP_MAX}})\k<keyQuote>(?=[\s.,;:!?)\]}>\x60]|$))`;
 // A quote that closes the JSON string the key's line sits in (`{"title": "## Deploy token:"}`) still
 // opens a value, which takes the rest of the text, as on main: a quoted value may start with `,`,
 // `}` or `]` (`{"password": ", <value>"}`), so no rule here can tell that close from a value's
@@ -305,7 +308,8 @@ const AFTER_QUOTED_MARKER_END = String.raw`\s"'\\,;&}`;
 const MARKER_FOLLOW = String.raw`[\])]*[.\u3002]?(?:[${AFTER_QUOTED_MARKER_END}]|$)`;
 const NOT_A_MARKER = String.raw`(?!(?:${AUTH_SCHEME})?\[redacted\]|\\{0,${ESCAPE_RUN_MAX}}["']\[redacted\]\\{0,${ESCAPE_RUN_MAX}}["'](?=${MARKER_FOLLOW}))`;
 // Text glued to a quoted value's closing quote goes on the value, as a shell word does, except
-// punctuation that ends a sentence (`"<value>".`).
+// punctuation that ends a sentence (`"<value>".`). Quoted segments glued behind it go on too (see
+// `keyValueEnd`).
 const QUOTE_GLUE = String.raw`(?:[^${UNQUOTED_VALUE_END}]*[^${UNQUOTED_VALUE_END}.\u3002])?`;
 // An unquoted value of Markdown's structure alone (`*`, `_`, `~`, `` ` ``, `>`, `|`) or of a
 // placeholder's dots and dashes is the rest of a note that left the value out (`` `DB_PASSWORD=` ``,
@@ -373,12 +377,50 @@ const withEscapedBreaksAsSeparators = (text: string): string =>
   text.replace(ESCAPED_BREAK_LETTER, "\u2028");
 const ANY_LINE_BREAK = new RegExp(String.raw`[${LINE_BREAK_CHARS}]|\\[nr]`);
 
-/** Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. */
+/**
+ * Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. A
+ * key inside the segments glued to an earlier value is a key pair of its own, as on main: its value
+ * can lie past them (`password="a"'b'secret: <value>`).
+ */
 function keyValueSpans(text: string, pattern: RegExp): Span[] {
-  return Array.from(text.matchAll(pattern), (match) => ({
-    at: match.index + match[1].length,
-    removed: match[0].length - match[1].length,
-  }));
+  const spans: Span[] = [];
+  let glueEnd = 0;
+  for (const match of text.matchAll(pattern)) {
+    const at = match.index + match[1].length;
+    const end = keyValueEnd(text, match, glueEnd);
+    glueEnd = Math.max(glueEnd, end);
+    spans.push({ at, removed: end - at });
+  }
+  return spans;
+}
+
+// A quoted segment glued behind a quoted value's glue is part of the word too (`"bar"'<value>'`,
+// #8741), where it holds no blank: one that does reads as text around the value (`"a" + "b"` in
+// code). The last segment's closing quote stays, as a shell argument's does around a value that it
+// closes (`"Cookie: a"password="\nbar""<value>" -o out.txt`). Each segment starts with a quote, so
+// the scan stays linear. It reads on where QUOTE_GLUE stops rather than inside the key patterns: in
+// a pattern of their size, each round of a loop costs several times as much.
+const GLUED_SEGMENT = String.raw`(?:"[^"\s]*"|'[^'\s]*')`;
+const LAST_GLUED_SEGMENT = String.raw`(?:"[^"\s]*(?=")|'[^'\s]*(?='))`;
+const GLUED_SEGMENTS = new RegExp(
+  String.raw`[^${UNQUOTED_VALUE_END}]*(?:${GLUED_SEGMENT}[^${UNQUOTED_VALUE_END}]*)*(?:[^${UNQUOTED_VALUE_END}.\u3002]|${LAST_GLUED_SEGMENT})`,
+  "y"
+);
+// Only a quoted value starts with a quote, or with the backslash of an escaped one.
+const QUOTED_VALUE_START = /["'\\]/;
+
+/**
+ * Where the value of a key pattern's `match` in `text` ends, with the segments glued to it. A value
+ * that ends inside the segments glued to an earlier value, which end at `glueEnd`, gets none of its
+ * own: the earlier value's marker goes over them, and a span to their end for each key inside them
+ * would have the passes over the spans read them once per key.
+ */
+function keyValueEnd(text: string, match: RegExpExecArray, glueEnd: number): number {
+  const end = match.index + match[0].length;
+  if (end <= glueEnd) return end;
+  if (!QUOTED_VALUE_START.test(text.charAt(match.index + match[1].length))) return end;
+  GLUED_SEGMENTS.lastIndex = end;
+  return GLUED_SEGMENTS.test(text) ? GLUED_SEGMENTS.lastIndex : end;
 }
 
 /**
@@ -1123,6 +1165,7 @@ const KEY_VALUE_AT = new RegExp(SECRET_KEY_VALUE_PATTERN.source, "iy");
  */
 function keysFrom(text: string, from: number): KeyAt {
   let last: Span | undefined;
+  let glueEnd = 0;
   let pos = from;
   return (at) => {
     for (;;) {
@@ -1134,10 +1177,14 @@ function keysFrom(text: string, from: number): KeyAt {
         pos += name.index + 1;
         continue;
       }
-      last = { at: match.index + match[1].length, removed: match[0].length - match[1].length };
+      const valueAt = match.index + match[1].length;
+      // A key inside the segments glued to an earlier key's quoted value reaches their end too.
+      glueEnd = Math.max(glueEnd, keyValueEnd(text, match, glueEnd));
+      last = { at: valueAt, removed: glueEnd - valueAt };
       pos = match.index + match[0].length;
     }
-    // A key read before the last ends before the last one's name, so before `at`.
+    // A key read before the last ends before the last one's name, so before `at`, or with the
+    // segments glued to its value, where the last one ends too.
     return last !== undefined && last.at <= at ? last : undefined;
   };
 }
@@ -1731,11 +1778,48 @@ function breaksToRead(text: string, strings: readonly Span[]): Span[] {
   return breaks;
 }
 
-/** `decoded` with a line feed for each break that `breaksToRead` reads, if it holds one. */
+/**
+ * `decoded` read with line feeds: once with one for each break that `breaksToRead` reads, if it
+ * holds one, and once more with one only for those that join its lines (`joiningBreaks`), where
+ * that is fewer.
+ */
 function withBreaksAsLineFeeds(decoded: DecodedText, strings: readonly Span[]): DecodedText[] {
-  const { text, origin } = decoded;
-  const breaks = breaksToRead(text, strings);
+  const breaks = breaksToRead(decoded.text, strings);
   if (breaks.length === 0) return [];
+  const joining = joiningBreaks(breaks);
+  const readings = [withLineFeedsAt(decoded, breaks)];
+  if (joining.length < breaks.length) readings.push(withLineFeedsAt(decoded, joining));
+  return readings;
+}
+
+// A text whose breaks are of more than one kind can be two layers of text spliced together: a raw
+// line between lines that a U+2028 joins (an escaped header's open value above
+// `password=:'Cookie:\n<value>`, #8737), or a curl line that holds `\n` between lines that `\\n`
+// joins. Read with a line feed at every break, the inner line ends at its own escape, and a cookie
+// header there ends its line with no value. So that text is read once more with a line feed only
+// for the breaks that join its lines: its U+2028s and U+2029s where it holds them, else every
+// escaped break but the shallowest. The reading at every break stays, because other lines of the
+// same text need their escapes read as line ends (#8702, #8703): JSON.stringify writes a U+2028 raw
+// beside the escapes it writes.
+function joiningBreaks(breaks: readonly Span[]): readonly Span[] {
+  // A U+2028 or U+2029 is one character; an escaped break is a backslash run and its letter.
+  let separators = false;
+  let shallowest = Number.POSITIVE_INFINITY;
+  let deepest = 0;
+  for (const { removed } of breaks) {
+    if (removed === 1) separators = true;
+    else {
+      shallowest = Math.min(shallowest, removed);
+      deepest = Math.max(deepest, removed);
+    }
+  }
+  if (separators && deepest > 0) return breaks.filter((found) => found.removed === 1);
+  return shallowest < deepest ? breaks.filter((found) => found.removed !== shallowest) : breaks;
+}
+
+/** `decoded` with a line feed for each of `breaks`. */
+function withLineFeedsAt(decoded: DecodedText, breaks: readonly Span[]): DecodedText {
+  const { text, origin } = decoded;
   const parts: string[] = [];
   const starts: number[] = [];
   let from = 0;
@@ -1748,7 +1832,7 @@ function withBreaksAsLineFeeds(decoded: DecodedText, strings: readonly Span[]): 
   for (let position = from; position < text.length; position++) starts.push(origin(position));
   parts.push(text.slice(from));
   const end = origin(text.length);
-  return [{ text: parts.join(""), origin: (position) => starts[position] ?? end, base: text }];
+  return { text: parts.join(""), origin: (position) => starts[position] ?? end, base: text };
 }
 
 /**

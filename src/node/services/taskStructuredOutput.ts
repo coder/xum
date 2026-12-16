@@ -133,7 +133,31 @@ const COMPLETION_LABEL: Record<CompletionKind, string> = {
   propose_plan: "propose_plan",
 };
 
-type CompletionKind = "final_response" | "propose_plan";
+/** The title of a plan-like agent's report, whose text is its plan file. */
+export const PROPOSED_PLAN_REPORT_TITLE = "Proposed plan";
+
+/** What a task, or a delegated turn, owes to end its work: a final response, or a plan. */
+export type CompletionKind = "final_response" | "propose_plan";
+
+/**
+ * Maximum completion recovery prompts for a child task (since it last completed successfully), or
+ * for one delegated workspace turn, before the work fails instead of being prompted again. Unlike
+ * TaskService's in-memory parent auto-resume counter, this budget is persisted (a task's on its
+ * workspace config entry, taskRecoveryAttempts; a turn's on its handle record, recoveryAttempts)
+ * so crash/restart recovery loops stay bounded across app restarts. Covers terminal-but-
+ * unclassified outcomes such as repeated empty_output errors, repeated length-truncated turns, and
+ * models that never call their completion tool.
+ */
+export const MAX_TASK_RECOVERY_ATTEMPTS = 5;
+
+/** The terminal failure message of work that used up its recovery budget. */
+export function recoveryLimitErrorMessage(
+  completionKind: CompletionKind,
+  error: Pick<ErrorEvent, "error" | "errorType"> | undefined
+): string {
+  const lastError = error ? ` Last error (${error.errorType ?? "unknown"}): ${error.error}` : "";
+  return `Task interrupted after ${MAX_TASK_RECOVERY_ATTEMPTS} recovery attempts without a successful ${COMPLETION_LABEL[completionKind]}.${lastError} The task model may be unable to complete this request; try a different model or a simpler prompt.`;
+}
 
 /** What the recovery turn must not do besides completing. */
 function noExtraWorkInstruction(

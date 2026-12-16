@@ -687,6 +687,27 @@ const SHAPES: readonly Shape[] = [
     unclosedSingleQuote: true,
     nameAtArgumentQuote: true,
   },
+  // A key glued behind another key's quoted value and the quoted segments glued to it (the
+  // verifier's review of #8751): the segments go with the first value, and the second key's value,
+  // past them, goes as a pair of its own. JSON.stringify escapes `"` and never `'`, and an escaped
+  // quote ends a shell word, so a JSON-escaped note writes the segments in single quotes.
+  {
+    name: "key pair glued behind a key's quoted value and a glued segment",
+    render: (s) => `password="decoy"'glue'secret: ${s}`,
+    kept: { before: `password="decoy"'glue'secret: `, after: "", beforeAs: "password=[redacted] " },
+  },
+  {
+    name: "key pair glued inside the segments glued behind a key's quoted value",
+    render: (s) => `token: 'decoy'"g"'h'api_key=${s}`,
+    kept: { before: `token: 'decoy'"g"'h'api_key=`, after: "", beforeAs: "token: " },
+    escaped: (s) => `token: 'decoy''g''h'api_key=${s}`,
+  },
+  {
+    name: "quoted key pair glued behind a key's quoted value",
+    render: (s) => `password="decoy""secret": "${s}"`,
+    kept: { before: `password="decoy""secret": `, after: "", beforeAs: "password=[redacted] " },
+    escaped: (s) => `password='decoy''secret': '${s}'`,
+  },
 ];
 const PEM = SHAPES.findIndex((shape) => shape.name === "pem block");
 const API_KEY_PAIR = SHAPES.findIndex((shape) => shape.name === "api key pair");
@@ -3440,6 +3461,16 @@ const VALUES_OPEN_BEHIND_AN_ESCAPED_HEADER: readonly CapWitness[] = [
     cap: 40,
     lineBreak: "\n",
   },
+  // #8737: the header's open value reads over a U+2028 or U+2029 to the escaped line break inside
+  // the credential's line, and takes the name of the cookie header there. The reading with line
+  // feeds read that escape as a line end too, so the cookie header's value ended its line empty.
+  ...(["\u2028", "\u2029"] as const).map((lineBreak) => ({
+    name: `an escaped cookie header with an open quote over a ${lineBreak === "\u2028" ? "U+2028" : "U+2029"} and a cookie header behind a key's value of punctuation that the cap cuts`,
+    head: ["\\", "'", "Set-Cookie: ", "token=", "'"],
+    shape: "cookie header behind a key's value of punctuation with a pair at the end of its line",
+    cap: 40,
+    lineBreak,
+  })),
 ];
 
 oracleProperty({

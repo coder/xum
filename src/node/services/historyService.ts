@@ -41,6 +41,8 @@ import {
   type HistoryControlRow,
   type BoundedHistoryScanOptions,
   parseHistoryRow,
+  DEFAULT_HISTORY_SCAN_LIMITS,
+  type HistoryScanLimits,
 } from "./historyScanner";
 import {
   scanHistoryReplacementRows,
@@ -816,6 +818,12 @@ export interface HistoryServiceParts {
   appendReceipts: (sessionDir: string, files: SessionFiles) => HistoryAppendReceipts;
   truncateRecovery: HistoryTruncateRecovery;
   contextResetFence: HistoryContextResetFence;
+  /**
+   * The largest oversized compaction boundary row the provider scan re-reads, by default
+   * SESSION_HISTORY_MAX_BOUNDARY_ROW_BYTES. No production caller sets it: the history oracle
+   * lowers it, because reads of a boundary over 64 MiB take longer than its deadline.
+   */
+  boundaryRowCeiling: number;
   /** PINNED_SCAN_RELEASES_HISTORY_LOCK unless set: false is the Windows rule on any platform. */
   pinnedReadsReleaseLock: boolean;
 }
@@ -1018,7 +1026,7 @@ export class HistoryService {
     const attempt = async () => {
       const opened = await locked(async () => ({
         receiptKey: await this.captureTokenStatsReceiptKey(workspaceId, true),
-        snapshot: await openHistorySnapshot(paths, this.files),
+        snapshot: await openHistorySnapshot(paths, this.files, this.scanLimits),
       }));
       try {
         const messages = await readProviderHistoryFromSnapshot(opened.snapshot);
@@ -1054,6 +1062,8 @@ export class HistoryService {
   // Shared file operation lock across all workspace file services
   // This prevents deadlocks when operations compose while touching the same workspace files.
   private readonly fileLocks: SessionLocks["workspaceFiles"];
+  /** The provider scan's bounds (HistoryServiceParts.boundaryRowCeiling), passed to every scan. */
+  private readonly scanLimits: HistoryScanLimits;
   private readonly config: HistorySessionLocation;
   /** Every host file call of this class goes through here (node:fs in the app). */
   readonly files: SessionFiles;
@@ -1081,6 +1091,10 @@ export class HistoryService {
     this.files = files;
     this.locks = locks;
     this.fileLocks = locks.workspaceFiles;
+    this.scanLimits = {
+      boundaryRowCeiling:
+        parts.boundaryRowCeiling ?? DEFAULT_HISTORY_SCAN_LIMITS.boundaryRowCeiling,
+    };
     this.appendReceipts =
       parts.appendReceipts ??
       ((sessionDir, sessionFiles) => new HistoryAppendProvenance(sessionDir, sessionFiles));
@@ -1211,7 +1225,8 @@ export class HistoryService {
     const { boundary, boundaryPublicationId } = await readCompactionPendingHistoryObservation(
       paths,
       skippedBoundaries,
-      this.files
+      this.files,
+      this.scanLimits
     );
     const rows = activeRows ?? (await this.readHistoryForRewrite(paths.chat)).rows;
     const identityCounts = new Map<string, number>();
@@ -1253,7 +1268,12 @@ export class HistoryService {
     if (reachableBoundaryIds) {
       // One verified lookup finds the base, including when successful rotation archived it.
       const base = suffix
-        ? await readCompactionPendingHistoryBoundary(paths, suffix + skippedBoundaries, this.files)
+        ? await readCompactionPendingHistoryBoundary(
+            paths,
+            suffix + skippedBoundaries,
+            this.files,
+            this.scanLimits
+          )
         : boundary;
       if (base.kind === "identified") reachableBoundaryIds.add(base.messageId);
       if (base.kind === "none") reachableBoundaryIds.add(undefined);
@@ -1293,7 +1313,8 @@ export class HistoryService {
           paths,
           0,
           undefined,
-          this.files
+          this.files,
+          this.scanLimits
         );
         return this.persistBoundaryWithTailCopiesUnderWriteLock(
           workspaceId,
@@ -2199,7 +2220,8 @@ export class HistoryService {
           chat: this.getChatHistoryPath(workspaceId),
           archive: this.getChatArchivePath(workspaceId),
         },
-        this.files
+        this.files,
+        this.scanLimits
       );
     const readPair = async (pair: OpenHistorySnapshot) => {
       try {
@@ -2893,7 +2915,8 @@ export class HistoryService {
                 files,
                 skip,
                 { onBytesRead: observer?.onBytesRead },
-                this.files
+                this.files,
+                this.scanLimits
               )
             )
           );
@@ -2932,7 +2955,8 @@ export class HistoryService {
               archive: this.getChatArchivePath(workspaceId),
             },
             caps,
-            this.files
+            this.files,
+            this.scanLimits
           )
         );
       }
@@ -2954,7 +2978,15 @@ export class HistoryService {
           chat: this.getChatHistoryPath(workspaceId),
           archive: this.getChatArchivePath(workspaceId),
         };
-        return Ok(await readProviderHistoryPage(paths, caps, beforeHistorySequence, this.files));
+        return Ok(
+          await readProviderHistoryPage(
+            paths,
+            caps,
+            beforeHistorySequence,
+            this.files,
+            this.scanLimits
+          )
+        );
       }
     );
   }
@@ -2974,7 +3006,7 @@ export class HistoryService {
           chat: this.getChatHistoryPath(workspaceId),
           archive: this.getChatArchivePath(workspaceId),
         };
-        return Ok(await readProviderHistorySince(paths, caps, since, this.files));
+        return Ok(await readProviderHistorySince(paths, caps, since, this.files, this.scanLimits));
       }
     );
   }
@@ -3031,7 +3063,7 @@ export class HistoryService {
     };
     const lockedRead = () =>
       this.withRecoveredHistoryResultLock(workspaceId, STATUS_SUFFIX_ERROR_PREFIX, async () =>
-        read(await openHistorySnapshot(paths, this.files))
+        read(await openHistorySnapshot(paths, this.files, this.scanLimits))
       );
     // Only truncate recovery + open + fstat need the lock (see the doc comment). read() closes
     // the snapshot before any lockedRead() fallback: a writer waiting for this scan holds
@@ -3039,7 +3071,7 @@ export class HistoryService {
     let snapshot: OpenHistorySnapshot;
     try {
       snapshot = await this.withRecoveredHistoryLock(workspaceId, async () => {
-        const opened = await openHistorySnapshot(paths, this.files);
+        const opened = await openHistorySnapshot(paths, this.files, this.scanLimits);
         const release = unlockedHistoryScans.track([paths.chat, paths.archive]);
         return { ...opened, close: () => opened.close().finally(release) };
       });
@@ -3072,7 +3104,8 @@ export class HistoryService {
               archive: this.getChatArchivePath(workspaceId),
             },
             0,
-            this.files
+            this.files,
+            this.scanLimits
           )
         );
       }
@@ -3099,7 +3132,8 @@ export class HistoryService {
           archive: this.getChatArchivePath(workspaceId),
         },
         { onBytesRead },
-        this.files
+        this.files,
+        this.scanLimits
       )
     );
   }
@@ -5047,7 +5081,8 @@ export class HistoryService {
           const boundary = await readCompactionPendingHistoryBoundary(
             { chat: historyPath, archive: this.getChatArchivePath(workspaceId) },
             undefined,
-            this.files
+            this.files,
+            this.scanLimits
           ).catch(() => undefined);
           const latest = messages.findLast(isDurableContextBoundaryMarker);
           removedCurrentBoundary =
@@ -5700,7 +5735,8 @@ export class HistoryService {
       },
       0,
       { includeReadableResetFloor: true },
-      this.files
+      this.files,
+      this.scanLimits
     );
     // Archive fallback excludes all newer chat rows. Matching IDs across files
     // would conflate retained duplicates with occurrences this write removes.
@@ -6442,7 +6478,8 @@ export class HistoryService {
             },
             0,
             undefined,
-            this.files
+            this.files,
+            this.scanLimits
           );
           const activeRemoveCount = Math.max(
             0,
@@ -6550,7 +6587,8 @@ export class HistoryService {
           },
           0,
           undefined,
-          this.files
+          this.files,
+          this.scanLimits
         );
         await assertStillOwned();
         // The no-op decision and generation publication share this lease: a foreign reset,
