@@ -102,8 +102,8 @@
  * scan chunk's first byte, both reset floors, a garbage-only file, a boundary with malformed
  * parts, a BOM-wrapped replay copy, an archive torn at its end, and a load whose rotation seals
  * the newest sequence ahead of an older one (past a linked floor file, a floor directory, a floor
- * FIFO, and at Number.MAX_SAFE_INTEGER, with rivals that seal it last, twice, in a line that is no
- * row, or ahead of no lower safe sequence) into every campaign. The driver runs
+ * FIFO, a floor socket, and at Number.MAX_SAFE_INTEGER, with rivals that seal it last, twice, in a
+ * line that is no row, or ahead of no lower safe sequence) into every campaign. The driver runs
  * real HistoryServices on a temporary root, through a SessionFiles that counts open handles and
  * SessionLocks that refuse a lock already held, and records every read, every append's result and
  * each file's lines.
@@ -128,6 +128,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as net from "node:net";
 import * as path from "node:path";
 import {
   differs,
@@ -788,12 +789,14 @@ const FLOORS = [
   // At the size bound: a floor padded with spaces to exactly 256 bytes still counts.
   "256 bytes",
   // No floor file this build wrote: over 256 bytes (its first 256 bytes a floor), a directory, a
-  // FIFO (readHistorySequenceFloor opens with O_NONBLOCK, so the open waits for no writer), or a
-  // symbolic link to a floor (it opens with O_NOFOLLOW). Each that holds text holds a next above
-  // the rows, so a read that took it would refuse an append at the rows' next sequence.
+  // FIFO (readHistorySequenceFloor opens with O_NONBLOCK, so the open waits for no writer), a Unix
+  // socket (no open reads one: ENXIO), or a symbolic link to a floor (it opens with O_NOFOLLOW).
+  // Each that holds text holds a next above the rows, so a read that took it would refuse an
+  // append at the rows' next sequence.
   "oversized",
   "a directory",
   "a FIFO",
+  "a socket",
   "a symlink",
 ] as const;
 type FloorForm = (typeof FLOORS)[number];
@@ -802,6 +805,7 @@ const NO_FLOOR_FILE: ReadonlySet<FloorForm> = new Set([
   "oversized",
   "a directory",
   "a FIFO",
+  "a socket",
   "a symlink",
 ]);
 /** Floor files whose text holds no safe next. */
@@ -1020,6 +1024,7 @@ function resolveFile(history: FileHistory, room: number): FilePlan {
     oversized: JSON.stringify({ next: ceiling + 1 }).padEnd(300),
     "a directory": JSON.stringify({ next: ceiling + 1 }),
     "a FIFO": JSON.stringify({ next: ceiling + 1 }),
+    "a socket": JSON.stringify({ next: ceiling + 1 }),
     "a symlink": JSON.stringify({ next: ceiling + 1 }),
   };
   return {
@@ -1332,11 +1337,20 @@ async function openRoot(
   if (plan.chat)
     await fs.writeFile(path.join(dir, CHAT_FILE_NAME), joined(plan.chat, !plan.tornEnd));
   const floorPath = path.join(dir, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
+  const listening: net.Server[] = [];
   if (plan.floorName === "a directory") await fs.mkdir(floorPath);
   // Node has no mkfifo; a FIFO with no writer blocks an open without O_NONBLOCK.
   else if (plan.floorName === "a FIFO") {
     execFileSync("mkfifo", [floorPath]);
     FIFOS.add(floorPath);
+  } else if (plan.floorName === "a socket") {
+    // A listening server keeps its socket file until it closes, which cleanup does.
+    const server = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(floorPath, resolve);
+    });
+    listening.push(server);
   } else if (plan.floorName === "a symlink" && plan.floor !== null) {
     await fs.writeFile(path.join(dir, "floor-target.json"), plan.floor);
     await fs.symlink("floor-target.json", floorPath);
@@ -1367,7 +1381,10 @@ async function openRoot(
       leaked = Math.max(leaked, open);
     },
     audits,
-    cleanup: created.cleanup,
+    cleanup: async () => {
+      for (const server of listening) await new Promise((resolve) => server.close(resolve));
+      await created.cleanup();
+    },
   };
 }
 
@@ -2926,6 +2943,7 @@ oracleProperty({
           ["past a linked floor file", "a symlink"],
           ["past a floor directory", "a directory"],
           ["past a floor FIFO", "a FIFO"],
+          ["past a floor socket", "a socket"],
         ] as const
       ).map(([named, floor]) => ({
         name: `the newest sequence sealed ahead of an older one ${named}, then a stale append`,
@@ -2992,6 +3010,7 @@ oracleProperty({
           ["oversized", "an oversized floor file", "append past a floor file no build wrote"],
           ["a symlink", "a linked floor file", "append past a floor file no build wrote"],
           ["a FIFO", "a floor FIFO", "append past a floor file no build wrote"],
+          ["a socket", "a floor socket", "append past a floor file no build wrote"],
           ["not JSON", "a floor file that is not JSON", "append past a malformed floor"],
         ] as const
       ).map(([floor, named, state]) => ({

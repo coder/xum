@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "fs/promises";
+import * as net from "net";
 import * as path from "path";
 import { HISTORY_SEQUENCE_FLOOR_FILE_NAME } from "@/common/constants/paths";
 import { createMuxMessage } from "@/common/types/message";
@@ -228,6 +229,18 @@ describe("historySequence floor", () => {
     await seed();
     await fs.mkdir(floorPath());
     expect(await nextSequence(restart())).toBe(3);
+  });
+
+  // No open reads a Unix socket (ENXIO), and a socket holds no floor, so it reads as none.
+  test("a socket in place of the floor file does not break allocation", async () => {
+    await seed();
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(floorPath(), resolve));
+    try {
+      expect(await nextSequence(restart())).toBe(3);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 
   // readHistorySequenceFloor opens the floor with O_NOFOLLOW, so a floor written through a link
