@@ -76,7 +76,8 @@ import {
   type StreamErrorRecoveryOutcome,
 } from "./turnCoordinator";
 export type { StreamErrorRecoveryOutcome } from "./turnCoordinator";
-import type { StreamMessageOptions } from "@/node/services/turnRequestBuilder";
+import type { StreamMessageOptions, StreamTurnOrigin } from "@/node/services/turnRequestBuilder";
+import { delegatedWorkField, readDelegatedWorkFlag } from "@/node/config/delegatedWork";
 import type { HistoryService } from "@/node/services/historyService";
 import type {
   QueueCutReceipt,
@@ -462,6 +463,30 @@ function resolveStreamMuxMetadata(
   return retry?.type === "bash-monitor-wake"
     ? inheritOpenWorkspaceTurnMetadata(messages)
     : undefined;
+}
+
+/**
+ * StreamTurnOrigin of a stream: a process wake (the send's own marker, or the user row it
+ * replays) with the answer its records carry, read one way, or the user's own message, one that
+ * is neither synthetic nor agent-initiated. Any other send has none.
+ */
+function resolveTurnOrigin(
+  options: MuxMessageMetadata | undefined,
+  lastUserMessage: MuxMessage | undefined,
+  agentInitiated: boolean | undefined
+): StreamTurnOrigin | undefined {
+  const marker = options ?? lastUserMessage?.metadata?.muxMetadata;
+  if (marker?.type === "bash-monitor-wake") {
+    return {
+      kind: "process-wake",
+      ...delegatedWorkField(readDelegatedWorkFlag(marker.delegatedWork)),
+    };
+  }
+  const userOwn =
+    agentInitiated !== true &&
+    lastUserMessage != null &&
+    lastUserMessage.metadata?.synthetic !== true;
+  return userOwn ? { kind: "user" } : undefined;
 }
 
 function manualSendPreservesGoalActivation(
@@ -9348,6 +9373,7 @@ export class AgentSession {
         delegatedToolNames,
         autoModelRouting: options?.autoModelRoutingRecord,
         muxMetadata: streamMuxMetadata,
+        turnOrigin: resolveTurnOrigin(optionsMuxMetadata, lastUserMessage, agentInitiated),
         recordFileState,
         recordProposedPlan: this.recordProposedPlan,
         postCompactionAttachments,

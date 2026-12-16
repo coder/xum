@@ -770,6 +770,12 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
         /** One entry per wake record in the prompt, in prompt order. */
         records: BashMonitorWakeDisplayRecord[];
         /**
+         * Whether the streams that spawned the woken processes ran delegated work, so the wake
+         * runs as they did (batchedDelegatedWork). Absent when a record predates the flag: the
+         * wake then runs as the workspace's row says (isDelegatedWorkspace).
+         */
+        delegatedWork?: boolean;
+        /**
          * Present when the wake reactivates an inactive sub-agent (reported or interrupted,
          * no live continuation): the fresh parent-owned continuation the woken turn runs
          * under. The row keeps its wake type, which the wake reconciler reads as proof of

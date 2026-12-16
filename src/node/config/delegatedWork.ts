@@ -91,3 +91,31 @@ export function normalizeDelegatedWorkStamp(workspace: Workspace): Workspace {
   }
   return { ...workspace, createdByDelegatedWork: true };
 }
+
+/**
+ * The persisted answer to whether the stream that spawned a background process ran delegated
+ * work (a registry row, a wake row), read one way: absent stays absent (an older build wrote
+ * it, so the reader falls back to the workspace's row), false stays false, and any other value
+ * (corruption, a hand edit) reads true. A damaged flag can only refuse, never allow.
+ */
+export function readDelegatedWorkFlag(value: unknown): boolean | undefined {
+  if (value === undefined) return undefined;
+  return value !== false;
+}
+
+/** The `delegatedWork` key of a record or wake: none when the answer is unknown. */
+export function delegatedWorkField(value: boolean | undefined): { delegatedWork?: boolean } {
+  return value === undefined ? {} : { delegatedWork: value };
+}
+
+/**
+ * The answer of one wake that batches several processes: delegated when any of them was spawned
+ * by delegated work, not delegated only when every one says so, and unknown otherwise (a record
+ * from an older build), which falls back to the workspace's row.
+ */
+export function batchedDelegatedWork(
+  flags: ReadonlyArray<boolean | undefined>
+): boolean | undefined {
+  if (flags.some((flag) => flag === true)) return true;
+  return flags.length > 0 && flags.every((flag) => flag === false) ? false : undefined;
+}

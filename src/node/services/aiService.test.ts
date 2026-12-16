@@ -8344,15 +8344,22 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
       .find((workspace) => workspace.id === workspaceId);
   }
 
+  /** What else AgentSession hands a stream: its request messages and who sent its turn. */
+  type StreamRequest = Partial<Pick<StreamMessageOptions, "messages" | "turnOrigin">>;
+  /** The user's own turn, as AgentSession marks it. */
+  const USER_TURN: StreamRequest = { turnOrigin: { kind: "user" } };
+  /** A process wake whose record predates the flag (a build before it wrote the row). */
+  const FLAGLESS_WAKE: StreamRequest = { turnOrigin: { kind: "process-wake" } };
+
   /**
-   * The tool configuration a stream in `workspaceId` builds, with this muxMetadata and, when
-   * given, the request messages AgentSession handed the stream.
+   * The tool configuration a stream in `workspaceId` builds, with this muxMetadata and what else
+   * AgentSession hands it (absent: a send that is neither the user's own nor a wake).
    */
   async function streamToolConfig(
     root: string,
     workspaceId: string,
     muxMetadata?: MuxMessageMetadata,
-    messages?: MuxMessage[]
+    request: StreamRequest = {}
   ): Promise<ToolConfiguration> {
     const { config, historyService, initStateManager, streamManager, service } =
       createBasicAIService(root);
@@ -8377,11 +8384,12 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
     // The spy outlives this call within a test, so read the one call this stream adds.
     const before = getToolsForModelSpy.mock.calls.length;
     const result = await service.streamMessage({
-      messages: messages ?? [createMuxMessage("latest-user", "user", "Watch CI")],
+      messages: request.messages ?? [createMuxMessage("latest-user", "user", "Watch CI")],
       workspaceId,
       modelString: "openai:gpt-5.2",
       thinkingLevel: "off",
       ...(muxMetadata != null ? { muxMetadata } : {}),
+      ...(request.turnOrigin != null ? { turnOrigin: request.turnOrigin } : {}),
     });
     expect(result.success).toBe(true);
     nodeAssert(
@@ -8397,9 +8405,10 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
   async function armDurableWatcher(
     root: string,
     workspaceId: string,
-    muxMetadata?: MuxMessageMetadata
+    muxMetadata?: MuxMessageMetadata,
+    request?: StreamRequest
   ): Promise<BashToolResult> {
-    const toolConfig = await streamToolConfig(root, workspaceId, muxMetadata);
+    const toolConfig = await streamToolConfig(root, workspaceId, muxMetadata, request);
 
     // The stream's own configuration; only the process and watcher stores are the test's.
     const manager = new BackgroundProcessManager(path.join(root, "bg"));
@@ -8444,9 +8453,9 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
     workspaceId: string,
     args: HeartbeatToolArgs,
     muxMetadata?: MuxMessageMetadata,
-    messages?: MuxMessage[]
+    request?: StreamRequest
   ): Promise<{ result: HeartbeatToolResult; scheduled: WorkspaceHeartbeatSettings | null }> {
-    const toolConfig = await streamToolConfig(root, workspaceId, muxMetadata, messages);
+    const toolConfig = await streamToolConfig(root, workspaceId, muxMetadata, request);
     const schedules = new Map<string, WorkspaceHeartbeatSettings>();
     const workspaceHeartbeatService: WorkspaceHeartbeatToolService = {
       getHeartbeatSettings: (id) => schedules.get(id) ?? null,
@@ -8508,16 +8517,21 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
     expect(outcomeOf(result)).toContain(SUB_AGENT_REFUSAL);
   });
 
-  // A later turn without the correlation (the user's own, or a wake after the delegated turn
-  // settled) in a workspace a sub-agent created is refused too, until such a turn can be told
-  // apart from the delegated one's processes.
-  it("an uncorrelated turn in a workspace a sub-agent created is refused", async () => {
+  // A later turn without the correlation in a workspace a sub-agent created runs as its row
+  // says, unless it is the user's own: a send from Xum or another agent (a peer message, a goal
+  // continuation) and a wake whose record predates the flag are refused too.
+  it("an uncorrelated turn in a workspace a sub-agent created is refused, the user's own excepted", async () => {
     using root = new DisposableTempDir("delegated-durable-after");
     const { config } = await ownerWithSubAgent(root.path);
     const delegation = await delegate(config, SUB_AGENT, "created001");
-    expect(outcomeOf(await armDurableWatcher(root.path, delegation.targetId))).toContain(
-      SUB_AGENT_REFUSAL
-    );
+    for (const request of [{}, FLAGLESS_WAKE]) {
+      expect(
+        outcomeOf(await armDurableWatcher(root.path, delegation.targetId, undefined, request))
+      ).toContain(SUB_AGENT_REFUSAL);
+    }
+    expect(
+      outcomeOf(await armDurableWatcher(root.path, delegation.targetId, undefined, USER_TURN))
+    ).toBe("armed");
   });
 
   // Two levels down: the sub-agent's delegated turn delegates again. Its workspace's creator is a
@@ -8546,10 +8560,11 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
     const grandchild = await delegate(config, child.targetId, "created002");
     await config.removeWorkspace(SUB_AGENT);
     expect(rowOf(config, child.targetId)?.creatorWorkspaceId).toBe(OWNER);
-    const wake: MuxMessageMetadata = { type: "bash-monitor-wake", records: [] };
     for (const id of [child.targetId, grandchild.targetId]) {
       expect(outcomeOf(await armDurableWatcher(root.path, id))).toContain(SUB_AGENT_REFUSAL);
-      expect(outcomeOf(await armDurableWatcher(root.path, id, wake))).toContain(SUB_AGENT_REFUSAL);
+      expect(outcomeOf(await armDurableWatcher(root.path, id, undefined, FLAGLESS_WAKE))).toContain(
+        SUB_AGENT_REFUSAL
+      );
     }
   });
 
@@ -8623,12 +8638,6 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
     return { fixture, config, taskService };
   }
 
-  /** A wake of a plain monitor that created001's turn started, after that turn settled. */
-  const READY_WAKE: MuxMessageMetadata = {
-    type: "bash-monitor-wake",
-    records: [{ kind: "match", displayName: "ready", filter: "READY", filterExclude: false }],
-  };
-
   // The sub-agent goes, by task_remove or by the cleanup of a reported workflow-owned worker; the
   // workspaces its work created move to the owner. A wake of their own processes, with no user
   // turn, still arms no durable watcher there.
@@ -8647,9 +8656,10 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
         expect(rowOf(config, SUB_AGENT)).toBeUndefined();
         expect(rowOf(config, "created001")?.creatorWorkspaceId).toBe(OWNER);
         for (const id of ["created001", "created002"]) {
-          expect(outcomeOf(await armDurableWatcher(fixture.tempDir, id, READY_WAKE))).toContain(
-            SUB_AGENT_REFUSAL
-          );
+          // A wake of a monitor created001's turn started under an older build, after it settled.
+          expect(
+            outcomeOf(await armDurableWatcher(fixture.tempDir, id, undefined, FLAGLESS_WAKE))
+          ).toContain(SUB_AGENT_REFUSAL);
         }
       } finally {
         await fixture.cleanup();
@@ -8699,10 +8709,10 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
   });
 
   /**
-   * Gap 18: a background process records whether the stream that spawned it ran delegated work,
-   * and the wake it sends runs as that stream did. Each row takes the real path: a stream's tool
+   * A background process records whether the stream that spawned it ran delegated work, and the
+   * wake it sends runs as that stream did. Each row takes the real path: a stream's tool
    * configuration spawns a monitored process through the bash tool, the real reconciler builds
-   * its wake from the live process or, after a restart, from the registry row on disk,
+   * its wake from the live process or, after a restart, from the registry rows on disk,
    * AgentSession sends that wake as WorkspaceService does, and AIService builds the wake's stream
    * from what the session hands it. The observable is the heartbeat: delegated work is refused a
    * schedule, as it is refused a durable watcher, from the same ToolConfiguration.delegatedWork,
@@ -8711,7 +8721,10 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
   describe("a background process's wake runs as the stream that spawned it did", () => {
     const SET: HeartbeatToolArgs = { action: "set", enabled: true };
 
-    type StreamInput = Pick<StreamMessageOptions, "messages" | "muxMetadata">;
+    type StreamInput = Pick<StreamMessageOptions, "messages" | "muxMetadata" | "turnOrigin">;
+    type Session = Awaited<ReturnType<typeof createAgentSessionHarness>>["session"];
+    /** What the test makes the session do: a send, or the dispatch of a compaction follow-up. */
+    type SessionDrive = (session: Session) => Promise<unknown>;
 
     /** One app run's processes, its registry on disk and the persistence that fills it. */
     function processesAt(root: string, run: string) {
@@ -8818,21 +8831,30 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
       return restartedWake(root, workspaceId);
     }
 
-    /** A registry row as a build before the flag wrote it: no key for the spawning stream. */
-    async function writeOlderBuildRecord(root: string, workspaceId: string): Promise<void> {
+    /**
+     * A registry row written straight to disk, with `flag` as its delegatedWork value: none (as
+     * a build before the flag wrote it), a boolean, or a malformed value.
+     */
+    async function writeRegistryRow(
+      root: string,
+      workspaceId: string,
+      processId: string,
+      flag: { delegatedWork?: unknown } = {}
+    ): Promise<void> {
       const dir = path.join(root, "watchers", workspaceId, BASH_MONITOR_REGISTRY_DIR);
       await fs.mkdir(dir, { recursive: true });
       const record = {
-        processId: "bash_older",
-        taskId: "bash:bash_older",
+        processId,
+        taskId: `bash:${processId}`,
         ownerWorkspaceId: workspaceId,
-        displayName: "ci",
+        displayName: processId,
         filter: "READY",
         filterExclude: false,
         script: "./watch-ci",
         createdAt: new Date(Date.now() - 60_000).toISOString(),
+        ...flag,
       };
-      await fs.writeFile(path.join(dir, "bash_older.json"), JSON.stringify(record));
+      await fs.writeFile(path.join(dir, `${processId}.json`), JSON.stringify(record));
     }
 
     /** The delegated turn `delegation` sent, settled: its prompt and the report that ended it. */
@@ -8848,21 +8870,46 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
       ];
     }
 
-    /**
-     * What AgentSession hands the stream when `send` arrives after `history`: a wake as
-     * WorkspaceService sends it (synthetic, agent-initiated), or the user's own message.
-     */
+    /** A send to the session: the user's own when `internal` is absent. */
+    function sendOf(
+      prompt: string,
+      muxMetadata?: MuxMessageMetadata,
+      internal?: Parameters<Session["sendMessage"]>[2]
+    ): SessionDrive {
+      return async (session) => {
+        const result = await session.sendMessage(
+          prompt,
+          {
+            model: "anthropic:claude-sonnet-4-5",
+            agentId: "exec",
+            ...(muxMetadata != null ? { muxMetadata } : {}),
+          },
+          internal
+        );
+        nodeAssert(result.success, "the session sent the turn");
+      };
+    }
+
+    /** A wake's send, as WorkspaceService sends it (synthetic, agent-initiated). */
+    const wakeSend = (wake: BashMonitorWakeDispatch): SessionDrive =>
+      sendOf(wake.prompt, wake.muxMetadata, { synthetic: true, agentInitiated: true });
+
+    /** What AgentSession hands the stream when `drive` runs after `history`. */
     async function sessionStream(
       workspaceId: string,
       history: MuxMessage[],
-      send: { prompt: string; wake?: BashMonitorWakeDispatch }
+      drive: SessionDrive
     ): Promise<StreamInput> {
       let streamed: StreamInput | undefined;
       const harness = await createAgentSessionHarness({
         workspaceId,
         aiServiceOverrides: {
           streamMessage: mock((opts: StreamMessageOptions) => {
-            streamed = { messages: opts.messages, muxMetadata: opts.muxMetadata };
+            streamed = {
+              messages: opts.messages,
+              muxMetadata: opts.muxMetadata,
+              turnOrigin: opts.turnOrigin,
+            };
             return Promise.resolve(Ok(createStartedTurnHandle(harness.session.closingSignal)));
           }),
         },
@@ -8871,16 +8918,7 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
         for (const message of history) {
           await harness.historyService.appendToHistory(workspaceId, message);
         }
-        const result = await harness.session.sendMessage(
-          send.wake?.prompt ?? send.prompt,
-          {
-            model: "anthropic:claude-sonnet-4-5",
-            agentId: "exec",
-            ...(send.wake != null ? { muxMetadata: send.wake.muxMetadata } : {}),
-          },
-          send.wake != null ? { synthetic: true, agentInitiated: true } : undefined
-        );
-        nodeAssert(result.success, "the session sent the turn");
+        await drive(harness.session);
         nodeAssert(streamed != null, "the session started a stream");
         return streamed;
       } finally {
@@ -8899,28 +8937,48 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
         workspaceId,
         SET,
         streamed.muxMetadata,
-        streamed.messages
+        streamed
       );
       if (!result.success) return result.error;
       return scheduled?.enabled === true ? "allowed" : "not scheduled";
     }
 
+    /** The outcome of the wake the next app run sends `delegation`'s target from its registry. */
+    async function restartedWakeOutcome(root: string, delegation: Delegation): Promise<string> {
+      const wake = await restartedWake(root, delegation.targetId);
+      const streamed = await sessionStream(
+        delegation.targetId,
+        settledTurn(delegation),
+        wakeSend(wake)
+      );
+      return heartbeatOutcome(root, delegation.targetId, streamed);
+    }
+
+    /** heartbeatOutcome's answer for each expectation a row names. */
+    const OUTCOMES = { refused: HEARTBEAT_DELEGATED_WORK_REFUSAL, allowed: "allowed" } as const;
+
     const wakeKinds = (wake: BashMonitorWakeDispatch) =>
       wake.muxMetadata.records.map((record) => record.kind);
 
+    /** An owner, its sub-agent, a target the sub-agent created (stamped) and one the owner did. */
+    async function stampedAndUnstamped(root: string) {
+      const { config } = await ownerWithSubAgent(root);
+      const stamped = await delegate(config, SUB_AGENT, "created001");
+      const unstamped = await delegate(config, OWNER, "created002");
+      expect(
+        [stamped, unstamped].map((d) => rowOf(config, d.targetId)?.createdByDelegatedWork)
+      ).toEqual([true, undefined]);
+      return { config, stamped, unstamped };
+    }
+
     it("a delegated turn's monitor wakes its unstamped target as delegated work after the turn settled", async () => {
       using root = new DisposableTempDir("process-flag-live");
-      const { config } = await ownerWithSubAgent(root.path);
-      const delegation = await delegate(config, OWNER, "created001");
+      const { unstamped: delegation } = await stampedAndUnstamped(root.path);
       const target = delegation.targetId;
-      expect(rowOf(config, target)?.createdByDelegatedWork).toBeUndefined();
       const turn = await streamToolConfig(root.path, target, delegation.muxMetadata);
       const wake = await liveWake(root.path, target, turn);
       expect(wakeKinds(wake)).toEqual(["match"]);
-      const streamed = await sessionStream(target, settledTurn(delegation), {
-        prompt: "",
-        wake,
-      });
+      const streamed = await sessionStream(target, settledTurn(delegation), wakeSend(wake));
       expect(await heartbeatOutcome(root.path, target, streamed)).toBe(
         HEARTBEAT_DELEGATED_WORK_REFUSAL
       );
@@ -8928,16 +8986,45 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
 
     it("a delegated turn's monitor that survives a restart wakes its unstamped target as delegated work", async () => {
       using root = new DisposableTempDir("process-flag-restart");
-      const { config } = await ownerWithSubAgent(root.path);
-      const delegation = await delegate(config, OWNER, "created001");
+      const { unstamped: delegation } = await stampedAndUnstamped(root.path);
       const target = delegation.targetId;
       const turn = await streamToolConfig(root.path, target, delegation.muxMetadata);
       const wake = await wakeAfterRestart(root.path, target, turn);
       expect(wakeKinds(wake)).toEqual(["monitor-lost"]);
-      const streamed = await sessionStream(target, settledTurn(delegation), {
-        prompt: "",
-        wake,
-      });
+      const streamed = await sessionStream(target, settledTurn(delegation), wakeSend(wake));
+      expect(await heartbeatOutcome(root.path, target, streamed)).toBe(
+        HEARTBEAT_DELEGATED_WORK_REFUSAL
+      );
+    });
+
+    // On-send compaction consumed the wake: the summary's pending follow-up keeps its metadata,
+    // and the follow-up turn the session dispatches runs as the wake would have.
+    it("a delegated turn's wake that on-send compaction consumed keeps running as delegated work", async () => {
+      using root = new DisposableTempDir("process-flag-compaction");
+      const { unstamped: delegation } = await stampedAndUnstamped(root.path);
+      const target = delegation.targetId;
+      const turn = await streamToolConfig(root.path, target, delegation.muxMetadata);
+      const wake = await liveWake(root.path, target, turn);
+      const summary: MuxMessage = {
+        id: "compaction-summary",
+        role: "assistant",
+        parts: [{ type: "text", text: "Compaction summary" }],
+        metadata: {
+          muxMetadata: {
+            type: "compaction-summary",
+            pendingFollowUp: {
+              text: wake.prompt,
+              model: "anthropic:claude-sonnet-4-5",
+              agentId: "exec",
+              agentInitiated: true,
+              muxMetadata: wake.muxMetadata,
+            },
+          },
+        },
+      };
+      const streamed = await sessionStream(target, [...settledTurn(delegation), summary], (s) =>
+        s.dispatchPendingCompactionFollowUpIfNeeded()
+      );
       expect(await heartbeatOutcome(root.path, target, streamed)).toBe(
         HEARTBEAT_DELEGATED_WORK_REFUSAL
       );
@@ -8945,40 +9032,56 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
 
     it("the user's own turn in a stamped workspace is not delegated work", async () => {
       using root = new DisposableTempDir("process-flag-user-turn");
-      const { config } = await ownerWithSubAgent(root.path);
-      const delegation = await delegate(config, SUB_AGENT, "created001");
+      const { stamped: delegation } = await stampedAndUnstamped(root.path);
       const target = delegation.targetId;
-      expect(rowOf(config, target)?.createdByDelegatedWork).toBe(true);
-      const streamed = await sessionStream(target, settledTurn(delegation), {
-        prompt: "Check CI every hour",
-      });
+      const streamed = await sessionStream(
+        target,
+        settledTurn(delegation),
+        sendOf("Check CI every hour")
+      );
       expect(await heartbeatOutcome(root.path, target, streamed)).toBe("allowed");
+    });
+
+    // The lift covers the user's own turns only: any other send without a correlation or a wake
+    // runs as the workspace's row says, so in a stamped workspace it stays refused.
+    it("a peer message and a goal continuation in a stamped workspace stay delegated work", async () => {
+      using root = new DisposableTempDir("process-flag-other-sends");
+      const { stamped: delegation } = await stampedAndUnstamped(root.path);
+      const target = delegation.targetId;
+      const peerMessage = sendOf(
+        "<quoted_mux_agent_message>Check CI</quoted_mux_agent_message>",
+        { type: "agent-peer-message", fromWorkspaceId: SUB_AGENT, relationship: "creator" },
+        { synthetic: true, agentInitiated: true }
+      );
+      const goalContinuation = sendOf("Continue the goal", undefined, {
+        synthetic: true,
+        agentInitiated: true,
+        goalKind: GOAL_CONTINUATION_KIND,
+        goalId: "goal-1",
+      });
+      const outcomes: Record<string, string> = {};
+      for (const [label, drive] of [
+        ["peer message", peerMessage],
+        ["goal continuation", goalContinuation],
+      ] as const) {
+        const streamed = await sessionStream(target, settledTurn(delegation), drive);
+        outcomes[label] = await heartbeatOutcome(root.path, target, streamed);
+      }
+      expect(outcomes).toEqual({
+        "peer message": HEARTBEAT_DELEGATED_WORK_REFUSAL,
+        "goal continuation": HEARTBEAT_DELEGATED_WORK_REFUSAL,
+      });
     });
 
     // Guards the lift against going too far: a row an older build wrote says nothing of the
     // stream that spawned its process, so its wake answers as the workspace's row does.
     it("a wake from an older build's registry row runs as the workspace's row stamp says", async () => {
       using root = new DisposableTempDir("process-flag-older-row");
-      const { config } = await ownerWithSubAgent(root.path);
-      const stamped = await delegate(config, SUB_AGENT, "created001");
-      const unstamped = await delegate(config, OWNER, "created002");
-      expect(
-        [stamped, unstamped].map((d) => rowOf(config, d.targetId)?.createdByDelegatedWork)
-      ).toEqual([true, undefined]);
+      const { stamped, unstamped } = await stampedAndUnstamped(root.path);
       const outcomes: Record<string, string> = {};
       for (const delegation of [stamped, unstamped]) {
-        await writeOlderBuildRecord(root.path, delegation.targetId);
-        const wake = await restartedWake(root.path, delegation.targetId);
-        expect(wakeKinds(wake)).toEqual(["monitor-lost"]);
-        const streamed = await sessionStream(delegation.targetId, settledTurn(delegation), {
-          prompt: "",
-          wake,
-        });
-        outcomes[delegation.targetId] = await heartbeatOutcome(
-          root.path,
-          delegation.targetId,
-          streamed
-        );
+        await writeRegistryRow(root.path, delegation.targetId, "bash_older");
+        outcomes[delegation.targetId] = await restartedWakeOutcome(root.path, delegation);
       }
       expect(outcomes).toEqual({
         created001: HEARTBEAT_DELEGATED_WORK_REFUSAL,
@@ -8986,25 +9089,76 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
       });
     });
 
+    // The registry is read one way: false stays false, and a malformed value refuses (it never
+    // reads as false, and never drops the row).
+    it.each([
+      { label: '"yes"', value: "yes", target: "unstamped", expected: "refused" },
+      { label: "1", value: 1, target: "unstamped", expected: "refused" },
+      { label: "null", value: null, target: "unstamped", expected: "refused" },
+      { label: "false", value: false, target: "stamped", expected: "allowed" },
+    ] as const)(
+      "a registry row whose flag is $label wakes a $target workspace: $expected",
+      async (row) => {
+        using root = new DisposableTempDir("process-flag-malformed");
+        const targets = await stampedAndUnstamped(root.path);
+        const delegation = targets[row.target];
+        await writeRegistryRow(root.path, delegation.targetId, "bash_flagged", {
+          delegatedWork: row.value,
+        });
+        expect(await restartedWakeOutcome(root.path, delegation)).toBe(OUTCOMES[row.expected]);
+      }
+    );
+
+    // One wake batches every process that has news. It runs as delegated work when any of them
+    // was spawned by it, as not delegated only when every one says so, and otherwise (a row
+    // from an older build) as the row stamp says: the stamped workspace shows that fallback.
+    it.each([
+      { rule: "any record true gives true", flags: [true, false], target: "unstamped" },
+      { rule: "all records false give false", flags: [false, false], target: "stamped" },
+      {
+        rule: "a record without the flag falls back to the stamp",
+        flags: [false, undefined],
+        target: "stamped",
+        refused: true,
+      },
+    ] as const)("a batched wake: $rule", async (row) => {
+      using root = new DisposableTempDir("process-flag-batched");
+      const targets = await stampedAndUnstamped(root.path);
+      const delegation = targets[row.target];
+      for (const [index, flag] of row.flags.entries()) {
+        await writeRegistryRow(
+          root.path,
+          delegation.targetId,
+          `bash_batch${index}`,
+          flag === undefined ? {} : { delegatedWork: flag }
+        );
+      }
+      const wake = await restartedWake(root.path, delegation.targetId);
+      expect(wakeKinds(wake)).toEqual(row.flags.map(() => "monitor-lost"));
+      const streamed = await sessionStream(
+        delegation.targetId,
+        settledTurn(delegation),
+        wakeSend(wake)
+      );
+      const refused = "refused" in row || row.flags.includes(true);
+      expect(await heartbeatOutcome(root.path, delegation.targetId, streamed)).toBe(
+        OUTCOMES[refused ? "refused" : "allowed"]
+      );
+    });
+
     it("in a stamped workspace, the wake of a process the user's own turn spawned is not delegated work", async () => {
       using root = new DisposableTempDir("process-flag-user-process");
-      const { config } = await ownerWithSubAgent(root.path);
-      const delegation = await delegate(config, SUB_AGENT, "created001");
+      const { stamped: delegation } = await stampedAndUnstamped(root.path);
       const target = delegation.targetId;
-      const userTurn = await sessionStream(target, settledTurn(delegation), { prompt: "Watch CI" });
-      const turn = await streamToolConfig(
-        root.path,
-        target,
-        userTurn.muxMetadata,
-        userTurn.messages
-      );
+      const userTurn = await sessionStream(target, settledTurn(delegation), sendOf("Watch CI"));
+      const turn = await streamToolConfig(root.path, target, userTurn.muxMetadata, userTurn);
       const wake = await liveWake(root.path, target, turn);
       const history = [
         ...settledTurn(delegation),
         createMuxMessage("user-prompt", "user", "Watch CI"),
         createMuxMessage("user-reply", "assistant", "Watching.", { finishReason: "stop" }),
       ];
-      const streamed = await sessionStream(target, history, { prompt: "", wake });
+      const streamed = await sessionStream(target, history, wakeSend(wake));
       expect(await heartbeatOutcome(root.path, target, streamed)).toBe("allowed");
     });
 
@@ -9014,7 +9168,7 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
       await ownerWithSubAgent(root.path);
       const turn = await streamToolConfig(root.path, SUB_AGENT);
       const wake = await liveWake(root.path, SUB_AGENT, turn);
-      const streamed = await sessionStream(SUB_AGENT, [], { prompt: "", wake });
+      const streamed = await sessionStream(SUB_AGENT, [], wakeSend(wake));
       expect(await heartbeatOutcome(root.path, SUB_AGENT, streamed)).toBe(
         HEARTBEAT_DELEGATED_WORK_REFUSAL
       );

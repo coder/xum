@@ -51,6 +51,7 @@ import {
   type ProcessIdentity,
 } from "@/node/utils/concurrency/processLiveness";
 import { checkProcessGroup } from "@/node/utils/processGroup";
+import { delegatedWorkField } from "@/node/config/delegatedWork";
 
 interface SpawnRecordMeta {
   pid: number;
@@ -364,6 +365,8 @@ export interface MonitorArmedPayload {
    */
   exitWake?: BashMonitorExitWake;
   durable?: DurableWatcherSpec;
+  /** BackgroundProcess.delegatedWork, which the monitor's wake runs as. */
+  delegatedWork?: boolean;
 }
 
 /** A background process that wakes its workspace when it exits (see listRunningExitWakeProcesses). */
@@ -537,6 +540,12 @@ export interface BackgroundProcess {
   displayName?: string; // Human-readable name (e.g., "Dev Server")
   /** True if this process is being waited on (foreground mode) */
   isForeground: boolean;
+  /**
+   * Whether the stream that spawned it ran delegated work (ToolConfiguration.delegatedWork); its
+   * wakes run as that stream did. Absent when the caller did not say: its wakes then run as the
+   * workspace's row says.
+   */
+  delegatedWork?: boolean;
   /** Its monitor reached max_events: a durable watcher ends once the last match's wake is accepted. */
   eventLimitReached?: true;
   /** Tracks read position for incremental output retrieval */
@@ -2524,6 +2533,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       monitor?: BackgroundProcessMonitorConfig;
       /** Wake the owner when the process exits on its own (bash-only calls). */
       exitWake?: boolean;
+      /** BackgroundProcess.delegatedWork. */
+      delegatedWork?: boolean;
       /** Auto-terminate after this many seconds (background processes only) */
       timeoutSecs?: number;
       /** "off" only for a bash call the user approved to run outside the macOS agent sandbox. */
@@ -2711,6 +2722,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       handle,
       displayName: config.displayName,
       isForeground: config.isForeground ?? false,
+      ...delegatedWorkField(config.delegatedWork),
       outputBytesRead: 0,
       shownThroughOffset: 0,
       terminalStatusShownToAgent: false,
@@ -2841,8 +2853,11 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     script: string,
     outputDir: string,
     displayName?: string,
-    /** exitWake: wake the owner when the process exits on its own (bash-only calls). */
-    options?: { exitWake?: boolean }
+    /**
+     * exitWake: wake the owner when the process exits on its own (bash-only calls).
+     * delegatedWork: BackgroundProcess.delegatedWork.
+     */
+    options?: { exitWake?: boolean; delegatedWork?: boolean }
   ): void {
     // Process start time: stored in meta.json, shown and compared with wake origins (#7282).
     const startTime = nodeClock.nowMs();
@@ -2859,6 +2874,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       handle,
       displayName,
       isForeground: false, // Now in background
+      ...delegatedWorkField(options?.delegatedWork),
       outputBytesRead: 0,
       shownThroughOffset: 0,
       terminalStatusShownToAgent: false,
@@ -3042,6 +3058,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         script: boundBashMonitorRegistryScript(proc.script),
         createdAt: monitor.armMetadata.createdAt,
         ...(monitor.armMetadata.exitWake != null ? { exitWake: monitor.armMetadata.exitWake } : {}),
+        ...delegatedWorkField(monitor.armMetadata.delegatedWork),
         ...(throughOffset != null ? { match: { throughOffset } } : {}),
         ...(monitor.settlementDisposition != null
           ? {
@@ -3617,6 +3634,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         script: proc.script,
         // Record time: wall clock until #7282 moves its consumers to HostClock.
         createdAt: new Date(nodeClock.nowMs()).toISOString(),
+        ...delegatedWorkField(proc.delegatedWork),
         ...(config.monitor.durable != null
           ? {
               durable: {
@@ -3659,6 +3677,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       script: proc.script,
       // Record time: wall clock until #7282 moves its consumers to HostClock.
       createdAt: new Date(nodeClock.nowMs()).toISOString(),
+      ...delegatedWorkField(proc.delegatedWork),
       exitWake: {
         // A command moved from a remote exec records pid 0: Xum has no process group to name.
         ...(proc.pid > 0 ? { pid: proc.pid } : {}),
