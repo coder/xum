@@ -358,7 +358,6 @@ import type { FileState } from "@/node/services/agentSession";
 import type { ActiveTurnThinkingOverride } from "@/node/services/thinkingOverride";
 import type { WorkspaceGoalService } from "@/node/services/workspaceGoalService";
 
-/** Options used to prepare and execute a turn. */
 /**
  * Who sent the turn a stream runs, where that decides delegated work in a workspace whose row
  * runs it (runsDelegatedWork): the user's own message, or a background process's wake with
@@ -366,6 +365,7 @@ import type { WorkspaceGoalService } from "@/node/services/workspaceGoalService"
  */
 export type StreamTurnOrigin = { kind: "user" } | { kind: "process-wake"; delegatedWork?: boolean };
 
+/** Options used to prepare and execute a turn. */
 export interface StreamMessageOptions {
   messages: MuxMessage[];
   workspaceId: string;
