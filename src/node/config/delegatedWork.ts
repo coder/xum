@@ -1,5 +1,8 @@
+import type { MuxMessageMetadata } from "@/common/types/message";
 import type { Workspace } from "@/common/types/project";
 import { buildCreatorTree, creatorClaimOf } from "@/common/utils/creatorTree";
+import { isPlainObject } from "@/common/utils/isPlainObject";
+import type { StreamTurnOrigin } from "@/node/services/turnRequestBuilder";
 
 interface DelegatedWorkConfig {
   projects: ReadonlyMap<string, { workspaces: Workspace[] }>;
@@ -118,4 +121,40 @@ export function batchedDelegatedWork(
 ): boolean | undefined {
   if (flags.some((flag) => flag === true)) return true;
   return flags.length > 0 && flags.every((flag) => flag === false) ? false : undefined;
+}
+
+/**
+ * The muxMetadata of a continuation built from a running stream (a mid-stream compaction's
+ * follow-up, a context-budget Continue, a turn.stop continuation): the stream's delegated-turn
+ * correlation, and when the stream ran a process's wake, that wake's answer, so the
+ * continuation runs as the wake did. The wake's own marker is not copied: a row of that type
+ * is a delivered wake to every reader of the transcript.
+ */
+export function streamContinuationMuxMetadata(stream: {
+  workspaceTurnMetadata?: Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
+  turnOrigin?: StreamTurnOrigin;
+}): MuxMessageMetadata | undefined {
+  if (stream.turnOrigin?.kind !== "process-wake") return stream.workspaceTurnMetadata;
+  return {
+    ...(stream.workspaceTurnMetadata ?? { type: "normal" }),
+    processWakeContinuation: delegatedWorkField(stream.turnOrigin.delegatedWork),
+  };
+}
+
+/**
+ * The process wake a send's muxMetadata carries, as its delegatedWork answer: the wake's own
+ * marker, or a continuation of one (processWakeContinuation). The answer is read one way
+ * (readDelegatedWorkFlag), and a malformed continuation field reads as delegated work.
+ * Undefined when the send is no wake.
+ */
+export function processWakeAnswer(
+  muxMetadata: MuxMessageMetadata | undefined
+): { delegatedWork?: boolean } | undefined {
+  if (muxMetadata?.type === "bash-monitor-wake") {
+    return delegatedWorkField(readDelegatedWorkFlag(muxMetadata.delegatedWork));
+  }
+  const continuation: unknown = muxMetadata?.processWakeContinuation;
+  if (continuation == null) return undefined;
+  const flag = isPlainObject(continuation) ? continuation.delegatedWork : true;
+  return delegatedWorkField(readDelegatedWorkFlag(flag));
 }

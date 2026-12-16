@@ -640,6 +640,13 @@ interface MuxMessageMetadataBase {
   mcpPromptRefs?: MCPPromptReference[];
   /** Internal budget control turn; retains delegation metadata without a human prompt bubble. */
   contextBudgetContinuation?: true;
+  /**
+   * Set by the backend only, on a continuation of a background process's wake (a mid-stream
+   * compaction's follow-up, a context-budget Continue, a turn.stop continuation): the wake's
+   * delegatedWork answer, absent when its records predate it, so the continuation runs as the
+   * wake did (streamContinuationMuxMetadata). Not a wake itself: no delivery scan reads it.
+   */
+  processWakeContinuation?: { delegatedWork?: boolean };
   /** Display-only insertion point within an assistant message that was streaming. */
   transcriptAnchor?: TranscriptAnchor;
 }

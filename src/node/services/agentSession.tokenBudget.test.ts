@@ -9,7 +9,7 @@ import * as path from "node:path";
 
 import type { SendMessageOptions } from "@/common/orpc/types";
 import type { AutoModelRoutingRecord } from "@/common/types/autoModelRouting";
-import { createMuxMessage, type MuxMessage } from "@/common/types/message";
+import { createMuxMessage, type MuxMessage, type MuxMessageMetadata } from "@/common/types/message";
 import { filterEmptyAssistantMessages } from "@/browser/utils/messages/modelMessageTransform";
 import type { SendMessageError } from "@/common/types/errors";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
@@ -2438,6 +2438,39 @@ describe("AgentSession token-budget lifecycle", () => {
       expect(rolloverRows(rows)).toHaveLength(0);
     }
   );
+
+  // A delegated turn's wake after that turn settled has no correlation: its Continue keeps the
+  // wake's answer instead, so it runs as the wake did, and is no wake row itself.
+  test("a settled rollover of a delegated turn's wake continues as that wake", async () => {
+    const h = await setup();
+    const wake: MuxMessageMetadata = {
+      type: "bash-monitor-wake",
+      delegatedWork: true,
+      records: [
+        {
+          processId: "ci",
+          wakeUpdatedAt: "2026-01-01T00:00:00.000Z:1",
+          kind: "match",
+          displayName: "ci",
+          filter: "READY",
+          filterExclude: false,
+        },
+      ],
+    };
+    expect(
+      (
+        await h.session.sendMessage(
+          "Monitor matched",
+          { ...options, muxMetadata: wake },
+          { synthetic: true, agentInitiated: true }
+        )
+      ).success
+    ).toBe(true);
+    expect((await h.requests[0].onStepSettled?.(step(127_000)))?.decision).toBe("rollover");
+    await h.finishAndDispatch();
+    expect(h.requests[1].turnOrigin).toEqual({ kind: "process-wake", delegatedWork: true });
+    expect((await allRows(h)).at(-1)?.metadata?.muxMetadata?.type).not.toBe("bash-monitor-wake");
+  });
 
   test.each([
     ["at the hard ceiling", step(127_000), false],

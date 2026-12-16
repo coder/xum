@@ -90,8 +90,14 @@ import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import { CODEX_ENDPOINT } from "@/common/constants/codexOAuth";
 
 import { asSchema, generateText, jsonSchema, tool, type LanguageModel, type Tool } from "ai";
-import { createMuxMessage, type MuxMessage, type MuxMessageMetadata } from "@/common/types/message";
+import {
+  createMuxMessage,
+  type CompactionFollowUpRequest,
+  type MuxMessage,
+  type MuxMessageMetadata,
+} from "@/common/types/message";
 import type { ModelMessage } from "@/common/types/message";
+import type { AgentSessionAIService } from "./agentSession";
 import { WORKFLOW_RUN_CARD_DISPLAY_METADATA_TYPE } from "@/common/utils/workflowRunMessages";
 import type { InstructionSources } from "@/common/types/instructions";
 import type { XumToolScope } from "@/common/types/toolScope";
@@ -101,6 +107,7 @@ import type {
   ErrorEvent,
   RuntimeStatusEvent,
   StreamAbortEvent,
+  StreamAbortReason,
   StreamEndEvent,
 } from "@/common/types/stream";
 import type { SessionUsageService } from "./sessionUsageService";
@@ -8954,6 +8961,16 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
       return heartbeatOutcome(root, delegation.targetId, streamed);
     }
 
+    /** A compaction summary whose pending follow-up the session dispatches next. */
+    function summaryPending(followUp: CompactionFollowUpRequest): MuxMessage {
+      return {
+        id: "compaction-summary",
+        role: "assistant",
+        parts: [{ type: "text", text: "Compaction summary" }],
+        metadata: { muxMetadata: { type: "compaction-summary", pendingFollowUp: followUp } },
+      };
+    }
+
     /** heartbeatOutcome's answer for each expectation a row names. */
     const OUTCOMES = { refused: HEARTBEAT_DELEGATED_WORK_REFUSAL, allowed: "allowed" } as const;
 
@@ -9005,23 +9022,13 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
       const target = delegation.targetId;
       const turn = await streamToolConfig(root.path, target, delegation.muxMetadata);
       const wake = await liveWake(root.path, target, turn);
-      const summary: MuxMessage = {
-        id: "compaction-summary",
-        role: "assistant",
-        parts: [{ type: "text", text: "Compaction summary" }],
-        metadata: {
-          muxMetadata: {
-            type: "compaction-summary",
-            pendingFollowUp: {
-              text: wake.prompt,
-              model: "anthropic:claude-sonnet-4-5",
-              agentId: "exec",
-              agentInitiated: true,
-              muxMetadata: wake.muxMetadata,
-            },
-          },
-        },
-      };
+      const summary = summaryPending({
+        text: wake.prompt,
+        model: "anthropic:claude-sonnet-4-5",
+        agentId: "exec",
+        agentInitiated: true,
+        muxMetadata: wake.muxMetadata,
+      });
       const streamed = await sessionStream(target, [...settledTurn(delegation), summary], (s) =>
         s.dispatchPendingCompactionFollowUpIfNeeded()
       );
@@ -9181,6 +9188,278 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
       expect(await heartbeatOutcome(root.path, SUB_AGENT, streamed)).toBe(
         HEARTBEAT_DELEGATED_WORK_REFUSAL
       );
+    });
+
+    // A continuation the session builds from the wake's running stream (a mid-stream
+    // compaction's follow-up, a turn.stop continuation) is the same delegated work: it must not
+    // fall back to the unstamped target's row and run as the user's own work.
+    describe("a continuation of a delegated turn's wake runs as the wake did", () => {
+      const MODEL = "anthropic:claude-sonnet-4-5";
+
+      /** The session's context strategies and live stream, which its continuations read. */
+      interface ContinuationInternals {
+        contextController: {
+          summarize: { interruptForCompaction(): Promise<void> };
+          continuous: {
+            buildContinuousCompactionFollowUp(context: unknown): CompactionFollowUpRequest;
+          };
+        };
+        activeStreamContext?: unknown;
+      }
+      const internalsOf = (session: Session) => session as unknown as ContinuationInternals;
+
+      /**
+       * A session in `workspaceId` after `history` whose streams stay live until it stops them,
+       * or end at once with a reply; `streams` records what AgentSession handed each.
+       */
+      async function recordingSession(
+        workspaceId: string,
+        history: MuxMessage[],
+        ending: "live" | "completed",
+        overrides: Partial<AgentSessionAIService> = {}
+      ) {
+        const streams: StreamInput[] = [];
+        let live: ReturnType<typeof Promise.withResolvers<TurnCompletion>> | undefined;
+        const harness = await createAgentSessionHarness({
+          workspaceId,
+          aiServiceOverrides: {
+            ...overrides,
+            streamMessage: mock((opts: StreamMessageOptions) => {
+              streams.push({
+                messages: opts.messages,
+                muxMetadata: opts.muxMetadata,
+                turnOrigin: opts.turnOrigin,
+              });
+              const messageId = `stream-${streams.length}`;
+              harness.aiEmitter.emit("stream-start", {
+                type: "stream-start",
+                workspaceId,
+                messageId,
+                model: MODEL,
+                historySequence: 1,
+                startTime: Date.now(),
+              });
+              if (ending === "completed") {
+                const completion: TurnCompletion = {
+                  status: "completed",
+                  streamEnd: {
+                    type: "stream-end",
+                    workspaceId,
+                    metadata: { model: MODEL },
+                    parts: [{ type: "text", text: "Done." }],
+                  },
+                };
+                return Promise.resolve(Ok({ messageId, completion: Promise.resolve(completion) }));
+              }
+              const completion = Promise.withResolvers<TurnCompletion>();
+              live = completion;
+              harness.session.closingSignal.addEventListener("abort", () =>
+                completion.resolve({ status: "aborted", abortReason: "user" })
+              );
+              return Promise.resolve(Ok({ messageId, completion: completion.promise }));
+            }),
+            stopStream: mock(
+              (_workspaceId: string, options?: { abortReason?: StreamAbortReason }) => {
+                const abortReason = options?.abortReason ?? "system";
+                const streamAbort = {
+                  type: "stream-abort" as const,
+                  workspaceId,
+                  messageId: `stream-${streams.length}`,
+                  abortReason,
+                };
+                harness.aiEmitter.emit("stream-abort", streamAbort);
+                live?.resolve({ status: "aborted", abortReason, streamAbort });
+                live = undefined;
+                return Promise.resolve(Ok(undefined));
+              }
+            ),
+          },
+        });
+        for (const message of history) {
+          await harness.historyService.appendToHistory(workspaceId, message);
+        }
+        return { harness, streams };
+      }
+
+      /** Waits until no turn runs and nothing is queued (each continuation is its own turn). */
+      async function settle(session: Session): Promise<void> {
+        for (let round = 0; round < 20; round++) {
+          await session.waitForIdle();
+          if (!session.isBusy() && !session.hasQueuedMessages()) return;
+        }
+        throw new Error("the session never settled");
+      }
+
+      /** The follow-up a compaction turn's request carries, which its summary dispatches next. */
+      function compactionFollowUpOf(streamed: StreamInput): CompactionFollowUpRequest {
+        const request = streamed.messages.findLast(
+          (message) => message.metadata?.muxMetadata?.type === "compaction-request"
+        )?.metadata?.muxMetadata;
+        nodeAssert(
+          request?.type === "compaction-request" && request.parsed.followUpContent != null,
+          "the compaction turn carries its follow-up"
+        );
+        return request.parsed.followUpContent;
+      }
+
+      /** What a stream built from `streamed` does with the tools delegated work may not use. */
+      async function delegatedToolOutcomes(
+        root: string,
+        workspaceId: string,
+        streamed: StreamInput
+      ) {
+        const durable = outcomeOf(
+          await armDurableWatcher(root, workspaceId, streamed.muxMetadata, streamed)
+        );
+        return {
+          heartbeat: await heartbeatOutcome(root, workspaceId, streamed),
+          durable: durable.includes(SUB_AGENT_REFUSAL) ? "refused" : durable,
+        };
+      }
+      const REFUSED = { heartbeat: HEARTBEAT_DELEGATED_WORK_REFUSAL, durable: "refused" };
+
+      /**
+       * The wake of a process `delegation`'s turn spawned, sent after that turn settled: here the
+       * next app run reads the process's registry row back, which is quicker than a live match.
+       */
+      async function delegatedWake(root: string, delegation: Delegation) {
+        await writeRegistryRow(root, delegation.targetId, "ci", { delegatedWork: true });
+        return restartedWake(root, delegation.targetId);
+      }
+
+      /**
+       * The stream of the follow-up `compact` builds while the wake of a delegated turn's process
+       * streams after `history` (by default, that turn settled), once its summary dispatches it.
+       */
+      async function wakeFollowUp(
+        root: string,
+        delegation: Delegation,
+        compact: (session: Session, streams: StreamInput[]) => Promise<CompactionFollowUpRequest>,
+        history = settledTurn(delegation)
+      ): Promise<StreamInput> {
+        const target = delegation.targetId;
+        const wake = await delegatedWake(root, delegation);
+        const { harness, streams } = await recordingSession(target, history, "live");
+        let followUp: CompactionFollowUpRequest;
+        try {
+          await wakeSend(wake)(harness.session);
+          followUp = await compact(harness.session, streams);
+        } finally {
+          await harness.cleanup();
+        }
+        return sessionStream(target, [...history, summaryPending(followUp)], (s) =>
+          s.dispatchPendingCompactionFollowUpIfNeeded()
+        );
+      }
+
+      /** Continuous compaction's follow-up, built from the session's live stream. */
+      const continuousFollowUp = (session: Session) => {
+        const internals = internalsOf(session);
+        return Promise.resolve(
+          internals.contextController.continuous.buildContinuousCompactionFollowUp(
+            internals.activeStreamContext
+          )
+        );
+      };
+
+      it("the follow-up of a legacy mid-stream compaction is refused in an unstamped target", async () => {
+        using root = new DisposableTempDir("process-flag-midstream-legacy");
+        const { unstamped: delegation } = await stampedAndUnstamped(root.path);
+        const streamed = await wakeFollowUp(root.path, delegation, async (session, streams) => {
+          await internalsOf(session).contextController.summarize.interruptForCompaction();
+          nodeAssert(streams.length === 2, "the compaction turn started");
+          return compactionFollowUpOf(streams[1]);
+        });
+        expect(await delegatedToolOutcomes(root.path, delegation.targetId, streamed)).toEqual(
+          REFUSED
+        );
+      });
+
+      it("the follow-up of a continuous compaction is refused in an unstamped target", async () => {
+        using root = new DisposableTempDir("process-flag-midstream-continuous");
+        const { unstamped: delegation } = await stampedAndUnstamped(root.path);
+        const streamed = await wakeFollowUp(root.path, delegation, continuousFollowUp);
+        expect(await delegatedToolOutcomes(root.path, delegation.targetId, streamed)).toEqual(
+          REFUSED
+        );
+      });
+
+      // A wake inside a delegated turn still open continues that turn: its follow-up keeps the
+      // turn's correlation beside the wake's answer.
+      it("the follow-up of a wake inside an open delegated turn keeps the turn's correlation", async () => {
+        using root = new DisposableTempDir("process-flag-continuation-open-turn");
+        const { unstamped: delegation } = await stampedAndUnstamped(root.path);
+        const openTurn = [
+          createMuxMessage("delegated-prompt", "user", "Watch CI and tell me when it fails", {
+            muxMetadata: delegation.muxMetadata,
+          }),
+          createMuxMessage("delegated-step", "assistant", "Watching CI.", {
+            finishReason: "tool-calls",
+            muxMetadata: delegation.muxMetadata,
+          }),
+        ];
+        const streamed = await wakeFollowUp(root.path, delegation, continuousFollowUp, openTurn);
+        expect(streamed.muxMetadata).toMatchObject(delegation.muxMetadata);
+      });
+
+      // A damaged answer on a persisted continuation row can only refuse, as a damaged registry
+      // flag does (readDelegatedWorkFlag).
+      it.each([
+        { label: "a string", answer: "yes" },
+        { label: "a number", answer: 1 },
+        { label: "a flag that is no boolean", answer: { delegatedWork: "yes" } },
+      ])(
+        "a continuation whose wake answer is $label is refused in an unstamped target",
+        async ({ answer }) => {
+          using root = new DisposableTempDir("process-flag-continuation-malformed");
+          const { unstamped: delegation } = await stampedAndUnstamped(root.path);
+          const target = delegation.targetId;
+          const continuation = {
+            type: "normal",
+            processWakeContinuation: answer,
+          } as unknown as MuxMessageMetadata;
+          const summary = summaryPending({
+            text: "Continue",
+            model: MODEL,
+            agentId: "exec",
+            agentInitiated: true,
+            muxMetadata: continuation,
+          });
+          const streamed = await sessionStream(target, [...settledTurn(delegation), summary], (s) =>
+            s.dispatchPendingCompactionFollowUpIfNeeded()
+          );
+          expect(await delegatedToolOutcomes(root.path, target, streamed)).toEqual(REFUSED);
+        }
+      );
+
+      it("the turn.stop continuation of the wake's turn is refused in an unstamped target", async () => {
+        using root = new DisposableTempDir("process-flag-stop-continuation");
+        const { unstamped: delegation } = await stampedAndUnstamped(root.path);
+        const target = delegation.targetId;
+        const wake = await delegatedWake(root.path, delegation);
+        // The status page's turn-end nudge continues the wake's turn once.
+        let nudged = false;
+        const { harness, streams } = await recordingSession(
+          target,
+          settledTurn(delegation),
+          "completed",
+          {
+            statusPageTurnEndNudge: () => {
+              const nudge = nudged ? null : STATUS_PAGE_TURN_END_NUDGE;
+              nudged = true;
+              return Promise.resolve(nudge);
+            },
+          }
+        );
+        try {
+          await wakeSend(wake)(harness.session);
+          await settle(harness.session);
+        } finally {
+          await harness.cleanup();
+        }
+        expect(streams).toHaveLength(2);
+        expect(await delegatedToolOutcomes(root.path, target, streams[1])).toEqual(REFUSED);
+      });
     });
   });
 });
