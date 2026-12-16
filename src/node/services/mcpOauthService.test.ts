@@ -1299,6 +1299,71 @@ describe("McpOauthService OAuth flows", () => {
     }
   });
 
+  // Connections read the store without its lock. A read that passed its cache check while
+  // another read reloaded the file took the store as empty, so its connection asked for a
+  // sign-in (seen as a flaky "MCP OAuth login required" in the renewal tests).
+  test("a credential read while another read reloads the store sees the stored credentials", async () => {
+    const urlA = "https://a.example.com/mcp";
+    const storePath = getStoreFilePath(xumHome);
+    const write = (updatedAtMs: number) =>
+      fs.writeFile(
+        storePath,
+        JSON.stringify({
+          version: 2,
+          entries: {
+            [urlA]: {
+              serverUrl: urlA,
+              updatedAtMs,
+              clientInformation: { client_id: "c" },
+              tokens: { access_token: "at", token_type: "Bearer" },
+            },
+          },
+        })
+      );
+    await write(1);
+    expect(await service.hasAuthTokens({ serverUrl: urlA })).toBe(true);
+    // Another process rewrites the file, so the next read reloads it. The size differs, so the
+    // file's stamp does too even when both writes land within one mtime tick.
+    await write(1000);
+
+    // The second read's cache check stats the file once the first read has begun its reload,
+    // and that reload's file read ends only after the check.
+    const realStat = fs.stat.bind(fs);
+    const realReadFile = fs.readFile.bind(fs);
+    const reloadStarted = Promise.withResolvers<void>();
+    const checkDone = Promise.withResolvers<void>();
+    let stats = 0;
+    let heldStat = -1;
+    const stat = spyOn(fs, "stat").mockImplementation((async (
+      ...args: Parameters<typeof fs.stat>
+    ) => {
+      if (++stats !== heldStat) return realStat(...args);
+      await reloadStarted.promise;
+      const result = await realStat(...args);
+      checkDone.resolve();
+      return result;
+    }) as typeof fs.stat);
+    const readFile = spyOn(fs, "readFile").mockImplementation((async (
+      ...args: Parameters<typeof fs.readFile>
+    ) => {
+      if (args[0] === storePath) {
+        reloadStarted.resolve();
+        await checkDone.promise;
+      }
+      return realReadFile(...args);
+    }) as typeof fs.readFile);
+    try {
+      const reloading = service.hasAuthTokens({ serverUrl: urlA });
+      heldStat = stats + 1;
+      const checking = service.hasAuthTokens({ serverUrl: urlA });
+      expect(await reloading).toBe(true);
+      expect(await checking).toBe(true);
+    } finally {
+      stat.mockRestore();
+      readFile.mockRestore();
+    }
+  });
+
   test("standalone registrationUrl and authorizationServerBase merge with discovery", async () => {
     const paths: string[] = [];
     const server = createServer((req, res) => {
