@@ -8,6 +8,7 @@ import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import type { HeartbeatToolArgs, HeartbeatToolResult } from "@/common/types/tools";
 import { getErrorMessage } from "@/common/utils/errors";
 import {
+  HEARTBEAT_DELEGATED_WORK_REFUSAL,
   HEARTBEAT_REMOVED_SUMMARY,
   HEARTBEAT_SHORT_INTERVAL_NOTICE,
   HEARTBEAT_SHORT_INTERVAL_NOTICE_BELOW_MS,
@@ -81,6 +82,11 @@ export const createHeartbeatTool: ToolFactory = (config) =>
             return { success: false, error: unsetResult.error };
           }
           return buildSuccessResult(args.action, null);
+        }
+
+        // Every input that creates, enables, re-times or extends a schedule comes through "set".
+        if (config.delegatedWork === true) {
+          return { success: false, error: HEARTBEAT_DELEGATED_WORK_REFUSAL };
         }
 
         const settingsUpdate: WorkspaceHeartbeatSettingsUpdate = {};

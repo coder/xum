@@ -148,10 +148,19 @@ import {
 } from "@/common/utils/machineTurnPrompts";
 import * as turnEndLayoutAudit from "./layoutAudit/turnEndLayoutAudit";
 import { AGENT_INTERFACE_STATUS_ARTIFACT } from "@/common/constants/artifacts";
-import type { WorkspaceHeartbeatToolService } from "@/common/utils/tools/tools";
 import { createDisplayUsage } from "@/common/utils/tokens/displayUsage";
 import * as toolsModule from "@/common/utils/tools/tools";
-import type { ToolConfiguration } from "@/common/utils/tools/tools";
+import type {
+  ToolConfiguration,
+  WorkspaceHeartbeatSettings,
+  WorkspaceHeartbeatToolService,
+} from "@/common/utils/tools/tools";
+import type { HeartbeatToolArgs, HeartbeatToolResult } from "@/common/types/tools";
+import { createHeartbeatTool } from "@/node/services/tools/heartbeat";
+import {
+  HEARTBEAT_DEFAULT_INTERVAL_MS,
+  HEARTBEAT_DELEGATED_WORK_REFUSAL,
+} from "@/constants/heartbeat";
 import { CONTEXT_BOUNDARY_KINDS } from "@/common/constants/contextBoundary";
 import * as systemMessageModule from "./systemMessage";
 import { GOAL_CONTINUATION_KIND } from "@/constants/goals";
@@ -8190,7 +8199,7 @@ describe("AIService.streamMessage rows appended while a request is built", () =>
  * must not get one either, yet task(kind: "workspace") gives it a workspace with no
  * parentWorkspaceId. Each case arms a watcher through the tool configuration its stream builds.
  */
-describe("AIService durable watchers for delegated work", () => {
+describe("AIService durable watchers and heartbeats for delegated work", () => {
   afterEach(() => {
     mock.restore();
   });
@@ -8268,12 +8277,12 @@ describe("AIService durable watchers for delegated work", () => {
       .find((workspace) => workspace.id === workspaceId);
   }
 
-  /** Arms a durable watcher in `workspaceId` through the tool configuration its stream builds. */
-  async function armDurableWatcher(
+  /** The tool configuration a stream in `workspaceId` builds, with this muxMetadata. */
+  async function streamToolConfig(
     root: string,
     workspaceId: string,
     muxMetadata?: MuxMessageMetadata
-  ): Promise<BashToolResult> {
+  ): Promise<ToolConfiguration> {
     const { config, historyService, initStateManager, streamManager, service } =
       createBasicAIService(root);
     const found = config.findWorkspace(workspaceId);
@@ -8310,6 +8319,16 @@ describe("AIService durable watchers for delegated work", () => {
     );
     const toolConfig = getToolsForModelSpy.mock.calls[before]?.[1];
     nodeAssert(toolConfig != null, "the stream built its tools");
+    return toolConfig;
+  }
+
+  /** Arms a durable watcher in `workspaceId` through the tool configuration its stream builds. */
+  async function armDurableWatcher(
+    root: string,
+    workspaceId: string,
+    muxMetadata?: MuxMessageMetadata
+  ): Promise<BashToolResult> {
+    const toolConfig = await streamToolConfig(root, workspaceId, muxMetadata);
 
     // The stream's own configuration; only the process and watcher stores are the test's.
     const manager = new BackgroundProcessManager(path.join(root, "bg"));
@@ -8344,6 +8363,47 @@ describe("AIService durable watchers for delegated work", () => {
       await manager.terminateAll();
     }
   }
+
+  /**
+   * Calls the heartbeat tool in `workspaceId` with the tool configuration its stream builds, over
+   * an in-memory schedule store; returns the result and the schedule the workspace ends with.
+   */
+  async function setHeartbeat(
+    root: string,
+    workspaceId: string,
+    args: HeartbeatToolArgs,
+    muxMetadata?: MuxMessageMetadata
+  ): Promise<{ result: HeartbeatToolResult; scheduled: WorkspaceHeartbeatSettings | null }> {
+    const toolConfig = await streamToolConfig(root, workspaceId, muxMetadata);
+    const schedules = new Map<string, WorkspaceHeartbeatSettings>();
+    const workspaceHeartbeatService: WorkspaceHeartbeatToolService = {
+      getHeartbeatSettings: (id) => schedules.get(id) ?? null,
+      setHeartbeatSettings: (id, update) => {
+        const next = { enabled: true, intervalMs: HEARTBEAT_DEFAULT_INTERVAL_MS, ...update };
+        schedules.set(id, next);
+        return Promise.resolve(Ok(next));
+      },
+      unsetHeartbeatSettings: (id) => {
+        schedules.delete(id);
+        return Promise.resolve(Ok(undefined));
+      },
+    };
+    const result = (await createHeartbeatTool({
+      ...toolConfig,
+      workspaceHeartbeatService,
+    }).execute!(args, mockToolCallOptions)) as HeartbeatToolResult;
+    return { result, scheduled: schedules.get(workspaceId) ?? null };
+  }
+
+  /** Each heartbeat input that creates, enables, re-times or extends a schedule. */
+  const HEARTBEAT_SCHEDULE_CALLS: HeartbeatToolArgs[] = [
+    { action: "set", enabled: true },
+    { action: "set", intervalMs: HEARTBEAT_DEFAULT_INTERVAL_MS },
+    { action: "set", trigger: "interval" },
+    { action: "set", whenBusy: "turn-end" },
+    { action: "set", contextMode: "reset" },
+    { action: "set", message: "Check CI" },
+  ];
 
   /** The refusal text, or "armed" when the watcher was armed. */
   function outcomeOf(result: BashToolResult): string {
@@ -8524,6 +8584,37 @@ describe("AIService durable watchers for delegated work", () => {
       }
     });
   }
+
+  // Heartbeats start turns no one attends. A sub-agent never gets the heartbeat tool; delegated
+  // work sees it, so the prompt's tool block stays the same across turns, and is refused.
+  it("delegated work schedules no heartbeat by any input, as a sub-agent schedules none", async () => {
+    using root = new DisposableTempDir("delegated-heartbeat");
+    const { config } = await ownerWithSubAgent(root.path);
+    const bySubAgent = await delegate(config, SUB_AGENT, "created001");
+    const byOwner = await delegate(config, OWNER, "created002");
+    const streams: Array<[string, string, MuxMessageMetadata | undefined]> = [
+      ["the sub-agent", SUB_AGENT, undefined],
+      ["the sub-agent's delegated turn", bySubAgent.targetId, bySubAgent.muxMetadata],
+      ["a later turn where the sub-agent's work runs", bySubAgent.targetId, undefined],
+      ["the owner's delegated turn", byOwner.targetId, byOwner.muxMetadata],
+    ];
+    for (const [label, workspaceId, muxMetadata] of streams) {
+      for (const args of HEARTBEAT_SCHEDULE_CALLS) {
+        const { result, scheduled } = await setHeartbeat(root.path, workspaceId, args, muxMetadata);
+        expect({ label, args, error: result.success ? null : result.error, scheduled }).toEqual({
+          label,
+          args,
+          error: HEARTBEAT_DELEGATED_WORK_REFUSAL,
+          scheduled: null,
+        });
+      }
+    }
+    // The owner's own turns, and the user's in the workspace it created, still schedule one.
+    for (const workspaceId of [OWNER, byOwner.targetId]) {
+      const { scheduled } = await setHeartbeat(root.path, workspaceId, HEARTBEAT_SCHEDULE_CALLS[0]);
+      expect(scheduled?.enabled).toBe(true);
+    }
+  });
 
   // The stated difference: a workspace a top-level owner created is an ordinary workspace for the
   // user's own turns, as that owner itself is.
