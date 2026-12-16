@@ -5,6 +5,7 @@ import {
   salvageAgentSandbox,
 } from "@/common/config/schemas/agentSandbox";
 import { WorkspaceMCPOverridesSchema } from "@/common/orpc/schemas/mcp";
+import { ToolPolicySchema } from "@/common/orpc/schemas/stream";
 import {
   AGENT_MESSAGE_DISPATCH_MODE_DESCRIPTION,
   AgentMessageDispatchModeSchema,
@@ -272,6 +273,17 @@ export const WorkspaceConfigSchema = z.object({
   reportedAt: z.string().optional().meta({
     description: "ISO 8601 timestamp for when an agent task reported completion (optional).",
   }),
+  launchToolPolicy: z
+    .object({
+      agentId: z.string(),
+      toolPolicy: ToolPolicySchema,
+      turnUserRowId: z.string().optional(),
+    })
+    .optional()
+    .meta({
+      description:
+        "The agent tool policy of this workspace's last launched turn (a user's send, a task's start or a delegated turn's start) and that turn's user row. Every other send of the workspace (goal continuations, completion and finish prompts, retries) runs with at most these tools, so an edit to the agent definition cannot add tools to them.",
+    }),
   taskModelString: z.string().optional().meta({
     description: "Model string used to run this agent task (used for restart-safe resumptions).",
   }),

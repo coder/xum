@@ -400,6 +400,7 @@ function resolvedAgentResultFor(
     success: true,
     data: {
       effectiveAgentId: "exec",
+      agentToolPolicy: [],
       agentDefinition: {
         id: "exec",
         scope: "built-in",

@@ -48,6 +48,43 @@ export function applyToolPolicyToNames(toolNames: string[], policy?: ToolPolicy)
 }
 
 /**
+ * `policy` limited to the tools `bound` enables: a tool stays enabled only where both enable it.
+ * An automatic send applies the tool policy its turn launched with this way, so an edit to the
+ * agent definition can narrow the next send's tools but cannot add any.
+ *
+ * The result is an ordinary policy, so every consumer applies it unchanged: `policy`'s rules come
+ * first, then one `disable` rule for each `disable` rule of `bound`, matching the tools whose last
+ * matching rule in `bound` it is. A `require` rule of `policy` keeps only the tools `bound`
+ * enables: a required tool that `bound` disables is not offered and not required, so the stream
+ * ends as it would without that requirement. `bound`'s own `require` rules count as `enable`.
+ */
+export function boundToolPolicy(policy: ToolPolicy | undefined, bound: ToolPolicy): ToolPolicy {
+  const group = (patterns: readonly string[]): string =>
+    patterns.map((pattern) => `(?:${pattern})`).join("|");
+  const disabledByBound = bound.flatMap((filter, index) => {
+    if (filter.action !== "disable") return [];
+    // A later enable or require rule of `bound` that matches the tool wins over this one.
+    const later = bound.slice(index + 1).filter((rule) => rule.action !== "disable");
+    const laterPatterns = later.map((rule) => rule.regex_match);
+    return [
+      laterPatterns.length === 0
+        ? `(?:${filter.regex_match})`
+        : `(?!(?:${group(laterPatterns)})$)(?:${filter.regex_match})`,
+    ];
+  });
+  if (disabledByBound.length === 0) return policy ?? [];
+  const anyDisabled = group(disabledByBound);
+  return [
+    ...(policy ?? []).map((filter) =>
+      filter.action === "require"
+        ? { ...filter, regex_match: `(?!(?:${anyDisabled})$)(?:${filter.regex_match})` }
+        : filter
+    ),
+    ...disabledByBound.map((regex_match) => ({ regex_match, action: "disable" as const })),
+  ];
+}
+
+/**
  * Build anchored regexes for the policy's `require` rules.
  *
  * Strips existing anchors to avoid double-anchoring recovery policies

@@ -10560,6 +10560,8 @@ export class TaskService implements AgentTaskIntegration {
             acceptanceOrigin: "automatic",
             allowQueuedAgentTask: true,
             agentInitiated: true,
+            // The task's first turn, with the agent its creator chose (launchToolPolicy.ts).
+            launchesTurn: true,
             turnAdmission: admission.token,
             admissionStale: () => admission.token.admissionStale(),
             // The row that accepts the brief carries its id: only that row, never this
@@ -11703,6 +11705,8 @@ export class TaskService implements AgentTaskIntegration {
           {
             acceptanceOrigin: "automatic",
             agentInitiated: true,
+            // The task's first turn, with the agent its creator chose (launchToolPolicy.ts).
+            launchesTurn: true,
             turnAdmission: token,
             admissionStale: () => token.admissionStale(),
           }

@@ -80,6 +80,11 @@ import {
   type ToolConfiguration,
 } from "@/common/utils/tools/tools";
 import type { Config, ProvidersConfigStore, SecretsStore } from "@/node/config";
+import {
+  findTurnUserRow,
+  recordLaunchToolPolicy,
+  sendLaunchesTurn,
+} from "@/node/services/launchToolPolicy";
 import { getRuntimeType, getXumEnv } from "@/node/runtime/initHook";
 import { type WorkspaceRuntimeContext } from "@/node/runtime/runtimeHelpers";
 import { AgentDefinitionRequestCache } from "@/node/services/agentDefinitions/agentDefinitionsService";
@@ -134,7 +139,7 @@ import type { ComputerUseService } from "@/node/services/computerUse/computerUse
 import type { DevToolsService } from "@/node/services/devToolsService";
 import type { ExperimentsService } from "@/node/services/experimentsService";
 import { isDelegatedWorkspace } from "@/node/config/delegatedWork";
-import { resolveWorkspaceModelFallbackChain } from "@/node/services/taskUtils";
+import { findWorkspaceEntry, resolveWorkspaceModelFallbackChain } from "@/node/services/taskUtils";
 import type { TelemetryService } from "@/node/services/telemetryService";
 import {
   effectiveAdditionalSystemContext,
@@ -2659,6 +2664,10 @@ export class TurnRequestBuilder {
     // Bash and the file tools get these too, so the agent definition and instruction reads
     // follow the same sandbox.
     const projectSecretsRecord = await secretsToRecord(projectSecrets);
+    // A send that launches no turn runs with at most its launch's tools (launchToolPolicy.ts).
+    const turnUserRow = findTurnUserRow(messages, turnUserRowId);
+    const storedLaunch = findWorkspaceEntry(cfg, workspaceId)?.workspace.launchToolPolicy;
+    const launchesTurn = sendLaunchesTurn(turnUserRow, storedLaunch);
     const resolveAgentForStreamStartedAt = this.hostClock.nowMs();
     const agentResult = await resolveAgentForStream({
       workspaceId,
@@ -2670,6 +2679,7 @@ export class TurnRequestBuilder {
       strictAgentResolution,
       // Goal kind survives retries, restart resumes and compaction follow-ups (#5402).
       automaticGoalTurn: goalTurnKind != null,
+      launchesTurn,
       disableWorkspaceAgents: disableWorkspaceAgents ?? false,
       callerToolPolicy: toolPolicy,
       cfg,
@@ -2720,6 +2730,20 @@ export class TurnRequestBuilder {
       effectiveAgentId === "compact" ||
       muxMetadata?.type === "compaction-request" ||
       latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request";
+    // Recorded before the turn streams, so its automatic sends find it. A compaction turn records
+    // nothing: its follow-up is the launch's working turn and records its own agent.
+    if (launchesTurn && !isCompactionRequest && !context.admissionOnly) {
+      await recordLaunchToolPolicy(
+        this.dependencies.config,
+        workspaceId,
+        {
+          agentId: effectiveAgentId,
+          toolPolicy: agentResult.data.agentToolPolicy,
+          ...(turnUserRow != null ? { turnUserRowId: turnUserRow.id } : {}),
+        },
+        storedLaunch
+      );
+    }
     const delegatedWork = runsDelegatedWork(metadata, muxMetadata, cfg);
     const turnToolMode = resolveTurnToolMode({
       workspace: bashOnlyWorkspaceInputOf({

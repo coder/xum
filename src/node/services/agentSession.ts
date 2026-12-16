@@ -692,6 +692,24 @@ function compactionFollowUpText(muxMetadata: CompactionRequestMetadata): string 
  * hooks a second time as a system send, and its row gets the admission context. Built here from
  * the hook outcome, never from client input (stripClientPluginSendHookFields drops a client's).
  */
+/** The compaction request with its follow-up's launchesTurn set to `launches`, never inherited. */
+function withCompactionFollowUpLaunch(
+  metadata: Extract<MuxMessageMetadata, { type: "compaction-request" }>,
+  launches: boolean
+): Extract<MuxMessageMetadata, { type: "compaction-request" }> {
+  const followUp = metadata.parsed.followUpContent;
+  if (followUp == null) return metadata;
+  if ((followUp.launchesTurn === true) === launches) return metadata;
+  const { launchesTurn: _dropped, ...rest } = followUp;
+  return {
+    ...metadata,
+    parsed: {
+      ...metadata.parsed,
+      followUpContent: launches ? { ...rest, launchesTurn: true } : rest,
+    },
+  };
+}
+
 function withHookedCompactionFollowUp(
   muxMetadata: Extract<MuxMessageMetadata, { type: "compaction-request" }>,
   context: PluginHookContextEntry[] | undefined
@@ -1254,6 +1272,12 @@ interface SendMessageInternalOptions {
   goalId?: string;
   /** Automatic sub-agent turn provenance persisted on the user row (see TaskTurnKind). */
   taskTurnKind?: TaskTurnKind;
+  /**
+   * This send launches its turn (a user's send, a task's start or a delegated turn's start): its
+   * user row carries `launchesTurn`, so its agent's tools become the workspace's launch tool
+   * policy (launchToolPolicy.ts). Unset on every other send, which runs within that policy.
+   */
+  launchesTurn?: boolean;
   startStreamInBackground?: boolean;
   onAccepted?: () => Promise<void> | void;
   onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;
@@ -5871,10 +5895,16 @@ export class AgentSession {
     // A manual /compact whose follow-up the hooks checked: that run's context belongs to the
     // follow-up (the message the model acts on), so it travels there instead of onto this
     // summarization request. Context from texts batched behind the request stays on this row.
-    const persistedMuxMetadata =
+    const hookedMuxMetadata =
       pluginSend.followUpHook != null && routedMuxMetadata?.type === "compaction-request"
         ? withHookedCompactionFollowUp(routedMuxMetadata, pluginSend.followUpHook.context)
         : routedMuxMetadata;
+    // A /compact follow-up launches its turn exactly when this send does; a flag that arrived in
+    // the metadata is dropped.
+    const persistedMuxMetadata =
+      hookedMuxMetadata?.type === "compaction-request"
+        ? withCompactionFollowUpLaunch(hookedMuxMetadata, internal?.launchesTurn === true)
+        : hookedMuxMetadata;
 
     const userMessage = createMuxMessage(
       messageId,
@@ -5903,6 +5933,7 @@ export class AgentSession {
         // cannot reactivate its successor during chat-tail reconciliation.
         ...(goalKind != null && internal?.goalId != null ? { goalId: internal.goalId } : {}),
         ...(taskTurnKind != null ? { taskTurnKind } : {}),
+        ...(internal?.launchesTurn === true ? { launchesTurn: true } : {}),
         // Persist the queue-entry authoring time so goal-safety reconciliation
         // can re-derive the pre-goal/post-goal distinction after a restart.
         ...(internal?.enqueuedAtMs != null ? { enqueuedAtMs: internal.enqueuedAtMs } : {}),
@@ -6030,6 +6061,7 @@ export class AgentSession {
         goalKind,
         goalId: internal?.goalId,
         taskTurnKind,
+        launchesTurn: internal?.launchesTurn === true,
         muxMetadata: typedMuxMetadata,
         // Pre-gate decision: the follow-up re-gates against the post-compaction context.
         autoModelRouting: routedOptions.autoModelRoutingRecord,
@@ -11714,6 +11746,8 @@ export class AgentSession {
       workspaceTurnContinuation?: boolean;
       /** Automatic sub-agent turn provenance carried to the dispatched send. */
       taskTurnKind?: TaskTurnKind;
+      /** The send launches its turn (SendMessageInternalOptions.launchesTurn). */
+      launchesTurn?: boolean;
       /** Goal-loop provenance carried to the dispatched send (seals the entry). */
       goalKind?: GoalSyntheticMessageKind;
       goalId?: string;
@@ -13470,6 +13504,8 @@ export class AgentSession {
       // reconciliation (Codex P2 PRRT_kwDOPxxmWM6cIv2E).
       goalId: persistedGoalId,
       taskTurnKind: persistedTaskTurnKind,
+      // The follow-up of a send that launched its turn is the rest of that launch.
+      ...(followUp.launchesTurn === true ? { launchesTurn: true } : {}),
       goalContinuation: persistedGoalKind === GOAL_CONTINUATION_KIND,
       // Codex P1 (PRRT_kwDOPxxmWM6cPuMw): re-derived admission guard for the
       // redispatched goal turn (see buildGoalRedispatchAdmission above).

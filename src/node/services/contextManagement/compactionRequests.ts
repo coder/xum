@@ -20,6 +20,8 @@ export function buildAutoCompactionFollowUp(params: {
   goalKind?: GoalSyntheticMessageKind;
   goalId?: string;
   taskTurnKind?: TaskTurnKind;
+  /** The diverted send launches its turn; its follow-up then does too. */
+  launchesTurn?: boolean;
   muxMetadata?: MuxMessageMetadata;
   workspaceTurnMetadata?: Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
   autoModelRouting?: AutoModelRoutingRecord;
@@ -51,6 +53,10 @@ export function buildAutoCompactionFollowUp(params: {
 
   if (params.taskTurnKind != null) {
     followUp.taskTurnKind = params.taskTurnKind;
+  }
+
+  if (params.launchesTurn === true) {
+    followUp.launchesTurn = true;
   }
 
   if (params.fileParts && params.fileParts.length > 0) {

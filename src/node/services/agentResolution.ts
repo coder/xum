@@ -26,6 +26,7 @@ import { resolvePersistedAgentIdCandidates } from "@/common/utils/agentIds";
 import { getErrorMessage } from "@/common/utils/errors";
 import {
   applyToolPolicyToNames,
+  boundToolPolicy,
   buildRequiredToolPatterns,
   type ToolPolicy,
 } from "@/common/utils/tools/toolPolicy";
@@ -44,7 +45,7 @@ import { resolveAgentInheritanceChain } from "@/node/services/agentDefinitions/r
 import { resolveAgentAiSettingsChain } from "@/node/services/agentDefinitions/resolveNodeAgentAiSettings";
 import { resolveToolPolicyForAgent } from "@/node/services/agentDefinitions/resolveToolPolicy";
 import { log } from "./log";
-import { getTaskDepthFromConfig } from "./taskUtils";
+import { findWorkspaceEntry, getTaskDepthFromConfig } from "./taskUtils";
 import { createAssistantMessageId } from "./utils/messageIds";
 import { isCompactionRequestMetadata } from "./contextManagement/compactionRequests";
 import type { MuxMessage } from "@/common/types/message";
@@ -80,6 +81,14 @@ export interface ResolveAgentOptions {
    * their pinned (first) candidate.
    */
   automaticGoalTurn?: boolean;
+  /**
+   * The send launches a turn: a user's send, a task's start or a delegated turn's start, where a
+   * principal chose the agent. Its tools come from the definition as read now. Every other send
+   * (goal continuations, completion and finish prompts, retries) runs with at most the tools of
+   * the workspace's last launch (WorkspaceConfigSchema.launchToolPolicy), whatever agent it
+   * resolves, so an edit to a definition between them cannot add tools.
+   */
+  launchesTurn?: boolean;
   /** Caller-supplied tool policy (applied AFTER agent policy for further restriction). */
   callerToolPolicy: ToolPolicy | undefined;
   /** Loaded config from Config.loadConfigOrDefault(). */
@@ -114,6 +123,8 @@ export interface AgentResolutionResult {
   taskSettings: ProjectsConfig["taskSettings"] & {};
   taskDepth: number;
   shouldDisableTaskToolsForDepth: boolean;
+  /** The agent's own tool policy, before the caller's: what a launch records (launchesTurn). */
+  agentToolPolicy: ToolPolicy;
   /** Composed tool policy: agent → caller (in application order). */
   effectiveToolPolicy: ToolPolicy | undefined;
   /**
@@ -283,6 +294,7 @@ export async function resolveAgentForStream(
     disableWorkspaceAgents,
     strictAgentResolution,
     automaticGoalTurn = false,
+    launchesTurn = false,
     callerToolPolicy,
     cfg,
     emitError,
@@ -612,11 +624,19 @@ export async function resolveAgentForStream(
   // --- Tool policy composition ---
   // Agent policy establishes baseline (deny-all + enable whitelist + runtime restrictions).
   // Caller policy then narrows further if needed.
-  const agentToolPolicy = resolveToolPolicyForAgent({
+  const definitionToolPolicy = resolveToolPolicyForAgent({
     agents: agentsForInheritance,
     isSubagent: isSubagentWorkspace,
     disableTaskToolsForDepth: shouldDisableTaskToolsForDepth,
   });
+  // A send that launches no turn runs with at most its launch's tools (see launchesTurn).
+  const launchBound = launchesTurn
+    ? undefined
+    : findWorkspaceEntry(cfg, workspaceId)?.workspace.launchToolPolicy;
+  const agentToolPolicy =
+    launchBound == null
+      ? definitionToolPolicy
+      : boundToolPolicy(definitionToolPolicy, launchBound.toolPolicy);
 
   const { composeWithCallerPolicy, composeForUnion } =
     createCallerPolicyComposers(callerToolPolicy);
@@ -732,6 +752,7 @@ export async function resolveAgentForStream(
 
   return Ok({
     effectiveAgentId,
+    agentToolPolicy,
     agentDefinition,
     agentDiscoveryRuntime,
     agentDiscoveryPath,
