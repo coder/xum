@@ -3858,7 +3858,6 @@ interface TerminalDrainSnapshot {
   readonly queuedWorkflowRunIds: readonly string[];
 }
 
-/** terminateAllDescendantAgentTasks's options. */
 /**
  * Every workspace a Stop of `roots` reaches: the roots and their creator trees, that is the
  * sub-agents below them, the workspaces their task(kind: "workspace") turns created, and so on
@@ -3893,6 +3892,17 @@ function listTurnsDelegatedBeyond(
   );
 }
 
+/** What task_stop of a sub-agent stopped, and what its reach holds for the turns it delegated. */
+interface SubAgentStopOutcome {
+  stoppedTaskIds: string[];
+  latchedTaskIds: readonly string[];
+  /** listStopReach of the stopped sub-agent. */
+  reach: readonly string[];
+  /** The agent tasks the Stop ended, a turn on which ends with that task's stop. */
+  reachedTaskIds: readonly string[];
+}
+
+/** terminateAllDescendantAgentTasks's options. */
 interface TreeStopOptions {
   /** Keeps the Stop to this workflow run's own tasks. */
   workflowRunId?: string;
@@ -14752,9 +14762,31 @@ export class TaskService implements AgentTaskIntegration {
       )
     );
     if (!stopped.success) return stopped;
+    // Outside the lifecycle lock: a delegated turn on a disposable workspace ends with that
+    // workspace's removal, which takes the lock itself (WorkspaceService.remove).
+    await this.interruptTurnsDelegatedBeyond(stopped.data.reach, stopped.data.reachedTaskIds);
     // Outside the lifecycle lock: nothing that drops a latch can wait behind this Stop.
     await this.waitForWorkspaceStopsToRelease(stopped.data.latchedTaskIds, releaseDeadlineMs);
     return Ok({ stoppedTaskIds: stopped.data.stoppedTaskIds });
+  }
+
+  /**
+   * The turns task_stop's reach delegated beyond the sub-agents it stopped, ended after those
+   * sub-agents' stops (Phase B), as a hard Stop ends its delegated turns: at once, each within
+   * the stop bound. Never throws: the Stop already ended its sub-agents.
+   */
+  private async interruptTurnsDelegatedBeyond(
+    reach: readonly string[],
+    stoppedTaskIds: readonly string[]
+  ): Promise<void> {
+    try {
+      const owned = await this.listActiveTurnsOwnedBy(reach);
+      const turns = listTurnsDelegatedBeyond(owned, reach, stoppedTaskIds);
+      await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
+      if (turns.length > 0) this.scheduleMaybeStartQueuedTasks();
+    } catch (error: unknown) {
+      log.error("Failed to interrupt the turns a stopped sub-agent delegated", { error });
+    }
   }
 
   /**
@@ -14796,11 +14828,12 @@ export class TaskService implements AgentTaskIntegration {
     drainQueue = true,
     /** What the stopped tasks' report waiters reject with. */
     waiterRejection = "Task stopped"
-  ): Promise<Result<{ stoppedTaskIds: string[]; latchedTaskIds: readonly string[] }, string>> {
+  ): Promise<Result<SubAgentStopOutcome, string>> {
     const stoppedTaskIds: string[] = [];
     const metadataToEmit = new Set<string>();
     const activeHandles: WorkspaceTurnTaskHandleRecord[] = [];
-    const delegatedTurns: WorkspaceTurnTaskHandleRecord[] = [];
+    let reach: readonly string[] = [];
+    let reachedTaskIds: readonly string[] = [];
     const latched: string[] = [];
     const goalPausesOwed: string[] = [];
 
@@ -14819,8 +14852,9 @@ export class TaskService implements AgentTaskIntegration {
         return Err("Task is not a descendant of this workspace");
       }
 
-      const reach = listStopReach(cfg, [taskId]);
+      reach = listStopReach(cfg, [taskId]);
       const taskIds = this.listSubAgentStopTaskIds(index, taskId, reach);
+      reachedTaskIds = taskIds;
       taskIds.sort(
         (left, right) =>
           this.getTaskDepthFromParentById(index.parentById, right) -
@@ -14840,9 +14874,6 @@ export class TaskService implements AgentTaskIntegration {
       const activeWorkspaceTurns = await this.getWorkspaceTurnManager().listAllWorkspaceTurns({
         statuses: ["queued", "starting", "running"],
       });
-      // They end after the sub-agents (Phase B), as a hard Stop's do: a disposable target goes
-      // once its turn ends.
-      delegatedTurns.push(...listTurnsDelegatedBeyond(activeWorkspaceTurns, reach, taskIds));
 
       for (const id of taskIds) {
         const current = findWorkspaceEntry(this.config.loadConfigOrDefault(), id);
@@ -14903,7 +14934,7 @@ export class TaskService implements AgentTaskIntegration {
       }
     } finally {
       if (latched.length > 0) {
-        await this.finishSubtreeStopCleanup(latched, activeHandles, delegatedTurns);
+        await this.finishSubtreeStopCleanup(latched, activeHandles);
       }
     }
     // Unlocked: the explicit pause appends the child's goal-pause boundary row.
@@ -14913,7 +14944,7 @@ export class TaskService implements AgentTaskIntegration {
       await this.emitWorkspaceMetadata(id);
     }
     if (drainQueue) await this.maybeStartQueuedTasks();
-    return Ok({ stoppedTaskIds, latchedTaskIds: latched });
+    return Ok({ stoppedTaskIds, latchedTaskIds: latched, reach, reachedTaskIds });
   }
 
   /**
@@ -14945,8 +14976,7 @@ export class TaskService implements AgentTaskIntegration {
    */
   private async finishSubtreeStopCleanup(
     latched: readonly string[],
-    activeHandles: readonly WorkspaceTurnTaskHandleRecord[],
-    delegatedTurns: readonly WorkspaceTurnTaskHandleRecord[]
+    activeHandles: readonly WorkspaceTurnTaskHandleRecord[]
   ): Promise<void> {
     await Promise.all(activeHandles.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
     await this.runWorkspaceStopCleanup(latched, {
@@ -14954,8 +14984,6 @@ export class TaskService implements AgentTaskIntegration {
       abandonPartial: false,
       clearQueue: true,
     });
-    await Promise.all(delegatedTurns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
-    if (delegatedTurns.length > 0) this.scheduleMaybeStartQueuedTasks();
   }
 
   async terminateDescendantAgentTask(

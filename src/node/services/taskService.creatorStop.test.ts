@@ -1003,6 +1003,34 @@ describe("a creator's Stop and the work it delegated", () => {
     ROW_TIMEOUT_MS
   );
 
+  // A delegated turn on a disposable workspace ends with that workspace's removal, which takes
+  // the task tree's lifecycle lock (WorkspaceService.remove; the fake host's remove refuses a
+  // caller that holds it). task_stop ends such turns once it released that lock, so the
+  // workspace goes, and a turn whose stream stops at once costs it no stop bound.
+  test(
+    "task_stop of a sub-agent ends its delegated turn on a disposable workspace without waiting for the stop bound",
+    async () => {
+      const fx = await fixture("task-stop-disposable");
+      await startSubAgent(fx, CREATOR, "sub");
+      const turn = await startTurn(fx, { mode: "new", disposable: true }, false, "sub");
+      let boundsPassed = 0;
+      const stop = await withStopBoundsPassed(
+        () => guarded(fx.taskService.stopDescendantAgentTask(CREATOR, "sub")),
+        () => boundsPassed++
+      );
+      const lockFree = await guarded(
+        fx.taskService.withTaskTreeLifecycleLock("sub", () => Promise.resolve(true))
+      );
+      expect({
+        ended: stop.settled,
+        boundsPassed,
+        targetRemoved: findWorkspaceInConfig(fx.config, turn.workspaceId) == null,
+        lockFree: lockFree.settled,
+      }).toEqual({ ended: true, boundsPassed: 0, targetRemoved: true, lockFree: true });
+    },
+    ROW_TIMEOUT_MS
+  );
+
   // The turns of one Stop end together: two turns whose streams never stop cost it one bound, not
   // one each. Calibration: interrupting them one by one requests the second stream stop only after
   // the first bound passed.
