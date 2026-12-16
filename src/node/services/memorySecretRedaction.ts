@@ -285,8 +285,11 @@ const UNQUOTED_VALUE_END = String.raw`\s"'\\,;&}\])`;
 // `'token:'`) leaves the value out. Read as a value's opening quote, it would pair with the next
 // quote of its kind in the text: the value would take the text up to it, and a quoted value that
 // the next quote opens (`credential: "<value>"` on a later line) would stay readable. A quote that
-// a value character follows opens a value even there (`"password: "<value>"`).
-const NOT_THE_KEYS_CLOSING_QUOTE = String.raw`(?!(?<=(?<keyQuote>\\{0,${ESCAPE_RUN_MAX}}["'])[\w-]{1,${NAME_RUN_MAX}}${BLANK_CHAR}{0,${GAP_MAX}}[:=]${BLANK_CHAR}{0,${GAP_MAX}})\k<keyQuote>(?=[\s.,;:!?)\]}>\x60]|$))`;
+// a value character follows opens a value even there (`"password: "<value>"`). So does one behind
+// a key whose own quote cannot open a string, after a word, a marker or a closing quote
+// (`"Cookie: a"password="<LF>bar"'<value>'`, #8741): as the reader pairs quotes
+// (QUOTE_OPENS_AFTER), that quote closes a string, and none holds the key.
+const NOT_THE_KEYS_CLOSING_QUOTE = String.raw`(?!(?<=(?<![^\s=([{,:])(?<keyQuote>\\{0,${ESCAPE_RUN_MAX}}["'])[\w-]{1,${NAME_RUN_MAX}}${BLANK_CHAR}{0,${GAP_MAX}}[:=]${BLANK_CHAR}{0,${GAP_MAX}})\k<keyQuote>(?=[\s.,;:!?)\]}>\x60]|$))`;
 // A quote that closes the JSON string the key's line sits in (`{"title": "## Deploy token:"}`) still
 // opens a value, which takes the rest of the text, as on main: a quoted value may start with `,`,
 // `}` or `]` (`{"password": ", <value>"}`), so no rule here can tell that close from a value's
@@ -305,7 +308,8 @@ const AFTER_QUOTED_MARKER_END = String.raw`\s"'\\,;&}`;
 const MARKER_FOLLOW = String.raw`[\])]*[.\u3002]?(?:[${AFTER_QUOTED_MARKER_END}]|$)`;
 const NOT_A_MARKER = String.raw`(?!(?:${AUTH_SCHEME})?\[redacted\]|\\{0,${ESCAPE_RUN_MAX}}["']\[redacted\]\\{0,${ESCAPE_RUN_MAX}}["'](?=${MARKER_FOLLOW}))`;
 // Text glued to a quoted value's closing quote goes on the value, as a shell word does, except
-// punctuation that ends a sentence (`"<value>".`).
+// punctuation that ends a sentence (`"<value>".`). Quoted segments glued behind it go on too (see
+// `keyValueEnd`).
 const QUOTE_GLUE = String.raw`(?:[^${UNQUOTED_VALUE_END}]*[^${UNQUOTED_VALUE_END}.\u3002])?`;
 // An unquoted value of Markdown's structure alone (`*`, `_`, `~`, `` ` ``, `>`, `|`) or of a
 // placeholder's dots and dashes is the rest of a note that left the value out (`` `DB_PASSWORD=` ``,
@@ -375,10 +379,37 @@ const ANY_LINE_BREAK = new RegExp(String.raw`[${LINE_BREAK_CHARS}]|\\[nr]`);
 
 /** Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. */
 function keyValueSpans(text: string, pattern: RegExp): Span[] {
-  return Array.from(text.matchAll(pattern), (match) => ({
-    at: match.index + match[1].length,
-    removed: match[0].length - match[1].length,
-  }));
+  const spans: Span[] = [];
+  pattern.lastIndex = 0;
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    const at = match.index + match[1].length;
+    pattern.lastIndex = keyValueEnd(text, match);
+    spans.push({ at, removed: pattern.lastIndex - at });
+  }
+  return spans;
+}
+
+// A quoted segment glued behind a quoted value's glue is part of the word too (`"bar"'<value>'`,
+// #8741), where it holds no blank: one that does reads as text around the value (`"a" + "b"` in
+// code). The last segment's closing quote stays, as a shell argument's does around a value that it
+// closes (`"Cookie: a"password="\nbar""<value>" -o out.txt`). Each segment starts with a quote, so
+// the scan stays linear. It reads on where QUOTE_GLUE stops rather than inside the key patterns: in
+// a pattern of their size, each round of a loop costs several times as much.
+const GLUED_SEGMENT = String.raw`(?:"[^"\s]*"|'[^'\s]*')`;
+const LAST_GLUED_SEGMENT = String.raw`(?:"[^"\s]*(?=")|'[^'\s]*(?='))`;
+const GLUED_SEGMENTS = new RegExp(
+  String.raw`(?:[^${UNQUOTED_VALUE_END}]*(?:${GLUED_SEGMENT}[^${UNQUOTED_VALUE_END}]*)*(?:[^${UNQUOTED_VALUE_END}.\u3002]|${LAST_GLUED_SEGMENT}))?`,
+  "y"
+);
+// Only a quoted value starts with a quote, or with the backslash of an escaped one.
+const QUOTED_VALUE_START = /["'\\]/;
+
+/** Where the value of a key pattern's `match` in `text` ends, with the segments glued to it. */
+function keyValueEnd(text: string, match: RegExpExecArray): number {
+  const end = match.index + match[0].length;
+  if (!QUOTED_VALUE_START.test(text.charAt(match.index + match[1].length))) return end;
+  GLUED_SEGMENTS.lastIndex = end;
+  return end + (GLUED_SEGMENTS.exec(text)?.[0].length ?? 0);
 }
 
 /**
@@ -1134,8 +1165,9 @@ function keysFrom(text: string, from: number): KeyAt {
         pos += name.index + 1;
         continue;
       }
-      last = { at: match.index + match[1].length, removed: match[0].length - match[1].length };
-      pos = match.index + match[0].length;
+      const valueAt = match.index + match[1].length;
+      pos = keyValueEnd(text, match);
+      last = { at: valueAt, removed: pos - valueAt };
     }
     // A key read before the last ends before the last one's name, so before `at`.
     return last !== undefined && last.at <= at ? last : undefined;
