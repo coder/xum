@@ -1078,6 +1078,28 @@ function restartLaunchOf(
   };
 }
 
+/** How many creators restartStopScope walks above a turn's owner; a deeper chain stops there. */
+const RESTART_STOP_SCOPE_MAX_CREATORS = 64;
+
+/**
+ * The workspaces whose hard Stop holds a restarted turn: its target, its owner, and the owner's
+ * creators up to a root (creatorWorkspaceId), ending at a cycle or past
+ * RESTART_STOP_SCOPE_MAX_CREATORS.
+ */
+function restartStopScope(cfg: ProjectsConfig, record: WorkspaceTurnTaskHandleRecord): string[] {
+  const scope = [record.workspaceId];
+  let workspaceId: string | undefined = record.ownerWorkspaceId;
+  while (
+    workspaceId != null &&
+    !scope.includes(workspaceId) &&
+    scope.length <= RESTART_STOP_SCOPE_MAX_CREATORS + 1
+  ) {
+    scope.push(workspaceId);
+    workspaceId = findWorkspaceEntry(cfg, workspaceId)?.workspace.creatorWorkspaceId ?? undefined;
+  }
+  return scope;
+}
+
 /** Marker persisted by settleStaleWorkspaceTurn when restart recovery interrupts a handle. */
 const WORKSPACE_TURN_STALE_RESTART_ERROR = "Workspace turn interrupted after restart";
 /** Statuses that occupy a task slot; the global turn counts read only these. */
@@ -1767,6 +1789,10 @@ export class WorkspaceTurnManager {
   private readonly restartRedrivesDecided = new Set<string>();
   /** The pass has ended: it decided every candidate it listed. */
   private restartRedrivesDone = false;
+  /** Handles of the candidates the pass listed; a charge rewrites a record's updatedAt. */
+  private readonly restartRedriveCandidates = new Set<string>();
+  /** Task recovery's signal, aborted once shutdown begins. */
+  private restartRedriveSignal: AbortSignal | undefined;
   private readonly activeWorkspaceTurnHandleByWorkspaceId = new LiveWorkspaceTurnRegistrations(
     (workspaceId, replacedHandleId) =>
       this.taskHost.onWorkspaceTurnRegistered(workspaceId, replacedHandleId),
@@ -6829,8 +6855,9 @@ export class WorkspaceTurnManager {
    * it interrupted, and the target's own startup auto-retry continues it.
    */
   private restartRedrivePending(record: WorkspaceTurnTaskHandleRecord): boolean {
-    if (this.restartRedrivesDone || !this.isRestartedDisposableTurn(record)) return false;
-    if (this.restartRedrivesDecided.has(record.handleId)) return false;
+    if (this.restartRedrivesDone || this.restartRedrivesDecided.has(record.handleId)) return false;
+    const listed = this.restartRedriveCandidates.has(record.handleId);
+    if (!listed && !this.isRestartedDisposableTurn(record)) return false;
     // Not awaited (see above). Task recovery awaits the same pass, bounded.
     void this.redriveRestartedDisposableTurns();
     return true;
@@ -6856,7 +6883,9 @@ export class WorkspaceTurnManager {
    * sub-agent does, or the pass settles it through the stale settlement (interrupted) when
    * nothing can continue it. Never rejects; only task recovery awaits it.
    */
-  redriveRestartedDisposableTurns(): Promise<void> {
+  redriveRestartedDisposableTurns(signal?: AbortSignal): Promise<void> {
+    // Read at each candidate, so it applies when a reader started the pass before recovery.
+    this.restartRedriveSignal ??= signal;
     this.restartRedrives ??= this.redriveRestartedTurns().catch((error: unknown) => {
       log.warn("Workspace turn restart re-drive failed", { error: getErrorMessage(error) });
     });
@@ -6864,13 +6893,20 @@ export class WorkspaceTurnManager {
   }
 
   private async redriveRestartedTurns(): Promise<void> {
+    let shutDown = false;
     try {
-      const records = await this.taskHandleStore.listAllWorkspaceTurns({ statuses: ["running"] });
+      const listed = await this.taskHandleStore.listAllWorkspaceTurns({ statuses: ["running"] });
+      const records = listed.filter((record) => this.isRestartedDisposableTurn(record));
+      for (const record of records) this.restartRedriveCandidates.add(record.handleId);
       for (const record of records) {
-        if (this.isRestartedDisposableTurn(record)) await this.decideRestartedTurn(record);
+        // Shutdown began: the turns not decided yet stay running, and readers keep counting
+        // them live, for the next startup's pass.
+        shutDown = this.restartRedriveSignal?.aborted === true;
+        if (shutDown) return;
+        await this.decideRestartedTurn(record);
       }
     } finally {
-      this.restartRedrivesDone = true;
+      this.restartRedrivesDone = !shutDown;
     }
   }
 
@@ -6880,6 +6916,9 @@ export class WorkspaceTurnManager {
    */
   private async decideRestartedTurn(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
     const outcome = await this.boundedRestartRedrive(record);
+    // A turn left once shutdown began (its send failed for the shutdown) stays running and
+    // undecided, so the next startup's pass re-drives it.
+    if (outcome === "left" && this.restartRedriveSignal?.aborted === true) return;
     this.restartRedrivesDecided.add(record.handleId);
     if (outcome === "decided") return;
     if (outcome === "timeout") return await this.settleStalledRestartRedrive(record);
@@ -6951,6 +6990,8 @@ export class WorkspaceTurnManager {
   private async redriveRestartedTurn(
     record: WorkspaceTurnTaskHandleRecord
   ): Promise<"decided" | "left"> {
+    // Before any registration: a turn under a stopped workspace is left to the stale settlement.
+    if (!(await this.restartRedriveAllowed(record))) return "left";
     if (await this.restartedTurnGoesOn(record)) {
       this.registerRestartedTurn(record);
       return "decided";
@@ -6982,13 +7023,12 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * The turn's anchor rows, when its target, owner and the owner's stop allow a re-drive, history
-   * holds no ending of it yet, and this backend owns it; else null.
+   * The turn's anchor rows, when history holds no ending of it yet and this backend owns it;
+   * else null.
    */
   private async restartRedriveAnchors(
     record: WorkspaceTurnTaskHandleRecord
   ): Promise<MuxMessage[] | null> {
-    if (!(await this.restartRedriveAllowed(record))) return null;
     const anchors = await this.readTurnAnchors(record);
     if (anchors.length === 0) return null;
     if ((await this.recoverTerminalWorkspaceTurnFromHistory(record)) != null) return null;
@@ -6998,16 +7038,20 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * The target is there and not archived, the owner is there, and no hard Stop holds either: a
-   * target stopped before a restart stays stopped, as its owner does.
+   * The target is there and not archived, the owner is there, and no hard Stop holds the target,
+   * the owner or any of the owner's creators: a workspace stopped before a restart stays
+   * stopped, with every turn under it. The Stop of a creator may not have reached the turns
+   * under it when the previous run ended.
    */
   private async restartRedriveAllowed(record: WorkspaceTurnTaskHandleRecord): Promise<boolean> {
     const cfg = this.config.loadConfigOrDefault();
     const target = findWorkspaceEntry(cfg, record.workspaceId)?.workspace;
     if (target == null || isWorkspaceArchived(target.archivedAt, target.unarchivedAt)) return false;
     if (findWorkspaceEntry(cfg, record.ownerWorkspaceId) == null) return false;
-    if (await this.taskHost.isWorkspaceHardStopped(record.workspaceId)) return false;
-    return !(await this.taskHost.isWorkspaceHardStopped(record.ownerWorkspaceId));
+    for (const workspaceId of restartStopScope(cfg, record)) {
+      if (await this.taskHost.isWorkspaceHardStopped(workspaceId)) return false;
+    }
+    return true;
   }
 
   /** The turn's anchor rows in its target's history (isWorkspaceTurnAnchorForRecord). */
@@ -7042,21 +7086,30 @@ export class WorkspaceTurnManager {
     return await this.workspaceTurnSettlementLocks.withLock(record.handleId, async () => {
       // A decision that timed out never charges: the pass has settled the turn or will.
       if (this.restartRedrivesDecided.has(record.handleId)) return "stale";
-      const current = await this.taskHandleStore.getWorkspaceTurn(
-        record.ownerWorkspaceId,
-        record.handleId
+      // #5362: read, check and write under the handle's publication lock, which another
+      // backend's Stop (interruptWorkspaceTurn) also takes, so the charge never writes `running`
+      // over a Stop persisted after its read.
+      return await this.taskHandleStore.withWorkspaceTurnPublicationLock(
+        record.handleId,
+        async (lock) => {
+          const current = await this.taskHandleStore.getWorkspaceTurn(
+            record.ownerWorkspaceId,
+            record.handleId
+          );
+          if (current?.turnId !== record.turnId || current.updatedAt !== record.updatedAt) {
+            return "stale";
+          }
+          const attempts = current.recoveryAttempts ?? 0;
+          if (attempts >= MAX_TASK_RECOVERY_ATTEMPTS) return "exhausted";
+          await lock.assertStillOwned();
+          await this.taskHandleStore.upsertWorkspaceTurn({
+            ...current,
+            updatedAt: getIsoNow(),
+            recoveryAttempts: attempts + 1,
+          });
+          return { stopEpoch: this.taskHost.getWorkspaceStopEpoch(record.workspaceId) };
+        }
       );
-      if (current?.turnId !== record.turnId || current.updatedAt !== record.updatedAt) {
-        return "stale";
-      }
-      const attempts = current.recoveryAttempts ?? 0;
-      if (attempts >= MAX_TASK_RECOVERY_ATTEMPTS) return "exhausted";
-      await this.taskHandleStore.upsertWorkspaceTurn({
-        ...current,
-        updatedAt: getIsoNow(),
-        recoveryAttempts: attempts + 1,
-      });
-      return { stopEpoch: this.taskHost.getWorkspaceStopEpoch(record.workspaceId) };
     });
   }
 
@@ -7114,6 +7167,8 @@ export class WorkspaceTurnManager {
         // target's auto-resume budget and its Stop latch, which a hard Stop restored at startup
         // refills. Only the user or the owner may lift a Stop.
         skipAutoResumeReset: true,
+        onAcceptedPreStreamFailure: (sendError) =>
+          this.settleRestartStreamStartFailure(record, sendError),
       }
     );
     if (!result.success) {
@@ -7124,6 +7179,31 @@ export class WorkspaceTurnManager {
       });
     }
     return result;
+  }
+
+  /**
+   * The restart prompt was accepted, then its stream could not start: the turn ends as a launch
+   * that fails there does (createWorkspaceTurn's onAcceptedPreStreamFailure), which also drops
+   * its registration and tells its owner.
+   */
+  private async settleRestartStreamStartFailure(
+    record: WorkspaceTurnTaskHandleRecord,
+    sendError: SendMessageError
+  ): Promise<void> {
+    const current = await this.taskHandleStore.getWorkspaceTurn(
+      record.ownerWorkspaceId,
+      record.handleId
+    );
+    if (current?.turnId !== record.turnId || !isActiveWorkspaceTurnTaskStatus(current.status)) {
+      return;
+    }
+    const error = formatSendMessageError(sendError).message;
+    await this.settleWorkspaceTurn({
+      cause: { kind: "pre-stream-failure" },
+      record: current,
+      next: { ...current, status: "error", updatedAt: getIsoNow(), error },
+      waiterSettlement: { status: "error", error: new Error(error) },
+    });
   }
 
   /**

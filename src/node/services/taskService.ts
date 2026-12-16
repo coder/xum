@@ -6843,7 +6843,7 @@ export class TaskService implements AgentTaskIntegration {
    */
   private async awaitRestartRedrives(signal: AbortSignal | undefined): Promise<void> {
     const outcome = await raceWithAbortAndTimeout(
-      this.getWorkspaceTurnManager().redriveRestartedDisposableTurns(),
+      this.getWorkspaceTurnManager().redriveRestartedDisposableTurns(signal),
       { signal, timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS }
     );
     if (outcome.kind !== "timeout") return;
