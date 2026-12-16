@@ -15590,7 +15590,7 @@ export class TaskService implements AgentTaskIntegration {
       }
     } finally {
       // Unlocked, as the root's own stamp (markHardStop): the marks above already hold in memory.
-      quietOwners.push(...(await this.quietTurnOwnersOf(workspaceId, options)));
+      // The owners of the turns the Stop ends are marked by interruptDelegatedTurnsOfTree.
       const stamped = this.persistHardStops(quietOwners);
       // Phase B (unlocked, bounded, concurrent) then Phase C via recheckWorkspaceStopRelease.
       if (latched.length > 0) {
@@ -15648,38 +15648,6 @@ export class TaskService implements AgentTaskIntegration {
     if (options?.quietStoppedOwners !== true) return [];
     for (const id of stoppedTaskIds) this.markStoppedOwnerQuiet(id);
     return stoppedTaskIds;
-  }
-
-  /**
-   * The other owners a hard Stop of `rootId` stops: each workspace of its reach (listStopReach,
-   * the root aside) that owns an active turn the Stop ends, marked quiet. Unlocked, after Phase A:
-   * those turns end only after Phase B (interruptDelegatedTurnsOfTree), and a read of their owners'
-   * handles under the global mutex would hold task creation behind it. A failed read loses only
-   * these marks; the Stop goes on.
-   */
-  private async quietTurnOwnersOf(
-    rootId: string,
-    options: TreeStopOptions | undefined
-  ): Promise<string[]> {
-    if (options?.quietStoppedOwners !== true) return [];
-    try {
-      const owners = listStopReach(this.config.loadConfigOrDefault(), [rootId]).filter(
-        (id) => id !== rootId
-      );
-      const turnOwners = [
-        ...new Set(
-          (await this.listActiveTurnsOwnedBy(owners)).map((turn) => turn.ownerWorkspaceId)
-        ),
-      ];
-      for (const owner of turnOwners) this.markStoppedOwnerQuiet(owner);
-      return turnOwners;
-    } catch (error: unknown) {
-      log.warn("A hard Stop could not read its turn owners; they are not marked quiet", {
-        rootId,
-        error: getErrorMessage(error),
-      });
-      return [];
-    }
   }
 
   /** Each owner's hard-Stop stamp, in parallel (persistHardStop never rejects). */
@@ -15757,7 +15725,8 @@ export class TaskService implements AgentTaskIntegration {
       const roots = this.listStopRoots(this.buildAgentTaskIndex(cfg), rootId, options);
       await this.interruptActiveTurnsOf(
         listStopReach(cfg, roots),
-        options?.retireBashMonitorAttention
+        options?.retireBashMonitorAttention,
+        options?.quietStoppedOwners === true ? rootId : undefined
       );
     } catch (error: unknown) {
       log.error("Failed to interrupt the delegated turns of a stopped tree", { rootId, error });
@@ -15774,12 +15743,32 @@ export class TaskService implements AgentTaskIntegration {
    */
   private async interruptActiveTurnsOf(
     owners: readonly string[],
-    retireBashMonitorAttention: ((workspaceId: string) => void) | undefined
+    retireBashMonitorAttention: ((workspaceId: string) => void) | undefined,
+    /** A hard Stop's root: the owners of the turns it ends, the root aside, are quieted. */
+    quietRootId?: string
   ): Promise<void> {
     const turns = await this.listActiveTurnsOwnedBy(owners);
     for (const turn of turns) retireBashMonitorAttention?.(turn.workspaceId);
+    const stamped = this.quietTurnOwners(turns, quietRootId);
     await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
+    await stamped;
     if (turns.length > 0) this.scheduleMaybeStartQueuedTasks();
+  }
+
+  /**
+   * A hard Stop's turn owners, marked quiet as its stopped sub-agents are, before their turns end,
+   * then stamped. They come from the one listing of the Stop's turns, after Phase B, as before the
+   * marks existed: the Stop's containment of its sub-agents never waits on that read. So a turn
+   * owner's quiet starts at that listing, not at the Stop.
+   */
+  private quietTurnOwners(
+    turns: readonly WorkspaceTurnTaskHandleRecord[],
+    quietRootId: string | undefined
+  ): Promise<void> {
+    if (quietRootId == null) return Promise.resolve();
+    const owners = turns.map((turn) => turn.ownerWorkspaceId).filter((id) => id !== quietRootId);
+    for (const owner of owners) this.markStoppedOwnerQuiet(owner);
+    return this.persistHardStops(owners);
   }
 
   /** The active turns `owners` own. */

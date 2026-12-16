@@ -1160,6 +1160,35 @@ describe("a creator's Stop and the work it delegated", () => {
     ROW_TIMEOUT_MS
   );
 
+  // The Stop contains its sub-agents before it reads any turn (one listing, after Phase B): a
+  // listing that never answers holds only the turns, never a sub-agent's stream.
+  test(
+    "a hard Stop whose turn-owner listing never settles still stops its sub-agents' streams",
+    async () => {
+      const fx = await fixture("quiet-listing-hangs");
+      await startSubAgent(fx, CREATOR, "sub");
+      const listing = Promise.withResolvers<never[]>();
+      spyOn(workspaceTurnManagerFor(fx.taskService), "listWorkspaceTurnTasks").mockImplementation(
+        () => listing.promise
+      );
+      const stopReachedSub = Promise.withResolvers<void>();
+      fx.endsAsStopArrives.set("sub", () => {
+        stopReachedSub.resolve();
+        return Promise.resolve();
+      });
+      const stop = beginStop(fx, "hard", undefined);
+      const reached = await guarded(stopReachedSub.promise);
+      listing.resolve([]);
+      await stop;
+      await fx.abortsReported();
+      expect({ subStreamStopped: reached.settled, subLive: fx.live.has("sub") }).toEqual({
+        subStreamStopped: true,
+        subLive: false,
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
   // Peer sends never lift a stopped workspace's quiet (skipAutoResumeReset), and one through the
   // stopped tree is refused (isPeerChainInterrupted), on main too: the chain holds the root.
   test(
