@@ -9,46 +9,23 @@ import { isDeepStrictEqual } from "node:util";
 
 import type { ProjectsConfig, Workspace as WorkspaceConfigEntry } from "@/common/types/project";
 import type { MuxMessage } from "@/common/types/message";
-import { WorkspaceConfigSchema } from "@/common/schemas/project";
-import { applyToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
+import { sanitizeLaunchToolPolicy } from "@/common/utils/tools/launchToolPolicyRecord";
+import type { ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import { CONFIG_UNCHANGED, type Config } from "@/node/config";
 import { log } from "@/node/services/log";
 import { findWorkspaceEntry } from "@/node/services/taskUtils";
 
 export type LaunchToolPolicy = NonNullable<WorkspaceConfigEntry["launchToolPolicy"]>;
 
-/** A launch policy that enables no tool: what a stored record that fails to parse bounds to. */
-const NO_TOOLS: ToolPolicy = [{ regex_match: ".*", action: "disable" }];
-
 /**
- * The workspace's stored launch. A stored value that fails the schema, or holds a rule whose regex
- * does not compile, reads as a launch whose bound enables no tool: dropping it would let the
- * next automatic send run unbounded. The user's next launch overwrites it.
+ * The workspace's stored launch, read as sanitizeLaunchToolPolicy reads it (config load applies
+ * the same rule, so a malformed record cannot fail output validation of the project list).
  */
 export function storedLaunchToolPolicy(
   cfg: ProjectsConfig,
   workspaceId: string
 ): LaunchToolPolicy | undefined {
-  const raw: unknown = findWorkspaceEntry(cfg, workspaceId)?.workspace.launchToolPolicy;
-  if (raw == null) return undefined;
-  const parsed = WorkspaceConfigSchema.shape.launchToolPolicy.safeParse(raw);
-  if (parsed.success && parsed.data != null && compiles(parsed.data.toolPolicy)) return parsed.data;
-  return { agentId: agentIdOf(raw), toolPolicy: NO_TOOLS };
-}
-
-function compiles(policy: ToolPolicy): boolean {
-  try {
-    // Compiles every rule's regex; an empty name list matches nothing.
-    applyToolPolicyToNames([], policy);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function agentIdOf(raw: unknown): string {
-  const agentId = (raw as { agentId?: unknown } | null)?.agentId;
-  return typeof agentId === "string" ? agentId : "";
+  return sanitizeLaunchToolPolicy(findWorkspaceEntry(cfg, workspaceId)?.workspace.launchToolPolicy);
 }
 
 /**

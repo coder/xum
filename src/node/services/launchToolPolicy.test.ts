@@ -2,8 +2,12 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import type { Config } from "@/node/config";
+import { ProjectConfigSchema } from "@/common/schemas/project";
+import { applyBoundedToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
 import {
+  configLaunchRecordStore,
   findTurnUserRow,
+  launchBoundFor,
   recordLaunchToolPolicy,
   sendLaunchesTurn,
   type LaunchToolPolicy,
@@ -92,5 +96,42 @@ describe("recordLaunchToolPolicy", () => {
       editConfigIfChanged: () => Promise.reject(new Error("disk full")),
     } as unknown as Config;
     expect(await recordLaunchToolPolicy(failing, "ws", STORED, undefined)).toBeUndefined();
+  });
+});
+
+// Hand edits and corruption, each of which once failed output validation of the project list.
+const MALFORMED: unknown[] = [
+  { agentId: "exec" },
+  { agentId: "exec", toolPolicy: "bash" },
+  { agentId: "exec", toolPolicy: [null] },
+];
+
+describe("a malformed stored launch record", () => {
+  let config: Config;
+  let cleanup: () => Promise<void>;
+
+  beforeEach(async () => {
+    ({ config, cleanup } = await createTestHistoryService());
+  });
+  afterEach(() => cleanup());
+
+  async function loadWith(raw: unknown) {
+    await config.editConfig((current) => {
+      const workspace = { id: "ws", name: "ws", path: "/ws", launchToolPolicy: raw as never };
+      current.projects.set("/project", { workspaces: [workspace] });
+      return current;
+    });
+    return config.loadConfigOrDefault();
+  }
+
+  it.each(MALFORMED)("still lists the project through its schema (%j)", async (raw) => {
+    const project = (await loadWith(raw)).projects.get("/project");
+    expect(ProjectConfigSchema.safeParse(project).success).toBe(true);
+  });
+
+  it.each(MALFORMED)("bounds an automatic send to no tools (%j)", async (raw) => {
+    const cfg = await loadWith(raw);
+    const bound = launchBoundFor(configLaunchRecordStore(config), cfg, "ws", false);
+    expect(applyBoundedToolPolicyToNames(["bash", "file_read"], undefined, bound)).toEqual([]);
   });
 });
