@@ -478,6 +478,121 @@ const localPlugin = {
         };
       },
     },
+    // Limits: this rule follows the fs and fs/promises module objects (namespace, default,
+    // `promises`, require) and the realpath names taken from them, and skips locals that shadow
+    // them. It does not follow other aliases (`const f = fs`, an fs object passed as a
+    // parameter), so `files.promises.realpath` on an injected HostFiles passes: the services'
+    // Node layers route that member to the helper.
+    "no-raw-realpath": {
+      meta: {
+        type: "problem",
+        docs: {
+          description:
+            "Resolve paths with realpathKeepingBackslash(Sync) from @/node/utils/fs, not fs.realpath",
+        },
+        messages: {
+          raw:
+            "{{what}} resolves another file under Bun: on POSIX, Bun's fs.realpath turns a " +
+            "backslash in the path into a slash (`a\\b` resolves `a/b`), and Node keeps it. Use " +
+            "realpathKeepingBackslash or realpathKeepingBackslashSync from @/node/utils/fs.",
+        },
+      },
+      create(context) {
+        const REALPATHS = new Set(["realpath", "realpathSync"]);
+        const TS_WRAPPERS = new Set([
+          "TSAsExpression",
+          "TSNonNullExpression",
+          "TSSatisfiesExpression",
+          "TSTypeAssertion",
+        ]);
+        const isFsModule = (source) =>
+          source?.type === "Literal" &&
+          typeof source.value === "string" &&
+          ["fs", "fs/promises"].includes(source.value.replace(/^node:/, ""));
+        // `require("node:fs")`.
+        const requiresFs = (node) =>
+          node?.type === "CallExpression" &&
+          isHostGlobal(context.sourceCode, node.callee, "require") &&
+          isFsModule(node.arguments[0]);
+        // Declaring identifiers of the fs and fs/promises module objects, fs.promises included.
+        const moduleBindings = new Set();
+        const found = [];
+        // `fs`, `fs.promises`, `require("fs")` or `require("fs").promises`; an identifier is
+        // checked once its binding is known.
+        const fsObject = (node) => {
+          // `(require("fs") as typeof fs)` or `fs!`: the cast or assertion keeps the object.
+          if (TS_WRAPPERS.has(node.type)) return fsObject(node.expression);
+          if (node.type === "Identifier") return { id: node };
+          if (requiresFs(node)) return {};
+          if (memberName(node) === "promises") return fsObject(node.object);
+          return null;
+        };
+        const report = (node, what, object) => found.push({ node, what, object });
+        const resolvesToModule = (id) =>
+          resolveVariable(context.sourceCode, id)?.identifiers.some((def) =>
+            moduleBindings.has(def)
+          ) ?? false;
+        return {
+          ImportDeclaration(node) {
+            if (node.importKind === "type" || !isFsModule(node.source)) return;
+            for (const specifier of node.specifiers) {
+              if (specifier.importKind === "type") continue;
+              const imported =
+                specifier.type === "ImportSpecifier"
+                  ? (specifier.imported.name ?? specifier.imported.value)
+                  : null;
+              if (imported === null || imported === "default" || imported === "promises") {
+                moduleBindings.add(specifier.local);
+              } else if (REALPATHS.has(imported)) {
+                report(specifier, imported);
+              }
+            }
+          },
+          // `import fs = require("node:fs")` (TypeScript import assignment).
+          TSImportEqualsDeclaration(node) {
+            if (
+              node.importKind !== "type" &&
+              node.moduleReference.type === "TSExternalModuleReference" &&
+              isFsModule(node.moduleReference.expression)
+            ) {
+              moduleBindings.add(node.id);
+            }
+          },
+          VariableDeclarator(node) {
+            const init = node.init == null ? null : fsObject(node.init);
+            if (init === null) return;
+            if (node.id.type === "Identifier") {
+              // `const fs = require("fs")`, not `const copy = fs`.
+              if (init.id === undefined) moduleBindings.add(node.id);
+              return;
+            }
+            if (node.id.type !== "ObjectPattern") return;
+            for (const property of node.id.properties) {
+              const key =
+                property.type === "Property" && !property.computed
+                  ? (property.key.name ?? property.key.value)
+                  : null;
+              if (REALPATHS.has(key)) report(property, key, init);
+              else if (key === "promises" && property.value.type === "Identifier" && !init.id)
+                moduleBindings.add(property.value);
+            }
+          },
+          MemberExpression(node) {
+            const name = memberName(node);
+            if (!REALPATHS.has(name)) return;
+            const object = fsObject(node.object);
+            if (object !== null) report(node, `${name}`, object);
+          },
+          // Bindings are known only now: an import or require can follow the use.
+          "Program:exit"() {
+            for (const { node, what, object } of found) {
+              if (object?.id !== undefined && !resolvesToModule(object.id)) continue;
+              context.report({ node, messageId: "raw", data: { what: `fs.${what}` } });
+            }
+          },
+        };
+      },
+    },
     "no-cross-boundary-imports": {
       meta: {
         type: "problem",

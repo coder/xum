@@ -98,7 +98,7 @@ export async function sessionsDirForCommands(
 ): Promise<string> {
   try {
     const stat = await files.promises.lstat(sessionsDir);
-    return stat.isSymbolicLink() ? await files.promises.realpath(sessionsDir) : sessionsDir;
+    return stat.isSymbolicLink() ? await files.realpathKeepingBackslash(sessionsDir) : sessionsDir;
   } catch {
     return sessionsDir;
   }

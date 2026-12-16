@@ -14,6 +14,7 @@ import {
   isBinaryArtifactKind,
   type ArtifactKind,
 } from "@/common/utils/artifactKind";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /**
  * Host-filesystem access to a workspace's artifacts dir ($XUM_SCRATCH_DIR/artifacts).
@@ -125,8 +126,8 @@ async function isUsableArtifactsRoot(artifactsDir: string): Promise<boolean> {
  */
 async function resolvePinnedArtifactsRoot(artifactsDir: string): Promise<string | null> {
   if (!(await isUsableArtifactsRoot(artifactsDir))) return null;
-  const realDir = await fs.realpath(artifactsDir);
-  const realParent = await fs.realpath(path.dirname(artifactsDir));
+  const realDir = await realpathKeepingBackslash(artifactsDir);
+  const realParent = await realpathKeepingBackslash(path.dirname(artifactsDir));
   return realDir === path.join(realParent, path.basename(artifactsDir)) ? realDir : null;
 }
 
@@ -369,7 +370,7 @@ export async function readArtifactBytesFromDir(
     // Only regular files: refuses symlinked leaves (the listing never shows one), FIFOs,
     // sockets, devices and directories before anything is opened.
     if (!(await fs.lstat(candidate)).isFile()) return notFound;
-    realTarget = await fs.realpath(candidate);
+    realTarget = await realpathKeepingBackslash(candidate);
   } catch (error) {
     if (isMissing(error)) return notFound;
     throw error;
@@ -467,12 +468,12 @@ export async function writeArtifactToDir(
   if (!(await fs.lstat(artifactsDir)).isDirectory()) {
     throw new Error("Artifacts folder is not a directory");
   }
-  const realDir = await fs.realpath(artifactsDir);
+  const realDir = await realpathKeepingBackslash(artifactsDir);
   // Pin the root: a swap between the lstat above and realpath would make realDir the symlink's
   // target, and every later check would then trust it. The scratch dir above is the mount point
   // in devcontainer mode, which the container cannot replace.
   const pinnedDir = path.join(
-    await fs.realpath(path.dirname(artifactsDir)),
+    await realpathKeepingBackslash(path.dirname(artifactsDir)),
     path.basename(artifactsDir)
   );
   if (realDir !== pinnedDir) throw new Error("Artifacts folder is not a directory");
@@ -624,7 +625,7 @@ async function verifyOpenedInsideDir(
   }
   if (requireDescriptorPath) return false;
   try {
-    if ((await fs.realpath(candidate)) !== realTarget) return false;
+    if ((await realpathKeepingBackslash(candidate)) !== realTarget) return false;
     const current = await fs.stat(realTarget);
     return current.dev === openedStat.dev && current.ino === openedStat.ino;
   } catch (error) {

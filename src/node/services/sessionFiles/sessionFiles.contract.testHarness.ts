@@ -134,9 +134,11 @@ export function describeSessionFilesContract(
         await files.promises.mkdir(target);
         const link = path.join(dir, "link");
         await symlink(files, target, link);
-        const realTarget = await files.promises.realpath(target);
-        expect(await files.promises.realpath(link)).toBe(realTarget);
-        expect(await errorCode(() => files.promises.realpath(path.join(dir, "no")))).toBe("ENOENT");
+        const realTarget = await files.realpathKeepingBackslash(target);
+        expect(await files.realpathKeepingBackslash(link)).toBe(realTarget);
+        expect(await errorCode(() => files.realpathKeepingBackslash(path.join(dir, "no")))).toBe(
+          "ENOENT"
+        );
       },
       { posixOnly: true }
     );

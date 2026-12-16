@@ -1,10 +1,11 @@
 import { getErrorMessage } from "@/common/utils/errors";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import type { UpdateChannel } from "@/common/types/project";
 import { SERVER_UPDATE_LOCKFILES } from "@/constants/serverUpdate";
+import { realpathKeepingBackslashSync } from "@/node/utils/fs";
 
 export interface InstallLayout {
   launcher: string;
@@ -36,10 +37,12 @@ export function isExactVersion(value: unknown): value is string {
  * shim is followed to the xum entry it forwards to.
  */
 export function resolveCliEntry(file: string): string {
-  const real = realpathSync(file);
+  const real = realpathKeepingBackslashSync(file);
   const shimPackage = path.dirname(path.dirname(real));
   if (path.basename(path.dirname(real)) === "bin" && readPackageName(shimPackage) === "mux") {
-    return realpathSync(createRequire(real).resolve("@coder/xum/dist/cli/index.js"));
+    return realpathKeepingBackslashSync(
+      createRequire(real).resolve("@coder/xum/dist/cli/index.js")
+    );
   }
   return real;
 }

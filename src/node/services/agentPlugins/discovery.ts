@@ -171,7 +171,7 @@ export function hostPluginFs(files: HostFiles): PluginFs {
   const known = hostPluginFsByFiles.get(files);
   if (known !== undefined) return known;
   const fs: PluginFs = {
-    realpath: (filePath) => files.promises.realpath(filePath),
+    realpath: (filePath) => files.realpathKeepingBackslash(filePath),
     stat: (filePath) => files.promises.stat(filePath),
     lstat: (filePath) => files.promises.lstat(filePath),
     readdir: (dirPath) => files.promises.readdir(dirPath, { withFileTypes: true }),
@@ -323,7 +323,7 @@ export async function readPluginFileWithinRootCapped(
   );
   try {
     const stat = await handle.stat({ bigint: true });
-    const rootReal = await fsPromises.realpath(pluginRoot);
+    const rootReal = await files.realpathKeepingBackslash(pluginRoot);
     if (rootReal !== pluginRoot) {
       throw new Error(
         `${label} cannot be read: the plugin root pathname no longer resolves to itself (replaced since discovery): ${pluginRoot}`

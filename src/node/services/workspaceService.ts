@@ -169,7 +169,7 @@ import {
   validateWorkspaceBranchName,
   validateWorkspaceName,
 } from "@/common/utils/validation/workspaceValidation";
-import { ensurePrivateDir, isErrnoWithCode } from "@/node/utils/fs";
+import { ensurePrivateDir, isErrnoWithCode, realpathKeepingBackslash } from "@/node/utils/fs";
 import {
   CHAT_FILE_NAME,
   CHAT_ARCHIVE_FILE_NAME,
@@ -3935,7 +3935,7 @@ export class WorkspaceService
       let timer: NodeJS.Timeout | undefined;
       try {
         return await Promise.race([
-          fsPromises.realpath(stripped),
+          realpathKeepingBackslash(stripped),
           new Promise<never>((_resolve, reject) => {
             timer = setTimeout(
               () => reject(new Error("realpath timed out")),

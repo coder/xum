@@ -103,7 +103,9 @@ export function describeHostFilesContract(name: string, build: () => ContractHos
         await host.symlink(target, link);
         expect((await files.promises.stat(link)).isFile()).toBe(true);
         expect((await files.promises.lstat(link)).isSymbolicLink()).toBe(true);
-        expect(await files.promises.realpath(link)).toBe(await files.promises.realpath(target));
+        expect(await files.realpathKeepingBackslash(link)).toBe(
+          await files.realpathKeepingBackslash(target)
+        );
       },
       { posixOnly: true }
     );

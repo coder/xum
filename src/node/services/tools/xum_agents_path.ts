@@ -16,7 +16,7 @@ export type ResolvedAgentsPath =
 export async function resolveAgentsPathWithinRoot(agentsRoot: string): Promise<ResolvedAgentsPath> {
   let rootReal: string;
   try {
-    rootReal = await nodeHostFiles.promises.realpath(agentsRoot);
+    rootReal = await nodeHostFiles.realpathKeepingBackslash(agentsRoot);
   } catch (error) {
     if (hasErrorCode(error, "ENOENT")) {
       // Root directory does not exist yet (for example, first run or ~/.xum removed).
@@ -34,7 +34,7 @@ export async function resolveAgentsPathWithinRoot(agentsRoot: string): Promise<R
   const candidate = path.join(rootReal, "AGENTS.md");
 
   try {
-    const realPath = await nodeHostFiles.promises.realpath(candidate);
+    const realPath = await nodeHostFiles.realpathKeepingBackslash(candidate);
     if (!isPathInsideRoot(rootReal, realPath)) {
       return { kind: "error", error: "Refusing AGENTS.md path (path escapes expected root)" };
     }
