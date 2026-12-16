@@ -18,6 +18,7 @@ import {
 } from "@/constants/terminationTimeouts";
 import { SLOW_STARTUP_WARN_THRESHOLD_MS } from "@/constants/startup";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
+import { STARTUP_RECOVERY_PROBE_TIMEOUT_MS } from "@/constants/startupRecovery";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import {
@@ -26,6 +27,7 @@ import {
   type ProjectsConfig,
   type Workspace as WorkspaceConfigEntry,
 } from "@/node/config";
+import { hardStopTimeOf } from "@/node/config/hardStopStamp";
 import type { AIService } from "@/node/services/aiService";
 import {
   buildWorkspaceAgentContext,
@@ -4988,6 +4990,15 @@ export class TaskService implements AgentTaskIntegration {
    * This closes races where descendants could report between parent interrupt and cascade cleanup.
    */
   private interruptedParentWorkspaceIds = new Set<string>();
+  /** The last hard-Stop row write per workspace (persistHardStop, liftHardStop), in order. */
+  private readonly hardStopStampWrites = new Map<string, Promise<void>>();
+  /** This process's one read of each persisted hard Stop, by workspace (hardStopReadsOnce). */
+  private hardStopReads: ReadonlyMap<string, Promise<void>> | undefined;
+  /**
+   * How often each workspace's stopped state was cleared (resetAutoResumeCount): a hard-Stop read
+   * that a clear overtook restores nothing (readHardStop).
+   */
+  private readonly stoppedStateClears = new Map<string, number>();
   /**
    * User Stops per workspace (markParentWorkspaceInterrupted). The stop epoch also counts
    * owner interrupts of a delegated turn, which a message waiting for that turn survives (see
@@ -6850,6 +6861,7 @@ export class TaskService implements AgentTaskIntegration {
     const startupStartedAt = Date.now();
     const startupConfig = this.config.loadConfigOrDefault();
     this.logStartupRecoveryStarting(startupConfig);
+    await this.hardStopsRefilled();
 
     await this.getWorkspaceTurnManager().reconcileAgentTaskExecutionIds();
 
@@ -16835,6 +16847,10 @@ export class TaskService implements AgentTaskIntegration {
    * drained notifications delivered. Stale (deleted-workspace) notifications are marked superseded.
    */
   private async drainTerminalAttention(ownerWorkspaceId: string): Promise<void> {
+    // A drain can run before task recovery: startup starts durable watchers first, and a watcher's
+    // wake turn ends with a drain (admitStreamEnd). It must read a stopped creator as stopped, and
+    // waits only for its own owner's read.
+    await this.hardStopReadsOnce().get(ownerWorkspaceId);
     // Every drain consumes the fresh edges, whichever branch it takes: an idle drain delivers them
     // itself, and a busy drain may cut the live turn for them exactly once.
     const freshSubagentAttentionTurns = this.terminalAttention.takeFreshTurns(ownerWorkspaceId);
@@ -21181,6 +21197,7 @@ export class TaskService implements AgentTaskIntegration {
     // leave an entry behind.
     this.taskStopLatch.forgetStopEpoch(workspaceId);
     this.workspaceUserStopEpochs.delete(workspaceId);
+    this.stoppedStateClears.delete(workspaceId);
     // Per-task goal arbitration history (bounded per task, but not across removed tasks).
     this.childGoalArbitratedStreams.delete(workspaceId);
     // Likewise the goal service's per-workspace stream-accounting receipts.
@@ -21197,6 +21214,139 @@ export class TaskService implements AgentTaskIntegration {
     assert(workspaceId.length > 0, "resetAutoResumeCount: workspaceId must be non-empty");
     this.consecutiveAutoResumes.delete(workspaceId);
     this.interruptedParentWorkspaceIds.delete(workspaceId);
+    this.stoppedStateClears.set(workspaceId, (this.stoppedStateClears.get(workspaceId) ?? 0) + 1);
+  }
+
+  /** AgentTaskIntegration (see its doc). A failed write deletes the key: the Stop then lasts as long as memory. */
+  persistHardStop(workspaceId: string): Promise<void> {
+    const hardStoppedAt = getIsoNow();
+    return this.chainHardStopWrite(workspaceId, async () => {
+      try {
+        await this.editWorkspaceEntry(
+          workspaceId,
+          (workspace) => {
+            workspace.hardStoppedAt = hardStoppedAt;
+          },
+          { allowMissing: true }
+        );
+      } catch (error: unknown) {
+        log.warn("Failed to persist a hard Stop; it lasts until Xum restarts", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+        await this.deleteHardStopStamp(workspaceId);
+      }
+    });
+  }
+
+  /** AgentTaskIntegration (see its doc). */
+  liftHardStop(workspaceId: string): Promise<void> {
+    return this.chainHardStopWrite(workspaceId, () => this.deleteHardStopStamp(workspaceId));
+  }
+
+  private async deleteHardStopStamp(workspaceId: string): Promise<void> {
+    try {
+      await this.editWorkspaceEntry(
+        workspaceId,
+        (workspace) => {
+          delete workspace.hardStoppedAt;
+        },
+        { allowMissing: true }
+      );
+    } catch (error: unknown) {
+      log.warn("Failed to delete a hard Stop from its row", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
+  }
+
+  /** Runs `write` after the workspace's earlier hard-Stop writes, so the last one wins. */
+  private chainHardStopWrite(workspaceId: string, write: () => Promise<void>): Promise<void> {
+    const next: Promise<void> = (this.hardStopStampWrites.get(workspaceId) ?? Promise.resolve())
+      .then(write)
+      .finally(() => {
+        if (this.hardStopStampWrites.get(workspaceId) === next) {
+          this.hardStopStampWrites.delete(workspaceId);
+        }
+      });
+    this.hardStopStampWrites.set(workspaceId, next);
+    return next;
+  }
+
+  /**
+   * Each workspace whose row carries a hard Stop that still holds it reads stopped again, as it
+   * did in memory in the run that stopped it, so a result owed to it joins its history quietly
+   * instead of starting a turn. Read once per process, by whichever comes first: task recovery,
+   * or a terminal-attention drain. Never rejects.
+   */
+  private async hardStopsRefilled(): Promise<void> {
+    await Promise.all(this.hardStopReadsOnce().values());
+  }
+
+  /**
+   * Starts this process's read of each persisted hard Stop, once: one read per stamped row, in
+   * parallel, so a row whose history never answers delays only its own workspace's drains.
+   */
+  private hardStopReadsOnce(): ReadonlyMap<string, Promise<void>> {
+    if (this.hardStopReads != null) return this.hardStopReads;
+    const reads = new Map<string, Promise<void>>();
+    const config = this.config.loadConfigOrDefault();
+    for (const row of [...config.projects.values()].flatMap((project) => project.workspaces)) {
+      const stoppedAt = hardStopTimeOf(row);
+      if (row.id == null || stoppedAt == null) continue;
+      reads.set(row.id, this.readHardStop(row.id, stoppedAt));
+    }
+    this.hardStopReads = reads;
+    return reads;
+  }
+
+  /**
+   * One row's read, bounded: a history that does not answer within the bound (a FIFO, a hung
+   * mount) or fails counts as holding, which fails closed for that workspace only.
+   */
+  private async readHardStop(workspaceId: string, stoppedAt: number): Promise<void> {
+    // A user send that lands during the read clears the stop after the read took its snapshot
+    // (a history scan holds no lock while it reads), so its answer is stale then.
+    const clears = this.stoppedStateClears.get(workspaceId) ?? 0;
+    let holds = true;
+    try {
+      const read = await raceWithAbortAndTimeout(this.hardStopStillHolds(workspaceId, stoppedAt), {
+        timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+      });
+      holds = read.kind !== "ok" || read.value;
+    } catch (error: unknown) {
+      log.warn("Failed to read a persisted hard Stop", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
+    if (holds && clears === (this.stoppedStateClears.get(workspaceId) ?? 0)) {
+      this.interruptedParentWorkspaceIds.add(workspaceId);
+    }
+  }
+
+  /**
+   * A hard Stop holds until the user sends again (resetAutoResumeCount), which writes nothing to
+   * the row: it holds while the newest row the user typed (a user row that is not synthetic) is
+   * older than the Stop, on any build. An unreadable history holds it, which fails closed: a
+   * quiet result still joins the history.
+   */
+  private async hardStopStillHolds(workspaceId: string, stoppedAt: number): Promise<boolean> {
+    let typedAfterStop = false;
+    const history = await this.historyService.iterateFullHistory(
+      workspaceId,
+      "backward",
+      (messages) => {
+        const typed = messages.find(
+          (message) => message.role === "user" && message.metadata?.synthetic !== true
+        );
+        if (typed == null) return true;
+        typedAfterStop = (typed.metadata?.timestamp ?? 0) > stoppedAt;
+        return false;
+      }
+    );
+    return !history.success || !typedAfterStop;
   }
 
   /** Mark a parent workspace as hard-interrupted by the user. */

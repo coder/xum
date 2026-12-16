@@ -144,6 +144,7 @@ import {
   keptDelegatedWorkStamp,
   normalizeDelegatedWorkStamp,
 } from "./delegatedWork";
+import { keptHardStopStamp, normalizeHardStopStamp } from "./hardStopStamp";
 import {
   keepIsolationOfCreatedWorkspaces,
   normalizeInheritedMessagingIsolation,
@@ -1179,8 +1180,10 @@ function normalizeProjectRuntimeSettings(projectConfig: ProjectConfig): ProjectC
   next.workspaces = workspaces.map((workspace) =>
     normalizePersistedWorkspace(
       normalizeBirthStamp(
-        normalizeDelegatedWorkStamp(
-          normalizeInheritedMessagingIsolation(dropEmptyWorkspaceId(workspace))
+        normalizeHardStopStamp(
+          normalizeDelegatedWorkStamp(
+            normalizeInheritedMessagingIsolation(dropEmptyWorkspaceId(workspace))
+          )
         )
       )
     )
@@ -5943,6 +5946,8 @@ export class Config {
           bornWithoutDelegation: existing.bornWithoutDelegation,
           // Monotone and server-owned: kept from the row, never taken from metadata.
           ...keptDelegatedWorkStamp(existing),
+          // Server-owned and unpublished on metadata: a round trip must not lift a hard Stop.
+          ...keptHardStopStamp(existing),
           // Monotone (#5174): a metadata round trip never un-marks a migrated plan.
           remotePlanMigrated: existing.remotePlanMigrated,
         };

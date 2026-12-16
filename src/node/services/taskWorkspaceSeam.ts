@@ -997,6 +997,13 @@ export interface AgentTaskIntegration {
     expectedAttemptId?: string
   ): Promise<void>;
   markParentWorkspaceInterrupted(workspaceId: string): void;
+  /**
+   * Writes a hard Stop on the workspace's row (Workspace.hardStoppedAt), after any earlier stamp
+   * write of it; a write that fails deletes the key. Never rejects.
+   */
+  persistHardStop(workspaceId: string): Promise<void>;
+  /** Deletes the row's hard Stop, after any earlier stamp write of it: the Stop failed. */
+  liftHardStop(workspaceId: string): Promise<void>;
   latchHardInterruptCascade(workspaceId: string): (() => void) | undefined;
   terminateAllDescendantAgentTasks(
     workspaceId: string,
