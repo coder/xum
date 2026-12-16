@@ -15491,9 +15491,7 @@ export class TaskService implements AgentTaskIntegration {
       const cfg = this.config.loadConfigOrDefault();
       const index = this.buildAgentTaskIndex(cfg);
       const descendants = this.listStoppedAgentTaskIds(cfg, index, workspaceId, options);
-      quietOwners.push(
-        ...(await this.quietStoppedOwnersOf(cfg, workspaceId, descendants, options))
-      );
+      quietOwners.push(...this.quietStoppedSubAgents(descendants, options));
       if (descendants.length === 0) {
         return interruptedTaskIds;
       }
@@ -15592,6 +15590,7 @@ export class TaskService implements AgentTaskIntegration {
       }
     } finally {
       // Unlocked, as the root's own stamp (markHardStop): the marks above already hold in memory.
+      quietOwners.push(...(await this.quietTurnOwnersOf(workspaceId, options)));
       const stamped = this.persistHardStops(quietOwners);
       // Phase B (unlocked, bounded, concurrent) then Phase C via recheckWorkspaceStopRelease.
       if (latched.length > 0) {
@@ -15639,33 +15638,53 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * The owners a hard Stop of `rootId` stops besides the root: the sub-agents it stops, and every
-   * workspace of its reach (listStopReach) that owns an active turn the Stop ends. Each is marked
-   * quiet before this returns, so a result that lands while the Stop runs starts no turn of it,
-   * as markHardStop does for the root. Called in Phase A, under the mutex.
+   * The sub-agents a hard Stop stops, each marked quiet as markHardStop marks the root, in Phase A
+   * before the Stop ends anything: a result that lands while the Stop runs starts no turn of them.
    */
-  private async quietStoppedOwnersOf(
-    cfg: ReturnType<Config["loadConfigOrDefault"]>,
-    rootId: string,
+  private quietStoppedSubAgents(
     stoppedTaskIds: readonly string[],
+    options: TreeStopOptions | undefined
+  ): readonly string[] {
+    if (options?.quietStoppedOwners !== true) return [];
+    for (const id of stoppedTaskIds) this.markStoppedOwnerQuiet(id);
+    return stoppedTaskIds;
+  }
+
+  /**
+   * The other owners a hard Stop of `rootId` stops: each workspace of its reach (listStopReach,
+   * the root aside) that owns an active turn the Stop ends, marked quiet. Unlocked, after Phase A:
+   * those turns end only after Phase B (interruptDelegatedTurnsOfTree), and a read of their owners'
+   * handles under the global mutex would hold task creation behind it. A failed read loses only
+   * these marks; the Stop goes on.
+   */
+  private async quietTurnOwnersOf(
+    rootId: string,
     options: TreeStopOptions | undefined
   ): Promise<string[]> {
     if (options?.quietStoppedOwners !== true) return [];
-    for (const id of stoppedTaskIds) this.markStoppedOwnerQuiet(id);
-    const reach = new Set(listStopReach(cfg, [rootId]));
-    const turns = await this.getWorkspaceTurnManager().listAllWorkspaceTurns({
-      statuses: ["queued", "starting", "running"],
-    });
-    const turnOwners = turns
-      .map((turn) => turn.ownerWorkspaceId)
-      .filter((owner) => owner !== rootId && reach.has(owner));
-    for (const owner of turnOwners) this.markStoppedOwnerQuiet(owner);
-    return [...new Set([...stoppedTaskIds, ...turnOwners])];
+    try {
+      const owners = listStopReach(this.config.loadConfigOrDefault(), [rootId]).filter(
+        (id) => id !== rootId
+      );
+      const turnOwners = [
+        ...new Set(
+          (await this.listActiveTurnsOwnedBy(owners)).map((turn) => turn.ownerWorkspaceId)
+        ),
+      ];
+      for (const owner of turnOwners) this.markStoppedOwnerQuiet(owner);
+      return turnOwners;
+    } catch (error: unknown) {
+      log.warn("A hard Stop could not read its turn owners; they are not marked quiet", {
+        rootId,
+        error: getErrorMessage(error),
+      });
+      return [];
+    }
   }
 
   /** Each owner's hard-Stop stamp, in parallel (persistHardStop never rejects). */
   private async persistHardStops(workspaceIds: readonly string[]): Promise<void> {
-    await Promise.all(workspaceIds.map((id) => this.persistHardStop(id)));
+    await Promise.all([...new Set(workspaceIds)].map((id) => this.persistHardStop(id)));
   }
 
   /**

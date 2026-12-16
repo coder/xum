@@ -1654,6 +1654,7 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       expect(sessionResult).toMatchObject({ success: false, error: "cancellation write failed" });
       expect(partialDeleted).toHaveBeenCalledWith(h.workspaceId);
       expect(descendants).toHaveBeenCalledWith(h.workspaceId, {
+        quietStoppedOwners: true,
         retireBashMonitorAttention: expect.any(Function) as unknown,
       });
       expect(queueRestored).toHaveBeenCalledTimes(1);

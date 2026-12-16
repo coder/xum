@@ -1140,6 +1140,26 @@ describe("a creator's Stop and the work it delegated", () => {
     ROW_TIMEOUT_MS
   );
 
+  // The quiet marks cost the Stop nothing it did before: when the turns of its reach cannot be
+  // read, it loses only the marks of their owners and stops its sub-agents as before.
+  test(
+    "a hard Stop whose turn listing fails still stops its sub-agents",
+    async () => {
+      const fx = await fixture("quiet-listing-fails");
+      const sub = await startSubAgent(fx, CREATOR, "sub");
+      const manager = workspaceTurnManagerFor(fx.taskService);
+      const unreadable = () =>
+        Promise.reject(new Error("EIO: the handle directory cannot be read"));
+      spyOn(manager, "listAllWorkspaceTurns").mockImplementation(unreadable);
+      spyOn(manager, "listWorkspaceTurnTasks").mockImplementation(unreadable);
+      await stopCreator(fx, "hard", undefined);
+      await fx.abortsReported();
+      const [after] = await readChildren([sub], fx);
+      expect(after).toEqual({ live: false, phase: "stopped", waiter: "none" });
+    },
+    ROW_TIMEOUT_MS
+  );
+
   // Peer sends never lift a stopped workspace's quiet (skipAutoResumeReset), and one through the
   // stopped tree is refused (isPeerChainInterrupted), on main too: the chain holds the root.
   test(
