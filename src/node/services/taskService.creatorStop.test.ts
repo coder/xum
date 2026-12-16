@@ -1112,6 +1112,34 @@ describe("a creator's Stop and the work it delegated", () => {
     ROW_TIMEOUT_MS
   );
 
+  // A result owed to the stopped M is still held at the restart (a context change in flight held
+  // its delivery), so only M's stamp can keep it quiet there: the restart starts no turn of M, and
+  // the creator's message still reaches M.
+  test(
+    "a result owed at a restart to a stopped sub-agent in the middle of the tree starts no turn of it",
+    async () => {
+      const fx = await fixture("quiet-mid-owed");
+      await startSubAgent(fx, CREATOR, "mid");
+      const turn = await startTurn(fx, { mode: "new" }, false, "mid");
+      spyOn(fx.host.workspaceService, "isContextMutating").mockImplementation(() => true);
+      const wakesBefore = wakesOf(fx).length;
+      await stopCreator(fx, "hard", () => turn.settle());
+      await fx.abortsReported();
+      await flushTerminalAttentionDrains(fx.taskService);
+      const beforeRestart = wakesOf(fx).slice(wakesBefore);
+      const restarted = await restartBackend(fx);
+      const restartWakes = restarted.wakes();
+      const sent = await restarted.taskService.sendAgentTreeMessage(CREATOR, "mid", "Go on.");
+      expect({
+        beforeRestart,
+        restartWakes,
+        sent: sent.success,
+        afterSend: restarted.wakes().slice(restartWakes.length),
+      }).toEqual({ beforeRestart: [], restartWakes: [], sent: true, afterSend: ["message:mid"] });
+    },
+    ROW_TIMEOUT_MS
+  );
+
   // Peer sends never lift a stopped workspace's quiet (skipAutoResumeReset), and one through the
   // stopped tree is refused (isPeerChainInterrupted), on main too: the chain holds the root.
   test(
