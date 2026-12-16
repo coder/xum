@@ -42,6 +42,7 @@ import { createTaskTool } from "./tools/task";
 import { createTestToolConfig, mockToolCallOptions } from "./tools/testHelpers";
 import { createBashTool } from "./tools/bash";
 import type { BashToolResult } from "@/common/types/tools";
+import { bashInput } from "@/common/utils/tools/bashInput";
 import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import { BashMonitorPersistence } from "@/node/services/bashMonitorPersistence";
 import { BashMonitorRegistryStore } from "@/node/services/bashMonitorRegistryStore";
@@ -92,6 +93,7 @@ import { CODEX_ENDPOINT } from "@/common/constants/codexOAuth";
 import { asSchema, generateText, jsonSchema, tool, type LanguageModel, type Tool } from "ai";
 import {
   createMuxMessage,
+  parseWorkspaceTurnTaskCorrelation,
   type CompactionFollowUpRequest,
   type MuxMessage,
   type MuxMessageMetadata,
@@ -9193,6 +9195,133 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
     // A continuation the session builds from the wake's running stream (a mid-stream
     // compaction's follow-up, a turn.stop continuation) is the same delegated work: it must not
     // fall back to the unstamped target's row and run as the user's own work.
+    // A root target's hold counts only the jobs its delegated turn's own streams spawned
+    // (ExitWakeScope): the handle goes from the stream's correlation, through the tool
+    // configuration the stream builds and the bash tool, to the process.
+    describe("a background process carries the delegated turn whose stream spawned it", () => {
+      const IN_BACKGROUND = {
+        script: "sleep 30",
+        display_name: "ci",
+        run_in_background: true,
+      } as const;
+      /** A bash-only call that moves to the background at once (registerMigratedProcess). */
+      const MOVED = bashInput({ command: "sleep 30", description: "ci", async_after_ms: 0 });
+      nodeAssert(MOVED != null, "a bash-only input");
+
+      /** One bash call of the stream `turn` in `workspaceId`; returns its process ID. */
+      async function spawnJob(
+        manager: BackgroundProcessManager,
+        turn: ToolConfiguration,
+        args: typeof IN_BACKGROUND | NonNullable<typeof MOVED>
+      ): Promise<string> {
+        const result = (await createBashTool({
+          ...turn,
+          backgroundProcessManager: manager,
+        }).execute!(args, mockToolCallOptions)) as BashToolResult;
+        nodeAssert(
+          result.success && "backgroundProcessId" in result,
+          `the call ran in the background: ${JSON.stringify(result)}`
+        );
+        return result.backgroundProcessId;
+      }
+
+      /** The processes of `workspaceId` the delegated turn `delegation` spawned. */
+      function jobsOfTurn(
+        manager: BackgroundProcessManager,
+        workspaceId: string,
+        delegation: Delegation
+      ): string[] {
+        const correlation = parseWorkspaceTurnTaskCorrelation(delegation.muxMetadata);
+        nodeAssert(correlation != null, "the turn streams with its correlation");
+        return [
+          ...manager.listExitWakeScopeProcessIds(workspaceId, {
+            workspaceTurnHandleId: correlation.taskHandleId,
+          }),
+        ];
+      }
+
+      it.each([
+        ["in the background", IN_BACKGROUND],
+        ["moved to the background", MOVED],
+      ] as const)(
+        "a delegated turn's job %s carries the turn's handle, and the user's own none",
+        async (_how, args) => {
+          using root = new DisposableTempDir("process-turn-handle");
+          const { config } = await ownerWithSubAgent(root.path);
+          const delegation = await delegate(config, OWNER, "created002");
+          const target = delegation.targetId;
+          const manager = new BackgroundProcessManager(path.join(root.path, "bg"));
+          try {
+            const turn = await streamToolConfig(root.path, target, delegation.muxMetadata);
+            const turnJob = await spawnJob(manager, turn, args);
+            const user = await streamToolConfig(root.path, target, undefined, USER_TURN);
+            await spawnJob(manager, user, args);
+            expect(jobsOfTurn(manager, target, delegation)).toEqual([turnJob]);
+          } finally {
+            await manager.terminateAll();
+          }
+        },
+        20_000
+      );
+
+      /**
+       * The wake `wake` while `delegation`'s turn is held: WorkspaceService.plainWake puts the
+       * wake turn into the held turn, so its end decides the held reply.
+       */
+      function wakeDuringHold(
+        wake: BashMonitorWakeDispatch,
+        delegation: Delegation
+      ): BashMonitorWakeDispatch {
+        const correlation = parseWorkspaceTurnTaskCorrelation(delegation.muxMetadata);
+        nodeAssert(correlation != null, "the turn streams with its correlation");
+        const { taskHandleId, ownerWorkspaceId, turnId } = correlation;
+        return {
+          ...wake,
+          muxMetadata: {
+            ...wake.muxMetadata,
+            workspaceTurn: { taskHandleId, ownerWorkspaceId, turnId },
+          },
+        };
+      }
+
+      // A wake turn runs as the process that woke it did: one of the held turn's own jobs wakes
+      // a turn whose jobs are the held turn's too, and the user's own process one whose jobs
+      // are no delegated turn's, though both turns continue the held turn.
+      it.each([
+        ["the held turn's own job", "turn", true],
+        ["the user's own process", "user", false],
+      ] as const)(
+        "a wake of %s during the hold starts jobs that join the hold: %s",
+        async (_whose, spawner, joins) => {
+          using root = new DisposableTempDir("wake-turn-handle");
+          const { config } = await ownerWithSubAgent(root.path);
+          const delegation = await delegate(config, OWNER, "created002");
+          const target = delegation.targetId;
+          const spawnedBy =
+            spawner === "turn"
+              ? await streamToolConfig(root.path, target, delegation.muxMetadata)
+              : await streamToolConfig(root.path, target, undefined, USER_TURN);
+          const wake = wakeDuringHold(await liveWake(root.path, target, spawnedBy), delegation);
+          const streamed = await sessionStream(target, settledTurn(delegation), wakeSend(wake));
+          const wakeTurn = await streamToolConfig(
+            root.path,
+            target,
+            streamed.muxMetadata,
+            streamed
+          );
+
+          const manager = new BackgroundProcessManager(path.join(root.path, "bg-wake"));
+          try {
+            const wakeJob = await spawnJob(manager, wakeTurn, IN_BACKGROUND);
+            expect(jobsOfTurn(manager, target, delegation)).toEqual(joins ? [wakeJob] : []);
+          } finally {
+            await manager.terminateAll();
+          }
+        },
+        20_000
+      );
+    });
+
     describe("a continuation of a delegated turn's wake runs as the wake did", () => {
       const MODEL = "anthropic:claude-sonnet-4-5";
 
