@@ -824,7 +824,10 @@ async function appendDeepRow(session: Session, plan: Plan, row: PlanDeepRow): Pr
       toolCallId: call.id,
       toolName: DEEP_ROW.toolName,
       state: "output-available" as const,
-      input: value(call.input, DEEP_ROW.shallowInput(call.id)),
+      input:
+        call.nonObject != null
+          ? DEEP_ROW.nonObjectInput[call.nonObject]
+          : value(call.input, DEEP_ROW.shallowInput(call.id)),
       output: value(call.output, DEEP_ROW.shallowOutput),
       ...(call.nested == null
         ? {}
