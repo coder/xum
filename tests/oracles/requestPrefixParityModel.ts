@@ -209,7 +209,15 @@ export interface DeepCallHistory {
   nested: { input: DeepPayloadHistory | null; output: DeepPayloadHistory | null } | null;
   /** A key other than input and output that nests deep. */
   extra: DeepPayloadHistory | null;
+  /**
+   * An input the row holds that is no object (an older build's or a hand edit's), in place of
+   * `input`, beside a result that is the tool's own (no invalid-input error).
+   */
+  nonObject: NonObjectInput | null;
 }
+
+/** A stored tool input that is no object: the forms sanitizeToolInputs tells apart from one. */
+export type NonObjectInput = "array" | "null";
 
 /**
  * What a view did to the MCP Apps context: nothing, an update to one of two map zooms (a view
@@ -437,6 +445,10 @@ const deepCallArb: fc.Arbitrary<DeepCallHistory> = fc.record({
   extra: fc.oneof(
     { weight: 5, arbitrary: fc.constant(null) },
     { weight: 1, arbitrary: deepPayloadArb }
+  ),
+  nonObject: fc.oneof(
+    { weight: 4, arbitrary: fc.constant(null) },
+    { weight: 1, arbitrary: fc.constantFrom<NonObjectInput>("array", "null") }
   ),
 });
 
@@ -748,6 +760,7 @@ export interface PlanDeepCall {
   output: PlanPayload | null;
   nested: { input: PlanPayload | null; output: PlanPayload | null } | null;
   extra: PlanPayload | null;
+  nonObject: NonObjectInput | null;
 }
 
 /**
@@ -783,6 +796,7 @@ function resolveDeepRow(calls: readonly DeepCallHistory[], sequence: number): Pl
           ? null
           : { input: payload(call.nested.input), output: payload(call.nested.output) },
       extra: payload(call.extra),
+      nonObject: call.nonObject,
     })),
   };
 }
@@ -800,6 +814,8 @@ export const DEEP_ROW = {
   /** The key other than input and output that a part may carry deep. */
   extraKey: "display",
   shallowInput: (id: string): Json => ({ script: `run ${id}` }),
+  /** The stored value of each input that is no object (DeepCallHistory.nonObject). */
+  nonObjectInput: { array: ["run"], null: null } satisfies Record<NonObjectInput, unknown>,
   shallowOutput: { success: true, output: "hi" } as Json,
   payload: (payload: PlanPayload): Json => {
     let chain: unknown = "leaf";
@@ -2491,12 +2507,16 @@ function deepRowEntries(plan: Plan): Entry[] {
       recorded: false,
     });
   const calls = row.calls.map((call): Entry => {
+    // An input that is no object, or one past the bound, goes out as {}: an input travels only as
+    // an object, the form sanitizeToolInputs gives it.
     const input =
-      call.input == null
-        ? DEEP_ROW.shallowInput(call.id)
-        : overBound(call.input)
-          ? {}
-          : DEEP_ROW.payload(call.input);
+      call.nonObject != null
+        ? {}
+        : call.input == null
+          ? DEEP_ROW.shallowInput(call.id)
+          : overBound(call.input)
+            ? {}
+            : DEEP_ROW.payload(call.input);
     return anthropic
       ? { role: "assistant", type: "tool_use", id: call.id, name: DEEP_ROW.toolName, input }
       : {
@@ -3683,10 +3703,36 @@ function unplacedContext(plan: Plan, seenValues: Seen): Verdict | undefined {
   return undefined;
 }
 
+/** The refusal requireProviderRows gives a build with no row to send (NoProviderRowsError). */
+const NO_PROVIDER_ROWS = "NoProviderRowsError: ";
+
+/**
+ * Over the build no row and no MCP Apps context reaches (L5, Q18): an empty send is refused
+ * before any provider request, by NoProviderRowsError and no other error. A request it returns
+ * would go out with no message.
+ */
+function refusedEmptySend(seenValues: Seen): Verdict | undefined {
+  const law = "no throw";
+  if (seenValues.has("leaving: rebuild"))
+    return violation(
+      "leaving: rebuild",
+      "the build over rows that all leave the request, with no MCP Apps context, built a request with no message",
+      law
+    );
+  const threw = seenValues.get("leaving: build threw");
+  if (typeof threw === "string" && threw.startsWith(NO_PROVIDER_ROWS)) return undefined;
+  return violation(
+    "leaving: build threw",
+    `the build over rows that all leave the request threw another error than the refusal: ${JSON.stringify(threw ?? null)}`,
+    law
+  );
+}
+
 /**
  * L5: building any turn's request does not throw, nor does the direct build over the rows no
  * writer writes, nor the one over rows that all leave the request (with its records written);
- * the direct build answers each call once, and the one no row reaches sends the live context last.
+ * the direct build answers each call once, and the one no row reaches sends the live context last,
+ * or with no context is refused (refusedEmptySend).
  */
 export function checkNoThrow(plan: Plan, observations: readonly Observation[]): Verdict {
   const law = "no throw";
@@ -3705,7 +3751,10 @@ export function checkNoThrow(plan: Plan, observations: readonly Observation[]): 
     if (unanswered != null)
       return violation("direct: tool blocks", unanswered, "one result per call");
   }
-  if (plan.allRowsLeave) {
+  if (plan.allRowsLeave && plan.turns[0].appContext == null) {
+    const refused = refusedEmptySend(seenValues);
+    if (refused != null) return refused;
+  } else if (plan.allRowsLeave) {
     const threw = seenValues.get("leaving: build threw");
     if (threw != null)
       return violation(
