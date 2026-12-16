@@ -5,6 +5,7 @@ import * as path from "path";
 import { HISTORY_SEQUENCE_FLOOR_FILE_NAME } from "@/common/constants/paths";
 import { createMuxMessage } from "@/common/types/message";
 import { HistoryService } from "./historyService";
+import type { SessionFiles } from "./sessionFiles/sessionFiles";
 import { createTestHistoryService } from "./testHistoryService";
 
 // historySequence values are never reused in a workspace: memory citations
@@ -275,6 +276,30 @@ describe("historySequence floor", () => {
     expect(await fs.readFile(target, "utf8")).toBe("keep");
     expect((await fs.lstat(floorPath())).isSymbolicLink()).toBe(false);
     expect(await nextSequence(restart())).toBe(3);
+  });
+
+  // Only a missing floor path is no floor. A link whose lstat fails must not look absent: the
+  // removal would write through it and the floor would read as none.
+  test("a removal whose lstat of a link at the floor path fails never writes through it", async () => {
+    await seed();
+    const target = path.join(store.config.sessionsDir, "elsewhere.json");
+    await fs.writeFile(target, "keep");
+    await fs.symlink(target, floorPath());
+    const lstat = store.files.promises.lstat.bind(store.files.promises);
+    const files: SessionFiles = {
+      ...store.files,
+      promises: {
+        ...store.files.promises,
+        lstat: (async (file: string, ...rest: unknown[]) => {
+          if (path.basename(String(file)) === HISTORY_SEQUENCE_FLOOR_FILE_NAME)
+            throw Object.assign(new Error("EIO: injected"), { code: "EIO" });
+          return (lstat as (...args: unknown[]) => Promise<unknown>)(file, ...rest);
+        }) as SessionFiles["promises"]["lstat"],
+      },
+    };
+    const removed = await new HistoryService(store.config, files).truncateHistory(ws, 1.0);
+    expect(await fs.readFile(target, "utf8")).toBe("keep");
+    if (removed.success) expect(await nextSequence(restart())).toBe(3);
   });
 
   test("a removal replaces an empty directory at the floor path", async () => {
