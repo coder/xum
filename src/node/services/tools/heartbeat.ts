@@ -58,6 +58,22 @@ function isShortInterval(settings: WorkspaceHeartbeatSettings | null): boolean {
   );
 }
 
+/**
+ * The fields a "set" call provides. Strict-mode providers send explicit null for omitted fields,
+ * so null reads as "not provided" (preserve). Individual fields cannot be cleared here;
+ * action='unset' clears everything.
+ */
+function settingsUpdateOf(args: HeartbeatToolArgs): WorkspaceHeartbeatSettingsUpdate {
+  const settingsUpdate: WorkspaceHeartbeatSettingsUpdate = {};
+  if (hasProvided(args, "enabled")) settingsUpdate.enabled = args.enabled;
+  if (hasProvided(args, "intervalMs")) settingsUpdate.intervalMs = args.intervalMs;
+  if (hasProvided(args, "contextMode")) settingsUpdate.contextMode = args.contextMode;
+  if (hasProvided(args, "message")) settingsUpdate.message = args.message;
+  if (hasProvided(args, "trigger")) settingsUpdate.trigger = args.trigger;
+  if (hasProvided(args, "whenBusy")) settingsUpdate.whenBusy = args.whenBusy;
+  return settingsUpdate;
+}
+
 export const createHeartbeatTool: ToolFactory = (config) =>
   tool({
     description: TOOL_DEFINITIONS.heartbeat.description,
@@ -89,29 +105,7 @@ export const createHeartbeatTool: ToolFactory = (config) =>
           return { success: false, error: HEARTBEAT_DELEGATED_WORK_REFUSAL };
         }
 
-        const settingsUpdate: WorkspaceHeartbeatSettingsUpdate = {};
-        if (hasProvided(args, "enabled")) {
-          settingsUpdate.enabled = args.enabled;
-        }
-        if (hasProvided(args, "intervalMs")) {
-          settingsUpdate.intervalMs = args.intervalMs;
-        }
-        if (hasProvided(args, "contextMode")) {
-          settingsUpdate.contextMode = args.contextMode;
-        }
-        if (hasProvided(args, "message")) {
-          settingsUpdate.message = args.message;
-        }
-        // Strict-mode providers send explicit null for omitted fields, so the tool treats
-        // null as "not provided" (preserve). Individual fields cannot be cleared here;
-        // action='unset' clears everything.
-        if (hasProvided(args, "trigger")) {
-          settingsUpdate.trigger = args.trigger;
-        }
-        if (hasProvided(args, "whenBusy")) {
-          settingsUpdate.whenBusy = args.whenBusy;
-        }
-
+        const settingsUpdate = settingsUpdateOf(args);
         const setResult = await heartbeatService.setHeartbeatSettings(workspaceId, settingsUpdate);
         if (!setResult.success) {
           return { success: false, error: setResult.error };
