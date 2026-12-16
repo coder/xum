@@ -149,6 +149,8 @@ interface Send {
     acceptanceOrigin?: "manual" | "automatic";
     synthetic?: true;
     agentInitiated?: true;
+    /** The user's composer route marks its send as a launch (launchToolPolicy.ts). */
+    launchesTurn?: true;
     sealed?: true;
     goalKind?: typeof GOAL_CONTINUATION_KIND;
     goalId?: string;
@@ -210,7 +212,7 @@ const composer = (
 ): Pick<Send, "message" | "options" | "internal" | "hooks"> => ({
   message,
   options: { ...BASE, ...extra, muxMetadata: meta },
-  internal: { ...MANUAL },
+  internal: { ...MANUAL, launchesTurn: true },
   hooks: [],
 });
 const backend = (
@@ -1194,6 +1196,7 @@ function internalOf(group: Group): Record<string, unknown> | undefined {
   const automatic = sends.every(isAutomatic);
   const synthetic = sends.every((send) => send.internal.synthetic === true);
   const agentInitiated = sends.every((send) => send.internal.agentInitiated === true);
+  const launchesTurn = sends.every((send) => send.internal.launchesTurn === true);
   const hooks = hooksOf(group);
   const ids = sends.flatMap(idsOf);
   const preTurn = sends.flatMap((send) => send.internal.preTurnMessages ?? []);
@@ -1204,6 +1207,7 @@ function internalOf(group: Group): Record<string, unknown> | undefined {
     ...(automatic ? { acceptanceOrigin: "automatic" } : {}),
     ...(synthetic ? { synthetic: true } : {}),
     ...(agentInitiated ? { agentInitiated: true } : {}),
+    ...(launchesTurn ? { launchesTurn: true } : {}),
     ...(creator.goalKind !== undefined
       ? { goalKind: creator.goalKind, goalId: creator.goalId }
       : {}),
@@ -2391,6 +2395,7 @@ function statesOf(expected: Expected): Set<string> {
         (flags((send) => send.internal.synthetic === true) > 1 ||
           flags((send) => send.internal.agentInitiated === true) > 1)
     );
+    enter("a batch of mixed launches", flags((send) => send.internal.launchesTurn === true) > 1);
     enter(
       "a batch with a later send's reviews",
       sends.slice(1).some((send) => reviewsOf(metaIn(send)).length > 0)
@@ -2779,8 +2784,8 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every batch of plain sends (sends of one author that join the newest open entry), the dispatch carries the texts joined by a line break, every file in order, the first send's metadata (the first that has any) with every later send's review notes appended in order, the latest send's options, and tool-end if any send asked for it. A pause of goal work in any send stays; otherwise the latest goal policy wins.",
-    authority: `${DOCBLOCK} recordAddMetadata: "Preserve the first muxMetadata per entry"; "A later add's reviews still go to batchedReviews"; metadataWithBatchedReviews: "the transcript row shows review blocks from muxMetadata.reviews"; addInternal: "tool-end is sticky within an entry" and "Explicit pause is sticky within an entry (a batched steer must not unpause)".`,
+      "For every batch of plain sends (sends of one author that join the newest open entry), the dispatch carries the texts joined by a line break, every file in order, the first send's metadata (the first that has any) with every later send's review notes appended in order, the latest send's options, and tool-end if any send asked for it. A pause of goal work in any send stays; otherwise the latest goal policy wins. The dispatch launches its turn exactly when every send in it launches.",
+    authority: `${DOCBLOCK} recordAddMetadata: "Preserve the first muxMetadata per entry"; "A later add's reviews still go to batchedReviews"; metadataWithBatchedReviews: "the transcript row shows review blocks from muxMetadata.reviews"; addInternal: "tool-end is sticky within an entry" and "Explicit pause is sticky within an entry (a batched steer must not unpause)". Maintainer decision (2026-12-16, PR #8763): a batch that mixes a launch with other input launches nothing, so it runs within the last launch's tools.`,
     limits: "Hook-rewritten text is out of scope. Goal timing (enqueuedAtMs) is not judged.",
   },
   histories: histories(
@@ -2793,6 +2798,7 @@ oracleProperty({
       "a batch with one send's cancel state",
       "a batch with empty pre-turn rows",
       "a backend batch of mixed provenance",
+      "a batch of mixed launches",
     ],
     [
       constructedOf(
@@ -2890,6 +2896,13 @@ oracleProperty({
         DEQUEUE,
         DEQUEUE
       ),
+      constructedOf(
+        "a launch then an automatic user send",
+        ["a batch of mixed launches"],
+        addOf("plain"),
+        addOf("automatic user"),
+        DEQUEUE
+      ),
     ]
   ),
   resolve,
@@ -2902,11 +2915,23 @@ oracleProperty({
     "a batch with one send's cancel state",
     "a batch with empty pre-turn rows",
     "a backend batch of mixed provenance",
+    "a batch of mixed launches",
   ]),
   model: predict,
   driver: drive,
   check: checkBatch,
   calibrations: [
+    {
+      name: "the batch takes its first send's launch flag",
+      law: L3,
+      // The plain send launches; the automatic user send it batches with does not.
+      history: { constructed: "a launch then an automatic user send" },
+      corrupt: (trace) =>
+        corruptDispatch(trace, "step 2 dequeue", (dispatch) => ({
+          ...dispatch,
+          internal: { ...dispatch.internal, launchesTurn: true },
+        })),
+    },
     {
       name: "the batch drops a later send's review",
       law: L3,

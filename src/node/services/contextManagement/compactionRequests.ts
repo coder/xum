@@ -10,7 +10,7 @@ import {
 } from "@/common/types/message";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
 import type { AutoModelRoutingRecord } from "@/common/types/autoModelRouting";
-import { launchesTurnFields } from "@/node/services/launchToolPolicy";
+import { launchesTurnFields } from "@/common/utils/launchesTurn";
 
 export function buildAutoCompactionFollowUp(params: {
   messageText: string;

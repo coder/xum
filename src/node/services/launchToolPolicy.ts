@@ -16,16 +16,6 @@ import { findWorkspaceEntry } from "@/node/services/taskUtils";
 
 export type LaunchToolPolicy = NonNullable<WorkspaceConfigEntry["launchToolPolicy"]>;
 
-/** `{ launchesTurn: true }` exactly when `launches` is true: a row or option never says false. */
-export function launchesTurnFields(launches: unknown): { launchesTurn?: true } {
-  return launches === true ? { launchesTurn: true } : {};
-}
-
-/** Whether a send's internal options mark it as a launch. */
-export function launchesTurnOf(internal: { launchesTurn?: boolean } | undefined): boolean {
-  return internal?.launchesTurn === true;
-}
-
 /**
  * The agent's policy for this send: as the definition reads when the send launches its turn,
  * else limited to the workspace's stored launch policy (none stored: the definition's).

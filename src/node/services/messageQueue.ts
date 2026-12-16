@@ -1,7 +1,7 @@
 import type { CompactionReplacementCapture } from "./compactionCancellation";
 import { Err, type Result } from "@/common/types/result";
 import { randomUUID } from "node:crypto";
-import { launchesTurnFields, launchesTurnOf } from "./launchToolPolicy";
+import { launchesTurnFields, launchesTurnOf } from "@/common/utils/launchesTurn";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
 import assert from "@/common/utils/assert";
 import type { FilePart, SendMessageOptions, WorkspaceChatMessage } from "@/common/orpc/types";
