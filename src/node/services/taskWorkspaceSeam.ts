@@ -1020,6 +1020,8 @@ export interface AgentTaskIntegration {
        * called synchronously as the cascade latches the descendant, before any await.
        */
       retireBashMonitorAttention?: (taskId: string) => void;
+      /** A hard Stop: the owners it stops stay quiet as the root does (TaskService). */
+      quietStoppedOwners?: boolean;
     }
   ): Promise<string[]>;
   noteWorkspaceUnarchived(workspaceId: string): Promise<void>;

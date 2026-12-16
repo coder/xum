@@ -18,7 +18,11 @@ import {
 } from "@/constants/terminationTimeouts";
 import { SLOW_STARTUP_WARN_THRESHOLD_MS } from "@/constants/startup";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
-import { STARTUP_RECOVERY_PROBE_TIMEOUT_MS } from "@/constants/startupRecovery";
+import {
+  STARTUP_HARD_STOP_READ_CONCURRENCY,
+  STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+} from "@/constants/startupRecovery";
+import { AsyncSemaphore } from "@/node/utils/concurrency/asyncSemaphore";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import {
@@ -3924,6 +3928,12 @@ interface TreeStopOptions {
   onStopsReleased?: () => Promise<void>;
   /** Each workspace the Stop ends work in, sub-agent or turn target, as it latches or ends it. */
   retireBashMonitorAttention?: (workspaceId: string) => void;
+  /**
+   * A hard Stop of the root (WorkspaceService.interruptStream): every owner it stops, a stopped
+   * sub-agent or the owner of a turn it ends, stays quiet as the root does (markStoppedOwnerQuiet)
+   * until the user or its creator sends to it.
+   */
+  quietStoppedOwners?: boolean;
 }
 
 /** A drain's snapshot plus the owner's config entry, which exists and is not archived. */
@@ -5053,6 +5063,8 @@ export class TaskService implements AgentTaskIntegration {
   private readonly hardStopStampWrites = new Map<string, Promise<void>>();
   /** This process's one read of each persisted hard Stop, by workspace (hardStopReadsOnce). */
   private hardStopReads: ReadonlyMap<string, Promise<void>> | undefined;
+  /** hardStopReadsOnce's removal of the stamps its reads found lifted. */
+  private liftedHardStopsRemoved: Promise<void> = Promise.resolve();
   /**
    * How often each workspace's stopped state was cleared (resetAutoResumeCount): a hard-Stop read
    * that a clear overtook restores nothing (readHardStop).
@@ -15471,6 +15483,7 @@ export class TaskService implements AgentTaskIntegration {
     );
     const stopReleaseDeadlineMs = Date.now() + TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS;
 
+    const quietOwners: string[] = [];
     const interruptedTaskIds: string[] = [];
     const latched: string[] = [];
     const capturedExecutionsById = new Map<
@@ -15488,6 +15501,7 @@ export class TaskService implements AgentTaskIntegration {
       const cfg = this.config.loadConfigOrDefault();
       const index = this.buildAgentTaskIndex(cfg);
       const descendants = this.listStoppedAgentTaskIds(cfg, index, workspaceId, options);
+      quietOwners.push(...this.quietStoppedSubAgents(descendants, options));
       if (descendants.length === 0) {
         return interruptedTaskIds;
       }
@@ -15585,6 +15599,9 @@ export class TaskService implements AgentTaskIntegration {
         }
       }
     } finally {
+      // Unlocked, as the root's own stamp (markHardStop): the marks above already hold in memory.
+      // The owners of the turns the Stop ends are marked by interruptDelegatedTurnsOfTree.
+      const stamped = this.persistHardStops(quietOwners);
       // Phase B (unlocked, bounded, concurrent) then Phase C via recheckWorkspaceStopRelease.
       if (latched.length > 0) {
         await this.runWorkspaceStopCleanup(latched, {
@@ -15597,6 +15614,7 @@ export class TaskService implements AgentTaskIntegration {
       // After Phase B, which stopped the sub-agents below them; on every exit, a tree without
       // sub-agents included.
       await this.interruptDelegatedTurnsOfTree(workspaceId, options);
+      await stamped;
     }
     let stopsReleasedError: { error: unknown } | undefined;
     if (options?.onStopsReleased != null) {
@@ -15627,6 +15645,34 @@ export class TaskService implements AgentTaskIntegration {
 
     if (stopsReleasedError != null) throw stopsReleasedError.error;
     return interruptedTaskIds;
+  }
+
+  /**
+   * The sub-agents a hard Stop stops, each marked quiet as markHardStop marks the root, in Phase A
+   * before the Stop ends anything: a result that lands while the Stop runs starts no turn of them.
+   */
+  private quietStoppedSubAgents(
+    stoppedTaskIds: readonly string[],
+    options: TreeStopOptions | undefined
+  ): readonly string[] {
+    if (options?.quietStoppedOwners !== true) return [];
+    for (const id of stoppedTaskIds) this.markStoppedOwnerQuiet(id);
+    return stoppedTaskIds;
+  }
+
+  /** Each owner's hard-Stop stamp, in parallel (persistHardStop never rejects). */
+  private persistHardStops(workspaceIds: readonly string[]): Promise<void> {
+    return this.writeHardStopStamps(workspaceIds);
+  }
+
+  /**
+   * A stopped owner's quiet, in memory: what the user's hard Stop gives the root
+   * (markParentWorkspaceInterrupted) without its stop epochs or the drop of parked peer sends,
+   * which the Stop's latches already cover. resetAutoResumeCount lifts it.
+   */
+  private markStoppedOwnerQuiet(workspaceId: string): void {
+    this.consecutiveAutoResumes.delete(workspaceId);
+    this.interruptedParentWorkspaceIds.add(workspaceId);
   }
 
   /**
@@ -15689,7 +15735,8 @@ export class TaskService implements AgentTaskIntegration {
       const roots = this.listStopRoots(this.buildAgentTaskIndex(cfg), rootId, options);
       await this.interruptActiveTurnsOf(
         listStopReach(cfg, roots),
-        options?.retireBashMonitorAttention
+        options?.retireBashMonitorAttention,
+        options?.quietStoppedOwners === true ? rootId : undefined
       );
     } catch (error: unknown) {
       log.error("Failed to interrupt the delegated turns of a stopped tree", { rootId, error });
@@ -15706,12 +15753,43 @@ export class TaskService implements AgentTaskIntegration {
    */
   private async interruptActiveTurnsOf(
     owners: readonly string[],
-    retireBashMonitorAttention: ((workspaceId: string) => void) | undefined
+    retireBashMonitorAttention: ((workspaceId: string) => void) | undefined,
+    /** A hard Stop's root: the owners of the turns it ends, the root aside, are quieted. */
+    quietRootId?: string
   ): Promise<void> {
     const turns = await this.listActiveTurnsOwnedBy(owners);
     for (const turn of turns) retireBashMonitorAttention?.(turn.workspaceId);
-    await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
+    const quieted = this.quietTurnOwners(turns, quietRootId);
+    try {
+      await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
+      await quieted.stamped;
+    } finally {
+      quieted.release();
+    }
     if (turns.length > 0) this.scheduleMaybeStartQueuedTasks();
+  }
+
+  /**
+   * A hard Stop's turn owners, marked quiet as its stopped sub-agents are, before their turns end,
+   * then stamped. They come from the one listing of the Stop's turns, after Phase B, as before the
+   * marks existed: the Stop's containment of its sub-agents never waits on that read. So a turn
+   * owner's quiet starts at that listing, not at the Stop.
+   */
+  private quietTurnOwners(
+    turns: readonly WorkspaceTurnTaskHandleRecord[],
+    quietRootId: string | undefined
+  ): { stamped: Promise<void>; release: () => void } {
+    if (quietRootId == null) return { stamped: Promise.resolve(), release: () => undefined };
+    const owners = [
+      ...new Set(turns.map((turn) => turn.ownerWorkspaceId).filter((id) => id !== quietRootId)),
+    ];
+    // Fenced as Phase A fences a stopped sub-agent, synchronously after the listing: the epoch
+    // bump makes a wake already preparing for the owner fail its admission, and the latch refuses
+    // a new one until the turns ended and the stamps are written.
+    for (const owner of owners) this.bumpWorkspaceStopEpoch(owner);
+    const release = this.taskStopLatch.latchWorkspaceStopsInProgress(owners);
+    for (const owner of owners) this.markStoppedOwnerQuiet(owner);
+    return { stamped: this.persistHardStops(owners), release };
   }
 
   /** The active turns `owners` own. */
@@ -21333,58 +21411,85 @@ export class TaskService implements AgentTaskIntegration {
 
   /** AgentTaskIntegration (see its doc). A failed write deletes the key: the Stop then lasts as long as memory. */
   persistHardStop(workspaceId: string): Promise<void> {
+    return this.writeHardStopStamps([workspaceId]);
+  }
+
+  /**
+   * Stamps every row of `workspaceIds` with one hard Stop in one config edit, after each row's
+   * earlier hard-Stop writes: a Stop over many owners rewrites the config once, not once per owner.
+   * A failed write deletes the keys, so the Stop lasts as long as memory.
+   */
+  private writeHardStopStamps(workspaceIds: readonly string[]): Promise<void> {
+    const ids = [...new Set(workspaceIds)];
+    if (ids.length === 0) return Promise.resolve();
     const hardStoppedAt = getIsoNow();
-    return this.chainHardStopWrite(workspaceId, async () => {
+    return this.chainHardStopWrites(ids, async () => {
       try {
-        await this.editWorkspaceEntry(
-          workspaceId,
-          (workspace) => {
-            workspace.hardStoppedAt = hardStoppedAt;
-          },
-          { allowMissing: true }
-        );
+        await this.editHardStopStamps(ids, (workspace) => {
+          workspace.hardStoppedAt = hardStoppedAt;
+        });
       } catch (error: unknown) {
         log.warn("Failed to persist a hard Stop; it lasts until Xum restarts", {
-          workspaceId,
+          workspaceIds: ids,
           error: getErrorMessage(error),
         });
-        await this.deleteHardStopStamp(workspaceId);
+        await this.deleteHardStopStamps(ids);
       }
     });
   }
 
   /** AgentTaskIntegration (see its doc). */
   liftHardStop(workspaceId: string): Promise<void> {
-    return this.chainHardStopWrite(workspaceId, () => this.deleteHardStopStamp(workspaceId));
+    return this.chainHardStopWrites([workspaceId], () => this.deleteHardStopStamps([workspaceId]));
   }
 
-  private async deleteHardStopStamp(workspaceId: string): Promise<void> {
+  /** Deletes the rows' stamps in one config edit, each only while `keep` (by default always). */
+  private async deleteHardStopStamps(
+    workspaceIds: readonly string[],
+    keep: (workspace: WorkspaceConfigEntry) => boolean = () => true
+  ): Promise<void> {
     try {
-      await this.editWorkspaceEntry(
-        workspaceId,
-        (workspace) => {
-          delete workspace.hardStoppedAt;
-        },
-        { allowMissing: true }
-      );
+      await this.editHardStopStamps(workspaceIds, (workspace) => {
+        if (keep(workspace)) delete workspace.hardStoppedAt;
+      });
     } catch (error: unknown) {
-      log.warn("Failed to delete a hard Stop from its row", {
-        workspaceId,
+      log.warn("Failed to delete a hard Stop from its rows", {
+        workspaceIds,
         error: getErrorMessage(error),
       });
     }
   }
 
-  /** Runs `write` after the workspace's earlier hard-Stop writes, so the last one wins. */
-  private chainHardStopWrite(workspaceId: string, write: () => Promise<void>): Promise<void> {
-    const next: Promise<void> = (this.hardStopStampWrites.get(workspaceId) ?? Promise.resolve())
+  /** One config edit over the rows of `workspaceIds` that still exist. */
+  private async editHardStopStamps(
+    workspaceIds: readonly string[],
+    edit: (workspace: WorkspaceConfigEntry) => void
+  ): Promise<void> {
+    const ids = new Set(workspaceIds);
+    await this.config.editConfig((config) => {
+      for (const project of config.projects.values()) {
+        for (const workspace of project.workspaces) {
+          if (workspace.id != null && ids.has(workspace.id)) edit(workspace);
+        }
+      }
+      return config;
+    });
+  }
+
+  /** Runs `write` after the rows' earlier hard-Stop writes, so the last one wins for each row. */
+  private chainHardStopWrites(
+    workspaceIds: readonly string[],
+    write: () => Promise<void>
+  ): Promise<void> {
+    const earlier = workspaceIds.map((id) => this.hardStopStampWrites.get(id) ?? Promise.resolve());
+    const next: Promise<void> = Promise.all(earlier)
       .then(write)
       .finally(() => {
-        if (this.hardStopStampWrites.get(workspaceId) === next) {
-          this.hardStopStampWrites.delete(workspaceId);
+        for (const id of workspaceIds) {
+          if (this.hardStopStampWrites.get(id) === next) this.hardStopStampWrites.delete(id);
         }
       });
-    this.hardStopStampWrites.set(workspaceId, next);
+    for (const id of workspaceIds) this.hardStopStampWrites.set(id, next);
     return next;
   }
 
@@ -21396,36 +21501,116 @@ export class TaskService implements AgentTaskIntegration {
    */
   private async hardStopsRefilled(): Promise<void> {
     await Promise.all(this.hardStopReadsOnce().values());
+    // Bounded as each read is: a config write that never settles must not hold startup recovery.
+    // The write stays in its chain (chainHardStopWrites), so a later stamp or lift orders after it.
+    const removed = await raceWithAbortAndTimeout(this.liftedHardStopsRemoved, {
+      timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+    });
+    if (removed.kind !== "ok") {
+      log.warn("Removing lifted hard Stops did not finish in time; startup goes on");
+    }
   }
 
   /**
-   * Starts this process's read of each persisted hard Stop, once: one read per stamped row, in
-   * parallel, so a row whose history never answers delays only its own workspace's drains.
+   * Starts this process's read of each persisted hard Stop, once: one read per stamped row, at most
+   * STARTUP_HARD_STOP_READ_CONCURRENCY scans at a time, so a row whose history never answers delays
+   * only its own workspace's drains for at most the read's bound (readHardStopInPool). Once every read
+   * settled, the stamps that no longer hold are removed (removeLiftedHardStops).
    */
   private hardStopReadsOnce(): ReadonlyMap<string, Promise<void>> {
     if (this.hardStopReads != null) return this.hardStopReads;
     const reads = new Map<string, Promise<void>>();
+    const lifted = new Map<string, string>();
+    const pool = new AsyncSemaphore(STARTUP_HARD_STOP_READ_CONCURRENCY);
     const config = this.config.loadConfigOrDefault();
     for (const row of [...config.projects.values()].flatMap((project) => project.workspaces)) {
       const stoppedAt = hardStopTimeOf(row);
-      if (row.id == null || stoppedAt == null) continue;
-      reads.set(row.id, this.readHardStop(row.id, stoppedAt));
+      const { id, hardStoppedAt } = row;
+      if (id == null || stoppedAt == null || hardStoppedAt == null) continue;
+      reads.set(
+        id,
+        this.readHardStopInPool(pool, id, stoppedAt).then((holds) => {
+          if (!holds) lifted.set(id, hardStoppedAt);
+        })
+      );
     }
     this.hardStopReads = reads;
+    this.liftedHardStopsRemoved = Promise.all(reads.values()).then(() =>
+      this.removeLiftedHardStops(lifted)
+    );
     return reads;
+  }
+
+  /**
+   * The stamps a startup read found the user typed after, in one config edit: a resumed row costs
+   * no read at the next start. A row stamped again since (another value) keeps its new stamp.
+   */
+  private async removeLiftedHardStops(lifted: ReadonlyMap<string, string>): Promise<void> {
+    if (lifted.size === 0) return;
+    const ids = [...lifted.keys()];
+    await this.chainHardStopWrites(ids, () =>
+      this.deleteHardStopStamps(
+        ids,
+        (workspace) => workspace.id != null && workspace.hardStoppedAt === lifted.get(workspace.id)
+      )
+    );
+  }
+
+  /**
+   * One row's read through the pool. Its slot is freed only once the history scan itself settles:
+   * the scan takes no abort signal, so one the read gave up on (readHardStop's bound) still holds
+   * its file, and the pool must count it, or stalled scans would pile up past its size. The wait
+   * for a slot is bounded as the read is: a pool held by scans that never answer fails the rows
+   * queued behind them closed (holding) instead of holding startup recovery.
+   */
+  private async readHardStopInPool(
+    pool: AsyncSemaphore,
+    workspaceId: string,
+    stoppedAt: number
+  ): Promise<boolean> {
+    // Taken when the read is queued: a user's or creator's send that lands while the read waits
+    // for a slot clears the stop too (resetAutoResumeCount), and must not be undone.
+    const clears = this.stoppedStateClears.get(workspaceId) ?? 0;
+    const acquiring = pool.acquire();
+    const acquired = await raceWithAbortAndTimeout(acquiring, {
+      timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+    });
+    if (acquired.kind !== "ok") {
+      // A slot that frees later goes straight to the next queued read.
+      acquiring.then(
+        (late) => late.release(),
+        () => undefined
+      );
+      log.warn("No hard-Stop read slot freed in time; the workspace stays stopped", {
+        workspaceId,
+      });
+      this.restoreHardStop(workspaceId, clears);
+      return true;
+    }
+    const slot = acquired.value;
+    const scan = this.hardStopStillHolds(workspaceId, stoppedAt);
+    scan.then(
+      () => slot.release(),
+      () => slot.release()
+    );
+    return await this.readHardStop(workspaceId, scan, clears);
   }
 
   /**
    * One row's read, bounded: a history that does not answer within the bound (a FIFO, a hung
    * mount) or fails counts as holding, which fails closed for that workspace only.
    */
-  private async readHardStop(workspaceId: string, stoppedAt: number): Promise<void> {
+  private async readHardStop(
+    workspaceId: string,
+    scan: Promise<boolean>,
+    /** stoppedStateClears when the read was queued (readHardStopInPool). */
+    clears: number
+  ): Promise<boolean> {
     // A user send that lands during the read clears the stop after the read took its snapshot
     // (a history scan holds no lock while it reads), so its answer is stale then.
-    const clears = this.stoppedStateClears.get(workspaceId) ?? 0;
     let holds = true;
     try {
-      const read = await raceWithAbortAndTimeout(this.hardStopStillHolds(workspaceId, stoppedAt), {
+      const read = await raceWithAbortAndTimeout(scan, {
         timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
       });
       holds = read.kind !== "ok" || read.value;
@@ -21435,7 +21620,17 @@ export class TaskService implements AgentTaskIntegration {
         error: getErrorMessage(error),
       });
     }
-    if (holds && clears === (this.stoppedStateClears.get(workspaceId) ?? 0)) {
+    if (holds) this.restoreHardStop(workspaceId, clears);
+    return holds;
+  }
+
+  /**
+   * Marks a workspace whose persisted hard Stop holds stopped again, unless a send cleared its
+   * stop since the read was queued (`clears`, see readHardStopInPool): that send came after the
+   * stop the read is about. Every path that reads a stop as holding restores it here.
+   */
+  private restoreHardStop(workspaceId: string, clears: number): void {
+    if (clears === (this.stoppedStateClears.get(workspaceId) ?? 0)) {
       this.interruptedParentWorkspaceIds.add(workspaceId);
     }
   }
