@@ -18,6 +18,19 @@ function phraseLength(text: string, due: boolean): number {
   return /[\uD800-\uDBFF]$/u.test(prefix) ? prefix.length - 1 : prefix.length;
 }
 
+function cancelableIterator<T>(
+  stream: AsyncIterable<T>,
+  signal: AbortSignal
+): AsyncIterator<T, unknown> {
+  const iterator = stream[Symbol.asyncIterator]();
+  const cancel = () => {
+    iterator.return?.().catch(() => undefined);
+  };
+  if (signal.aborted) cancel();
+  else signal.addEventListener("abort", cancel, { once: true });
+  return iterator;
+}
+
 export class LiveSpeech {
   private context: AudioContext | undefined;
   private pending = "";
@@ -77,9 +90,7 @@ export class LiveSpeech {
     this.onError(message);
   }
 
-  private pump(due = false): void {
-    // One stream at a time, at most one synthesized phrase ahead of playback.
-    if (!this.context || this.request || this.phraseEnds.size >= 2) return;
+  private nextPhrase(due: boolean): string | undefined {
     this.pending = this.pending.trimStart();
     if (!this.pending) return;
     const length = phraseLength(this.pending, due);
@@ -94,12 +105,20 @@ export class LiveSpeech {
     this.timer = undefined;
     const text = this.pending.slice(0, length).trim();
     this.pending = this.pending.slice(length);
+    return text;
+  }
+
+  private pump(due = false): void {
+    // One stream at a time, at most one synthesized phrase ahead of playback.
+    if (!this.context || this.request || this.phraseEnds.size >= 2) return;
+    const text = this.nextPhrase(due);
+    if (!text) return;
     this.request = new AbortController();
     const { signal } = this.request;
     this.speak(this.context, text, signal).then(
       (last) => {
         if (signal.aborted) return;
-        if (last && this.sources.has(last)) this.phraseEnds.add(last);
+        if (this.sources.has(last)) this.phraseEnds.add(last);
         this.request = undefined;
         this.pump();
       },
@@ -114,21 +133,12 @@ export class LiveSpeech {
   private async speak(context: AudioContext, text: string, signal: AbortSignal) {
     const { model, voice } = this.preferences;
     const stream = await this.api.voice.speak({ text, model, voice }, { signal });
-    const iterator = stream[Symbol.asyncIterator]();
-    const cancel = () => {
-      iterator.return?.().catch(() => undefined);
-    };
-    if (signal.aborted) {
-      cancel();
-      return;
-    }
-    signal.addEventListener("abort", cancel, { once: true });
-
+    const iterator = cancelableIterator(stream, signal);
     let carry = "";
     let last: AudioBufferSourceNode | undefined;
-    while (true) {
+    while (!signal.aborted) {
       const { done, value } = await iterator.next();
-      if (signal.aborted) return;
+      signal.throwIfAborted();
       if (done) break;
       if (value.type === "error") throw new Error("Speech request failed");
       const bytes = carry + atob(value.audioBase64);
