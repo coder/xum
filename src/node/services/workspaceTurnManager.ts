@@ -1056,6 +1056,14 @@ function claimParallelSlot(
   );
 }
 
+/**
+ * The prompt that continues a disposable target's turn after a restart, as a running sub-agent's
+ * restart prompt does (TaskService.sendStartupRestartNudge).
+ */
+const WORKSPACE_TURN_RESTART_PROMPT =
+  "Xum restarted while this turn was running. Continue where you left off. " +
+  "When you have a final answer, return it in your final assistant message.";
+
 /** Marker persisted by settleStaleWorkspaceTurn when restart recovery interrupts a handle. */
 const WORKSPACE_TURN_STALE_RESTART_ERROR = "Workspace turn interrupted after restart";
 /** Statuses that occupy a task slot; the global turn counts read only these. */
@@ -1732,6 +1740,10 @@ export class WorkspaceTurnManager {
    */
   parallelSlotRecheckMs = 10_000;
   private parallelSlotRecheck: ReturnType<typeof setInterval> | undefined;
+  /** When this backend started: a turn record written before it is a restart's. */
+  private readonly startedAtMs = Date.now();
+  /** This backend's one pass over the turns a restart left running in disposable targets. */
+  private restartRedrives: Promise<void> | undefined;
   private readonly activeWorkspaceTurnHandleByWorkspaceId = new LiveWorkspaceTurnRegistrations(
     (workspaceId, replacedHandleId) =>
       this.taskHost.onWorkspaceTurnRegistered(workspaceId, replacedHandleId),
@@ -6702,9 +6714,10 @@ export class WorkspaceTurnManager {
    * as active (a new turn would otherwise queue behind it until a later call settles it).
    */
   private async settleStaleWorkspaceTurn(
-    record: WorkspaceTurnTaskHandleRecord
+    staleRecord: WorkspaceTurnTaskHandleRecord
   ): Promise<"keep" | undefined> {
-    if (!isActiveWorkspaceTurnTaskStatus(record.status)) {
+    const record = await this.afterRestartRedrive(staleRecord);
+    if (record == null || !isActiveWorkspaceTurnTaskStatus(record.status)) {
       return;
     }
     // Admission exclusion also covers sends whose user row is not durable yet.
@@ -6766,6 +6779,203 @@ export class WorkspaceTurnManager {
         error: new Error(WORKSPACE_TURN_STALE_RESTART_ERROR),
       },
     });
+  }
+
+  /**
+   * The restart pass for disposable targets (redriveRestartedDisposableTurns) decides a turn that
+   * a restart left running in one before any stale settlement can: a drain or a read can reach
+   * settleStaleWorkspaceTurn before task recovery runs (startup starts durable watchers first).
+   * Returns the record as it reads after the pass. A kept target's turn keeps the stale path: the
+   * sweep settles it interrupted, and the target's own startup auto-retry continues it.
+   */
+  private async afterRestartRedrive(
+    record: WorkspaceTurnTaskHandleRecord
+  ): Promise<WorkspaceTurnTaskHandleRecord | null> {
+    if (!this.isRestartedDisposableTurn(record)) return record;
+    await this.redriveRestartedDisposableTurns();
+    return await this.taskHandleStore.getWorkspaceTurn(record.ownerWorkspaceId, record.handleId);
+  }
+
+  /**
+   * A turn running in a disposable target (the handle's disposableWorkspace marker) whose record
+   * was last written before this backend started. The pass's own charge rewrites the record, so a
+   * turn is a candidate once.
+   */
+  private isRestartedDisposableTurn(record: WorkspaceTurnTaskHandleRecord): boolean {
+    return (
+      record.disposableWorkspace === true &&
+      record.status === "running" &&
+      Date.parse(record.updatedAt) <= this.startedAtMs
+    );
+  }
+
+  /**
+   * Task recovery's re-drive of the turns a restart left running in disposable targets, run once
+   * per backend by whichever comes first: task recovery, or a stale settlement of one of those
+   * turns. Each goes on in place on its handle, as a running sub-agent does, or is left to the
+   * stale settlement (interrupted) when nothing can continue it. Never rejects.
+   */
+  redriveRestartedDisposableTurns(): Promise<void> {
+    this.restartRedrives ??= this.redriveRestartedTurns().catch((error: unknown) => {
+      log.warn("Workspace turn restart re-drive failed", { error: getErrorMessage(error) });
+    });
+    return this.restartRedrives;
+  }
+
+  private async redriveRestartedTurns(): Promise<void> {
+    const records = await this.taskHandleStore.listAllWorkspaceTurns({ statuses: ["running"] });
+    for (const record of records) {
+      if (!this.isRestartedDisposableTurn(record)) continue;
+      try {
+        await this.redriveRestartedTurn(record);
+      } catch (error: unknown) {
+        log.warn("Workspace turn restart re-drive failed", {
+          handleId: record.handleId,
+          error: getErrorMessage(error),
+        });
+      }
+    }
+  }
+
+  /**
+   * One restarted turn. Live work in the target (a watcher's wake turn inherits the open turn's
+   * correlation) already continues it: the handle is registered and nothing is sent. Left to the
+   * stale settlement: a gone or archived target, a gone owner, an owner a hard Stop holds, no
+   * anchor row of the turn, an ending history already holds, another backend's turn, or a send
+   * that fails. A spent recovery budget settles the turn error.
+   */
+  private async redriveRestartedTurn(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    if (await this.isLiveWorkspaceTurn(record)) {
+      this.registerRestartedTurn(record);
+      return;
+    }
+    const anchors = await this.restartRedriveAnchors(record);
+    if (anchors.length === 0) return;
+    if ((await this.recoverTerminalWorkspaceTurnFromHistory(record)) != null) return;
+    if ((await this.acquireTurnOwnerLock(record.handleId)) !== "held") return;
+    const charge = await this.chargeRestartRedrive(record);
+    if (charge === "stale") return;
+    if (charge === "exhausted") {
+      const error = recoveryLimitErrorMessage("final_response", undefined);
+      await this.settleWorkspaceTurn({
+        cause: { kind: "stale-restart" },
+        record,
+        next: { ...record, status: "error", updatedAt: getIsoNow(), error },
+        waiterSettlement: { status: "error", error: new Error(error) },
+      });
+      return;
+    }
+    this.registerRestartedTurn(record);
+    const sent = await this.sendRestartPrompt(record, anchors, charge);
+    if (
+      !sent.success &&
+      this.activeWorkspaceTurnHandleByWorkspaceId.get(record.workspaceId)?.handleId ===
+        record.handleId
+    ) {
+      this.activeWorkspaceTurnHandleByWorkspaceId.delete(record.workspaceId);
+    }
+  }
+
+  /** The turn's anchor rows when its target, owner and the owner's stop allow a re-drive. */
+  private async restartRedriveAnchors(
+    record: WorkspaceTurnTaskHandleRecord
+  ): Promise<MuxMessage[]> {
+    const cfg = this.config.loadConfigOrDefault();
+    const target = findWorkspaceEntry(cfg, record.workspaceId)?.workspace;
+    if (
+      target == null ||
+      isWorkspaceArchived(target.archivedAt, target.unarchivedAt) ||
+      findWorkspaceEntry(cfg, record.ownerWorkspaceId) == null ||
+      (await this.taskHost.isWorkspaceHardStopped(record.ownerWorkspaceId))
+    ) {
+      return [];
+    }
+    const history = await this.historyService.getHistoryFromLatestBoundary(record.workspaceId);
+    if (!history.success) return [];
+    return history.data.filter(
+      (message) =>
+        message.role === "user" &&
+        this.isWorkspaceTurnAnchorForRecord(record, {
+          role: message.role,
+          metadata: message.metadata as Record<string, unknown> | undefined,
+        })
+    );
+  }
+
+  /** Charges the re-drive to the turn's recovery budget before the send (as askTurnToFinish does). */
+  private async chargeRestartRedrive(
+    record: WorkspaceTurnTaskHandleRecord
+  ): Promise<{ stopEpoch: number } | "exhausted" | "stale"> {
+    return await this.workspaceTurnSettlementLocks.withLock(record.handleId, async () => {
+      const current = await this.taskHandleStore.getWorkspaceTurn(
+        record.ownerWorkspaceId,
+        record.handleId
+      );
+      if (current?.turnId !== record.turnId || current.updatedAt !== record.updatedAt) {
+        return "stale";
+      }
+      const attempts = current.recoveryAttempts ?? 0;
+      if (attempts >= MAX_TASK_RECOVERY_ATTEMPTS) return "exhausted";
+      await this.taskHandleStore.upsertWorkspaceTurn({
+        ...current,
+        updatedAt: getIsoNow(),
+        recoveryAttempts: attempts + 1,
+      });
+      return { stopEpoch: this.taskHost.getWorkspaceStopEpoch(record.workspaceId) };
+    });
+  }
+
+  private registerRestartedTurn(record: WorkspaceTurnTaskHandleRecord): void {
+    this.activeWorkspaceTurnHandleByWorkspaceId.set(record.workspaceId, {
+      handleId: record.handleId,
+      ownerWorkspaceId: record.ownerWorkspaceId,
+      accepted: true,
+      createdAt: record.createdAt,
+    });
+  }
+
+  /**
+   * The restart prompt, sent into the turn as its recovery prompt is
+   * (sendWorkspaceTurnRecoveryPrompt): the turn's correlation, the launch's agent pin, model,
+   * agent and thinking level, hidden (synthetic, not uiVisible), and accepted before its stream
+   * starts, so startup is not held by it.
+   */
+  private async sendRestartPrompt(
+    record: WorkspaceTurnTaskHandleRecord,
+    anchors: readonly MuxMessage[],
+    charge: { stopEpoch: number }
+  ): Promise<Result<void, SendMessageError>> {
+    const launch = anchors.at(-1)?.metadata?.retrySendOptions;
+    const result = await this.workspaceService.sendMessage(
+      record.workspaceId,
+      WORKSPACE_TURN_RESTART_PROMPT,
+      {
+        ...turnLaunchAgentPin(anchors.map((anchor) => anchor.metadata?.retrySendOptions)),
+        model: coerceNonEmptyString(launch?.model) ?? record.modelString ?? defaultModel,
+        agentId: coerceNonEmptyString(launch?.agentId) ?? TASK_RECOVERY_FALLBACK_AGENT_ID,
+        ...(launch?.thinkingLevel != null ? { thinkingLevel: launch.thinkingLevel } : {}),
+        muxMetadata: this.buildWorkspaceTurnMuxMetadata(record),
+        // The prompt continues the turn: it must not save the turn's agent on its target.
+        skipAiSettingsPersistence: true,
+        queueDispatchMode: "turn-end",
+      },
+      {
+        acceptanceOrigin: "automatic",
+        synthetic: true,
+        agentInitiated: true,
+        workspaceTurnContinuation: true,
+        startStreamInBackground: true,
+        admissionStale: this.recoveryPromptAdmissionStale(record, charge.stopEpoch),
+      }
+    );
+    if (!result.success) {
+      log.warn("Workspace turn restart prompt was not sent", {
+        handleId: record.handleId,
+        workspaceId: record.workspaceId,
+        error: formatSendMessageError(result.error).message,
+      });
+    }
+    return result;
   }
 
   /**

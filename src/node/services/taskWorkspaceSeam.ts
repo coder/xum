@@ -1004,6 +1004,8 @@ export interface AgentTaskIntegration {
   persistHardStop(workspaceId: string): Promise<void>;
   /** Deletes the row's hard Stop, after any earlier stamp write of it: the Stop failed. */
   liftHardStop(workspaceId: string): Promise<void>;
+  /** Whether a hard Stop holds the workspace, its persisted one read back after a restart. */
+  isWorkspaceHardStopped(workspaceId: string): Promise<boolean>;
   latchHardInterruptCascade(workspaceId: string): (() => void) | undefined;
   terminateAllDescendantAgentTasks(
     workspaceId: string,
@@ -1208,7 +1210,10 @@ export interface WorkspaceTurnTaskHost {
 
 export type WorkspaceTurnManagerHost = Pick<
   AgentTaskIntegration,
-  "withTaskTreeLifecycleLock" | "heldWorkspaceTurnCorrelation" | "getWorkspaceStopEpoch"
+  | "withTaskTreeLifecycleLock"
+  | "heldWorkspaceTurnCorrelation"
+  | "getWorkspaceStopEpoch"
+  | "isWorkspaceHardStopped"
 > &
   WorkspaceTurnTaskHost;
 

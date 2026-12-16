@@ -6905,6 +6905,8 @@ export class TaskService implements AgentTaskIntegration {
     // Scheduled, not awaited: launches are ordinary runtime work that already races clients
     // (reservation is a CAS on `queued`), and the re-drives below only touch snapshot candidates.
     if (startupRecoveryCancelled(options, "queue-drain")) return;
+    // Before the sweep below: a turn a restart left running in a disposable target goes on.
+    await this.getWorkspaceTurnManager().redriveRestartedDisposableTurns();
     // The drain sweeps stale workspace turns even with an empty queue (see the field's comment).
     this.staleTurnSweepRequestedGeneration += 1;
     this.scheduleMaybeStartQueuedTasks();
@@ -21237,6 +21239,12 @@ export class TaskService implements AgentTaskIntegration {
         await this.deleteHardStopStamp(workspaceId);
       }
     });
+  }
+
+  /** AgentTaskIntegration (see its doc). */
+  async isWorkspaceHardStopped(workspaceId: string): Promise<boolean> {
+    await this.hardStopReadsOnce().get(workspaceId);
+    return this.interruptedParentWorkspaceIds.has(workspaceId);
   }
 
   /** AgentTaskIntegration (see its doc). */

@@ -100,6 +100,7 @@ function createWorkspaceTurnManagerHost(
       stopEpochs.set(workspaceId, (stopEpochs.get(workspaceId) ?? 0) + 1);
     },
     getWorkspaceStopEpoch: (workspaceId) => stopEpochs.get(workspaceId) ?? 0,
+    isWorkspaceHardStopped: () => Promise.resolve(false),
     onWorkspaceTurnRegistrationReleased: () => undefined,
     onWorkspaceTurnRegistered: () => undefined,
     countActiveAgentTasks: (cfg) =>
