@@ -37,10 +37,14 @@
  * row with `compactionBoundary: true`, `compacted` of true, user, idle or heartbeat and a positive
  * integer epoch, or an assistant row with `contextBoundaryKind: "reset"`), or just past the latest
  * reset floor (a user row with that reset kind, or an unreadable line holding the reset marker),
- * across the archive and then chat.jsonl. The sequence: a new row's `historySequence` is a safe
- * integer above every safe non-negative sequence a row or the floor file's `next - 1` held, where
- * a floor `next` of exactly 2^53 holds Number.MAX_SAFE_INTEGER; other unsafe, negative,
- * fractional and non-numeric values count for nothing and come back unchanged.
+ * across the archive and then chat.jsonl. A durable compaction boundary whose line is over the
+ * service's boundary ceiling (SESSION_HISTORY_MAX_BOUNDARY_ROW_BYTES unless the oracle sets a
+ * smaller one) is no start; it is still a row. The oracle sets 3 MiB, above the 1 MiB line limit,
+ * since one read of a boundary over the default 64 MiB outlasts the driver's deadline. The
+ * sequence: a new row's `historySequence` is a safe integer above every safe non-negative sequence
+ * a row or the floor file's `next - 1` held, where a floor `next` of exactly 2^53 holds
+ * Number.MAX_SAFE_INTEGER; other unsafe, negative, fractional and non-numeric values count for
+ * nothing and come back unchanged.
  *
  * For every chat.jsonl and archive of the grammar, getHistoryFromLatestBoundary returns exactly the
  * rows from the start on in file order, getHistoryWindowFromLatestBoundary the newest of them (the
@@ -296,12 +300,21 @@ const SEQUENCE_VALUES: Record<
  * a line that, last in a file after another line, puts that line's newline at the first byte of
  * the provider scan's last 64 KiB chunk.
  */
+/**
+ * The services' boundary row ceiling (HistoryServiceParts.boundaryRowCeiling). It lies above the
+ * 1 MiB line limit, so the 1 MiB + 1 boundary is still re-read, and at the 3 MiB size, so the
+ * grammar holds a boundary exactly at it and one a byte over. At the default (64 MiB) one provider
+ * read of a boundary over it took 15 to 32 s, past the driver's deadline.
+ */
+const BOUNDARY_ROW_CEILING = 3 * SESSION_HISTORY_MAX_LINE_BYTES;
+
 const SIZES = [
   { name: "normal", bytes: 0 },
   { name: "1 MiB", bytes: SESSION_HISTORY_MAX_LINE_BYTES },
   { name: "1 MiB + 1", bytes: SESSION_HISTORY_MAX_LINE_BYTES + 1 },
-  { name: "3 MiB", bytes: 3 * SESSION_HISTORY_MAX_LINE_BYTES },
+  { name: "3 MiB", bytes: BOUNDARY_ROW_CEILING },
   { name: "scan chunk - 2", bytes: SESSION_HISTORY_SCAN_CHUNK_BYTES - 2 },
+  { name: "3 MiB + 1", bytes: BOUNDARY_ROW_CEILING + 1 },
 ] as const;
 
 const nested = (depth: number): unknown => {
@@ -781,7 +794,7 @@ const lineHistory: fc.Arbitrary<LineHistory> = fc.record({
   // into every campaign.
   size: fc.oneof(
     { arbitrary: fc.constant(0), weight: 39 },
-    { arbitrary: fc.constantFrom(1, 2, 3, 4), weight: 1 }
+    { arbitrary: fc.constantFrom(1, 2, 3, 4, 5), weight: 1 }
   ),
   sequence: fc.constantFrom(0, 0, 0, 0, 0, 0, ...SEQUENCES.map((_, index) => index)),
 });
@@ -1194,9 +1207,13 @@ function expectedReads(
   };
 }
 
+/** What a reader takes a line for: a boundary over the boundary row ceiling is no start, a row. */
+const readKind = (line: PlanLine): Kind =>
+  line.kind === "boundary" && line.bytes.length > BOUNDARY_ROW_CEILING ? "row" : line.kind;
+
 const modelLines = (plan: FilePlan): ModelLine[] =>
   [...(plan.archive ?? []), ...(plan.chat ?? [])].map((line) => ({
-    kind: line.kind,
+    kind: readKind(line),
     read: line.read,
     role: line.role,
     counted: line.bytes.length > 0,
@@ -1366,6 +1383,10 @@ function heldLocks(locks: SessionLocks, reentered: string[]): SessionLocks {
   };
 }
 
+const CEILING_PARTS = { boundaryRowCeiling: BOUNDARY_ROW_CEILING };
+const DECISION_BOUNDARY_CEILING =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (P4): a durable compaction boundary over the service's boundary ceiling is no start, and the oracle lowers the ceiling through HistoryServiceParts.boundaryRowCeiling.";
+
 /** `wrap`, when given, is a layer under the counting one (the reclaim law's successor). */
 async function openRoot(
   plan: FilePlan,
@@ -1420,8 +1441,8 @@ async function openRoot(
     getSessionDir: (workspaceId: string) => path.join(created.config.sessionsDir, workspaceId),
   };
   return {
-    service: new HistoryService(created.config, counted.files, locks),
-    restart: () => new HistoryService(located, counted.files, locks),
+    service: new HistoryService(created.config, counted.files, locks, CEILING_PARTS),
+    restart: () => new HistoryService(located, counted.files, locks, CEILING_PARTS),
     dir,
     root: created.tempDir,
     lockPath: historyWriteLockPath(created.config.rootDir, WS),
@@ -1645,12 +1666,18 @@ function byteWindowReached(lines: readonly ModelLine[], maxBytes: number | undef
 const fileReached = (plan: FilePlan): string[] => {
   const lines = [...(plan.archive ?? []), ...(plan.chat ?? [])];
   const model = modelLines(plan);
-  const chatModel = (plan.chat ?? []).map((line) => line.kind);
+  const chatModel = (plan.chat ?? []).map(readKind);
   const tight = windowOf(model, plan.window);
   const lastChat = plan.chat?.at(-1);
-  const newestStartIndex = (plan.chat ?? []).findLastIndex((line) => STARTS.has(line.kind));
+  const newestStartIndex = (plan.chat ?? []).findLastIndex((line) => STARTS.has(readKind(line)));
   const newestStart = plan.chat?.[newestStartIndex];
   return [
+    ...(newestStart?.kind === "boundary" && newestStart.bytes.length === BOUNDARY_ROW_CEILING
+      ? ["provider read starts at a boundary at the ceiling"]
+      : []),
+    ...(lines.some((line) => line.kind === "boundary" && readKind(line) === "row")
+      ? ["boundary over the ceiling"]
+      : []),
     ...(lines.some((line) => isRow(line.kind) && NON_JSON_WRAPS.has(line.wrap))
       ? ["row in non-JSON whitespace"]
       : []),
@@ -1793,6 +1820,8 @@ const FILE_STATES = [
   "trimmed window",
   "window cut by its byte budget",
   "window at an exact byte fit",
+  "provider read starts at a boundary at the ceiling",
+  "boundary over the ceiling",
   "torn tail",
   "oversized row spelling the boundary key",
   "oversized boundary that is no JSON",
@@ -1993,6 +2022,36 @@ const FILE_CONSTRUCTED = [
     }),
   },
   {
+    // At the boundary row ceiling the boundary is re-read and starts the read.
+    name: "a boundary at the boundary row ceiling",
+    enters: ["provider read starts at a boundary at the ceiling"],
+    build: (generated: RowsHistory): RowsHistory => ({
+      ...withChat(
+        { ...generated, chat: withoutStarts(generated.chat) },
+        line(MESSAGE),
+        line(COMPACTION_BOUNDARY, { size: 3 }),
+        line(MESSAGE, { role: ASSISTANT })
+      ),
+      archive: [],
+    }),
+  },
+  {
+    // A byte over the ceiling the boundary is no start, and the read starts at the one before it.
+    name: "a boundary one byte over the boundary row ceiling",
+    enters: ["boundary over the ceiling"],
+    build: (generated: RowsHistory): RowsHistory => ({
+      ...withChat(
+        { ...generated, chat: withoutStarts(generated.chat) },
+        line(MESSAGE),
+        line(COMPACTION_BOUNDARY),
+        line(MESSAGE, { role: ASSISTANT }),
+        line(COMPACTION_BOUNDARY, { size: 5, variant: 1 }),
+        line(MESSAGE)
+      ),
+      archive: [],
+    }),
+  },
+  {
     // The budget is the newest four lines' bytes exactly: one byte less keeps three of them.
     name: "a byte budget over turns",
     enters: ["window cut by its byte budget", "window at an exact byte fit", "trimmed window"],
@@ -2042,10 +2101,10 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every chat.jsonl and archive of the grammar, getHistoryFromLatestBoundary returns exactly the rows from the latest durable boundary on (or past the latest reset floor), archive first, in file order; getHistoryWindowFromLatestBoundary the newest of them (the whole epoch when its lines fit maxRows and maxBytes raw row bytes, else the newest lines that fit both, trimmed to the first user row after an assistant row, or not-windowable); iterateFullHistory (forward and backward) every row and getLastMessages(n) the last n. A row is a line that, after trim(), parses as a message (string id, role user, assistant or system, metadata absent or a plain object, parts passing the parts schema), read back with the documented normalizations; the same holds on a new service over the same files.",
-    authority: `${AGENTS} historyService.ts, the docs of getHistoryFromLatestBoundary ("Read messages from a compaction boundary onward. Falls back to full history if no boundary exists"), getHistoryWindowFromLatestBoundary (with the readProviderHistoryWindow contract in historyScanner.ts) and iterateFullHistory ("Iterate over ALL messages in history (sealed archive + active chat.jsonl)"); compactionBoundary.ts isDurableCompactionBoundaryMarker ("malformed persisted boundary metadata should be ignored"); historyService.test.ts "should skip malformed JSON lines" and "does not treat malformed compactionBoundary rows as structural boundaries"; historyService.providerPrivacy.test.ts:350; normalizePersistedMessage.ts (legacy migration and tool payload depth bound). ${DECISION_TRIM} ${DECISION_FILTER}`,
+      "For every chat.jsonl and archive of the grammar, getHistoryFromLatestBoundary returns exactly the rows from the latest durable boundary on (or past the latest reset floor), archive first, in file order; getHistoryWindowFromLatestBoundary the newest of them (the whole epoch when its lines fit maxRows and maxBytes raw row bytes, else the newest lines that fit both, trimmed to the first user row after an assistant row, or not-windowable); iterateFullHistory (forward and backward) every row and getLastMessages(n) the last n. A row is a line that, after trim(), parses as a message (string id, role user, assistant or system, metadata absent or a plain object, parts passing the parts schema), read back with the documented normalizations; the same holds on a new service over the same files. A durable compaction boundary whose line is over the service's boundary ceiling (SESSION_HISTORY_MAX_BOUNDARY_ROW_BYTES unless the oracle sets a smaller one) is no start; it is still a row.",
+    authority: `${AGENTS} historyService.ts, the docs of getHistoryFromLatestBoundary ("Read messages from a compaction boundary onward. Falls back to full history if no boundary exists"), getHistoryWindowFromLatestBoundary (with the readProviderHistoryWindow contract in historyScanner.ts) and iterateFullHistory ("Iterate over ALL messages in history (sealed archive + active chat.jsonl)"); compactionBoundary.ts isDurableCompactionBoundaryMarker ("malformed persisted boundary metadata should be ignored"); historyService.test.ts "should skip malformed JSON lines" and "does not treat malformed compactionBoundary rows as structural boundaries"; historyService.providerPrivacy.test.ts:350; normalizePersistedMessage.ts (legacy migration and tool payload depth bound); contextBudget.ts, SESSION_HISTORY_MAX_BOUNDARY_ROW_BYTES ("beyond this the row keeps the older skip-and-fall-back behavior"). ${DECISION_TRIM} ${DECISION_FILTER} ${DECISION_BOUNDARY_CEILING}`,
     limits:
-      "Reset floors come only from a user row of reset kind or an unreadable line holding the reset marker, and none is over the line limit. An oversized message after a garbage floor stays excluded with the floor's unreadable run when its own JSON holds a \"reset\" value token or it lies between a marker's key and its value (fail-closed). No row repeats byte for byte across the archive and chat.jsonl. The archive ends in a newline. No file is replaced during a read (providerPrivacy:385 expects an error there).",
+      "Reset floors come only from a user row of reset kind or an unreadable line holding the reset marker, and none is over the line limit. An oversized message after a garbage floor stays excluded with the floor's unreadable run when its own JSON holds a \"reset\" value token or it lies between a marker's key and its value (fail-closed). No row repeats byte for byte across the archive and chat.jsonl. The archive ends in a newline. No file is replaced during a read (providerPrivacy:385 expects an error there). The oracle sets a ceiling of 3 MiB, above the 1 MiB line limit so that the 1 MiB + 1 boundary stays a start; at the default, one provider read of a boundary over 64 MiB took 15 to 32 s uninstrumented (measured), past the driver's 30 s deadline.",
   },
   histories: {
     arbitrary: rowsHistory,
@@ -2099,6 +2158,21 @@ oracleProperty({
             : observation
         );
       },
+    },
+    {
+      name: "a boundary over the ceiling returned from that boundary",
+      law: "rows",
+      history: { constructed: "a boundary one byte over the boundary row ceiling" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "load: provider"
+            ? {
+                ...observation,
+                // From the boundary over the ceiling on: its read starts two rows earlier.
+                value: { ok: (observation.value as { ok: string[] }).ok.slice(2) },
+              }
+            : observation
+        ),
     },
     {
       name: "the byte window keeps a line past its budget",
