@@ -6,7 +6,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { createMuxMessage, type MuxMessageMetadata } from "@/common/types/message";
 import { Ok } from "@/common/types/result";
 import { createConfigStores } from "@/node/config";
@@ -14,6 +14,7 @@ import { createStartedTurnHandle } from "@/node/services/agentSession.testHarnes
 import { HistoryService } from "@/node/services/historyService";
 import { ServiceContainer } from "@/node/services/serviceContainer";
 import { TaskHandleStore } from "@/node/services/taskHandleStore";
+import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
 import { waitForCondition } from "@/node/services/testDispatchHelpers";
 
 const OWNER = "owner00001";
@@ -60,6 +61,7 @@ let services: ServiceContainer | undefined;
 const streams = new AbortController();
 afterEach(async () => {
   streams.abort();
+  mock.restore();
   if (services != null) {
     await services.dispose();
     await services.shutdown();
@@ -143,9 +145,18 @@ function correlationOf(workspaceId: string, muxMetadata: unknown): string {
 }
 
 /** Xum starts on that state, as the server and the desktop app do; returns what it did. */
-async function restart(turns: readonly RunningTurn[], disposable: boolean) {
+async function restart(
+  turns: readonly RunningTurn[],
+  disposable: boolean,
+  beforeStartup?: (manager: WorkspaceTurnManager) => void
+) {
   const { stores, projectPath } = await previousRun(turns, disposable);
   services = new ServiceContainer(stores);
+  beforeStartup?.(
+    (
+      services.taskService as unknown as { getWorkspaceTurnManager(): WorkspaceTurnManager }
+    ).getWorkspaceTurnManager()
+  );
   const targets = new Set(turns.map((turn) => turn.workspaceId));
   const turnStreams: string[] = [];
   spyOn(services.aiService, "streamMessage").mockImplementation((options) => {
@@ -165,9 +176,11 @@ async function restart(turns: readonly RunningTurn[], disposable: boolean) {
   });
   const removed: string[] = [];
   const remove = services.workspaceService.remove.bind(services.workspaceService);
-  spyOn(services.workspaceService, "remove").mockImplementation((...args) => {
+  // Recorded once the removal ends, so a removal that waits on something shows as none.
+  spyOn(services.workspaceService, "remove").mockImplementation(async (...args) => {
+    const result = await remove(...args);
     removed.push(args[0]);
-    return remove(...args);
+    return result;
   });
 
   const container = services;
@@ -197,6 +210,9 @@ async function restart(turns: readonly RunningTurn[], disposable: boolean) {
       ?.workspaces.map((workspace) => workspace.id)
   );
   return {
+    store,
+    /** Every stream and send so far, including later ones. */
+    live: { turnStreams, sent },
     startupSettled,
     statuses,
     turnStreams: turnStreams.toSorted(),
@@ -207,7 +223,7 @@ async function restart(turns: readonly RunningTurn[], disposable: boolean) {
 }
 
 test("a restart continues a disposable target's running turn on its handle, in one stream", async () => {
-  expect(await restart([TURN], true)).toEqual({
+  expect(await restart([TURN], true)).toMatchObject({
     startupSettled: true,
     statuses: { [HANDLE]: "running" },
     turnStreams: [`${TARGET}:${HANDLE}`],
@@ -221,7 +237,7 @@ test("a restart continues a disposable target's running turn on its handle, in o
 // createdAt), so the restart reaches the outer turn before the inner one it waits on: deciding
 // the outer turn reads the inner one as its target's active turn.
 test("a restart continues a disposable target's turn and the turn that target runs in its own disposable target", async () => {
-  expect(await restart([TURN, INNER_TURN], true)).toEqual({
+  expect(await restart([TURN, INNER_TURN], true)).toMatchObject({
     startupSettled: true,
     statuses: { [HANDLE]: "running", [INNER_HANDLE]: "running" },
     turnStreams: [`${TARGET}:${HANDLE}`, `${INNER_TARGET}:${INNER_HANDLE}`],
@@ -232,7 +248,7 @@ test("a restart continues a disposable target's turn and the turn that target ru
 }, 40_000);
 
 test("a restart continues an owner's two running turns, each in its disposable target", async () => {
-  expect(await restart([TURN, SIBLING_TURN], true)).toEqual({
+  expect(await restart([TURN, SIBLING_TURN], true)).toMatchObject({
     startupSettled: true,
     statuses: { [HANDLE]: "running", [SIBLING_HANDLE]: "running" },
     turnStreams: [`${TARGET}:${HANDLE}`, `${SIBLING_TARGET}:${SIBLING_HANDLE}`],
@@ -242,11 +258,49 @@ test("a restart continues an owner's two running turns, each in its disposable t
   });
 }, 40_000);
 
+// A target whose history read never answers (a FIFO chat.jsonl) must not hold the restart: its
+// turn settles interrupted within the decision bound, and the next turn still goes on. The store
+// lists the stalled turn first (it is older). When the read answers late, the decision that
+// timed out neither sends into the settled turn nor changes its record.
+test("a restart settles a turn whose target's history never answers and continues the next one", async () => {
+  let answer = () => undefined as void;
+  const answered = new Promise<void>((resolve) => (answer = resolve));
+  const read = HistoryService.prototype.getHistoryFromLatestBoundary;
+  spyOn(HistoryService.prototype, "getHistoryFromLatestBoundary").mockImplementation(
+    async function (this: HistoryService, ...args: Parameters<typeof read>) {
+      if (args[0] === TARGET) await answered;
+      return await read.apply(this, args);
+    }
+  );
+  const outcome = await restart([TURN, SIBLING_TURN], true, (manager) => {
+    manager.restartRedriveDecisionMs = 1_000;
+  });
+  const { store, live, ...seen } = outcome;
+  expect(seen).toEqual({
+    startupSettled: true,
+    statuses: { [HANDLE]: "interrupted", [SIBLING_HANDLE]: "running" },
+    turnStreams: [`${SIBLING_TARGET}:${SIBLING_HANDLE}`],
+    sent: [`${OWNER}:uncorrelated`, `${SIBLING_TARGET}:${SIBLING_HANDLE}`],
+    removed: [TARGET],
+    targetsKept: false,
+  });
+  const settled = await store.getWorkspaceTurn(OWNER, HANDLE);
+  answer();
+  // The late decision has no signal to wait on: give it time to act, then look.
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  const intoTurn = `${TARGET}:${HANDLE}`;
+  expect({
+    record: await store.getWorkspaceTurn(OWNER, HANDLE),
+    sendsIntoTurn: live.sent.filter((send) => send === intoTurn).length,
+    streamsOfTurn: live.turnStreams.filter((stream) => stream === intoTurn).length,
+  }).toEqual({ record: settled, sendsIntoTurn: 0, streamsOfTurn: 0 });
+}, 60_000);
+
 // Pinned, not changed by the disposable re-drive: the sweep settles a kept target's turn
 // interrupted, and the target's own startup auto-retry streams its tail with the turn's
 // correlation, which revives the handle.
 test("a restart continues a kept target's running turn through the target's own auto-retry", async () => {
-  expect(await restart([TURN], false)).toEqual({
+  expect(await restart([TURN], false)).toMatchObject({
     startupSettled: true,
     statuses: { [HANDLE]: "running" },
     turnStreams: [`${TARGET}:${HANDLE}`],
