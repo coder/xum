@@ -574,10 +574,10 @@ describe("mux_config_write", () => {
     await fs.writeFile(configPath, stored);
     const workspaceRow = (index: number, field: string) => [
       "projects",
-      0,
-      1,
+      "0",
+      "1",
       "workspaces",
-      index,
+      String(index),
       field,
     ];
     const tool = await createWriteTool(xumHome.path, "made");
@@ -625,6 +625,10 @@ describe("mux_config_write", () => {
     // The calibration: the same write from the user's own turn lands.
     const own = (await tool.execute!(writes[0], mockToolCallOptions)) as XumConfigWriteResult;
     expect(own.success).toBe(true);
+    const written = JSON.parse(await fs.readFile(configPath, "utf-8")) as {
+      projects: Array<[string, { workspaces: Array<Record<string, unknown>> }]>;
+    };
+    expect(written.projects[0][1].workspaces[2]).not.toHaveProperty("createdByDelegatedWork");
   });
 
   it("returns validation issues and does not write when schema validation fails", async () => {
