@@ -2,16 +2,22 @@
 // ServiceContainer.initializeCore (durable watchers, then task recovery), then
 // runStartupHousekeeping (WorkspaceService.initialize's startup auto-retry, then TaskService's
 // housekeeping), as the server (src/cli/server.ts) and the desktop app (src/desktop/main.ts) run
-// it. Only the model is a fake: each stream stays live until the test ends.
+// it. Only the language model is a fake (MockLanguageModelV3 behind the real AIService and
+// StreamManager): each stream stays open, and keeps its session busy, until it is aborted.
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { MockLanguageModelV3 } from "ai/test";
 import { createMuxMessage, type MuxMessageMetadata } from "@/common/types/message";
 import { Ok } from "@/common/types/result";
 import { createConfigStores } from "@/node/config";
-import { createStartedTurnHandle } from "@/node/services/agentSession.testHarness";
 import { HistoryService } from "@/node/services/historyService";
+import type {
+  ProviderModelFactory,
+  ResolveAndCreateModelResult,
+} from "@/node/services/providerModelFactory";
 import { ServiceContainer } from "@/node/services/serviceContainer";
 import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
@@ -32,6 +38,10 @@ interface RunningTurn {
   handleId: string;
   /** How long before this run the turn was created. */
   ageMs: number;
+  /** The turn's stream had ended with this message, waiting on background work (deferred). */
+  deferredEnding?: string;
+  /** A hard Stop of the target held when the previous run ended. */
+  targetHardStopped?: boolean;
 }
 
 /** OWNER's turn in TARGET. */
@@ -58,9 +68,7 @@ const SIBLING_TURN: RunningTurn = {
 
 let tempDir: string | undefined;
 let services: ServiceContainer | undefined;
-const streams = new AbortController();
 afterEach(async () => {
-  streams.abort();
   mock.restore();
   if (services != null) {
     await services.dispose();
@@ -80,9 +88,7 @@ async function previousRun(turns: readonly RunningTurn[], disposable: boolean) {
   const projectPath = path.join(tempDir, "repo");
   const stores = createConfigStores(tempDir);
   const createdAt = new Date(Date.now() - 60_000).toISOString();
-  for (const turn of turns) {
-    await fs.promises.mkdir(path.join(projectPath, turn.workspaceId), { recursive: true });
-  }
+  await fs.promises.mkdir(projectPath, { recursive: true });
   await stores.config.editConfig((cfg) => {
     cfg.projects.set(projectPath, {
       workspaces: [
@@ -96,7 +102,8 @@ async function previousRun(turns: readonly RunningTurn[], disposable: boolean) {
         ...turns.map((turn) => ({
           id: turn.workspaceId,
           name: turn.workspaceId,
-          path: path.join(projectPath, turn.workspaceId),
+          // A local (project-dir) workspace runs in its project's checkout.
+          path: projectPath,
           runtimeConfig: { type: "local" as const },
           createdAt,
           creatorWorkspaceId: turn.ownerWorkspaceId,
@@ -119,22 +126,64 @@ async function previousRun(turns: readonly RunningTurn[], disposable: boolean) {
       createdWorkspace: true,
       disposableWorkspace: disposable,
       attentionPolicy: "notify_on_terminal",
+      ...(turn.deferredEnding != null ? { deferredMessageIds: [turn.deferredEnding] } : {}),
     });
+    const muxMetadata = {
+      type: "workspace-turn-task",
+      taskHandleId: turn.handleId,
+      ownerWorkspaceId: turn.ownerWorkspaceId,
+      turnId: "turn",
+    } as const;
     const prompt = await new HistoryService(stores.config).appendToHistory(
       turn.workspaceId,
       createMuxMessage(`prompt-${turn.handleId}`, "user", "Check the API reference.", {
-        muxMetadata: {
-          type: "workspace-turn-task",
-          taskHandleId: turn.handleId,
-          ownerWorkspaceId: turn.ownerWorkspaceId,
-          turnId: "turn",
-        },
+        muxMetadata,
         retrySendOptions: { model: "anthropic:claude-sonnet-4-5", agentId: "exec" },
       })
     );
     expect(prompt.success).toBe(true);
+    if (turn.deferredEnding != null) {
+      const ending = await new HistoryService(stores.config).appendToHistory(
+        turn.workspaceId,
+        createMuxMessage(turn.deferredEnding, "assistant", "The reference says yes.", {
+          muxMetadata,
+          model: "anthropic:claude-sonnet-4-5",
+          agentId: "exec",
+          finishReason: "stop",
+        })
+      );
+      expect(ending.success).toBe(true);
+    }
   }
+  // Stamped after the turn's prompt, so the prompt does not lift the Stop (hardStopStillHolds).
+  const stoppedAt = new Date().toISOString();
+  await stores.config.editConfig((cfg) => {
+    for (const workspace of cfg.projects.get(projectPath)?.workspaces ?? []) {
+      const turn = turns.find((candidate) => candidate.workspaceId === workspace.id);
+      if (turn?.targetHardStopped === true) workspace.hardStoppedAt = stoppedAt;
+    }
+    return cfg;
+  });
   return { stores, projectPath };
+}
+
+/** A model whose every stream sends some text and stays open until its request is aborted. */
+function streamsUntilAbortedModel(): MockLanguageModelV3 {
+  return new MockLanguageModelV3({
+    doStream: (options: LanguageModelV3CallOptions) =>
+      Promise.resolve({
+        stream: new ReadableStream<LanguageModelV3StreamPart>({
+          start(controller) {
+            controller.enqueue({ type: "stream-start", warnings: [] });
+            controller.enqueue({ type: "text-start", id: "a" });
+            controller.enqueue({ type: "text-delta", id: "a", delta: "working" });
+            options.abortSignal?.addEventListener("abort", () => controller.close(), {
+              once: true,
+            });
+          },
+        }),
+      }),
+  });
 }
 
 /** `workspace:handle` of a send or stream: the turn it runs in, or "uncorrelated". */
@@ -158,14 +207,28 @@ async function restart(
     ).getWorkspaceTurnManager()
   );
   const targets = new Set(turns.map((turn) => turn.workspaceId));
+  const model = streamsUntilAbortedModel();
+  const factory = (services.aiService as unknown as { providerModelFactory: ProviderModelFactory })
+    .providerModelFactory;
+  spyOn(factory, "resolveAndCreateModel").mockImplementation((modelString) =>
+    Promise.resolve(
+      Ok({
+        model,
+        effectiveModelString: modelString,
+        canonicalModelString: modelString,
+        canonicalProviderName: "anthropic",
+        canonicalModelId: modelString.slice(modelString.indexOf(":") + 1),
+        wireProviderName: "anthropic",
+      } satisfies ResolveAndCreateModelResult)
+    )
+  );
   const turnStreams: string[] = [];
+  const stream = services.aiService.streamMessage.bind(services.aiService);
   spyOn(services.aiService, "streamMessage").mockImplementation((options) => {
     if (targets.has(options.workspaceId)) {
       turnStreams.push(correlationOf(options.workspaceId, options.muxMetadata));
     }
-    return Promise.resolve(
-      Ok(createStartedTurnHandle(streams.signal, `stream-${turnStreams.length}`))
-    );
+    return stream(options);
   });
   // Every send, so an owner wake (a send into the owner outside its own turn) shows.
   const sent: string[] = [];
@@ -194,8 +257,9 @@ async function restart(
   await waitForCondition(() => turnStreams.length >= turns.length, { timeoutMs: 10_000 }).catch(
     () => undefined
   );
-  // Room for a second stream of a turn (a startup auto-retry the first one did not settle).
-  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  // Room for a second stream of a turn: past the backoff of a startup auto-retry the first one
+  // did not settle.
+  await new Promise((resolve) => setTimeout(resolve, 6_000));
   const store = new TaskHandleStore(stores.config);
   const statuses: Record<string, string | undefined> = {};
   for (const turn of turns) {
@@ -209,8 +273,14 @@ async function restart(
       .projects.get(projectPath)
       ?.workspaces.map((workspace) => workspace.id)
   );
+  const stopped: string[] = [];
+  for (const target of targets) {
+    if (await container.taskService.isWorkspaceHardStopped(target)) stopped.push(target);
+  }
   return {
     store,
+    /** Targets a hard Stop holds after the restart. */
+    stopped,
     /** Every stream and send so far, including later ones. */
     live: { turnStreams, sent },
     startupSettled,
@@ -275,16 +345,15 @@ test("a restart settles a turn whose target's history never answers and continue
       return await read(...args);
     });
   });
-  const { store, live, turnStreams, ...seen } = outcome;
-  expect({ ...seen, turnStreams: [...new Set(turnStreams)] }).toEqual({
+  const { store, live, ...seen } = outcome;
+  expect(seen).toEqual({
     startupSettled: true,
     statuses: { [HANDLE]: "interrupted", [SIBLING_HANDLE]: "running" },
-    // Which turns stream, not how often: the next turn is reached a bound late, after its
-    // target's own startup auto-retry has armed, and that retry resumes the same turn again.
     turnStreams: [`${SIBLING_TARGET}:${SIBLING_HANDLE}`],
     sent: [`${OWNER}:uncorrelated`, `${SIBLING_TARGET}:${SIBLING_HANDLE}`],
     removed: [TARGET],
     targetsKept: false,
+    stopped: [],
   });
   const settled = await store.getWorkspaceTurn(OWNER, HANDLE);
   answer();
@@ -297,6 +366,36 @@ test("a restart settles a turn whose target's history never answers and continue
     streamsOfTurn: live.turnStreams.filter((stream) => stream === intoTurn).length,
   }).toEqual({ record: settled, sendsIntoTurn: 0, streamsOfTurn: 0 });
 }, 60_000);
+
+// A target stopped before a restart stays stopped: its turn is not re-driven (no send, which
+// would also clear the Stop), and it settles interrupted.
+test("a restart leaves a stopped disposable target's running turn stopped and interrupted", async () => {
+  const outcome = await restart([{ ...TURN, targetHardStopped: true }], true);
+  expect({
+    status: outcome.statuses[HANDLE],
+    sendsIntoTarget: outcome.sent.filter((send) => send.startsWith(`${TARGET}:`)),
+    turnStreams: outcome.turnStreams,
+    stopped: outcome.stopped,
+  }).toEqual({ status: "interrupted", sendsIntoTarget: [], turnStreams: [], stopped: [TARGET] });
+}, 40_000);
+
+// A deferred turn's stream has ended and waits on the nested turn its target runs: the restart
+// sends it no prompt (it settles from its ending once the nested turn is done), and the nested
+// turn goes on.
+test("a restart sends no prompt to a turn deferred on a nested disposable turn, and continues the nested one", async () => {
+  const outcome = await restart([{ ...TURN, deferredEnding: "outer-ending" }, INNER_TURN], true);
+  expect({
+    statuses: outcome.statuses,
+    sent: outcome.sent,
+    turnStreams: outcome.turnStreams,
+    removed: outcome.removed,
+  }).toEqual({
+    statuses: { [HANDLE]: "running", [INNER_HANDLE]: "running" },
+    sent: [`${INNER_TARGET}:${INNER_HANDLE}`],
+    turnStreams: [`${INNER_TARGET}:${INNER_HANDLE}`],
+    removed: [],
+  });
+}, 40_000);
 
 // Pinned, not changed by the disposable re-drive: the sweep settles a kept target's turn
 // interrupted, and the target's own startup auto-retry streams its tail with the turn's
