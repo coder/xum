@@ -133,7 +133,8 @@ import type {
 import type { ComputerUseService } from "@/node/services/computerUse/computerUseService";
 import type { DevToolsService } from "@/node/services/devToolsService";
 import type { ExperimentsService } from "@/node/services/experimentsService";
-import { createdBySubAgent, resolveWorkspaceModelFallbackChain } from "@/node/services/taskUtils";
+import { isDelegatedWorkspace } from "@/node/config/delegatedWork";
+import { resolveWorkspaceModelFallbackChain } from "@/node/services/taskUtils";
 import type { TelemetryService } from "@/node/services/telemetryService";
 import {
   effectiveAdditionalSystemContext,
@@ -1114,10 +1115,10 @@ function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boo
 
 /**
  * Whether the stream runs delegated work (ToolConfiguration.delegatedWork): the workspace is a
- * sub-agent, the stream carries a delegated workspace turn's correlation, or a sub-agent is among
- * the workspace's creators. The last also refuses the user's own turns there: a delegated turn's
- * processes can wake the workspace after the turn settled, without its correlation, and nothing
- * yet tells such a wake from the user's turn.
+ * sub-agent, the stream carries a delegated workspace turn's correlation, or the workspace's row
+ * says a sub-agent's work created it (isDelegatedWorkspace). The last also refuses the user's own
+ * turns there: a delegated turn's processes can wake the workspace after the turn settled, without
+ * its correlation, and nothing yet tells such a wake from the user's turn.
  */
 function runsDelegatedWork(
   metadata: WorkspaceMetadata,
@@ -1127,7 +1128,7 @@ function runsDelegatedWork(
   return (
     Boolean(metadata.parentWorkspaceId) ||
     parseWorkspaceTurnTaskCorrelation(muxMetadata) != null ||
-    createdBySubAgent(cfg, metadata.id)
+    isDelegatedWorkspace(cfg, metadata.id)
   );
 }
 

@@ -278,25 +278,6 @@ export function getTaskDepthFromConfig(
 }
 
 /**
- * Whether a sub-agent (a row with parentWorkspaceId) is among the workspace's creators, at any
- * depth: a sub-agent's task(kind: "workspace") created it, or created one of its creators.
- */
-export function createdBySubAgent(
-  config: ReturnType<Config["loadConfigOrDefault"]>,
-  workspaceId: string
-): boolean {
-  const rows = [...config.projects.values()].flatMap((project) => project.workspaces);
-  const subAgentIds = new Set(
-    rows.filter((row) => Boolean(row.parentWorkspaceId)).map((row) => row.id)
-  );
-  const tree = buildCreatorTree(rows);
-  for (let id = tree.creatorById.get(workspaceId); id != null; id = tree.creatorById.get(id)) {
-    if (subAgentIds.has(id)) return true;
-  }
-  return false;
-}
-
-/**
  * The workspaces an archive of `workspaceId` cascades over: every creator descendant, deepest
  * first, so each one is archived before its creator. Siblings keep the tree's row order.
  */
