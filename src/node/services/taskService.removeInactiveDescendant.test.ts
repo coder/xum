@@ -682,13 +682,16 @@ describe("TaskService removeInactiveDescendantAgentTask: scope, refusals, hold a
       Ok({ status: "removed", action: "remove", taskId: id, workspaceId: id, displayName: id });
     expect(await removeAsModel("gated")).toEqual(removed("gated"));
     const before = ["patch-lock", "wait-patch", "hold", "lossy", "tombstone"];
+    // Inside the removal, before the checkout and session data go: the patch jobs that read the
+    // checkout or write into the workspace's store settle (WorkspaceService.waitForPatchJobsOf).
+    const removal = ["config-edit", "wait-patch", "config-edit"];
     expect(collapseRuns(trace)).toEqual([
       ...before,
-      ...["gate", "config-edit", "gate-release", "release", "patch-unlock"],
+      ...["gate", ...removal, "gate-release", "release", "patch-unlock"],
     ]);
     trace.length = 0;
     expect(await removeAsModel("pregated", true)).toEqual(removed("pregated"));
-    expect(collapseRuns(trace)).toEqual([...before, "config-edit", "release", "patch-unlock"]);
+    expect(collapseRuns(trace)).toEqual([...before, ...removal, "release", "patch-unlock"]);
     expect(findWorkspaceInConfig(config, "gated")).toBe(undefined);
     expect(findWorkspaceInConfig(config, "pregated")).toBe(undefined);
   }, 20_000);

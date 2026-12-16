@@ -196,6 +196,58 @@ describe("GitPatchArtifactService coordination", () => {
     expect(new Set(lockedWorkspaceIds)).toEqual(new Set(["parent"]));
   });
 
+  it("fails the patch of a workspace turn's target that has no base instead of guessing its owner's branch", async () => {
+    using tempDir = new TestTempDir("git-patch-turn-no-base");
+    const config = new Config(tempDir.path);
+    const projectPath = path.join(tempDir.path, "repo");
+    await fsPromises.mkdir(projectPath);
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", projectPath, ...args], { encoding: "utf8" }).trim();
+    git("init", "--quiet");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    git("config", "commit.gpgsign", "false");
+    git("commit", "--quiet", "--allow-empty", "-m", "older work");
+    // A branch named as the owner's workspace, which says nothing about where the target began.
+    git("branch", "owner");
+    git("commit", "--quiet", "--allow-empty", "-m", "checkout");
+    git("commit", "--quiet", "--allow-empty", "-m", "turn work");
+    await config.editConfig((cfg) => {
+      cfg.projects.set(projectPath, {
+        workspaces: [
+          {
+            id: "owner",
+            name: "owner",
+            path: path.join(tempDir.path, "owner"),
+            runtimeConfig: { type: "local" },
+          },
+          // A workspace turn's target: no parent, and no base recorded.
+          {
+            id: "target",
+            name: "target",
+            path: projectPath,
+            runtimeConfig: { type: "local" },
+            agentType: "exec",
+          },
+        ],
+      });
+      return cfg;
+    });
+    const service = new GitPatchArtifactService(config, nodeSessionLocks);
+
+    await service.maybeStartGeneration("owner", "target", () => Promise.resolve(), {
+      refreshForContinuation: true,
+    });
+    await service.waitForGeneration("target");
+
+    const artifact = await readSubagentGitPatchArtifact(
+      path.join(config.sessionsDir, "owner"),
+      "target"
+    );
+    expect(artifact?.status).toBe("failed");
+    expect(artifact?.totalCommitCount ?? 0).toBe(0);
+  });
+
   it("waits for an in-flight apply operation before refreshing the stable task artifact", async () => {
     using tempDir = new TestTempDir("git-patch-artifact-lock");
     const service = new GitPatchArtifactService(new Config(tempDir.path), nodeSessionLocks);

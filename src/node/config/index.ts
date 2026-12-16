@@ -139,6 +139,12 @@ import { getContainerName as getDockerContainerName } from "@/node/runtime/Docke
 import { deriveProjectHierarchy } from "@/common/utils/subProjects";
 import { backfillCreatorWorkspaceIds, relinkCreatedWorkspaces } from "./creatorWorkspaceIds";
 import {
+  delegatedRegistrationFields,
+  keepDelegatedWorkOfCreatedWorkspaces,
+  keptDelegatedWorkStamp,
+  normalizeDelegatedWorkStamp,
+} from "./delegatedWork";
+import {
   keepIsolationOfCreatedWorkspaces,
   normalizeInheritedMessagingIsolation,
 } from "./messagingIsolation";
@@ -1172,7 +1178,11 @@ function normalizeProjectRuntimeSettings(projectConfig: ProjectConfig): ProjectC
   const workspaces = Array.isArray(record.workspaces) ? record.workspaces : [];
   next.workspaces = workspaces.map((workspace) =>
     normalizePersistedWorkspace(
-      normalizeBirthStamp(normalizeInheritedMessagingIsolation(dropEmptyWorkspaceId(workspace)))
+      normalizeBirthStamp(
+        normalizeDelegatedWorkStamp(
+          normalizeInheritedMessagingIsolation(dropEmptyWorkspaceId(workspace))
+        )
+      )
     )
   );
 
@@ -5931,6 +5941,8 @@ export class Config {
           delegatedCreation: existing.delegatedCreation,
           // Written only at birth (#5569): kept from the row, never taken from metadata.
           bornWithoutDelegation: existing.bornWithoutDelegation,
+          // Monotone and server-owned: kept from the row, never taken from metadata.
+          ...keptDelegatedWorkStamp(existing),
           // Monotone (#5174): a metadata round trip never un-marks a migrated plan.
           remotePlanMigrated: existing.remotePlanMigrated,
         };
@@ -5943,7 +5955,8 @@ export class Config {
           ...(options.unrelatedWorkspaceConsentPending === true
             ? { unrelatedWorkspaceConsentPending: true as const }
             : {}),
-          ...options.delegation,
+          // The delegation with its birth stamp, in the same write, as create() writes them.
+          ...delegatedRegistrationFields(config, options.delegation),
         });
       }
 
@@ -5978,6 +5991,7 @@ export class Config {
       keepIsolationOfCreatedWorkspaces(config, workspaceId, (id) =>
         this.getLegacyTaskVariantGroup(id)
       );
+      keepDelegatedWorkOfCreatedWorkspaces(config, workspaceId);
       moved = relinkCreatedWorkspaces(config.projects, workspaceId);
       let workspaceFound = false;
 

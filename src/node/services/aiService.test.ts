@@ -39,7 +39,33 @@ import type { XumToolBridgeTurn } from "@/node/services/xumToolBridge/xumToolBri
 import type { BridgeCallRecord } from "@/common/types/stream";
 
 import { createTaskTool } from "./tools/task";
-import { createTestToolConfig } from "./tools/testHelpers";
+import { createTestToolConfig, mockToolCallOptions } from "./tools/testHelpers";
+import { createBashTool } from "./tools/bash";
+import type { BashToolResult } from "@/common/types/tools";
+import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
+import { BashMonitorPersistence } from "@/node/services/bashMonitorPersistence";
+import { BashMonitorRegistryStore } from "@/node/services/bashMonitorRegistryStore";
+import { DurableWatchers } from "@/node/services/watchers/durableWatchers";
+import {
+  createAIServiceMocks,
+  createTaskServiceStack,
+  createTestConfig,
+  createTestProject,
+  createWorkspaceServiceMocks,
+  projectWorkspace,
+  saveLocalParentWorkspace,
+  saveWorkspaces,
+  stubStableIds,
+  testTaskSettings,
+} from "@/node/services/taskService.testHarness";
+import {
+  createMockAIService,
+  createWorkspaceServiceForTest,
+} from "@/node/services/workspaceService.testHarness";
+import type { WorkspaceService } from "@/node/services/workspaceService";
+import type { Workspace as WorkspaceConfigEntry } from "@/node/config";
+import { createWorkspaceTurnManagerHarness } from "@/node/services/workspaceTurnManager.testHarness";
+import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { XUM_APP_ATTRIBUTION_TITLE, XUM_APP_ATTRIBUTION_URL } from "@/constants/appAttribution";
 import type { ProviderName } from "@/common/constants/providers";
 import { KNOWN_MODELS } from "@/common/constants/knownModels";
@@ -122,10 +148,19 @@ import {
 } from "@/common/utils/machineTurnPrompts";
 import * as turnEndLayoutAudit from "./layoutAudit/turnEndLayoutAudit";
 import { AGENT_INTERFACE_STATUS_ARTIFACT } from "@/common/constants/artifacts";
-import type { WorkspaceHeartbeatToolService } from "@/common/utils/tools/tools";
 import { createDisplayUsage } from "@/common/utils/tokens/displayUsage";
 import * as toolsModule from "@/common/utils/tools/tools";
-import type { ToolConfiguration } from "@/common/utils/tools/tools";
+import type {
+  ToolConfiguration,
+  WorkspaceHeartbeatSettings,
+  WorkspaceHeartbeatToolService,
+} from "@/common/utils/tools/tools";
+import type { HeartbeatToolArgs, HeartbeatToolResult } from "@/common/types/tools";
+import { createHeartbeatTool } from "@/node/services/tools/heartbeat";
+import {
+  HEARTBEAT_DEFAULT_INTERVAL_MS,
+  HEARTBEAT_DELEGATED_WORK_REFUSAL,
+} from "@/constants/heartbeat";
 import { CONTEXT_BOUNDARY_KINDS } from "@/common/constants/contextBoundary";
 import * as systemMessageModule from "./systemMessage";
 import { GOAL_CONTINUATION_KIND } from "@/constants/goals";
@@ -133,7 +168,7 @@ import {
   DEBUG_LLM_REQUEST_MAX_BYTES,
   DEBUG_LLM_REQUEST_MAX_WORKSPACES,
 } from "@/constants/debugLlmRequest";
-import { Ok } from "@/common/types/result";
+import { Err, Ok } from "@/common/types/result";
 import { nodeRuntimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
 
 // Captured before any test spies on the module, so a test can still build the
@@ -8155,6 +8190,440 @@ describe("AIService.streamMessage rows appended while a request is built", () =>
     } finally {
       await testHistory.cleanup();
     }
+  });
+});
+
+/**
+ * A sub-agent is refused a durable watcher: Xum saves the watcher's script and restarts it later,
+ * unattended, with the workspace's secrets and AI-proxy variables. Work that a sub-agent delegates
+ * must not get one either, yet task(kind: "workspace") gives it a workspace with no
+ * parentWorkspaceId. Each case arms a watcher through the tool configuration its stream builds.
+ */
+describe("AIService durable watchers and heartbeats for delegated work", () => {
+  afterEach(() => {
+    mock.restore();
+  });
+
+  const OWNER = "1111111111";
+  const SUB_AGENT = "subagent01";
+  const SUB_AGENT_REFUSAL = "Durable watchers are not available in sub-agent workspaces.";
+
+  interface Delegation {
+    /** The created workspace and the correlation its delegated turn streams with. */
+    targetId: string;
+    muxMetadata: MuxMessageMetadata;
+  }
+
+  /** A top-level owner and its running sub-agent, on the local runtime. */
+  async function ownerWithSubAgent(root: string) {
+    const config = await createTestConfig(root);
+    const { projectPath } = await saveLocalParentWorkspace(config, root);
+    await config.editConfig((cfg) => {
+      cfg.projects.get(projectPath)?.workspaces.push({
+        path: path.join(projectPath, SUB_AGENT),
+        id: SUB_AGENT,
+        name: SUB_AGENT,
+        runtimeConfig: { type: "local" },
+        parentWorkspaceId: OWNER,
+        creatorWorkspaceId: OWNER,
+        agentType: "exec",
+        taskStatus: "running",
+      });
+      return cfg;
+    });
+    return { config, projectPath };
+  }
+
+  /**
+   * `ownerWorkspaceId` delegates a turn to the new workspace `targetId`, as task(kind: "workspace")
+   * does, through the real WorkspaceService.create: it registers the row with its delegated
+   * creator and the birth stamp.
+   */
+  async function delegate(
+    config: Config,
+    ownerWorkspaceId: string,
+    targetId: string
+  ): Promise<Delegation> {
+    stubStableIds(config, [`handle${targetId}`, `turn${targetId}`, targetId]);
+    const { aiService } = createAIServiceMocks(config);
+    const real = createWorkspaceServiceForTest({
+      config,
+      aiService,
+      initStateManager: new InitStateManager(config),
+    });
+    const create = mock((...args: Parameters<WorkspaceHost["create"]>) => real.create(...args));
+    const sendMessage = mock(
+      (_workspaceId: string, _message: string, _options?: { muxMetadata?: MuxMessageMetadata }) =>
+        Promise.resolve(Ok(undefined))
+    );
+    const { workspaceService } = createWorkspaceServiceMocks({ create, sendMessage });
+    const { taskService } = createWorkspaceTurnManagerHarness(config, { workspaceService });
+    const created = await taskService.createWorkspaceTurn({
+      ownerWorkspaceId,
+      prompt: "Watch CI and tell me when it fails",
+      title: "CI watch",
+      workspace: { mode: "new" },
+    });
+    nodeAssert(created.success, created.success ? "" : created.error);
+    const [sentTo, , options] = sendMessage.mock.calls[0] ?? [];
+    nodeAssert(sentTo === targetId && options?.muxMetadata != null, "the turn was sent");
+    return { targetId, muxMetadata: options.muxMetadata };
+  }
+
+  /** The config row of `workspaceId`. */
+  function rowOf(config: Config, workspaceId: string) {
+    return [...config.loadConfigOrDefault().projects.values()]
+      .flatMap((project) => project.workspaces)
+      .find((workspace) => workspace.id === workspaceId);
+  }
+
+  /** The tool configuration a stream in `workspaceId` builds, with this muxMetadata. */
+  async function streamToolConfig(
+    root: string,
+    workspaceId: string,
+    muxMetadata?: MuxMessageMetadata
+  ): Promise<ToolConfiguration> {
+    const { config, historyService, initStateManager, streamManager, service } =
+      createBasicAIService(root);
+    const found = config.findWorkspace(workspaceId);
+    const row = config
+      .loadConfigOrDefault()
+      .projects.get(found?.projectPath ?? "")
+      ?.workspaces.find((workspace) => workspace.id === workspaceId);
+    nodeAssert(found != null && row != null, `workspace ${workspaceId} must exist`);
+    const metadata = createLocalWorkspaceMetadata(workspaceId, found.projectPath, {
+      ...(row.parentWorkspaceId != null ? { parentWorkspaceId: row.parentWorkspaceId } : {}),
+      ...(row.creatorWorkspaceId != null ? { creatorWorkspaceId: row.creatorWorkspaceId } : {}),
+    });
+    const { getToolsForModelSpy } = stubCommonStreamMessageDependencies({
+      service,
+      streamManager,
+      config,
+      historyService,
+      initStateManager,
+      metadata,
+    });
+    // The spy outlives this call within a test, so read the one call this stream adds.
+    const before = getToolsForModelSpy.mock.calls.length;
+    const result = await service.streamMessage({
+      messages: [createMuxMessage("latest-user", "user", "Watch CI")],
+      workspaceId,
+      modelString: "openai:gpt-5.2",
+      thinkingLevel: "off",
+      ...(muxMetadata != null ? { muxMetadata } : {}),
+    });
+    expect(result.success).toBe(true);
+    nodeAssert(
+      getToolsForModelSpy.mock.calls.length === before + 1,
+      "the stream built its tools once"
+    );
+    const toolConfig = getToolsForModelSpy.mock.calls[before]?.[1];
+    nodeAssert(toolConfig != null, "the stream built its tools");
+    return toolConfig;
+  }
+
+  /** Arms a durable watcher in `workspaceId` through the tool configuration its stream builds. */
+  async function armDurableWatcher(
+    root: string,
+    workspaceId: string,
+    muxMetadata?: MuxMessageMetadata
+  ): Promise<BashToolResult> {
+    const toolConfig = await streamToolConfig(root, workspaceId, muxMetadata);
+
+    // The stream's own configuration; only the process and watcher stores are the test's.
+    const manager = new BackgroundProcessManager(path.join(root, "bg"));
+    const registry = new BashMonitorRegistryStore({ sessionsDir: path.join(root, "watchers") });
+    const persistence = new BashMonitorPersistence({
+      registry: () => registry,
+      discardProcess: () => Promise.resolve(),
+      isRemoving: () => false,
+      onPersisted: () => undefined,
+    });
+    manager.on("monitor:armed", (_id, payload) => persistence.onMonitorArmed(payload));
+    const watchers = new DurableWatchers({
+      registry,
+      processes: manager,
+      persisted: (id) => persistence.drainBashMonitorPersistence(id),
+    });
+    try {
+      return (await createBashTool({
+        ...toolConfig,
+        backgroundProcessManager: manager,
+        watchers,
+      }).execute!(
+        {
+          script: "while true; do sleep 1; done",
+          display_name: "ci",
+          run_in_background: true,
+          monitor: { filter: "FAIL", durable: {} },
+        },
+        mockToolCallOptions
+      )) as BashToolResult;
+    } finally {
+      await manager.terminateAll();
+    }
+  }
+
+  /**
+   * Calls the heartbeat tool in `workspaceId` with the tool configuration its stream builds, over
+   * an in-memory schedule store; returns the result and the schedule the workspace ends with.
+   */
+  async function setHeartbeat(
+    root: string,
+    workspaceId: string,
+    args: HeartbeatToolArgs,
+    muxMetadata?: MuxMessageMetadata
+  ): Promise<{ result: HeartbeatToolResult; scheduled: WorkspaceHeartbeatSettings | null }> {
+    const toolConfig = await streamToolConfig(root, workspaceId, muxMetadata);
+    const schedules = new Map<string, WorkspaceHeartbeatSettings>();
+    const workspaceHeartbeatService: WorkspaceHeartbeatToolService = {
+      getHeartbeatSettings: (id) => schedules.get(id) ?? null,
+      setHeartbeatSettings: (id, update) => {
+        const next = { enabled: true, intervalMs: HEARTBEAT_DEFAULT_INTERVAL_MS, ...update };
+        schedules.set(id, next);
+        return Promise.resolve(Ok(next));
+      },
+      unsetHeartbeatSettings: (id) => {
+        schedules.delete(id);
+        return Promise.resolve(Ok(undefined));
+      },
+    };
+    const result = (await createHeartbeatTool({
+      ...toolConfig,
+      workspaceHeartbeatService,
+    }).execute!(args, mockToolCallOptions)) as HeartbeatToolResult;
+    return { result, scheduled: schedules.get(workspaceId) ?? null };
+  }
+
+  /** Each heartbeat input that creates, enables, re-times or extends a schedule. */
+  const HEARTBEAT_SCHEDULE_CALLS: HeartbeatToolArgs[] = [
+    { action: "set", enabled: true },
+    { action: "set", intervalMs: HEARTBEAT_DEFAULT_INTERVAL_MS },
+    { action: "set", trigger: "interval" },
+    { action: "set", whenBusy: "turn-end" },
+    { action: "set", contextMode: "reset" },
+    { action: "set", message: "Check CI" },
+  ];
+
+  /** The refusal text, or "armed" when the watcher was armed. */
+  function outcomeOf(result: BashToolResult): string {
+    return result.success ? "armed" : (result.error ?? "");
+  }
+
+  it("a sub-agent is refused", async () => {
+    using root = new DisposableTempDir("delegated-durable-subagent");
+    await ownerWithSubAgent(root.path);
+    expect(outcomeOf(await armDurableWatcher(root.path, SUB_AGENT))).toContain(SUB_AGENT_REFUSAL);
+  });
+
+  it("a turn a sub-agent delegates with task(kind: workspace) is refused, as the sub-agent is", async () => {
+    using root = new DisposableTempDir("delegated-durable-laundered");
+    const { config } = await ownerWithSubAgent(root.path);
+    const delegation = await delegate(config, SUB_AGENT, "created001");
+    // The path: the sub-agent's new workspace has no parentWorkspaceId, only its creator.
+    const row = rowOf(config, delegation.targetId);
+    expect([row?.creatorWorkspaceId, row?.parentWorkspaceId]).toEqual([SUB_AGENT, undefined]);
+    expect(delegation.muxMetadata).toMatchObject({ ownerWorkspaceId: SUB_AGENT });
+    const result = await armDurableWatcher(root.path, delegation.targetId, delegation.muxMetadata);
+    expect(outcomeOf(result)).toContain(SUB_AGENT_REFUSAL);
+  });
+
+  it("a turn a top-level workspace delegates is refused, as its sub-agent is", async () => {
+    using root = new DisposableTempDir("delegated-durable-owner");
+    const { config } = await ownerWithSubAgent(root.path);
+    const delegation = await delegate(config, OWNER, "created001");
+    const result = await armDurableWatcher(root.path, delegation.targetId, delegation.muxMetadata);
+    expect(outcomeOf(result)).toContain(SUB_AGENT_REFUSAL);
+  });
+
+  // A later turn without the correlation (the user's own, or a wake after the delegated turn
+  // settled) in a workspace a sub-agent created is refused too, until such a turn can be told
+  // apart from the delegated one's processes.
+  it("an uncorrelated turn in a workspace a sub-agent created is refused", async () => {
+    using root = new DisposableTempDir("delegated-durable-after");
+    const { config } = await ownerWithSubAgent(root.path);
+    const delegation = await delegate(config, SUB_AGENT, "created001");
+    expect(outcomeOf(await armDurableWatcher(root.path, delegation.targetId))).toContain(
+      SUB_AGENT_REFUSAL
+    );
+  });
+
+  // Two levels down: the sub-agent's delegated turn delegates again. Its workspace's creator is a
+  // created workspace, so only the creator chain shows the sub-agent.
+  it("a workspace that a sub-agent's delegated workspace creates is refused, through the creator chain", async () => {
+    using root = new DisposableTempDir("delegated-durable-grandchild");
+    const { config } = await ownerWithSubAgent(root.path);
+    const child = await delegate(config, SUB_AGENT, "created001");
+    const grandchild = await delegate(config, child.targetId, "created002");
+    expect(rowOf(config, grandchild.targetId)?.creatorWorkspaceId).toBe(child.targetId);
+    expect(
+      outcomeOf(await armDurableWatcher(root.path, grandchild.targetId, grandchild.muxMetadata))
+    ).toContain(SUB_AGENT_REFUSAL);
+    expect(outcomeOf(await armDurableWatcher(root.path, grandchild.targetId))).toContain(
+      SUB_AGENT_REFUSAL
+    );
+  });
+
+  // Removing the sub-agent moves the workspaces it created to the owner (relinkCreatedWorkspaces),
+  // so the creator chain no longer shows it. Its work still runs there, and its processes can
+  // still wake those workspaces.
+  it("after the sub-agent is removed, the workspaces its work created stay refused, monitor wakes included", async () => {
+    using root = new DisposableTempDir("delegated-durable-removed");
+    const { config } = await ownerWithSubAgent(root.path);
+    const child = await delegate(config, SUB_AGENT, "created001");
+    const grandchild = await delegate(config, child.targetId, "created002");
+    await config.removeWorkspace(SUB_AGENT);
+    expect(rowOf(config, child.targetId)?.creatorWorkspaceId).toBe(OWNER);
+    const wake: MuxMessageMetadata = { type: "bash-monitor-wake", records: [] };
+    for (const id of [child.targetId, grandchild.targetId]) {
+      expect(outcomeOf(await armDurableWatcher(root.path, id))).toContain(SUB_AGENT_REFUSAL);
+      expect(outcomeOf(await armDurableWatcher(root.path, id, wake))).toContain(SUB_AGENT_REFUSAL);
+    }
+  });
+
+  // A sub-agent row can also go without the removal's relink (a pruned missing checkout, an
+  // unpublished task row, a hand edit): the stamp the workspace got at birth still holds.
+  it("a workspace a sub-agent created stays refused when the sub-agent's row goes without a relink", async () => {
+    using root = new DisposableTempDir("delegated-durable-unlinked");
+    const { config } = await ownerWithSubAgent(root.path);
+    const child = await delegate(config, SUB_AGENT, "created001");
+    await config.editConfig((cfg) => {
+      for (const project of cfg.projects.values()) {
+        project.workspaces = project.workspaces.filter((workspace) => workspace.id !== SUB_AGENT);
+      }
+      return cfg;
+    });
+    expect(rowOf(config, child.targetId)?.creatorWorkspaceId).toBe(SUB_AGENT);
+    expect(outcomeOf(await armDurableWatcher(root.path, child.targetId))).toContain(
+      SUB_AGENT_REFUSAL
+    );
+  });
+
+  /**
+   * The app's removal path: a WorkspaceService and TaskService over one config, with an owner, its
+   * reported sub-agent, the workspace the sub-agent's task(kind: "workspace") created (created001)
+   * and one that workspace created (created002). The rows are seeded as an older build wrote them,
+   * without the birth stamp, so only the removal keeps them refused.
+   */
+  async function reportedSubAgentWithCreatedWorkspaces(workflowOwned: boolean) {
+    const fixture = await createTestHistoryService();
+    const { config, historyService } = fixture;
+    const projectPath = await createTestProject(fixture.tempDir, "repo", { initGit: false });
+    const local = { runtimeConfig: { type: "local" as const } };
+    const shared = (directory: string, id: string, fields: Partial<WorkspaceConfigEntry>) => ({
+      ...projectWorkspace(projectPath, directory, id, { ...local, ...fields }),
+      path: projectPath,
+    });
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        shared("owner", OWNER, {}),
+        shared("sub", SUB_AGENT, {
+          parentWorkspaceId: OWNER,
+          creatorWorkspaceId: OWNER,
+          // An explore worker leaves no patch, so its cleanup waits for none.
+          agentType: "explore",
+          agentId: "explore",
+          taskStatus: "reported",
+          reportedAt: "2026-12-15T00:00:00.000Z",
+          ...(workflowOwned ? { workflowTask: { runId: "wfr_watch", stepId: "watch" } } : {}),
+        }),
+        shared("made", "created001", { creatorWorkspaceId: SUB_AGENT }),
+        shared("below", "created002", { creatorWorkspaceId: "created001" }),
+      ],
+      testTaskSettings()
+    );
+    const aiService = createMockAIService({
+      getWorkspaceMetadata: mock(async (workspaceId: string) => {
+        const metadata = await config.getWorkspaceMetadataById(workspaceId);
+        return metadata ? Ok(metadata) : Err(`Workspace metadata not found for ${workspaceId}`);
+      }),
+    });
+    const workspaceService = createWorkspaceServiceForTest({ config, historyService, aiService });
+    const { taskService } = createTaskServiceStack(config, {
+      historyService,
+      workspaceService: workspaceService as unknown as WorkspaceHost,
+    });
+    workspaceService.setAgentTaskIntegration(
+      taskService as unknown as Parameters<WorkspaceService["setAgentTaskIntegration"]>[0]
+    );
+    return { fixture, config, taskService };
+  }
+
+  /** A wake of a plain monitor that created001's turn started, after that turn settled. */
+  const READY_WAKE: MuxMessageMetadata = {
+    type: "bash-monitor-wake",
+    records: [{ kind: "match", displayName: "ready", filter: "READY", filterExclude: false }],
+  };
+
+  // The sub-agent goes, by task_remove or by the cleanup of a reported workflow-owned worker; the
+  // workspaces its work created move to the owner. A wake of their own processes, with no user
+  // turn, still arms no durable watcher there.
+  for (const removal of ["task_remove", "the reported worker's cleanup"] as const) {
+    it(`after ${removal} removes the sub-agent, a monitor wake in the workspaces its work created is refused`, async () => {
+      const { fixture, config, taskService } = await reportedSubAgentWithCreatedWorkspaces(
+        removal !== "task_remove"
+      );
+      try {
+        if (removal === "task_remove") {
+          const removed = await taskService.removeInactiveDescendantAgentTask(OWNER, SUB_AGENT);
+          nodeAssert(removed.success, removed.success ? "" : removed.error);
+        } else {
+          await taskService.runStartupHousekeeping();
+        }
+        expect(rowOf(config, SUB_AGENT)).toBeUndefined();
+        expect(rowOf(config, "created001")?.creatorWorkspaceId).toBe(OWNER);
+        for (const id of ["created001", "created002"]) {
+          expect(outcomeOf(await armDurableWatcher(fixture.tempDir, id, READY_WAKE))).toContain(
+            SUB_AGENT_REFUSAL
+          );
+        }
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  }
+
+  // Heartbeats start turns no one attends. A sub-agent never gets the heartbeat tool; delegated
+  // work sees it, so the prompt's tool block stays the same across turns, and is refused.
+  it("delegated work schedules no heartbeat by any input, as a sub-agent schedules none", async () => {
+    using root = new DisposableTempDir("delegated-heartbeat");
+    const { config } = await ownerWithSubAgent(root.path);
+    const bySubAgent = await delegate(config, SUB_AGENT, "created001");
+    const byOwner = await delegate(config, OWNER, "created002");
+    const streams: Array<[string, string, MuxMessageMetadata | undefined]> = [
+      ["the sub-agent", SUB_AGENT, undefined],
+      ["the sub-agent's delegated turn", bySubAgent.targetId, bySubAgent.muxMetadata],
+      ["a later turn where the sub-agent's work runs", bySubAgent.targetId, undefined],
+      ["the owner's delegated turn", byOwner.targetId, byOwner.muxMetadata],
+    ];
+    for (const [label, workspaceId, muxMetadata] of streams) {
+      for (const args of HEARTBEAT_SCHEDULE_CALLS) {
+        const { result, scheduled } = await setHeartbeat(root.path, workspaceId, args, muxMetadata);
+        expect({ label, args, error: result.success ? null : result.error, scheduled }).toEqual({
+          label,
+          args,
+          error: HEARTBEAT_DELEGATED_WORK_REFUSAL,
+          scheduled: null,
+        });
+      }
+    }
+    // The owner's own turns, and the user's in the workspace it created, still schedule one.
+    for (const workspaceId of [OWNER, byOwner.targetId]) {
+      const { scheduled } = await setHeartbeat(root.path, workspaceId, HEARTBEAT_SCHEDULE_CALLS[0]);
+      expect(scheduled?.enabled).toBe(true);
+    }
+  });
+
+  // The stated difference: a workspace a top-level owner created is an ordinary workspace for the
+  // user's own turns, as that owner itself is.
+  it("the user's own turn in a workspace a top-level owner created arms the watcher", async () => {
+    using root = new DisposableTempDir("delegated-durable-user");
+    const { config } = await ownerWithSubAgent(root.path);
+    const delegation = await delegate(config, OWNER, "created001");
+    expect(outcomeOf(await armDurableWatcher(root.path, delegation.targetId))).toBe("armed");
+    expect(outcomeOf(await armDurableWatcher(root.path, OWNER))).toBe("armed");
   });
 });
 

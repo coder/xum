@@ -20,6 +20,10 @@ import {
 } from "@/node/services/tools/shared/configReadWrite";
 import { stripTrailingSlashes } from "@/node/utils/pathUtils";
 
+const DELEGATED_WORK_CONFIG_WRITE_REFUSAL =
+  "Refusing to write Xum config from delegated work (a sub-agent, or a turn another agent sent): " +
+  "it could lift its own limits. Ask the owner, or the user, to change it.";
+
 /** Recursively check if any value in the tree is the redaction sentinel placeholder. */
 function containsRedactedSentinel(value: unknown): boolean {
   if (value === REDACTED_SECRET_VALUE) return true;
@@ -160,6 +164,13 @@ export const createXumConfigWriteTool: ToolFactory = (config: ToolConfiguration)
             error:
               "Refusing to write mux config without confirm: true. Ask the user for confirmation first.",
           };
+        }
+
+        // Delegated work must not lift its own limits (its workspace's createdByDelegatedWork
+        // stamp, a parent or creator link, a heartbeat on its row); like the agent sandbox, it
+        // writes no Xum config at all.
+        if (config.delegatedWork === true) {
+          return { success: false, error: DELEGATED_WORK_CONFIG_WRITE_REFUSAL };
         }
 
         if (args.operations.some((op) => op.op === "set" && containsRedactedSentinel(op.value))) {
