@@ -3862,12 +3862,7 @@ export class WorkspaceStore {
     caughtUp: boolean
   ): void {
     const speech = this.speech;
-    if (
-      !speech ||
-      speech.workspaceId !== workspaceId ||
-      this.activeWorkspaceId !== workspaceId ||
-      !caughtUp
-    )
+    if (speech?.workspaceId !== workspaceId || this.activeWorkspaceId !== workspaceId || !caughtUp)
       return;
     if ("replay" in event && event.replay === true) return;
     if (interruptsSpeech(event)) return this.interruptSpeech(workspaceId);
