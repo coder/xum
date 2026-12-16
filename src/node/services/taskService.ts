@@ -3858,6 +3858,65 @@ interface TerminalDrainSnapshot {
   readonly queuedWorkflowRunIds: readonly string[];
 }
 
+/**
+ * Every workspace a Stop of `roots` reaches: the roots and their creator trees, that is the
+ * sub-agents below them, the workspaces their task(kind: "workspace") turns created, and so on
+ * down. A hard Stop, a workflow run's Stop and task_stop of a sub-agent all end the turns these
+ * workspaces own and the sub-agents among them.
+ */
+function listStopReach(
+  cfg: ReturnType<Config["loadConfigOrDefault"]>,
+  roots: readonly string[]
+): string[] {
+  const tree = buildConfigCreatorTree(cfg);
+  return [
+    ...new Set(
+      roots.flatMap((root) => [root, ...listCreatorDescendants(tree, root).map(({ id }) => id)])
+    ),
+  ];
+}
+
+/** A task_stop's reach (listStopReach) for "delegated work", or none for "sub-agents". */
+function subAgentStopReach(
+  cfg: ReturnType<Config["loadConfigOrDefault"]>,
+  taskId: string,
+  stopReach: SubAgentStopReach
+): string[] {
+  return stopReach === "delegated work" ? listStopReach(cfg, [taskId]) : [];
+}
+
+/**
+ * How far task_stop of a sub-agent reaches: "sub-agents" (the sub-agent and its sub-agent
+ * descendants) or "delegated work" (also the sub-agents under the workspaces its turns created).
+ */
+type SubAgentStopReach = "sub-agents" | "delegated work";
+
+/**
+ * The turns a workspace of `reach` owns that run on a target the Stop does not end as a sub-agent
+ * (a turn on one of `stoppedTaskIds` ends with that sub-agent's stop).
+ */
+function listTurnsDelegatedBeyond(
+  turns: readonly WorkspaceTurnTaskHandleRecord[],
+  reach: readonly string[],
+  stoppedTaskIds: readonly string[]
+): WorkspaceTurnTaskHandleRecord[] {
+  const owners = new Set(reach);
+  const stopped = new Set(stoppedTaskIds);
+  return turns.filter(
+    (turn) => owners.has(turn.ownerWorkspaceId) && !stopped.has(turn.workspaceId)
+  );
+}
+
+/** What task_stop of a sub-agent stopped, and what its reach holds for the turns it delegated. */
+interface SubAgentStopOutcome {
+  stoppedTaskIds: string[];
+  latchedTaskIds: readonly string[];
+  /** listStopReach of the stopped sub-agent, or none when the Stop reaches only sub-agents. */
+  reach: readonly string[];
+  /** The agent tasks the Stop ended, a turn on which ends with that task's stop. */
+  reachedTaskIds: readonly string[];
+}
+
 /** terminateAllDescendantAgentTasks's options. */
 interface TreeStopOptions {
   /** Keeps the Stop to this workflow run's own tasks. */
@@ -14714,13 +14773,43 @@ export class TaskService implements AgentTaskIntegration {
       this.stopDescendantAgentTaskUnderLifecycleLock(
         ancestorWorkspaceId,
         taskId,
-        options.drainQueue ?? true
+        options.drainQueue ?? true,
+        "Task stopped",
+        "delegated work"
       )
     );
     if (!stopped.success) return stopped;
+    // Outside the lifecycle lock: a delegated turn on a disposable workspace ends with that
+    // workspace's removal, which takes the lock itself (WorkspaceService.remove).
+    await this.interruptTurnsDelegatedBeyond(
+      stopped.data.reach,
+      stopped.data.reachedTaskIds,
+      options.drainQueue ?? true
+    );
     // Outside the lifecycle lock: nothing that drops a latch can wait behind this Stop.
     await this.waitForWorkspaceStopsToRelease(stopped.data.latchedTaskIds, releaseDeadlineMs);
     return Ok({ stoppedTaskIds: stopped.data.stoppedTaskIds });
+  }
+
+  /**
+   * The turns task_stop's reach delegated beyond the sub-agents it stopped, ended after those
+   * sub-agents' stops (Phase B), as a hard Stop ends its delegated turns: at once, each within
+   * the stop bound. Never throws: the Stop already ended its sub-agents.
+   */
+  private async interruptTurnsDelegatedBeyond(
+    reach: readonly string[],
+    stoppedTaskIds: readonly string[],
+    /** False while more stops follow (stopDescendantAgentTask's drainQueue). */
+    drainQueue: boolean
+  ): Promise<void> {
+    try {
+      const owned = await this.listActiveTurnsOwnedBy(reach);
+      const turns = listTurnsDelegatedBeyond(owned, reach, stoppedTaskIds);
+      await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
+      if (drainQueue && turns.length > 0) this.scheduleMaybeStartQueuedTasks();
+    } catch (error: unknown) {
+      log.error("Failed to interrupt the turns a stopped sub-agent delegated", { error });
+    }
   }
 
   /**
@@ -14761,11 +14850,21 @@ export class TaskService implements AgentTaskIntegration {
     taskId: string,
     drainQueue = true,
     /** What the stopped tasks' report waiters reject with. */
-    waiterRejection = "Task stopped"
-  ): Promise<Result<{ stoppedTaskIds: string[]; latchedTaskIds: readonly string[] }, string>> {
+    waiterRejection = "Task stopped",
+    /**
+     * "delegated work": the Stop also ends the sub-agents under the workspaces the sub-agent's
+     * turns created (listStopReach), for a caller that then ends those turns once the lock is
+     * released (stopDescendantAgentTask). "sub-agents": only the sub-agent and its sub-agent
+     * descendants, for a caller that ends no delegated turn (an archive, startup recovery), so it
+     * never stops the sub-agents under a turn that keeps running.
+     */
+    stopReach: SubAgentStopReach = "sub-agents"
+  ): Promise<Result<SubAgentStopOutcome, string>> {
     const stoppedTaskIds: string[] = [];
     const metadataToEmit = new Set<string>();
     const activeHandles: WorkspaceTurnTaskHandleRecord[] = [];
+    let reach: readonly string[] = [];
+    let reachedTaskIds: readonly string[] = [];
     const latched: string[] = [];
     const goalPausesOwed: string[] = [];
 
@@ -14784,7 +14883,9 @@ export class TaskService implements AgentTaskIntegration {
         return Err("Task is not a descendant of this workspace");
       }
 
-      const taskIds = [taskId, ...this.listDescendantAgentTaskIdsFromIndex(index, taskId)];
+      reach = subAgentStopReach(cfg, taskId, stopReach);
+      const taskIds = this.listSubAgentStopTaskIds(index, taskId, reach);
+      reachedTaskIds = taskIds;
       taskIds.sort(
         (left, right) =>
           this.getTaskDepthFromParentById(index.parentById, right) -
@@ -14874,7 +14975,26 @@ export class TaskService implements AgentTaskIntegration {
       await this.emitWorkspaceMetadata(id);
     }
     if (drainQueue) await this.maybeStartQueuedTasks();
-    return Ok({ stoppedTaskIds, latchedTaskIds: latched });
+    return Ok({ stoppedTaskIds, latchedTaskIds: latched, reach, reachedTaskIds });
+  }
+
+  /**
+   * The agent tasks task_stop of `taskId` ends: the sub-agent, its sub-agent descendants, and the
+   * sub-agents its reach (listStopReach) holds, those under the workspaces its
+   * task(kind: "workspace") turns created, as a hard Stop of it would.
+   */
+  private listSubAgentStopTaskIds(
+    index: AgentTaskIndex,
+    taskId: string,
+    reach: readonly string[]
+  ): string[] {
+    return [
+      ...new Set([
+        taskId,
+        ...this.listDescendantAgentTaskIdsFromIndex(index, taskId),
+        ...reach.filter((id) => index.byId.has(id)),
+      ]),
+    ];
   }
 
   /**
@@ -15506,10 +15626,9 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * The agent tasks a Stop of `workspaceId` ends. A workflow run's Stop keeps to the run's own
-   * sub-agent descendants. A tree Stop also ends every sub-agent in the workspace's creator tree:
-   * those beneath the workspaces its task(kind: "workspace") calls created, whose turns it ends
-   * too (interruptDelegatedTurnsOfTree).
+   * The agent tasks a Stop of `workspaceId` ends: the sub-agents its stop roots reach
+   * (listStopReach), and for a tree Stop every sub-agent descendant too. A workflow run's Stop
+   * reaches only from the run's own tasks, so its parent's other work keeps running.
    */
   private listStoppedAgentTaskIds(
     cfg: ReturnType<Config["loadConfigOrDefault"]>,
@@ -15517,34 +15636,57 @@ export class TaskService implements AgentTaskIntegration {
     workspaceId: string,
     options: { workflowRunId?: string } | undefined
   ): string[] {
-    const descendants = this.listDescendantAgentTaskIdsFromIndex(index, workspaceId);
-    const workflowRunId = options?.workflowRunId;
-    if (workflowRunId != null) {
-      return descendants.filter((taskId) =>
-        this.isWorkflowRunDescendant(index, taskId, workflowRunId)
-      );
-    }
-    const created = listCreatorDescendants(buildConfigCreatorTree(cfg), workspaceId)
-      .map((descendant) => descendant.id)
-      .filter((id) => index.byId.has(id));
-    return [...new Set([...descendants, ...created])];
+    const roots = this.listStopRoots(index, workspaceId, options);
+    const descendants =
+      options?.workflowRunId == null
+        ? this.listDescendantAgentTaskIdsFromIndex(index, workspaceId)
+        : [];
+    const reached = listStopReach(cfg, roots).filter(
+      (id) => id !== workspaceId && index.byId.has(id)
+    );
+    return [...new Set([...descendants, ...reached])];
   }
 
   /**
-   * A tree Stop's delegated turns: every active turn that `rootId` or a workspace in its creator
-   * tree owns ends with an explicit interrupt, on any target (mode "existing" included), so a
-   * restart does not resume it and it owes no wake, as task_stop's does. A user's hard Stop then
-   * drains what its root is owed while the root reads stopped, so a result that landed during the
-   * Stop joins the root's history quietly (TerminalWakeDeliveryMode). Never throws: it runs in the
-   * cascade's finally.
+   * Where a Stop of `workspaceId` starts reaching from. A tree Stop starts at the workspace. A
+   * workflow run's Stop starts at each of the run's own tasks under it, and at the workspace only
+   * when it is one of them (a step's hard timeout): never at the run's parent, whose own turns
+   * and sub-agents the run did not start (decision by the root maintainer, 2026-12-16).
+   */
+  private listStopRoots(
+    index: AgentTaskIndex,
+    workspaceId: string,
+    options: { workflowRunId?: string } | undefined
+  ): string[] {
+    const workflowRunId = options?.workflowRunId;
+    if (workflowRunId == null) return [workspaceId];
+    const runTasks = this.listDescendantAgentTaskIdsFromIndex(index, workspaceId).filter((id) =>
+      this.isWorkflowRunDescendant(index, id, workflowRunId)
+    );
+    return this.isWorkflowRunDescendant(index, workspaceId, workflowRunId)
+      ? [workspaceId, ...runTasks]
+      : runTasks;
+  }
+
+  /**
+   * A Stop's delegated turns: every active turn that a workspace the Stop reaches owns
+   * (listStopReach from its roots) ends with an explicit interrupt, on any target (mode "existing"
+   * included), so a restart does not resume it and it owes no wake, as task_stop's does. A user's
+   * hard Stop then drains what its root is owed while the root reads stopped, so a result that
+   * landed during the Stop joins the root's history quietly (TerminalWakeDeliveryMode). Never
+   * throws: it runs in the cascade's finally.
    */
   private async interruptDelegatedTurnsOfTree(
     rootId: string,
     options: TreeStopOptions | undefined
   ): Promise<void> {
-    if (options?.workflowRunId != null) return;
     try {
-      await this.interruptActiveTurnsOfCreatorTree(rootId, options?.retireBashMonitorAttention);
+      const cfg = this.config.loadConfigOrDefault();
+      const roots = this.listStopRoots(this.buildAgentTaskIndex(cfg), rootId, options);
+      await this.interruptActiveTurnsOf(
+        listStopReach(cfg, roots),
+        options?.retireBashMonitorAttention
+      );
     } catch (error: unknown) {
       log.error("Failed to interrupt the delegated turns of a stopped tree", { rootId, error });
     }
@@ -15558,22 +15700,20 @@ export class TaskService implements AgentTaskIntegration {
    * target's removal only moves the workspaces it created up to its owner, while their own turns
    * stop beside it. No test covers a real worktree removal racing a deeper turn's interrupt.
    */
-  private async interruptActiveTurnsOfCreatorTree(
-    rootId: string,
+  private async interruptActiveTurnsOf(
+    owners: readonly string[],
     retireBashMonitorAttention: ((workspaceId: string) => void) | undefined
   ): Promise<void> {
-    const turns = await this.listActiveTurnsOfCreatorTree(rootId);
+    const turns = await this.listActiveTurnsOwnedBy(owners);
     for (const turn of turns) retireBashMonitorAttention?.(turn.workspaceId);
     await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
     if (turns.length > 0) this.scheduleMaybeStartQueuedTasks();
   }
 
-  /** The active turns `rootId` and its creator tree own. */
-  private async listActiveTurnsOfCreatorTree(
-    rootId: string
+  /** The active turns `owners` own. */
+  private async listActiveTurnsOwnedBy(
+    owners: readonly string[]
   ): Promise<WorkspaceTurnTaskHandleRecord[]> {
-    const tree = buildConfigCreatorTree(this.config.loadConfigOrDefault());
-    const owners = [rootId, ...listCreatorDescendants(tree, rootId).map(({ id }) => id)];
     const manager = this.getWorkspaceTurnManager();
     const perOwner = await Promise.all(
       owners.map((owner) =>

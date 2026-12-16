@@ -45,6 +45,8 @@ const PARENT = "parent-bash-only";
 const CHILD = "child-held";
 const GRANDCHILD = "grandchild-held";
 const OUT = "/tmp/probe/out.md";
+/** A workspace a held child's own task(kind: "workspace") turn created. */
+const DELEGATED_TARGET = "delegated-target";
 
 let rootDir: string;
 beforeEach(async () => {
@@ -192,6 +194,8 @@ async function restartOver(
      * returns.
      */
     hungTurnOn?: string;
+    /** This child's own task(kind: "workspace") turn runs in a workspace it created. */
+    delegatedTurnOf?: string;
   } = {}
 ) {
   const config = await createTestConfig(rootDir);
@@ -203,6 +207,14 @@ async function restartOver(
       ...[PARENT, ...(options.moreParents ?? [])].map((id) =>
         projectWorkspace(projectPath, id, id, { runtimeConfig: { type: "local" } })
       ),
+      ...(options.delegatedTurnOf != null
+        ? [
+            projectWorkspace(projectPath, DELEGATED_TARGET, DELEGATED_TARGET, {
+              runtimeConfig: { type: "local" },
+              creatorWorkspaceId: options.delegatedTurnOf,
+            }),
+          ]
+        : []),
       ...children.map(({ id, parent, row }) =>
         projectWorkspace(projectPath, id, id, {
           runtimeConfig: { type: "local" },
@@ -298,6 +310,17 @@ async function restartOver(
     onWorkspaceTurnSettled,
     getContextMutationEpoch: mock(() => contextEpoch),
   });
+  if (options.delegatedTurnOf != null) {
+    await new TaskHandleStore(config).upsertWorkspaceTurn(
+      workspaceTurnRecord(options.delegatedTurnOf, DELEGATED_TARGET, "wst_delegated", "running", {
+        createdWorkspace: true,
+      })
+    );
+  }
+  const live = new Set([
+    options.hungTurnOn,
+    options.delegatedTurnOf != null ? DELEGATED_TARGET : undefined,
+  ]);
   const hungTurnOn = options.hungTurnOn;
   if (hungTurnOn != null) {
     await new TaskHandleStore(config).upsertWorkspaceTurn(
@@ -305,7 +328,7 @@ async function restartOver(
     );
   }
   const { aiService } = createAIServiceMocks(config, {
-    isStreaming: mock((workspaceId: string) => workspaceId === hungTurnOn),
+    isStreaming: mock((workspaceId: string) => live.has(workspaceId)),
     stopStream: mock(
       (workspaceId: string): Promise<Result<void>> =>
         workspaceId === hungTurnOn ? new Promise(() => undefined) : Promise.resolve(Ok(undefined))
@@ -416,6 +439,41 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
       notices: sendsTo(PARENT).length,
     }).toEqual({ recovered: "finished", status: "interrupted", notices: 1 });
   }, 30_000);
+
+  // Recovery stops lost holders' children one after another and drains the queue once at its
+  // end: a drain between those stops could launch a queued child it cancels next. A child's
+  // stop that also ends the turn the child delegated schedules no drain of its own either.
+  test("stopping a held child that delegated a turn ends that turn and schedules no queue drain", async () => {
+    const { config, taskService } = await restartOver(
+      [child(CHILD, PARENT, { taskStatus: "running" })],
+      [{ holder: PARENT, taskId: CHILD }],
+      { delegatedTurnOf: CHILD }
+    );
+    let stopping = 0;
+    let drainsDuringStops = 0;
+    const stop = taskService.stopDescendantAgentTask.bind(taskService);
+    spyOn(taskService, "stopDescendantAgentTask").mockImplementation(async (...args) => {
+      stopping++;
+      try {
+        return await stop(...args);
+      } finally {
+        stopping--;
+      }
+    });
+    const schedule = taskService.scheduleMaybeStartQueuedTasks.bind(taskService);
+    spyOn(taskService, "scheduleMaybeStartQueuedTasks").mockImplementation(() => {
+      if (stopping > 0) drainsDuringStops++;
+      schedule();
+    });
+
+    await taskService.recoverInterruptedTasks();
+
+    const turn = await new TaskHandleStore(config).getWorkspaceTurn(CHILD, "wst_delegated");
+    expect({ turn: turn?.status, drainsDuringStops }).toEqual({
+      turn: "interrupted",
+      drainsDuringStops: 0,
+    });
+  });
 
   // Two backends can share one root (the desktop app beside a `xum server`), and both start over
   // the same cut call: one of them tells the parent, once.

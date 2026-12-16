@@ -590,7 +590,11 @@ const STOP_BOUND_PASS_MS = 250;
  * Stop read from Date.now (the wait for its stop latches' release) has passed too. A stop that
  * settles, file writes included, wins the race to its bound; only one that never settles loses.
  */
-export async function withStopBoundsPassed<T>(body: () => Promise<T>): Promise<T> {
+export async function withStopBoundsPassed<T>(
+  body: () => Promise<T>,
+  /** Runs as each bound passes, before what waited on it goes on. */
+  onBoundPassed?: () => void
+): Promise<T> {
   const originalSetTimeout = globalThis.setTimeout;
   const realNow = Date.now.bind(Date);
   let passedMs = 0;
@@ -608,6 +612,7 @@ export async function withStopBoundsPassed<T>(body: () => Promise<T>): Promise<T
     }
     return originalSetTimeout(() => {
       passedMs += TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS;
+      onBoundPassed?.();
       handler();
     }, STOP_BOUND_PASS_MS);
   }) as typeof setTimeout);
