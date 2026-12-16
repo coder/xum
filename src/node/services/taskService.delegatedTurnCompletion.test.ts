@@ -23,6 +23,7 @@ import {
   testTaskSettings,
   workspaceTurnManagerFor,
   workspaceTurnMuxMetadata,
+  workspaceTurnRecord,
   workspaceTurnSnapshot,
 } from "@/node/services/taskService.testHarness";
 import {
@@ -450,8 +451,14 @@ describe("delegated turn completion parity", () => {
     };
   }
 
-  /** A running plan-like turn in a new workspace of a root workspace. */
-  async function startPlanTurn(agentId: string): Promise<PlanRun> {
+  /**
+   * A running plan-like turn of a root workspace: in a new workspace, or (with `savedAgentId`) in
+   * a workspace an earlier turn of the owner created, saved with that agent.
+   */
+  async function startPlanTurn(
+    agentId: string,
+    options: { savedAgentId?: string } = {}
+  ): Promise<PlanRun> {
     const config = await createTestConfig(rootDir);
     stubStableIds(config, ["handle", "turn"]);
     const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
@@ -459,8 +466,8 @@ describe("delegated turn completion parity", () => {
     // the custom agent's definition lives.
     if (agentId === CUSTOM_PLAN_AGENT_ID) await writeCustomPlanAgent(projectPath);
     const target = createWorkspaceTurnMetadata(projectPath);
-    const create = mock(async (): Promise<Result<{ metadata: WorkspaceMetadata }>> => {
-      await config.editConfig((cfg) => {
+    const addTarget = (savedAgentId?: string) =>
+      config.editConfig((cfg) => {
         const project = cfg.projects.get(projectPath);
         assert(project, "test project must exist");
         project.workspaces.push({
@@ -470,11 +477,22 @@ describe("delegated turn completion parity", () => {
           title: target.title,
           createdAt: target.createdAt,
           runtimeConfig: target.runtimeConfig,
+          ...(savedAgentId != null ? { agentId: savedAgentId } : {}),
         });
         return cfg;
       });
+    const create = mock(async (): Promise<Result<{ metadata: WorkspaceMetadata }>> => {
+      await addTarget();
       return Ok({ metadata: target });
     });
+    if (options.savedAgentId != null) {
+      await addTarget(options.savedAgentId);
+      await new TaskHandleStore(config).upsertWorkspaceTurn(
+        workspaceTurnRecord(parentId, target.id, "wst_made_target", "completed", {
+          createdWorkspace: true,
+        })
+      );
+    }
     const getInfo = mock((workspaceId: string) =>
       Promise.resolve(
         workspaceId === target.id ? { ...target, namedWorkspacePath: projectPath } : null
@@ -514,7 +532,10 @@ describe("delegated turn completion parity", () => {
       agentId,
       prompt: "Plan a small change",
       title: "Plan turn",
-      workspace: { mode: "new" },
+      workspace:
+        options.savedAgentId != null
+          ? { mode: "existing", workspaceId: target.id }
+          : { mode: "new" },
     });
     assert(created.success, `createWorkspaceTurn failed: ${JSON.stringify(created)}`);
     const record = await new TaskHandleStore(config).getWorkspaceTurn(
@@ -662,4 +683,22 @@ describe("delegated turn completion parity", () => {
       }).toEqual({ status: "completed", reportMarkdown: PLAN_TEXT, title: "Proposed plan" });
     }
   );
+
+  // The agent a turn ran is its stream's (metadata.agentId), not its target's saved one: a
+  // per-turn agent override on an existing target is never saved on the target, whose row keeps
+  // its own agent. A plan turn there still reports its plan.
+  test("workspace turn: a plan turn on a target saved with another agent reports its plan", async () => {
+    const run = await startPlanTurn("plan", { savedAgentId: "exec" });
+    expect(findWorkspaceInConfig(run.config, run.workspaceId)?.agentId).toBe("exec");
+    await using _plan = await writePlan(run.planPath, PLAN_TEXT);
+
+    await endAtProposePlan(run);
+
+    const result = await creatorAwait(run);
+    expect({
+      status: result?.status,
+      reportMarkdown: result?.reportMarkdown,
+      title: result?.title,
+    }).toEqual({ status: "completed", reportMarkdown: PLAN_TEXT, title: "Proposed plan" });
+  });
 });
