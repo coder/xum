@@ -3330,7 +3330,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     it("a goal continuation after an edit that adds bash runs without bash; the user's next send gets it", async () => {
       const { xumHome, agentFile, stream, recorded } = await setUp("goal");
       using _home = xumHome;
-      const launch = createMuxMessage("launch", "user", "edit the file", { launchesTurn: true });
+      const launch = createMuxMessage("launch", "user", "edit the file", { launchId: "launch" });
       expect(await stream([launch], false)).toEqual(["file_read"]);
       expect(recorded()).toMatchObject({ agentId: "editor", turnUserRowId: "launch" });
 
@@ -3340,7 +3340,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       expect(await stream([launch, reply, continuation], true)).toEqual(["file_read"]);
       expect(recorded()?.turnUserRowId).toBe("launch");
 
-      const next = createMuxMessage("next", "user", "now run it", { launchesTurn: true });
+      const next = createMuxMessage("next", "user", "now run it", { launchId: "next" });
       expect(await stream([launch, reply, continuation, next], false)).toEqual([
         "bash",
         "file_read",
@@ -3349,12 +3349,44 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     });
 
     it("a retry of the launch row after the edit runs without bash", async () => {
-      const { xumHome, agentFile, stream } = await setUp("retry");
+      const { xumHome, agentFile, stream, recorded } = await setUp("retry");
       using _home = xumHome;
-      const launch = createMuxMessage("launch", "user", "edit the file", { launchesTurn: true });
+      const launch = createMuxMessage("launch", "user", "edit the file", { launchId: "launch" });
       expect(await stream([launch], false)).toEqual(["file_read"]);
+      const launchPolicy = recorded()?.toolPolicy;
       await fs.writeFile(agentFile, WITH_BASH.join("\n"));
       expect(await stream([launch], false)).toEqual(["file_read"]);
+      // The user's retry of their own launch row is bounded and records nothing new.
+      expect(recorded()).toMatchObject({ toolPolicy: launchPolicy, turnUserRowId: "launch" });
+    });
+
+    // Token budget recovery and rollover resend the launch row as a copy under a new id
+    // (tokenBudget.ts prepareRecovery): the copy is the same launch, never a new one.
+    it("a recovery copy of the launch row after the edit runs without bash", async () => {
+      const { xumHome, agentFile, stream, recorded } = await setUp("recovery");
+      using _home = xumHome;
+      const launch = createMuxMessage("launch", "user", "edit the file", { launchId: "launch" });
+      expect(await stream([launch], false)).toEqual(["file_read"]);
+      await fs.writeFile(agentFile, WITH_BASH.join("\n"));
+      const copy = { ...launch, id: "recovery", metadata: { ...launch.metadata } };
+      expect(await stream([copy], false)).toEqual(["file_read"]);
+      expect(recorded()?.turnUserRowId).toBe("launch");
+    });
+
+    it("a rollover's continuation copy behind its lead-in after the edit runs without bash", async () => {
+      const { xumHome, agentFile, stream, recorded } = await setUp("rollover");
+      using _home = xumHome;
+      const launch = createMuxMessage("launch", "user", "edit the file", { launchId: "launch" });
+      expect(await stream([launch], false)).toEqual(["file_read"]);
+      await fs.writeFile(agentFile, WITH_BASH.join("\n"));
+      const leadIn = createMuxMessage("lead-in", "user", "new window", {
+        synthetic: true,
+        uiVisible: false,
+      });
+      const copy = { ...launch, id: "continuation", metadata: { ...launch.metadata } };
+      expect(await stream([leadIn, copy], false)).toEqual(["file_read"]);
+      expect(await stream([launch, leadIn], false)).toEqual(["file_read"]);
+      expect(recorded()?.turnUserRowId).toBe("launch");
     });
   });
 

@@ -10,8 +10,14 @@ import {
 } from "./launchToolPolicy";
 import { createTestHistoryService } from "./testHistoryService";
 
+/** A user row as AgentSession writes it: a launch's row carries its own id as launchId. */
 function userRow(id: string, launchesTurn: boolean): MuxMessage {
-  return createMuxMessage(id, "user", id, launchesTurn ? { launchesTurn: true } : {});
+  return createMuxMessage(id, "user", id, launchesTurn ? { launchId: id } : {});
+}
+
+/** A copy under a new id with the same metadata, as token budget recovery makes one. */
+function copyOf(row: MuxMessage, id: string): MuxMessage {
+  return { ...row, id, metadata: { ...row.metadata } };
 }
 
 const STORED: LaunchToolPolicy = {
@@ -28,6 +34,11 @@ describe("sendLaunchesTurn", () => {
 
   it("launches a new row written as a launch", () => {
     expect(sendLaunchesTurn(userRow("next", true), STORED)).toBe(true);
+  });
+
+  it("treats a copy of a launch row under a new id as the same launch", () => {
+    expect(sendLaunchesTurn(copyOf(userRow("launch", true), "recovery"), STORED)).toBe(false);
+    expect(sendLaunchesTurn(copyOf(userRow("next", true), "recovery"), STORED)).toBe(false);
   });
 
   it("treats a retry of the stored launch's row, and any row not written as a launch, as bounded", () => {

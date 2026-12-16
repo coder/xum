@@ -86,16 +86,20 @@ export function findTurnUserRow(
 }
 
 /**
- * Whether a send launches its turn: its user row was written as a launch (`launchesTurn`) and is
- * not the row the stored policy came from, so a retry of a launch is no new launch. A workspace
- * with no stored policy (its first send, or one from before launch policies were kept) launches.
+ * Whether a send launches its turn: its user row was written as a launch, so its launchId is its
+ * own id, and it is not the row the stored policy came from. A copy of a launch row under a new id
+ * (a token budget recovery or rollover) keeps its source's launchId, so it is the same launch, and
+ * a retry of the stored row is no new launch either. A row with no launchId (any other send, or
+ * one written by an older build) never launches. A workspace with no stored policy (its first
+ * send, or one from before launch policies were kept) launches.
  */
 export function sendLaunchesTurn(
   turnRow: MuxMessage | undefined,
   stored: LaunchToolPolicy | undefined
 ): boolean {
   if (stored == null) return true;
-  return turnRow?.metadata?.launchesTurn === true && turnRow.id !== stored.turnUserRowId;
+  const launchId = turnRow?.metadata?.launchId;
+  return launchId != null && launchId === turnRow?.id && launchId !== stored.turnUserRowId;
 }
 
 /**

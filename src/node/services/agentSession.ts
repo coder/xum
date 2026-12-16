@@ -1,4 +1,4 @@
-import { launchesTurnFields, launchesTurnOf } from "@/common/utils/launchesTurn";
+import { launchesTurnFields, launchesTurnOf, launchIdFields } from "@/common/utils/launchesTurn";
 import type { CompactionHistoryDeletion } from "./compactionCancellation";
 import type { BridgedCallsByBashCall, TurnBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import { getSendProviderOptions } from "@/common/utils/ai/chatServiceTier";
@@ -5934,7 +5934,7 @@ export class AgentSession {
         // cannot reactivate its successor during chat-tail reconciliation.
         ...(goalKind != null && internal?.goalId != null ? { goalId: internal.goalId } : {}),
         ...(taskTurnKind != null ? { taskTurnKind } : {}),
-        ...launchesTurnFields(launchesTurnOf(internal)),
+        ...launchIdFields(launchesTurnOf(internal), messageId),
         // Persist the queue-entry authoring time so goal-safety reconciliation
         // can re-derive the pre-goal/post-goal distinction after a restart.
         ...(internal?.enqueuedAtMs != null ? { enqueuedAtMs: internal.enqueuedAtMs } : {}),

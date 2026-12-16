@@ -12,3 +12,8 @@ export function launchesTurnFields(launches: unknown): { launchesTurn?: true } {
 export function launchesTurnOf(internal: { launchesTurn?: boolean } | undefined): boolean {
   return internal?.launchesTurn === true;
 }
+
+/** A user row's launchId field: its own id when its send launches its turn, else nothing. */
+export function launchIdFields(launches: boolean, rowId: string): { launchId?: string } {
+  return launches ? { launchId: rowId } : {};
+}
