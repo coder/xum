@@ -4991,6 +4991,8 @@ export class TaskService implements AgentTaskIntegration {
   private interruptedParentWorkspaceIds = new Set<string>();
   /** The last hard-Stop row write per workspace (persistHardStop, liftHardStop), in order. */
   private readonly hardStopStampWrites = new Map<string, Promise<void>>();
+  /** This process's one read of the persisted hard Stops (hardStopsRefilled). */
+  private hardStopRefill: Promise<void> | undefined;
   /**
    * User Stops per workspace (markParentWorkspaceInterrupted). The stop epoch also counts
    * owner interrupts of a delegated turn, which a message waiting for that turn survives (see
@@ -6853,8 +6855,7 @@ export class TaskService implements AgentTaskIntegration {
     const startupStartedAt = Date.now();
     const startupConfig = this.config.loadConfigOrDefault();
     this.logStartupRecoveryStarting(startupConfig);
-    // Before anything below can schedule a drain that reads it.
-    await this.refillHardStoppedWorkspaces(startupConfig);
+    await this.hardStopsRefilled();
 
     await this.getWorkspaceTurnManager().reconcileAgentTaskExecutionIds();
 
@@ -16840,6 +16841,9 @@ export class TaskService implements AgentTaskIntegration {
    * drained notifications delivered. Stale (deleted-workspace) notifications are marked superseded.
    */
   private async drainTerminalAttention(ownerWorkspaceId: string): Promise<void> {
+    // A drain can run before task recovery: startup starts durable watchers first, and a watcher's
+    // wake turn ends with a drain (admitStreamEnd). It must read a stopped creator as stopped.
+    await this.hardStopsRefilled();
     // Every drain consumes the fresh edges, whichever branch it takes: an idle drain delivers them
     // itself, and a busy drain may cut the live turn for them exactly once.
     const freshSubagentAttentionTurns = this.terminalAttention.takeFreshTurns(ownerWorkspaceId);
@@ -21262,11 +21266,20 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * Startup: each workspace whose row carries a hard Stop that still holds it reads stopped again,
-   * as it did in memory in the run that stopped it, so a result owed to it joins its history
-   * quietly instead of starting a turn.
+   * Each workspace whose row carries a hard Stop that still holds it reads stopped again, as it
+   * did in memory in the run that stopped it, so a result owed to it joins its history quietly
+   * instead of starting a turn. Read once per process, by whichever comes first: task recovery,
+   * or a terminal-attention drain. Never rejects.
    */
-  private async refillHardStoppedWorkspaces(config: ProjectsConfig): Promise<void> {
+  private hardStopsRefilled(): Promise<void> {
+    this.hardStopRefill ??= this.refillHardStoppedWorkspaces().catch((error: unknown) => {
+      log.warn("Failed to read persisted hard Stops", { error: getErrorMessage(error) });
+    });
+    return this.hardStopRefill;
+  }
+
+  private async refillHardStoppedWorkspaces(): Promise<void> {
+    const config = this.config.loadConfigOrDefault();
     for (const row of [...config.projects.values()].flatMap((project) => project.workspaces)) {
       const stoppedAt = hardStopTimeOf(row);
       if (row.id == null || stoppedAt == null) continue;
