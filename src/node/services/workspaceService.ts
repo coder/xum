@@ -18339,6 +18339,9 @@ export class WorkspaceService
       const result = await this.sendMessage(workspaceId, claim.send.message, claim.send.options, {
         ...(identities != null && identities.length > 0 ? { sendIdentities: identities } : {}),
         resendsHeldInput: true,
+        // The user re-sends it as a new manual send with the agent it names: a launch
+        // (launchToolPolicy.ts), so the automatic sends after it run within that agent's tools.
+        launchesTurn: true,
       });
       if (result.success) session.removeHeldInput(heldInputId);
       return result;
