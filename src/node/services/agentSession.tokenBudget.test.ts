@@ -44,6 +44,12 @@ import * as contextLimits from "@/common/utils/compaction/contextLimit";
 import { CompactionPendingState } from "./compactionPendingState";
 import { POST_COMPACTION_STATE_FILENAME } from "@/constants/compaction";
 import { log } from "./log";
+import {
+  launchBoundFor,
+  readTurnLaunch,
+  type LaunchRecordStore,
+  type LaunchToolPolicy,
+} from "./launchToolPolicy";
 
 const workspaceId = "token-budget-session";
 const model = "openai:gpt-4o";
@@ -3986,6 +3992,91 @@ describe("AgentSession token-budget lifecycle", () => {
       expect(rolloverRows(await allRows(h))).toHaveLength(0);
     }
   );
+
+  // AIService's launch rule over an in-memory record whose previous launch disabled
+  // session_history. `record` stores a row's launch, as TurnRequestBuilder's start() does.
+  function boundByNarrowLaunch(h: AgentSessionHarness) {
+    const noHistory = [{ regex_match: "session_history", action: "disable" as const }];
+    let stored: LaunchToolPolicy = {
+      agentId: "narrow",
+      toolPolicy: noHistory,
+      turnUserRowId: "earlier",
+    };
+    const store: LaunchRecordStore = { read: () => stored, write: () => Promise.resolve() };
+    spyOn(h.aiService, "sendResolutionConfig").mockImplementation((id, row) => {
+      const cfg = { projects: new Map() };
+      const launch = readTurnLaunch(store, row ? [row] : [], row?.id, cfg, id);
+      return { cfg, launchBound: launchBoundFor(store, cfg, id, launch.launchesTurn) };
+    });
+    return {
+      record: (turnUserRowId: string) => {
+        stored = { agentId: "exec", toolPolicy: noHistory, turnUserRowId };
+      },
+    };
+  }
+
+  test.each([true, false])(
+    "after a narrower launch, a send with a rollover due rolls over only when it launches (%p)",
+    async (launchesTurn) => {
+      const h = await setup();
+      boundByNarrowLaunch(h);
+      await seedHistory(h, 120_000);
+      const result = await h.session.sendMessage(
+        "Keep my transcript reachable",
+        options,
+        launchesTurn ? { launchesTurn } : undefined
+      );
+      if (launchesTurn) {
+        expect(result.success).toBe(true);
+        expect(rolloverRows(await allRows(h))).toHaveLength(1);
+      } else {
+        expect(result).toMatchObject({ success: false, error: { type: "context_budget_blocked" } });
+        expect(h.requests).toHaveLength(0);
+      }
+    }
+  );
+
+  // A launch refused at final assembly never started, so its launch is not recorded yet.
+  test("after a narrower launch, a launching send over the ceiling rolls over instead of blocking", async () => {
+    const h = await setup({ failure: (attempt) => (attempt === 1 ? exceeded : undefined) });
+    boundByNarrowLaunch(h);
+    await seedHistory(h, 20_000);
+    const result = await h.session.sendMessage("Too large after final assembly", options, {
+      launchesTurn: true,
+    });
+    expect(result.success).toBe(true);
+    await h.secondRequest.promise;
+    expect(rolloverRows(await allRows(h))).toHaveLength(1);
+  });
+
+  test("a stream-phase recovery of a launch stays within the launch it recorded", async () => {
+    const h = await setup();
+    const launches = boundByNarrowLaunch(h);
+    await seedHistory(h, 20_000);
+    const sent = await h.session.sendMessage("Finish the migration", options, {
+      launchesTurn: true,
+    });
+    expect(sent.success).toBe(true);
+    const request = await h.waitForRequest(1);
+    const launchRow = request.messages.findLast(
+      (row) => row.role === "user" && row.metadata?.launchId === row.id
+    );
+    assert(launchRow);
+    launches.record(launchRow.id);
+    const streamError = {
+      workspaceId,
+      messageId: "assistant-1",
+      error: "context limit",
+      errorType: "context_exceeded" as const,
+    };
+    h.aiEmitter.emit("error", streamError);
+    h.completions[0].settle({ status: "failed", streamError });
+    expect(
+      await h.session.waitForPendingStreamErrorRecoveryDecision(streamError.messageId)
+    ).not.toBe("retry-started");
+    expect(h.requests).toHaveLength(1);
+    expect(rolloverRows(await allRows(h))).toHaveLength(0);
+  });
 
   test("restoring history access unblocks a settled rollover without resetting first", async () => {
     const h = await setup();

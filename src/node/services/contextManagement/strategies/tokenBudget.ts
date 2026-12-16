@@ -778,7 +778,10 @@ export class TokenBudgetStrategy {
       { openaiWireFormat: context.options?.providerOptions?.openai?.wireFormat }
     );
     if (maxTokens == null || maxTokens <= 0) return Ok(undefined);
-    const access = await this.checkContextBudgetHistoryAccess(context.options, undefined);
+    // The recovered send's own row: a launch refused at final assembly never started, so its
+    // launch is not recorded and it is checked with its own agent's tools. Once the request
+    // starts, the record names this row and a stream-phase recovery stays within it.
+    const access = await this.checkContextBudgetHistoryAccess(context.options, user);
     if (!input.isCurrent()) return Ok(undefined);
     if (!access.success) return access;
     const captured = await this.captureRolloverRequestAssembly();
