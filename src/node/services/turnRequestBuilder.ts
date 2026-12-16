@@ -1145,6 +1145,11 @@ function runsDelegatedWork(
   return isDelegatedWorkspace(cfg, metadata.id);
 }
 
+/** ToolConfiguration.workspaceTurnHandleId: the delegated workspace turn the stream runs, if any. */
+function workspaceTurnHandleIdOf(muxMetadata: MuxMessageMetadata | undefined): string | undefined {
+  return parseWorkspaceTurnTaskCorrelation(muxMetadata)?.taskHandleId;
+}
+
 /**
  * Whether a sub-agent may message its creator. A workflow-owned or best-of task's sends are
  * refused, and so are those of a workspace below one in the creator tree, so its prompt names no
@@ -3602,6 +3607,7 @@ export class TurnRequestBuilder {
       goalToolContext,
       isSubagent: Boolean(metadata.parentWorkspaceId),
       delegatedWork,
+      workspaceTurnHandleId: workspaceTurnHandleIdOf(muxMetadata),
       scratchWorkspace: metadata.kind === "scratch",
       workflowAgentOutputSchema: agentReportOutputSchema(
         metadata,

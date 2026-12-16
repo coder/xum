@@ -1026,13 +1026,14 @@ export class BashMonitorWakeReconciler {
   /**
    * Ends every exit wake of this owner's processes: those still running and those that exited
    * with the wake undelivered, as consumeForStop does (see WorkspaceHost.retireExitWakes), and
-   * withdraws an in-flight wake that may carry one. Monitors keep their wakes. Returns the ended
-   * wakes that were owed: those of an exit of the process's own.
+   * withdraws an in-flight wake that may carry one. Monitors keep their wakes. With `only`, ends
+   * just the wakes of those processes (ExitWakeScope). Returns the ended wakes that were owed:
+   * those of an exit of the process's own.
    */
-  retireExitWakes(ownerWorkspaceId: string): RetiredExitWake[] {
+  retireExitWakes(ownerWorkspaceId: string, only?: ReadonlySet<string>): RetiredExitWake[] {
     const live = this.args.processManager
       .pullMonitorWakeSignals(ownerWorkspaceId)
-      .filter(canStillWake);
+      .filter((snapshot) => canStillWake(snapshot) && (only?.has(snapshot.processId) ?? true));
     if (live.length === 0) return [];
     this.abortDispatch(ownerWorkspaceId);
     for (const snapshot of live) {
