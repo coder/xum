@@ -60,8 +60,8 @@ function startBackend(config: Config, projectPath: string) {
 type Backend = ReturnType<typeof startBackend>;
 
 /** The muxMetadata of a send, when it carries a delegated turn's correlation. */
-function correlationOf(options: Parameters<WorkspaceHost["sendMessage"]>[2]) {
-  const muxMetadata: MuxMessageMetadata | undefined = options?.muxMetadata;
+function correlationOf(options: { muxMetadata?: unknown } | undefined) {
+  const muxMetadata = options?.muxMetadata as MuxMessageMetadata | undefined;
   return muxMetadata?.type === "workspace-turn-task" ? muxMetadata : undefined;
 }
 
