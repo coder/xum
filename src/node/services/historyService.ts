@@ -2008,36 +2008,28 @@ export class HistoryService {
   }
 
   /**
-   * Read the last N messages from a history file by scanning it in reverse.
-   * Much cheaper than a full read when only the tail is needed.
+   * Read the last N messages from a pinned history file by scanning it in reverse.
+   * Much cheaper than a full read when only the tail is needed. The caller owns the handle.
    *
    * Reads the lines of historyLinesBackward, as boundaryByteOffsetsBackward does, so chunk
    * boundaries splitting multi-byte UTF-8 sequences don't corrupt lines.
    */
   private async readLastMessagesFromFile(
-    file: string | PinnedHistoryFile | undefined,
+    file: PinnedHistoryFile | undefined,
     n: number
   ): Promise<MuxMessage[]> {
-    // Only a missing file has no tail: a stat that fails otherwise must not read as an empty
-    // history, or appendToHistoryIfTailMatches reports a tail mismatch for a tail that matches.
-    const pinned = typeof file === "string" ? await this.openHistoryFile(file) : (file ?? null);
-    if (pinned === null) return [];
-    const { handle: fh, size: fileSize } = pinned;
-    try {
-      const collected: MuxMessage[] = [];
-      for await (const lines of historyLinesBackward(fh, fileSize)) {
-        for (const line of lines) {
-          // Stop reading once there are enough.
-          if (collected.length >= n) return collected.reverse();
-          const message = parseHistoryRow(line.bytes.toString("utf-8"));
-          if (message) collected.push(message);
-        }
+    if (file === undefined) return [];
+    const collected: MuxMessage[] = [];
+    for await (const lines of historyLinesBackward(file.handle, file.size)) {
+      for (const line of lines) {
+        // Stop reading once there are enough.
+        if (collected.length >= n) return collected.reverse();
+        const message = parseHistoryRow(line.bytes.toString("utf-8"));
+        if (message) collected.push(message);
       }
-      // Reverse to restore chronological order
-      return collected.reverse();
-    } finally {
-      if (pinned !== file) await fh.close();
     }
+    // Reverse to restore chronological order
+    return collected.reverse();
   }
 
   // ── Forward/backward iteration infrastructure ────────────────────────────
@@ -4911,46 +4903,6 @@ export class HistoryService {
     } catch (error) {
       return Err(`Failed to append to history: ${getErrorMessage(error)}`);
     }
-  }
-
-  /**
-   * Compare-and-append: append `message` only if the workspace's current tail
-   * message id still equals `expectedTailMessageId`, checked atomically under
-   * the same per-workspace lock every other history mutation takes. Used by
-   * background writers (abandoned-branch summaries) that must never land
-   * after unrelated rows: if anything else was appended (or history was
-   * rewritten) since the caller observed the tail, the append is skipped and
-   * `"tail-mismatch"` is returned instead of an error — losing the race is an
-   * expected outcome, not a failure.
-   */
-  async appendToHistoryIfTailMatches(
-    workspaceId: string,
-    message: MuxMessage,
-    expectedTailMessageId: string
-  ): Promise<Result<"appended" | "tail-mismatch">> {
-    assert(
-      expectedTailMessageId.length > 0,
-      "appendToHistoryIfTailMatches requires a non-empty expected tail id"
-    );
-    return this.withRecoveredHistoryWriteResultLock<"appended" | "tail-mismatch">(
-      workspaceId,
-      "Failed to append history",
-      async (assertStillOwned) => {
-        const next = await this.refreshSequenceCounterUnderWriteLock(workspaceId);
-        // Tail check + append under the cross-process lock (r50) so a foreign
-        // backend's append cannot land between the check and this write.
-        const tail = await this.readLastMessagesFromFile(this.getChatHistoryPath(workspaceId), 1);
-        if (tail.length === 0 || tail[0].id !== expectedTailMessageId) {
-          return Ok("tail-mismatch");
-        }
-        const result = await this._appendToHistoryUnlocked(workspaceId, message, next);
-        if (!result.success) {
-          return Err(result.error);
-        }
-        await this.rotateAfterBoundaryWriteUnlocked(workspaceId, message, assertStillOwned);
-        return Ok("appended");
-      }
-    );
   }
 
   /**
