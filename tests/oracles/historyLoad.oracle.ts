@@ -126,6 +126,7 @@
 import fc from "fast-check";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -1221,9 +1222,27 @@ function endIfHung(outcome: Outcome<unknown>): void {
 }
 
 /** The SessionFiles of the services, counting the handles they open and have not closed. */
+/** The FIFOs the driver made, which no process ever writes. */
+const FIFOS = new Set<string>();
+
+/** Whether an open with these flags waits for a FIFO's other end: read or write only, blocking. */
+function waitsForOtherEnd(flags: unknown): boolean {
+  const access = fsConstants.O_WRONLY | fsConstants.O_RDWR;
+  if (typeof flags === "number")
+    return (flags & fsConstants.O_NONBLOCK) === 0 && (flags & access) !== fsConstants.O_RDWR;
+  return typeof flags !== "string" || !flags.includes("+");
+}
+
 function countedFiles(files: SessionFiles): { files: SessionFiles; open: () => number } {
   let open = 0;
   const openHandle: SessionFiles["promises"]["open"] = async (...args) => {
+    // No process writes the driver's FIFOs, so a blocking open of one would never end; as with a
+    // held lock (heldLocks), it throws at once and is charged to the call.
+    const [target, flags] = args;
+    if (FIFOS.has(String(target)) && waitsForOtherEnd(flags)) {
+      if ((await fs.lstat(String(target)).catch(() => null))?.isFIFO())
+        throw new Error(`opened the FIFO ${String(target)} so that it waits for its other end`);
+    }
     const handle = await files.promises.open(...args);
     open++;
     const close = handle.close.bind(handle);
@@ -1315,8 +1334,10 @@ async function openRoot(
   const floorPath = path.join(dir, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
   if (plan.floorName === "a directory") await fs.mkdir(floorPath);
   // Node has no mkfifo; a FIFO with no writer blocks an open without O_NONBLOCK.
-  else if (plan.floorName === "a FIFO") execFileSync("mkfifo", [floorPath]);
-  else if (plan.floorName === "a symlink" && plan.floor !== null) {
+  else if (plan.floorName === "a FIFO") {
+    execFileSync("mkfifo", [floorPath]);
+    FIFOS.add(floorPath);
+  } else if (plan.floorName === "a symlink" && plan.floor !== null) {
     await fs.writeFile(path.join(dir, "floor-target.json"), plan.floor);
     await fs.symlink("floor-target.json", floorPath);
   } else if (plan.floor !== null) await fs.writeFile(floorPath, plan.floor);
