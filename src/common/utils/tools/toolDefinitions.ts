@@ -2682,7 +2682,7 @@ export const BashInternalArgsSchema = z.preprocess(
 );
 
 // The edit tools' arguments, apart from their preprocess (path and alias spellings), so the
-// file edit oracle (tests/oracles/fileEditTools.oracle.ts) owns what they accept.
+// file edit tests (src/node/services/tools/fileEditTools.tear.test.ts) judge what they accept.
 const FileEditReplaceStringArgsObjectSchema = z.object({
   path: FILE_TOOL_PATH,
   // An empty old_string matches between every two characters, so there is nothing to replace.
