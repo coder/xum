@@ -150,6 +150,16 @@ import {
 
 /** `{ "next": N }` is a few dozen bytes; anything larger is not a floor this build wrote. */
 const HISTORY_SEQUENCE_FLOOR_MAX_BYTES = 256;
+/**
+ * The codes of a floor open that finds no floor file: nothing at the path, a link that O_NOFOLLOW
+ * refuses, or a socket, which no open reads (Linux fails it with ENXIO, macOS with EOPNOTSUPP).
+ */
+const NO_FLOOR_FILE_OPEN_ERRORS: ReadonlySet<string | undefined> = new Set([
+  "ENOENT",
+  "ELOOP",
+  "ENXIO",
+  "EOPNOTSUPP",
+]);
 
 /**
  * The `next` a removal of the row at Number.MAX_SAFE_INTEGER writes: every safe sequence is taken.
@@ -2523,12 +2533,8 @@ export class HistoryService {
           (this.files.constants.O_NONBLOCK ?? 0)
       );
     } catch (error) {
-      // No file there, a link that O_NOFOLLOW refuses, or a socket, which no open reads: Linux
-      // fails it with ENXIO and macOS with EOPNOTSUPP. A directory or a FIFO opens, and the stat
-      // below finds it is no file.
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ELOOP" || code === "ENXIO" || code === "EOPNOTSUPP")
-        return 0;
+      // A directory or a FIFO opens, and the stat below finds it is no file.
+      if (NO_FLOOR_FILE_OPEN_ERRORS.has((error as NodeJS.ErrnoException).code)) return 0;
       throw unreadable(error);
     }
     try {
