@@ -1,12 +1,13 @@
-// A delegated workspace turn (task kind "workspace") that was running when Xum restarted goes on
-// in place, on its handle, as a running sub-agent does: TaskService.recoverInterruptedTasks
-// re-drives a sub-agent with "Xum restarted while this task was running…"
-// (taskService.recoverInterruptedTasks.test.ts is this file's anchor). The owner keeps waiting
-// on the same handle, and its target, disposable or not, stays. A turn with nothing left to run
-// settles as before: one whose target is gone, or one a Stop ended before the restart.
+// A delegated workspace turn (task kind "workspace") that a restart left running in a disposable
+// target goes on in place, on its handle, as a running sub-agent does: TaskService's startup
+// recovery re-drives a sub-agent with "Xum restarted while this task was running…"
+// (taskService.recoverInterruptedTasks.test.ts is this file's anchor). The owner keeps waiting on
+// the same handle, and the target stays. A turn with nothing left to run settles as before. A kept
+// target's turn keeps today's path (serviceContainer.delegatedTurnRestart.test.ts pins it): the
+// sweep settles it, and the target's own startup auto-retry continues it.
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { createMuxMessage, type MuxMessageMetadata } from "@/common/types/message";
-import { Ok } from "@/common/types/result";
+import { Err, Ok } from "@/common/types/result";
 import assert from "@/common/utils/assert";
 import type { Config } from "@/node/config";
 import {
@@ -17,7 +18,10 @@ import {
   removeTaskServiceTestRoot,
   removeWorkspaceFromTestConfig,
 } from "@/node/services/taskService.shared.testHarness";
+import { TaskHandleStore } from "@/node/services/taskHandleStore";
+import { MAX_TASK_RECOVERY_ATTEMPTS } from "@/node/services/taskStructuredOutput";
 import {
+  createAIServiceMocks,
   createTestConfig,
   createWorkspaceServiceMocks,
   makeWorkspaceTurnCreateMock,
@@ -43,9 +47,19 @@ afterEach(async () => {
   await removeTaskServiceTestRoot(rootDir);
 });
 
+interface BackendOptions {
+  /** Sends into the target fail, as a send to a session that cannot start does. */
+  sendFails?: boolean;
+  /** The workspaces whose stream runs (a watcher's wake turn, say); the set may change. */
+  streaming?: ReadonlySet<string>;
+}
+
 /** One Xum backend on the test's root: TaskService with the turn manager, as in production. */
-function startBackend(config: Config, projectPath: string) {
+function startBackend(config: Config, projectPath: string, options: BackendOptions = {}) {
   const sendMessage = mock(async (...args: Parameters<WorkspaceHost["sendMessage"]>) => {
+    if (options.sendFails === true && args[0] === TARGET) {
+      return Err({ type: "unknown" as const, raw: "the target's session cannot start" });
+    }
     await args[3]?.onAccepted?.();
     return Ok(undefined);
   });
@@ -54,7 +68,13 @@ function startBackend(config: Config, projectPath: string) {
     remove: createConfigBackedRemoveMock(config),
     sendMessage,
   });
-  const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
+  const { aiService } = createAIServiceMocks(config, {
+    isStreaming: mock((workspaceId: string) => options.streaming?.has(workspaceId) === true),
+  });
+  const { historyService, taskService } = createTaskServiceHarness(config, {
+    aiService,
+    workspaceService,
+  });
   return { sendMessage, remove, historyService, taskService };
 }
 type Backend = ReturnType<typeof startBackend>;
@@ -70,7 +90,7 @@ function correlationOf(options: { muxMetadata?: unknown } | undefined) {
  * turn's prompt is in the target's history, as its accepted send wrote it, and its stream was
  * under way when Xum went down.
  */
-async function setUp(options: { disposable: boolean }) {
+async function setUp(options: { disposable: boolean; anchor?: boolean }) {
   const config = await createTestConfig(rootDir);
   stubStableIds(config, ["handle", "turn"]);
   const { parentId: ownerId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
@@ -89,11 +109,13 @@ async function setUp(options: { disposable: boolean }) {
   const [sentTo, prompt, sendOptions] = backend.sendMessage.mock.calls[0] ?? [];
   const turn = correlationOf(sendOptions);
   assert(sentTo === TARGET && turn != null, "the turn's prompt went to its target");
-  const appended = await backend.historyService.appendToHistory(
-    TARGET,
-    createMuxMessage("turn-prompt", "user", prompt, { muxMetadata: turn })
-  );
-  assert(appended.success, "the turn's prompt must reach history");
+  if (options.anchor !== false) {
+    const appended = await backend.historyService.appendToHistory(
+      TARGET,
+      createMuxMessage("turn-prompt", "user", prompt, { muxMetadata: turn })
+    );
+    assert(appended.success, "the turn's prompt must reach history");
+  }
   expect((await workspaceTurnSnapshot(backend.taskService, ownerId, handleId))?.status).toBe(
     "running"
   );
@@ -103,6 +125,13 @@ async function setUp(options: { disposable: boolean }) {
     ownerId,
     handleId,
     turn,
+    /** The turn has used every recovery prompt it may (MAX_TASK_RECOVERY_ATTEMPTS). */
+    spendRecoveryBudget: async () => {
+      const store = new TaskHandleStore(config);
+      const record = await store.getWorkspaceTurn(ownerId, handleId);
+      assert(record != null, "the turn's handle must exist");
+      await store.upsertWorkspaceTurn({ ...record, recoveryAttempts: MAX_TASK_RECOVERY_ATTEMPTS });
+    },
     /** The owner Stops the turn (task_terminate, or the turn's own Stop) in this backend. */
     stop: () =>
       workspaceTurnManagerFor(backend.taskService).interruptWorkspaceTurn(ownerId, handleId),
@@ -110,7 +139,12 @@ async function setUp(options: { disposable: boolean }) {
      * Xum restarts: this backend dies (its handle locks go stale), and a new backend on the
      * same root runs startup recovery, then the queue drain it schedules.
      */
-    restart: async (): Promise<Backend> => {
+    restart: async (
+      options: BackendOptions & {
+        /** Runs on the new backend before its startup recovery (a drain, say). */
+        beforeRecovery?: (next: Backend) => Promise<void>;
+      } = {}
+    ): Promise<Backend> => {
       const ownerLocks = (
         workspaceTurnManagerFor(backend.taskService) as unknown as {
           turnOwnerLocks: Map<string, () => Promise<void>>;
@@ -118,7 +152,8 @@ async function setUp(options: { disposable: boolean }) {
       ).turnOwnerLocks;
       for (const release of ownerLocks.values()) await release();
       ownerLocks.clear();
-      const next = startBackend(await createTestConfig(rootDir), projectPath);
+      const next = startBackend(await createTestConfig(rootDir), projectPath, options);
+      await options.beforeRecovery?.(next);
       await next.taskService.recoverInterruptedTasks();
       // Joins the drain startup scheduled, which sweeps stale workspace turns.
       await next.taskService.maybeStartQueuedTasks();
@@ -138,6 +173,8 @@ async function setUp(options: { disposable: boolean }) {
     }),
   };
 }
+
+type Ctx = Awaited<ReturnType<typeof setUp>>;
 
 /** The re-driven turn's stream ends with its reply; its message lands in history first. */
 async function endTurn(next: Backend, turn: MuxMessageMetadata) {
@@ -162,48 +199,152 @@ async function replyOf(taskService: TaskService, ownerId: string, handleId: stri
   return { status: record?.status, reportMarkdown: record?.reportMarkdown };
 }
 
-describe("TaskService: a delegated workspace turn running at a restart", () => {
-  test.each([
-    { target: "a disposable target", disposable: true },
-    { target: "a kept target", disposable: false },
-  ])(
-    "goes on in $target on its handle, and its reply settles that handle",
-    async ({ disposable }) => {
-      const ctx = await setUp({ disposable });
-      const next = await ctx.restart();
-      expect(await ctx.observe(next)).toEqual({
-        status: "running",
-        sendsIntoTurn: 1,
-        ownerWakes: 0,
-        removed: [],
-      });
-
-      await endTurn(next, ctx.turn);
-      expect(await replyOf(next.taskService, ctx.ownerId, ctx.handleId)).toEqual({
-        status: "completed",
-        reportMarkdown: REPLY,
-      });
-    }
-  );
-
-  // Nothing is left to run: the restart settles the turn interrupted and tells its owner.
-  test("whose target is gone settles interrupted, and its owner hears of it", async () => {
-    const ctx = await setUp({ disposable: false });
-    await removeWorkspaceFromTestConfig(ctx.config, TARGET);
+describe("TaskService: a delegated workspace turn running at a restart in a disposable target", () => {
+  test("goes on on its handle, and its reply settles that handle", async () => {
+    const ctx = await setUp({ disposable: true });
     const next = await ctx.restart();
     expect(await ctx.observe(next)).toEqual({
-      status: "interrupted",
-      sendsIntoTurn: 0,
-      ownerWakes: 1,
+      status: "running",
+      sendsIntoTurn: 1,
+      ownerWakes: 0,
       removed: [],
     });
-  });
-});
 
-describe("TaskService: a delegated workspace turn a Stop ended before a restart", () => {
+    await endTurn(next, ctx.turn);
+    expect(await replyOf(next.taskService, ctx.ownerId, ctx.handleId)).toEqual({
+      status: "completed",
+      reportMarkdown: REPLY,
+    });
+  });
+
+  // Startup starts durable watchers before task recovery, and a watcher's wake turn in the target
+  // inherits the open turn's correlation: that live stream already continues the turn.
+  test("whose target streams before recovery goes on with that stream, and gets no second prompt", async () => {
+    const ctx = await setUp({ disposable: true });
+    const streaming = new Set([TARGET]);
+    const next = await ctx.restart({ streaming });
+    expect(await ctx.observe(next)).toEqual({
+      status: "running",
+      sendsIntoTurn: 0,
+      ownerWakes: 0,
+      removed: [],
+    });
+
+    streaming.clear();
+    await endTurn(next, ctx.turn);
+    expect(await replyOf(next.taskService, ctx.ownerId, ctx.handleId)).toEqual({
+      status: "completed",
+      reportMarkdown: REPLY,
+    });
+  });
+
+  // A drain can count or list the owner's turns before task recovery runs (a watcher's wake turn
+  // ends with one): that read must leave the turn to the restart's re-drive.
+  test("is neither settled nor removed by a drain that runs before recovery", async () => {
+    const ctx = await setUp({ disposable: true });
+    let beforeRecovery: Awaited<ReturnType<typeof ctx.observe>> | undefined;
+    const next = await ctx.restart({
+      beforeRecovery: async (backend) => {
+        await workspaceTurnManagerFor(backend.taskService).countActiveWorkspaceTurns();
+        beforeRecovery = await ctx.observe(backend);
+      },
+    });
+    expect({ beforeRecovery, after: await ctx.observe(next) }).toEqual({
+      beforeRecovery: { status: "running", sendsIntoTurn: 1, ownerWakes: 0, removed: [] },
+      after: { status: "running", sendsIntoTurn: 1, ownerWakes: 0, removed: [] },
+    });
+  });
+
+  // Nothing can continue the turn: it settles interrupted, as before, and is not re-driven.
+  test.each([
+    {
+      reason: "target is gone",
+      arrange: (ctx: Ctx) => removeWorkspaceFromTestConfig(ctx.config, TARGET),
+    },
+    {
+      reason: "target is archived",
+      arrange: (ctx: Ctx) =>
+        ctx.config.editConfig((cfg) => {
+          const target = [...cfg.projects.values()]
+            .flatMap((project) => project.workspaces)
+            .find((workspace) => workspace.id === TARGET);
+          assert(target != null, "the target row must exist");
+          target.archivedAt = new Date().toISOString();
+          return cfg;
+        }),
+    },
+    {
+      reason: "owner is gone",
+      arrange: (ctx: Ctx) => removeWorkspaceFromTestConfig(ctx.config, ctx.ownerId),
+    },
+  ])("whose $reason is not re-driven", async ({ arrange }) => {
+    const ctx = await setUp({ disposable: true });
+    await arrange(ctx);
+    const next = await ctx.restart();
+    const observed = await ctx.observe(next);
+    expect({ status: observed.status, sendsIntoTurn: observed.sendsIntoTurn }).toEqual({
+      status: "interrupted",
+      sendsIntoTurn: 0,
+    });
+  });
+
+  test("without an anchor row of the turn settles interrupted, and its owner hears of it", async () => {
+    const ctx = await setUp({ disposable: true, anchor: false });
+    const next = await ctx.restart();
+    const observed = await ctx.observe(next);
+    expect({
+      status: observed.status,
+      sendsIntoTurn: observed.sendsIntoTurn,
+      ownerWakes: observed.ownerWakes,
+    }).toEqual({ status: "interrupted", sendsIntoTurn: 0, ownerWakes: 1 });
+  });
+
+  // A hard Stop of the owner holds across the restart (Workspace.hardStoppedAt): the turn is not
+  // re-driven, and its interrupted result joins the owner's history quietly.
+  test("whose owner a persisted hard Stop holds settles interrupted, and wakes no owner", async () => {
+    const ctx = await setUp({ disposable: true });
+    await ctx.config.editConfig((cfg) => {
+      const owner = [...cfg.projects.values()]
+        .flatMap((project) => project.workspaces)
+        .find((workspace) => workspace.id === ctx.ownerId);
+      assert(owner != null, "the owner row must exist");
+      owner.hardStoppedAt = new Date().toISOString();
+      return cfg;
+    });
+    const next = await ctx.restart();
+    expect(await ctx.observe(next)).toMatchObject({
+      status: "interrupted",
+      sendsIntoTurn: 0,
+      ownerWakes: 0,
+    });
+  });
+
+  test("whose restart prompt cannot be sent settles interrupted", async () => {
+    const ctx = await setUp({ disposable: true });
+    const next = await ctx.restart({ sendFails: true });
+    const observed = await ctx.observe(next);
+    expect({ status: observed.status, sendsIntoTurn: observed.sendsIntoTurn }).toEqual({
+      status: "interrupted",
+      sendsIntoTurn: 1,
+    });
+  });
+
+  // The re-drive charges the recovery budget a turn's prompts to finish share, before its send:
+  // a turn that crashed Xum every time it ran ends instead of restarting forever.
+  test("whose recovery budget is spent settles error", async () => {
+    const ctx = await setUp({ disposable: true });
+    await ctx.spendRecoveryBudget();
+    const next = await ctx.restart();
+    const observed = await ctx.observe(next);
+    expect({ status: observed.status, sendsIntoTurn: observed.sendsIntoTurn }).toEqual({
+      status: "error",
+      sendsIntoTurn: 0,
+    });
+  });
+
   // A Stop is final, as for a sub-agent: the restart neither re-drives the turn nor revives it.
-  test("stays interrupted, and the restart sends nothing into its target", async () => {
-    const ctx = await setUp({ disposable: false });
+  test("that a Stop ended before the restart stays interrupted, and gets no send", async () => {
+    const ctx = await setUp({ disposable: true });
     expect((await ctx.stop()).success).toBe(true);
     const next = await ctx.restart();
     const observed = await ctx.observe(next);
