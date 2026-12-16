@@ -687,6 +687,20 @@ const SHAPES: readonly Shape[] = [
     unclosedSingleQuote: true,
     nameAtArgumentQuote: true,
   },
+  // A key behind a closing quote or a word inside a curl cookie, whose quoted value opens at the
+  // argument's close and takes the segments glued behind it (#8756): they end the key's value
+  // before a `"` that a shell pairs as an opening one, and the header's value reads on to the end
+  // of the line, as it does from the key's value without them.
+  {
+    name: "curl cookie holding a key behind a closing quote whose quoted value takes segments glued behind its argument's close",
+    render: (s) => `curl -H "Cookie: 'd''token: " "g"," ${s}`,
+    kept: { before: 'curl -H "Cookie: ', after: "" },
+  },
+  {
+    name: "curl cookie holding a key behind a word and a quote whose quoted value takes segments glued behind its argument's close",
+    render: (s) => `curl -H "Cookie: a'token: " "g"," ${s}`,
+    kept: { before: 'curl -H "Cookie: ', after: "" },
+  },
   // A key glued behind another key's quoted value and the quoted segments glued to it (the
   // verifier's review of #8751): the segments go with the first value, and the second key's value,
   // past them, goes as a pair of its own. JSON.stringify escapes `"` and never `'`, and an escaped
