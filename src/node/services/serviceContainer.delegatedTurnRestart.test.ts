@@ -18,13 +18,33 @@ import { waitForCondition } from "@/node/services/testDispatchHelpers";
 
 const OWNER = "owner00001";
 const TARGET = "target0001";
+const INNER_TARGET = "target0002";
 const HANDLE = "wst_restart_turn";
-const TURN = {
-  type: "workspace-turn-task",
-  taskHandleId: HANDLE,
+const INNER_HANDLE = "wst_inner_turn";
+
+/** A turn the previous run left running: its owner, the target it runs in, and its handle. */
+interface RunningTurn {
+  ownerWorkspaceId: string;
+  workspaceId: string;
+  handleId: string;
+  /** How long before this run the turn was created. */
+  ageMs: number;
+}
+
+/** OWNER's turn in TARGET. */
+const TURN: RunningTurn = {
   ownerWorkspaceId: OWNER,
-  turnId: "turn",
-} as const;
+  workspaceId: TARGET,
+  handleId: HANDLE,
+  ageMs: 60_000,
+};
+/** TARGET's own turn in INNER_TARGET, which TARGET's turn started (so it is newer). */
+const INNER_TURN: RunningTurn = {
+  ownerWorkspaceId: TARGET,
+  workspaceId: INNER_TARGET,
+  handleId: INNER_HANDLE,
+  ageMs: 50_000,
+};
 
 let tempDir: string | undefined;
 let services: ServiceContainer | undefined;
@@ -40,15 +60,18 @@ afterEach(async () => {
 });
 
 /**
- * The state the previous run left: an owner, the target its turn runs in, the turn's handle
- * `running`, and the turn's prompt as the target's last row (the stream was under way).
+ * The state the previous run left: OWNER, the targets its turns run in (each created by its
+ * turn's owner), each turn's handle `running`, and each turn's prompt as its target's last row
+ * (the stream was under way).
  */
-async function previousRun(disposable: boolean) {
+async function previousRun(turns: readonly RunningTurn[], disposable: boolean) {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "delegated-turn-restart-"));
   const projectPath = path.join(tempDir, "repo");
-  await fs.promises.mkdir(path.join(projectPath, "target"), { recursive: true });
   const stores = createConfigStores(tempDir);
   const createdAt = new Date(Date.now() - 60_000).toISOString();
+  for (const turn of turns) {
+    await fs.promises.mkdir(path.join(projectPath, turn.workspaceId), { recursive: true });
+  }
   await stores.config.editConfig((cfg) => {
     cfg.projects.set(projectPath, {
       workspaces: [
@@ -59,57 +82,75 @@ async function previousRun(disposable: boolean) {
           runtimeConfig: { type: "local" },
           createdAt,
         },
-        {
-          id: TARGET,
-          name: "target",
-          path: path.join(projectPath, "target"),
-          runtimeConfig: { type: "local" },
+        ...turns.map((turn) => ({
+          id: turn.workspaceId,
+          name: turn.workspaceId,
+          path: path.join(projectPath, turn.workspaceId),
+          runtimeConfig: { type: "local" as const },
           createdAt,
-          creatorWorkspaceId: OWNER,
-        },
+          creatorWorkspaceId: turn.ownerWorkspaceId,
+        })),
       ],
     });
     return cfg;
   });
-  await new TaskHandleStore(stores.config).upsertWorkspaceTurn({
-    kind: "workspace_turn",
-    ownerWorkspaceId: OWNER,
-    workspaceId: TARGET,
-    handleId: HANDLE,
-    turnId: "turn",
-    status: "running",
-    createdAt,
-    updatedAt: createdAt,
-    createdWorkspace: true,
-    disposableWorkspace: disposable,
-    attentionPolicy: "notify_on_terminal",
-  });
-  const prompt = await new HistoryService(stores.config).appendToHistory(
-    TARGET,
-    createMuxMessage("turn-prompt", "user", "Check the API reference.", {
-      muxMetadata: TURN,
-      retrySendOptions: { model: "anthropic:claude-sonnet-4-5", agentId: "exec" },
-    })
-  );
-  expect(prompt.success).toBe(true);
+  for (const turn of turns) {
+    const turnCreatedAt = new Date(Date.now() - turn.ageMs).toISOString();
+    await new TaskHandleStore(stores.config).upsertWorkspaceTurn({
+      kind: "workspace_turn",
+      ownerWorkspaceId: turn.ownerWorkspaceId,
+      workspaceId: turn.workspaceId,
+      handleId: turn.handleId,
+      turnId: "turn",
+      status: "running",
+      createdAt: turnCreatedAt,
+      updatedAt: turnCreatedAt,
+      createdWorkspace: true,
+      disposableWorkspace: disposable,
+      attentionPolicy: "notify_on_terminal",
+    });
+    const prompt = await new HistoryService(stores.config).appendToHistory(
+      turn.workspaceId,
+      createMuxMessage(`prompt-${turn.handleId}`, "user", "Check the API reference.", {
+        muxMetadata: {
+          type: "workspace-turn-task",
+          taskHandleId: turn.handleId,
+          ownerWorkspaceId: turn.ownerWorkspaceId,
+          turnId: "turn",
+        },
+        retrySendOptions: { model: "anthropic:claude-sonnet-4-5", agentId: "exec" },
+      })
+    );
+    expect(prompt.success).toBe(true);
+  }
   return { stores, projectPath };
 }
 
+/** `workspace:handle` of a send or stream: the turn it runs in, or "uncorrelated". */
+function correlationOf(workspaceId: string, muxMetadata: MuxMessageMetadata | undefined): string {
+  const handle = muxMetadata?.type === "workspace-turn-task" ? muxMetadata.taskHandleId : null;
+  return `${workspaceId}:${handle ?? "uncorrelated"}`;
+}
+
 /** Xum starts on that state, as the server and the desktop app do; returns what it did. */
-async function restart(disposable: boolean) {
-  const { stores, projectPath } = await previousRun(disposable);
+async function restart(turns: readonly RunningTurn[], disposable: boolean) {
+  const { stores, projectPath } = await previousRun(turns, disposable);
   services = new ServiceContainer(stores);
-  const turnStreams: Array<MuxMessageMetadata | undefined> = [];
+  const targets = new Set(turns.map((turn) => turn.workspaceId));
+  const turnStreams: string[] = [];
   spyOn(services.aiService, "streamMessage").mockImplementation((options) => {
-    if (options.workspaceId === TARGET) turnStreams.push(options.muxMetadata);
+    if (targets.has(options.workspaceId)) {
+      turnStreams.push(correlationOf(options.workspaceId, options.muxMetadata));
+    }
     return Promise.resolve(
       Ok(createStartedTurnHandle(streams.signal, `stream-${turnStreams.length}`))
     );
   });
+  // Every send, so an owner wake (a send into the owner outside its own turn) shows.
   const sent: string[] = [];
   const send = services.workspaceService.sendMessage.bind(services.workspaceService);
   spyOn(services.workspaceService, "sendMessage").mockImplementation((...args) => {
-    sent.push(args[0]);
+    sent.push(correlationOf(args[0], args[2]?.muxMetadata));
     return send(...args);
   });
   const removed: string[] = [];
@@ -119,49 +160,77 @@ async function restart(disposable: boolean) {
     return remove(...args);
   });
 
-  await services.initializeCore();
-  await services.runStartupHousekeeping();
+  const container = services;
+  const startup = container.initializeCore().then(() => container.runStartupHousekeeping());
+  // Bounded, so startup that waits forever fails the row instead of hanging it.
+  const startupSettled = await Promise.race([
+    startup.then(() => true),
+    new Promise<false>((resolve) => setTimeout(() => resolve(false), 10_000)),
+  ]);
   // A turn that does not go on never streams: the outcome below says what happened instead.
-  await waitForCondition(() => turnStreams.length > 0, { timeoutMs: 10_000 }).catch(
+  await waitForCondition(() => turnStreams.length >= turns.length, { timeoutMs: 10_000 }).catch(
     () => undefined
   );
-  // Room for a second stream of the turn (a startup auto-retry the first one did not settle).
+  // Room for a second stream of a turn (a startup auto-retry the first one did not settle).
   await new Promise((resolve) => setTimeout(resolve, 2_000));
-  const record = await new TaskHandleStore(stores.config).getWorkspaceTurn(OWNER, HANDLE);
+  const store = new TaskHandleStore(stores.config);
+  const statuses: Record<string, string | undefined> = {};
+  for (const turn of turns) {
+    statuses[turn.handleId] = (
+      await store.getWorkspaceTurn(turn.ownerWorkspaceId, turn.handleId)
+    )?.status;
+  }
+  const kept = new Set(
+    stores.config
+      .loadConfigOrDefault()
+      .projects.get(projectPath)
+      ?.workspaces.map((workspace) => workspace.id)
+  );
   return {
-    status: record?.status,
-    turnStreams: turnStreams.map((muxMetadata) =>
-      muxMetadata?.type === "workspace-turn-task" ? muxMetadata.taskHandleId : "uncorrelated"
-    ),
-    ownerWakes: sent.filter((workspaceId) => workspaceId === OWNER).length,
+    startupSettled,
+    statuses,
+    turnStreams: turnStreams.toSorted(),
+    sent: sent.toSorted(),
     removed,
-    targetKept:
-      stores.config
-        .loadConfigOrDefault()
-        .projects.get(projectPath)
-        ?.workspaces.some((workspace) => workspace.id === TARGET) === true,
+    targetsKept: [...targets].every((target) => kept.has(target)),
   };
 }
 
 test("a restart continues a disposable target's running turn on its handle, in one stream", async () => {
-  expect(await restart(true)).toEqual({
-    status: "running",
-    turnStreams: [HANDLE],
-    ownerWakes: 0,
+  expect(await restart([TURN], true)).toEqual({
+    startupSettled: true,
+    statuses: { [HANDLE]: "running" },
+    turnStreams: [`${TARGET}:${HANDLE}`],
+    sent: [`${TARGET}:${HANDLE}`],
     removed: [],
-    targetKept: true,
+    targetsKept: true,
   });
 }, 30_000);
+
+// The store lists the turns oldest first (TaskHandleStore.scanAllWorkspaceTurns sorts by
+// createdAt), so the restart reaches the outer turn before the inner one it waits on: deciding
+// the outer turn reads the inner one as its target's active turn.
+test("a restart continues a disposable target's turn and the turn that target runs in its own disposable target", async () => {
+  expect(await restart([TURN, INNER_TURN], true)).toEqual({
+    startupSettled: true,
+    statuses: { [HANDLE]: "running", [INNER_HANDLE]: "running" },
+    turnStreams: [`${TARGET}:${HANDLE}`, `${INNER_TARGET}:${INNER_HANDLE}`],
+    sent: [`${TARGET}:${HANDLE}`, `${INNER_TARGET}:${INNER_HANDLE}`],
+    removed: [],
+    targetsKept: true,
+  });
+}, 40_000);
 
 // Pinned, not changed by the disposable re-drive: the sweep settles a kept target's turn
 // interrupted, and the target's own startup auto-retry streams its tail with the turn's
 // correlation, which revives the handle.
 test("a restart continues a kept target's running turn through the target's own auto-retry", async () => {
-  expect(await restart(false)).toEqual({
-    status: "running",
-    turnStreams: [HANDLE],
-    ownerWakes: 0,
+  expect(await restart([TURN], false)).toEqual({
+    startupSettled: true,
+    statuses: { [HANDLE]: "running" },
+    turnStreams: [`${TARGET}:${HANDLE}`],
+    sent: [],
     removed: [],
-    targetKept: true,
+    targetsKept: true,
   });
 }, 30_000);
