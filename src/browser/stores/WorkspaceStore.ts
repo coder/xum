@@ -2219,7 +2219,7 @@ export class WorkspaceStore {
     }
 
     const previousActiveId = this.activeWorkspaceId;
-    if (previousActiveId) this.interruptSpeech(previousActiveId);
+    if (previousActiveId) this.interruptSpeech(previousActiveId, "turn");
     this.activeWorkspaceId = workspaceId;
     if (workspaceId) {
       // Chat-switch User Timing origin (#4504): every switch milestone is measured from here.
@@ -3847,11 +3847,11 @@ export class WorkspaceStore {
     };
   }
 
-  private interruptSpeech(workspaceId: string): void {
+  private interruptSpeech(workspaceId: string, scope: "playback" | "turn"): void {
     if (this.speech?.workspaceId !== workspaceId) return;
-    this.speech.interruptedId = this.aggregators
-      .get(this.speech.workspaceId)
-      ?.getActiveStreamMessageId();
+    if (scope === "turn") {
+      this.speech.interruptedId = this.aggregators.get(workspaceId)?.getActiveStreamMessageId();
+    }
     this.speech.sink.interrupt();
   }
 
@@ -3865,7 +3865,7 @@ export class WorkspaceStore {
     if (speech?.workspaceId !== workspaceId || this.activeWorkspaceId !== workspaceId || !caughtUp)
       return;
     if ("replay" in event && event.replay === true) return;
-    if (interruptsSpeech(event)) return this.interruptSpeech(workspaceId);
+    if (interruptsSpeech(event)) return this.interruptSpeech(workspaceId, "turn");
     speakActivePart(speech, event, aggregator);
   }
 
@@ -3875,7 +3875,7 @@ export class WorkspaceStore {
    * immediately, avoiding a visual flash when the backend confirmation arrives.
    */
   setInterrupting(workspaceId: string): void {
-    this.interruptSpeech(workspaceId);
+    this.interruptSpeech(workspaceId, "turn");
     const aggregator = this.aggregators.get(workspaceId);
     if (aggregator) {
       aggregator.setInterrupting();
@@ -5146,7 +5146,7 @@ export class WorkspaceStore {
       this.currentOnChatAttempts.delete(workspaceId);
     }
     if (!this.isWorkspaceRegistered(workspaceId)) return;
-    if (this.speech?.workspaceId === workspaceId) this.speech.sink.interrupt();
+    this.interruptSpeech(workspaceId, "playback");
     this.clearReplayBuffers(workspaceId);
     // An attempt that ended without caught-up (transport error, stall watchdog) opens
     // the replay gate anyway, so deferred git/PR probes cannot wait forever on retries.
