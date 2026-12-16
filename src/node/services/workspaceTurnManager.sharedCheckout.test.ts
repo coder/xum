@@ -221,8 +221,11 @@ describe("task(kind: workspace) with isolation none", () => {
     ).releaseTurnOwnerLock(target.taskId);
 
     const after = startManager();
-    // Any count settles a handle no live process runs, then removes its disposable target.
+    // A count starts the restart pass over disposable targets (the turn ran before this
+    // manager started); the pass settles the turn it cannot continue (it has no anchor row
+    // here), then removes its disposable target.
     await after.manager.countActiveWorkspaceTurns();
+    await after.manager.redriveRestartedDisposableTurns();
 
     expect(config.findWorkspace(target.workspaceId)).toBeNull();
     expectOwnerCheckoutIntact();
