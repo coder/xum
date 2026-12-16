@@ -1,4 +1,5 @@
 import type { ServiceTier } from "@/common/config/schemas/providersConfig";
+import { knownFinalMessageRefFields } from "@/common/types/workspaceTurn";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import { DesktopInputCoordinator } from "@/node/services/desktop/DesktopInputCoordinator";
@@ -3815,7 +3816,7 @@ export class WorkspaceTurnManager {
         record.reportMarkdown ?? "Workspace turn completed without final text output.",
       title: record.title,
       messageId: record.messageId,
-      finalMessageRef: record.finalMessageRef,
+      finalMessageRef: knownFinalMessageRefFields(record.finalMessageRef),
       ...this.lateAfterFields(record.handleId),
     };
   }
