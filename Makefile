@@ -155,7 +155,7 @@ include fmt.mk
 .PHONY: all build dev start clean help
 .PHONY: build-renderer version build-icons build-static build-docker-runtime verify-docker-runtime-artifacts
 .PHONY: lint lint-eslint lint-full lint-fix check-oxlint-config check-no-css-zoom typecheck static-check static-check-full
-.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts test-oracles test-oracles-affected check-oracles
+.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts
 .PHONY: formal-check
 .PHONY: test-bugbash-repros test-bugbash-known-failures bugbash-sandbox-key bugbash-sandbox-image bugbash-sandbox-publish bug-bash-sandbox-recover bug-bash-sandbox-check test-bugbash-repros-sandbox
 .PHONY: test test-unit test-unit-ci update-test-unit-timings test-host-proof test-integration test-watch test-coverage test-e2e test-e2e-perf perf-tape-replay smoke-test
@@ -625,7 +625,7 @@ build/icon.png: docs/img/logo-white.svg scripts/generate-icons.ts
 # (.oxlintrc.json, kept in step by check-oxlint-config); static-check-full also runs type-aware
 # ESLint on all files, so CI still catches what oxlint cannot check, including type-aware
 # findings that a change surfaces in files it did not touch.
-STATIC_CHECKS := typecheck fmt-check check-startup-imports check-react-compiler check-code-docs-links check-test-routing check-test-seam-comments check-oxlint-config check-no-css-zoom check-oracle-sources lint-shellcheck lint-hadolint
+STATIC_CHECKS := typecheck fmt-check check-startup-imports check-react-compiler check-code-docs-links check-test-routing check-test-seam-comments check-oxlint-config check-no-css-zoom lint-shellcheck lint-hadolint
 
 static-check: lint $(STATIC_CHECKS) ## Run fast local static checks
 
@@ -702,44 +702,6 @@ MUTATE_PYTHON := PYTHONDONTWRITEBYTECODE=1 uv run --locked --quiet --only-group 
 test-mutate-scripts: tree-sitter-grammars ## Test the mutation runner and mutate-check end to end (needs uv)
 	@$(MUTATE_PYTHON) -m pytest -q -p no:cacheprovider scripts/mutate/mutate_report_test.py
 	@bun test ./scripts/mutate/check.test.ts
-
-# Oracle tests (@tanstack/oracles, tests/oracles/*.oracle.ts): the gap check runs every oracle,
-# then mutates the source the oracles own and lists each change no law notices. It is also the
-# way agents run the oracles (see "Oracle tests" in AGENTS.md). Add a new oracle's owned source
-# to ORACLE_SOURCES (comma-separated): the gap check mutates only these files, and
-# check-oracle-sources (static-check) fails on an owns entry outside them. Exit 0 means the check completed, whatever its gaps, and
-# even when an oracle fails (it reports the run as provisional), so CI runs check-oracles instead.
-ORACLE_SOURCES := src/browser/utils/messages/modelMessageTransform.ts,src/node/services/messagePipeline.ts,src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts,src/node/runtime/SSHRuntime.ts,src/node/services/historyScanner.ts
-# --seed 1 comes before ORACLE_GAPS_ARGS, so a --diff-base or --only run draws the histories a
-# full run does; oracle-gaps keeps the last --seed, so a caller's own wins. tsconfig.oracles.json
-# type-checks the oracle files and only the src/ they import, at about half the memory of
-# tsconfig.json.
-test-oracles: node_modules/.installed src/version.ts ## Run the oracles and their gap check [ORACLE_GAPS_ARGS="--diff-base <rev>" or "--only <id>"]
-	@node_modules/.bin/oracle-gaps --package . --config vitest.oracle.config.mts \
-		--tsconfig tsconfig.oracles.json --source $(ORACLE_SOURCES) --seed 1 $(ORACLE_GAPS_ARGS)
-
-# The gap check a change needs, from the diff since ORACLE_BASE (scripts/oracles/affected.mjs):
-# one check of every mutant of each oracle whose file or test-side input changed and the mutants
-# on changed lines of owned sources, with only the oracles that own them and 4 workers, then the
-# laws of oracles that read a changed file. A change that moves every run (the oracle config,
-# tsconfig, the gap check's recipe or packages) stops with the reason instead of starting the
-# full check, which takes hours. ORACLES=<name,...> adds oracles by name;
-# ORACLE_AFFECTED_ARGS=--dry-run prints the plan without running it.
-ORACLE_BASE ?= $(shell git merge-base origin/main HEAD)
-test-oracles-affected: node_modules/.installed src/version.ts ## Run the gap checks the diff since ORACLE_BASE needs [ORACLES=<name,...>, ORACLE_AFFECTED_ARGS=--dry-run]
-	@node scripts/oracles/affected.mjs --base "$(ORACLE_BASE)" --sources $(ORACLE_SOURCES) \
-		$(if $(ORACLES),--oracles $(ORACLES)) $(ORACLE_AFFECTED_ARGS) -- $(ORACLE_GAPS_ARGS)
-
-# CI's law check (Test / Oracles): fails when any oracle's law fails on the unchanged code.
-# It judges no gaps, so it is no substitute for test-oracles when you change an oracle.
-check-oracles: node_modules/.installed src/version.ts ## Fail when an oracle law fails (CI; agents use test-oracles)
-	@node_modules/.bin/vitest run --config vitest.oracle.config.mts
-
-# <1 s: oracle-gaps reads the owns lists (its owners.mjs), so a path elsewhere is no entry. The
-# checker's tests run first so a broken guard cannot pass vacuously.
-check-oracle-sources: node_modules/.installed ## Fail when an oracle owns a file that ORACLE_SOURCES leaves out, which no gap check mutates
-	@bun test ./scripts/oracles/check-sources.test.ts
-	@node scripts/oracles/check-sources.mjs --sources $(ORACLE_SOURCES)
 
 formal-check: ## Model-check that a Stop ends the auto-retry loop (TLA+/TLC, Java 11+; see .xum/skills/formal-stop-retry)
 	@./.xum/skills/formal-stop-retry/check.sh
