@@ -5276,11 +5276,15 @@ async function runFaultCall(
   const message = form.build("new").message as unknown as Parameters<
     HistoryService["appendToHistory"]
   >[1];
+  // An append's result includes the sequence it assigned to its row: appendToHistory writes it
+  // into message.metadata.historySequence, which callers read after the call. This reading of the
+  // approved text's "the result it returns" (#8749) lets the law see an append that reads a failed
+  // stat of chat.jsonl as no rows, which returns Ok with a sequence that a row already holds.
   return attempt(
     root,
     checkpoint,
     () => service.appendToHistory(WS, message),
-    () => null
+    () => message.metadata?.historySequence ?? null
   );
 }
 
@@ -5451,6 +5455,11 @@ oracleProperty({
         name: "an append whose chat.jsonl write fails",
         enters: ["a failed append returned Err"],
         build: (generated: FaultHistory) => faultAt(generated, "append", "fail", 24),
+      },
+      {
+        name: "an append whose stat of chat.jsonl fails in its sequence scan",
+        enters: ["a failed append returned Err"],
+        build: (generated: FaultHistory) => faultAt(generated, "append", "fail", 15),
       },
       {
         name: "an append whose floor read fails under a full floor",
