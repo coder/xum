@@ -54,6 +54,8 @@ function createWorkspaceTurnManagerHost(
   terminalAttentionStore: TerminalAttentionStore
 ): WorkspaceTurnManagerHostFake {
   const lifecycleLocks = new MutexMap<string>();
+  // Each workspace's stop generation, as TaskStopLatch keeps it: a Stop bumps it.
+  const stopEpochs = new Map<string, number>();
   const foregroundWaiters = new Map<string, Set<BackgroundableForegroundWaiter>>();
   const foregroundAwaitCounts = new Map<string, number>();
   // Tree and activity rules come from the production predicates so this host cannot drift from
@@ -94,7 +96,10 @@ function createWorkspaceTurnManagerHost(
     },
     backgroundForegroundWaitsForWorkspace,
     buildParentAiSettingsFallbacks,
-    bumpWorkspaceStopEpoch: () => undefined,
+    bumpWorkspaceStopEpoch: (workspaceId) => {
+      stopEpochs.set(workspaceId, (stopEpochs.get(workspaceId) ?? 0) + 1);
+    },
+    getWorkspaceStopEpoch: (workspaceId) => stopEpochs.get(workspaceId) ?? 0,
     onWorkspaceTurnRegistrationReleased: () => undefined,
     onWorkspaceTurnRegistered: () => undefined,
     countActiveAgentTasks: (cfg) =>
@@ -128,6 +133,9 @@ function createWorkspaceTurnManagerHost(
     heldWorkspaceTurnCorrelation: () => undefined,
     isDescendantAgentTaskInConfig: isDescendant,
     isForegroundAwaiting: (workspaceId) => foregroundAwaitCounts.has(workspaceId),
+    // Without TaskService's agent discovery only the built-in plan agent is plan-like, and no
+    // plan file is read; suites that need either use createTaskServiceStack.
+    isPlanLikeAgentInWorkspace: (_workspaceId, agentId) => Promise.resolve(agentId === "plan"),
     latchWorkspaceStopsInProgress: () => () => undefined,
     listActiveBackgroundWorkflowRunIds: async (workspaceId, referencedRunIds) => {
       if (referencedRunIds.length === 0) return [];
@@ -167,6 +175,7 @@ function createWorkspaceTurnManagerHost(
       waiters.add(waiter);
       foregroundWaiters.set(workspaceId, waiters);
     },
+    readProposedPlan: () => Promise.resolve(null),
     releaseRetainedStopLatches: () => undefined,
     resolveWorkspaceAISettings,
     scheduleMaybeStartQueuedTasks: () => undefined,

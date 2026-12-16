@@ -82,6 +82,14 @@ export interface WorkspaceTurnTaskHandleRecord {
     metadata: StreamEndEvent["metadata"];
   };
   deferredMessageIds?: string[];
+  /**
+   * Prompts this live turn got to finish after a stream ended without a final response, charged
+   * against MAX_TASK_RECOVERY_ATTEMPTS. On the handle, not the target row: a target hosts turn
+   * after turn (and, for an agent task, the task's own taskRecoveryAttempts), while this count
+   * belongs to one turn and must survive a restart. A settled record never carries it
+   * (withoutSettledRecoveryAttempts).
+   */
+  recoveryAttempts?: number;
   error?: string;
   /**
    * How the owner workspace's stream-end treats this workspace turn while active.
@@ -128,6 +136,7 @@ const WorkspaceTurnTaskHandleRecordSchema = z
       .passthrough()
       .optional(),
     deferredMessageIds: z.array(z.string().min(1)).optional(),
+    recoveryAttempts: z.number().int().nonnegative().optional(),
     error: z.string().optional(),
     attentionPolicy: BackgroundWorkAttentionPolicySchema.optional(),
     directParentResultDeliveryRequiredAt: z.string().optional(),
@@ -135,6 +144,22 @@ const WorkspaceTurnTaskHandleRecordSchema = z
     terminalAttentionNotifiedAt: z.string().optional(),
   })
   .strict();
+
+/**
+ * The record as written: a settled turn asks nothing more of its work, and a build before
+ * recoveryAttempts reads a record with it as missing (strict schema), so only a live turn's record
+ * carries it, whichever path settles the turn (a settlement, an explicit Stop).
+ */
+function withoutSettledRecoveryAttempts(
+  record: WorkspaceTurnTaskHandleRecord
+): WorkspaceTurnTaskHandleRecord {
+  if (record.recoveryAttempts == null || isActiveWorkspaceTurnTaskStatus(record.status)) {
+    return record;
+  }
+  const settled = { ...record };
+  delete settled.recoveryAttempts;
+  return settled;
+}
 
 const WORKSPACE_TURN_TASK_ID_PATTERN = /^wst_[a-z0-9][a-z0-9_-]*$/;
 
@@ -236,7 +261,8 @@ export class TaskHandleStore {
     this.now = options.now ?? (() => Date.now());
   }
 
-  async upsertWorkspaceTurn(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+  async upsertWorkspaceTurn(input: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    const record = withoutSettledRecoveryAttempts(input);
     this.assertValidRecord(record);
     const dir = this.getOwnerHandleDir(record.ownerWorkspaceId);
     await fsPromises.mkdir(dir, { recursive: true });

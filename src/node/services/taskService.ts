@@ -380,9 +380,10 @@ import { assertParentAdmitsChild, type LegacyParentRow } from "@/node/services/c
 import { LegacyTodoNudgePolicyTrace, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import { bridgeCallsByBashCall } from "@/common/utils/tools/bridgeCalls";
 import {
+  findFinalAssistantResponseInParts,
   findLatestAgentReportInHistory,
   findLatestAgentReportOutcomeInParts,
-  isSuccessfulToolResult,
+  findProposePlanSuccessInParts,
   reportPartsOf,
 } from "@/node/services/agentReportParts";
 import {
@@ -441,6 +442,9 @@ import {
   buildTaskCompletionRecoveryMessage,
   checkReportStructuredOutput,
   getTaskCompletionInstruction,
+  MAX_TASK_RECOVERY_ATTEMPTS,
+  PROPOSED_PLAN_REPORT_TITLE,
+  recoveryLimitErrorMessage,
   resolveTaskOutputSchema,
 } from "@/node/services/taskStructuredOutput";
 
@@ -3319,18 +3323,6 @@ const REMOVED_AGENT_TASKS_DIR = "removed-agent-tasks";
 const MAX_CONSECUTIVE_PARENT_AUTO_RESUMES = 3;
 
 /**
- * Maximum completion-tool recovery prompts for a child task (since it last
- * completed successfully) before the task is interrupted instead of prompted
- * again. Unlike the in-memory
- * parent auto-resume counter above, this budget is persisted on the workspace
- * config entry (taskRecoveryAttempts) so crash/restart recovery loops stay
- * bounded across app restarts. Covers terminal-but-unclassified outcomes such
- * as repeated empty_output errors, repeated length-truncated turns, and models
- * that never call their completion tool.
- */
-const MAX_TASK_RECOVERY_ATTEMPTS = 5;
-
-/**
  * Upper bound a child's stream-end arbitration waits for the session's goal accounting of the
  * same stream (see WorkspaceGoalService.waitForStreamAccountingReceipt).
  */
@@ -3420,7 +3412,7 @@ interface ChildStreamEndState extends ChildStreamEndContext {
    * with neither a final response nor a propose_plan result, and a reported row's final response.
    */
   readonly isPlanLike: boolean;
-  readonly proposePlanResult: ReturnType<TaskService["findProposePlanSuccessInParts"]>;
+  readonly proposePlanResult: ReturnType<typeof findProposePlanSuccessInParts>;
 }
 
 /** A child's non-blocking background work, which still holds its final report back. */
@@ -3598,15 +3590,6 @@ function findAwaitingReportTaskEntry(
     return null;
   }
   return entry;
-}
-
-/** The terminal failure message of a task that used up its recovery budget. */
-function recoveryLimitErrorMessage(
-  completionKind: CompletionPromptPlan["completionKind"],
-  error: CompletionPromptOptions["error"]
-): string {
-  const lastError = error ? ` Last error (${error.errorType ?? "unknown"}): ${error.error}` : "";
-  return `Task interrupted after ${MAX_TASK_RECOVERY_ATTEMPTS} recovery attempts without a successful ${completionKind === "propose_plan" ? "propose_plan" : "final assistant response"}.${lastError} The task model may be unable to complete this request; try a different model or a simpler prompt.`;
 }
 
 /** Logs a completion prompt's send; true when the send was accepted. */
@@ -6529,6 +6512,23 @@ export class TaskService implements AgentTaskIntegration {
     );
     if (oneShot == null) return saved;
     return { agentId: saved.agentId, ...oneShot, skipAiSettingsPersistence: true };
+  }
+
+  async isPlanLikeAgentInWorkspace(workspaceId: string, agentId: string): Promise<boolean> {
+    const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
+    if (entry == null) return false;
+    // The agent a stream ran, not the row's saved one: a turn's agent override is never saved.
+    return this.isPlanLikeTaskWorkspace({
+      projectPath: entry.projectPath,
+      workspace: { ...entry.workspace, agentId, agentType: undefined },
+    });
+  }
+
+  readProposedPlan(
+    workspaceId: string,
+    proposedPlanPath: string
+  ): Promise<{ content: string; path: string } | null> {
+    return this.readProposedPlanSummary(workspaceId, proposedPlanPath);
   }
 
   private async isPlanLikeTaskWorkspace(entry: {
@@ -22349,6 +22349,7 @@ export class TaskService implements AgentTaskIntegration {
           return step !== "settle";
         },
         beforeCompletion: () => this.retireExitWakesNote(ctx.workspaceId),
+        beforeRecoveryPrompt: () => this.decideChildStreamNonreport(ctx),
       })
     ) {
       // Defers this stream end, not the later one a tool step's end may settle for from history:
@@ -22384,7 +22385,7 @@ export class TaskService implements AgentTaskIntegration {
             ),
           })
         : null;
-    const proposePlanResult = this.findProposePlanSuccessInParts(event.parts);
+    const proposePlanResult = findProposePlanSuccessInParts(event.parts);
     // The probe reads agent definitions from the user's home, which takes seconds on a host with
     // many skills, and a send that arrives while the stream's decision waits is refused as stale.
     // So the decision does not wait for it where its answer changes nothing: a stream with neither
@@ -22407,6 +22408,22 @@ export class TaskService implements AgentTaskIntegration {
     };
     this.decideNonreportBeforeContinuation(state);
     return this.settleInterruptedOrReportedChild(state);
+  }
+
+  /**
+   * Resolves the stream's decision `nonreport`: its attempt goes on. A delegated turn's prompt to
+   * finish needs it first, or the attempt fence refuses that prompt (see beforeRecoveryPrompt).
+   */
+  private decideChildStreamNonreport(ctx: ChildStreamEndContext): void {
+    this.streamEndLedger.resolveStreamEndDecision(
+      ctx.workspaceId,
+      this.streamEndLedger.findPendingStreamEndDecision(
+        ctx.workspaceId,
+        ctx.taskOrigin.ownedAttempt,
+        ctx.taskOrigin.unownedAttemptId
+      ),
+      "nonreport"
+    );
   }
 
   /** Resolves the stream's decision `nonreport` when the stream carried no terminal report. */
@@ -24675,7 +24692,7 @@ export class TaskService implements AgentTaskIntegration {
       args.entry,
       {
         reportMarkdown: planSummary.content,
-        title: "Proposed plan",
+        title: PROPOSED_PLAN_REPORT_TITLE,
         planFilePath: planSummary.path,
       },
       args.reportedAttempt,
@@ -25771,49 +25788,6 @@ export class TaskService implements AgentTaskIntegration {
     this.waiters.rejectWaiters(taskId, error);
   }
 
-  private findProposePlanSuccessInParts(parts: readonly unknown[]): { planPath: string } | null {
-    for (let i = parts.length - 1; i >= 0; i--) {
-      const part = parts[i];
-      if (!isDynamicToolPart(part)) continue;
-      if (part.toolName !== "propose_plan") continue;
-      if (part.state !== "output-available") continue;
-      if (!isSuccessfulToolResult(part.output)) continue;
-
-      const planPath =
-        typeof part.output === "object" &&
-        part.output !== null &&
-        "planPath" in part.output &&
-        typeof (part.output as { planPath?: unknown }).planPath === "string"
-          ? (part.output as { planPath: string }).planPath.trim()
-          : "";
-      if (!planPath) continue;
-
-      return { planPath };
-    }
-    return null;
-  }
-
-  private findFinalAssistantResponseInParts(
-    parts: readonly unknown[]
-  ): { reportMarkdown: string } | null {
-    const lastToolIndex = parts.findLastIndex((part) => isDynamicToolPart(part));
-    let reportMarkdown = "";
-    for (let index = lastToolIndex + 1; index < parts.length; index += 1) {
-      const part = parts[index];
-      if (!part || typeof part !== "object") continue;
-      const maybeText = part as { type?: unknown; text?: unknown };
-      if (maybeText.type !== "text" || typeof maybeText.text !== "string") continue;
-      reportMarkdown += maybeText.text;
-    }
-
-    const trimmedReport = reportMarkdown.trim();
-    if (trimmedReport.length === 0) {
-      return null;
-    }
-
-    return { reportMarkdown: trimmedReport };
-  }
-
   private async findLatestAgentReportArgsInHistory(
     workspaceId: string,
     bridgedCalls: () => Promise<BridgedCallsByBashCall>,
@@ -25836,7 +25810,7 @@ export class TaskService implements AgentTaskIntegration {
     event: Pick<StreamEndEvent, "messageId" | "parts" | "metadata">,
     options: { acceptSchemaShapedWorkflowReport?: boolean } = {}
   ): Promise<{ reportMarkdown: string; title?: string; structuredOutput?: unknown } | null> {
-    const finalResponse = this.findFinalAssistantResponseInParts(event.parts);
+    const finalResponse = findFinalAssistantResponseInParts(event.parts);
     if (finalResponse == null) {
       return null;
     }
