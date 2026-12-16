@@ -373,12 +373,14 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       h: { workspaceId: string },
       manager: BackgroundProcessManager,
       script: string,
-      displayName: string
+      displayName: string,
+      workspaceTurnHandleId?: string
     ) {
       return manager.spawn(new LocalRuntime(process.cwd()), h.workspaceId, script, {
         cwd: process.cwd(),
         displayName,
         exitWake: true,
+        ...(workspaceTurnHandleId != null ? { workspaceTurnHandleId } : {}),
       });
     }
 
@@ -605,6 +607,31 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
           `${later.outputDir}/output.log`
         );
         await fsPromises.rm(gate, { force: true });
+      });
+    });
+
+    // A delegated turn's reply goes out in a root target, which is also the user's workspace: only
+    // the wakes of the processes that turn's streams spawned end, and the user's own still wake.
+    test("retiring a delegated turn's exit wakes leaves the wakes of the workspace's other processes", async () => {
+      await withRealManager(async (h, manager) => {
+        const gate = path.join(os.tmpdir(), `exit-wake-scope-gate-${process.pid}-${Date.now()}`);
+        const script = `while [ ! -f '${gate}' ]; do sleep 0.05; done; exit 0`;
+        try {
+          const turnJob = await spawnWithExitWake(h, manager, script, "turn-job", "wst_turn");
+          const userJob = await spawnWithExitWake(h, manager, script, "user-job");
+          assert(turnJob.success && userJob.success, "spawn failed");
+          const scope = { workspaceTurnHandleId: "wst_turn" };
+          expect(
+            manager.listRunningExitWakeProcesses(h.workspaceId, scope).map((job) => job.processId)
+          ).toEqual([turnJob.processId]);
+
+          h.service.retireExitWakes(h.workspaceId, scope);
+          expect(
+            manager.listRunningExitWakeProcesses(h.workspaceId).map((job) => job.processId)
+          ).toEqual([userJob.processId]);
+        } finally {
+          await fsPromises.writeFile(gate, "");
+        }
       });
     });
 

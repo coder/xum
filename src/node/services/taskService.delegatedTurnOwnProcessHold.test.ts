@@ -39,6 +39,7 @@ import {
   saveLocalParentWorkspace,
   streamAbort,
   streamEnd,
+  streamError,
   stubStableIds,
   workspaceTurnManagerFor,
   workspaceTurnMuxMetadata,
@@ -46,12 +47,15 @@ import {
 } from "@/node/services/taskService.testHarness";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import type { WorkspaceTurnCreateArgs } from "@/node/services/workspaceTurnManager";
+import { waitForCondition } from "@/node/services/testDispatchHelpers";
 import type { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import type { JobActivity } from "@/node/utils/processGroupActivity";
 
 /** The workspace makeWorkspaceTurnCreateMock creates: a root workspace (no parentWorkspaceId). */
 const TARGET = "childworkspace";
 const HELD_REPLY = "The API check is running; waiting for it.";
+/** The model every stream of the target runs (endTargetTurn). */
+const TURN_MODEL = "anthropic:claude-sonnet-4-6";
 
 /** `vi` with the fake-timer method bun implements but bun-types does not declare. */
 const fakeTimers = vi as typeof vi & { advanceTimersByTime(ms: number): void };
@@ -80,6 +84,7 @@ function startBackend(
   config: Config,
   options: {
     listing: WorkspaceHost["listRunningExitWakeProcesses"];
+    retire?: WorkspaceHost["retireExitWakes"];
     create?: ReturnType<typeof makeWorkspaceTurnCreateMock>;
   }
 ) {
@@ -87,7 +92,7 @@ function startBackend(
     await args[3]?.onAccepted?.();
     return Ok(undefined);
   });
-  const { workspaceService } = createWorkspaceServiceMocks({
+  const { workspaceService, remove } = createWorkspaceServiceMocks({
     ...(options.create != null ? { create: options.create } : {}),
     sendMessage,
     listRunningExitWakeProcesses: mock(options.listing),
@@ -95,10 +100,10 @@ function startBackend(
       (_workspaceId: string, processes: readonly RunningExitWakeProcess[]) =>
         Promise.resolve(processes.map(() => QUIET_JOB))
     ),
-    retireExitWakes: mock(() => []),
+    retireExitWakes: mock(options.retire ?? (() => [])),
   });
   const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
-  return { sendMessage, historyService, taskService };
+  return { sendMessage, remove, historyService, taskService };
 }
 
 /** A turn of the target ends; its assistant message lands in history first, as a stream's does. */
@@ -109,7 +114,7 @@ async function endTargetTurn(
   muxMetadata: ReturnType<typeof workspaceTurnMuxMetadata> | null
 ) {
   const metadata = {
-    model: "anthropic:claude-sonnet-4-6",
+    model: TURN_MODEL,
     agentId: "exec",
     finishReason: "stop" as const,
     ...(muxMetadata != null ? { muxMetadata } : {}),
@@ -132,13 +137,21 @@ async function endTargetTurn(
  * The owner's backend, with the owner's first delegated turn running in a new root workspace.
  * `listing` stands in for the target's running exit-wake processes (default: `running`).
  */
-async function setUp(options: { listing?: WorkspaceHost["listRunningExitWakeProcesses"] } = {}) {
+async function setUp(
+  options: {
+    listing?: WorkspaceHost["listRunningExitWakeProcesses"];
+    retire?: WorkspaceHost["retireExitWakes"];
+    /** The first turn's target is disposable, as a workflow step's is. */
+    disposable?: boolean;
+  } = {}
+) {
   const config = await createTestConfig(rootDir);
   stubStableIds(config, ["handle", "turn", "handle2", "turn2"]);
   const { parentId: ownerId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
   const running: RunningExitWakeProcess[] = [];
   const backend = startBackend(config, {
     listing: options.listing ?? ((workspaceId) => (workspaceId === TARGET ? [...running] : [])),
+    ...(options.retire != null ? { retire: options.retire } : {}),
     create: makeWorkspaceTurnCreateMock(config, projectPath),
   });
   const { taskService, sendMessage } = backend;
@@ -164,6 +177,7 @@ async function setUp(options: { listing?: WorkspaceHost["listRunningExitWakeProc
     assert(record != null, "the delegated turn's handle must exist");
     const muxMetadata = workspaceTurnMuxMetadata(ownerId, handleId, record.turnId);
     return {
+      handleId,
       muxMetadata,
       /** The handle as a backend (this one by default) reads it. */
       snapshot: (reader: TaskService = taskService) =>
@@ -190,7 +204,13 @@ async function setUp(options: { listing?: WorkspaceHost["listRunningExitWakeProc
     running,
     settle,
     delegate,
-    turn: await delegate(),
+    ownerId,
+    turn: await delegate({
+      mode: "new",
+      ...(options.disposable === true ? { disposable: true } : {}),
+    }),
+    /** The workspaces Xum removed. */
+    removed: (): unknown[] => backend.remove.mock.calls.map((call: unknown[]) => call[0]),
     /** The user's own turn in the target ends. */
     endUserTurn: async (messageId: string, text: string) => {
       await endTargetTurn(backend, messageId, text, null);
@@ -223,10 +243,24 @@ async function setUp(options: { listing?: WorkspaceHost["listRunningExitWakeProc
   };
 }
 
-/** A real background job of the target's, spawned as `spawn` says; cleaned up after `run`. */
+interface JobSpawn {
+  exitWake?: boolean;
+  delegatedWork?: boolean;
+  /** The delegated turn whose stream spawns it, as the bash tool tags it. */
+  workspaceTurnHandleId?: string;
+}
+
+/**
+ * The target's jobs are real (BackgroundProcessManager), spawned as each `spawnJob` says, and
+ * cleaned up after `run`. retireExitWakes ends their wakes as WorkspaceService's does: only those
+ * of the jobs in its scope.
+ */
 async function withRealJob(
-  spawnOptions: { exitWake?: boolean; delegatedWork?: boolean },
-  run: (ctx: Awaited<ReturnType<typeof setUp>>, spawnJob: () => Promise<string>) => Promise<void>
+  run: (
+    ctx: Awaited<ReturnType<typeof setUp>>,
+    spawnJob: (spawn: JobSpawn) => Promise<string>,
+    manager: BackgroundProcessManager
+  ) => Promise<void>
 ): Promise<void> {
   const managerRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), "delegated-turn-hold-"));
   const manager = new BackgroundProcessManager(managerRoot);
@@ -234,17 +268,28 @@ async function withRealJob(
     const ctx = await setUp({
       // Every argument goes through: what the listing counts as the turn's own is its to say.
       listing: (...args) => manager.listRunningExitWakeProcesses(...args),
+      retire: (workspaceId, scope) => {
+        const only =
+          scope != null ? manager.listExitWakeScopeProcessIds(workspaceId, scope) : undefined;
+        for (const signal of manager.pullMonitorWakeSignals(workspaceId)) {
+          if (only?.has(signal.processId) ?? true) {
+            manager.cancelExitWake(signal.processId, signal.createdAt);
+          }
+        }
+        return [];
+      },
     });
-    await run(ctx, async () => {
+    const spawnJob = async (spawn: JobSpawn) => {
       const spawned = await manager.spawn(new LocalRuntime(process.cwd()), TARGET, "sleep 30", {
         cwd: process.cwd(),
         displayName: "server",
-        ...spawnOptions,
+        ...spawn,
       });
       if (!spawned.success) throw new Error(spawned.error);
       expect((await manager.getProcess(spawned.processId))?.status).toBe("running");
       return spawned.processId;
-    });
+    };
+    await run(ctx, spawnJob, manager);
   } finally {
     await manager.cleanup(TARGET);
     await fsPromises.rm(managerRoot, { recursive: true, force: true });
@@ -304,8 +349,12 @@ describe("TaskService: a delegated workspace turn's own background processes hol
   // Only an exit wake (bash-only) wakes the target to continue the turn: a job without one never
   // ends the wait, so it holds nothing.
   test("a job without an exit wake does not hold the reply", async () => {
-    await withRealJob({ exitWake: false, delegatedWork: true }, async (ctx, spawnJob) => {
-      await spawnJob();
+    await withRealJob(async (ctx, spawnJob) => {
+      await spawnJob({
+        exitWake: false,
+        delegatedWork: true,
+        workspaceTurnHandleId: ctx.turn.handleId,
+      });
       await ctx.turn.end("target-final", "The server is up.");
       expect(await ctx.turn.status()).toBe("completed");
     });
@@ -314,10 +363,10 @@ describe("TaskService: a delegated workspace turn's own background processes hol
   // The user's dev server in the target is no job of the delegated turn's: the turn's reply goes
   // out at once, as before.
   test("a job the user's own turn started does not hold a later delegated turn", async () => {
-    await withRealJob({ exitWake: true, delegatedWork: false }, async (ctx, spawnJob) => {
+    await withRealJob(async (ctx, spawnJob) => {
       await ctx.turn.end("target-final", "Docs are fine.");
       expect(await ctx.turn.status()).toBe("completed");
-      await spawnJob();
+      await spawnJob({ exitWake: true });
       await ctx.endUserTurn("target-for-user", "The dev server runs in the background.");
 
       const next = await ctx.delegate({ mode: "existing", workspaceId: TARGET });
@@ -325,6 +374,105 @@ describe("TaskService: a delegated workspace turn's own background processes hol
       expect(await next.status()).toBe("completed");
     });
   }, 20_000);
+
+  // The user's dev server runs on after the turn's own job ended: it neither keeps the reply
+  // waiting nor loses its own exit wake as the reply goes out.
+  test("a held reply goes out once the turn's own job ends, and the user's job keeps its wake", async () => {
+    await withRealJob(async (ctx, spawnJob, manager) => {
+      await ctx.turn.end("target-final", "Docs are fine.");
+      const userJob = await spawnJob({ exitWake: true });
+      await ctx.endUserTurn("target-for-user", "The dev server runs in the background.");
+      const next = await ctx.delegate({ mode: "existing", workspaceId: TARGET });
+      const turnJob = await spawnJob({
+        exitWake: true,
+        delegatedWork: true,
+        workspaceTurnHandleId: next.handleId,
+      });
+      await next.end("target-waiting", HELD_REPLY);
+      expect(await next.status()).toBe("running");
+
+      await manager.terminate(turnJob, { monitorDisposition: "discard" });
+      await waitForCondition(
+        () => !manager.listRunningExitWakeProcesses(TARGET).some((p) => p.processId === turnJob),
+        { timeoutMs: 10_000 }
+      );
+      await next.end("target-after-wake", "The API check finished.");
+      expect(await next.status()).toBe("completed");
+      expect((await next.snapshot())?.reportMarkdown).toBe(HELD_REPLY);
+      expect(manager.listRunningExitWakeProcesses(TARGET).map((p) => p.processId)).toEqual([
+        userJob,
+      ]);
+    });
+  }, 20_000);
+
+  // The root target's stream errors take the same path as a child's: the reply the hold kept
+  // answers the turn, however the turn after it ended.
+  test("a wake turn that fails still sends the held reply", async () => {
+    const ctx = await setUp();
+    ctx.running.push(job(Date.now()));
+    await ctx.turn.end("target-waiting", HELD_REPLY);
+    expect(await ctx.turn.status()).toBe("running");
+
+    ctx.running.length = 0;
+    await streamError(ctx.taskService, {
+      type: "error",
+      workspaceId: TARGET,
+      messageId: "target-after-wake",
+      error: "The model refused.",
+      errorType: "model_refusal",
+    });
+    await ctx.settle();
+    expect(await ctx.turn.status()).toBe("completed");
+    expect((await ctx.turn.snapshot())?.reportMarkdown).toBe(HELD_REPLY);
+  });
+
+  // The owner's message to the held turn's target (task_send_message, which names the workspace)
+  // continues the turn, so the reply to that message answers it in place of the one held before.
+  test("the answer to the owner's later message takes the place of the held reply", async () => {
+    const ctx = await setUp();
+    ctx.running.push(job(Date.now(), "Sleep for 45 seconds"));
+    await ctx.turn.end("target-started", "The sleep runs in the background.");
+    expect(await ctx.turn.status()).toBe("running");
+
+    await ctx.config.editConfig((cfg) => {
+      const target = [...cfg.projects.values()]
+        .flatMap((project) => project.workspaces)
+        .find((workspace) => workspace.id === TARGET);
+      assert(target != null, "the target must exist");
+      target.unrelatedWorkspaceConsent = "consent-1";
+      return cfg;
+    });
+    const guided = await ctx.taskService.sendAgentTreeMessage(
+      ctx.ownerId,
+      TARGET,
+      "Reply with the word PINEAPPLE and nothing else.",
+      "tool-end"
+    );
+    expect(guided.success).toBe(true);
+    await ctx.turn.end("target-answer", "PINEAPPLE");
+    expect(await ctx.turn.status()).toBe("running");
+
+    ctx.running.length = 0;
+    await ctx.turn.end("target-after-wake", "The background sleep finished.\n\nSLEPT");
+    expect(await ctx.turn.status()).toBe("completed");
+    expect((await ctx.turn.snapshot())?.reportMarkdown).toBe("PINEAPPLE");
+  });
+
+  // A workflow step's turn runs in a disposable target, which Xum removes once the turn settles:
+  // while the reply waits for the step's job, the target (and so the job) stays.
+  test("a disposable target's held turn keeps its workspace until the reply goes out", async () => {
+    const ctx = await setUp({ disposable: true });
+    ctx.running.push(job(Date.now()));
+    await ctx.turn.end("target-waiting", HELD_REPLY);
+    expect(await ctx.turn.status()).toBe("running");
+    expect(ctx.removed()).toEqual([]);
+
+    ctx.running.length = 0;
+    await ctx.turn.end("target-after-wake", "API reference: 3 broken links.");
+    expect(await ctx.turn.status()).toBe("completed");
+    expect((await ctx.turn.snapshot())?.reportMarkdown).toBe(HELD_REPLY);
+    expect(ctx.removed()).toEqual([TARGET]);
+  });
 
   describe("at the cap (fake clock)", () => {
     beforeEach(() => {
@@ -359,6 +507,44 @@ describe("TaskService: a delegated workspace turn's own background processes hol
       const reply = (await ctx.turn.snapshot())?.reportMarkdown;
       expect(reply).toStartWith(HELD_REPLY);
       expect(reply).toContain("/tmp/Check API reference/output.log");
+    });
+
+    // The target is the user's workspace, whose own settings are no task's: Xum's nudge runs as the
+    // held turn ran and saves nothing on it.
+    test("the nudge runs on the held turn's model and saves nothing on the target", async () => {
+      const ctx = await setUp();
+      ctx.running.push(job(Date.now()));
+      await ctx.turn.end("target-waiting", HELD_REPLY);
+
+      await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+      expect(ctx.nudges()[0]?.[2]).toMatchObject({
+        model: TURN_MODEL,
+        agentId: "exec",
+        skipAiSettingsPersistence: true,
+      });
+    });
+
+    // Each delegated turn is its owner's own work: what an earlier turn's hold waited, or when it
+    // said to check next, does not move a later turn's cap.
+    test("a later delegated turn in the same target starts with a fresh cap", async () => {
+      const ctx = await setUp();
+      ctx.running.push(job(Date.now()));
+      await ctx.turn.end("target-waiting", HELD_REPLY);
+      await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+      expect(ctx.nudges()).toHaveLength(1);
+      // This answer sets the turn's next check an hour out.
+      await ctx.turn.end("target-still-going", "Still going: about 60 minutes left.");
+      ctx.running.length = 0;
+      await ctx.turn.end("target-after-wake", "The API check finished.");
+      expect(await ctx.turn.status()).toBe("completed");
+
+      const next = await ctx.delegate({ mode: "existing", workspaceId: TARGET });
+      ctx.running.push(job(Date.now(), "Check the changelog"));
+      await next.end("target-next-waiting", "The changelog check is running.");
+      expect(await next.status()).toBe("running");
+      await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+      expect(ctx.nudges()).toHaveLength(2);
+      expect(ctx.nudges()[1][2]?.muxMetadata).toEqual(next.muxMetadata);
     });
 
     // The user's own turn in the target owes no one a reply: its jobs hold nothing, and Xum never
