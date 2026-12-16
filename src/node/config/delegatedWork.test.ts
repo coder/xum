@@ -73,6 +73,62 @@ describe("delegated work across removals", () => {
     expect(metadata.map((entry) => entry.id).sort()).toEqual(["damaged", "off", "root"]);
   });
 
+  // The round trip copies the stamp from the row; an ordinary row has none, so it must gain none.
+  it("leaves an ordinary workspace unstamped through a metadata round trip and a save", async () => {
+    writeRows([row("root"), row("plain", { creatorWorkspaceId: "root" })]);
+    const config = new Config(tempDir);
+    const metadata = (await config.getAllWorkspaceMetadata()).find((entry) => entry.id === "plain");
+    if (metadata == null) throw new Error("plain is not listed");
+    await config.addWorkspace(PROJECT, metadata);
+    await config.editConfig((cfg) => cfg);
+    expect(delegatedOf(config)).toEqual([]);
+    expect(delegatedOf(new Config(tempDir))).toEqual([]);
+    const stored = JSON.parse(fs.readFileSync(configFile, "utf8")) as {
+      projects: Array<[string, { workspaces: Array<Record<string, unknown>> }]>;
+    };
+    const plain = stored.projects[0][1].workspaces.find((workspace) => workspace.id === "plain");
+    expect(plain).not.toHaveProperty("createdByDelegatedWork");
+  });
+
+  // createSharedCheckout (isolation "none") registers through addWorkspace's delegation option.
+  // A sub-agent row can go without the removal's relink (a pruned missing checkout, a heal of a
+  // duplicate id): the birth stamp keeps the shared workspace refused.
+  it("stamps a workspace registered as a sub-agent's delegated target, and only that one", async () => {
+    writeRows([
+      row("root"),
+      row("worker", { parentWorkspaceId: "root", creatorWorkspaceId: "root" }),
+    ]);
+    const config = new Config(tempDir);
+    for (const [id, ownerWorkspaceId] of [
+      ["shared", "worker"],
+      ["by-root", "root"],
+    ]) {
+      await config.addWorkspace(
+        PROJECT,
+        {
+          id,
+          name: id,
+          projectName: "project",
+          projectPath: PROJECT,
+          runtimeConfig: { type: "local" },
+        },
+        {
+          delegation: {
+            delegatedCreation: { handleId: `wst_${id}`, ownerWorkspaceId },
+            creatorWorkspaceId: ownerWorkspaceId,
+          },
+        }
+      );
+    }
+    await config.editConfig((cfg) => {
+      for (const project of cfg.projects.values()) {
+        project.workspaces = project.workspaces.filter((workspace) => workspace.id !== "worker");
+      }
+      return cfg;
+    });
+    expect(delegatedOf(config)).toEqual(["shared"]);
+  });
+
   it("keeps the stamp through a metadata round trip of the row", async () => {
     writeRows([
       row("root"),
