@@ -2132,6 +2132,44 @@ describe("redactSecretLike", () => {
       );
     });
 
+    // #8758: a key name inside a key's quoted value opens a value of its own, so the redaction fails
+    // toward redacting (the maintainer's decision on #8758, Option B). Inside a curl cookie, that
+    // value can cross a line break, and the header's value reads on behind it to the end of the
+    // line (#8757). The text before the first key's value stays, and so does the line below, except
+    // in a note escaped twice behind a single-quoted argument that no `'` closes on its line: read
+    // at the quote's depth, its value reads on to the end of the text, as main's reader does.
+    it.each(
+      [
+        [`"d"secret:",secret:" SEKRITSEKRIT9`, `"d"secret:`],
+        [`'d'password=', token: ' SEKRITSEKRIT9 -o out.txt`, `'d'password=`],
+        [`curl -H 'Cookie: 'g'token: ',password='\n;' SEKRITSEKRIT9`, `curl -H 'Cookie: `],
+        [`curl -H "Cookie: a"secret:",secret:"\n;"" SEKRITSEKRIT9`, `curl -H "Cookie: `],
+      ].flatMap(([note, kept]) => [0, 1, 2].map((layers) => [note, kept, layers] as const))
+    )(
+      "hides the value of a key name inside a key's quoted value in %s (keeps %s), escaped %i times",
+      (note, kept, layers) => {
+        let text = `${note}\nnext line`;
+        for (let i = 0; i < layers; i++) text = JSON.stringify(text);
+        const output = redactSecretLike(text);
+        const unclosedArgument = note.startsWith("curl -H '") && layers === 2;
+
+        expect(output).not.toContain("SEKRIT");
+        if (unclosedArgument) return;
+        let redacted = output;
+        for (let i = 0; i < layers; i++) redacted = JSON.parse(redacted) as string;
+        expect(redacted.startsWith(kept)).toBe(true);
+        expect(redacted.endsWith("\nnext line")).toBe(true);
+      }
+    );
+
+    // A key name glued behind a key's quoted value goes with that value, and a pair behind the name
+    // is a pair of its own: reading keys inside a quoted value reads none in the text glued to it.
+    it("hides a key pair behind a key name glued to a key's quoted value", () => {
+      expect(redactSecretLike(`password="decoy"token: secret: SEKRITSEKRIT9`)).toBe(
+        "password=[redacted] secret: [redacted]"
+      );
+    });
+
     // A header name inside a key's quoted value reads on over the name of a curl cookie behind it,
     // so only the key pass's output shows that header: its value goes with the word glued to it.
     it.each(
