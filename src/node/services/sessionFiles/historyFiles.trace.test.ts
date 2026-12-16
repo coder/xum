@@ -24,9 +24,8 @@ test("today's code makes the golden fs call trace", async () => {
   const { historyService, config, tempDir, cleanup } = await createTestHistoryService();
   const context = goldenStepContext(historyService, config);
   const steps: StepTrace[] = [];
-  // fs.appendFile creates chat.jsonl without a mode, so its mode (which writeFileAtomic later
-  // copies into a chmod) comes from the umask. Pin a common umask so every machine records the
-  // same modes.
+  // A recorded mode is the requested mode less the umask (writeFileAtomic copies chat.jsonl's
+  // into a chmod). Pin a common umask so every machine records the same modes.
   const umask = process.umask(0o022);
   // The outer finally removes the temp root even when a step fails.
   try {

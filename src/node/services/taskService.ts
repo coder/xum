@@ -18,6 +18,7 @@ import {
 } from "@/constants/terminationTimeouts";
 import { SLOW_STARTUP_WARN_THRESHOLD_MS } from "@/constants/startup";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
+import { STARTUP_RECOVERY_PROBE_TIMEOUT_MS } from "@/constants/startupRecovery";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import {
@@ -26,6 +27,7 @@ import {
   type ProjectsConfig,
   type Workspace as WorkspaceConfigEntry,
 } from "@/node/config";
+import { hardStopTimeOf } from "@/node/config/hardStopStamp";
 import type { AIService } from "@/node/services/aiService";
 import {
   buildWorkspaceAgentContext,
@@ -114,7 +116,10 @@ import {
   TASK_FAMILY_MESSAGE_MAX_CHARS,
 } from "@/constants/taskMessages";
 import { log } from "@/node/services/log";
-import type { RunningExitWakeProcess } from "@/node/services/backgroundProcessManager";
+import type {
+  ExitWakeScope,
+  RunningExitWakeProcess,
+} from "@/node/services/backgroundProcessManager";
 import type { RetiredExitWake } from "@/node/services/bashMonitorWakeReconciler";
 import { nodeClock } from "@/node/utils/hostClock";
 import { ATTEMPT_CLOSURE_SETTLE_WAIT_MS, AttemptLedger } from "@/node/services/attemptLedger";
@@ -3363,6 +3368,8 @@ interface ParentStreamEndContext {
   readonly workspaceId: string;
   readonly entry: StreamEndAdmission["entry"];
   readonly taskIndex: AgentTaskIndex;
+  /** The stream end as its delegated turn's, which the target's own jobs can hold (finalizeRootStreamEndTurn). */
+  readonly turnEnd: ChildStreamEndContext;
 }
 
 /**
@@ -4203,6 +4210,51 @@ function heldReplySendOptions(held: HeldReply): Pick<SendMessageOptions, "muxMet
   return held.kind === "workspace-turn" ? { muxMetadata: held.correlation } : {};
 }
 
+/**
+ * The jobs a hold of `held` counts and retires (ExitWakeScope). A delegated turn in a root target
+ * counts only the jobs its own streams spawned: the target is also the user's workspace, whose
+ * own jobs owe the turn's owner nothing. A child's jobs are all its own.
+ */
+function ownProcessScope(held: HeldReply): ExitWakeScope | undefined {
+  if (held.kind !== "workspace-turn" || held.turn.entry.workspace.parentWorkspaceId) {
+    return undefined;
+  }
+  return { workspaceTurnHandleId: held.correlation.taskHandleId };
+}
+
+/**
+ * Where a hold's time and next check are kept (ownProcessHeldMs, ownProcessHoldNextCheckAt). A
+ * child's are its task's, across its reactivations: a monitor's wake is no new work, so a spent
+ * budget stays spent. A root target's are its delegated turn's handle's: the next turn in the same
+ * workspace is another owner's work, and starts with a fresh cap.
+ */
+function holdTimeKey(workspaceId: string, held: HeldReply): string {
+  return ownProcessScope(held)?.workspaceTurnHandleId ?? workspaceId;
+}
+
+/**
+ * The send options of Xum's turn in a held child. A task's turn runs as its row says. A root
+ * target's row has no task settings, and it is the user's workspace: the turn runs as the held
+ * stream ran and saves nothing on it, as WorkspaceTurnManager's prompt to finish does.
+ */
+function heldTurnSendOptions(
+  workspace: WorkspaceConfigEntry,
+  held: HeldReply
+): ReturnType<typeof buildTaskTurnSendOptions> &
+  Pick<SendMessageOptions, "muxMetadata" | "skipAiSettingsPersistence"> {
+  if (held.kind === "task-report" || ownProcessScope(held) == null) {
+    return { ...buildTaskTurnSendOptions(workspace), ...heldReplySendOptions(held) };
+  }
+  const { metadata } = held.turn.event;
+  return {
+    model: coerceNonEmptyString(metadata.model) ?? defaultModel,
+    agentId: metadata.agentId ?? resolveTaskAgentIdForResume(workspace),
+    ...(metadata.thinkingLevel != null ? { thinkingLevel: metadata.thinkingLevel } : {}),
+    muxMetadata: held.correlation,
+    skipAiSettingsPersistence: true,
+  };
+}
+
 /** Whether a task row still owes its parent a report. */
 function owesTaskReport(workspace: WorkspaceConfigEntry | undefined): boolean {
   return workspace?.taskStatus === "running" || workspace?.taskStatus === "awaiting_report";
@@ -4938,6 +4990,15 @@ export class TaskService implements AgentTaskIntegration {
    * This closes races where descendants could report between parent interrupt and cascade cleanup.
    */
   private interruptedParentWorkspaceIds = new Set<string>();
+  /** The last hard-Stop row write per workspace (persistHardStop, liftHardStop), in order. */
+  private readonly hardStopStampWrites = new Map<string, Promise<void>>();
+  /** This process's one read of each persisted hard Stop, by workspace (hardStopReadsOnce). */
+  private hardStopReads: ReadonlyMap<string, Promise<void>> | undefined;
+  /**
+   * How often each workspace's stopped state was cleared (resetAutoResumeCount): a hard-Stop read
+   * that a clear overtook restores nothing (readHardStop).
+   */
+  private readonly stoppedStateClears = new Map<string, number>();
   /**
    * User Stops per workspace (markParentWorkspaceInterrupted). The stop epoch also counts
    * owner interrupts of a delegated turn, which a message waiting for that turn survives (see
@@ -5252,15 +5313,24 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /** WorkspaceTurnTaskHost: a delegated turn's registration release (#4997). */
-  onWorkspaceTurnRegistrationReleased(workspaceId: string): void {
+  onWorkspaceTurnRegistrationReleased(workspaceId: string, handleId?: string): void {
     this.peerSendParking.scheduleParkedPeerSendFlush(workspaceId);
     this.endHoldOfReleasedTurn(workspaceId);
+    this.forgetHoldTimeOfTurn(handleId);
   }
 
   /** WorkspaceTurnTaskHost: a new delegated turn registered (#5271). */
-  onWorkspaceTurnRegistered(workspaceId: string): void {
+  onWorkspaceTurnRegistered(workspaceId: string, replacedHandleId?: string): void {
     this.peerSendParking.onWorkspaceTurnRegistered(workspaceId);
     this.endHoldOfReleasedTurn(workspaceId);
+    this.forgetHoldTimeOfTurn(replacedHandleId);
+  }
+
+  /** A delegated turn that is no longer live has no hold to time (see holdTimeKey). */
+  private forgetHoldTimeOfTurn(handleId: string | undefined): void {
+    if (handleId == null) return;
+    this.ownProcessHoldNextCheckAt.delete(handleId);
+    this.ownProcessHeldMs.delete(handleId);
   }
 
   /** Tests spy on this; PeerSendParking's scheduled flush calls back through it. */
@@ -6791,6 +6861,7 @@ export class TaskService implements AgentTaskIntegration {
     const startupStartedAt = Date.now();
     const startupConfig = this.config.loadConfigOrDefault();
     this.logStartupRecoveryStarting(startupConfig);
+    await this.hardStopsRefilled();
 
     await this.getWorkspaceTurnManager().reconcileAgentTaskExecutionIds();
 
@@ -14207,6 +14278,7 @@ export class TaskService implements AgentTaskIntegration {
         preTurnMessages: [payloadRow],
         onAccepted: () => {
           attempt.accepted = true;
+          this.noteContinuationOfHeldTurn(targetId, workspaceTurnMuxMetadata);
         },
         // A first attempt withdrawn because another workspace's delegated turn started meanwhile
         // waits for that turn instead. Any other withdrawal (stop, revoked consent, archive, or
@@ -16775,6 +16847,10 @@ export class TaskService implements AgentTaskIntegration {
    * drained notifications delivered. Stale (deleted-workspace) notifications are marked superseded.
    */
   private async drainTerminalAttention(ownerWorkspaceId: string): Promise<void> {
+    // A drain can run before task recovery: startup starts durable watchers first, and a watcher's
+    // wake turn ends with a drain (admitStreamEnd). It must read a stopped creator as stopped, and
+    // waits only for its own owner's read.
+    await this.hardStopReadsOnce().get(ownerWorkspaceId);
     // Every drain consumes the fresh edges, whichever branch it takes: an idle drain delivers them
     // itself, and a busy drain may cut the live turn for them exactly once.
     const freshSubagentAttentionTurns = this.terminalAttention.takeFreshTurns(ownerWorkspaceId);
@@ -21121,6 +21197,7 @@ export class TaskService implements AgentTaskIntegration {
     // leave an entry behind.
     this.taskStopLatch.forgetStopEpoch(workspaceId);
     this.workspaceUserStopEpochs.delete(workspaceId);
+    this.stoppedStateClears.delete(workspaceId);
     // Per-task goal arbitration history (bounded per task, but not across removed tasks).
     this.childGoalArbitratedStreams.delete(workspaceId);
     // Likewise the goal service's per-workspace stream-accounting receipts.
@@ -21137,6 +21214,139 @@ export class TaskService implements AgentTaskIntegration {
     assert(workspaceId.length > 0, "resetAutoResumeCount: workspaceId must be non-empty");
     this.consecutiveAutoResumes.delete(workspaceId);
     this.interruptedParentWorkspaceIds.delete(workspaceId);
+    this.stoppedStateClears.set(workspaceId, (this.stoppedStateClears.get(workspaceId) ?? 0) + 1);
+  }
+
+  /** AgentTaskIntegration (see its doc). A failed write deletes the key: the Stop then lasts as long as memory. */
+  persistHardStop(workspaceId: string): Promise<void> {
+    const hardStoppedAt = getIsoNow();
+    return this.chainHardStopWrite(workspaceId, async () => {
+      try {
+        await this.editWorkspaceEntry(
+          workspaceId,
+          (workspace) => {
+            workspace.hardStoppedAt = hardStoppedAt;
+          },
+          { allowMissing: true }
+        );
+      } catch (error: unknown) {
+        log.warn("Failed to persist a hard Stop; it lasts until Xum restarts", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+        await this.deleteHardStopStamp(workspaceId);
+      }
+    });
+  }
+
+  /** AgentTaskIntegration (see its doc). */
+  liftHardStop(workspaceId: string): Promise<void> {
+    return this.chainHardStopWrite(workspaceId, () => this.deleteHardStopStamp(workspaceId));
+  }
+
+  private async deleteHardStopStamp(workspaceId: string): Promise<void> {
+    try {
+      await this.editWorkspaceEntry(
+        workspaceId,
+        (workspace) => {
+          delete workspace.hardStoppedAt;
+        },
+        { allowMissing: true }
+      );
+    } catch (error: unknown) {
+      log.warn("Failed to delete a hard Stop from its row", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
+  }
+
+  /** Runs `write` after the workspace's earlier hard-Stop writes, so the last one wins. */
+  private chainHardStopWrite(workspaceId: string, write: () => Promise<void>): Promise<void> {
+    const next: Promise<void> = (this.hardStopStampWrites.get(workspaceId) ?? Promise.resolve())
+      .then(write)
+      .finally(() => {
+        if (this.hardStopStampWrites.get(workspaceId) === next) {
+          this.hardStopStampWrites.delete(workspaceId);
+        }
+      });
+    this.hardStopStampWrites.set(workspaceId, next);
+    return next;
+  }
+
+  /**
+   * Each workspace whose row carries a hard Stop that still holds it reads stopped again, as it
+   * did in memory in the run that stopped it, so a result owed to it joins its history quietly
+   * instead of starting a turn. Read once per process, by whichever comes first: task recovery,
+   * or a terminal-attention drain. Never rejects.
+   */
+  private async hardStopsRefilled(): Promise<void> {
+    await Promise.all(this.hardStopReadsOnce().values());
+  }
+
+  /**
+   * Starts this process's read of each persisted hard Stop, once: one read per stamped row, in
+   * parallel, so a row whose history never answers delays only its own workspace's drains.
+   */
+  private hardStopReadsOnce(): ReadonlyMap<string, Promise<void>> {
+    if (this.hardStopReads != null) return this.hardStopReads;
+    const reads = new Map<string, Promise<void>>();
+    const config = this.config.loadConfigOrDefault();
+    for (const row of [...config.projects.values()].flatMap((project) => project.workspaces)) {
+      const stoppedAt = hardStopTimeOf(row);
+      if (row.id == null || stoppedAt == null) continue;
+      reads.set(row.id, this.readHardStop(row.id, stoppedAt));
+    }
+    this.hardStopReads = reads;
+    return reads;
+  }
+
+  /**
+   * One row's read, bounded: a history that does not answer within the bound (a FIFO, a hung
+   * mount) or fails counts as holding, which fails closed for that workspace only.
+   */
+  private async readHardStop(workspaceId: string, stoppedAt: number): Promise<void> {
+    // A user send that lands during the read clears the stop after the read took its snapshot
+    // (a history scan holds no lock while it reads), so its answer is stale then.
+    const clears = this.stoppedStateClears.get(workspaceId) ?? 0;
+    let holds = true;
+    try {
+      const read = await raceWithAbortAndTimeout(this.hardStopStillHolds(workspaceId, stoppedAt), {
+        timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+      });
+      holds = read.kind !== "ok" || read.value;
+    } catch (error: unknown) {
+      log.warn("Failed to read a persisted hard Stop", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
+    if (holds && clears === (this.stoppedStateClears.get(workspaceId) ?? 0)) {
+      this.interruptedParentWorkspaceIds.add(workspaceId);
+    }
+  }
+
+  /**
+   * A hard Stop holds until the user sends again (resetAutoResumeCount), which writes nothing to
+   * the row: it holds while the newest row the user typed (a user row that is not synthetic) is
+   * older than the Stop, on any build. An unreadable history holds it, which fails closed: a
+   * quiet result still joins the history.
+   */
+  private async hardStopStillHolds(workspaceId: string, stoppedAt: number): Promise<boolean> {
+    let typedAfterStop = false;
+    const history = await this.historyService.iterateFullHistory(
+      workspaceId,
+      "backward",
+      (messages) => {
+        const typed = messages.find(
+          (message) => message.role === "user" && message.metadata?.synthetic !== true
+        );
+        if (typed == null) return true;
+        typedAfterStop = (typed.metadata?.timestamp ?? 0) > stoppedAt;
+        return false;
+      }
+    );
+    return !history.success || !typedAfterStop;
   }
 
   /** Mark a parent workspace as hard-interrupted by the user. */
@@ -21871,7 +22081,14 @@ export class TaskService implements AgentTaskIntegration {
     // Parent workspaces must not end while they have active background tasks/workflows.
     // Enforce by auto-resuming the stream with a directive to await outstanding work.
     if (!admission.entry.workspace.parentWorkspaceId) {
-      await this.resumeParentStreamEnd(event, queueCutSnapshot, admission);
+      await this.resumeParentStreamEnd(event, queueCutSnapshot, admission, {
+        ...admission,
+        event,
+        queueCutSnapshot,
+        taskOrigin,
+        isCompaction,
+        ownProcessHoldRenewal: this.closeOwnProcessHoldAtStreamEnd(event),
+      });
       return;
     }
     return this.finalizeChildStreamEndTurn({
@@ -21957,7 +22174,8 @@ export class TaskService implements AgentTaskIntegration {
   private async resumeParentStreamEnd(
     event: StreamEndEvent,
     queueCutSnapshot: QueueCutAttributionSnapshot,
-    admission: StreamEndAdmission
+    admission: StreamEndAdmission,
+    turnEnd: ChildStreamEndContext
   ): Promise<void> {
     const { workspaceId, taskIndex } = admission;
     const ctx: ParentStreamEndContext = {
@@ -21966,6 +22184,7 @@ export class TaskService implements AgentTaskIntegration {
       workspaceId,
       entry: admission.entry,
       taskIndex,
+      turnEnd,
     };
     const hasActiveDescendants = this.hasActiveDescendantAgentTasksUsingIndex(
       taskIndex,
@@ -21989,12 +22208,7 @@ export class TaskService implements AgentTaskIntegration {
       await this.deliverDeferredBestOfReportsForParent(workspaceId);
       await this.requestReportedChildCleanupRechecks(workspaceId);
       if (activeWorkflowRunIds.length === 0 && activeWorkspaceTurnIds.length === 0) {
-        if (
-          await this.getWorkspaceTurnManager().finalizeWorkspaceTurnFromStreamEnd(
-            event,
-            queueCutSnapshot
-          )
-        ) {
+        if (await this.finalizeRootStreamEndTurn(turnEnd)) {
           return;
         }
         this.consecutiveAutoResumes.delete(workspaceId);
@@ -22046,6 +22260,29 @@ export class TaskService implements AgentTaskIntegration {
     });
   }
 
+  /**
+   * Settles a root stream end's delegated turn (finalizeWorkspaceTurnFromStreamEnd), where the
+   * root path settles: its own jobs hold its reply as a child's do (holdWorkspaceTurnForOwnProcesses,
+   * finalizeChildStreamEndTurn). The hold counts only the turn's own jobs (ownProcessScope).
+   */
+  private async finalizeRootStreamEndTurn(ctx: ChildStreamEndContext): Promise<boolean> {
+    const manager = this.getWorkspaceTurnManager();
+    let step = "settle" as HeldTurnStep;
+    const finalized = await manager.finalizeWorkspaceTurnFromStreamEnd(
+      ctx.event,
+      ctx.queueCutSnapshot,
+      {
+        holdSettlement: (turn, status, settledBy) => {
+          step = this.holdWorkspaceTurnForOwnProcesses(ctx, turn, status, settledBy);
+          return step !== "settle";
+        },
+      }
+    );
+    if (step === "hold") await manager.markWorkspaceTurnStreamEndDeferred(ctx.event);
+    if (step === "send") await this.releaseHeldReport(ctx.workspaceId);
+    return finalized;
+  }
+
   /** The parent's blocking descendant tasks (workflow-owned ones excluded) and workspace turns. */
   private listParentActiveTaskIds(
     ctx: ParentStreamEndContext,
@@ -22073,12 +22310,7 @@ export class TaskService implements AgentTaskIntegration {
   private async holdOrSettleParentStreamEnd(state: ParentStreamEndState): Promise<void> {
     const { event, workspaceId } = state;
     if (state.blockingTaskIds.length === 0 && state.activeWorkflowRunIds.length === 0) {
-      if (
-        await this.getWorkspaceTurnManager().finalizeWorkspaceTurnFromStreamEnd(
-          event,
-          state.queueCutSnapshot
-        )
-      ) {
+      if (await this.finalizeRootStreamEndTurn(state.turnEnd)) {
         return;
       }
       this.consecutiveAutoResumes.delete(workspaceId);
@@ -22164,12 +22396,7 @@ export class TaskService implements AgentTaskIntegration {
 
   /** Settles a parent whose blockers finished during its own checks. */
   private async settleClearedParentStreamEnd(state: ParentStreamEndState): Promise<void> {
-    if (
-      await this.getWorkspaceTurnManager().finalizeWorkspaceTurnFromStreamEnd(
-        state.event,
-        state.queueCutSnapshot
-      )
-    ) {
+    if (await this.finalizeRootStreamEndTurn(state.turnEnd)) {
       return;
     }
     this.consecutiveAutoResumes.delete(state.workspaceId);
@@ -22634,17 +22861,18 @@ export class TaskService implements AgentTaskIntegration {
     settledBy: StreamEndEvent
   ): HeldTurnStep {
     const { workspaceId, ownProcessHoldRenewal } = ctx;
-    const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
+    const hold = ownProcessHoldRenewal ?? {
+      held: { kind: "workspace-turn", turn: { ...ctx, event: settledBy }, correlation },
+      nudgesSent: 0,
+    };
+    const running = this.listHeldJobs(workspaceId, hold.held);
     if (ownProcessHoldRenewal != null) {
       if (running.length === 0) return "send";
       this.armOwnProcessHold(workspaceId, running, ownProcessHoldRenewal);
       return "hold";
     }
     if (status !== "completed" || running.length === 0) return "settle";
-    this.armOwnProcessHold(workspaceId, running, {
-      held: { kind: "workspace-turn", turn: { ...ctx, event: settledBy }, correlation },
-      nudgesSent: 0,
-    });
+    this.armOwnProcessHold(workspaceId, running, hold);
     return "hold";
   }
 
@@ -22660,7 +22888,7 @@ export class TaskService implements AgentTaskIntegration {
   ): void {
     const capMs = Math.max(
       Math.max(...running.map((process) => process.startTimeMs)) + BASH_ONLY_REPORT_HOLD_MS,
-      this.ownProcessHoldNextCheckAt.get(workspaceId) ?? 0
+      this.ownProcessHoldNextCheckAt.get(holdTimeKey(workspaceId, from.held)) ?? 0
     );
     this.setWaitingHold(workspaceId, running, from, {
       capMs,
@@ -22681,7 +22909,7 @@ export class TaskService implements AgentTaskIntegration {
     hold: Extract<OwnProcessHold, { phase: "waiting" }>,
     next: { capMs: number; sample: HoldSample; countsTime: boolean }
   ): void {
-    const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
+    const running = this.listHeldJobs(workspaceId, hold.held);
     // A job that ended meanwhile stays tracked: the child's next turn names it (heldChildTurn).
     const started = running.filter((job) => !hold.processes.some((was) => sameJob(was, job)));
     this.setWaitingHold(workspaceId, [...hold.processes, ...started], hold, {
@@ -22769,8 +22997,16 @@ export class TaskService implements AgentTaskIntegration {
     const hold = this.ownProcessHolds.get(workspaceId);
     if (hold == null) return;
     if (hold.phase === "waiting") hold.cancelTimer();
-    this.ownProcessHeldMs.set(workspaceId, this.taskHeldMs(workspaceId, hold));
+    this.ownProcessHeldMs.set(
+      holdTimeKey(workspaceId, hold.held),
+      this.taskHeldMs(workspaceId, hold)
+    );
     this.ownProcessHolds.delete(workspaceId);
+  }
+
+  /** The hold's running jobs (ownProcessScope). */
+  private listHeldJobs(workspaceId: string, held: HeldReply): RunningExitWakeProcess[] {
+    return this.workspaceService.listRunningExitWakeProcesses(workspaceId, ownProcessScope(held));
   }
 
   /**
@@ -22779,7 +23015,7 @@ export class TaskService implements AgentTaskIntegration {
    */
   private taskHeldMs(workspaceId: string, hold: OwnProcessHold): number {
     const stretchMs = hold.countsTime ? nodeClock.nowMs() - hold.startedAtMs : 0;
-    return (this.ownProcessHeldMs.get(workspaceId) ?? 0) + stretchMs;
+    return (this.ownProcessHeldMs.get(holdTimeKey(workspaceId, hold.held)) ?? 0) + stretchMs;
   }
 
   private heldTime(workspaceId: string, hold: OwnProcessHold): HeldTime {
@@ -22811,7 +23047,10 @@ export class TaskService implements AgentTaskIntegration {
       const waitMs = hold.nudged
         ? waitAfterAnswer(streamEndText(event), hold.nudgesSent, this.heldTime(workspaceId, hold))
         : BASH_ONLY_REPORT_HOLD_MS;
-      this.ownProcessHoldNextCheckAt.set(workspaceId, nodeClock.nowMs() + waitMs);
+      this.ownProcessHoldNextCheckAt.set(
+        holdTimeKey(workspaceId, hold.held),
+        nodeClock.nowMs() + waitMs
+      );
     }
     // The manager can defer this stream end to the delegated turn's next one, which then answers
     // in its place: a reactivated child's hold goes on until a stream end holds the turn anew
@@ -22829,6 +23068,20 @@ export class TaskService implements AgentTaskIntegration {
     const hold = this.ownProcessHolds.get(workspaceId);
     if (hold?.held.kind !== "workspace-turn") return;
     this.ownProcessHolds.set(workspaceId, { ...hold, messageSinceReply: true });
+  }
+
+  /**
+   * A message that continues the delegated turn `continued` reached its target: a peer send of
+   * the turn's owner into a root target, which no parent guidance reaches (noteMessageInHeldTurn).
+   */
+  private noteContinuationOfHeldTurn(
+    workspaceId: string,
+    continued: Pick<WorkspaceTurnTaskCorrelation, "taskHandleId"> | undefined
+  ): void {
+    const held = this.heldWorkspaceTurnCorrelation(workspaceId);
+    if (continued != null && continued.taskHandleId === held?.taskHandleId) {
+      this.noteMessageInHeldTurn(workspaceId);
+    }
   }
 
   /** AgentTaskIntegration: the delegated turn a report hold keeps open. */
@@ -22902,7 +23155,7 @@ export class TaskService implements AgentTaskIntegration {
       return { kind: "drop" };
     }
     if (this.isTaskTurnBusy(workspaceId)) return { kind: "wait" };
-    if (this.workspaceService.listRunningExitWakeProcesses(workspaceId).length === 0) {
+    if (this.listHeldJobs(workspaceId, hold.held).length === 0) {
       return { kind: "resume", workspace };
     }
     if (cause.kind === "ended") return { kind: "wait" };
@@ -22929,7 +23182,7 @@ export class TaskService implements AgentTaskIntegration {
     reads: HeldJobReads
   ): Promise<void> {
     const { before, now } = reads;
-    const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
+    const running = this.listHeldJobs(workspaceId, hold.held);
     const time = this.heldTime(workspaceId, hold);
     const lastBy = lastNudgeReason(hold.nudgesSent + 1, time);
     // Time runs out whatever the jobs show; the count is spent only by nudges about quiet jobs.
@@ -22989,7 +23242,7 @@ export class TaskService implements AgentTaskIntegration {
     hold: Extract<OwnProcessHold, { phase: "waiting" }>
   ): Promise<HeldJobReads> {
     const before = await hold.sample;
-    const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
+    const running = this.listHeldJobs(workspaceId, hold.held);
     const now = await this.sampleHold(workspaceId, running);
     return { before, now, awaitsOthers: await this.awaitsOtherWork(workspaceId) };
   }
@@ -23041,7 +23294,7 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<void> {
     const turn = heldChildTurn(
       hold,
-      this.workspaceService.listRunningExitWakeProcesses(workspaceId),
+      this.listHeldJobs(workspaceId, hold.held),
       ask,
       nodeClock.nowMs()
     );
@@ -23072,7 +23325,7 @@ export class TaskService implements AgentTaskIntegration {
     const sent = await this.workspaceService.sendMessage(
       workspaceId,
       turn.prompt,
-      { ...buildTaskTurnSendOptions(workspace), ...heldReplySendOptions(hold.held) },
+      heldTurnSendOptions(workspace, hold.held),
       {
         acceptanceOrigin: "automatic",
         synthetic: true,
@@ -23104,11 +23357,8 @@ export class TaskService implements AgentTaskIntegration {
     this.endOwnProcessHold(workspaceId);
     const workspace = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
     if (hold == null || !this.holdOwesReply(workspace, hold)) return;
-    const note = stillRunningNote(
-      this.workspaceService.listRunningExitWakeProcesses(workspaceId),
-      nodeClock.nowMs()
-    );
     const { held } = hold;
+    const note = stillRunningNote(this.listHeldJobs(workspaceId, held), nodeClock.nowMs());
     if (held.kind === "task-report") {
       const { reportArgs } = held.turn;
       await this.publishChildReport(
@@ -23121,7 +23371,10 @@ export class TaskService implements AgentTaskIntegration {
     await this.getWorkspaceTurnManager().finalizeWorkspaceTurnFromStreamEnd(
       held.turn.event,
       held.turn.queueCutSnapshot,
-      { settleDeferred: true, beforeCompletion: () => note + this.retireExitWakesNote(workspaceId) }
+      {
+        settleDeferred: true,
+        beforeCompletion: () => note + this.retireExitWakesNote(workspaceId, ownProcessScope(held)),
+      }
     );
   }
 
@@ -23130,8 +23383,8 @@ export class TaskService implements AgentTaskIntegration {
    * a wake dispatched after it would only reawaken the child for a late report. The note names
    * the wakes it ended undelivered.
    */
-  private retireExitWakesNote(workspaceId: string): string {
-    return exitedProcessesNote(this.workspaceService.retireExitWakes(workspaceId));
+  private retireExitWakesNote(workspaceId: string, scope?: ExitWakeScope): string {
+    return exitedProcessesNote(this.workspaceService.retireExitWakes(workspaceId, scope));
   }
 
   /**

@@ -76,7 +76,8 @@ import {
   type StreamErrorRecoveryOutcome,
 } from "./turnCoordinator";
 export type { StreamErrorRecoveryOutcome } from "./turnCoordinator";
-import type { StreamMessageOptions } from "@/node/services/turnRequestBuilder";
+import type { StreamMessageOptions, StreamTurnOrigin } from "@/node/services/turnRequestBuilder";
+import { processWakeAnswer, streamContinuationMuxMetadata } from "@/node/config/delegatedWork";
 import type { HistoryService } from "@/node/services/historyService";
 import type {
   QueueCutReceipt,
@@ -464,6 +465,33 @@ function resolveStreamMuxMetadata(
     : undefined;
 }
 
+/**
+ * StreamTurnOrigin of a stream: a process wake or a continuation of one (the send's own
+ * metadata, or the user row it replays) with the answer it carries (processWakeAnswer), or the
+ * user's own message, one that is neither synthetic nor agent-initiated. Any other send has none.
+ */
+function resolveTurnOrigin(
+  options: MuxMessageMetadata | undefined,
+  lastUserMessage: MuxMessage | undefined,
+  agentInitiated: boolean | undefined
+): StreamTurnOrigin | undefined {
+  const wake = processWakeAnswer(options ?? lastUserMessage?.metadata?.muxMetadata);
+  if (wake != null) return { kind: "process-wake", ...wake };
+  return isUserOwnSend(lastUserMessage, agentInitiated) ? { kind: "user" } : undefined;
+}
+
+/** A send the user typed: neither synthetic (a row Xum wrote) nor agent-initiated. */
+function isUserOwnSend(
+  lastUserMessage: MuxMessage | undefined,
+  agentInitiated: boolean | undefined
+): boolean {
+  return (
+    agentInitiated !== true &&
+    lastUserMessage != null &&
+    lastUserMessage.metadata?.synthetic !== true
+  );
+}
+
 function manualSendPreservesGoalActivation(
   goal: Pick<GoalRecordV1, "lastUserActivationAtMs"> | null,
   enqueuedAtMs?: number
@@ -752,6 +780,8 @@ interface StopContinuationProvenance {
   autoModelRouting?: AutoModelRoutingRecord;
   /** The stream was a delegated workspace turn: WorkspaceTurnManager owns its end. */
   delegatedWorkspaceTurn: boolean;
+  /** Who sent the stream's turn: a process wake's continuation runs as the wake did. */
+  turnOrigin?: StreamTurnOrigin;
   /**
    * A client outside this session owns the turn's end: an ACP prompt (its `prompt()` resolves on
    * this stream-end) or a caller with `callerOwnsTurnEnd` (`xum run`, which stops waiting and can
@@ -2033,6 +2063,8 @@ export class AgentSession {
     /** Automatic sub-agent turn provenance, so retries and follow-ups keep it. */
     taskTurnKind?: TaskTurnKind;
     workspaceTurnMetadata?: Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
+    /** Who sent this stream's turn; its continuations run as it did (streamContinuationMuxMetadata). */
+    turnOrigin?: StreamTurnOrigin;
     /** The Stop epoch at this turn's admission: a Stop since then fences its turn.stop continuation. */
     admissionStopEpoch: number;
     /** autoRetryStops when this turn's stream started: a Stop since then arms no retry for it. */
@@ -7424,6 +7456,7 @@ export class AgentSession {
     if (signal?.aborted) cancelAdmission();
     else signal?.addEventListener("abort", cancelAdmission, { once: true });
     const optionsMuxMetadata = options?.muxMetadata as MuxMessageMetadata | undefined;
+    const lastUserMessage = findLastRetryUserMessage(messages);
     let prepared: Result<PreparedStreamMessage, SendMessageError>;
     try {
       prepared = await this.aiService.prepareStreamMessage({
@@ -7457,9 +7490,12 @@ export class AgentSession {
           extractAcpDelegatedTools(optionsMuxMetadata),
         muxMetadata: resolveStreamMuxMetadata(
           optionsMuxMetadata,
-          findLastRetryUserMessage(messages)?.metadata?.muxMetadata,
+          lastUserMessage?.metadata?.muxMetadata,
           messages
         ),
+        // The prepared request builds its tools now, so it needs the origin streamWithHistory
+        // resolves for the same turn: a process wake's window runs as the wake did.
+        turnOrigin: resolveTurnOrigin(optionsMuxMetadata, lastUserMessage, agentInitiated),
         recordFileState: this.fileChangeTracker.record.bind(this.fileChangeTracker),
         recordProposedPlan: this.recordProposedPlan,
         postCompactionAttachments: null,
@@ -9265,11 +9301,14 @@ export class AgentSession {
         lastUserMessage?.metadata?.muxMetadata,
         requestMessages
       );
+      const turnOrigin = resolveTurnOrigin(optionsMuxMetadata, lastUserMessage, agentInitiated);
       // Mid-stream compaction runs after the original send options have already been resolved against
-      // history (notably bash-monitor wakes). Persist the actual correlation used by this stream so the
-      // post-compaction continuation remains the same delegated workspace turn.
+      // history (notably bash-monitor wakes). Persist the actual correlation and turn origin used by
+      // this stream so the post-compaction continuation remains the same delegated workspace turn,
+      // and a process wake's continuation runs as the wake did.
       if (this.activeStreamContext != null) {
         this.activeStreamContext.workspaceTurnMetadata = streamMuxMetadata;
+        this.activeStreamContext.turnOrigin = turnOrigin;
       }
       const acpPromptId =
         normalizeAcpPromptId(options?.acpPromptId) ?? extractAcpPromptId(optionsMuxMetadata);
@@ -9348,6 +9387,7 @@ export class AgentSession {
         delegatedToolNames,
         autoModelRouting: options?.autoModelRoutingRecord,
         muxMetadata: streamMuxMetadata,
+        turnOrigin,
         recordFileState,
         recordProposedPlan: this.recordProposedPlan,
         postCompactionAttachments,
@@ -11167,6 +11207,7 @@ export class AgentSession {
       streamModel: context.modelString,
       autoModelRouting: context.autoModelRouting,
       delegatedWorkspaceTurn: context.workspaceTurnMetadata != null,
+      turnOrigin: context.turnOrigin,
       externallyOwnedTurn: this.isExternallyOwnedTurn(payload, context.options),
       admissionStopEpoch: context.admissionStopEpoch ?? this.getStopEpoch(),
       startedByUserMessage: this.turnStartedByUserMessage,
@@ -11197,8 +11238,12 @@ export class AgentSession {
     options: SendMessageOptions,
     provenance: StopContinuationProvenance
   ): SendMessageOptions & { autoModelRoutingRecord?: AutoModelRoutingRecord } {
+    // A delegated workspace turn queues no continuation (runTurnStopHooks), so only the turn
+    // origin can apply here.
+    const muxMetadata = streamContinuationMuxMetadata({ turnOrigin: provenance.turnOrigin });
     return {
       ...pickStartupRetrySendOptions(options),
+      ...(muxMetadata != null ? { muxMetadata } : {}),
       ...(options.additionalSystemContext !== undefined
         ? { additionalSystemContext: options.additionalSystemContext }
         : {}),

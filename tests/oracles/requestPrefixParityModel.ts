@@ -56,6 +56,9 @@ export const TOOL_KINDS = [
   "agent_lookalike",
   "image_like",
   "deep_input",
+  "array_input",
+  "null_input",
+  "string_input",
   "web_search",
   "web_search_error",
   "web_search_deferred",
@@ -532,13 +535,27 @@ export const THROWN_KINDS: Partial<Record<ToolKind, ToolKind>> = {
 export const THROWN_ERRORS: Partial<Record<ToolKind, string>> = { fails: "boom" };
 
 /**
- * The kinds whose streamed input Xum rejects before the AI SDK parses it, and the tool each
- * calls: `deep_input` streams an input that nests one container past MAX_TOOL_PAYLOAD_JSON_DEPTH
- * (toolInputDepthGuardMiddleware), so the call never runs and its result is the SDK's
- * invalid-input error.
+ * The kinds whose streamed input is rejected, so the call never runs and its result is the SDK's
+ * invalid-input error, and the tool each calls. `deep_input` streams an input that nests one
+ * container past MAX_TOOL_PAYLOAD_JSON_DEPTH, which Xum rejects before the AI SDK parses it
+ * (toolInputDepthGuardMiddleware). The others stream JSON that is not an object (NON_OBJECT_INPUTS),
+ * which the tool's object schema rejects; the invalid call keeps the parsed value as its input.
  */
 export const REJECTED_INPUT_KINDS: Partial<Record<ToolKind, ToolKind>> = {
   deep_input: "bash",
+  array_input: "bash",
+  null_input: "bash",
+  string_input: "bash",
+};
+
+/**
+ * The input each non-object kind streams: each form that is not a plain object (an array, null
+ * and a primitive), since an object is the only form a request carries (sentInput).
+ */
+export const NON_OBJECT_INPUTS: Partial<Record<ToolKind, unknown>> = {
+  array_input: ["run"],
+  null_input: null,
+  string_input: "run",
 };
 
 /** One provider step: the blocks it streams, in order. */
@@ -1269,8 +1286,9 @@ export const STREAMED = {
   messageItem: (key: string, suffix: "a" | "b") => `msg_${key}_${suffix}`,
   textAfter: "After the calls.",
   /** Polls of one task share their input: only identical inputs form a run of no-progress polls. */
-  input: (call: PlanCall): Record<string, unknown> => {
+  input: (call: PlanCall): unknown => {
     if (call.kind === "task_await") return { task_ids: ["t1"] };
+    if (call.kind in NON_OBJECT_INPUTS) return NON_OBJECT_INPUTS[call.kind];
     if (REJECTED_INPUT_KINDS[call.kind] != null) {
       return DEEP_ROW.payload({
         depth: PAYLOAD_DEPTH_BOUND + 1,
@@ -1614,7 +1632,7 @@ export function stepResults(wire: Wire, step: PlanStep): ResultOwed[] {
  * the OpenAI provider stringifies it into `arguments`) and its rejection text rides in the result
  * (decision Q1).
  */
-export function sentInput(call: PlanCall): Record<string, unknown> {
+export function sentInput(call: PlanCall): unknown {
   return REJECTED_INPUT_KINDS[call.kind] == null ? STREAMED.input(call) : {};
 }
 
@@ -3268,16 +3286,19 @@ export function checkReload(plan: Plan, observations: readonly Observation[]): V
 }
 
 /**
- * Each call whose streamed input Xum rejected, with the turn and step that made it (null: no
- * request of its turn follows the step: a Stop came during it, or the request after it fails to
- * build, PlanEnd `rejected`).
+ * Each call whose streamed input Xum rejected for its depth, with the turn and step that made it
+ * (null: no request of its turn follows the step: a Stop came during it, or the request after it
+ * fails to build, PlanEnd `rejected`). A non-object input (NON_OBJECT_INPUTS) is the tool schema's
+ * rejection, whose result is the SDK's invalid-input error without the depth rejection text.
  */
 function rejectedInputCalls(plan: Plan): { turn: number; step: number | null; call: PlanCall }[] {
   return plan.turns.flatMap((turn) => {
     const followed = turn.end.kind === "rejected" ? turn.steps.length - 1 : turn.steps.length;
     return [...turn.steps, ...(turn.partial ? [turn.partial] : [])].flatMap((step, k) =>
       step.calls
-        .filter((call) => REJECTED_INPUT_KINDS[call.kind] != null)
+        .filter(
+          (call) => REJECTED_INPUT_KINDS[call.kind] != null && !(call.kind in NON_OBJECT_INPUTS)
+        )
         .map((call) => ({ turn: turn.index, step: k < followed ? k : null, call }))
     );
   });

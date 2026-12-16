@@ -17,6 +17,7 @@ import { Ok } from "@/common/types/result";
 import {
   SELF_HOSTED_CLIENT_METADATA_PATH,
   XUM_HOSTED_CLIENT_METADATA_DOCUMENTS,
+  XUM_MCP_OAUTH_CLIENT_METADATA,
   XUM_MCP_OAUTH_CLIENT_ID,
   XUM_MCP_OAUTH_RELAY_CLIENT_ID,
   XUM_MCP_OAUTH_RELAY_URL,
@@ -1299,6 +1300,71 @@ describe("McpOauthService OAuth flows", () => {
     }
   });
 
+  // Connections read the store without its lock. A read that passed its cache check while
+  // another read reloaded the file took the store as empty, so its connection asked for a
+  // sign-in (seen as a flaky "MCP OAuth login required" in the renewal tests).
+  test("a credential read while another read reloads the store sees the stored credentials", async () => {
+    const urlA = "https://a.example.com/mcp";
+    const storePath = getStoreFilePath(xumHome);
+    const write = (updatedAtMs: number) =>
+      fs.writeFile(
+        storePath,
+        JSON.stringify({
+          version: 2,
+          entries: {
+            [urlA]: {
+              serverUrl: urlA,
+              updatedAtMs,
+              clientInformation: { client_id: "c" },
+              tokens: { access_token: "at", token_type: "Bearer" },
+            },
+          },
+        })
+      );
+    await write(1);
+    expect(await service.hasAuthTokens({ serverUrl: urlA })).toBe(true);
+    // Another process rewrites the file, so the next read reloads it. The size differs, so the
+    // file's stamp does too even when both writes land within one mtime tick.
+    await write(1000);
+
+    // The second read's cache check stats the file once the first read has begun its reload,
+    // and that reload's file read ends only after the check.
+    const realStat = fs.stat.bind(fs);
+    const realReadFile = fs.readFile.bind(fs);
+    const reloadStarted = Promise.withResolvers<void>();
+    const checkDone = Promise.withResolvers<void>();
+    let stats = 0;
+    let heldStat = -1;
+    const stat = spyOn(fs, "stat").mockImplementation((async (
+      ...args: Parameters<typeof fs.stat>
+    ) => {
+      if (++stats !== heldStat) return realStat(...args);
+      await reloadStarted.promise;
+      const result = await realStat(...args);
+      checkDone.resolve();
+      return result;
+    }) as typeof fs.stat);
+    const readFile = spyOn(fs, "readFile").mockImplementation((async (
+      ...args: Parameters<typeof fs.readFile>
+    ) => {
+      if (args[0] === storePath) {
+        reloadStarted.resolve();
+        await checkDone.promise;
+      }
+      return realReadFile(...args);
+    }) as typeof fs.readFile);
+    try {
+      const reloading = service.hasAuthTokens({ serverUrl: urlA });
+      heldStat = stats + 1;
+      const checking = service.hasAuthTokens({ serverUrl: urlA });
+      expect(await reloading).toBe(true);
+      expect(await checking).toBe(true);
+    } finally {
+      stat.mockRestore();
+      readFile.mockRestore();
+    }
+  });
+
   test("standalone registrationUrl and authorizationServerBase merge with discovery", async () => {
     const paths: string[] = [];
     const server = createServer((req, res) => {
@@ -2466,6 +2532,8 @@ describe("McpOauthService OAuth flows", () => {
     authorizeRequests: Array<{ params: URLSearchParams; status: number }>;
     /** Each document the server fetched, with what it got back. */
     documentFetches: Array<{ url: string; status: number; body?: unknown }>;
+    /** The body of each registration (DCR) request. */
+    registrationRequests: Array<Record<string, unknown>>;
   }
 
   /**
@@ -2497,6 +2565,7 @@ describe("McpOauthService OAuth flows", () => {
       tokenRequests: [],
       authorizeRequests: [],
       documentFetches: [],
+      registrationRequests: [],
     };
 
     async function authorizeStatus(params: URLSearchParams): Promise<number> {
@@ -2554,8 +2623,10 @@ describe("McpOauthService OAuth flows", () => {
           return;
         }
         if (url.pathname === "/oauth/register") {
+          const registration = JSON.parse(body) as Record<string, unknown>;
+          fixture.registrationRequests.push(registration);
           res.writeHead(201, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ...(JSON.parse(body) as object), client_id: "dcr-client-id" }));
+          res.end(JSON.stringify({ ...registration, client_id: "dcr-client-id" }));
           return;
         }
         if (url.pathname === "/oauth/token") {
@@ -2689,7 +2760,7 @@ describe("McpOauthService OAuth flows", () => {
   test("a desktop sign-in to a server that refuses Xum's metadata document registers a client instead (#8183)", async () => {
     await withCimdAuthServer(
       { fetchDocument: refuseAllDocuments },
-      async ({ serverUrl, paths, authorizeRequests, documentFetches }) => {
+      async ({ serverUrl, paths, authorizeRequests, documentFetches, registrationRequests }) => {
         await addCimdServer(serverUrl);
         const start = await service.startDesktopFlow({ projectPath, serverName: cimdServerName });
         if (!start.success) throw new Error(start.error);
@@ -2699,6 +2770,15 @@ describe("McpOauthService OAuth flows", () => {
         expect(documentFetches.map((fetched) => fetched.url)).toEqual([XUM_MCP_OAUTH_CLIENT_ID]);
         expect(authorizeRequests.map((request) => request.status)).toEqual([400]);
         expect(registrations(paths)).toBe(1);
+        // The registered client is the one the refused document describes: the same name and
+        // site, with this sign-in's callback as its only redirect URI.
+        expect(registrationRequests).toMatchObject([
+          {
+            client_name: XUM_MCP_OAUTH_CLIENT_METADATA.client_name,
+            client_uri: XUM_MCP_OAUTH_CLIENT_METADATA.client_uri,
+            redirect_uris: [start.data.redirectUri],
+          },
+        ]);
         await service.cancelDesktopFlow(start.data.flowId);
       }
     );

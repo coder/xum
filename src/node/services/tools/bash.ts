@@ -1774,6 +1774,8 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             isForeground: false, // Explicit background
             monitor: plan.config,
             exitWake: bashOnlyCall,
+            delegatedWork: config.delegatedWork === true,
+            workspaceTurnHandleId: config.workspaceTurnHandleId,
             timeoutSecs: plan.timeoutSecs,
             // What the script starts with `&` runs on in its group; the call's work ends with it.
             waitForProcessGroup: bashOnlyCall,
@@ -2245,7 +2247,11 @@ ${scriptWithEnv}`;
                   script,
                   migrateResult.outputDir,
                   safeDisplayName,
-                  { exitWake }
+                  {
+                    exitWake,
+                    delegatedWork: config.delegatedWork === true,
+                    workspaceTurnHandleId: config.workspaceTurnHandleId,
+                  }
                 );
                 // The processes map now holds the name; the reservation has done its job.
                 claimLock.releaseName();
