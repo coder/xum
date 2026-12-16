@@ -1,6 +1,6 @@
 import type { CompactionHandler } from "../../compactionHandler";
 import { nodeClock } from "@/node/utils/hostClock";
-import { applyToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
+import { applyBoundedToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
 import { NO_BRIDGED_CALLS } from "@/common/utils/tools/bridgeCalls";
 import { providerVisibleUserText } from "@/common/utils/messages/pluginHookContext";
 import { getRequestPreludeMessageIds } from "@/common/utils/messages/requestPrelude";
@@ -204,9 +204,11 @@ export class TokenBudgetStrategy {
   }
 
   async checkContextBudgetHistoryAccess(
-    options: SendMessageOptions | undefined
-  ): Promise<Result<void, SendMessageError>> {
-    const blocked: Result<void, SendMessageError> = Err({
+    options: SendMessageOptions | undefined,
+    // The user row of the send this check guards: a launch is checked with its own agent's tools.
+    turnRow: MuxMessage | undefined
+  ): Promise<Result<AgentResolutionResult, SendMessageError>> {
+    const blocked: Result<AgentResolutionResult, SendMessageError> = Err({
       type: "context_budget_blocked",
       message:
         "Context budget reached, but session_history is disabled. Enable it, use /compact, or /clear --soft.",
@@ -216,9 +218,15 @@ export class TokenBudgetStrategy {
     }
     // Agent allowlists and removals are absent from caller options. Resolve them before sealing
     // history, including after restart or switching agents between turns.
-    const resolved = await this.resolveAgentForBudgetChecks(options);
+    const resolved = await this.resolveAgentForBudgetChecks(options, turnRow);
     if (!resolved.success) return resolved;
-    return isSessionHistoryDisabled(resolved.data.effectiveToolPolicy) ? blocked : Ok(undefined);
+    const { effectiveToolPolicy, launchBound } = resolved.data;
+    const sessionHistory = applyBoundedToolPolicyToNames(
+      ["session_history"],
+      effectiveToolPolicy,
+      launchBound
+    );
+    return sessionHistory.length === 0 ? blocked : Ok(resolved.data);
   }
 
   private async resolveContextBudgetAdvisoryPermissions(
@@ -232,11 +240,12 @@ export class TokenBudgetStrategy {
   > {
     // A queued send may switch agents, policies, or experiments after the previous step settled.
     // Resolve the dispatching turn once; an inconclusive lookup must not claim an optional advisory.
-    const resolved = await this.resolveAgentForBudgetChecks(options);
+    const resolved = await this.resolveAgentForBudgetChecks(options, undefined);
     if (!resolved.success) return undefined;
-    const allowed = applyToolPolicyToNames(
+    const allowed = applyBoundedToolPolicyToNames(
       ["memory", "session_history", "new_context"],
-      resolved.data.effectiveToolPolicy
+      resolved.data.effectiveToolPolicy,
+      resolved.data.launchBound
     );
     return {
       sessionHistoryAvailable: allowed.includes("session_history"),
@@ -248,7 +257,8 @@ export class TokenBudgetStrategy {
   }
 
   async resolveAgentForBudgetChecks(
-    options: SendMessageOptions | undefined
+    options: SendMessageOptions | undefined,
+    turnRow: MuxMessage | undefined
   ): Promise<Result<AgentResolutionResult, SendMessageError>> {
     try {
       const metadata = await this.deps.aiService.getWorkspaceMetadata(this.host.workspaceId);
@@ -262,7 +272,7 @@ export class TokenBudgetStrategy {
         strictAgentResolution: options?.strictAgentResolution,
         disableWorkspaceAgents: options?.disableWorkspaceAgents ?? false,
         callerToolPolicy: options?.toolPolicy,
-        cfg: this.deps.config.loadConfigOrDefault(),
+        ...this.deps.aiService.sendResolutionConfig(this.host.workspaceId, turnRow),
         emitError: () => undefined,
       });
       return resolved.success ? Ok(resolved.data) : Err(resolved.error);
@@ -476,7 +486,7 @@ export class TokenBudgetStrategy {
     const modelRequested =
       this.pendingRollover == null &&
       hasUnconsumedNewContextRequest(history.data) &&
-      (await this.checkContextBudgetHistoryAccess(options)).success;
+      (await this.checkContextBudgetHistoryAccess(options, userMessage)).success;
     const shouldRollover =
       threshold < 1 &&
       (this.pendingRollover != null || decision.decision === "rollover" || modelRequested);
@@ -497,7 +507,7 @@ export class TokenBudgetStrategy {
     // Recovery access is required only when sealing old context, not for a
     // first request that crosses the proactive threshold but still fits below.
     if (rollover) {
-      const access = await this.checkContextBudgetHistoryAccess(options);
+      const access = await this.checkContextBudgetHistoryAccess(options, userMessage);
       if (!access.success) return access;
     }
     // This send loads its own skills fresh (materialization skips the sealed window).
@@ -747,6 +757,26 @@ export class TokenBudgetStrategy {
     return !stream.contextBudgetRetried && this.resolveThreshold(model) < 1;
   }
 
+  /**
+   * The recovered send's history access, and its launch recorded before the copy is built: a
+   * launch refused at final assembly never started, so nothing recorded it. The copy keeps the
+   * row's launchId and must find the user's new launch stored, not the previous one. A recovery
+   * no longer current writes nothing, so it cannot replace a newer send's launch.
+   */
+  private async recoveryHistoryAccess(
+    options: SendMessageOptions | undefined,
+    user: MuxMessage,
+    isCurrent: () => boolean
+  ): Promise<Result<AgentResolutionResult, SendMessageError>> {
+    const access = await this.checkContextBudgetHistoryAccess(options, user);
+    if (!access.success || !isCurrent()) return access;
+    await this.deps.aiService.recordSendLaunch(this.host.workspaceId, user, {
+      agentId: access.data.effectiveAgentId,
+      toolPolicy: access.data.agentToolPolicy,
+    });
+    return access;
+  }
+
   async prepareRecovery(
     input: ContextRecoveryInput
   ): Promise<Result<ContextRecovery | undefined, SendMessageError>> {
@@ -768,7 +798,10 @@ export class TokenBudgetStrategy {
       { openaiWireFormat: context.options?.providerOptions?.openai?.wireFormat }
     );
     if (maxTokens == null || maxTokens <= 0) return Ok(undefined);
-    const access = await this.checkContextBudgetHistoryAccess(context.options);
+    // The recovered send's own row: a launch refused at final assembly never started, so its
+    // launch is not recorded and it is checked with its own agent's tools. Once the request
+    // starts, the record names this row and a stream-phase recovery stays within it.
+    const access = await this.recoveryHistoryAccess(context.options, user, () => input.isCurrent());
     if (!input.isCurrent()) return Ok(undefined);
     if (!access.success) return access;
     const captured = await this.captureRolloverRequestAssembly();

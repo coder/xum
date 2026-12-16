@@ -429,6 +429,12 @@ export interface SendMessageInternalOptions {
   taskTurnKind?: TaskTurnKind;
   /** Force Copilot billing classification to "agent" for internal sends. */
   agentInitiated?: boolean;
+  /**
+   * This send launches its turn: a user's send, a task's start or a delegated turn's start, where
+   * a principal chose the agent (launchToolPolicy.ts). Every other send runs with at most the
+   * tools of the workspace's last launch.
+   */
+  launchesTurn?: boolean;
   onAccepted?: () => Promise<void> | void;
   onCanceled?: (reason: string) => Promise<void> | void;
   onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;

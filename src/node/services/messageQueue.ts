@@ -1,6 +1,7 @@
 import type { CompactionReplacementCapture } from "./compactionCancellation";
 import { Err, type Result } from "@/common/types/result";
 import { randomUUID } from "node:crypto";
+import { launchesTurnFields, launchesTurnOf } from "@/common/utils/launchesTurn";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
 import assert from "@/common/utils/assert";
 import type { FilePart, SendMessageOptions, WorkspaceChatMessage } from "@/common/orpc/types";
@@ -195,6 +196,8 @@ interface QueuedMessageInternalOptions {
   taskTurnKind?: TaskTurnKind;
   synthetic?: boolean;
   agentInitiated?: boolean;
+  /** The send launches its turn (launchToolPolicy.ts); an entry launches only if every add does. */
+  launchesTurn?: boolean;
   /**
    * When the sender authored this message (request entry), before any send
    * preflight awaits (pricing gate, settings persistence). Goal safety
@@ -376,6 +379,7 @@ interface QueueEntry {
   addCount: number;
   syntheticCount: number;
   agentInitiatedCount: number;
+  launchesTurnCount: number;
   // Per-add origins and Stop probes: dequeueNext folds each add's into the dispatched send's.
   acceptanceOrigins: Array<
     { origin: TurnAcceptanceOrigin } & Pick<
@@ -903,6 +907,7 @@ export class MessageQueue {
         addCount: 0,
         syntheticCount: 0,
         agentInitiatedCount: 0,
+        launchesTurnCount: 0,
         acceptanceOrigins: [],
         // 0, not Date.now(): every add (including the entry-creating one)
         // folds its authoring time in below via max(); seeding with the
@@ -960,6 +965,7 @@ export class MessageQueue {
     if (internal?.agentInitiated === true) {
       entry.agentInitiatedCount += 1;
     }
+    entry.launchesTurnCount += Number(launchesTurnOf(internal));
 
     // Reorder only after muxMetadata/callbacks are populated: correlation revalidation must see
     // the promoted entry's own workspace-turn metadata, or skipped same-turn continuations would
@@ -1448,6 +1454,8 @@ export class MessageQueue {
       ...(automaticAcceptance ? { acceptanceOrigin: "automatic" as const } : {}),
       ...(allAddsAreSynthetic ? { synthetic: true } : {}),
       ...(allAddsAreAgentInitiated ? { agentInitiated: true } : {}),
+      // A batch that mixes a launch with other input runs within the last launch's tools.
+      ...launchesTurnFields(entry.launchesTurnCount === entry.addCount),
       ...(entry.goalKind != null ? { goalKind: entry.goalKind, goalId: entry.goalId } : {}),
       ...(entry.taskTurnKind != null ? { taskTurnKind: entry.taskTurnKind } : {}),
       ...(entry.onCanceled != null ? { onCanceled: entry.onCanceled } : {}),

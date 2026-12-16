@@ -110,6 +110,7 @@ import {
   PendingArchiveSchema,
   PendingRemovalSchema,
 } from "@/common/schemas/project";
+import { sanitizeLaunchToolPolicy } from "@/common/utils/tools/launchToolPolicyRecord";
 import {
   getValidAgentMessageDispatchMode,
   getValidMessagingTag,
@@ -1039,6 +1040,20 @@ function normalizePersistedWorkspace(
 }
 
 /**
+ * A malformed launch record (hand edit, corruption) would fail output validation of the whole
+ * project list. It reads as sanitizeLaunchToolPolicy reads it, a bound that enables no tool, never
+ * as absent: an absent record lets the next automatic send launch unbounded.
+ */
+function normalizeLaunchToolPolicy(
+  workspace: ProjectConfig["workspaces"][number]
+): ProjectConfig["workspaces"][number] {
+  if (!Object.hasOwn(workspace, "launchToolPolicy")) return workspace;
+  const { launchToolPolicy: raw, ...rest } = workspace;
+  const launchToolPolicy = sanitizeLaunchToolPolicy(raw);
+  return launchToolPolicy == null ? rest : { ...rest, launchToolPolicy };
+}
+
+/**
  * #5569: only `true` on a row without a creation mark is a birth stamp. Anything else (hand edit,
  * corruption) reads as absent, so the active-turn lookup falls back to its global scan. Runs before
  * normalizePersistedWorkspace, so a malformed mark (dropped there) still cancels the stamp.
@@ -1178,11 +1193,13 @@ function normalizeProjectRuntimeSettings(projectConfig: ProjectConfig): ProjectC
 
   const workspaces = Array.isArray(record.workspaces) ? record.workspaces : [];
   next.workspaces = workspaces.map((workspace) =>
-    normalizePersistedWorkspace(
-      normalizeBirthStamp(
-        normalizeHardStopStamp(
-          normalizeDelegatedWorkStamp(
-            normalizeInheritedMessagingIsolation(dropEmptyWorkspaceId(workspace))
+    normalizeLaunchToolPolicy(
+      normalizePersistedWorkspace(
+        normalizeBirthStamp(
+          normalizeHardStopStamp(
+            normalizeDelegatedWorkStamp(
+              normalizeInheritedMessagingIsolation(dropEmptyWorkspaceId(workspace))
+            )
           )
         )
       )
