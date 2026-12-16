@@ -197,7 +197,7 @@ export const WorkspaceConfigSchema = z.object({
   }),
   createdByDelegatedWork: z.literal(true).optional().meta({
     description:
-      "Monotone: this workspace was created by another agent's delegated work, a sub-agent's or a workspace below one in the creator tree, so no turn in it may arm a durable watcher. Written in the same config write that registers a delegated target whose owner runs delegated work, and by workspace removal on the workspaces such a removed workspace created, which removal moves up to a creator that may run none. Never cleared.",
+      "Monotone: this workspace was created by another agent's delegated work, a sub-agent's or a workspace below one in the creator tree, so a send in it that the user did not type and that carries no delegated-work answer of its own (a goal continuation, a peer message, a heartbeat turn, a wake whose process record predates that answer) runs as delegated work and may not arm a durable watcher or set a heartbeat. The user's own turns there may, as in any workspace; every delegated turn, and the wake of each process it spawned, may not wherever it runs. Written in the same config write that registers a delegated target whose owner runs delegated work, and by workspace removal on the workspaces such a removed workspace created, which removal moves up to a creator that may run none. Never cleared.",
   }),
   inheritedMessagingIsolation: MessagingIsolationSchema.optional().meta({
     description:
