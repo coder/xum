@@ -2499,26 +2499,34 @@ export class HistoryService {
 
   /**
    * A missing floor file, or a link that O_NOFOLLOW refuses, reads as 0, and so does a directory,
-   * FIFO, oversized or malformed file in its place (self-healing). Any other failure to read it
-   * throws, so the call fails: the floor may hold sequences that removed rows held, and a caller
-   * that went on without it could issue one of them again.
+   * FIFO, socket, oversized or malformed file in its place (self-healing): none of them holds a
+   * floor. Any other failure to read it (EACCES, EPERM, EIO) throws, so the call fails: the file may
+   * hold sequences that removed rows held, and a caller that went on without it could issue one of
+   * them again. The error names the file, so the user can fix it and retry.
    */
   private async readHistorySequenceFloor(workspaceId: string): Promise<number> {
+    const floorPath = path.join(this.getSessionDir(workspaceId), HISTORY_SEQUENCE_FLOOR_FILE_NAME);
+    const unreadable = (error: unknown) =>
+      new Error(
+        `Cannot read the history sequence floor ${floorPath} (${getErrorMessage(error)}). ` +
+          "Fix the permissions of that file, or the disk it is on, then retry.",
+        { cause: error }
+      );
     let handle: fs.FileHandle;
     try {
       // Like the append-provenance receipt: never follow a link or block on a FIFO.
       handle = await this.files.promises.open(
-        path.join(this.getSessionDir(workspaceId), HISTORY_SEQUENCE_FLOOR_FILE_NAME),
+        floorPath,
         this.files.constants.O_RDONLY |
           (this.files.constants.O_NOFOLLOW ?? 0) |
           (this.files.constants.O_NONBLOCK ?? 0)
       );
     } catch (error) {
-      // No file there, or a link that O_NOFOLLOW refuses. A directory or a FIFO opens, and the
-      // stat below finds it is no file.
+      // No file there, a link that O_NOFOLLOW refuses, or a socket, which no open reads. A
+      // directory or a FIFO opens, and the stat below finds it is no file.
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ELOOP") return 0;
-      throw error;
+      if (code === "ENOENT" || code === "ELOOP" || code === "ENXIO") return 0;
+      throw unreadable(error);
     }
     try {
       const stat = await handle.stat();
@@ -2526,6 +2534,8 @@ export class HistoryService {
       const buffer = Buffer.alloc(HISTORY_SEQUENCE_FLOOR_MAX_BYTES);
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
       return parseHistorySequenceFloor(buffer.subarray(0, bytesRead).toString("utf8"));
+    } catch (error) {
+      throw unreadable(error);
     } finally {
       await handle.close().catch(() => undefined);
     }
