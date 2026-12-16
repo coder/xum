@@ -2643,6 +2643,63 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(JSON.stringify(errors)).toContain(`Bash-only mode ${row.error}`);
   });
 
+  // Delegated work runs flat in a bash-only workspace, as a sub-agent does: only the root chat's
+  // own turns keep the bash-only tools block stable. A turn task(kind: "workspace") sent carries
+  // its correlation; on main it was refused at stream time, where its sub-agent twin ran.
+  it.each([
+    { path: "sub-agent", agentId: "planner", planLike: true, adds: [] },
+    { path: "delegated turn", agentId: "planner", planLike: true, adds: [] },
+    { path: "sub-agent", agentId: "desktop", planLike: false, adds: ["desktop_click"] },
+    { path: "delegated turn", agentId: "desktop", planLike: false, adds: ["desktop_click"] },
+  ])("runs the $agentId agent flat as a $path in a bash-only workspace", async (row) => {
+    using xumHome = new DisposableTempDir("ai-service-bash-only-delegated");
+    const metadata = createLocalWorkspaceMetadata(
+      "bash-only-delegated",
+      xumHome.path,
+      row.path === "sub-agent"
+        ? { parentWorkspaceId: "owner-ws" }
+        : { creatorWorkspaceId: "owner-ws" }
+    );
+    const harness = createHarness(xumHome.path, metadata, {
+      experimentsService: await experimentsServiceWith(xumHome.path, [EXPERIMENT_IDS.BASH_ONLY]),
+    });
+    harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
+    const resolved = resolvedAgentResultFor(metadata);
+    if (!resolved.success) throw new Error("Expected resolved agent");
+    resolved.data.effectiveAgentId = row.agentId;
+    resolved.data.agentIsPlanLike = row.planLike;
+    resolved.data.agentInheritanceChain = [
+      { id: row.agentId, scope: "built-in", tools: { add: [...row.adds] } },
+      ...resolved.data.agentInheritanceChain,
+    ];
+    spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue(resolved);
+    const errors: unknown[] = [];
+    harness.service.on("error", (event) => errors.push(event));
+
+    const result = await harness.service.streamMessage({
+      messages: [createMuxMessage("user", "user", "hello")],
+      workspaceId: metadata.id,
+      modelString: KNOWN_MODELS.SONNET.id,
+      thinkingLevel: "off",
+      agentId: row.agentId,
+      ...(row.path === "delegated turn"
+        ? {
+            muxMetadata: {
+              type: "workspace-turn-task" as const,
+              taskHandleId: "wst_aaaaaaaaaa",
+              ownerWorkspaceId: "owner-ws",
+              turnId: "turn-1",
+            },
+          }
+        : {}),
+    });
+
+    expect({ success: result.success, errors }).toEqual({ success: true, errors: [] });
+    expect(harness.startStreamCalls).toHaveLength(1);
+    const call = harness.startStreamCalls[0];
+    expect(JSON.stringify([call?.system, call?.messages]).includes("<bash-only>")).toBe(false);
+  });
+
   describe("startup transport failures (#4438)", () => {
     const transportError = () => new RuntimeError("ssh: Connection refused", "network");
 
