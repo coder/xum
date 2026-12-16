@@ -59,6 +59,7 @@ import { ModelRow } from "./ModelRow";
 
 function SpeechSettings() {
   const { model, voice, setModel, setVoice } = useSpeechPreferences();
+  if (!useExperimentValue(EXPERIMENT_IDS.VOICE_ASSISTANT)) return null;
   return (
     <section className="space-y-2">
       <SettingsMark id="voice-assistant" />
@@ -170,7 +171,6 @@ export function ModelsSection() {
   const { api } = useAPI();
   const liveApi = useLiveAPI();
   const { open: openSettings, close: closeSettings } = useSettings();
-  const voiceAssistant = useExperimentValue(EXPERIMENT_IDS.VOICE_ASSISTANT);
   const { config, loading, updateModelsOptimistically } = useProvidersConfig();
   const [lastProvider, setLastProvider] = usePersistedState(LAST_CUSTOM_MODEL_PROVIDER_KEY, "");
   const [newModelId, setNewModelId] = useState("");
@@ -784,7 +784,7 @@ export function ModelsSection() {
         />
       </div>
 
-      {voiceAssistant && <SpeechSettings />}
+      <SpeechSettings />
 
       {/* Custom Models */}
       <div className="space-y-3">

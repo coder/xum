@@ -1185,6 +1185,52 @@ interface SpeechSink {
   interrupt(): void;
 }
 
+interface SpeechSubscription {
+  workspaceId: string;
+  sink: SpeechSink;
+  interruptedId?: string;
+}
+
+function interruptsSpeech(event: WorkspaceChatMessage): boolean {
+  if (isMuxMessage(event)) return event.role === "user" && !event.metadata?.synthetic;
+  if (isStreamLifecycle(event)) return event.phase === "interrupted" || event.phase === "failed";
+  return isStreamAbort(event) || isStreamError(event);
+}
+
+function speechPart(
+  event: WorkspaceChatMessage,
+  workspaceId: string,
+  messageId: string | undefined
+) {
+  if (
+    event.type !== "stream-delta" &&
+    event.type !== "tool-call-start" &&
+    event.type !== "stream-end" &&
+    event.type !== "stream-rewind"
+  )
+    return;
+  if (event.workspaceId !== workspaceId || event.messageId !== messageId) return;
+  return event;
+}
+
+function speakActivePart(
+  speech: SpeechSubscription,
+  event: WorkspaceChatMessage,
+  aggregator: StreamingMessageAggregator
+): void {
+  const part = speechPart(event, speech.workspaceId, aggregator.getActiveStreamMessageId());
+  if (
+    !part ||
+    part.messageId === speech.interruptedId ||
+    aggregator.isCompacting() ||
+    aggregator.hasInterruptingStream()
+  )
+    return;
+  if (part.type === "stream-rewind") speech.sink.interrupt();
+  else if (part.type === "stream-delta") speech.sink.text(part.delta);
+  else speech.sink.flush();
+}
+
 /**
  * External store for workspace aggregators and streaming state.
  *
@@ -1248,11 +1294,7 @@ export class WorkspaceStore {
 
   // Workspace selected in the UI (set from WorkspaceContext routing state).
   private activeWorkspaceId: string | null = null;
-  private speech?: {
-    workspaceId: string;
-    sink: SpeechSink;
-    interruptedId?: string;
-  };
+  private speech?: SpeechSubscription;
 
   private toolCardsPreloadScheduled = false;
   // Split tabsets can show several side chats at once. Count their mounted owners so closing
@@ -3798,55 +3840,38 @@ export class WorkspaceStore {
   }
 
   subscribeToSpeech(workspaceId: string, sink: SpeechSink): () => void {
+    if (isSessionTapeReplayRenderer()) return () => undefined;
     this.speech = { workspaceId, sink };
     return () => {
       if (this.speech?.sink === sink) this.speech = undefined;
     };
   }
 
-  interruptSpeech(workspaceId: string): void {
+  interruptSpeech(workspaceId: string | null): void {
     if (this.speech?.workspaceId !== workspaceId) return;
-    this.speech.interruptedId = this.aggregators.get(workspaceId)?.getActiveStreamMessageId();
+    this.speech.interruptedId = this.aggregators
+      .get(this.speech.workspaceId)
+      ?.getActiveStreamMessageId();
     this.speech.sink.interrupt();
   }
 
   private forwardLiveSpeech(
     workspaceId: string,
     aggregator: StreamingMessageAggregator,
-    event: WorkspaceChatMessage
+    event: WorkspaceChatMessage,
+    caughtUp: boolean
   ): void {
     const speech = this.speech;
     if (
-      speech?.workspaceId !== workspaceId ||
+      !speech ||
+      speech.workspaceId !== workspaceId ||
       this.activeWorkspaceId !== workspaceId ||
-      isSessionTapeReplayRenderer()
+      !caughtUp
     )
       return;
     if ("replay" in event && event.replay === true) return;
-    if (
-      isStreamAbort(event) ||
-      isStreamError(event) ||
-      (isMuxMessage(event) && event.role === "user" && !event.metadata?.synthetic)
-    ) {
-      this.interruptSpeech(workspaceId);
-      return;
-    }
-    if (
-      event.type !== "stream-delta" &&
-      event.type !== "tool-call-start" &&
-      event.type !== "stream-end"
-    )
-      return;
-    if (
-      event.workspaceId !== workspaceId ||
-      event.messageId === speech.interruptedId ||
-      event.messageId !== aggregator.getActiveStreamMessageId() ||
-      aggregator.isCompacting() ||
-      aggregator.hasInterruptingStream()
-    )
-      return;
-    if (event.type === "stream-delta") speech.sink.text(event.delta);
-    else speech.sink.flush();
+    if (interruptsSpeech(event)) return this.interruptSpeech(workspaceId);
+    speakActivePart(speech, event, aggregator);
   }
 
   /**
@@ -5954,7 +5979,7 @@ export class WorkspaceStore {
     }
 
     // Buffered events also pass through processStreamEvent. Only this path is live.
-    if (this.speech && transient.caughtUp) this.forwardLiveSpeech(workspaceId, aggregator, data);
+    this.forwardLiveSpeech(workspaceId, aggregator, data, transient.caughtUp);
 
     // Process event immediately (already caught up or not a stream event)
     this.processStreamEvent(workspaceId, aggregator, data);

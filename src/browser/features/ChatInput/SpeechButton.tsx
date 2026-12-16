@@ -1,11 +1,25 @@
-import { useLayoutEffect, useState, type Ref } from "react";
+import { useLayoutEffect, useRef, useState, type Ref, type KeyboardEvent } from "react";
 import { Volume2, VolumeOff } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/browser/components/Tooltip/Tooltip";
+import { useExperimentValue } from "@/browser/hooks/useExperiments";
+import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import { useLiveAPI } from "@/browser/contexts/API";
 import { useSpeechPreferences } from "@/browser/hooks/useSpeechPreferences";
 import { useWorkspaceStoreRaw } from "@/browser/stores/WorkspaceStore";
-import { formatKeybind, KEYBINDS } from "@/browser/utils/ui/keybinds";
+import { formatKeybind, KEYBINDS, matchesKeybind } from "@/browser/utils/ui/keybinds";
 import { LiveSpeech } from "./liveSpeech";
+
+export function useSpeechControl(workspaceId: string | null) {
+  const enabled = useExperimentValue(EXPERIMENT_IDS.VOICE_ASSISTANT);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const handleShortcut = (event: KeyboardEvent) => {
+    if (!buttonRef.current || !matchesKeybind(event, KEYBINDS.TOGGLE_SPEECH)) return false;
+    event.preventDefault();
+    if (!event.repeat) buttonRef.current.click();
+    return true;
+  };
+  return { workspaceId: enabled ? workspaceId : null, buttonRef, handleShortcut };
+}
 
 export function SpeechButton(props: {
   workspaceId: string;
@@ -33,17 +47,17 @@ export function SpeechButton(props: {
       setSpeech(null);
       return;
     }
-    if (!api || !props.providerAvailable) {
-      props.onError(
-        !api
-          ? "Reconnect to Xum to listen."
-          : "Enable OpenAI and configure an API key in Settings → Providers to listen."
-      );
+    if (!api) {
+      props.onError("Reconnect to Xum to listen.");
+      return;
+    }
+    if (!props.providerAvailable) {
+      props.onError("Enable OpenAI and configure an API key in Settings → Providers to listen.");
       return;
     }
     try {
       const session = new LiveSpeech(api, { model, voice }, (message) => {
-        setSpeech((current) => (current === session ? null : current));
+        setSpeech(null);
         props.onError(message);
       });
       setSpeech(session);

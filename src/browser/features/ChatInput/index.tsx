@@ -175,7 +175,7 @@ import { useTutorial } from "@/browser/contexts/TutorialContext";
 import { useContextMenuPosition } from "@/browser/hooks/useContextMenuPosition";
 import { usePowerMode } from "@/browser/contexts/PowerModeContext";
 import { useVoiceInput } from "@/browser/hooks/useVoiceInput";
-import { SpeechButton } from "./SpeechButton";
+import { SpeechButton, useSpeechControl } from "./SpeechButton";
 import { VoiceInputButton } from "./VoiceInputButton";
 import {
   formatPendingFileStagingError,
@@ -678,9 +678,7 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
     api: liveApi,
   });
 
-  const speechEnabled = useExperimentValue(EXPERIMENT_IDS.VOICE_ASSISTANT);
-  const speechWorkspaceId = speechEnabled && paneScope === "main" ? workspaceId : null;
-  const speechButtonRef = useRef<HTMLButtonElement>(null);
+  const speech = useSpeechControl(paneScope === "main" ? workspaceId : null);
   const voiceInputUnavailableMessage =
     "Voice input requires an enabled OpenAI provider with an API key. Configure in Settings → Providers.";
 
@@ -2273,7 +2271,7 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
       return;
     }
 
-    if (workspaceId) store.interruptSpeech(workspaceId);
+    store.interruptSpeech(workspaceId);
     closeSendModeMenu();
     // #6405: past the send gate only, so a refused Enter never moves the mark of a send in flight.
     getDraftStore().markSendStart(draftScope, input);
@@ -3021,11 +3019,7 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (speechButtonRef.current && matchesKeybind(e, KEYBINDS.TOGGLE_SPEECH)) {
-      e.preventDefault();
-      if (!e.repeat) speechButtonRef.current.click();
-      return;
-    }
+    if (speech.handleShortcut(e)) return;
 
     // Handle voice input toggle (Ctrl+D / Cmd+D)
     if (matchesKeybind(e, KEYBINDS.TOGGLE_VOICE_INPUT) && voiceInput.shouldShowUI) {
@@ -3470,7 +3464,7 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
                   <div
                     className={cn(
                       "min-w-0",
-                      speechWorkspaceId
+                      speech.workspaceId
                         ? "[@container(max-width:364px)]:hidden"
                         : "[@container(max-width:320px)]:hidden"
                     )}
@@ -3597,11 +3591,11 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
                       onFiles={handleAttachFiles}
                       disabled={disabled || sendLocksTyping || !!editingMessageForUi}
                     />
-                    {speechWorkspaceId && (
+                    {speech.workspaceId && (
                       <SpeechButton
-                        key={`${speechWorkspaceId}:${voiceInput.state === "idle"}:${voiceAvailable}:${liveApi != null}`}
-                        workspaceId={speechWorkspaceId}
-                        buttonRef={speechButtonRef}
+                        key={`${speech.workspaceId}:${voiceInput.state === "idle"}:${voiceAvailable}:${liveApi != null}`}
+                        workspaceId={speech.workspaceId}
+                        buttonRef={speech.buttonRef}
                         micActive={voiceInput.state !== "idle"}
                         providerAvailable={voiceAvailable}
                         onError={(message) => pushToast({ type: "error", message })}
