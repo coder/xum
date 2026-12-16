@@ -44,6 +44,7 @@ import * as contextLimits from "@/common/utils/compaction/contextLimit";
 import { CompactionPendingState } from "./compactionPendingState";
 import { POST_COMPACTION_STATE_FILENAME } from "@/constants/compaction";
 import { log } from "./log";
+import { TokenBudgetStrategy } from "./contextManagement/strategies/tokenBudget";
 import { applyBoundedToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
 import {
   launchBoundFor,
@@ -4025,6 +4026,7 @@ describe("AgentSession token-budget lifecycle", () => {
       })
     );
     return {
+      stored: () => stored,
       record: (turnUserRowId: string) => {
         stored = { agentId: "exec", toolPolicy: noHistory, turnUserRowId };
       },
@@ -4098,6 +4100,23 @@ describe("AgentSession token-budget lifecycle", () => {
     const { copy, bound } = await recoveryCopyBound(false, noBash);
     expect(copy.metadata?.launchId).toBeUndefined();
     expect(bound).toEqual(noBash);
+  });
+
+  test("a launch recovery that is no longer current records no launch", async () => {
+    const prepare = Reflect.get(TokenBudgetStrategy.prototype, "prepareRecovery");
+    // The recovery goes stale once its history check resolves: a newer send owns the record.
+    spyOn(TokenBudgetStrategy.prototype, "prepareRecovery").mockImplementation(function (
+      this: TokenBudgetStrategy,
+      input
+    ) {
+      return prepare.call(this, { ...input, isCurrent: () => false });
+    });
+    const h = await setup({ failure: (attempt) => (attempt === 1 ? exceeded : undefined) });
+    const launches = boundByNarrowLaunch(h, [{ regex_match: "bash", action: "disable" }]);
+    await seedHistory(h, 20_000);
+    await h.session.sendMessage("Too large after final assembly", options, { launchesTurn: true });
+    expect(h.requests).toHaveLength(1);
+    expect(launches.stored().turnUserRowId).toBe("earlier");
   });
 
   test("a stream-phase recovery of a launch stays within the launch it recorded", async () => {

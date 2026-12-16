@@ -3362,7 +3362,17 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       };
       const resolutionConfig = (row: ReturnType<typeof createMuxMessage> | undefined) =>
         harness.service.sendResolutionConfig(workspaceId, row);
-      return { xumHome, agentFile, stream, recorded, prepareThenStart, resolutionConfig };
+      const recordLaunch = (row: ReturnType<typeof createMuxMessage>, agentId: string) =>
+        harness.service.recordSendLaunch(workspaceId, row, { agentId, toolPolicy: [] });
+      return {
+        xumHome,
+        agentFile,
+        stream,
+        recorded,
+        prepareThenStart,
+        resolutionConfig,
+        recordLaunch,
+      };
     }
 
     it("a goal continuation after an edit that adds bash runs without bash; the user's next send gets it", async () => {
@@ -3400,6 +3410,26 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       const automatic = createMuxMessage("continue", "user", "continue the goal");
       expect(resolutionConfig(automatic).launchBound).toEqual(stored);
       expect(resolutionConfig(undefined).launchBound).toEqual(stored);
+    });
+
+    // The token budget recovery records a launch refused at final assembly (recordSendLaunch).
+    it("a compaction recovery records no launch, so the next send keeps the user's launch", async () => {
+      const { xumHome, stream, recorded, recordLaunch } = await setUp("compaction-record");
+      using _home = xumHome;
+      const first = createMuxMessage("first", "user", "edit the file", { launchId: "first" });
+      expect(await stream([first], false)).toEqual(["file_read"]);
+      const stored = recorded();
+      const compact = createMuxMessage("compact", "user", "/compact", { launchId: "compact" });
+      await recordLaunch(compact, "compact");
+      const summary = createMuxMessage("summary", "user", "Summarize", {
+        launchId: "summary",
+        muxMetadata: { type: "compaction-request", rawCommand: "/compact", parsed: {} },
+      });
+      await recordLaunch(summary, "exec");
+      expect(recorded()).toEqual(stored);
+      const launch = createMuxMessage("launch", "user", "now run it", { launchId: "launch" });
+      await recordLaunch(launch, "exec");
+      expect(recorded()?.turnUserRowId).toBe("launch");
     });
 
     it("a launch prepared ahead of its start records when it starts", async () => {
