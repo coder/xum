@@ -6837,6 +6837,22 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
+   * The workspace turn manager's restart pass over disposable targets, bounded, so a pass that
+   * waits on something startup holds cannot hold startup: until the pass decides a turn, every
+   * reader counts it live, and the pass settles each turn itself, however long it takes.
+   */
+  private async awaitRestartRedrives(signal: AbortSignal | undefined): Promise<void> {
+    const outcome = await raceWithAbortAndTimeout(
+      this.getWorkspaceTurnManager().redriveRestartedDisposableTurns(),
+      { signal, timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS }
+    );
+    if (outcome.kind !== "timeout") return;
+    log.warn("Startup recovery went on before the restart re-drive of disposable targets ended", {
+      timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+    });
+  }
+
+  /**
    * Re-establishes the tasks that were active when the process last exited: execution-handle
    * mirrors, stale `starting` tasks, the queue drain, and the restart prompts for
    * `awaiting_report`/`running` tasks. Bounded by the number of active tasks, not by deployment
@@ -6857,22 +6873,6 @@ export class TaskService implements AgentTaskIntegration {
    * the queue drain is scheduled like any runtime drain instead of awaiting the forks, init hooks
    * and first turns it launches.
    */
-  /**
-   * The workspace turn manager's restart pass over disposable targets, bounded, so a pass that
-   * waits on something startup holds cannot hold startup: until the pass decides a turn, every
-   * reader counts it live, and the pass settles each turn itself, however long it takes.
-   */
-  private async awaitRestartRedrives(signal: AbortSignal | undefined): Promise<void> {
-    const outcome = await raceWithAbortAndTimeout(
-      this.getWorkspaceTurnManager().redriveRestartedDisposableTurns(),
-      { signal, timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS }
-    );
-    if (outcome.kind !== "timeout") return;
-    log.warn("Startup recovery went on before the restart re-drive of disposable targets ended", {
-      timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
-    });
-  }
-
   async recoverInterruptedTasks(options?: { signal?: AbortSignal }): Promise<void> {
     const startupStartedAt = Date.now();
     const startupConfig = this.config.loadConfigOrDefault();
