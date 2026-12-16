@@ -3703,10 +3703,36 @@ function unplacedContext(plan: Plan, seenValues: Seen): Verdict | undefined {
   return undefined;
 }
 
+/** The refusal requireProviderRows gives a build with no row to send (NoProviderRowsError). */
+const NO_PROVIDER_ROWS = "NoProviderRowsError: ";
+
+/**
+ * Over the build no row and no MCP Apps context reaches (L5, Q18): an empty send is refused
+ * before any provider request, by NoProviderRowsError and no other error. A request it returns
+ * would go out with no message.
+ */
+function refusedEmptySend(seenValues: Seen): Verdict | undefined {
+  const law = "no throw";
+  if (seenValues.has("leaving: rebuild"))
+    return violation(
+      "leaving: rebuild",
+      "the build over rows that all leave the request, with no MCP Apps context, built a request with no message",
+      law
+    );
+  const threw = seenValues.get("leaving: build threw");
+  if (typeof threw === "string" && threw.startsWith(NO_PROVIDER_ROWS)) return undefined;
+  return violation(
+    "leaving: build threw",
+    `the build over rows that all leave the request threw another error than the refusal: ${JSON.stringify(threw ?? null)}`,
+    law
+  );
+}
+
 /**
  * L5: building any turn's request does not throw, nor does the direct build over the rows no
  * writer writes, nor the one over rows that all leave the request (with its records written);
- * the direct build answers each call once, and the one no row reaches sends the live context last.
+ * the direct build answers each call once, and the one no row reaches sends the live context last,
+ * or with no context is refused (refusedEmptySend).
  */
 export function checkNoThrow(plan: Plan, observations: readonly Observation[]): Verdict {
   const law = "no throw";
@@ -3725,7 +3751,10 @@ export function checkNoThrow(plan: Plan, observations: readonly Observation[]): 
     if (unanswered != null)
       return violation("direct: tool blocks", unanswered, "one result per call");
   }
-  if (plan.allRowsLeave) {
+  if (plan.allRowsLeave && plan.turns[0].appContext == null) {
+    const refused = refusedEmptySend(seenValues);
+    if (refused != null) return refused;
+  } else if (plan.allRowsLeave) {
     const threw = seenValues.get("leaving: build threw");
     if (threw != null)
       return violation(

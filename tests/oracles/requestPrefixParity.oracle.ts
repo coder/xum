@@ -56,7 +56,9 @@
  * without metadata, a missing or unreadable MCP result, a tool input that is no object), which a
  * direct build reads before turn 0; a request that no history row reaches sends the live MCP
  * Apps context as its last block and records it on no row ("a context no row reaches goes
- * last", decision 10). For every persisted row whose tool payload nests deeper than
+ * last", decision 10). With no context either, the request would send nothing: an empty send is
+ * refused before any provider request, by the NoProviderRowsError requireProviderRows throws
+ * and by no other error (Q18). For every persisted row whose tool payload nests deeper than
  * MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text
  * in place of that payload, and nothing else changes ("an over-deep payload becomes the
  * rejection text", L6); so does every persisted row whose tool input is no object and whose
@@ -333,6 +335,7 @@ import { replayChat, replayFailedWrite } from "./requestPrefixParityDriver";
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
 const DECISION_Q = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
 const DECISION_R7 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10";
+const DECISION_Q18 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-16 (Q18 = A)";
 const DECISION_1512 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15";
 const L7_RULE =
   "For every chat whose native web searches ran on Anthropic Messages, the first request to another client sends each search as the client tool call and result Xum sent before #5887: the call's input, its results without `encrypted_content`, a failed search's error output, and an open one answered as interrupted.";
@@ -1128,6 +1131,9 @@ const STATES = {
   // No history row reaches the request: placeRequestContext sends the live block alone.
   "direct: rows that all leave the request, with a live MCP Apps context": (plan: Plan) =>
     plan.allRowsLeave && plan.turns[0].appContext != null,
+  // No row and no context: the request would send nothing, so the build refuses it (Q18).
+  "direct: rows that all leave the request, with no MCP Apps context": (plan: Plan) =>
+    plan.allRowsLeave && plan.turns[0].appContext == null,
   // placeRequestContext reads the newest block each row recorded: this row's record keeps none.
   "direct: an MCP Apps context record of other shapes, with a live context": (plan: Plan) =>
     plan.corrupt.includes("an MCP Apps context record of other shapes") &&
@@ -2785,6 +2791,11 @@ const CONSTRUCTED: readonly Construction[] = [
       chat(generated, { appContext: true, allRowsLeave: true, turns: [turn({ view: "zoom3" })] }),
   },
   {
+    name: "a resume build over rows that all leave the request, with no MCP Apps context",
+    enters: ["direct: rows that all leave the request, with no MCP Apps context"],
+    build: (generated) => chat(generated, { appContext: false, allRowsLeave: true }),
+  },
+  {
     name: "a direct build over an assistant row with nothing to send before every other row",
     enters: ["direct: an assistant row with nothing to send before every other row"],
     build: (generated) => chat(generated, { corrupt: ["an assistant row with nothing to send"] }),
@@ -4181,8 +4192,8 @@ oracleProperty({
   ],
   law: {
     statement: `For every history StreamManager can write (partial rows from Stop / provider error included), and every history holding rows no current writer writes (corrupt rows, rows without metadata), building the request does not throw; over those rows, each tool call of the request it builds has exactly one result, in the message right after the call's own (modelMessageTransform.oracle.ts's "tool calls answered in place", held over Q2's rows). ${CONTEXT_ALONE_RULE}`,
-    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_Q}: (Q2) L5 covers corrupt rows and rows without metadata that no current writer writes; the oracle feeds such rows directly (Option A). ${DECISION_R7}: (decision 10, a new clause, Option A) "${CONTEXT_ALONE_RULE}" One result per call is modelMessageTransform.oracle.ts's law "tool calls answered in place" (every tool_use is answered in the next message, for every history, well-formed or corrupt), held here over Q2's rows, which that oracle does not generate; L3 says the same of the generated rebuilds (each call has exactly one result right after its message). ${DECISIONS}`,
-    limits: `${SCOPE} No writer can put a row it does not write in chat.jsonl, so the driver feeds those rows, with turn 0's history after them, straight to the request build (a direct call): the history read's own filter is historyLoad.oracle.ts's, and this law judges that the build returns and answers each call it sends once, not what else it sends for them, which no authority fixes. The rows are the ones CORRUPT_ROWS lists, each one isReadableHistoryMessage takes. Rows that all leave the request (LEAVING_ROWS: a /workflow display-only row and a budget-rejected row, which current writers write) are fed the same way, with turn 0's MCP Apps context, and the request's records are written after it as turnRequestBuilder writes them (recordRequestRows): no generated turn builds a request that no history row reaches. Over that build, the context clause reads the request's last block (its last message's last content part, whose text must be the live context's) and each rewrite of chat.jsonl its records make (none); a turn 0 without a live context gives it nothing to judge. ${NOT_GENERATED}`,
+    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_Q}: (Q2) L5 covers corrupt rows and rows without metadata that no current writer writes; the oracle feeds such rows directly (Option A). ${DECISION_R7}: (decision 10, a new clause, Option A) "${CONTEXT_ALONE_RULE}" One result per call is modelMessageTransform.oracle.ts's law "tool calls answered in place" (every tool_use is answered in the next message, for every history, well-formed or corrupt), held here over Q2's rows, which that oracle does not generate; L3 says the same of the generated rebuilds (each call has exactly one result right after its message). ${DECISION_Q18}: the limit sentence "an empty send is refused before any provider request", reached by a resume over a chat whose every row is one the request never sends. ${DECISIONS}`,
+    limits: `${SCOPE} No writer can put a row it does not write in chat.jsonl, so the driver feeds those rows, with turn 0's history after them, straight to the request build (a direct call): the history read's own filter is historyLoad.oracle.ts's, and this law judges that the build returns and answers each call it sends once, not what else it sends for them, which no authority fixes. The rows are the ones CORRUPT_ROWS lists, each one isReadableHistoryMessage takes. Rows that all leave the request (LEAVING_ROWS: a /workflow display-only row and a budget-rejected row, which current writers write) are fed the same way, with turn 0's MCP Apps context, and the request's records are written after it as turnRequestBuilder writes them (recordRequestRows): no generated turn builds a request that no history row reaches. Over that build, the context clause reads the request's last block (its last message's last content part, whose text must be the live context's) and each rewrite of chat.jsonl its records make (none); a turn 0 without a live context gives it nothing to judge. ${NOT_GENERATED} An empty send is refused before any provider request: the build over rows that all leave the request with no MCP Apps context throws NoProviderRowsError (requireProviderRows), which this law accepts there and nowhere else, and any other throw or a returned request fails it (${DECISION_Q18}).`,
   },
   histories,
   resolve: resolveChat,
@@ -4227,6 +4238,41 @@ oracleProperty({
             ? { checkpoint: "leaving: build threw", value: "TypeError: planted" }
             : observation
         ),
+    },
+    {
+      // What the build over no row threw before requireProviderRows (requestAgentTransition's
+      // `rows.at(-1).id` without its `?.`): a refusal by another error is no refusal.
+      name: "the build over no row throws another error",
+      law: "no throw",
+      difference: "threw another error than the refusal",
+      history: {
+        constructed:
+          "a resume build over rows that all leave the request, with no MCP Apps context",
+      },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "leaving: build threw"
+            ? {
+                checkpoint: "leaving: build threw",
+                value: "TypeError: Cannot read properties of undefined (reading 'id')",
+              }
+            : observation
+        ),
+    },
+    {
+      // What main built before requireProviderRows: a request of no message, which goes out.
+      name: "the build over no row returns a request of no message",
+      law: "no throw",
+      difference: "built a request with no message",
+      history: {
+        constructed:
+          "a resume build over rows that all leave the request, with no MCP Apps context",
+      },
+      corrupt: (trace) => [
+        ...trace.filter((observation) => observation.checkpoint !== "leaving: build threw"),
+        { checkpoint: "leaving: rebuild", value: [] },
+        { checkpoint: "leaving: record writes", value: [] },
+      ],
     },
     {
       // What the build sends when placeRequestContext drops the block with no row to ride on.
