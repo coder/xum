@@ -6741,6 +6741,7 @@ export class WorkspaceTurnManager {
     record: WorkspaceTurnTaskHandleRecord,
     options: { historyStalled?: boolean } = {}
   ): Promise<"keep" | undefined> {
+    if (!isActiveWorkspaceTurnTaskStatus(record.status)) return;
     if (this.restartRedrivePending(record)) return "keep";
     // Admission exclusion also covers sends whose user row is not durable yet.
     const admission = this.workspaceService.acquireIdleTurnExclusion(record.workspaceId);
@@ -6942,15 +6943,15 @@ export class WorkspaceTurnManager {
 
   /**
    * One restarted turn. Live work in the target (a watcher's wake turn inherits the open turn's
-   * correlation) already continues it: the handle is registered and nothing is sent. Left to the
-   * stale settlement: a gone or archived target, a gone owner, an owner a hard Stop holds, no
-   * anchor row of the turn, an ending history already holds, another backend's turn, or a send
-   * that fails. A spent recovery budget settles the turn error.
+   * correlation) and a deferred turn already continue it: the handle is registered and nothing
+   * is sent. Left to the stale settlement: a gone or archived target, a gone owner, a target or
+   * owner a hard Stop holds, no anchor row of the turn, an ending history already holds, another
+   * backend's turn, or a send that fails. A spent recovery budget settles the turn error.
    */
   private async redriveRestartedTurn(
     record: WorkspaceTurnTaskHandleRecord
   ): Promise<"decided" | "left"> {
-    if (await this.isLiveWorkspaceTurn(record)) {
+    if (await this.restartedTurnGoesOn(record)) {
       this.registerRestartedTurn(record);
       return "decided";
     }
@@ -6970,6 +6971,17 @@ export class WorkspaceTurnManager {
   }
 
   /**
+   * Whether the turn goes on without a restart prompt: live work in its target continues it, or
+   * it is deferred. A deferred turn's stream has ended and it waits on background work (nested
+   * turns, descendants), with its ending in history: the stale path settles it from that ending
+   * once nothing blocks it (isLiveWorkspaceTurn).
+   */
+  private async restartedTurnGoesOn(record: WorkspaceTurnTaskHandleRecord): Promise<boolean> {
+    if ((record.deferredMessageIds?.length ?? 0) > 0) return true;
+    return await this.isLiveWorkspaceTurn(record);
+  }
+
+  /**
    * The turn's anchor rows, when its target, owner and the owner's stop allow a re-drive, history
    * holds no ending of it yet, and this backend owns it; else null.
    */
@@ -6985,12 +6997,16 @@ export class WorkspaceTurnManager {
     return (await this.acquireTurnOwnerLock(record.handleId)) === "held" ? anchors : null;
   }
 
-  /** The target is there and not archived, the owner is there, and no hard Stop holds it. */
+  /**
+   * The target is there and not archived, the owner is there, and no hard Stop holds either: a
+   * target stopped before a restart stays stopped, as its owner does.
+   */
   private async restartRedriveAllowed(record: WorkspaceTurnTaskHandleRecord): Promise<boolean> {
     const cfg = this.config.loadConfigOrDefault();
     const target = findWorkspaceEntry(cfg, record.workspaceId)?.workspace;
     if (target == null || isWorkspaceArchived(target.archivedAt, target.unarchivedAt)) return false;
     if (findWorkspaceEntry(cfg, record.ownerWorkspaceId) == null) return false;
+    if (await this.taskHost.isWorkspaceHardStopped(record.workspaceId)) return false;
     return !(await this.taskHost.isWorkspaceHardStopped(record.ownerWorkspaceId));
   }
 
@@ -7094,6 +7110,10 @@ export class WorkspaceTurnManager {
         workspaceTurnContinuation: true,
         startStreamInBackground: true,
         admissionStale: this.recoveryPromptAdmissionStale(record, charge.stopEpoch),
+        // An automatic send is not the user's attention: resetAutoResumeCount would clear the
+        // target's auto-resume budget and its Stop latch, which a hard Stop restored at startup
+        // refills. Only the user or the owner may lift a Stop.
+        skipAutoResumeReset: true,
       }
     );
     if (!result.success) {
