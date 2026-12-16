@@ -1855,13 +1855,17 @@ export class HistoryService {
     }
 
     try {
+      // 0o600, as the publication branch stages them: the archive is a new file (the old one is
+      // the tombstone), and so is chat.jsonl in an archive-only session (Q2).
       if (finalArchiveContents !== null) {
-        await files.writeFileAtomic(archivePath, finalArchiveContents);
+        await files.writeFileAtomic(archivePath, finalArchiveContents, { mode: 0o600 });
       }
       if (finalChatContents === null) {
         await files.promises.rm(this.getChatHistoryPath(workspaceId), { force: true });
       } else {
-        await files.writeFileAtomic(this.getChatHistoryPath(workspaceId), finalChatContents);
+        await files.writeFileAtomic(this.getChatHistoryPath(workspaceId), finalChatContents, {
+          mode: 0o600,
+        });
       }
     } catch (error) {
       let committed = false;
@@ -2342,7 +2346,8 @@ export class HistoryService {
           if (contents === null) {
             await this.files.promises.rm(targetPath, { force: true });
           } else {
-            await this.files.writeFileAtomic(targetPath, contents);
+            // The new workspace's history files: history files stay private (Q2).
+            await this.files.writeFileAtomic(targetPath, contents, { mode: 0o600 });
           }
         }
         return Ok(undefined);

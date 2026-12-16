@@ -409,10 +409,11 @@ export class HistoryAppendProvenance implements HistoryAppendReceipts {
         replacement = whole;
         // HistoryService supplies its commit-point observer without duplicating
         // raw-byte preservation, torn-tail repair, or append certification here.
+        // 0o600: this write creates chat.jsonl when it is missing; history files stay private (Q2).
         await replaceChatIfOwned(transaction, () =>
           publishAtomic
             ? publishAtomic(this.chatPath, whole)
-            : this.files.writeFileAtomic(this.chatPath, whole)
+            : this.files.writeFileAtomic(this.chatPath, whole, { mode: 0o600 })
         );
         published = true;
       } else {
