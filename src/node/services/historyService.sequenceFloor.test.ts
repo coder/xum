@@ -279,8 +279,8 @@ describe("historySequence floor", () => {
   });
 
   // Only a missing floor path is no floor. A link whose lstat fails must not look absent: the
-  // removal would write through it and the floor would read as none.
-  test("a removal whose lstat of a link at the floor path fails never writes through it", async () => {
+  // removal would write through it, the floor would read as none, and it would return Ok.
+  test("a removal whose lstat of a link at the floor path fails returns Err and never writes through it", async () => {
     await seed();
     const target = path.join(store.config.sessionsDir, "elsewhere.json");
     await fs.writeFile(target, "keep");
@@ -298,8 +298,8 @@ describe("historySequence floor", () => {
       },
     };
     const removed = await new HistoryService(store.config, files).truncateHistory(ws, 1.0);
+    expect(removed.success).toBe(false);
     expect(await fs.readFile(target, "utf8")).toBe("keep");
-    if (removed.success) expect(await nextSequence(restart())).toBe(3);
   });
 
   test("a removal replaces an empty directory at the floor path", async () => {
