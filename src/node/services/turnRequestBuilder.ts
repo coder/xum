@@ -2719,6 +2719,7 @@ export class TurnRequestBuilder {
       effectiveAgentId === "compact" ||
       muxMetadata?.type === "compaction-request" ||
       latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request";
+    const delegatedWork = runsDelegatedWork(metadata, muxMetadata, cfg);
     const turnToolMode = resolveTurnToolMode({
       workspace: bashOnlyWorkspaceInputOf({
         experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
@@ -2730,7 +2731,7 @@ export class TurnRequestBuilder {
       agentId: effectiveAgentId,
       planLike: agentIsPlanLike,
       desktop: isDesktopAgentChain(agentInheritanceChain),
-      isSubagentWorkspace,
+      delegatedWork,
       effectiveToolPolicy,
       callerToolPolicy: toolPolicy,
     });
@@ -3586,7 +3587,7 @@ export class TurnRequestBuilder {
       statusUpdateFallbackModel: modelString,
       goalToolContext,
       isSubagent: Boolean(metadata.parentWorkspaceId),
-      delegatedWork: runsDelegatedWork(metadata, muxMetadata, cfg),
+      delegatedWork,
       scratchWorkspace: metadata.kind === "scratch",
       workflowAgentOutputSchema: agentReportOutputSchema(
         metadata,

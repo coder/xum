@@ -311,6 +311,21 @@ describe("agentDefinitionsService", () => {
       meta: { sideChatParentWorkspaceId: "main" },
       marked: false,
     },
+    // The user's turns where a sub-agent's work runs are delegated work, and run flat.
+    {
+      chat: "a workspace a sub-agent's work created",
+      experiment: true,
+      meta: { creatorWorkspaceId: "sub" },
+      creator: "sub-agent" as const,
+      marked: false,
+    },
+    {
+      chat: "a workspace a root chat created",
+      experiment: true,
+      meta: { creatorWorkspaceId: "owner" },
+      creator: "root" as const,
+      marked: true,
+    },
   ])("the agent list of $chat marks bash-only refusals: $marked", async (scenario) => {
     using project = new DisposableTempDir("agent-list-bash-only");
     using home = new DisposableTempDir("agent-list-bash-only-home");
@@ -328,6 +343,23 @@ describe("agentDefinitionsService", () => {
       runtimeConfig: { type: "local" as const },
       ...scenario.meta,
     };
+    if (scenario.creator != null) {
+      const row = (id: string, fields: object = {}) => ({
+        id,
+        name: id,
+        path: project.path,
+        ...fields,
+      });
+      const workspaces = [
+        row("owner"),
+        row("sub", { parentWorkspaceId: "owner", creatorWorkspaceId: "owner" }),
+        row(metadata.id, scenario.meta),
+      ];
+      await fs.writeFile(
+        path.join(home.path, "config.json"),
+        JSON.stringify({ projects: [[project.path, { workspaces }]] })
+      );
+    }
     const context: AgentDefinitionsContext = {
       config: new Config(home.path),
       aiService: {
