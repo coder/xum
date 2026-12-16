@@ -218,6 +218,7 @@ import {
   isFullCommitSha,
   parseAgentPluginSourceInput,
 } from "./sourceInput";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /**
  * Managed Agent Plugin installer (global scope only).
@@ -1529,7 +1530,7 @@ async function stagedLinkProblem(
   rootReal: string,
   withinContainer: (candidate: string) => boolean
 ): Promise<string | undefined> {
-  const resolvedTarget = await fsPromises.realpath(entryPath).catch(() => undefined);
+  const resolvedTarget = await realpathKeepingBackslash(entryPath).catch(() => undefined);
   if (resolvedTarget === undefined) {
     return `The repository ships a symbolic link that does not resolve (${relative}). Its target could appear at the install location AFTER the consent preview validated the tree, so unresolvable links are rejected.`;
   }
@@ -2804,13 +2805,13 @@ export class AgentPluginInstallService {
 
   /** The symbolic-link half of assertStagedTreeWithinQuota (see its comment). */
   private async assertStagedLinksStay(dir: string, links: string[]): Promise<void> {
-    const rootReal = await fsPromises.realpath(dir);
+    const rootReal = await realpathKeepingBackslash(dir);
     // Both forms of the container path: the raw-target check must catch the
     // guessable lexical path even when nothing exists there yet, and the
     // resolved check must catch realpath-equivalent routes to it.
-    const containerReal = await fsPromises
-      .realpath(this.containerDir)
-      .catch(() => this.containerDir);
+    const containerReal = await realpathKeepingBackslash(this.containerDir).catch(
+      () => this.containerDir
+    );
     const withinContainer = (candidate: string): boolean =>
       [this.containerDir, containerReal].some(
         (container) => candidate === container || candidate.startsWith(container + path.sep)
@@ -3293,7 +3294,7 @@ export class AgentPluginInstallService {
     pluginDir: string,
     skills: { declared: string | string[] | undefined; pluginName: string }
   ): Promise<Set<string>> {
-    const rootPath = await fsPromises.realpath(pluginDir);
+    const rootPath = await realpathKeepingBackslash(pluginDir);
     const skillsDirs = await resolveDeclaredSkillsRoots({ pluginDir: rootPath, ...skills });
     // Warnings belong to a preview of these skills, not to this count.
     const collected = await this.collectSkillsFromRoots({ rootPath, skillsDirs }, []);
@@ -5135,7 +5136,7 @@ export class AgentPluginInstallService {
     const pluginDir = this.targetPathFor(entry.name);
     // Pin reads to one tree even if the installed symlink changes A → B → A
     // between the receipt hashes. Only keys/data paths retain the logical identity.
-    const canonicalPluginDir = await fsPromises.realpath(pluginDir);
+    const canonicalPluginDir = await realpathKeepingBackslash(pluginDir);
     const contentHash = await hashPluginTree(canonicalPluginDir, this.stagingQuota());
     const { plugin } = await discoverAgentPluginAt({
       pluginDir: canonicalPluginDir,

@@ -78,7 +78,12 @@ const normal = (n: number, extra: Record<string, Json> = {}) => ({
   requestedModel: `model-${n}`,
   ...extra,
 });
-const MANUAL = (n: number) => ({ acceptanceOrigin: "manual", authoredAtMs: authoredAt(n) });
+// A composer send launches its turn: the user's route marks it (launchToolPolicy.ts).
+const MANUAL = (n: number) => ({
+  acceptanceOrigin: "manual",
+  launchesTurn: true,
+  authoredAtMs: authoredAt(n),
+});
 const HIDDEN = (n: number) => ({
   acceptanceOrigin: "automatic",
   synthetic: true,
@@ -531,6 +536,8 @@ export interface Shape {
  * Law turn-bound-sends-own-their-turn: a turn-bound send's callbacks, provenance and correlation reach its
  * dispatch; a dispatch carries a flag (synthetic, agent-initiated, automatic acceptance) only when every
  * send in it has it (oracle header: the driver "passes no internal options for a send that has none").
+ * Law a-batch-carries-every-send: "The dispatch launches its turn exactly when every send in it
+ * launches" (maintainer decision 2026-12-16, PR #8763).
  */
 export function expectedInternal(
   members: Send[],
@@ -544,6 +551,7 @@ export function expectedInternal(
     out.acceptanceOrigin = "automatic";
   if (members.every((s) => s.internal?.synthetic === true)) out.synthetic = true;
   if (members.every((s) => s.internal?.agentInitiated === true)) out.agentInitiated = true;
+  if (members.every((s) => s.internal?.launchesTurn === true)) out.launchesTurn = true;
   for (const s of members) {
     const tok = tokenOf(s.n);
     const i = s.internal ?? {};

@@ -14,7 +14,7 @@ import { validateAnthropicCompliance } from "@/browser/utils/messages/modelMessa
 import { createMuxMessage, type MuxMessage, type MuxMessageMetadata } from "@/common/types/message";
 import { AGENT_MESSAGE_DELIVERY_TOOL_NAME } from "@/common/utils/agentMessageEnvelope";
 
-import { prepareMessagesForProvider } from "./messagePipeline";
+import { prepareMessagesForProvider, requireProviderRows } from "./messagePipeline";
 import { createTestHistoryService } from "./testHistoryService";
 import { prepareProviderRequestMessages } from "./turnContextAssembler";
 
@@ -171,7 +171,7 @@ async function build(provider: "anthropic" | "openai"): Promise<ModelMessage[]> 
   expect(history.map((row) => row.id)).toEqual(legacyHistory().map((row) => row.id));
   const prepared = prepareProviderRequestMessages(history, provider, "off");
   return prepareMessagesForProvider({
-    messagesWithSentinel: prepared.providerRequestMessages,
+    messagesWithSentinel: requireProviderRows(prepared.providerRequestMessages, "test"),
     effectiveAgentId: "exec",
     toolNamesForSentinel: ["bash", "file_read"],
     providerForMessages: provider,

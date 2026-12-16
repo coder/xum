@@ -262,17 +262,17 @@ function mcpPolicySnapshot(
 export async function readPluginMcpPolicy(registryFile: string): Promise<PluginMcpPolicy> {
   try {
     const home = path.dirname(registryFile);
-    const owner = await nodeHostFiles.promises.realpath(home);
-    const container = await nodeHostFiles.promises.realpath(path.join(owner, "plugins"));
+    const owner = await nodeHostFiles.realpathKeepingBackslash(home);
+    const container = await nodeHostFiles.realpathKeepingBackslash(path.join(owner, "plugins"));
     const registryPath = path.join(owner, path.basename(registryFile));
     const selection = await readPluginComponentImports(registryPath);
     // The registry belongs to the pinned owner, not to an alias that can move
     // during the read. Recheck both logical and canonical bindings.
     if (
-      (await nodeHostFiles.promises.realpath(home)) !== owner ||
-      (await nodeHostFiles.promises.realpath(owner)) !== owner ||
-      (await nodeHostFiles.promises.realpath(path.join(home, "plugins"))) !== container ||
-      (await nodeHostFiles.promises.realpath(path.join(owner, "plugins"))) !== container
+      (await nodeHostFiles.realpathKeepingBackslash(home)) !== owner ||
+      (await nodeHostFiles.realpathKeepingBackslash(owner)) !== owner ||
+      (await nodeHostFiles.realpathKeepingBackslash(path.join(home, "plugins"))) !== container ||
+      (await nodeHostFiles.realpathKeepingBackslash(path.join(owner, "plugins"))) !== container
     )
       throw new Error("Managed plugin owner changed during policy read");
     return {

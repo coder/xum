@@ -3572,6 +3572,9 @@ export class WorkspaceTurnManager {
       },
       {
         acceptanceOrigin: "automatic",
+        // The delegated turn runs with the agent its creator chose; the target's own automatic
+        // sends that follow it run within that agent's tools (launchToolPolicy.ts).
+        launchesTurn: true,
         startStreamInBackground: true,
         requireIdle: !queuedForExistingWorkspace,
         ...workspaceTurnSendFields(args),

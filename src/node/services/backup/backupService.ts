@@ -42,6 +42,7 @@ import {
   ProjectMemoryRestoreError,
   ProjectMemoryWriteError,
 } from "./payload";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 export interface PreparedBackupRepository {
   rootDir: string;
@@ -396,7 +397,7 @@ function isNetworkOrDevicePath(targetPath: string): boolean {
 }
 
 async function realpathOrNull(target: string): Promise<string | null> {
-  return fs.realpath(target).catch(() => null);
+  return realpathKeepingBackslash(target).catch(() => null);
 }
 
 /** Releases the directory handles a plan holds (see PlannedProjectImport.target). */
@@ -421,7 +422,7 @@ async function registeredRealpathWithin(
   const expired = new Promise<{ canonical: null; unknown: true; stalled: true }>((resolve) => {
     timer = setTimeout(() => resolve({ canonical: null, unknown: true, stalled: true }), timeoutMs);
   });
-  const probe = fs.realpath(target).then(
+  const probe = realpathKeepingBackslash(target).then(
     (canonical) => ({ canonical, unknown: false, stalled: false }),
     (error: NodeJS.ErrnoException) => ({
       canonical: null,

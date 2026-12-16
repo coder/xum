@@ -19,6 +19,7 @@ import { createTestHistoryService } from "./testHistoryService";
 import { createMemoryHost } from "@/node/services/hostFiles/memoryHostFiles.testHarness";
 import { fakeRuntimeFactory } from "@/node/services/runtimeFactory/fakeRuntimeFactory.testHarness";
 import {
+  applyBoundedToolPolicyToNames,
   applyToolPolicyToNames,
   buildRequiredToolPatterns,
   type ToolPolicy,
@@ -419,6 +420,8 @@ function resolvedAgentResultFor(
     success: true,
     data: {
       effectiveAgentId: "exec",
+      agentToolPolicy: [],
+      launchBound: null,
       agentDefinition: {
         id: "exec",
         scope: "built-in",
@@ -3257,6 +3260,230 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
 
   // #5402: an automatic goal turn whose agent no longer resolves never falls back to exec.
   // Ordinary sends keep the exec fallback (the test above).
+  // The launch record is the fix's wiring: a launch's user row records its agent's tool policy on
+  // the workspace entry, and the next automatic send of the workspace runs within it even after
+  // an edit to the agent definition (launchToolPolicy.ts).
+  describe("an automatic send keeps the tool policy its turn launched with", () => {
+    const NO_BASH = [
+      "---",
+      "name: Editor",
+      "base: exec",
+      "tools:",
+      "  remove:",
+      "    - bash",
+      "---",
+      "Edits.",
+      "",
+    ];
+    const WITH_BASH = [
+      "---",
+      "name: Editor",
+      "base: exec",
+      "tools:",
+      "  add:",
+      "    - bash",
+      "---",
+      "Edits.",
+      "",
+    ];
+
+    async function setUp(name: string) {
+      const xumHome = new DisposableTempDir(`ai-service-launch-policy-${name}`);
+      const projectPath = path.join(xumHome.path, "project");
+      const agentFile = path.join(projectPath, ".xum", "agents", "editor.md");
+      await fs.mkdir(path.dirname(agentFile), { recursive: true });
+      await fs.writeFile(agentFile, NO_BASH.join("\n"));
+      const workspaceId = `workspace-launch-policy-${name}`;
+      const metadata = createLocalWorkspaceMetadata(workspaceId, projectPath);
+      const localTool = (description: string) =>
+        tool({
+          description,
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: () => Promise.resolve(""),
+        });
+      const harness = createHarness(xumHome.path, metadata, {
+        allTools: { bash: localTool("bash"), file_read: localTool("read") },
+      });
+      spyOn(agentResolution, "resolveAgentForStream").mockRestore();
+      await harness.config.editConfig((current) => {
+        current.projects.set(projectPath, {
+          workspaces: [{ id: workspaceId, name: metadata.name, path: projectPath }],
+        });
+        return current;
+      });
+      const stream = async (
+        messages: Array<ReturnType<typeof createMuxMessage>>,
+        goalTurn: boolean
+      ) => {
+        const before = harness.startStreamCalls.length;
+        const result = await harness.service.streamMessage({
+          messages,
+          workspaceId,
+          modelString: "openai:gpt-5.2",
+          thinkingLevel: "off",
+          agentId: "editor",
+          ...(goalTurn
+            ? {
+                workspaceGoalService: {
+                  getGoal: mock(() => Promise.resolve(null)),
+                } as unknown as WorkspaceGoalService,
+                goalTurnKind: GOAL_CONTINUATION_KIND,
+              }
+            : {}),
+        });
+        expect(result.success).toBe(true);
+        expect(harness.startStreamCalls).toHaveLength(before + 1);
+        // Tools outside the active policy stay advertised but refuse at execution (#5253).
+        const started = harness.startStreamCalls[before];
+        return applyBoundedToolPolicyToNames(
+          Object.keys(started?.tools ?? {}),
+          started?.toolPolicy,
+          started?.toolPolicyBound
+        ).sort();
+      };
+      const recorded = () =>
+        harness.config
+          .loadConfigOrDefault()
+          .projects.get(projectPath)
+          ?.workspaces.find((entry) => entry.id === workspaceId)?.launchToolPolicy;
+      // The on-send rollover path: the request is prepared first, then started (C1).
+      const prepareThenStart = async (messages: Array<ReturnType<typeof createMuxMessage>>) => {
+        const opts = {
+          messages,
+          workspaceId,
+          modelString: "openai:gpt-5.2",
+          thinkingLevel: "off" as const,
+          agentId: "editor",
+        };
+        const prepared = await harness.service.prepareStreamMessage(opts);
+        if (!prepared.success) throw new Error("prepare failed");
+        await using request = prepared.data;
+        expect((await request.start(opts)).success).toBe(true);
+      };
+      const resolutionConfig = (row: ReturnType<typeof createMuxMessage> | undefined) =>
+        harness.service.sendResolutionConfig(workspaceId, row);
+      const recordLaunch = (row: ReturnType<typeof createMuxMessage>, agentId: string) =>
+        harness.service.recordSendLaunch(workspaceId, row, { agentId, toolPolicy: [] });
+      return {
+        xumHome,
+        agentFile,
+        stream,
+        recorded,
+        prepareThenStart,
+        resolutionConfig,
+        recordLaunch,
+      };
+    }
+
+    it("a goal continuation after an edit that adds bash runs without bash; the user's next send gets it", async () => {
+      const { xumHome, agentFile, stream, recorded } = await setUp("goal");
+      using _home = xumHome;
+      const launch = createMuxMessage("launch", "user", "edit the file", { launchId: "launch" });
+      expect(await stream([launch], false)).toEqual(["file_read"]);
+      expect(recorded()).toMatchObject({ agentId: "editor", turnUserRowId: "launch" });
+
+      await fs.writeFile(agentFile, WITH_BASH.join("\n"));
+      const continuation = createMuxMessage("continuation", "user", "continue the goal");
+      const reply = createMuxMessage("reply", "assistant", "done");
+      expect(await stream([launch, reply, continuation], true)).toEqual(["file_read"]);
+      expect(recorded()?.turnUserRowId).toBe("launch");
+
+      const next = createMuxMessage("next", "user", "now run it", { launchId: "next" });
+      expect(await stream([launch, reply, continuation, next], false)).toEqual([
+        "bash",
+        "file_read",
+      ]);
+      expect(recorded()).toMatchObject({ agentId: "editor", turnUserRowId: "next" });
+    });
+
+    // The token budget checks a send before its turn (tokenBudget.ts): a launch must be checked
+    // with its own agent's tools, an automatic send within the stored launch, as the builder does.
+    it("a check before the turn bounds a launch's row as the builder does", async () => {
+      const { xumHome, stream, recorded, resolutionConfig } = await setUp("budget-check");
+      using _home = xumHome;
+      const first = createMuxMessage("first", "user", "edit the file", { launchId: "first" });
+      expect(await stream([first], false)).toEqual(["file_read"]);
+      const stored = recorded()?.toolPolicy;
+      if (stored == null) throw new Error("the first send recorded no launch");
+      const launch = createMuxMessage("second", "user", "now run it", { launchId: "second" });
+      expect(resolutionConfig(launch).launchBound).toBeNull();
+      const automatic = createMuxMessage("continue", "user", "continue the goal");
+      expect(resolutionConfig(automatic).launchBound).toEqual(stored);
+      expect(resolutionConfig(undefined).launchBound).toEqual(stored);
+    });
+
+    // The token budget recovery records a launch refused at final assembly (recordSendLaunch).
+    it("a compaction recovery records no launch, so the next send keeps the user's launch", async () => {
+      const { xumHome, stream, recorded, recordLaunch } = await setUp("compaction-record");
+      using _home = xumHome;
+      const first = createMuxMessage("first", "user", "edit the file", { launchId: "first" });
+      expect(await stream([first], false)).toEqual(["file_read"]);
+      const stored = recorded();
+      const compact = createMuxMessage("compact", "user", "/compact", { launchId: "compact" });
+      await recordLaunch(compact, "compact");
+      const summary = createMuxMessage("summary", "user", "Summarize", {
+        launchId: "summary",
+        muxMetadata: { type: "compaction-request", rawCommand: "/compact", parsed: {} },
+      });
+      await recordLaunch(summary, "exec");
+      expect(recorded()).toEqual(stored);
+      const launch = createMuxMessage("launch", "user", "now run it", { launchId: "launch" });
+      await recordLaunch(launch, "exec");
+      expect(recorded()?.turnUserRowId).toBe("launch");
+    });
+
+    it("a launch prepared ahead of its start records when it starts", async () => {
+      const { xumHome, stream, recorded, prepareThenStart } = await setUp("prepared");
+      using _home = xumHome;
+      const first = createMuxMessage("first", "user", "edit the file", { launchId: "first" });
+      expect(await stream([first], false)).toEqual(["file_read"]);
+      const second = createMuxMessage("second", "user", "and this one", { launchId: "second" });
+      await prepareThenStart([first, second]);
+      expect(recorded()?.turnUserRowId).toBe("second");
+    });
+
+    it("a retry of the launch row after the edit runs without bash", async () => {
+      const { xumHome, agentFile, stream, recorded } = await setUp("retry");
+      using _home = xumHome;
+      const launch = createMuxMessage("launch", "user", "edit the file", { launchId: "launch" });
+      expect(await stream([launch], false)).toEqual(["file_read"]);
+      const launchPolicy = recorded()?.toolPolicy;
+      await fs.writeFile(agentFile, WITH_BASH.join("\n"));
+      expect(await stream([launch], false)).toEqual(["file_read"]);
+      // The user's retry of their own launch row is bounded and records nothing new.
+      expect(recorded()).toMatchObject({ toolPolicy: launchPolicy, turnUserRowId: "launch" });
+    });
+
+    // Token budget recovery and rollover resend the launch row as a copy under a new id
+    // (tokenBudget.ts prepareRecovery): the copy is the same launch, never a new one.
+    it("a recovery copy of the launch row after the edit runs without bash", async () => {
+      const { xumHome, agentFile, stream, recorded } = await setUp("recovery");
+      using _home = xumHome;
+      const launch = createMuxMessage("launch", "user", "edit the file", { launchId: "launch" });
+      expect(await stream([launch], false)).toEqual(["file_read"]);
+      await fs.writeFile(agentFile, WITH_BASH.join("\n"));
+      const copy = { ...launch, id: "recovery", metadata: { ...launch.metadata } };
+      expect(await stream([copy], false)).toEqual(["file_read"]);
+      expect(recorded()?.turnUserRowId).toBe("launch");
+    });
+
+    it("a rollover's continuation copy behind its lead-in after the edit runs without bash", async () => {
+      const { xumHome, agentFile, stream, recorded } = await setUp("rollover");
+      using _home = xumHome;
+      const launch = createMuxMessage("launch", "user", "edit the file", { launchId: "launch" });
+      expect(await stream([launch], false)).toEqual(["file_read"]);
+      await fs.writeFile(agentFile, WITH_BASH.join("\n"));
+      const leadIn = createMuxMessage("lead-in", "user", "new window", {
+        synthetic: true,
+        uiVisible: false,
+      });
+      const copy = { ...launch, id: "continuation", metadata: { ...launch.metadata } };
+      expect(await stream([leadIn, copy], false)).toEqual(["file_read"]);
+      expect(await stream([launch, leadIn], false)).toEqual(["file_read"]);
+      expect(recorded()?.turnUserRowId).toBe("launch");
+    });
+  });
+
   describe("automatic goal turns whose agent is unavailable (#5402)", () => {
     async function streamGoalTurn(
       name: string,
@@ -10184,6 +10411,23 @@ describe("per-agent prompt cache TTL", () => {
     if (envelope?.kind !== "turn-envelope") throw new Error("expected a turn envelope");
     return { wireTtls: markerTtls(bodies[0]), envelopeTtl: envelope.data.anthropicCacheTtl };
   }
+
+  it("an empty send fails as nothing_to_send, with what to do, before any provider request", async () => {
+    using xumHome = new DisposableTempDir("ai-service-nothing-to-send");
+    const { service, workspaceId, modelString, bodies } = await createWireHarness(xumHome.path, {});
+    const result = await service.streamMessage({
+      messages: [],
+      workspaceId,
+      modelString,
+      thinkingLevel: "off",
+      agentId: "exec",
+    });
+    expect(result).toEqual({
+      success: false,
+      error: { type: "nothing_to_send", message: messagePipeline.NOTHING_TO_SEND_MESSAGE },
+    });
+    expect(bodies).toHaveLength(0);
+  });
 
   /** Sends one headless continuous-compaction summary, a Compact run, and returns its markers' ttls. */
   async function summarizeHead(input: WireInput): Promise<Array<string | undefined>> {

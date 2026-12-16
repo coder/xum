@@ -48,6 +48,8 @@ export function createMemoryHost(options: { commands?: ScriptTable } = {}): Memo
       writeFileAtomic(target, data, { ...options, fs: atomicFs }),
     writeFileAtomicSync: (target, data, options) =>
       writeFileAtomicSync(target, data, { ...options, fs: atomicFs }),
+    // memfs keeps a backslash in a name, so its own realpath is the one to stand in.
+    realpathKeepingBackslash: (target) => fs.promises.realpath(target) as Promise<string>,
   };
   const paths: HostPaths = {
     xumHome: () => MEMORY_XUM_HOME,

@@ -225,6 +225,11 @@ export interface CompactionFollowUpRequest extends CompactionFollowUpInput, Pres
    * the re-dispatched follow-up is still classified (and set_goal-gated) as that task turn.
    */
   taskTurnKind?: TaskTurnKind;
+  /**
+   * The send this follow-up came from launched its turn (MuxMessageMetadata.launchesTurn), so the
+   * redispatched follow-up does too. Written only by the backend from that send's own flag.
+   */
+  launchesTurn?: boolean;
   /** Internal dispatch guardrails for crash-safe follow-up recovery. */
   dispatchOptions?: CompactionFollowUpDispatchOptions;
   /**
@@ -1316,6 +1321,14 @@ export interface MuxMetadata {
    * reconciliation.
    */
   taskTurnKind?: TaskTurnKind;
+  /**
+   * Set when the send that wrote this row launched its turn (a user's send, a task's start or a
+   * delegated turn's start): the row's own id. Its agent's tools are recorded as the workspace's
+   * launch tool policy, which every other send runs within (launchToolPolicy.ts). A copy of the
+   * row under a new id (a token budget recovery or rollover) keeps this id, so it is the same
+   * launch, never a new one.
+   */
+  launchId?: string;
   /**
    * Context that message.send prompt hooks (Codex UserPromptSubmit `additionalContext`) added
    * for this user row. Request building renders it into this message's content

@@ -109,6 +109,20 @@ describe("MessageQueue", () => {
       expect(queue.isEmpty()).toBe(true);
     });
 
+    // A queued user send still launches its turn; a batch that also holds input that launches
+    // nothing runs within the last launch's tools.
+    it("launches a turn only when every batched add launches", () => {
+      queue.add("first", undefined, { launchesTurn: true });
+      queue.add("second", undefined, { launchesTurn: true });
+      expect(queue.dequeueNext().internal?.launchesTurn).toBe(true);
+
+      queue.add("launch", undefined, { launchesTurn: true });
+      queue.add("plain", undefined);
+      const mixed = queue.dequeueNext();
+      expect(mixed.message).toBe("launch\nplain");
+      expect(mixed.internal?.launchesTurn).toBeUndefined();
+    });
+
     it("a keyed manual add never lends its manual origin to automatic work", () => {
       const automatic = { acceptanceOrigin: "automatic" as const };
       queue.addOnce("automatic", undefined, "auto:1", automatic);

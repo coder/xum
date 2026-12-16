@@ -38,7 +38,7 @@ import {
   type DurableWatcherSpec,
 } from "./bashMonitorRegistryStore";
 import type { BashMonitorExitWake, BashMonitorProcessSnapshot } from "./bashMonitorWakeReconciler";
-import { isErrnoWithCode } from "@/node/utils/fs";
+import { isErrnoWithCode, realpathKeepingBackslash } from "@/node/utils/fs";
 import { processGroupGone } from "@/node/utils/processGroup";
 import { acquireProcessFileLock } from "@/node/utils/concurrency/fileLock";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
@@ -3638,7 +3638,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const seen = new Set<string>();
     const blockers: WorkspaceBackgroundProcessBlocker[] = [];
     for (const root of candidates) {
-      const identity = await fsPromises.realpath(root.dir).catch(() => nodePath.resolve(root.dir));
+      const identity = await realpathKeepingBackslash(root.dir).catch(() =>
+        nodePath.resolve(root.dir)
+      );
       if (seen.has(identity)) continue;
       seen.add(identity);
       blockers.push(

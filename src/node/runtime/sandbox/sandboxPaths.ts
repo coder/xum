@@ -1,8 +1,8 @@
-import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { listProjectMetadataRelativePaths } from "@/common/compat/legacyMux";
 import { getXumHome } from "@/common/constants/paths";
+import { realpathKeepingBackslashSync } from "@/node/utils/fs";
 
 /**
  * The folders and files that the macOS agent sandbox opens or closes. Entries start with `~/`
@@ -475,8 +475,8 @@ export function realpathOfNearest(target: string): string {
   let current = absolute;
   for (;;) {
     try {
-      // eslint-disable-next-line local/no-sync-fs-methods -- the policy is built synchronously (agentSandboxPolicy).
-      return path.join(fs.realpathSync(current), ...missing.reverse());
+      // Sync on purpose: the policy is built synchronously (agentSandboxPolicy).
+      return path.join(realpathKeepingBackslashSync(current), ...missing.reverse());
     } catch {
       const parent = path.dirname(current);
       if (parent === current) return absolute;
