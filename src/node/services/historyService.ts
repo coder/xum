@@ -2545,7 +2545,12 @@ export class HistoryService {
       // readHistorySequenceFloor reads only a regular file at the floor path, so a link or an
       // empty directory there holds no floor: remove it, and nothing is lost even if a crash
       // follows. writeFileAtomic would write a link's target and cannot rename onto a directory.
-      const existing = await this.files.promises.lstat(floorPath).catch(() => undefined);
+      // Only a missing path holds nothing to remove. Any other lstat failure leaves a link there
+      // unknown, and writing past it would write the reservation through the link.
+      const existing = await this.files.promises.lstat(floorPath).catch((error: unknown) => {
+        if (isErrnoWithCode(error, "ENOENT")) return undefined;
+        throw error;
+      });
       if (existing?.isSymbolicLink()) await files.promises.unlink(floorPath);
       else if (existing?.isDirectory()) await files.promises.rmdir(floorPath);
       await files.writeFileAtomic(floorPath, JSON.stringify({ next }), { mode: 0o600 });
