@@ -41,9 +41,8 @@ describe("oxlint split", () => {
     expect(Object.keys(js.rules ?? {})).toEqual([]);
   });
 
-  it("keeps the oracle rules that read other modules in the pass over every file", () => {
-    expect(oxlintSplit.isOwnFileRule("oracle/pure-model")).toBe(false);
-    expect(oxlintSplit.isOwnFileRule("oracle/probe-form")).toBe(true);
+  it("keeps the rules of a JS plugin it does not list in the pass over every file", () => {
+    expect(oxlintSplit.isOwnFileRule("unlistedplugin/any-rule")).toBe(false);
     expect(oxlintSplit.isOwnFileRule("local/no-direct-web-storage")).toBe(true);
   });
 

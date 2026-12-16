@@ -4,27 +4,33 @@
 // (each file's AST is handed to JS), so the native rules check every file and the JS-plugin rules
 // whose findings depend only on the linted file check only the files this branch changed.
 //
-// Why a JS rule in OWN_FILE_RULES can skip an unchanged file: its finding is a function of that
-// file's text, its path, the config, and the inputs listed in JS_PASS_FULL_TRIGGERS, all of which
-// are unchanged since the merge base, which CI lints in full (make lint-full). Checked from source:
+// Why a rule of OWN_FILE_PLUGINS or OWN_FILE_RULES can skip an unchanged file: its finding is a
+// function of that file's text, its path, the config, and the inputs listed in
+// JS_PASS_FULL_TRIGGERS, all of which are unchanged since the merge base, which CI lints in full
+// (make lint-full). Checked from source:
 // - local/* (eslint-local-rules.mjs): imports only node:path and typescript; reads no other file
 //   (no fs, no ts.sys); path rules work on the file's own path and import strings.
 // - tailwindcss/* (eslint-plugin-tailwindcss): reads the CSS files of settings.tailwindcss.cssFiles
 //   (lib/util/cssFiles.js), so any .css change runs the JS pass on every file.
 // - storybook/*: only no-uninstalled-addons reads another file (package.json, a full trigger), and
 //   it applies to .storybook/main.*, which oxlint does not lint here.
-// - oracle/probe-form: imports nothing and reads only its own AST. The other oracle/* rules resolve
-//   and read imported modules (src/modules.js), so they stay in the pass over every file.
+// - single rules of other JS plugins: see OWN_FILE_RULES. The rules of a JS plugin listed in
+//   neither constant stay in the pass over every file.
 //
 // `--configs` writes the two configs next to .oxlintrc.json (its relative paths, ignorePatterns
 // and override globs resolve from there) and fails unless every rule of every block lands in
-// exactly one of them. `--js-files` prints `full <reason>` or `files <base>` and the files.
+// exactly one of them. Without it, the script prints `full <reason>` or `files <base>` and the
+// files the JS pass checks.
 
 const fs = require("node:fs");
 const path = require("node:path");
 const lintTargets = require("./lint_targets.js");
 
 const OWN_FILE_PLUGINS = new Set(["local", "tailwindcss", "storybook"]);
+// Single rules whose findings depend only on the linted file, from plugins whose other rules read
+// more. The oracle rules are named only here: oracle/probe-form imports nothing and reads only its
+// own AST, while the other oracle/* rules resolve and read imported modules
+// (@tanstack/eslint-plugin-oracles src/modules.js), so they stay in the pass over every file.
 const OWN_FILE_RULES = new Set(["oracle/probe-form"]);
 const isOwnFileRule = (rule) =>
   OWN_FILE_PLUGINS.has(rule.split("/")[0]) || OWN_FILE_RULES.has(rule);
