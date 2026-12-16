@@ -138,11 +138,34 @@ run_changed_eslint() {
     "${changed_files[@]}" "${FIX_ARGS[@]}"
 }
 
-run_oxlint
-case "$MODE" in
-  eslint) run_changed_eslint ;;
-  full) run_full_eslint "--full" ;;
-esac
+# --eslint without --fix runs oxlint and ESLint at once: they read the same files, write nothing,
+# and the run fails when either fails, so the verdict is the one a sequential run gives (and an
+# oxlint finding no longer hides the ESLint findings). oxlint's output prints when it ends, so the
+# two reports do not interleave. --fix stays sequential: both linters would write the same files.
+run_parallel_eslint() {
+  local oxlint_log
+  oxlint_log="$(mktemp "${TMPDIR:-/tmp}/lint-oxlint.XXXXXX")"
+  run_oxlint >"$oxlint_log" 2>&1 &
+  local oxlint_pid=$!
+  run_changed_eslint &
+  local eslint_pid=$!
+  local eslint_status=0 oxlint_status=0
+  wait "$eslint_pid" || eslint_status=$?
+  wait "$oxlint_pid" || oxlint_status=$?
+  cat "$oxlint_log"
+  rm -f "$oxlint_log"
+  [ "$oxlint_status" -eq 0 ] && [ "$eslint_status" -eq 0 ]
+}
+
+if [ "$MODE" = eslint ] && [ "${#FIX_ARGS[@]}" -eq 0 ]; then
+  run_parallel_eslint
+else
+  run_oxlint
+  case "$MODE" in
+    eslint) run_changed_eslint ;;
+    full) run_full_eslint "--full" ;;
+  esac
+fi
 
 if [ "${#FIX_ARGS[@]}" -eq 0 ]; then
   echo "Lint checks passed!"
