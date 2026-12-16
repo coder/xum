@@ -64,6 +64,7 @@ import {
   workspacesSharingPlanDirectory,
   type Config,
 } from "@/node/config";
+import { delegatedWorkStampOf } from "@/node/config/delegatedWork";
 import type { ProjectConfig, ProjectsConfig, Workspace } from "@/common/types/project";
 import type { Result } from "@/common/types/result";
 import { Ok, Err } from "@/common/types/result";
@@ -4499,6 +4500,15 @@ export class WorkspaceService
     this.worktreeArchiveSnapshotService = service;
   }
 
+  /**
+   * A patch job can still read a removed workspace's checkout (a workspace turn's target) or write
+   * into its store (its own turns' targets): removal lets those settle first, so the patch is
+   * whole and the roll-up carries it, not its pending marker.
+   */
+  private async waitForPatchJobsOf(workspaceId: string): Promise<void> {
+    await this.agentTaskIntegration?.waitForPatchJobsOf(workspaceId);
+  }
+
   setAgentTaskIntegration(integration: AgentTaskIntegration): void {
     this.agentTaskIntegration = integration;
   }
@@ -6430,6 +6440,7 @@ export class WorkspaceService
                   ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
                 },
                 creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
+                ...delegatedWorkStampOf(config, delegatedCreation.ownerWorkspaceId),
               }
             : // #5569: born without delegation, so no workspace turn can ever target it.
               { bornWithoutDelegation: true as const }),
@@ -6523,7 +6534,9 @@ export class WorkspaceService
        */
       skipInitHook?: boolean;
     }
-  ): Promise<Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean }>> {
+  ): Promise<
+    Result<{ metadata: FrontendWorkspaceMetadata; createdBranch?: boolean; branchName?: string }>
+  > {
     const defaultConsent = options?.defaultUnrelatedConsent ?? "after-setup";
     const delegatedCreation = options?.delegatedCreation;
     const nameGeneration = options?.nameGeneration;
@@ -6929,6 +6942,7 @@ export class WorkspaceService
                   },
                   // The creator link outlives the mark, which goes once the handle persists.
                   creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
+                  ...delegatedWorkStampOf(config, delegatedCreation.ownerWorkspaceId),
                 }
               : // #5569: the same birth fact as createScratch's stamp.
                 { bornWithoutDelegation: true as const }),
@@ -7087,6 +7101,9 @@ export class WorkspaceService
         metadata: this.enrichFrontendMetadata(completeMetadata),
         // Lets a caller that undoes this creation keep a branch it merely reused (#4819).
         createdBranch,
+        // The branch it checked out, which the directory name may only sanitize; a nameGeneration
+        // rename changes it later.
+        branchName: finalBranchName,
       });
     } catch (error) {
       initLogger.logComplete(-1);
@@ -8199,6 +8216,7 @@ export class WorkspaceService
 
       // Raw terminal listeners may enqueue timing writes; join those before rollup/removal.
       await this.sessionTimingService?.waitForIdle(workspaceId);
+      await this.waitForPatchJobsOf(workspaceId);
       const sessionDir = path.join(this.config.sessionsDir, workspaceId);
 
       let parentWorkspaceId: string | null = null;

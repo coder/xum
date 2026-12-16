@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { isChildWorkspaceAndParentDirTrustedIn } from "@/node/utils/projectTrust";
 import assert from "node:assert/strict";
 
-import type { Config, ProjectsConfig } from "@/node/config";
+import type { Config, ProjectsConfig, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import type {
   SubagentGitPatchArtifact,
   SubagentGitProjectPatchArtifact,
@@ -149,6 +149,44 @@ async function resolveAgentEditingCapability(args: {
         editingCapable: isExecLikeEditingCapableInResolvedChain(fallbackChain),
         projectScoped: false,
       };
+}
+
+interface PatchGenerationOptions {
+  refreshForContinuation?: boolean;
+  config?: ProjectsConfig;
+  /**
+   * The agent the finished turn ran, which decides whether it makes a patch. A workspace turn's
+   * per-turn agent is never saved on its target, so the target's saved agent may be another.
+   */
+  agentId?: string;
+}
+
+/** The agents to decide a patch by: the one the turn ran when known, else the child's saved one. */
+function patchAgentIdCandidates(
+  workspace: WorkspaceConfigEntry,
+  options: PatchGenerationOptions | undefined
+): string[] {
+  return options?.agentId != null
+    ? [options.agentId]
+    : resolvePersistedAgentIdCandidates(workspace);
+}
+
+/**
+ * The trunk a patch with no recorded base falls back to (its merge-base with HEAD). A sub-agent
+ * falls back to where it branched from its trunk. A workspace turn's target (no parent; its
+ * owner's store keeps its patch) has no trunk of its own, and its owner's branch says nothing
+ * about where it began, so it gets none and its patch fails closed.
+ */
+function mergeBaseFallbackTrunk(
+  cfg: ProjectsConfig,
+  ws: WorkspaceConfigEntry,
+  parentWorkspaceId: string
+): string | undefined {
+  if (ws.parentWorkspaceId !== parentWorkspaceId) return undefined;
+  return (
+    coerceNonEmptyString(ws.taskTrunkBranch) ??
+    coerceNonEmptyString(findWorkspaceEntry(cfg, parentWorkspaceId)?.workspace.name)
+  );
 }
 
 export function buildTaskBaseCommitShaByProjectPath(params: {
@@ -339,6 +377,45 @@ export class GitPatchArtifactService {
   }
 
   /**
+   * Whether the agent a child's run had makes a patch. Only exec-like agents are expected to make
+   * commits that should be handed back to the parent. Custom agents can inherit from exec (base:
+   * exec) and make one too, but read-only agents (e.g. explore) do not.
+   */
+  private async agentMakesPatch(
+    run: {
+      cfg: ProjectsConfig;
+      parentWorkspaceId: string;
+      childWorkspaceId: string;
+      childEntry: NonNullable<ReturnType<typeof findWorkspaceEntry>>;
+    },
+    options: PatchGenerationOptions | undefined
+  ): Promise<boolean> {
+    const { cfg, parentWorkspaceId, childWorkspaceId, childEntry } = run;
+    const parentEntry = findWorkspaceEntry(cfg, parentWorkspaceId);
+    const discoveryContexts = [
+      createAgentDiscoveryContext(childEntry),
+      createAgentDiscoveryContext(parentEntry),
+    ].filter((context): context is WorkspaceRuntimeContext => context != null);
+    // #6426: from the caller's config (no extra read). Both checkouts are read, so an SSH+None
+    // directory on either side that the user has not trusted keeps project plugins off.
+    const projectPluginsTrusted = isChildWorkspaceAndParentDirTrustedIn(
+      cfg.projects,
+      childEntry,
+      parentEntry
+    );
+    for (const agentId of patchAgentIdCandidates(childEntry.workspace, options)) {
+      const editingCapability = await resolveAgentEditingCapability({
+        discoveryContexts,
+        agentId,
+        workspaceId: childWorkspaceId,
+        projectPluginsTrusted,
+      });
+      if (editingCapability != null) return editingCapability.editingCapable;
+    }
+    return false;
+  }
+
+  /**
    * If the child workspace is an exec-like agent, write a pending patch artifact
    * marker and kick off background `git format-patch` generation.
    *
@@ -351,7 +428,7 @@ export class GitPatchArtifactService {
     parentWorkspaceId: string,
     childWorkspaceId: string,
     onComplete: OnPatchGenerationComplete,
-    options?: { refreshForContinuation?: boolean; config?: ProjectsConfig }
+    options?: PatchGenerationOptions
   ): Promise<void> {
     return await this.withOperationLock(childWorkspaceId, async () => {
       await this.maybeStartGenerationUnlocked(
@@ -367,7 +444,7 @@ export class GitPatchArtifactService {
     parentWorkspaceId: string,
     childWorkspaceId: string,
     onComplete: OnPatchGenerationComplete,
-    options?: { refreshForContinuation?: boolean; config?: ProjectsConfig }
+    options?: PatchGenerationOptions
   ): Promise<void> {
     assert(
       parentWorkspaceId.length > 0,
@@ -400,49 +477,22 @@ export class GitPatchArtifactService {
     const childEntry = findWorkspaceEntry(cfg, childWorkspaceId);
 
     // No entry: no persisted agent id, so no patch (#6426 narrows it once for the trust read).
-    if (childEntry == null || childEntry.workspace.kind === "scratch") {
+    if (childEntry == null) {
+      await this.failPendingPatchOfMissingTask(
+        parentWorkspaceId,
+        childWorkspaceId,
+        existingArtifact
+      );
       return;
     }
+    if (childEntry.workspace.kind === "scratch") return;
 
-    // Only exec-like subagents are expected to make commits that should be handed back to the parent.
-    // NOTE: Custom agents can inherit from exec (base: exec). Those should also generate patches,
-    // but read-only subagents (e.g. explore) should not.
-    const childAgentIds = resolvePersistedAgentIdCandidates(childEntry.workspace);
-    if (childAgentIds.length === 0) {
-      return;
-    }
-
-    const parentEntry = findWorkspaceEntry(cfg, parentWorkspaceId);
-    const discoveryContexts = [
-      createAgentDiscoveryContext(childEntry),
-      createAgentDiscoveryContext(parentEntry),
-    ].filter((context): context is WorkspaceRuntimeContext => context != null);
-    // #6426: from the config loaded above (no extra read). Both checkouts are read, so an SSH+None
-    // directory on either side that the user has not trusted keeps project plugins off.
-    const projectPluginsTrusted = isChildWorkspaceAndParentDirTrustedIn(
-      cfg.projects,
-      childEntry,
-      parentEntry
-    );
-
-    let shouldGeneratePatch = false;
-    for (const childAgentId of childAgentIds) {
-      const editingCapability = await resolveAgentEditingCapability({
-        discoveryContexts,
-        agentId: childAgentId,
-        workspaceId: childWorkspaceId,
-        projectPluginsTrusted,
-      });
-      if (editingCapability == null) {
-        continue;
-      }
-      shouldGeneratePatch = editingCapability.editingCapable;
-      break;
-    }
-
-    if (!shouldGeneratePatch) {
-      return;
-    }
+    // A pending entry was decided when its generation first started, by the agent that run had. A
+    // restart (or a continuation's refresh) resumes it without deciding again: a later turn on the
+    // target may have run a non-editing agent. Only a first start decides by the agent.
+    const resumesPending = existingArtifact?.status === "pending";
+    const run = { cfg, parentWorkspaceId, childWorkspaceId, childEntry };
+    if (!resumesPending && !(await this.agentMakesPatch(run, options))) return;
 
     if (options?.config != null) {
       // The caller's snapshot can predate a client removing or reactivating this task. Only a
@@ -592,6 +642,22 @@ export class GitPatchArtifactService {
         }
       });
     this.completionCallbacksByTaskId.set(childWorkspaceId, completionJob);
+  }
+
+  /**
+   * A pending patch whose task's row is gone can never be made: generate() fails it, as it fails
+   * one whose row vanished mid-generation ("Task workspace not found in config."). Startup
+   * recovery reaches here for a completed workspace turn whose target was removed.
+   */
+  private async failPendingPatchOfMissingTask(
+    parentWorkspaceId: string,
+    childWorkspaceId: string,
+    existingArtifact: SubagentGitPatchArtifact | null
+  ): Promise<void> {
+    if (existingArtifact?.status !== "pending" || this.pendingJobsByTaskId.has(childWorkspaceId)) {
+      return;
+    }
+    await this.generate(parentWorkspaceId, childWorkspaceId);
   }
 
   private async generate(parentWorkspaceId: string, childWorkspaceId: string): Promise<void> {
@@ -781,9 +847,7 @@ export class GitPatchArtifactService {
             coerceNonEmptyString(pendingProjectArtifact?.baseCommitSha) ??
             coerceNonEmptyString(taskBaseCommitShaByProjectPath[projectRepo.projectPath]);
           if (!baseCommitSha) {
-            const trunkBranch =
-              coerceNonEmptyString(ws.taskTrunkBranch) ??
-              coerceNonEmptyString(findWorkspaceEntry(cfg, parentWorkspaceId)?.workspace.name);
+            const trunkBranch = mergeBaseFallbackTrunk(cfg, ws, parentWorkspaceId);
 
             if (!trunkBranch) {
               await ensureProjectArtifact({

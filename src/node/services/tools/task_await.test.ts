@@ -80,6 +80,8 @@ type FakeWorkspaceTurnManagerApi = Pick<
   | "getWorkspaceTurnSnapshot"
   | "markWorkspaceTurnTerminalAttentionConsumed"
   | "waitForWorkspaceTurn"
+  | "workspaceTurnTargetSharesOwnerCheckout"
+  | "workspaceTurnTargetHadOneTurn"
 >;
 
 /**
@@ -95,6 +97,8 @@ function createFakeTaskServices(
     getWorkspaceTurnSnapshot,
     markWorkspaceTurnTerminalAttentionConsumed,
     waitForWorkspaceTurn,
+    workspaceTurnTargetSharesOwnerCheckout,
+    workspaceTurnTargetHadOneTurn,
     ...taskServiceOverrides
   } = overrides;
   const taskService: Partial<FakeTaskServiceApi> = {
@@ -114,6 +118,9 @@ function createFakeTaskServices(
       getWorkspaceTurnSnapshot,
       markWorkspaceTurnTerminalAttentionConsumed,
       waitForWorkspaceTurn,
+      workspaceTurnTargetSharesOwnerCheckout:
+        workspaceTurnTargetSharesOwnerCheckout ?? (() => false),
+      workspaceTurnTargetHadOneTurn: workspaceTurnTargetHadOneTurn ?? (() => Promise.resolve(true)),
     }),
   };
 }
@@ -2566,5 +2573,217 @@ describe("task_await tool", () => {
         { status: "error", taskId: "bash:p1", error: "proc boom" },
       ],
     });
+  });
+});
+
+describe("task_await on a completed workspace turn", () => {
+  const ownerWorkspaceId = "parent-workspace";
+  const targetWorkspaceId = "turn-target";
+  const completedTurn: WorkspaceTurnTaskHandleRecord = {
+    kind: "workspace_turn",
+    handleId: "wst_step",
+    ownerWorkspaceId,
+    workspaceId: targetWorkspaceId,
+    turnId: "turn-1",
+    status: "completed",
+    createdAt: "2026-06-19T00:00:00.000Z",
+    updatedAt: "2026-06-19T00:00:10.000Z",
+    createdWorkspace: true,
+    disposableWorkspace: false,
+    title: "Step",
+    reportMarkdown: "Done",
+  };
+  const targetPatch = {
+    childTaskId: targetWorkspaceId,
+    parentWorkspaceId: ownerWorkspaceId,
+    createdAtMs: 123,
+    updatedAtMs: 456,
+    status: "ready",
+    projectArtifacts: [
+      {
+        projectPath: "/tmp/project-a",
+        projectName: "project-a",
+        storageKey: "project-a",
+        status: "ready",
+        baseCommitSha: "base",
+        headCommitSha: "head",
+        commitCount: 1,
+        mboxPath: "/tmp/project-a/series.mbox",
+      },
+    ],
+    readyProjectCount: 1,
+    failedProjectCount: 0,
+    skippedProjectCount: 0,
+    totalCommitCount: 1,
+  } as const;
+
+  /** The caller's patch store holds a patch under the turn's target workspace. */
+  async function writeTargetPatch(workspaceSessionDir: string): Promise<void> {
+    await fs.promises.mkdir(workspaceSessionDir, { recursive: true });
+    await fs.promises.writeFile(
+      getSubagentGitPatchArtifactsFilePath(workspaceSessionDir),
+      JSON.stringify({ version: 2, artifactsByChildTaskId: { [targetWorkspaceId]: targetPatch } })
+    );
+  }
+
+  /** Awaits the turn twice: a snapshot read (timeout 0) and a blocking wait that settles. */
+  async function awaitCompletedTurn(
+    tempDirPath: string,
+    options: { sharesOwnerCheckout: boolean; hadOneTurn?: boolean }
+  ): Promise<Array<Record<string, unknown>>> {
+    const baseConfig = createTestToolConfig(tempDirPath, { workspaceId: ownerWorkspaceId });
+    const workspaceSessionDir = baseConfig.workspaceSessionDir;
+    if (workspaceSessionDir == null) throw new Error("test tool config has a session dir");
+    await writeTargetPatch(workspaceSessionDir);
+    const results: Array<Record<string, unknown>> = [];
+    for (const snapshotStatus of ["completed", "running"] as const) {
+      const taskServices = createFakeTaskServices({
+        listWorkspaceTurnTasks: mock(() => Promise.resolve([])),
+        markWorkspaceTurnTerminalAttentionConsumed: mock(() => Promise.resolve()),
+        getWorkspaceTurnSnapshot: mock(() =>
+          Promise.resolve({ ...completedTurn, status: snapshotStatus })
+        ),
+        waitForWorkspaceTurn: mock(() =>
+          Promise.resolve({
+            taskId: completedTurn.handleId,
+            workspaceId: targetWorkspaceId,
+            updatedAt: completedTurn.updatedAt,
+            reportMarkdown: "Done",
+            title: "Step",
+          })
+        ),
+        workspaceTurnTargetSharesOwnerCheckout: mock(
+          (workspaceId: string) => options.sharesOwnerCheckout && workspaceId === targetWorkspaceId
+        ),
+        workspaceTurnTargetHadOneTurn: mock((workspaceId: string) =>
+          Promise.resolve(workspaceId === targetWorkspaceId && options.hadOneTurn !== false)
+        ),
+      });
+      const tool = createTaskAwaitTool({ ...baseConfig, ...taskServices });
+      const result = (await Promise.resolve(
+        tool.execute!(
+          {
+            task_ids: [completedTurn.handleId],
+            timeout_secs: snapshotStatus === "completed" ? 0 : 5,
+          },
+          mockToolCallOptions
+        )
+      )) as { results: Array<Record<string, unknown>> };
+      results.push(...result.results);
+    }
+    return results;
+  }
+
+  it("returns the target workspace's patch from the caller's store", async () => {
+    using tempDir = new TestTempDir("test-task-await-turn-patch");
+    const results = await awaitCompletedTurn(tempDir.path, { sharesOwnerCheckout: false });
+
+    expect(results).toHaveLength(2);
+    for (const result of results) {
+      expect(result).toMatchObject({
+        status: "completed",
+        taskId: completedTurn.handleId,
+        workspaceId: targetWorkspaceId,
+        reportMarkdown: "Done",
+        artifacts: { gitFormatPatch: targetPatch },
+        note: COMPLETED_REPORT_REFETCH_NOTE,
+      });
+    }
+  });
+
+  // The store keeps one patch per target, made from every commit since its base: with more than
+  // one turn on the target it is no single turn's, so the result names the ID that applies it.
+  it("returns no patch for a target that had other turns and names the ID that applies its patch", async () => {
+    using tempDir = new TestTempDir("test-task-await-turn-several-turns");
+    const results = await awaitCompletedTurn(tempDir.path, {
+      sharesOwnerCheckout: false,
+      hadOneTurn: false,
+    });
+
+    expect(results).toHaveLength(2);
+    for (const result of results) {
+      expect(result.status).toBe("completed");
+      expect(result.artifacts).toBeUndefined();
+      expect(result.note).toContain(`task_id "${targetWorkspaceId}"`);
+    }
+  });
+
+  it("returns a continued sub-agent's refreshed patch, keyed by the child, in its own shape", async () => {
+    using tempDir = new TestTempDir("test-task-await-continued-agent-patch");
+    const childTaskId = "child-task";
+    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: ownerWorkspaceId });
+    const workspaceSessionDir = baseConfig.workspaceSessionDir;
+    if (workspaceSessionDir == null) throw new Error("test tool config has a session dir");
+    const childPatch = { ...targetPatch, childTaskId };
+    await fs.promises.mkdir(workspaceSessionDir, { recursive: true });
+    await fs.promises.writeFile(
+      getSubagentGitPatchArtifactsFilePath(workspaceSessionDir),
+      JSON.stringify({ version: 2, artifactsByChildTaskId: { [childTaskId]: childPatch } })
+    );
+    const continuation: WorkspaceTurnTaskHandleRecord = {
+      ...completedTurn,
+      handleId: "wst_continued",
+      workspaceId: childTaskId,
+      createdWorkspace: false,
+    };
+
+    const results: Array<Record<string, unknown>> = [];
+    for (const recordStatus of ["completed", "running"] as const) {
+      const taskServices = createFakeTaskServices({
+        isDescendantAgentTask: mock(() => Promise.resolve(true)),
+        getAgentTaskExecutionId: mock(() => continuation.handleId),
+        getDescendantAgentTaskExecutionSnapshot: mock(() =>
+          Promise.resolve({
+            ownerWorkspaceId,
+            record: { ...continuation, status: recordStatus },
+          })
+        ),
+        markWorkspaceTurnTerminalAttentionConsumed: mock(() => Promise.resolve()),
+        waitForWorkspaceTurn: mock(() =>
+          Promise.resolve({
+            taskId: continuation.handleId,
+            workspaceId: childTaskId,
+            updatedAt: continuation.updatedAt,
+            reportMarkdown: "Done",
+          })
+        ),
+        // A sub-agent with isolation "none" keeps a sub-agent's patch and note.
+        workspaceTurnTargetSharesOwnerCheckout: mock(() => true),
+      });
+      const tool = createTaskAwaitTool({ ...baseConfig, ...taskServices });
+      const result = (await Promise.resolve(
+        tool.execute!(
+          { task_ids: [childTaskId], timeout_secs: recordStatus === "completed" ? 0 : 5 },
+          mockToolCallOptions
+        )
+      )) as { results: Array<Record<string, unknown>> };
+      results.push(...result.results);
+    }
+
+    expect(results).toHaveLength(2);
+    for (const result of results) {
+      expect(result).toMatchObject({
+        status: "completed",
+        taskId: childTaskId,
+        reportMarkdown: "Done",
+        artifacts: { gitFormatPatch: childPatch },
+        note: COMPLETED_REPORT_REFETCH_NOTE,
+      });
+      expect(result.handleKind).toBeUndefined();
+    }
+  });
+
+  it("returns no patch for a target on the caller's checkout and says why", async () => {
+    using tempDir = new TestTempDir("test-task-await-turn-shared");
+    const results = await awaitCompletedTurn(tempDir.path, { sharesOwnerCheckout: true });
+
+    expect(results).toHaveLength(2);
+    for (const result of results) {
+      expect(result.status).toBe("completed");
+      expect(result.artifacts).toBeUndefined();
+      expect(result.note).toContain(
+        "Commits made in this turn are already in your checkout; there is no patch to apply."
+      );
+    }
   });
 });
