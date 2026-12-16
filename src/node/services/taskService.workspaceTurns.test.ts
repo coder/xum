@@ -1812,12 +1812,14 @@ describe("TaskService", () => {
       attentionPolicy: "notify_on_terminal",
     });
 
-    // Length-truncated correlated final settles the handle as error and arms a wake.
-    const truncated = workspaceTurnStreamEndEvent(parentId, "msg_truncated_error", "Truncated", {
-      finishReason: "length",
+    // A correlated stream that hit the step limit with no continuation settles the handle as
+    // error and arms a wake.
+    const stepLimited = workspaceTurnStreamEndEvent(parentId, "msg_step_limit_error", "Cut off", {
+      finishReason: "tool-calls",
     });
-    truncated.metadata.historySequence = 1;
-    await streamEnd(taskService, truncated);
+    stepLimited.metadata.stopCause = { kind: "step-limit" };
+    stepLimited.metadata.historySequence = 1;
+    await streamEnd(taskService, stepLimited);
     await flushTerminalAttentionDrains(taskService);
     const errored = await taskHandleStore.getWorkspaceTurn(parentId, "wst_handle");
     assert(errored, "errored handle must exist");
@@ -1892,12 +1894,15 @@ describe("TaskService", () => {
       ...running,
       attentionPolicy: "notify_on_terminal",
     });
-    await streamEnd(
-      taskService,
-      workspaceTurnStreamEndEvent(parentId, "msg_truncated_before_quiet", "Truncated", {
-        finishReason: "length",
-      })
+    // A correlated stream that hit the step limit with no continuation settles the handle as error.
+    const stepLimited = workspaceTurnStreamEndEvent(
+      parentId,
+      "msg_step_limit_before_quiet",
+      "Cut off",
+      { finishReason: "tool-calls" }
     );
+    stepLimited.metadata.stopCause = { kind: "step-limit" };
+    await streamEnd(taskService, stepLimited);
     await flushTerminalAttentionDrains(taskService);
     const errored = await taskHandleStore.getWorkspaceTurn(parentId, "wst_handle");
     assert(errored, "errored handle must exist");
@@ -2063,16 +2068,16 @@ describe("TaskService", () => {
       return cfg;
     });
     const taskHandleStore = new TaskHandleStore(config);
-    const truncated = workspaceTurnStreamEndEvent(
+    // A correlated stream that hit the step limit with no continuation settles the handle as error.
+    const stepLimited = workspaceTurnStreamEndEvent(
       parentId,
-      "msg_truncated_direct_parent",
-      "Truncated",
-      {
-        finishReason: "length",
-      }
+      "msg_step_limit_direct_parent",
+      "Cut off",
+      { finishReason: "tool-calls" }
     );
-    truncated.metadata.historySequence = 1;
-    await streamEnd(taskService, truncated);
+    stepLimited.metadata.stopCause = { kind: "step-limit" };
+    stepLimited.metadata.historySequence = 1;
+    await streamEnd(taskService, stepLimited);
     const errored = await taskHandleStore.getWorkspaceTurn(parentId, "wst_handle");
     assert(errored, "errored handle must exist");
     expect(errored.status).toBe("error");
@@ -2094,7 +2099,7 @@ describe("TaskService", () => {
       ownerFollowUpCutter(parentId, "wst_successor")
     );
     const successor = ownerFollowUpCutEvent(parentId, "msg_quiet_direct_parent_cut");
-    // Durable ordering proves this cut follows the truncated response.
+    // Durable ordering proves this cut follows the step-limited response.
     successor.metadata.historySequence = 2;
     await streamEnd(taskService, successor);
 
