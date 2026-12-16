@@ -13,6 +13,7 @@ import {
 } from "@/browser/stories/storyPlayHelpers.js";
 import { expect, within, userEvent, waitFor } from "storybook/test";
 import { wrapAsyncIterator } from "@orpc/shared";
+import type { SpeechEvent } from "@/common/orpc/schemas/api";
 import type { ProviderConfigInfo } from "@/common/orpc/types";
 import { createAsyncMessageQueue } from "@/common/utils/asyncMessageQueue";
 import { MOBILE_TOUCH_TARGET_PX, NARROW_VIEWPORT_MAX_WIDTH_PX } from "@/constants/layout";
@@ -51,29 +52,81 @@ export const VoiceInputNoApiKey: AppStory = {
   },
 };
 
+let sendReply: ((text: string) => void) | undefined;
+const speechRequests: string[] = [];
+
 export const VoiceAssistant: AppStory = {
   globals: { viewport: { value: "mobile1", isRotated: false } },
   parameters: { ...appMeta.parameters, pixel: { matrix: { viewports: ["phone", "laptop"] } } },
   render: () => (
     <AppWithMocks
-      setup={() =>
-        setupSimpleChatStory({
+      setup={() => {
+        speechRequests.length = 0;
+        const client = setupSimpleChatStory({
           workspaceId: "ws-spoken-replies",
-          messages: [],
+          messages: [
+            createUserMessage("question", "How are the checks going?", { historySequence: 1 }),
+          ],
           experiments: { [EXPERIMENT_IDS.VOICE_ASSISTANT]: true },
           providersConfig: { openai: { apiKeySet: true, isEnabled: true, isConfigured: true } },
-        })
-      }
+          onChat: (workspaceId, emit) => {
+            let historySequence = 1;
+            sendReply = (text) => {
+              historySequence++;
+              const stream = { workspaceId, messageId: `reply-${historySequence}` };
+              const model = "mock-model";
+              emit({
+                type: "stream-start",
+                ...stream,
+                model,
+                historySequence,
+                startTime: STABLE_TIMESTAMP,
+              });
+              emit({
+                type: "stream-delta",
+                ...stream,
+                delta: text,
+                tokens: 3,
+                timestamp: STABLE_TIMESTAMP,
+              });
+              emit({
+                type: "stream-end",
+                ...stream,
+                metadata: { model },
+                parts: [{ type: "text", text }],
+              });
+            };
+          },
+        });
+        client.voice = {
+          ...client.voice,
+          speak: ({ text }) => {
+            speechRequests.push(text);
+            const silence = createAsyncMessageQueue<SpeechEvent>();
+            silence.push({ type: "audio", audioBase64: "AAA=" });
+            silence.end();
+            return Promise.resolve(wrapAsyncIterator(silence.iterate(), {}));
+          },
+        };
+        return client;
+      }}
     />
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
+    await canvas.findByText("How are the checks going?");
+    if (!sendReply) throw new Error("Chat subscription did not open");
     const listen = await canvas.findByRole("button", { name: "Listen to spoken replies" });
     await userEvent.click(listen);
     const mute = await canvas.findByRole("button", { name: "Mute spoken replies" });
     await expect(mute).toHaveAttribute("aria-pressed", "true");
+    sendReply("Tests passed.");
+    await waitFor(() => expect(speechRequests).toEqual(["Tests passed."]));
     await userEvent.click(mute);
     await expect(listen).toHaveAttribute("aria-pressed", "false");
+    sendReply("Build finished.");
+    await canvas.findByText("Build finished.");
+    await expect(speechRequests).toEqual(["Tests passed."]);
   },
 };
 

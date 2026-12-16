@@ -881,8 +881,15 @@ describe("WorkspaceStore", () => {
       bashOutputEvent(workspaceId, "call", "private output")
     );
     expect(spoken).toEqual(["progress", "flush"]);
-    await send(delta("answer"), streamEndEvent(workspaceId, messageId));
-    expect(spoken).toEqual(["progress", "flush", "answer", "flush"]);
+    await send(
+      { ...delta("refusal"), timestamp: 1001 },
+      { type: "stream-rewind", workspaceId, messageId, fromTimestamp: 1001, timestamp: 1002 },
+      { ...delta("answer"), timestamp: 1003 },
+      streamEndEvent(workspaceId, messageId, {
+        metadata: { model: TEST_MODEL, historySequence: 2, timestamp: 1004 },
+      })
+    );
+    expect(spoken).toEqual(["progress", "flush", "refusal", "stop", "answer", "flush"]);
     spoken.length = 0;
     await send(
       createUserMessageEvent("user", "follow-up", 3, 2000),
