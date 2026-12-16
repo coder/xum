@@ -2731,6 +2731,17 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
+    // Only an Anthropic build searches the rows for a thinking-strip receipt (findLatestReceipt),
+    // so the assistant row without metadata reaches that search on Anthropic alone.
+    name: "a direct build over rows without metadata, on Anthropic",
+    enters: ["direct: a user row without metadata", "direct: an assistant row without metadata"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        corrupt: ["a user row without metadata", "an assistant row without metadata"],
+      }),
+  },
+  {
     name: "a direct build over MCP results missing or unreadable",
     enters: ["direct: a missing MCP result", "direct: an MCP result it cannot read"],
     build: (generated) =>
