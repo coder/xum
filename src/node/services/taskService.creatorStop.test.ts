@@ -14,7 +14,10 @@ import * as path from "path";
 import assert from "node:assert";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test, vi } from "bun:test";
 import { Err, Ok, type Result } from "@/common/types/result";
-import { STARTUP_RECOVERY_PROBE_TIMEOUT_MS } from "@/constants/startupRecovery";
+import {
+  STARTUP_HARD_STOP_READ_CONCURRENCY,
+  STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+} from "@/constants/startupRecovery";
 import { TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS } from "@/constants/terminationTimeouts";
 import {
   createMuxMessage,
@@ -1185,6 +1188,119 @@ describe("a creator's Stop and the work it delegated", () => {
         subStreamStopped: true,
         subLive: false,
       });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  /** The config writes during `body` that changed some row's hardStoppedAt. */
+  async function countStampWrites(fx: Fixture, body: () => Promise<void>): Promise<number> {
+    const stampsOf = () =>
+      JSON.stringify(
+        [...fx.config.loadConfigOrDefault().projects.values()]
+          .flatMap((project) => project.workspaces)
+          .map((row) => [row.id, row.hardStoppedAt])
+      );
+    let writes = 0;
+    const edit = fx.config.editConfig.bind(fx.config);
+    const spy = spyOn(fx.config, "editConfig").mockImplementation(async (...args) => {
+      const before = stampsOf();
+      const result = await edit(...args);
+      if (stampsOf() !== before) writes++;
+      return result;
+    });
+    try {
+      await body();
+    } finally {
+      spy.mockRestore();
+    }
+    return writes;
+  }
+
+  /** Rows with a hard Stop of one minute ago, as a previous run's Stop left them. */
+  async function saveStampedRows(fx: Fixture, ids: readonly string[]): Promise<string> {
+    const hardStoppedAt = new Date(Date.now() - 60_000).toISOString();
+    await fx.config.editConfig((cfg) => {
+      for (const id of ids) {
+        cfg.projects.get(fx.projectPath)?.workspaces.push(
+          projectWorkspace(fx.projectPath, id, id, {
+            runtimeConfig: { type: "local" },
+            parentWorkspaceId: CREATOR,
+            creatorWorkspaceId: CREATOR,
+            taskStatus: "interrupted",
+            agentType: "explore",
+            hardStoppedAt,
+          })
+        );
+      }
+      return cfg;
+    });
+    return hardStoppedAt;
+  }
+
+  // Each stamp is a full config rewrite: a Stop stamps every owner it quiets in one write, beside
+  // the root's own (markHardStop).
+  test(
+    "a hard Stop over several owners stamps them in one config write",
+    async () => {
+      const fx = await fixture("stamp-batch");
+      for (const id of ["a", "b", "c"]) await startSubAgent(fx, CREATOR, id);
+      const writes = await countStampWrites(fx, () => stopCreator(fx, "hard", undefined));
+      expect({
+        writes,
+        stamped: ["a", "b", "c"].map(
+          (id) => findWorkspaceInConfig(fx.config, id)?.hardStoppedAt != null
+        ),
+      }).toEqual({ writes: 2, stamped: [true, true, true] });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A startup reads every stamped row's history: never more than the pool's size at once.
+  test(
+    "a startup reads at most a pool of stamped rows' histories at once",
+    async () => {
+      const fx = await fixture("stamp-pool");
+      const ids = Array.from({ length: STARTUP_HARD_STOP_READ_CONCURRENCY + 3 }, (_, i) => `s${i}`);
+      await saveStampedRows(fx, ids);
+      const backend = await newBackend(fx);
+      const read = backend.historyService.iterateFullHistory.bind(backend.historyService);
+      const poolFull = Promise.withResolvers<void>();
+      let inFlight = 0;
+      let most = 0;
+      spyOn(backend.historyService, "iterateFullHistory").mockImplementation(async (...args) => {
+        if (!ids.includes(args[0])) return read(...args);
+        inFlight++;
+        most = Math.max(most, inFlight);
+        if (inFlight === STARTUP_HARD_STOP_READ_CONCURRENCY) poolFull.resolve();
+        await poolFull.promise;
+        try {
+          return await read(...args);
+        } finally {
+          inFlight--;
+        }
+      });
+      await backend.taskService.initialize();
+      expect(most).toBe(STARTUP_HARD_STOP_READ_CONCURRENCY);
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A stamp the user typed after no longer holds: the startup that reads it removes it, so the
+  // next one does not read that row again. One that still holds stays.
+  test(
+    "a startup removes the stamps that no longer hold and keeps the ones that do",
+    async () => {
+      const fx = await fixture("stamp-gc");
+      await saveStampedRows(fx, ["resumed", "held"]);
+      await fx.historyService.appendToHistory(
+        "resumed",
+        createMuxMessage("typed", "user", "Carry on.", { timestamp: Date.now() })
+      );
+      await restartBackend(fx);
+      expect({
+        resumed: findWorkspaceInConfig(fx.config, "resumed")?.hardStoppedAt,
+        held: findWorkspaceInConfig(fx.config, "held")?.hardStoppedAt != null,
+      }).toEqual({ resumed: undefined, held: true });
     },
     ROW_TIMEOUT_MS
   );
