@@ -529,4 +529,26 @@ describe("delegated turn completion parity", () => {
       title: result?.title,
     }).toEqual({ status: "completed", reportMarkdown: PLAN_TEXT, title: "Proposed plan" });
   });
+
+  // A plan agent must call propose_plan, so its stream stops at the tool's result (finishReason
+  // "tool-calls", a required-tool stop). That is its final ending, not an unfinished one: nothing
+  // asks the work to go on, and the creator gets the plan.
+  test.each(DELEGATION_PATHS.map((delegation) => ({ delegation })))(
+    "$delegation: a plan stream that stops at propose_plan is a final ending",
+    async ({ delegation }) => {
+      const run = await startPlanRun[delegation]("plan");
+      await using _plan = await writePlan(run.planPath, PLAN_TEXT);
+
+      await endAtProposePlan(run);
+
+      const result = await creatorAwait(run);
+      expect({
+        promptsToTheWork: run.sendMessage.mock.calls.filter(
+          (call: unknown[]) => call[0] === run.workspaceId
+        ).length,
+        status: result?.status,
+        reportMarkdown: result?.reportMarkdown,
+      }).toEqual({ promptsToTheWork: 0, status: "completed", reportMarkdown: PLAN_TEXT });
+    }
+  );
 });
