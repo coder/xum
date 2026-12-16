@@ -244,7 +244,12 @@ describe("TaskService: a delegated workspace turn running at a restart in a disp
     const ctx = await setUp({ disposable: true });
     const first = await ctx.restart({ streaming: new Set([TARGET]) });
     const second = await ctx.restart();
-    const untouched = { status: "running", sendsIntoTurn: 0, ownerWakes: 0, removed: [] };
+    const untouched: Awaited<ReturnType<Ctx["observe"]>> = {
+      status: "running",
+      sendsIntoTurn: 0,
+      ownerWakes: 0,
+      removed: [],
+    };
     expect({ first: await ctx.observe(first), second: await ctx.observe(second) }).toEqual({
       first: untouched,
       second: untouched,

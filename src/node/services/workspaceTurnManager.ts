@@ -6993,7 +6993,7 @@ export class WorkspaceTurnManager {
     // Before any registration: a turn under a stopped workspace is left to the stale settlement.
     if (!(await this.restartRedriveAllowed(record))) return "left";
     if (await this.restartedTurnGoesOn(record)) {
-      this.registerRestartedTurn(record);
+      await this.registerIfTurnOwner(record);
       return "decided";
     }
     const anchors = await this.restartRedriveAnchors(record);
@@ -7119,6 +7119,19 @@ export class WorkspaceTurnManager {
       record.handleId
     ) {
       this.activeWorkspaceTurnHandleByWorkspaceId.delete(record.workspaceId);
+    }
+  }
+
+  /**
+   * Registers a turn that goes on without a prompt once this backend holds its live-owner lock,
+   * kept as restartRedriveAnchors keeps it: another backend's pass cannot see this backend's
+   * live work, and the lock is what leaves the turn to it. Held elsewhere: that backend runs the
+   * turn, so this one neither registers, sends nor settles it ("decided"); readers keep it
+   * through keepIfOwnedElsewhere.
+   */
+  private async registerIfTurnOwner(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    if ((await this.acquireTurnOwnerLock(record.handleId)) === "held") {
+      this.registerRestartedTurn(record);
     }
   }
 
