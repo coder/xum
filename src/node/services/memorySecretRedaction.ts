@@ -379,21 +379,15 @@ const ANY_LINE_BREAK = new RegExp(String.raw`[${LINE_BREAK_CHARS}]|\\[nr]`);
 
 /**
  * Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. A
- * key inside the segments glued to the last value is part of that value, so the search goes on
- * from the value's end. Each search starts past the last match's start, whatever `keyValueEnd`
- * returns, so the loop ends.
+ * key inside the segments glued to the last value is a key pair of its own, as on main: its value
+ * can lie past them (`password="a"'b'secret: <value>`).
  */
 function keyValueSpans(text: string, pattern: RegExp): Span[] {
   const spans: Span[] = [];
   let valueEnd = 0;
-  pattern.lastIndex = 0;
-  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
-    if (match.index < valueEnd) {
-      pattern.lastIndex = valueEnd;
-      continue;
-    }
+  for (const match of text.matchAll(pattern)) {
     const at = match.index + match[1].length;
-    valueEnd = keyValueEnd(text, match);
+    valueEnd = keyValueEnd(text, match, valueEnd);
     spans.push({ at, removed: valueEnd - at });
   }
   return spans;
@@ -414,9 +408,15 @@ const GLUED_SEGMENTS = new RegExp(
 // Only a quoted value starts with a quote, or with the backslash of an escaped one.
 const QUOTED_VALUE_START = /["'\\]/;
 
-/** Where the value of a key pattern's `match` in `text` ends, with the segments glued to it. */
-function keyValueEnd(text: string, match: RegExpExecArray): number {
+/**
+ * Where the value of a key pattern's `match` in `text` ends, with the segments glued to it. A value
+ * that ends inside the segments glued to the last value, which end at `glueEnd`, goes on with them
+ * to their end, which reading again from inside them would find too: so each character of the
+ * text is read for glued segments once.
+ */
+function keyValueEnd(text: string, match: RegExpExecArray, glueEnd: number): number {
   const end = match.index + match[0].length;
+  if (end <= glueEnd) return glueEnd;
   if (!QUOTED_VALUE_START.test(text.charAt(match.index + match[1].length))) return end;
   GLUED_SEGMENTS.lastIndex = end;
   return GLUED_SEGMENTS.test(text) ? GLUED_SEGMENTS.lastIndex : end;
@@ -1164,6 +1164,7 @@ const KEY_VALUE_AT = new RegExp(SECRET_KEY_VALUE_PATTERN.source, "iy");
  */
 function keysFrom(text: string, from: number): KeyAt {
   let last: Span | undefined;
+  let valueEnd = 0;
   let pos = from;
   return (at) => {
     for (;;) {
@@ -1176,8 +1177,9 @@ function keysFrom(text: string, from: number): KeyAt {
         continue;
       }
       const valueAt = match.index + match[1].length;
-      pos = keyValueEnd(text, match);
-      last = { at: valueAt, removed: pos - valueAt };
+      valueEnd = keyValueEnd(text, match, valueEnd);
+      last = { at: valueAt, removed: valueEnd - valueAt };
+      pos = match.index + match[0].length;
     }
     // A key read before the last ends before the last one's name, so before `at`.
     return last !== undefined && last.at <= at ? last : undefined;

@@ -2106,6 +2106,32 @@ describe("redactSecretLike", () => {
       );
     });
 
+    // A key glued behind another key's quoted value and the segments glued to it is a key pair of
+    // its own: its value lies past them (#8751's review). With no glued segment, main's glue takes
+    // a key name glued straight to the quote where a blank comes before its value
+    // (`password="decoy"secret: <value>`), and that value shows on main too.
+    it("hides the value of a key glued behind another key's quoted value", () => {
+      const secret = "SENSITIVEZQ7XK9WM2";
+      const behindBlank = [": ", " = ", ":\t"].map((separator) => `secret${separator}${secret}`);
+      const pairs = [...behindBlank, `password: ${secret}`, `token: ${secret}`];
+      const glued = [`secret=${secret}`, `api_key=${secret}`, `"secret": "${secret}"`];
+      const words = [`"decoy"`, `'decoy'`].flatMap((value) => [
+        ...["'glue'", '"glue"', `'g'"h"`].flatMap((glue) =>
+          [...pairs, ...glued].map((pair) => `${value}${glue}${pair}`)
+        ),
+        ...glued.map((pair) => `${value}${pair}`),
+      ]);
+      const notes = ["", "{", "- ", "curl -H "].flatMap((lead) =>
+        ["password=", "token: ", "api_key=", "secret="].flatMap((key) =>
+          words.flatMap((word) => ["", " more", "}"].map((tail) => `${lead}${key}${word}${tail}`))
+        )
+      );
+
+      expect(notes.filter((note) => runsShown(redactSecretLike(note), secret).length > 0)).toEqual(
+        []
+      );
+    });
+
     // A header name inside a key's quoted value reads on over the name of a curl cookie behind it,
     // so only the key pass's output shows that header: its value goes with the word glued to it.
     it.each(
@@ -3018,6 +3044,13 @@ describe("redactSecretLike", () => {
     [
       "a long run behind a glued quoted segment",
       repeated("c", 100_000, { head: `password="a"'b'`, tail: `"` }),
+    ],
+    // A key inside the segments glued to a key's quoted value ends with them, read once.
+    [
+      "keys inside the segments glued to a key's quoted value, before a run of dots",
+      (fraction: number) =>
+        `password="a"${`'y'token="z"`.repeat(Math.round(3_000 * fraction))}` +
+        ".".repeat(Math.round(30_000 * fraction)),
     ],
     [
       "keys behind words whose quoted values cross a line",
