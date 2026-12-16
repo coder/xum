@@ -204,7 +204,9 @@ export class TokenBudgetStrategy {
   }
 
   async checkContextBudgetHistoryAccess(
-    options: SendMessageOptions | undefined
+    options: SendMessageOptions | undefined,
+    // The user row of the send this check guards: a launch is checked with its own agent's tools.
+    turnRow: MuxMessage | undefined
   ): Promise<Result<void, SendMessageError>> {
     const blocked: Result<void, SendMessageError> = Err({
       type: "context_budget_blocked",
@@ -216,7 +218,7 @@ export class TokenBudgetStrategy {
     }
     // Agent allowlists and removals are absent from caller options. Resolve them before sealing
     // history, including after restart or switching agents between turns.
-    const resolved = await this.resolveAgentForBudgetChecks(options);
+    const resolved = await this.resolveAgentForBudgetChecks(options, turnRow);
     if (!resolved.success) return resolved;
     const { effectiveToolPolicy, launchBound } = resolved.data;
     const sessionHistory = applyBoundedToolPolicyToNames(
@@ -238,7 +240,7 @@ export class TokenBudgetStrategy {
   > {
     // A queued send may switch agents, policies, or experiments after the previous step settled.
     // Resolve the dispatching turn once; an inconclusive lookup must not claim an optional advisory.
-    const resolved = await this.resolveAgentForBudgetChecks(options);
+    const resolved = await this.resolveAgentForBudgetChecks(options, undefined);
     if (!resolved.success) return undefined;
     const allowed = applyBoundedToolPolicyToNames(
       ["memory", "session_history", "new_context"],
@@ -255,7 +257,8 @@ export class TokenBudgetStrategy {
   }
 
   async resolveAgentForBudgetChecks(
-    options: SendMessageOptions | undefined
+    options: SendMessageOptions | undefined,
+    turnRow: MuxMessage | undefined
   ): Promise<Result<AgentResolutionResult, SendMessageError>> {
     try {
       const metadata = await this.deps.aiService.getWorkspaceMetadata(this.host.workspaceId);
@@ -269,7 +272,7 @@ export class TokenBudgetStrategy {
         strictAgentResolution: options?.strictAgentResolution,
         disableWorkspaceAgents: options?.disableWorkspaceAgents ?? false,
         callerToolPolicy: options?.toolPolicy,
-        ...this.deps.aiService.automaticSendConfig(this.host.workspaceId),
+        ...this.deps.aiService.sendResolutionConfig(this.host.workspaceId, turnRow),
         emitError: () => undefined,
       });
       return resolved.success ? Ok(resolved.data) : Err(resolved.error);
@@ -483,7 +486,7 @@ export class TokenBudgetStrategy {
     const modelRequested =
       this.pendingRollover == null &&
       hasUnconsumedNewContextRequest(history.data) &&
-      (await this.checkContextBudgetHistoryAccess(options)).success;
+      (await this.checkContextBudgetHistoryAccess(options, userMessage)).success;
     const shouldRollover =
       threshold < 1 &&
       (this.pendingRollover != null || decision.decision === "rollover" || modelRequested);
@@ -504,7 +507,7 @@ export class TokenBudgetStrategy {
     // Recovery access is required only when sealing old context, not for a
     // first request that crosses the proactive threshold but still fits below.
     if (rollover) {
-      const access = await this.checkContextBudgetHistoryAccess(options);
+      const access = await this.checkContextBudgetHistoryAccess(options, userMessage);
       if (!access.success) return access;
     }
     // This send loads its own skills fresh (materialization skips the sealed window).
@@ -775,7 +778,7 @@ export class TokenBudgetStrategy {
       { openaiWireFormat: context.options?.providerOptions?.openai?.wireFormat }
     );
     if (maxTokens == null || maxTokens <= 0) return Ok(undefined);
-    const access = await this.checkContextBudgetHistoryAccess(context.options);
+    const access = await this.checkContextBudgetHistoryAccess(context.options, undefined);
     if (!input.isCurrent()) return Ok(undefined);
     if (!access.success) return access;
     const captured = await this.captureRolloverRequestAssembly();

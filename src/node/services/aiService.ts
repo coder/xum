@@ -1,6 +1,8 @@
+import type { MuxMessage } from "@/common/types/message";
 import {
   configLaunchRecordStore,
   launchBoundFor,
+  readTurnLaunch,
   type LaunchRecordStore,
 } from "@/node/services/launchToolPolicy";
 import { createAssistantMessageId } from "@/node/services/utils/messageIds";
@@ -993,7 +995,7 @@ export class AIService extends EventEmitter {
         disableWorkspaceAgents: options.disableWorkspaceAgents ?? false,
         automaticGoalTurn: true,
         callerToolPolicy: undefined,
-        ...this.automaticSendConfig(workspaceId),
+        ...this.sendResolutionConfig(workspaceId, undefined),
         emitError: () => undefined,
       });
       return resolution.success ? null : formatSendMessageError(resolution.error).message;
@@ -1139,15 +1141,24 @@ export class AIService extends EventEmitter {
   }
 
   /**
-   * The config and launch bound for resolving a send that launches no turn, read from this
-   * service's launch store (launchToolPolicy.ts). Every automatic resolution takes both.
+   * The config and launch bound for resolving the agent of the send whose user row is `turnRow`
+   * (undefined: a send that wrote no row, which launches nothing). The launch rule is the request
+   * builder's (readTurnLaunch), so a check before the turn (the token budget's) bounds it the same.
    */
-  automaticSendConfig(workspaceId: string): {
+  sendResolutionConfig(
+    workspaceId: string,
+    turnRow: MuxMessage | undefined
+  ): {
     cfg: ReturnType<Config["loadConfigOrDefault"]>;
     launchBound: ReturnType<typeof launchBoundFor>;
   } {
     const cfg = this.config.loadConfigOrDefault();
-    return { cfg, launchBound: launchBoundFor(this.launchRecords, cfg, workspaceId, false) };
+    const rows = turnRow === undefined ? [] : [turnRow];
+    const launch = readTurnLaunch(this.launchRecords, rows, turnRow?.id, cfg, workspaceId);
+    return {
+      cfg,
+      launchBound: launchBoundFor(this.launchRecords, cfg, workspaceId, launch.launchesTurn),
+    };
   }
 
   /** Build a candidate without publishing stream ownership or touching accepted history. */

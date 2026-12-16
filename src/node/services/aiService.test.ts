@@ -3360,7 +3360,9 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         await using request = prepared.data;
         expect((await request.start(opts)).success).toBe(true);
       };
-      return { xumHome, agentFile, stream, recorded, prepareThenStart };
+      const resolutionConfig = (row: ReturnType<typeof createMuxMessage> | undefined) =>
+        harness.service.sendResolutionConfig(workspaceId, row);
+      return { xumHome, agentFile, stream, recorded, prepareThenStart, resolutionConfig };
     }
 
     it("a goal continuation after an edit that adds bash runs without bash; the user's next send gets it", async () => {
@@ -3382,6 +3384,22 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         "file_read",
       ]);
       expect(recorded()).toMatchObject({ agentId: "editor", turnUserRowId: "next" });
+    });
+
+    // The token budget checks a send before its turn (tokenBudget.ts): a launch must be checked
+    // with its own agent's tools, an automatic send within the stored launch, as the builder does.
+    it("a check before the turn bounds a launch's row as the builder does", async () => {
+      const { xumHome, stream, recorded, resolutionConfig } = await setUp("budget-check");
+      using _home = xumHome;
+      const first = createMuxMessage("first", "user", "edit the file", { launchId: "first" });
+      expect(await stream([first], false)).toEqual(["file_read"]);
+      const stored = recorded()?.toolPolicy;
+      if (stored == null) throw new Error("the first send recorded no launch");
+      const launch = createMuxMessage("second", "user", "now run it", { launchId: "second" });
+      expect(resolutionConfig(launch).launchBound).toBeNull();
+      const automatic = createMuxMessage("continue", "user", "continue the goal");
+      expect(resolutionConfig(automatic).launchBound).toEqual(stored);
+      expect(resolutionConfig(undefined).launchBound).toEqual(stored);
     });
 
     it("a launch prepared ahead of its start records when it starts", async () => {
