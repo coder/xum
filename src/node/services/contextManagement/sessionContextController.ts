@@ -496,6 +496,7 @@ export class SessionContextController {
         goalKind: input.goalKind,
         goalId: input.goalId,
         taskTurnKind: input.taskTurnKind,
+        launchesTurn: input.launchesTurn,
         muxMetadata: input.muxMetadata,
         workspaceTurnMetadata: inheritedWorkspaceTurnMetadata,
         autoModelRouting: input.autoModelRouting,

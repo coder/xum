@@ -145,7 +145,7 @@ export const SessionFilesMemory = Layer.sync(SessionFilesTag, () => {
   const privateDirFs = fs.promises as unknown as Pick<typeof nodeFsPromises, "mkdir" | "chmod">;
   const host = fs as unknown as Omit<
     SessionFiles,
-    "writeFileAtomic" | "fsyncParentDirectory" | "ensurePrivateDir"
+    "writeFileAtomic" | "fsyncParentDirectory" | "ensurePrivateDir" | "realpathKeepingBackslash"
   >;
   const files: SessionFiles = {
     promises: host.promises,
@@ -160,6 +160,8 @@ export const SessionFilesMemory = Layer.sync(SessionFilesTag, () => {
       writeFileAtomic(target, data, { ...options, fs: atomicFs }),
     fsyncParentDirectory: (target) => fsyncParentDirectory(target, atomicFs),
     ensurePrivateDir: (dirPath) => ensurePrivateDir(dirPath, privateDirFs),
+    // memfs keeps a backslash in a name, so its own realpath is the one to stand in.
+    realpathKeepingBackslash: (target) => fs.promises.realpath(target) as Promise<string>,
   };
   volumes.set(files, fs);
   return files;

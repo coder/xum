@@ -30,7 +30,7 @@ import {
   normalizeUsage,
   withCacheWriteMetadata,
 } from "@/common/utils/tokens/usageHelpers";
-import { buildRequiredToolPatterns } from "@/common/utils/tools/toolPolicy";
+import { buildBoundedRequiredToolPatterns } from "@/common/utils/tools/toolPolicy";
 import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
 import {
   collectDeferLoadingToolNames,
@@ -154,6 +154,7 @@ type StopWhenRequest = Pick<
   | "queueSettledStepInput"
   | "stopCause"
   | "toolPolicy"
+  | "toolPolicyBound"
   | "onStepSettled"
   | "modelString"
   | "tools"
@@ -960,7 +961,12 @@ export class StreamManager {
     stepTracker?: StepMessageTracker,
     abortSignal?: AbortSignal
   ): Array<ReturnType<typeof stepCountIs>> {
-    const requiredPatterns = buildRequiredToolPatterns(request.toolPolicy);
+    // A required tool the launch bound disables is not offered, so it is not required either.
+    const requiredPatterns = buildBoundedRequiredToolPatterns(
+      request.toolPolicy,
+      request.toolPolicyBound,
+      Object.keys(request.tools ?? {})
+    );
 
     return [
       ({ steps }) => {

@@ -13,6 +13,7 @@ import { log } from "@/node/services/log";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { isPathInsideDir, stripTrailingSlashes } from "@/node/utils/pathUtils";
 import { getProjectName } from "@/node/utils/runtime/helpers";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /**
  * Opt-in sync of a VS Code `.code-workspace` file's `folders` list with a
@@ -89,7 +90,7 @@ async function resolveRealPathFollowingDanglingLinks(
   hopsLeft: number
 ): Promise<string> {
   try {
-    return await fsPromises.realpath(filePath);
+    return await realpathKeepingBackslash(filePath);
   } catch {
     // realpath fails on a DANGLING symlink too; follow it manually so the
     // creation path writes the link's intended target instead of atomically
@@ -109,7 +110,7 @@ async function resolveRealPathFollowingDanglingLinks(
     // File may not exist yet; resolve the parent so directory symlinks are
     // still honored, keeping the configured basename.
     try {
-      const realDir = await fsPromises.realpath(path.dirname(filePath));
+      const realDir = await realpathKeepingBackslash(path.dirname(filePath));
       return path.join(realDir, path.basename(filePath));
     } catch {
       return filePath;

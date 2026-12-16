@@ -1,3 +1,4 @@
+import { launchesTurnOf } from "@/common/utils/launchesTurn";
 import { humanId } from "human-id";
 import { assertParentAdmitsChild } from "@/node/services/creatorAdmission";
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
@@ -169,7 +170,7 @@ import {
   validateWorkspaceBranchName,
   validateWorkspaceName,
 } from "@/common/utils/validation/workspaceValidation";
-import { ensurePrivateDir, isErrnoWithCode } from "@/node/utils/fs";
+import { ensurePrivateDir, isErrnoWithCode, realpathKeepingBackslash } from "@/node/utils/fs";
 import {
   CHAT_FILE_NAME,
   CHAT_ARCHIVE_FILE_NAME,
@@ -3935,7 +3936,7 @@ export class WorkspaceService
       let timer: NodeJS.Timeout | undefined;
       try {
         return await Promise.race([
-          fsPromises.realpath(stripped),
+          realpathKeepingBackslash(stripped),
           new Promise<never>((_resolve, reject) => {
             timer = setTimeout(
               () => reject(new Error("realpath timed out")),
@@ -15716,7 +15717,8 @@ export class WorkspaceService
         muxMetadata: prepared.data.muxMetadata,
       },
       // Never queue feedback (see above): requireIdle refuses instead of queueing when busy.
-      { requireIdle: true, planReviewFeedback: true }
+      // The user's own send, so it launches its turn with the agent they chose.
+      { requireIdle: true, planReviewFeedback: true, launchesTurn: true }
     );
     if (!sent.success) {
       return Err({
@@ -16913,6 +16915,7 @@ export class WorkspaceService
             goalKind: internal?.goalKind,
             goalId: internal?.goalId,
             taskTurnKind: internal?.taskTurnKind,
+            launchesTurn: launchesTurnOf(internal),
             cancelState: internal?.cancelState,
             cancelSignal: internal?.cancelSignal,
             withdrawAcceptedOnCancel: internal?.withdrawAcceptedOnCancel,
@@ -17142,6 +17145,7 @@ export class WorkspaceService
             // A turn-end task prompt (required report) queues behind the live turn; its
             // provenance must reach the dispatched send.
             taskTurnKind: internal?.taskTurnKind,
+            launchesTurn: launchesTurnOf(internal),
             dedupeKey: internal?.queueDedupeKey,
             promoteAheadOfHiddenTurnEnd: internal?.promoteAheadOfHiddenTurnEnd,
             cancelState: internal?.cancelState,
@@ -17325,6 +17329,7 @@ export class WorkspaceService
         goalKind: internal?.goalKind,
         goalId: internal?.goalId,
         taskTurnKind: internal?.taskTurnKind,
+        launchesTurn: launchesTurnOf(internal),
         goalContinuation: internal?.goalContinuation,
         startStreamInBackground: internal?.startStreamInBackground,
         cancelState: internal?.cancelState,
@@ -17998,13 +18003,16 @@ export class WorkspaceService
           try {
             const interruptedTaskIds = await (retiring
               ? this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId, {
+                  quietStoppedOwners: true,
                   retireBashMonitorAttention: (taskId) => {
                     descendantRetirements.push(
                       this.retireStoppedDescendantBashMonitorAttention(taskId)
                     );
                   },
                 })
-              : this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId));
+              : this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId, {
+                  quietStoppedOwners: true,
+                }));
             if (interruptedTaskIds && interruptedTaskIds.length > 0) {
               log.debug("Cascade-interrupted descendant tasks on interrupt", {
                 workspaceId,
@@ -18334,6 +18342,9 @@ export class WorkspaceService
       const result = await this.sendMessage(workspaceId, claim.send.message, claim.send.options, {
         ...(identities != null && identities.length > 0 ? { sendIdentities: identities } : {}),
         resendsHeldInput: true,
+        // The user re-sends it as a new manual send with the agent it names: a launch
+        // (launchToolPolicy.ts), so the automatic sends after it run within that agent's tools.
+        launchesTurn: true,
       });
       if (result.success) session.removeHeldInput(heldInputId);
       return result;

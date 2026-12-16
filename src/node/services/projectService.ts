@@ -76,6 +76,7 @@ import {
   parseSshDirectoryTrustTarget,
   TRUST_PROJECT_FIRST_ERROR,
 } from "@/common/utils/sshDirectoryTrust";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 function orderWorkspacesForCascadeRemoval(
   workspaces: ProjectConfig["workspaces"]
@@ -357,7 +358,7 @@ function friendlyFsError(error: unknown, action: string, targetPath: string): st
 }
 
 async function resolveRealProjectPath(projectPath: string): Promise<string> {
-  return stripTrailingSlashes(await fsPromises.realpath(projectPath));
+  return stripTrailingSlashes(await realpathKeepingBackslash(projectPath));
 }
 
 async function readGitTopLevel(projectPath: string): Promise<string | null> {

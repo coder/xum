@@ -1,6 +1,7 @@
-import { lstatSync, realpathSync, renameSync, symlinkSync, unlinkSync } from "node:fs";
+import { lstatSync, renameSync, symlinkSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { resolveCliEntry, type InstallLayout } from "./installLayout";
+import { realpathKeepingBackslashSync } from "@/node/utils/fs";
 
 export function activateUpdate(layout: InstallLayout, stagedEntry: string): void {
   if (
@@ -10,7 +11,7 @@ export function activateUpdate(layout: InstallLayout, stagedEntry: string): void
     throw new Error("Server launcher changed since startup");
   }
   // A dangling launcher would brick the next start, so refuse a missing target before the swap.
-  realpathSync(stagedEntry);
+  realpathKeepingBackslashSync(stagedEntry);
   const temporary = `${layout.launcher}.${randomUUID()}.tmp`;
   symlinkSync(stagedEntry, temporary);
   try {

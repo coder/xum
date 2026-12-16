@@ -1,4 +1,5 @@
 import type { ServiceTier } from "@/common/config/schemas/providersConfig";
+import { knownFinalMessageRefFields } from "@/common/types/workspaceTurn";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import { DesktopInputCoordinator } from "@/node/services/desktop/DesktopInputCoordinator";
@@ -3571,6 +3572,9 @@ export class WorkspaceTurnManager {
       },
       {
         acceptanceOrigin: "automatic",
+        // The delegated turn runs with the agent its creator chose; the target's own automatic
+        // sends that follow it run within that agent's tools (launchToolPolicy.ts).
+        launchesTurn: true,
         startStreamInBackground: true,
         requireIdle: !queuedForExistingWorkspace,
         ...workspaceTurnSendFields(args),
@@ -3815,7 +3819,7 @@ export class WorkspaceTurnManager {
         record.reportMarkdown ?? "Workspace turn completed without final text output.",
       title: record.title,
       messageId: record.messageId,
-      finalMessageRef: record.finalMessageRef,
+      finalMessageRef: knownFinalMessageRefFields(record.finalMessageRef),
       ...this.lateAfterFields(record.handleId),
     };
   }

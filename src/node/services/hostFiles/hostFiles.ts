@@ -26,7 +26,6 @@ export interface HostFiles {
     | "open"
     | "readdir"
     | "readFile"
-    | "realpath"
     | "rename"
     | "rm"
     | "stat"
@@ -40,6 +39,9 @@ export interface HostFiles {
   ): Promise<void>;
   // Sync on purpose: configReadWrite.ts writes the providers file with writeFileAtomic.sync.
   writeFileAtomicSync(path: string, data: string | Buffer, options?: WriteFileAtomicOptions): void;
+  // Not promises.realpath: under Bun that reads `a\b` as `a/b`, so a containment check would
+  // judge another file than the read opens (realpathKeepingBackslash in src/node/utils/fs.ts).
+  realpathKeepingBackslash(path: string): Promise<string>;
 }
 
 export interface HostPaths {

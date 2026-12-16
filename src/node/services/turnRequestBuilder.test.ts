@@ -35,6 +35,7 @@ import type { HostClock } from "@/node/utils/hostClock";
 import type { EffectRunner } from "./di/effectRunner";
 import { Ok } from "@/common/types/result";
 import { nodeRuntimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
+import { configLaunchRecordStore } from "./launchToolPolicy";
 
 type TurnRequestBuilderDependencies = ConstructorParameters<typeof TurnRequestBuilder>[0];
 
@@ -54,6 +55,7 @@ async function createPreparationHarness(
   );
   const builder = new TurnRequestBuilder({
     config,
+    launchRecords: configLaunchRecordStore(config),
     providersConfigStore,
     secretsStore: new SecretsStore(config.rootDir),
     historyService,

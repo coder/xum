@@ -2070,6 +2070,24 @@ describe("redactSecretLike", () => {
       }
     );
 
+    // #8756: a key behind a closing quote inside the argument opens its value at the argument's
+    // close, and the segments glued to that value end it before a `"` that a shell pairs as an
+    // opening one. Read on from the key's value without them, the header's value goes to the end
+    // of the line, and it ends no earlier.
+    it.each([
+      [`curl -H "Cookie: 'd''token: " "g"," SEKRITSEKRIT9`, `curl -H "Cookie: [redacted]`],
+      [`curl -H "Cookie: a'token: " "g"," SEKRITSEKRIT9 -o out.txt`, `curl -H "Cookie: [redacted]`],
+      [
+        `curl -H "Cookie:  'd''token: " \\n"g"," SEKRITSEKRIT9\nnext`,
+        `curl -H "Cookie:  [redacted]\nnext`,
+      ],
+    ])(
+      "redacts the word behind a key's glued value that a shell leaves open: %s",
+      (text, redacted) => {
+        expect(redactSecretLike(text)).toBe(redacted);
+      }
+    );
+
     // #8741: the same with a raw line break, where a shell's double-quoted string goes on to the
     // next line: the word glued behind its close is still the header's argument.
     it.each(

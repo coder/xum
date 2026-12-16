@@ -87,7 +87,6 @@ const PROMISE_APIS = Object.keys({
   open: 0,
   readdir: 0,
   readFile: 0,
-  realpath: 0,
   rename: 0,
   rm: 0,
   rmdir: 0,
@@ -105,6 +104,7 @@ const MEMBER_APIS = {
   writeFileAtomic: "async",
   fsyncParentDirectory: "async",
   ensurePrivateDir: "async",
+  realpathKeepingBackslash: "async",
 } satisfies Record<Exclude<FaultApi, keyof SessionFiles["promises"]>, "sync" | "async">;
 
 const eio = (target: string) => errnoError("EIO", "write", target);

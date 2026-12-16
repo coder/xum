@@ -1,4 +1,3 @@
-import * as fs from "fs/promises";
 import * as path from "path";
 
 import {
@@ -11,6 +10,7 @@ import { SSHRuntime } from "@/node/runtime/SSHRuntime";
 import { escapeXmlAttribute } from "@/node/services/artifactInteractions";
 import { MAX_FILE_SIZE } from "@/node/services/tools/fileCommon";
 import { inspectContainmentOnRuntime } from "@/node/services/tools/runtimeSkillPathUtils";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 const MAX_MENTION_FILES = 10;
 
@@ -73,7 +73,10 @@ async function isInsideWorkspaceOnceLinksAreFollowed(
   if (runtime.location !== "local") {
     return (await inspectContainmentOnRuntime(runtime, workspacePath, filePath)).withinRoot;
   }
-  const [root, real] = await Promise.all([fs.realpath(workspacePath), fs.realpath(filePath)]);
+  const [root, real] = await Promise.all([
+    realpathKeepingBackslash(workspacePath),
+    realpathKeepingBackslash(filePath),
+  ]);
   return real.startsWith(root + path.sep);
 }
 
