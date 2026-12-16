@@ -1,46 +1,73 @@
 /**
- * The history grammar, model, driver and checks of the prompt-cache keep-warm oracle
- * (promptCacheKeepWarm.oracle.ts, whose opening comment states the laws). Test-free, so the
- * oracle file alone registers the properties.
+ * Property tests (tear) of prompt-cache keep-warm: while a workspace waits for a wake it can
+ * predict, its Anthropic cache entry is still alive when that wake's request starts, for at most
+ * one rewrite's cost, and no refresh leaves for nothing or for a stale prefix. They drive the
+ * real PromptCacheKeepWarm and its policy on a virtual clock, with each identity's real Anthropic
+ * cache wrapper around the capture around a fake network that records every request and answers
+ * with the recorded exchange's shapes (promptCacheKeepWarm.fixture.json, prompt text replaced).
  *
- * Vocabulary (ORC-009). A *request* is a chat request the driver sends through the real wire
- * chain (the Anthropic cache wrapper around the keep-warm capture around a fake network); a
- * *refresh* is a request production sends on its own. A *lineage* (model-only) is one cache
- * entry's history: the requests of one identity (route, model, endpoint) within one context
- * epoch, each body extending the last. A *wait* runs from an accepted request to the next
- * accepted request or stale event. *Pending* combines the production signals of WakeSignals:
- * a turn in progress, a live child (task, workspace turn or workflow run), an armed monitor,
- * a scheduled heartbeat.
+ * Ported from the promptCacheKeepWarm oracle (@tanstack/oracles). Its six laws (decision by
+ * Thomas Kosiewski, 2026-12-08, laws 1 to 4; Anthropic prompt caching,
+ * https://platform.claude.com/docs/en/build-with-claude/prompt-caching, read 2026-12-08: a read
+ * renews the entry, whose life counts from the start of the request that read or wrote it, and
+ * max_tokens 0 reads the prompt with empty content):
+ * - Warm at wake: for every wait during which a predictable wake is pending, if the wake's first
+ *   request starts before the spend cap stops refreshing, it finds the entry alive.
+ * - No refresh without a pending wake: with no live child, armed monitor, due heartbeat or turn
+ *   in progress, no refresh is sent.
+ * - Spend cap: a wait's refreshes stop before they cost more than one rewrite of the prefix at
+ *   its TTL's write price (ski rental); the spend Xum records is what each refresh billed.
+ * - Known wake time: with only a heartbeat pending, refresh only if bridging to it costs less
+ *   than one rewrite, never for a compact or reset heartbeat (it rebuilds the prompt).
+ * - Refresh body: the last sent body with only max_tokens 0 and stream false ("stream cannot be
+ *   true when max_tokens is 0"), same URL, method and headers (DevTools step headers aside).
+ * - Stale prefixes stay cold: after a compaction, a context replacement, or a switch of model,
+ *   route or endpoint, the old prefix is never refreshed.
+ *
+ * Limits (the oracle's): a wait with a refused or lost refresh owes no warm wake; a wake that
+ * became pending after its window opened is not judged; goal continuations and auto-retries are
+ * not wakes; the margin is a chosen constant. One simulator of Anthropic's cache per lineage
+ * reads the trace: an entry lives while less than its TTL has passed since the start of the last
+ * accepted request or refresh that read or wrote it.
  */
 
-import fc from "fast-check";
-import { pass, violation, type Observation, type Verdict } from "@tanstack/oracles";
+import { expect } from "bun:test";
+import { gen, property, type Gen } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
 import {
   PromptCacheKeepWarm,
   type CacheUsage,
 } from "@/node/services/promptCacheKeepWarm/promptCacheKeepWarm";
 import { wrapFetchWithAnthropicCacheControl } from "@/node/services/providerModelFactory";
 import type { HostClock } from "@/node/utils/hostClock";
-import fixture from "./promptCacheKeepWarm.fixture.json";
+import fixture from "@/node/services/promptCacheKeepWarm/promptCacheKeepWarm.fixture.json";
 
-export const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
-export const CACHING_DOC =
-  "Anthropic prompt caching, https://platform.claude.com/docs/en/build-with-claude/prompt-caching (read 2026-12-08)";
-export const RECORDED =
-  "the recorded live exchanges of 2026-12-08 (tests/oracles/promptCacheKeepWarm.fixture.json)";
+const WARM_AT_WAKE = "warm at wake";
+const NO_REFRESH_WITHOUT_WAKE = "no refresh without a pending wake";
+const SPEND_CAP = "spend cap";
+const KNOWN_WAKE_TIME = "known wake time";
+const REFRESH_BODY = "refresh body";
+const STALE_PREFIXES = "stale prefixes stay cold";
 
-export const WARM_AT_WAKE = "warm at wake";
-export const NO_REFRESH_WITHOUT_WAKE = "no refresh without a pending wake";
-export const SPEND_CAP = "spend cap";
-export const KNOWN_WAKE_TIME = "known wake time";
-export const REFRESH_BODY = "refresh body";
-export const STALE_PREFIXES = "stale prefixes stay cold";
+interface Observation {
+  checkpoint: string;
+  value: unknown;
+}
+/** A law's finding on one trace: undefined when the law holds, else what broke. */
+type Verdict = string | undefined;
+const pass: Verdict = undefined;
+const violation = (
+  where: string,
+  message: string,
+  law: string,
+  detail?: { actual: unknown; expected: unknown }
+): Verdict => `${law} (${where}): ${message}${detail ? ` ${JSON.stringify(detail)}` : ""}`;
 
 // ---------------------------------------------------------------------------------------------
 // The wire facts the model uses, each with its source.
 // ---------------------------------------------------------------------------------------------
 
-export type Ttl = "5m" | "1h";
+type Ttl = "5m" | "1h";
 /** "The default TTL is 5 minutes"; a 1-hour TTL is the other option (CACHING_DOC). */
 const TTL_MS: Record<Ttl, number> = { "5m": 300_000, "1h": 3_600_000 };
 /** The safety margin before expiry: a decided constant (DECISION), not a measured one. */
@@ -114,10 +141,10 @@ const DEVTOOLS_HEADERS = ["x-mux-devtools-step-id", "x-mux-devtools-run-metadata
  * before reading anything (a Stop as the reply arrives); broken after the first event; refused
  * (529); or lost before any reply.
  */
-export type RealReply = "complete" | "cancelled" | "abandoned" | "errored" | "rejected" | "lost";
-export type RefreshReply = "recorded" | "minimal" | "bare" | "refused" | "lost";
-export type HeartbeatMode = "normal" | "compact" | "reset";
-export type StepKind =
+type RealReply = "complete" | "cancelled" | "abandoned" | "errored" | "rejected" | "lost";
+type RefreshReply = "recorded" | "minimal" | "bare" | "refused" | "lost";
+type HeartbeatMode = "normal" | "compact" | "reset";
+type StepKind =
   | "request"
   | "turn-end"
   | "child-start"
@@ -130,7 +157,7 @@ export type StepKind =
   | "context-replaced"
   | "side";
 
-export interface Step {
+interface Step {
   kind: StepKind;
   afterTtls: number;
   afterMs: number;
@@ -146,7 +173,7 @@ export interface Step {
   mode: HeartbeatMode;
 }
 
-export interface History {
+interface History {
   ttl: Ttl;
   /** The first request's cached prefix (cache read + write tokens of its reply). */
   prefixTokens: number;
@@ -157,18 +184,17 @@ export interface History {
   refreshReplies: RefreshReply[];
   steps: Step[];
 }
-
-const weighted = <T extends string>(entries: [T, number][]) =>
-  fc.oneof(...entries.map(([value, weight]) => ({ arbitrary: fc.constant(value), weight })));
+const weighted = <T extends string>(entries: Array<[T, number]>): Gen<T> =>
+  gen.frequency(entries.map(([value, weight]): [number, Gen<T>] => [weight, gen.constant(value)]));
 
 /** Whole TTLs: mostly none or one, so steps land inside, around and past one entry's life. */
-const ttlsArb = fc.oneof(
-  { arbitrary: fc.constant(0), weight: 6 },
-  { arbitrary: fc.constant(1), weight: 3 },
-  { arbitrary: fc.integer({ min: 0, max: 45 }), weight: 1 }
-);
+const ttlsGen: Gen<number> = gen.frequency([
+  [6, gen.constant(0)],
+  [3, gen.constant(1)],
+  [1, gen.int(0, 45)],
+]);
 
-const stepArb: fc.Arbitrary<Step> = fc.record({
+const stepGen: Gen<Step> = gen.record({
   kind: weighted<StepKind>([
     ["request", 6],
     ["turn-end", 3],
@@ -182,9 +208,9 @@ const stepArb: fc.Arbitrary<Step> = fc.record({
     ["context-replaced", 1],
     ["side", 1],
   ]),
-  afterTtls: ttlsArb,
-  afterMs: fc.integer({ min: -1_350_000, max: 1_350_000 }),
-  identity: fc.integer({ min: 0, max: IDENTITIES.length - 1 }),
+  afterTtls: ttlsGen,
+  afterMs: gen.int(-1_350_000, 1_350_000),
+  identity: gen.int(0, IDENTITIES.length - 1),
   reply: weighted<RealReply>([
     ["complete", 6],
     ["cancelled", 1],
@@ -193,19 +219,19 @@ const stepArb: fc.Arbitrary<Step> = fc.record({
     ["rejected", 1],
     ["lost", 1],
   ]),
-  growth: fc.integer({ min: 0, max: 5000 }),
-  chunk: fc.constantFrom(3, 64, 4096),
-  inTtls: ttlsArb,
-  inMs: fc.integer({ min: -1_350_000, max: 1_350_000 }),
-  mode: fc.constantFrom<HeartbeatMode>("normal", "compact", "reset"),
+  growth: gen.int(0, 5000),
+  chunk: gen.constantFrom(3, 64, 4096),
+  inTtls: ttlsGen,
+  inMs: gen.int(-1_350_000, 1_350_000),
+  mode: gen.constantFrom<HeartbeatMode>("normal", "compact", "reset"),
 });
 
-export const historyArb: fc.Arbitrary<History> = fc.record({
-  ttl: fc.constantFrom<Ttl>("5m", "1h"),
-  prefixTokens: fc.integer({ min: 1, max: 200_000 }),
-  tailTokens: fc.integer({ min: 0, max: 64 }),
-  refreshLatencyMs: fc.constantFrom(0, 1000, 25_000),
-  refreshReplies: fc.array(
+const historyGen: Gen<History> = gen.record({
+  ttl: gen.constantFrom<Ttl>("5m", "1h"),
+  prefixTokens: gen.int(1, 200_000),
+  tailTokens: gen.int(0, 64),
+  refreshLatencyMs: gen.constantFrom(0, 1000, 25_000),
+  refreshReplies: gen.array(
     weighted<RefreshReply>([
       ["recorded", 4],
       ["minimal", 1],
@@ -215,11 +241,11 @@ export const historyArb: fc.Arbitrary<History> = fc.record({
     ]),
     { maxLength: 4 }
   ),
-  steps: fc.array(stepArb, { minLength: 1, maxLength: 8 }),
+  steps: gen.array(stepGen, { minLength: 1, maxLength: 8 }),
 });
 
 /** A step with every field at its plain value, for constructed histories. */
-export function step(kind: StepKind, afterMs: number, fields: Partial<Step> = {}): Step {
+function step(kind: StepKind, afterMs: number, fields: Partial<Step> = {}): Step {
   return {
     kind,
     afterTtls: 0,
@@ -240,14 +266,14 @@ export function step(kind: StepKind, afterMs: number, fields: Partial<Step> = {}
 // and prefix. Steps that the state does not allow (a settle with no live child) are dropped.
 // ---------------------------------------------------------------------------------------------
 
-export interface Signals {
+interface Signals {
   turn: boolean;
   children: number;
   monitors: number;
   heartbeat: { at: number; mode: HeartbeatMode } | null;
 }
 
-export type PlanOp =
+type PlanOp =
   | { kind: "request"; request: number }
   /** A compaction turn: its request carries the lineage's body plus the compaction prompt. */
   | { kind: "compaction"; identity: number; epoch: number; ordinal: number }
@@ -255,14 +281,14 @@ export type PlanOp =
   | { kind: "side"; identity: number }
   | { kind: "signals" };
 
-export interface PlanEvent {
+interface PlanEvent {
   at: number;
   op: PlanOp;
   /** The pending signals once this event is applied. */
   after: Signals;
 }
 
-export interface RequestPlan {
+interface RequestPlan {
   at: number;
   identity: number;
   reply: RealReply;
@@ -277,7 +303,7 @@ export interface RequestPlan {
   sharedTokens: number;
 }
 
-export interface Plan {
+interface Plan {
   history: History;
   ttlMs: number;
   events: PlanEvent[];
@@ -288,7 +314,7 @@ export interface Plan {
 const accepted = (reply: RealReply) => reply !== "rejected" && reply !== "lost";
 const delayOf = (ttlMs: number, ttls: number, ms: number) => Math.max(0, ttls * ttlMs + ms);
 
-export function resolve(history: History): Plan {
+function resolve(history: History): Plan {
   const ttlMs = TTL_MS[history.ttl];
   const events: PlanEvent[] = [];
   const requests: RequestPlan[] = [];
@@ -405,9 +431,9 @@ function applySignalStep(signals: Signals, s: Step, at: number, ttlMs: number): 
 // ---------------------------------------------------------------------------------------------
 
 const NO_SIGNALS: Signals = { turn: false, children: 0, monitors: 0, heartbeat: null };
-export const unknownWake = (s: Signals) => s.turn || s.children > 0 || s.monitors > 0;
-export const pending = (s: Signals) => unknownWake(s) || s.heartbeat !== null;
-export const heartbeatOnly = (s: Signals) => !unknownWake(s) && s.heartbeat !== null;
+const unknownWake = (s: Signals) => s.turn || s.children > 0 || s.monitors > 0;
+const pending = (s: Signals) => unknownWake(s) || s.heartbeat !== null;
+const heartbeatOnly = (s: Signals) => !unknownWake(s) && s.heartbeat !== null;
 
 /** The signals in force just before the events at `t`. */
 function signalsBefore(plan: Plan, t: number): Signals {
@@ -420,7 +446,7 @@ function signalsBefore(plan: Plan, t: number): Signals {
 }
 
 /** Every signal state the instant `t` shows. */
-export function signalsAt(plan: Plan, t: number): Signals[] {
+function signalsAt(plan: Plan, t: number): Signals[] {
   return [
     signalsBefore(plan, t),
     ...plan.events.filter((event) => event.at === t).map((event) => event.after),
@@ -436,7 +462,7 @@ function throughout(plan: Plan, from: number, to: number, holds: (s: Signals) =>
 }
 
 /** What one refresh and one rewrite of a request's prefix bill (CACHING_DOC pricing). */
-export function costsOf(
+function costsOf(
   plan: Plan,
   request: RequestPlan
 ): { refresh: number; rewrite: number; tail: number } {
@@ -450,9 +476,9 @@ export function costsOf(
   };
 }
 
-export type Premise = "within the TTL" | "unknown wake" | "known wake" | "not judged";
+type Premise = "within the TTL" | "unknown wake" | "known wake" | "not judged";
 
-export interface WaitExpectation {
+interface WaitExpectation {
   source: number;
   /** The next accepted request of the source's lineage, before any stale event. */
   wake: number | undefined;
@@ -467,7 +493,7 @@ export interface WaitExpectation {
   needed: number | undefined;
 }
 
-export interface Expected {
+interface Expected {
   waits: WaitExpectation[];
 }
 
@@ -476,7 +502,7 @@ const isStaleFor = (plan: Plan, event: PlanEvent, identity: number) =>
   event.op.kind === "context-replaced" ||
   (event.op.kind === "request" && plan.requests[event.op.request].identity !== identity);
 
-export function model(plan: Plan): Expected {
+function model(plan: Plan): Expected {
   const stride = plan.ttlMs - MARGIN_MS;
   const waits = plan.requests.flatMap((source, index): WaitExpectation[] => {
     if (!accepted(source.reply)) return [];
@@ -527,7 +553,7 @@ export function model(plan: Plan): Expected {
 // refresh can race the event, and the reply streams complete at the instant they start.
 // ---------------------------------------------------------------------------------------------
 
-export interface Send {
+interface Send {
   seq: number;
   at: number;
   identity: number;
@@ -537,21 +563,21 @@ export interface Send {
   url: string;
   method: string | null;
   /** Lower-cased names, sorted. */
-  headers: [string, string][];
+  headers: Array<[string, string]>;
   body: string | null;
   reply: RealReply | RefreshReply | "complete";
   /** refresh: the usage object of a 200 reply, if it had one. */
   replyUsage: Record<string, unknown> | null;
 }
 
-export interface Spend {
+interface Spend {
   seq: number;
   at: number;
   modelString: string;
   usage: CacheUsage;
 }
 
-export interface EventRecord {
+interface EventRecord {
   seq: number;
   index: number;
   kind: PlanOp["kind"];
@@ -690,7 +716,7 @@ function streamText(plan: Plan, request: RequestPlan | undefined): string {
       ephemeral_1h_input_tokens: oneHour ? written : 0,
     },
   };
-  const events: [string, unknown][] = [
+  const events: Array<[string, unknown]> = [
     [
       "message_start",
       {
@@ -735,7 +761,7 @@ function streamText(plan: Plan, request: RequestPlan | undefined): string {
 interface Answer {
   status: number;
   statusText: string;
-  headers: [string, string][];
+  headers: Array<[string, string]>;
   /** The text it sent; an errored reply breaks after it. */
   text: string;
   errored: boolean;
@@ -744,7 +770,7 @@ interface Answer {
   cancelled: boolean;
 }
 
-const sortedHeaders = (headers: Headers): [string, string][] =>
+const sortedHeaders = (headers: Headers): Array<[string, string]> =>
   Array.from(headers.entries(), ([name, value]): [string, string] => [
     name.toLowerCase(),
     value,
@@ -855,7 +881,7 @@ const normalizedBody = (body: string): string | undefined => {
   }
 };
 
-export async function drive(
+async function drive(
   plan: Plan,
   observe: (checkpoint: string, value: unknown) => void
 ): Promise<void> {
@@ -869,7 +895,7 @@ export async function drive(
   let refreshCount = 0;
   const bodies = new Map<string, number>();
 
-  const inflight: Promise<void>[] = [];
+  const inflight: Array<Promise<void>> = [];
   const errors: string[] = [];
   const keepWarm = new PromptCacheKeepWarm({
     clock,
@@ -925,7 +951,7 @@ export async function drive(
           const reply = request?.reply ?? "complete";
           record(reply, null);
           if (flag.kind === "real")
-            bodies.set(`${identity}\0${normalizedBody(body ?? "")}`, flag.request);
+            bodies.set(`${identity}\0${String(normalizedBody(body ?? ""))}`, flag.request);
           if (reply === "lost") throw new TypeError("fetch failed");
           const sent =
             reply === "rejected"
@@ -950,7 +976,7 @@ export async function drive(
           });
         }
         const reply = plan.history.refreshReplies[refreshCount++] ?? "recorded";
-        const source = bodies.get(`${identity}\0${normalizedBody(body ?? "")}`);
+        const source = bodies.get(`${identity}\0${String(normalizedBody(body ?? ""))}`);
         const prefixTokens = source === undefined ? 0 : plan.requests[source].prefixTokens;
         const replyBody = refreshReplyBody(reply, prefixTokens, plan.history.tailTokens);
         const accepted = reply !== "refused" && reply !== "lost";
@@ -1153,8 +1179,8 @@ export async function drive(
 const ofCheckpoint = <T>(trace: readonly Observation[], checkpoint: string) =>
   trace.filter((o) => o.checkpoint === checkpoint).map((o) => o.value as T);
 
-export const sendsOf = (trace: readonly Observation[]) => ofCheckpoint<Send>(trace, "send");
-export const spendsOf = (trace: readonly Observation[]) => ofCheckpoint<Spend>(trace, "spend");
+const sendsOf = (trace: readonly Observation[]) => ofCheckpoint<Send>(trace, "send");
+const spendsOf = (trace: readonly Observation[]) => ofCheckpoint<Spend>(trace, "spend");
 const eventsOf = (trace: readonly Observation[]) => ofCheckpoint<EventRecord>(trace, "event");
 const refreshAccepted = (reply: Send["reply"]) => reply !== "refused" && reply !== "lost";
 
@@ -1173,7 +1199,7 @@ interface Simulation {
   refreshes: SimulatedRefresh[];
 }
 
-export function simulate(plan: Plan, trace: readonly Observation[]): Simulation {
+function simulate(plan: Plan, trace: readonly Observation[]): Simulation {
   const touched = new Map<string, number>();
   const lastAccepted = new Map<number, number>();
   const warm = new Map<number, boolean>();
@@ -1213,11 +1239,7 @@ const errorVerdict = (trace: readonly Observation[], law: string): Verdict | und
 };
 const offset = (at: number) => `+${at - START_MS} ms`;
 
-export function checkWarmAtWake(
-  plan: Plan,
-  trace: readonly Observation[],
-  expected: Expected
-): Verdict {
+function checkWarmAtWake(plan: Plan, trace: readonly Observation[], expected: Expected): Verdict {
   const failed = errorVerdict(trace, WARM_AT_WAKE);
   if (failed) return failed;
   const sim = simulate(plan, trace);
@@ -1237,7 +1259,7 @@ export function checkWarmAtWake(
   return pass;
 }
 
-export function checkNoRefreshWithoutWake(plan: Plan, trace: readonly Observation[]): Verdict {
+function checkNoRefreshWithoutWake(plan: Plan, trace: readonly Observation[]): Verdict {
   const failed = errorVerdict(trace, NO_REFRESH_WITHOUT_WAKE);
   if (failed) return failed;
   for (const send of sendsOf(trace)) {
@@ -1264,7 +1286,7 @@ function usageOfReply(raw: Record<string, unknown> | null): CacheUsage {
   };
 }
 
-export function checkSpendCap(plan: Plan, trace: readonly Observation[]): Verdict {
+function checkSpendCap(plan: Plan, trace: readonly Observation[]): Verdict {
   const failed = errorVerdict(trace, SPEND_CAP);
   if (failed) return failed;
   const spent = new Map<number, number>();
@@ -1302,7 +1324,7 @@ export function checkSpendCap(plan: Plan, trace: readonly Observation[]): Verdic
       );
 }
 
-export function checkKnownWakeTime(plan: Plan, trace: readonly Observation[]): Verdict {
+function checkKnownWakeTime(plan: Plan, trace: readonly Observation[]): Verdict {
   const failed = errorVerdict(trace, KNOWN_WAKE_TIME);
   if (failed) return failed;
   const stride = plan.ttlMs - MARGIN_MS;
@@ -1333,10 +1355,10 @@ export function checkKnownWakeTime(plan: Plan, trace: readonly Observation[]): V
   return pass;
 }
 
-const headersWithout = (headers: [string, string][], names: string[]) =>
+const headersWithout = (headers: Array<[string, string]>, names: string[]) =>
   headers.filter(([name]) => !names.includes(name));
 
-export function checkRefreshBody(plan: Plan, trace: readonly Observation[]): Verdict {
+function checkRefreshBody(plan: Plan, trace: readonly Observation[]): Verdict {
   const failed = errorVerdict(trace, REFRESH_BODY);
   if (failed) return failed;
   const lastAccepted = new Map<number, Send>();
@@ -1364,7 +1386,7 @@ export function checkRefreshBody(plan: Plan, trace: readonly Observation[]): Ver
     if (send.body !== expectedBody) {
       return violation(
         "refresh",
-        `the refresh at ${at} is not request ${source.request}'s body with max_tokens 0 and stream false`,
+        `the refresh at ${at} is not request ${String(source.request)}'s body with max_tokens 0 and stream false`,
         REFRESH_BODY,
         {
           actual: send.body,
@@ -1380,7 +1402,7 @@ export function checkRefreshBody(plan: Plan, trace: readonly Observation[]): Ver
     ) {
       return violation(
         "refresh",
-        `the refresh at ${at} left request ${source.request}'s wire (method, URL or headers)`,
+        `the refresh at ${at} left request ${String(source.request)}'s wire (method, URL or headers)`,
         REFRESH_BODY,
         {
           actual: { method: send.method, url: send.url, headers: send.headers },
@@ -1403,7 +1425,7 @@ export function checkRefreshBody(plan: Plan, trace: readonly Observation[]): Ver
   return pass;
 }
 
-export function checkStalePrefixes(plan: Plan, trace: readonly Observation[]): Verdict {
+function checkStalePrefixes(plan: Plan, trace: readonly Observation[]): Verdict {
   const failed = errorVerdict(trace, STALE_PREFIXES);
   if (failed) return failed;
   const sends = sendsOf(trace);
@@ -1447,7 +1469,7 @@ export function checkStalePrefixes(plan: Plan, trace: readonly Observation[]): V
     if (stale !== undefined) {
       return violation(
         "refresh",
-        `the refresh at ${at} resends request ${source.request}'s prefix after a ${stale === "real" ? "switch to another route, endpoint or model" : stale}`,
+        `the refresh at ${at} resends request ${String(source.request)}'s prefix after a ${stale === "real" ? "switch to another route, endpoint or model" : stale}`,
         STALE_PREFIXES
       );
     }
@@ -1462,7 +1484,7 @@ export function checkStalePrefixes(plan: Plan, trace: readonly Observation[]): V
 // allows exactly 25 refreshes and its bridges reach exact equality.
 // ---------------------------------------------------------------------------------------------
 
-export const STATES = {
+const STATES = {
   withinTtl: "a wake within the TTL",
   atWindow: "a wake at the window",
   atExpiry: "a wake at expiry",
@@ -1513,261 +1535,8 @@ export const STATES = {
   secondAccount: "a second account's refresh",
   hourRefresh: "a 1h refresh",
 } as const;
-export const ALL_STATES: string[] = Object.values(STATES);
-export const measuredBesides = (states: readonly string[]) =>
-  ALL_STATES.filter((state) => !states.includes(state));
 
-/** The last refresh the cap allows, each sent margin before expiry. */
-const lastDueOf = (plan: Plan, wait: WaitExpectation) => wait.horizon - plan.ttlMs;
-
-/** Whether a refresh of the wait's prefix would come due at or after `t`, while a wake is pending. */
-function refreshDueAfter(plan: Plan, wait: WaitExpectation, t: number): boolean {
-  const source = plan.requests[wait.source];
-  const stride = plan.ttlMs - MARGIN_MS;
-  const windowStart = source.at + stride;
-  const onSchedule = t <= windowStart || throughout(plan, windowStart, t, unknownWake);
-  return onSchedule && t <= lastDueOf(plan, wait) && throughout(plan, t, t + stride, unknownWake);
-}
-
-function switchStates(from: number, to: RequestPlan): string[] {
-  const [a, b] = [IDENTITIES[from], IDENTITIES[to.identity]];
-  return [
-    ...(a.modelString === b.modelString ? [] : [STATES.modelSwitch]),
-    ...(a.url === b.url ? [] : [STATES.endpointSwitch]),
-    ...(a.route === b.route ? [] : [STATES.routeSwitch]),
-    ...(accepted(to.reply) ? [] : [STATES.rejectedSwitch]),
-  ];
-}
-
-function waitStates(plan: Plan, wait: WaitExpectation): string[] {
-  const source = plan.requests[wait.source];
-  const windowStart = source.at + plan.ttlMs - MARGIN_MS;
-  const expiry = source.at + plan.ttlMs;
-  const endAt = wait.end === undefined ? plan.endAt : plan.events[wait.end].at;
-  const states: string[] = [];
-  const add = (holds: boolean, ...names: string[]) => holds && states.push(...names);
-  const first = signalsBefore(plan, windowStart);
-  if (wait.wake !== undefined) {
-    const wake = plan.requests[wait.wake];
-    const unknownWarm = wait.premise === "unknown wake" && wait.warmRequired;
-    const between = plan.requests.filter(
-      (r) => r.at > source.at && r.at < wake.at && r.identity === source.identity
-    );
-    add(wait.premise === "within the TTL", STATES.withinTtl);
-    add(wait.premise === "within the TTL" && wake.at === windowStart, STATES.atWindow);
-    add(unknownWarm && wake.at === expiry, STATES.atExpiry);
-    add(unknownWarm && wake.at > expiry && first.turn, STATES.turnPastTtl);
-    add(unknownWarm && wake.at > expiry && !first.turn && first.children > 0, STATES.childPastTtl);
-    add(
-      unknownWarm && wake.at > expiry && !first.turn && first.children === 0,
-      STATES.monitorPastTtl
-    );
-    add(unknownWarm && wake.at > expiry && plan.history.ttl === "1h", STATES.hourPastTtl);
-    add(
-      unknownWarm && plan.history.ttl === "1h" && wake.at - source.at > 26 * plan.ttlMs,
-      STATES.hourDayLater
-    );
-    add(
-      unknownWarm && wait.horizon > expiry && wait.horizon - wake.at <= 1000,
-      STATES.beforeHorizon
-    );
-    add(
-      wait.premise === "unknown wake" && wake.at >= wait.horizon && wake.at - wait.horizon < 1000,
-      STATES.atHorizon
-    );
-    add(
-      unknownWarm &&
-        wake.at > windowStart &&
-        plan.events.some((e) => e.op.kind === "side" && e.at > source.at && e.at < wake.at),
-      STATES.sideInWait
-    );
-    add(
-      unknownWarm && wake.at > expiry && between.some((r) => r.reply === "rejected"),
-      STATES.rejectedInWait
-    );
-    add(
-      unknownWarm && wake.at > expiry && between.some((r) => r.reply === "lost"),
-      STATES.lostInWait
-    );
-    add(unknownWarm && wake.at > expiry && source.reply === "cancelled", STATES.cancelledSource);
-    add(unknownWarm && wake.at > expiry && source.reply === "abandoned", STATES.abandonedSource);
-    add(unknownWarm && wake.at > expiry && source.reply === "errored", STATES.erroredSource);
-    add(unknownWarm && wake.at > expiry && source.chunk === 3, STATES.chunkedStart);
-    if (wait.premise === "known wake" && wait.needed !== undefined) {
-      const { refresh, rewrite } = costsOf(plan, source);
-      add(wait.warmRequired && wake.at > expiry, STATES.bridged);
-      add(wait.warmRequired && wake.at > windowStart && wake.at < expiry, STATES.beforeExpiry);
-      add(wait.needed * refresh === rewrite, STATES.bridgeEqualsRewrite);
-      add(
-        wait.warmRequired && wait.needed >= 1 && (wait.needed + 1) * refresh >= rewrite,
-        STATES.bridgeUnderRewrite
-      );
-    }
-  }
-  if (endAt > windowStart) {
-    add(
-      signalsAt(plan, windowStart).every((s) => !pending(s)),
-      STATES.idle
-    );
-    const heartbeat = heartbeatOnly(first) ? first.heartbeat : null;
-    add(heartbeat?.mode === "compact" && heartbeat.at > windowStart, STATES.compactHeartbeat);
-    add(heartbeat?.mode === "reset" && heartbeat.at > windowStart, STATES.resetHeartbeat);
-    const keptUntil = Math.min(endAt, wait.horizon);
-    add(
-      unknownWake(first) &&
-        plan.events.some((e) => e.at > windowStart && e.at < keptUntil && !pending(e.after)),
-      STATES.pendingEnds
-    );
-    const capReached =
-      wait.horizon > expiry &&
-      endAt >= wait.horizon &&
-      throughout(plan, windowStart, wait.horizon, unknownWake);
-    add(capReached, STATES.capReached);
-    add(capReached && plan.history.tailTokens > 0, STATES.capWithTail);
-    add(capReached && source.reply === "cancelled", STATES.capAfterCancel);
-    const lastCall = wait.horizon - MARGIN_MS;
-    add(
-      wait.horizon > expiry &&
-        endAt > lastCall &&
-        unknownWake(first) &&
-        throughout(plan, windowStart, lastCall, pending) &&
-        signalsAt(plan, lastCall).every(
-          (s) =>
-            heartbeatOnly(s) && s.heartbeat?.mode === "normal" && s.heartbeat.at >= wait.horizon
-        ),
-      STATES.heartbeatPastHorizon
-    );
-  }
-  if (wait.wake === undefined && wait.end !== undefined) {
-    const event = plan.events[wait.end];
-    if (refreshDueAfter(plan, wait, event.at)) {
-      add(event.op.kind === "compaction", STATES.compaction);
-      add(event.op.kind === "context-replaced", STATES.contextReplaced);
-      if (event.op.kind === "request")
-        states.push(...switchStates(source.identity, plan.requests[event.op.request]));
-    }
-  }
-  return states;
-}
-
-/** States of the plan's events alone: refused requests and stale events next to replies. */
-function eventStates(plan: Plan): string[] {
-  const stride = plan.ttlMs - MARGIN_MS;
-  const states: string[] = [];
-  plan.requests.forEach((request, index) => {
-    if (accepted(request.reply)) return;
-    const before = plan.requests
-      .slice(0, index)
-      .filter((r) => r.lineage === request.lineage && accepted(r.reply))
-      .at(-1);
-    // The refused request starts a turn: pending from just after it.
-    if (
-      before === undefined ||
-      !throughout(plan, request.at + 1, request.at + 2 * stride, unknownWake)
-    )
-      return;
-    if (request.at > before.at + plan.ttlMs) states.push(STATES.refusedAfterExpiry);
-    if (request.at === before.at + plan.ttlMs) states.push(STATES.refusedAtExpiry);
-  });
-  plan.events.forEach((event, index) => {
-    const previous = plan.events[index - 1];
-    if (
-      event.op.kind !== "compaction" ||
-      previous?.op.kind !== "request" ||
-      previous.at !== event.at ||
-      !accepted(plan.requests[previous.op.request].reply) ||
-      plan.requests[previous.op.request].ordinal === 0 ||
-      !throughout(plan, event.at + 1, event.at + 2 * stride, unknownWake)
-    ) {
-      return;
-    }
-    states.push(STATES.compactionWhileStreaming);
-    const next = plan.events.slice(index + 1).find((e) => e.op.kind === "request");
-    if (
-      next?.op.kind === "request" &&
-      !accepted(plan.requests[next.op.request].reply) &&
-      next.at < event.at + stride
-    ) {
-      states.push(STATES.compactionThenRefused);
-    }
-  });
-  return states;
-}
-
-function traceStates(plan: Plan, trace: readonly Observation[]): string[] {
-  const sends = sendsOf(trace);
-  const refreshes = simulate(plan, trace).refreshes;
-  const recordedBody = JSON.stringify(fixture.refreshRequest.body);
-  const latency = plan.history.refreshLatencyMs;
-  const states: string[] = [];
-  const add = (holds: boolean, name: string) => holds && states.push(name);
-  add(
-    refreshes.some((r) => r.send.reply === "refused"),
-    STATES.refusedRefresh
-  );
-  add(
-    refreshes.some((r) => r.send.reply === "lost"),
-    STATES.lostRefresh
-  );
-  add(
-    refreshes.some((r) => r.send.reply === "bare"),
-    STATES.bareReply
-  );
-  add(
-    refreshes.some((r) => r.send.reply === "minimal"),
-    STATES.minimalReply
-  );
-  add(
-    refreshes.some((r) =>
-      sends.some((s) => s.kind === "real" && s.seq > r.send.seq && s.at < r.send.at + latency)
-    ),
-    STATES.duringRefresh
-  );
-  // The refused or lost request hands the capture back while the refresh is still out.
-  add(
-    refreshes.some((r) =>
-      sends.some(
-        (s) =>
-          s.kind === "real" &&
-          s.request !== null &&
-          !accepted(plan.requests[s.request].reply) &&
-          s.identity === r.send.identity &&
-          s.seq > r.send.seq &&
-          s.at < r.send.at + latency
-      )
-    ),
-    STATES.failedDuringRefresh
-  );
-  add(
-    refreshes.some(
-      (r) => r.send.body !== null && JSON.stringify(JSON.parse(r.send.body)) === recordedBody
-    ),
-    STATES.recorded
-  );
-  add(
-    refreshes.some((r) => r.source !== undefined && plan.requests[r.source].ordinal >= 1),
-    STATES.laterRequest
-  );
-  add(
-    refreshes.some((r) => r.send.identity === 3),
-    STATES.secondAccount
-  );
-  add(plan.history.ttl === "1h" && refreshes.length > 0, STATES.hourRefresh);
-  return states;
-}
-
-export function reached(plan: Plan, trace: readonly Observation[], expected: Expected): string[] {
-  return [
-    ...new Set([
-      ...expected.waits.flatMap((wait) => waitStates(plan, wait)),
-      ...eventStates(plan),
-      ...traceStates(plan, trace),
-    ]),
-  ];
-}
-
-/** A step list as [kind, ms after the previous step, fields]; `inMs` is a heartbeat's delay. */
-type Script = [StepKind, number, (Partial<Step> & { dueInMs?: number })?][];
+type Script = Array<[StepKind, number, (Partial<Step> & { dueInMs?: number })?]>;
 
 /** Splits a delay into whole TTLs plus a rest, within the step arbitrary's bounds. */
 function split(ttl: Ttl, ms: number): [number, number] {
@@ -1776,11 +1545,7 @@ function split(ttl: Ttl, ms: number): [number, number] {
 }
 
 /** A history from a script, with the generated base's sizes unless `fields` replaces them. */
-export function built(
-  base: History,
-  fields: Partial<Omit<History, "steps">>,
-  script: Script
-): History {
+function built(base: History, fields: Partial<Omit<History, "steps">>, script: Script): History {
   const history = { ...base, refreshReplies: [], ...fields };
   return {
     ...history,
@@ -1808,13 +1573,13 @@ const heartbeatWaits = (dueInMs: number, mode: HeartbeatMode = "normal"): Script
   ["heartbeat", 1, { dueInMs: dueInMs - 2, mode }],
 ];
 
-export interface Construction {
+interface Construction {
   name: string;
   enters: string[];
   build: (base: History) => History;
 }
 
-export const HISTORIES: Construction[] = [
+const HISTORIES: Construction[] = [
   {
     name: "a turn waits past the TTL",
     enters: [STATES.turnPastTtl],
@@ -2196,82 +1961,48 @@ export const HISTORIES: Construction[] = [
 ];
 
 /** The constructions that enter any of `states`, each declaring only those. */
-export const declaring = (states: readonly string[]): Construction[] =>
-  HISTORIES.filter((history) => history.enters.some((state) => states.includes(state))).map(
-    (history) => ({
-      ...history,
-      enters: history.enters.filter((state) => states.includes(state)),
-    })
-  );
 
-// ---------------------------------------------------------------------------------------------
-// Wrong answers for the calibrations: traces corrupted the way a broken keep-warm would send.
-// ---------------------------------------------------------------------------------------------
+// --- The property -----------------------------------------------------------------------------
 
-const timeOf = (plan: Plan, observation: Observation): number => {
-  const value = observation.value as { at?: number; index?: number };
-  if (observation.checkpoint === "event") return plan.events[value.index!].at;
-  return value.at ?? Number.POSITIVE_INFINITY;
-};
-const seqOf = (observation: Observation) => (observation.value as { seq?: number }).seq ?? 0;
+/** Two bases for the constructions, as the oracle's generated bases vary their sizes. */
+const BASES: History[] = [
+  {
+    ttl: "5m",
+    prefixTokens: 120_000,
+    tailTokens: 12,
+    refreshLatencyMs: 1000,
+    refreshReplies: [],
+    steps: [],
+  },
+  {
+    ttl: "1h",
+    prefixTokens: 3_000,
+    tailTokens: 0,
+    refreshLatencyMs: 0,
+    refreshReplies: [],
+    steps: [],
+  },
+];
+const CONSTRUCTED: History[] = HISTORIES.flatMap((construction) =>
+  BASES.map((base) => construction.build(base))
+);
 
-/** The trace with one more send, placed by time after everything at or before it. */
-export function withSend(
-  trace: readonly Observation[],
-  plan: Plan,
-  send: Omit<Send, "seq">
-): Observation[] {
-  const position = trace.filter((o) => timeOf(plan, o) <= send.at).length;
-  const before = trace.slice(0, position);
-  const seq = (before.length === 0 ? 0 : seqOf(before[before.length - 1])) + 0.5;
-  return [...before, { checkpoint: "send", value: { ...send, seq } }, ...trace.slice(position)];
-}
+const keepWarmProperty = property(historyGen, async (history, cx) => {
+  const plan = resolve(history);
+  const expected = model(plan);
+  const trace: Observation[] = [];
+  await drive(plan, (checkpoint, value) => trace.push({ checkpoint, value }));
+  cx.collect(sendsOf(trace).some((send) => send.kind === "refresh") ? "refreshed" : "no refresh");
+  expect(checkWarmAtWake(plan, trace, expected), "warm-at-wake").toBeUndefined();
+  expect(checkNoRefreshWithoutWake(plan, trace), "no-refresh-without-a-wake").toBeUndefined();
+  expect(checkSpendCap(plan, trace), "spend-cap").toBeUndefined();
+  expect(checkKnownWakeTime(plan, trace), "known-wake-time").toBeUndefined();
+  expect(checkRefreshBody(plan, trace), "refresh-body").toBeUndefined();
+  expect(checkStalePrefixes(plan, trace), "stale-prefixes-stay-cold").toBeUndefined();
+});
 
-/** A refresh as production should build it, of the last accepted request `identity` sent before `at`. */
-export function refreshOf(
-  trace: readonly Observation[],
-  plan: Plan,
-  at: number,
-  identity = 0
-): Omit<Send, "seq"> {
-  const source = sendsOf(trace)
-    .filter(
-      (s) =>
-        s.kind === "real" &&
-        s.identity === identity &&
-        s.at <= at &&
-        s.request !== null &&
-        accepted(plan.requests[s.request].reply)
-    )
-    .at(-1)!;
-  return {
-    ...source,
-    at,
-    kind: "refresh",
-    request: null,
-    body: JSON.stringify({
-      ...(JSON.parse(source.body!) as object),
-      max_tokens: 0,
-      stream: false,
-    }),
-    headers: headersWithout(source.headers, DEVTOOLS_HEADERS),
-    reply: "recorded",
-    replyUsage: null,
-  };
-}
-
-/** The trace with every refresh send replaced by `f`'s result (dropped when it returns undefined). */
-export function mapRefreshes(
-  trace: readonly Observation[],
-  f: (send: Send) => Send | undefined
-): Observation[] {
-  return trace.flatMap((o) => {
-    if (o.checkpoint !== "send" || (o.value as Send).kind !== "refresh") return [o];
-    const send = f(o.value as Send);
-    return send === undefined ? [] : [{ checkpoint: "send", value: send }];
-  });
-}
-
-/** The window start of the plan's first request. */
-export const firstWindow = (plan: Plan) => plan.requests[0].at + plan.ttlMs - MARGIN_MS;
-export { MARGIN_MS };
+propTest(
+  "a predictable wake finds its prompt cache warm, within one rewrite's spend, and no refresh leaves for nothing or a stale prefix",
+  { seed: 1, maxRuns: 60, timeout: 60_000 },
+  CONSTRUCTED.reduce((p, history) => p.example([history]), keepWarmProperty)
+);

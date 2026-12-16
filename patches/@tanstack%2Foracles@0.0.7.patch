@@ -1,0 +1,54 @@
+diff --git a/oracle-gaps/mutation-switch.cjs b/oracle-gaps/mutation-switch.cjs
+index 57a6e81a01f7fdf3f036d33651f001b17291ea05..312da76971bfbe8724a53a66aaa63cb3225c24c4 100644
+--- a/oracle-gaps/mutation-switch.cjs
++++ b/oracle-gaps/mutation-switch.cjs
+@@ -11,6 +11,9 @@ module.exports = function mutationSwitch({
+   const NO_ARGUMENTS = Object.freeze([])
+   const primitive = (value) =>
+     value === null || (typeof value !== 'object' && typeof value !== 'function')
++  let leftValue
++  // schemata.mjs's `logical` map: the operator each logical mutant puts in force.
++  const logicalSwap = { '||': `&&`, '&&': `||`, '??': `&&` }
+   // The > swap uses compare's >= default; a separate mapping is redundant.
+   const swapped = {
+     '===': `!==`,
+@@ -42,6 +45,23 @@ module.exports = function mutationSwitch({
+       return id === active
+     },
+     v: (value) => value,
++    // A logical operator whose left operand is read once: whether the operator in force (its
++    // swap when this mutant is active) short-circuits on `value`. When it does, the caller
++    // reads `value` back through lv() right away, before any other code runs.
++    lg(id, value, op) {
++      hit(id)
++      infect(id)
++      const inForce = id === active ? logicalSwap[op] : op
++      leftValue = value
++      if (inForce === `||`) return Boolean(value)
++      if (inForce === `&&`) return !value
++      return value !== null && value !== undefined
++    },
++    lv() {
++      const value = leftValue
++      leftValue = undefined
++      return value
++    },
+     cmp(id, a, b, op) {
+       hit(id)
+       if (active === null) operand(id, a, b)
+diff --git a/oracle-gaps/schemata.mjs b/oracle-gaps/schemata.mjs
+index 09fe0676f043433a8284ad0c3bc93fc0d8e085b0..2b6b43c7ee28f57b7e73df2145aa3794c92c3a5d 100644
+--- a/oracle-gaps/schemata.mjs
++++ b/oracle-gaps/schemata.mjs
+@@ -1228,7 +1228,10 @@ export function instrument(ts, path, text, source, offset = 0) {
+       const right = emitted.get(node.right).text
+       if (comparisons.has(op))
+         return `${G}.cmp(${ids.binary}, ${left}, ${right}, '${op}')`
+-      return `${G}.v(${G}.m(${ids.binary}) ? (${left} ${logical.get(op)} ${right}) : (${left} ${op} ${right}))`
++      // Both the operator and its swap read the left operand once, first: emit it once, or
++      // each operator of a chain doubles the text of every operand to its left. lg decides
++      // whether the operator in force short-circuits on that value; lv returns it.
++      return `${G}.v(${G}.lg(${ids.binary}, ${left}, '${op}') ? ${G}.lv() : (${right}))`
+     }
+     if (ids.arith !== undefined) {
+       const op = node.operatorToken.getText(file)

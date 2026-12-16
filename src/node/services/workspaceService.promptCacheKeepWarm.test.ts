@@ -5,7 +5,7 @@ import { createMockAIService, createWorkspaceServiceForTest } from "./workspaceS
 
 // Prompt-cache keep-warm resends a workspace's last Anthropic request. Once the history that
 // request was built from is replaced, or the workspace goes away, that prefix is stale and must
-// be forgotten (law "stale prefixes stay cold" in tests/oracles/promptCacheKeepWarm.oracle.ts).
+// be forgotten (law "stale prefixes stay cold" in promptCacheKeepWarm/promptCacheKeepWarm.tear.test.ts).
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {

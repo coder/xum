@@ -1,125 +1,86 @@
 /**
- * This oracle owns the promise that the stage which turns a chat's model messages into a provider
- * request (`sanitizeAssistantModelMessages`, then `transformModelMessages`) builds a request the
- * provider accepts and replays each response as it was sent. It checks the request body that the
- * real Anthropic and OpenAI SDKs build from the stage's output, and the user messages of the
- * DeepSeek, OpenAI-compatible and Google SDKs' bodies, and owns both functions and the transform's
- * passes.
+ * Property tests (tear) of the stage that turns a chat's model messages into a provider request
+ * (`sanitizeAssistantModelMessages`, then `transformModelMessages`): it builds a request the
+ * provider accepts and replays each response as it was sent. They check the request body that
+ * the real Anthropic and OpenAI SDKs build from the stage's output (through a fake fetch), and
+ * the user messages of the DeepSeek, OpenAI-compatible and Google SDKs' bodies.
  *
- * ```ts
- * stage(history, config) // → a request body the SDK builds without throwing
- * stage([user, step(P1, A, P2, B), results(A, B)]) // → assistant[P1, A, P2, B] user[result A, result B]
- * stage([step(A), user, step(B), results(B, A)]) // → B and its result only: A was not answered in place
- * stage([user("a"), user("b")], "anthropic") // → one user message, text blocks "a" and "b"
- * stage([user("a"), user("b")], "openai") // → two user input items, "a" then "b"
- * stage([user("a"), user("b")], "google") // → one user message, parts "a" and "b"
- * stage([user("a"), user("b")], "deepseek") // → one user message, "a\nb"
- * stage([user, step(text, P1, A), results(A)], "manual") // → assistant[P1, text, A]
- * stage([user, step(text, P1, A), results(A)], "adaptive") // → assistant[text, P1, A]
- * stage([poll(t1), waiting(t1), poll(t1), waiting(t1)]) // → both polls and both results
- * stage([user, step(text), summary(text)], "anthropic") // → one assistant message, both texts
- * transformModelMessages(input, provider) // → input as it was
- * ```
+ * Ported from the modelMessageTransform oracle (@tanstack/oracles). Its laws, each with its
+ * authority (decisions by Thomas Kosiewski: 2026-12-05 L4, P-DQ4, P-DQ5 A, P-DQ6 B, F7;
+ * 2026-12-06 PT-L8; 2026-12-08 class 3 and separate user blocks; 2026-12-09 OpenAI user items;
+ * 2026-12-10 F3 option A):
+ * - No throw: for every history, well-formed or corrupt, and every config, the stage returns and
+ *   the SDK builds the request (AGENTS.md: invalid persisted state never reaches a provider
+ *   request; the SDK refuses a call without its result, MissingToolResultsError).
+ * - Tool calls answered in place: every tool_use is answered in the next message, its results
+ *   come first there, and the wire's calls are exactly the calls answered in place
+ *   (https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls: "Tool result
+ *   blocks must immediately follow their corresponding tool use blocks"; OpenAI function calling).
+ * - No empty block: no empty message, no empty or whitespace-only assistant text block but the
+ *   final assistant message's (Messages API TextBlockParam minLength 1; observed API errors).
+ * - User text stays: every user text and file reaches the wire whole and in order; user rows
+ *   that meet are separate blocks of one message on Anthropic, separate input items on OpenAI.
+ * - User rows on other wires: one user message; separate blocks on Google, texts joined with
+ *   "\n" where text meets text on DeepSeek and OpenAI-compatible chat APIs.
+ * - Thinking goes back unchanged: with Anthropic thinking on, the thinking and redacted_thinking
+ *   blocks are exactly the replayable ones, with text, signature and order (Messages API:
+ *   "Thinking blocks must be passed back unmodified and in their original order").
+ * - One response, one message: each step reaches the wire as the SDK sent it within its turn,
+ *   its results first in the next message; only manual thinking moves the open turn's first
+ *   thinking to its front ("add the response's content unchanged as an assistant message").
+ * - Every poll stays: every task_await call and result reaches the wire as the history holds it.
+ * - Assistant text merges: on Anthropic, no text-only assistant message right after an
+ *   assistant message without a tool call ("Consecutive ... turns ... will be combined").
+ * - Input stays as given: the stage leaves its input as it was (messagePipeline.ts: "Avoid
+ *   mutating the original message").
  *
- * Why must a response that calls two tools, thinking before each call, come back as one assistant
- * message? Inside its turn, every later step's request repeated it as the SDK built it: the
- * response's content unchanged as one assistant message, then one tool result for each call. The
- * next turn rebuilds the same response from chat.jsonl. Cut at the thinking block between the
- * calls, two parallel calls replay as two rounds, the prompt cache misses from there, and on
- * models that bind thinking to its prefix the second block's prefix is not the one it was signed
- * against.
- *
- * Three parts make the behavior. The step: one model message per response, which the history
- * rebuild produces by restoring each row's step boundaries before conversion, with its tool
- * message right after it. Answered in place: a call is answered only by a result in the tool
- * message right after its step. The open turn: the assistant messages after the last user message
- * that no tool result joins, which is the turn a request continues ("A tool-use loop is one
- * assistant turn").
- *
- * For every history, well-formed or corrupt, and every config: the stage returns and the SDK builds
- * the request ("no throw"); every tool_use is answered in the next message, every tool_result
- * answers a tool_use in the message before it and precedes the message's other blocks, and the calls
- * on the wire are exactly the calls answered in place ("tool calls answered in place"); no message is
- * empty and no text block is empty or, in assistant text, whitespace only, the final assistant
- * message excepted ("no empty block"); every user text and file reaches the wire whole and in order,
- * and user rows that meet become separate blocks of one message on Anthropic and separate user
- * input items on OpenAI, so a request after them repeats the earlier row's blocks byte for byte
- * ("user text stays"); on the other wires, user rows that meet become one message: separate blocks
- * where the wire's SDK sends each part as its own block (Google), and texts joined with "\n" where
- * text meets text where it flattens text parts or sends a lone text part as a string (DeepSeek, an
- * OpenAI-compatible chat API), so the earlier row's blocks or text stay a prefix and string
- * content stays a string ("user rows on other wires"); with
- * Anthropic thinking on, the thinking and redacted_thinking blocks are exactly the history's
- * replayable blocks, with their text, signature and order ("thinking goes back
- * unchanged"); each step reaches the wire as the SDK sent it within its turn, minus what the stage
- * removes, with its tool results first in the next message, and only manual thinking moves the
- * thinking of the open turn's first message to its front ("one response, one message"); every
- * `task_await` call and result reaches the wire as the history holds it, runs of identical polls
- * whose results show every task still waiting with no output included ("every poll stays");
- * with Anthropic, the stage's output has no text-only assistant message right after an assistant
- * message without a tool call ("assistant text merges"); and the stage leaves its input as it was
- * ("input stays as given"). What the stage removes: whitespace-only text, reasoning the provider
- * cannot replay, calls and results not answered in place, every reasoning part when stripping, and
- * reasoning-only messages for OpenAI and for Anthropic without thinking.
- *
- * The model reads the generated history as the wire rules state it: a thinking block is a run of
- * reasoning parts closed by a signed part, a redacted part is a block of its own, and a run that no
- * signed part closes is not replayable; a text block is a run of text parts. From that it predicts
- * the rows the stage must send and renders them as the SDK sends them: consecutive messages of one
- * wire role grouped, a tool message as tool_result blocks, the final assistant text trimmed. The
- * driver builds each history's model messages, runs the stage, and records the input after the
- * call, each output message's role and part types (the SDK sends consecutive assistant messages as
- * one, so only the stage's output shows where one ends), and the request body the SDK builds
- * through a fake fetch, and the DeepSeek, OpenAI-compatible and Google request bodies of the
- * stage's output for those wires (each sends a user message's parts its own way: OTHER_WIRES).
- * Constructed histories put each documented response shape, thinking between
- * calls, a text-first step in an open turn, a streamed signed run, a redacted block, an interrupted
- * step before `[CONTINUE]`, poll runs (whole, across a row or part the stage removes, and next to a
- * pair shaped like a poll that is none), every result form, a summary row before the first prompt,
- * synthetic rows after a step, three user messages next to a file, prompts an empty reply left
- * meeting, and each corruption into every campaign.
- *
- * Limits: a row persisted without step boundaries (`stepStartPartIndices`) is split before
- * conversion, outside this stage. Whitespace-only user text is kept as written. A call ID is used
- * once. Reasoning-only messages are judged for OpenAI and Anthropic, not for other providers, where
- * the stage handles no reasoning (P-DQ4) and only the user messages are judged.
- * Provider-executed tool calls and results inside an assistant message are not generated, nor is a
- * `backgrounded` task in a poll's result.
+ * The model reads the generated history as the wire rules state it and predicts the rows the
+ * stage must send, rendered as the SDK sends them. Limits (the oracle's): a row persisted without
+ * step boundaries is split before this stage; whitespace-only user text is kept as written; a
+ * call ID is used once; reasoning is judged only for OpenAI and Anthropic; provider-executed tool
+ * calls and a `backgrounded` task in a poll's result are not generated.
  */
 
-import fc from "fast-check";
+import { isDeepStrictEqual } from "node:util";
+import { expect } from "bun:test";
+import { gen, property, type Gen } from "@anomaly/tear/pbt";
+import { propTest } from "@anomaly/tear/pbt/bun";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createDeepSeek } from "@ai-sdk/deepseek";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { generateText, type LanguageModel, type ModelMessage } from "ai";
-import {
-  differs,
-  oracleProperty,
-  pass,
-  violation,
-  type Observation,
-  type Verdict,
-} from "@tanstack/oracles";
 import { transformModelMessages } from "@/browser/utils/messages/modelMessageTransform";
 import { sanitizeAssistantModelMessages } from "@/node/services/messagePipeline";
 
 // The SDK prints each warning (a reasoning part it drops, say) unless this is off.
 (globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
 
-const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05";
-const DECISION_2 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
-const DECISION_3 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
-const DECISION_4 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
-const DECISION_5 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10";
-const MESSAGES_DOC = "https://platform.claude.com/docs/en/api/messages";
-const TOOL_CALLS_DOC =
-  "https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls";
-const THINKING_DOC = "https://platform.claude.com/docs/en/build-with-claude/thinking";
-const EXTENDED_THINKING_DOC =
-  "https://platform.claude.com/docs/en/build-with-claude/extended-thinking";
-const FUNCTION_CALLING_DOC = "https://platform.openai.com/docs/guides/function-calling";
+interface Observation {
+  checkpoint: string;
+  value: unknown;
+}
+/** A law's finding: undefined when the law holds, else what broke. */
+type Verdict = string | undefined;
+const pass: Verdict = undefined;
+const violation = (
+  where: string,
+  message: string,
+  law: string,
+  detail?: { actual: unknown; expected: unknown }
+): Verdict => `${law} (${where}): ${message}${detail ? ` ${JSON.stringify(detail)}` : ""}`;
+/** A violation of `law` when `actual` is not deep-equal to `expected` (key order aside). */
+const differs = (
+  where: string,
+  law: string,
+  actual: unknown,
+  expected: unknown,
+  message = "the observed value differs from the owed value"
+): Verdict =>
+  isDeepStrictEqual(actual, expected)
+    ? undefined
+    : violation(where, message, law, { actual, expected });
 
 // ---------------------------------------------------------------------------------------------
 // Configs: the provider and thinking mode a request is built for, as messagePipeline.ts passes them.
@@ -300,7 +261,7 @@ type Row =
 
 // Assistant text blocks, each as its streamed deltas: a whitespace-only delta before text stays
 // part of its block, and a block of only whitespace is one the stage removes.
-const STEP_TEXTS: readonly (readonly string[])[] = [
+const STEP_TEXTS: ReadonlyArray<readonly string[]> = [
   ["Sure."],
   ["Let me ", "check."],
   ["\n\n", "Here is the plan."],
@@ -317,11 +278,11 @@ const SYNTHETIC_TEXTS = ["Report: all tests pass.", "Summary of the branch.\n"];
 // Corrupt rows: assistant rows of no parts, an empty text, whitespace only, and the same as string
 // content; and a user row with no part, which a persisted user row with no text or file part
 // converts to (ai convert-to-model-messages.ts keeps only those).
-const EMPTY_ROWS: readonly {
+const EMPTY_ROWS: ReadonlyArray<{
   role: "assistant" | "user";
   deltas: readonly string[];
   asString: boolean;
-}[] = [
+}> = [
   { role: "assistant", deltas: [], asString: false },
   { role: "assistant", deltas: [""], asString: false },
   { role: "assistant", deltas: ["\n\n"], asString: false },
@@ -334,7 +295,7 @@ const MEDIA_TEXT = "[1 image from the tool result]";
 const CONTINUE_TEXT = "[CONTINUE]";
 // The text a model may write before a poll's call (so that message is not a lone poll).
 const OPENER = "Waiting for the task.";
-const awaitResults = (results: (Record<string, string | number> | null)[]) => ({
+const awaitResults = (results: Array<Record<string, string | number> | null>) => ({
   type: "json" as const,
   value: { results },
 });
@@ -388,7 +349,7 @@ interface ResponseGen {
   kind: "response";
   lead: ThinkingGen[];
   text: number | null;
-  calls: (ThinkingGen | null)[];
+  calls: Array<ThinkingGen | null>;
   results: Corruption;
   media: boolean;
 }
@@ -445,90 +406,96 @@ interface History {
   opening: "nothing" | "an orphan tool message" | "a summary row";
 }
 
-const thinkingArb: fc.Arbitrary<ThinkingGen> = fc.record({
-  kind: fc.oneof(
-    { arbitrary: fc.constant("signed" as const), weight: 4 },
-    { arbitrary: fc.constant("redacted" as const), weight: 1 },
-    { arbitrary: fc.constant("unsigned" as const), weight: 1 }
+const thinkingGen: Gen<ThinkingGen> = gen.record({
+  kind: gen.frequency<ThinkingGen["kind"]>([
+    [4, gen.constant("signed")],
+    [1, gen.constant("redacted")],
+    [1, gen.constant("unsigned")],
+  ]),
+  deltas: gen.int(1, 3),
+});
+const corruptionGen: Gen<Corruption> = gen.frequency<Corruption>([
+  [12, gen.constant("answered")],
+  [1, gen.constant("lost tool message")],
+  [1, gen.constant("lost result")],
+  [1, gen.constant("orphan result")],
+  [1, gen.constant("misplaced result")],
+  [1, gen.constant("repeated result")],
+]);
+const stepTextGen: Gen<number | null> = gen.option(gen.int(0, STEP_TEXTS.length - 1));
+const responseGen: Gen<ResponseGen> = gen.record({
+  kind: gen.constant("response" as const),
+  lead: gen.array(thinkingGen, { maxLength: 2 }),
+  text: stepTextGen,
+  calls: gen.array(gen.option(thinkingGen), { maxLength: 3 }),
+  results: corruptionGen,
+  media: gen.bool(),
+});
+const pollsGen: Gen<PollsGen> = gen.record({
+  kind: gen.constant("polls" as const),
+  tool: gen.frequency<ToolName>([
+    [4, gen.constant("task_await")],
+    [1, gen.constant("bash")],
+  ]),
+  task: gen.int(0, 1),
+  count: gen.int(1, 3),
+  progressAt: gen.option(gen.int(0, 2)),
+  forms: gen.array(gen.int(0, 39), { minLength: 3, maxLength: 3 }),
+  first: gen.frequency<PollsGen["first"]>([
+    [4, gen.constant("alone")],
+    [1, gen.constant("after a text")],
+    [1, gen.constant("after unsigned thinking")],
+    [1, gen.constant("with a second call")],
+  ]),
+});
+const rowGen: Gen<RowGen> = gen.frequency<RowGen>([
+  [8, responseGen],
+  [1, pollsGen],
+  [
+    1,
+    gen.record({
+      kind: gen.constant("synthetic" as const),
+      text: gen.int(0, SYNTHETIC_TEXTS.length - 1),
+      asString: gen.bool(),
+    }),
+  ],
+  [
+    1,
+    gen.record({
+      kind: gen.constant("empty row" as const),
+      form: gen.int(0, EMPTY_ROWS.length - 1),
+    }),
+  ],
+  [
+    1,
+    gen.record({
+      kind: gen.constant("interrupted" as const),
+      deltas: gen.int(1, 3),
+      text: stepTextGen,
+    }),
+  ],
+]);
+const historyGen: Gen<History> = gen.record({
+  config: gen.constantFrom(...CONFIGS),
+  turns: gen.array(
+    gen.record({
+      prompt: gen.record({
+        texts: gen.array(gen.int(0, USER_TEXTS.length - 1), { minLength: 1, maxLength: 3 }),
+        file: gen.bool(),
+        asString: gen.bool(),
+      }),
+      rows: gen.array(rowGen, { maxLength: 4 }),
+    }),
+    { minLength: 1, maxLength: 3 }
   ),
-  deltas: fc.integer({ min: 1, max: 3 }),
-});
-const corruptionArb: fc.Arbitrary<Corruption> = fc.oneof(
-  { arbitrary: fc.constant("answered" as const), weight: 12 },
-  { arbitrary: fc.constant("lost tool message" as const), weight: 1 },
-  { arbitrary: fc.constant("lost result" as const), weight: 1 },
-  { arbitrary: fc.constant("orphan result" as const), weight: 1 },
-  { arbitrary: fc.constant("misplaced result" as const), weight: 1 },
-  { arbitrary: fc.constant("repeated result" as const), weight: 1 }
-);
-const stepTextArb = fc.option(fc.nat({ max: STEP_TEXTS.length - 1 }), { nil: null });
-const responseArb: fc.Arbitrary<ResponseGen> = fc.record({
-  kind: fc.constant("response" as const),
-  lead: fc.array(thinkingArb, { maxLength: 2 }),
-  text: stepTextArb,
-  calls: fc.array(fc.option(thinkingArb, { nil: null }), { maxLength: 3 }),
-  results: corruptionArb,
-  media: fc.boolean(),
-});
-const pollsArb: fc.Arbitrary<PollsGen> = fc.record({
-  kind: fc.constant("polls" as const),
-  tool: fc.oneof(
-    { arbitrary: fc.constant("task_await" as const), weight: 4 },
-    { arbitrary: fc.constant("bash" as const), weight: 1 }
-  ),
-  task: fc.nat({ max: 1 }),
-  count: fc.integer({ min: 1, max: 3 }),
-  progressAt: fc.option(fc.nat({ max: 2 }), { nil: null }),
-  forms: fc.array(fc.nat({ max: 39 }), { minLength: 3, maxLength: 3 }),
-  first: fc.oneof(
-    { arbitrary: fc.constant("alone" as const), weight: 4 },
-    { arbitrary: fc.constant("after a text" as const), weight: 1 },
-    { arbitrary: fc.constant("after unsigned thinking" as const), weight: 1 },
-    { arbitrary: fc.constant("with a second call" as const), weight: 1 }
-  ),
-});
-const syntheticArb: fc.Arbitrary<SyntheticGen> = fc.record({
-  kind: fc.constant("synthetic" as const),
-  text: fc.nat({ max: SYNTHETIC_TEXTS.length - 1 }),
-  asString: fc.boolean(),
-});
-const emptyArb: fc.Arbitrary<EmptyGen> = fc.record({
-  kind: fc.constant("empty row" as const),
-  form: fc.nat({ max: EMPTY_ROWS.length - 1 }),
-});
-const interruptedArb: fc.Arbitrary<InterruptedGen> = fc.record({
-  kind: fc.constant("interrupted" as const),
-  deltas: fc.integer({ min: 1, max: 3 }),
-  text: stepTextArb,
-});
-const rowArb: fc.Arbitrary<RowGen> = fc.oneof(
-  { arbitrary: responseArb, weight: 8 },
-  { arbitrary: pollsArb, weight: 1 },
-  { arbitrary: syntheticArb, weight: 1 },
-  { arbitrary: emptyArb, weight: 1 },
-  { arbitrary: interruptedArb, weight: 1 }
-);
-const promptArb: fc.Arbitrary<PromptGen> = fc.record({
-  texts: fc.array(fc.nat({ max: USER_TEXTS.length - 1 }), { minLength: 1, maxLength: 3 }),
-  file: fc.boolean(),
-  asString: fc.boolean(),
-});
-const historyArb: fc.Arbitrary<History> = fc.record({
-  config: fc.constantFrom(...CONFIGS),
-  turns: fc.array(fc.record({ prompt: promptArb, rows: fc.array(rowArb, { maxLength: 4 }) }), {
-    minLength: 1,
-    maxLength: 3,
-  }),
-  ending: fc.constantFrom("new prompt" as const, "in turn" as const),
-  opening: fc.oneof(
-    { arbitrary: fc.constant("nothing" as const), weight: 12 },
-    { arbitrary: fc.constant("an orphan tool message" as const), weight: 1 },
-    { arbitrary: fc.constant("a summary row" as const), weight: 1 }
-  ),
+  ending: gen.constantFrom("new prompt" as const, "in turn" as const),
+  opening: gen.frequency<History["opening"]>([
+    [12, gen.constant("nothing")],
+    [1, gen.constant("an orphan tool message")],
+    [1, gen.constant("a summary row")],
+  ]),
 });
 
-// ---------------------------------------------------------------------------------------------
-// The plan: the history's rows, each block with its identity (`n`) and every call with a unique ID.
 // ---------------------------------------------------------------------------------------------
 
 /** Corruptions and boundary shapes the plan holds, for reach. */
@@ -1073,45 +1040,6 @@ function startOpenTurnWithThinking(rows: readonly KeptRow[]): readonly KeptRow[]
   );
 }
 
-/**
- * The history's no-progress `task_await` calls, each with the task its input names: the calls
- * answered by a result that shows no progress.
- */
-function noProgressCalls(plan: Plan): ReadonlyMap<string, number> {
-  return new Map(
-    plan.rows.flatMap((row) =>
-      row.role === "tool"
-        ? row.results.flatMap((result): [string, number][] =>
-            result.tool === "task_await" && result.output === "no progress"
-              ? [[result.id, result.task]]
-              : []
-          )
-        : []
-    )
-  );
-}
-
-/**
- * The poll runs, for the states a history reaches: a poll is an assistant row of the request that
- * holds only a no-progress `task_await` call, with its tool row right after it, and a run is polls
- * of one task next to each other in the request, whatever the stage removed between them in the
- * history. Returns the calls of the polls another poll of their run follows (each stays).
- */
-function repeatedPolls(rows: readonly KeptRow[], calls: ReadonlyMap<string, number>): string[] {
-  const pollAt = (index: number) => {
-    const row = rows[index];
-    if (row?.role !== "assistant" || row.blocks.length !== 1) return undefined;
-    const [block] = row.blocks;
-    return block.type === "call" && calls.has(block.id)
-      ? { id: block.id, task: calls.get(block.id) }
-      : undefined;
-  };
-  return rows.flatMap((_, index) => {
-    const poll = pollAt(index);
-    return poll !== undefined && pollAt(index + 2)?.task === poll.task ? [poll.id] : [];
-  });
-}
-
 function wireThinking(block: ThinkingBlock): WireBlock {
   return block.kind === "redacted"
     ? { type: "redacted_thinking", data: `RD-${block.n}` }
@@ -1119,7 +1047,7 @@ function wireThinking(block: ThinkingBlock): WireBlock {
 }
 
 /** Each plan row as the stage sends it, undefined where it leaves the request. */
-function keptRows(plan: Plan, replay = replayOf(plan.config)): (KeptRow | undefined)[] {
+function keptRows(plan: Plan, replay = replayOf(plan.config)): Array<KeptRow | undefined> {
   const answered = answeredInPlace(plan.rows);
   return plan.rows.map((row, index) => keptRow(row, index, plan, answered, replay));
 }
@@ -1280,7 +1208,7 @@ const userBlock = (part: UserPart): WireBlock =>
  * call of its run, so the SDK's move of tool_use blocks to the end of a run changes nothing here.
  */
 function anthropicWireOf(rows: readonly KeptRow[]): WireMessage[] {
-  const messages: { role: string; content: WireBlock[] }[] = [];
+  const messages: Array<{ role: string; content: WireBlock[] }> = [];
   for (const row of rows) {
     const role = row.role === "assistant" ? "assistant" : "user";
     const blocks: WireBlock[] =
@@ -1966,145 +1894,9 @@ function checkInput(observations: readonly Observation[], expected: Expected): V
 // Reach: the states the laws need, each entered by a constructed history.
 // ---------------------------------------------------------------------------------------------
 
-const ALL_STATES = [
-  "a step with calls",
-  "a thinking block between a step's calls",
-  "text before a step's thinking",
-  "an open turn that starts with text",
-  "a thinking block streamed in parts",
-  "a redacted thinking block",
-  "an interrupted step before [CONTINUE]",
-  "a run of no-progress task_await polls",
-  "a poll run across a removed row or part",
-  "a pair shaped like a poll before a poll",
-  "an assistant row right after one without a call",
-  "a request that opens with an assistant row",
-  "three user messages next to a file",
-  "a lost tool message",
-  "a lost result",
-  "an orphan result",
-  "a result in a later tool message",
-  "a repeated result",
-  "an empty row",
-  "string content",
-  "user text rows that meet",
-] as const;
-type State = (typeof ALL_STATES)[number];
+/** The oracle's name for a state a construction enters (a label, for reading the list). */
+type State = string;
 
-const isThinking = (block: Block): block is ThinkingBlock => block.type === "thinking";
-
-function reached(plan: Plan): State[] {
-  const states = new Set<State>(plan.marks);
-  plan.rows.forEach((row, index) => {
-    if (row.role !== "tool" && row.asString) states.add("string content");
-    const three = [0, 1, 2].map((offset) => plan.rows[index + offset]);
-    if (
-      three.every((r) => r?.role === "user") &&
-      three.some((r) => r?.role === "user" && r.parts.some((part) => part.type === "file"))
-    ) {
-      states.add("three user messages next to a file");
-    }
-    if (row.role !== "assistant") return;
-    const firstCall = row.blocks.findIndex((block) => block.type === "call");
-    if (firstCall >= 0) states.add("a step with calls");
-    if (firstCall >= 0 && row.blocks.slice(firstCall).some(isThinking)) {
-      states.add("a thinking block between a step's calls");
-    }
-    if (row.blocks[0]?.type === "text" && firstCall >= 0 && row.blocks.some(isThinking)) {
-      states.add("text before a step's thinking");
-    }
-    for (const block of row.blocks.filter(isThinking)) {
-      if (block.kind === "signed" && block.deltas.length > 1)
-        states.add("a thinking block streamed in parts");
-      if (block.kind === "redacted") states.add("a redacted thinking block");
-    }
-  });
-  for (const state of pollStates(plan)) states.add(state);
-  // On another wire (no reasoning handling), a row ending in text meets one starting with text.
-  const otherRows = requestRows(plan, OTHER_REPLAY);
-  const textMeetsText = otherRows.some((row, index) => {
-    const before = otherRows[index - 1];
-    return (
-      row.role === "user" &&
-      before?.role === "user" &&
-      before.parts.at(-1)?.type === "text" &&
-      row.parts[0]?.type === "text"
-    );
-  });
-  if (textMeetsText) states.add("user text rows that meet");
-  const sent = sentRows(plan);
-  const first = sent[openTurnStart(sent)];
-  if (
-    THINKING_ON.has(plan.config) &&
-    first?.role === "assistant" &&
-    first.blocks[0]?.type === "text" &&
-    first.blocks.some((block) => block.type === "thinking")
-  ) {
-    states.add("an open turn that starts with text");
-  }
-  if (!isOpenAI(plan.config)) {
-    if (sent[0]?.role === "assistant") states.add("a request that opens with an assistant row");
-    const afterStep = sent.some((row, index) => {
-      const before = sent[index - 1];
-      return (
-        row.role === "assistant" &&
-        before?.role === "assistant" &&
-        !before.blocks.some((block) => block.type === "call")
-      );
-    });
-    if (afterStep) states.add("an assistant row right after one without a call");
-  }
-  return [...states];
-}
-
-/**
- * The poll states: a run of polls of one task, one whose polls meet only once the stage removed
- * a row or a part, and a pair shaped like a poll that is none (it reports progress, holds more than
- * its call, or calls another tool) right before a poll of its task.
- */
-function pollStates(plan: Plan): State[] {
-  const polled = new Map(
-    plan.rows.flatMap((row) =>
-      row.role === "tool"
-        ? row.results.flatMap((result) =>
-            result.output === "text" ? [] : [[result.id, result] as const]
-          )
-        : []
-    )
-  );
-  const pollCall = (row: Row | undefined) =>
-    row?.role === "assistant"
-      ? row.blocks.find(
-          (block): block is CallBlock => block.type === "call" && polled.has(block.id)
-        )
-      : undefined;
-  const repeated = new Set(repeatedPolls(requestRows(plan), noProgressCalls(plan)));
-  const states = new Set<State>();
-  if (repeated.size > 0) states.add("a run of no-progress task_await polls");
-  plan.rows.forEach((row, index) => {
-    const call = pollCall(row);
-    if (row.role !== "assistant" || call === undefined) return;
-    const result = polled.get(call.id);
-    const next = pollCall(plan.rows[index + 2]);
-    if (repeated.has(call.id) && (row.blocks.length > 1 || next === undefined)) {
-      states.add("a poll run across a removed row or part");
-    }
-    const lone =
-      row.blocks.length === 1 && result?.tool === "task_await" && result.output === "no progress";
-    const twin = next === undefined ? undefined : polled.get(next.id);
-    if (
-      !lone &&
-      !repeated.has(call.id) &&
-      twin?.tool === result?.tool &&
-      twin?.task === result?.task
-    ) {
-      states.add("a pair shaped like a poll before a poll");
-    }
-  });
-  return [...states];
-}
-
-// ---------------------------------------------------------------------------------------------
 // Constructed histories: each boundary shape, built on a generated history and inside its bounds.
 // ---------------------------------------------------------------------------------------------
 
@@ -2550,565 +2342,79 @@ const DOCUMENTED_SHAPES: readonly Construction[] = SHAPES.flatMap((shape) =>
   )
 );
 
-/** The constructions that enter one of `states`, each declaring only the states the property names. */
-const constructedFor = (states: readonly State[], constructions: readonly Construction[]) =>
-  constructions.flatMap((construction) => {
-    const enters = construction.enters.filter((state) => states.includes(state));
-    return enters.length === 0 ? [] : [{ ...construction, enters }];
-  });
-/** A property's histories: every law needs a step with calls, so each declares that state. */
-const histories = (lawStates: readonly State[], extra: readonly Construction[] = []) => {
-  const states: readonly State[] = [
-    "a step with calls",
-    ...lawStates.filter((state) => state !== "a step with calls"),
-  ];
-  return {
-    arbitrary: historyArb,
-    runs: 100,
-    fixedSeeds: [1],
-    bases: 2,
-    states,
-    measured: ALL_STATES.filter((state) => !states.includes(state)),
-    constructed: constructedFor(states, [...CONSTRUCTED, ...extra]),
-  };
-};
-
 // ---------------------------------------------------------------------------------------------
 // Calibrations: wrong answers each law must reject.
 // ---------------------------------------------------------------------------------------------
 
-type RawBlock = Record<string, unknown>;
-interface RawMessage {
-  role: string;
-  content: RawBlock[];
-}
+// --- The property -----------------------------------------------------------------------------
 
-/** The trace with the request's messages edited, or undefined when the history sent none. */
-function withWire(
-  trace: readonly Observation[],
-  edit: (messages: RawMessage[]) => RawMessage[] | undefined
-): readonly Observation[] | undefined {
-  const wire = observed(trace, WIRE) as Outcome<unknown> | undefined;
-  if (wire === undefined || "threw" in wire || !Array.isArray(wire.returned)) return undefined;
-  const edited = edit(structuredClone(wire.returned) as RawMessage[]);
-  return edited === undefined
-    ? undefined
-    : trace.map((observation) =>
-        observation.checkpoint === WIRE
-          ? { ...observation, value: { returned: edited } }
-          : observation
-      );
-}
-
-/** The old coalescing, in part: the stage's output without its first task_await call and result. */
-function withoutFirstPoll(messages: ModelMessage[]): ModelMessage[] {
-  const index = messages.findIndex(
-    (message) =>
-      message.role === "assistant" &&
-      typeof message.content !== "string" &&
-      message.content.some((part) => part.type === "tool-call" && part.toolName === "task_await")
-  );
-  return index < 0 ? messages : messages.filter((_, at) => at !== index && at !== index + 1);
-}
-
-/** The old rebuild: one response cut after its first call, its results cut with it. */
-function splitAfterFirstCall(messages: RawMessage[]): RawMessage[] | undefined {
-  const index = messages.findIndex(
-    (message) =>
-      message.role === "assistant" &&
-      message.content.filter((block) => block.type === "tool_use").length > 1
-  );
-  if (index < 0 || messages[index + 1]?.role !== "user") return undefined;
-  const content = messages[index].content;
-  const cut = content.findIndex((block) => block.type === "tool_use") + 1;
-  const firstIds = content
-    .slice(0, cut)
-    .flatMap((block) => (block.type === "tool_use" ? [block.id] : []));
-  const results = messages[index + 1].content;
-  const first = results.filter(
-    (block) => block.type === "tool_result" && firstIds.includes(block.tool_use_id)
-  );
-  return [
-    ...messages.slice(0, index),
-    { role: "assistant", content: content.slice(0, cut) },
-    { role: "user", content: first },
-    { role: "assistant", content: content.slice(cut) },
-    { role: "user", content: results.filter((block) => !first.includes(block)) },
-    ...messages.slice(index + 2),
-  ];
-}
-
-const lastUserText = (messages: RawMessage[]): RawBlock | undefined =>
-  messages
-    .filter((message) => message.role === "user")
-    .at(-1)
-    ?.content.filter((block) => block.type === "text")
-    .at(-1);
-
-// ---------------------------------------------------------------------------------------------
-// The laws.
-// ---------------------------------------------------------------------------------------------
-
-const CORRUPT_STATES: readonly State[] = [
-  "a lost tool message",
-  "a lost result",
-  "an orphan result",
-  "a result in a later tool message",
-  "a repeated result",
-  "an empty row",
+/** Two generated-history stand-ins for the constructions' base, one per provider family. */
+const BASES: History[] = [
+  {
+    config: "anthropic adaptive",
+    turns: [{ prompt: { texts: [0], file: false, asString: false }, rows: [] }],
+    ending: "new prompt",
+    opening: "nothing",
+  },
+  {
+    config: "openai",
+    turns: [{ prompt: { texts: [1, 3], file: true, asString: false }, rows: [] }],
+    ending: "in turn",
+    opening: "nothing",
+  },
+];
+const EXTRA: readonly Construction[] = [
+  {
+    // Only OpenAI shows where a message ends.
+    name: "three user messages next to a file, on OpenAI",
+    enters: ["three user messages next to a file"],
+    build: () => ({
+      config: "openai",
+      turns: [{ prompt: { texts: [0, 1, 2], file: true, asString: false }, rows: [] }],
+      ending: "new prompt",
+      opening: "nothing",
+    }),
+  },
+];
+const EXAMPLES: History[] = [
+  ...[...CONSTRUCTED, ...EXTRA].flatMap((construction) =>
+    BASES.map((base) => construction.build(base))
+  ),
+  ...DOCUMENTED_SHAPES.map((construction) => construction.build(BASES[0])),
 ];
 
-oracleProperty({
-  id: "provider-request-no-throw",
-  owns: [
-    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
-    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
-    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
-  ],
-  law: {
-    statement:
-      "For every history of model messages, well-formed or corrupt (a lost tool message, a lost, orphan, misplaced or repeated result, an empty row), and every config (Anthropic with thinking off, off with every reasoning part stripped, manual and adaptive thinking; OpenAI, with server-side storage or without it (ZDR)), the stage returns, and the AI SDK builds the request from its output without throwing.",
-    authority:
-      'AGENTS.md: invalid persisted state is sanitized at request time and never reaches a provider request. modelMessageTransform.ts, keepSendableParts: calls and results not answered in place are dropped "to keep the request valid and self-healing". The AI SDK refuses a call without its result before sending (ai convert-to-language-model-prompt.ts, MissingToolResultsError; observed).',
-    limits:
-      "A call ID is used once. Provider-executed tool calls and results inside an assistant message are not generated.",
-  },
-  histories: histories([...CORRUPT_STATES]),
-  resolve,
-  model,
-  reached: (plan) => reached(plan),
-  driver: (plan, observe) => drive(plan, observe),
-  check: (_plan, observations) => checkNoThrow(observations),
-  calibrations: [
-    {
-      name: "the stage passes a result that sits after the next user message through",
-      law: "no throw",
-      history: { constructed: "a result in a tool message after the next user message" },
-      driver: (plan, observe) => drive(plan, observe, (messages) => messages),
-    },
-  ],
+const stageProperty = property(historyGen, async (history, cx) => {
+  const plan = resolve(history);
+  cx.collect(plan.config);
+  const expected = model(plan);
+  const observations: Observation[] = [];
+  const observe = (checkpoint: string, value: unknown) => observations.push({ checkpoint, value });
+  await drive(plan, observe);
+  expect(checkNoThrow(observations), "no-throw").toBeUndefined();
+  expect(
+    checkToolCalls(plan, observations, expected),
+    "tool-calls-answered-in-place"
+  ).toBeUndefined();
+  expect(checkNoEmptyBlock(plan, observations), "no-empty-block").toBeUndefined();
+  expect(checkUserText(plan, observations, expected), "user-text-stays").toBeUndefined();
+  expect(
+    checkThinking(plan, observations, expected),
+    "thinking-goes-back-unchanged"
+  ).toBeUndefined();
+  expect(checkOneMessage(plan, observations, expected), "one-response-one-message").toBeUndefined();
+  expect(checkPolls(plan, observations, expected), "every-poll-stays").toBeUndefined();
+  expect(checkAssistantText(plan, observations), "assistant-text-merges").toBeUndefined();
+  expect(checkInput(observations, expected), "input-stays-as-given").toBeUndefined();
+  const otherWires: Observation[] = [];
+  await driveOtherWires(plan, (checkpoint, value) => otherWires.push({ checkpoint, value }));
+  expect(
+    checkOtherWires(otherWires, otherWiresModel(plan)),
+    "user-rows-on-other-wires"
+  ).toBeUndefined();
 });
 
-oracleProperty({
-  id: "provider-request-tool-calls-answered-in-place",
-  owns: [
-    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
-    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
-    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
-  ],
-  law: {
-    statement:
-      "For every history and config, every Anthropic tool_use is answered by a tool_result in the next message, every tool_result answers a tool_use of the message before it and comes before the message's other blocks, every OpenAI function_call has its function_call_output and every output names an earlier call, and the calls on the wire are exactly the calls answered in place: those whose result is in the tool message right after their step. A result anywhere else leaves the request, and so does its call.",
-    authority: `Anthropic, ${TOOL_CALLS_DOC}: "Tool result blocks must immediately follow their corresponding tool use blocks in the message history", and "the tool_result blocks must come FIRST in the content array". OpenAI, ${FUNCTION_CALLING_DOC}: "When the model calls a function, you must execute it and return the result", and its output references "a specific model tool call". ${DECISION} (P-DQ3 A): calls and results pair by position.`,
-    limits: "A call ID is used once (the rule for a repeated ID is assumed).",
-  },
-  histories: histories([...CORRUPT_STATES, "a run of no-progress task_await polls"]),
-  resolve,
-  model,
-  reached: (plan) => reached(plan),
-  driver: (plan, observe) => drive(plan, observe),
-  check: checkToolCalls,
-  calibrations: [
-    {
-      name: "a tool_result answers a call the message before it does not hold",
-      law: "tool calls answered in place",
-      history: { constructed: "parallel calls with a thinking block before each" },
-      corrupt: (trace) =>
-        withWire(trace, (messages) => {
-          const result = messages
-            .flatMap((message) => message.content)
-            .find((block) => block.type === "tool_result");
-          if (result === undefined) return undefined;
-          result.tool_use_id = "ghost";
-          return messages;
-        }),
-    },
-  ],
-});
-
-oracleProperty({
-  id: "provider-request-no-empty-block",
-  owns: [
-    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
-    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
-    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
-  ],
-  law: {
-    statement:
-      "For every history and config, no message of the request is empty, no text block is empty, and no assistant text block holds only whitespace; the final assistant message may be empty.",
-    authority: `${MESSAGES_DOC}: TextBlockParam text "minLength: 1". The API's errors, observed: "all messages must have non-empty content except for the optional final assistant message" (tests/ipc/streaming/emptyAssistantMessage.test.ts, commit ecc2e22c4) and "text content blocks must contain non-whitespace text" (commit eaada41e6).`,
-    limits: `Whitespace-only user text is kept as written (${DECISION}, P-DQ5 A); sending refuses it upstream.`,
-  },
-  histories: histories([
-    "an empty row",
-    "an orphan result",
-    "an interrupted step before [CONTINUE]",
-    "string content",
-  ]),
-  resolve,
-  model,
-  reached: (plan) => reached(plan),
-  driver: (plan, observe) => drive(plan, observe),
-  check: (plan, observations) => checkNoEmptyBlock(plan, observations),
-  calibrations: [
-    {
-      name: "a whitespace-only text block in an assistant message",
-      law: "no empty block",
-      history: { constructed: "parallel calls with a thinking block before each" },
-      corrupt: (trace) =>
-        withWire(trace, (messages) => {
-          const assistant = messages.find((message) => message.role === "assistant");
-          if (assistant === undefined) return undefined;
-          assistant.content.unshift({ type: "text", text: "\n\n" });
-          return messages;
-        }),
-    },
-  ],
-});
-
-oracleProperty({
-  id: "provider-request-user-text-stays",
-  owns: [
-    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
-    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
-    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
-  ],
-  law: {
-    statement:
-      "For every history and config, every user text and file reaches the request whole and in order, and user rows that meet once the stage drops what stood between them become separate blocks of one message on Anthropic and separate user input items on OpenAI, each row's parts in order.",
-    authority: `${DECISION}: every user text stays, whole and in order (L4), and the consecutive-role merges stay (P-DQ6 B). ${DECISION_3}: user rows that meet become separate text blocks of one user message, so the earlier block keeps its bytes. ${DECISION_4}: on OpenAI Responses, a user row that meets an earlier one goes out as its own user input item (the prefix holds; two rows stay two). Anthropic keeps the separate-block-in-one-message shape. ${MESSAGES_DOC}: "Consecutive user or assistant turns in your request will be combined into a single turn".`,
-    limits: `Whitespace-only user text is kept as written (${DECISION}, P-DQ5 A).`,
-  },
-  histories: histories(
-    [
-      "three user messages next to a file",
-      "an interrupted step before [CONTINUE]",
-      "an empty row",
-      "string content",
-    ],
-    [
-      {
-        // Only OpenAI shows where a message ends.
-        name: "three user messages next to a file, on OpenAI",
-        enters: ["three user messages next to a file"],
-        build: () => ({
-          config: "openai",
-          turns: [{ prompt: { texts: [0, 1, 2], file: true, asString: false }, rows: [] }],
-          ending: "new prompt",
-          opening: "nothing",
-        }),
-      },
-    ]
-  ),
-  resolve,
-  model,
-  reached: (plan) => reached(plan),
-  driver: (plan, observe) => drive(plan, observe),
-  check: checkUserText,
-  calibrations: [
-    {
-      name: "the last of the merged user texts is dropped",
-      law: "user text stays",
-      history: { constructed: "three user messages next to a file" },
-      corrupt: (trace) =>
-        withWire(trace, (messages) => {
-          const user = messages.filter((message) => message.role === "user").at(-1);
-          const last = lastUserText(messages);
-          if (user === undefined || last === undefined) return undefined;
-          user.content = user.content.filter((block) => block !== last);
-          return messages;
-        }),
-    },
-    {
-      // The merge before decision 5: the rows' texts joined into one block with "\n".
-      name: "the last two merged user texts joined into one block",
-      law: "user text stays",
-      history: { constructed: "three user messages next to a file" },
-      corrupt: (trace) =>
-        withWire(trace, (messages) => {
-          const user = messages.filter((message) => message.role === "user").at(-1);
-          const at = user?.content.findLastIndex(
-            (block, index) => block.type === "text" && user.content[index - 1]?.type === "text"
-          );
-          if (user === undefined || at === undefined || at < 1) return undefined;
-          const [before, after] = user.content.slice(at - 1, at + 1);
-          user.content.splice(at - 1, 2, {
-            type: "text",
-            text: `${String(before.text)}\n${String(after.text)}`,
-          });
-          return messages;
-        }),
-    },
-    {
-      // Decision 5's shape on OpenAI before the 2026-12-09 decision: the later rows' parts in
-      // the earlier row's input message (live, the prompt cache read none of it).
-      name: "user rows that meet sent as one input message on OpenAI",
-      law: "user text stays",
-      history: { constructed: "three user messages next to a file, on OpenAI" },
-      driver: (plan, observe) =>
-        drive(plan, observe, (messages, config) =>
-          stage(messages, config).reduce<ModelMessage[]>((merged, message) => {
-            const last = merged.at(-1);
-            if (message.role !== "user" || last?.role !== "user") return [...merged, message];
-            const parts = (content: typeof message.content) =>
-              typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
-            return [
-              ...merged.slice(0, -1),
-              { role: "user", content: [...parts(last.content), ...parts(message.content)] },
-            ];
-          }, [])
-        ),
-    },
-  ],
-});
-
-oracleProperty({
-  id: "provider-request-user-rows-on-other-wires",
-  owns: [
-    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
-    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
-    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
-  ],
-  law: {
-    statement:
-      "For every history, on every wire other than Anthropic Messages and OpenAI Responses, user rows that meet once the stage drops what stood between them go out as one user message, each row's parts in order: on a wire whose SDK sends each part of a user message as its own block (Google), each part stays its own block; on a wire whose SDK runs text parts together or sends a lone text part as a string (DeepSeek, an OpenAI-compatible chat API such as GitHub Copilot's or a custom provider's), where the earlier row ends in text and the next starts with text, the two texts are joined with \"\\n\".",
-    authority: `${DECISION_3}: user rows that meet become separate text blocks of one user message, so the earlier block keeps its bytes. ${DECISION}: every user text stays, whole and in order (L4), and the consecutive-role merges stay (P-DQ6 B), joined with "\\n" where text meets text (the merge before decision 5). ${DECISION_5} (F3, Option A): user rows that meet join with "\\n" only on wires that flatten user text or send a string (DeepSeek, Ollama, Copilot, custom providers); separate blocks everywhere else (class 5). From the request bodies the SDKs build (observed): DeepSeek and Ollama send a user message's text parts as one string with nothing between them, and the OpenAI-compatible chat SDKs send a lone text part as a string, so separate blocks would run the rows' texts together there, or turn string content into an array that a server taking only strings rejects; there the joined text keeps the earlier row's text a prefix. Google, xAI and Bedrock send each part as its own block, so the separate blocks keep the earlier row's blocks there.`,
-    limits: `Whitespace-only user text is kept as written (${DECISION}, P-DQ5 A). The stage handles no reasoning on these wires (decision P-DQ4), so every thinking block and reasoning-only message stays there and keeps the user rows around it apart. Only the user messages are judged on these wires; the other laws are judged on the Anthropic and OpenAI configs. Of the wires production lists, only Google (blocks), DeepSeek and GitHub Copilot (joined) are driven here, with one custom OpenAI-compatible provider (joined). A custom openai-responses provider and an OpenAI wire on Chat Completions go by the name "openai" and take its separate input items (assumed, not observed: only OpenAI's own Responses API was checked live).`,
-  },
-  histories: histories([
-    "user text rows that meet",
-    "three user messages next to a file",
-    "an interrupted step before [CONTINUE]",
-    "an empty row",
-    "string content",
-  ]),
-  resolve,
-  model: otherWiresModel,
-  reached: (plan) => reached(plan),
-  driver: (plan, observe) => driveOtherWires(plan, observe),
-  check: (_plan, observations, expected) => checkOtherWires(observations, expected),
-  calibrations: [
-    {
-      // The F3 defect: decision 5's separate blocks on every wire.
-      name: "user rows that meet sent as separate blocks on every wire",
-      law: "user rows on other wires",
-      history: { constructed: "an empty reply between two prompts" },
-      driver: (plan, observe) =>
-        driveOtherWires(plan, observe, (messages) =>
-          transformModelMessages(sanitizeAssistantModelMessages(messages), "anthropic")
-        ),
-    },
-    {
-      // The F3 fix before this law: user texts joined on every wire, Google's blocks included.
-      name: "user rows that meet joined on every wire",
-      law: "user rows on other wires",
-      history: { constructed: "an empty reply between two prompts" },
-      driver: (plan, observe) =>
-        driveOtherWires(plan, observe, (messages) =>
-          transformModelMessages(sanitizeAssistantModelMessages(messages), "deepseek")
-        ),
-    },
-    {
-      name: "the joined texts with nothing between them",
-      law: "user rows on other wires",
-      history: { constructed: "an empty reply between two prompts" },
-      corrupt: (trace) =>
-        trace.map((observation) => {
-          if (observation.checkpoint !== "deepseek") return observation;
-          const sent = structuredClone(observation.value) as { returned?: { messages?: unknown } };
-          const messages = sent.returned?.messages;
-          if (!Array.isArray(messages)) return observation;
-          for (const message of messages as { role?: unknown; content?: unknown }[]) {
-            if (message.role === "user" && typeof message.content === "string")
-              message.content = message.content.replaceAll("\n", "");
-          }
-          return { ...observation, value: sent };
-        }),
-    },
-  ],
-});
-
-oracleProperty({
-  id: "provider-request-thinking-unchanged",
-  owns: [
-    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
-    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
-    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
-  ],
-  law: {
-    statement:
-      "For every history with Anthropic thinking on (manual or adaptive), the request's thinking and redacted_thinking blocks are exactly the history's replayable blocks, in order: each run of reasoning parts closed by a signed part as one thinking block with the run's text and that signature, each redacted part as one redacted_thinking block with its data.",
-    authority: `${MESSAGES_DOC}: "Thinking blocks must be passed back unmodified and in their original order", and redacted data goes back "exactly as returned by the API". ${THINKING_DOC}: the sequence of consecutive thinking blocks "must match what the model generated in the original request: you can't rearrange, edit, or partially drop them".`,
-    limits:
-      "Thinking off makes no promise here, and strip removes every block by design (messagePipeline.ts, anthropicStripReasoning). The thinking-replay receipt's strip runs after this stage.",
-  },
-  histories: histories([
-    "a thinking block streamed in parts",
-    "a redacted thinking block",
-    "a thinking block between a step's calls",
-    "an open turn that starts with text",
-  ]),
-  resolve,
-  model,
-  reached: (plan) => reached(plan),
-  driver: (plan, observe) => drive(plan, observe),
-  check: checkThinking,
-  calibrations: [
-    {
-      name: "a thinking block's text is edited",
-      law: "thinking goes back unchanged",
-      history: { constructed: "a signed thinking run streamed in three parts" },
-      corrupt: (trace) =>
-        withWire(trace, (messages) => {
-          const block = messages
-            .flatMap((message) => message.content)
-            .find((b) => b.type === "thinking");
-          if (block === undefined) return undefined;
-          block.thinking = `${String(block.thinking)}x`;
-          return messages;
-        }),
-    },
-  ],
-});
-
-oracleProperty({
-  id: "provider-request-one-response-one-message",
-  owns: [
-    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
-    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
-    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
-  ],
-  law: {
-    statement:
-      "For every history and config, each step (one model message per response, its tool message right after it) reaches the request as the SDK sent it within its turn: one assistant message, its blocks in their order, and its tool results first in the next message, minus what the stage removes (whitespace-only text, reasoning the provider cannot replay, calls not answered in place, every reasoning part when stripping, and reasoning-only messages for OpenAI and for Anthropic with thinking off). With manual thinking alone, the open turn's first assistant message (the first after the last user message that no tool result joins) has its thinking blocks moved to its front, their order kept.",
-    authority: `${TOOL_CALLS_DOC}: "add the response's content unchanged as an assistant message". ${THINKING_DOC}: thinking blocks go back "complete and unmodified"; "A tool-use loop is one assistant turn"; "In extended (manual) mode, the API additionally enforces that the final assistant turn of a thinking-enabled request starts with a thinking block. Adaptive mode relaxes this"; thinking is toggled between turns, so a finished turn need not start with thinking. ${EXTENDED_THINKING_DOC}: manual mode adds that one requirement. promptCachePrefix.inTurnVsRebuild.test.ts: the rebuild sends the bytes the turn sent. ${DECISION}: P-DQ1 A (replay each response unchanged), P-DQ2 A (manual thinking only, the open turn's first message only, no placeholder), P-DQ4 A (reasoning-only messages).`,
-    limits:
-      "A row persisted without step boundaries (stepStartPartIndices) is split before conversion (insertStepStartPartsForSdk), outside this stage. Reasoning-only messages of other providers are not judged.",
-  },
-  histories: {
-    ...histories(
-      [
-        "a step with calls",
-        "a thinking block between a step's calls",
-        "text before a step's thinking",
-        "an open turn that starts with text",
-        "a run of no-progress task_await polls",
-      ],
-      DOCUMENTED_SHAPES
-    ),
-    bases: 1,
-  },
-  resolve,
-  model,
-  reached: (plan) => reached(plan),
-  driver: (plan, observe) => drive(plan, observe),
-  check: checkOneMessage,
-  calibrations: [
-    {
-      name: "the old rebuild cuts [P1, A, P2, B] after A",
-      law: "one response, one message",
-      history: { constructed: "parallel calls with a thinking block before each" },
-      corrupt: (trace) => withWire(trace, splitAfterFirstCall),
-    },
-  ],
-});
-
-oracleProperty({
-  id: "provider-request-every-poll-stays",
-  owns: [
-    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
-    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
-    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
-  ],
-  law: {
-    statement:
-      "For every history and config, every task_await call and result the stage keeps reaches the request as the history holds it, in order, runs of identical no-progress polls included: a run keeps every poll and every result. A poll is an assistant message that holds only a task_await call, answered by a result in which every task still waits (queued, starting, running or awaiting its report) with no output; a run is polls of one input next to each other in the request, including polls that meet only once the stage removed what lay between them.",
-    authority: `${DECISION_3} (Option A for class 3 of requestPrefixParity.oracle.ts): every poll stays as sent; the request no longer coalesces no-progress task_await polls. Within a turn the AI SDK sends each step's call and result to the next step, so the next turn's rebuild must send them too, or the prompt cache misses from the first poll on (L1 of requestPrefixParity.oracle.ts; promptCachePrefix.inTurnVsRebuild.test.ts, "no-progress task_await polls"). toolDefinitions.ts, TaskAwaitToolActiveResultSchema: the statuses of a task that has not reported, and its optional output.`,
-    limits:
-      "A call ID is used once. The active status `backgrounded` (TaskAwaitToolActiveResultSchema) is not generated.",
-  },
-  histories: histories([
-    "a run of no-progress task_await polls",
-    "a poll run across a removed row or part",
-    "a pair shaped like a poll before a poll",
-  ]),
-  resolve,
-  model,
-  reached: (plan) => reached(plan),
-  driver: (plan, observe) => drive(plan, observe),
-  check: checkPolls,
-  calibrations: [
-    {
-      name: "the request drops the first poll of a run",
-      law: "every poll stays",
-      history: { constructed: "a run of three no-progress task_await polls" },
-      driver: (plan, observe) =>
-        drive(plan, observe, (messages, config) => withoutFirstPoll(stage(messages, config))),
-    },
-  ],
-});
-
-oracleProperty({
-  id: "provider-request-assistant-text-merges",
-  owns: [
-    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
-    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
-    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
-  ],
-  law: {
-    statement:
-      "For every history and an Anthropic config, the stage's output has no text-only assistant message (string content, or text parts only) right after an assistant message without a tool call.",
-    authority: `${DECISION_2} (PT-L8, from P-DQ6 B: the consecutive-role merges stay). ${MESSAGES_DOC}: "Consecutive user or assistant turns in your request will be combined into a single turn".`,
-    limits:
-      "Judged on the stage's output, not the request: the SDK sends consecutive assistant messages as one, so the request shows no boundary between them. OpenAI is not judged.",
-  },
-  histories: histories([
-    "an assistant row right after one without a call",
-    "a request that opens with an assistant row",
-  ]),
-  resolve,
-  model,
-  reached: (plan) => reached(plan),
-  driver: (plan, observe) => drive(plan, observe),
-  check: (plan, observations) => checkAssistantText(plan, observations),
-  calibrations: [
-    {
-      name: "the stage leaves a synthetic row apart from the step before it",
-      law: "assistant text merges",
-      history: { constructed: "a synthetic row after a step without calls (anthropic off)" },
-      driver: (plan, observe) => drive(plan, observe, sanitizeAssistantModelMessages),
-    },
-  ],
-});
-
-oracleProperty({
-  id: "provider-request-input-stays",
-  owns: [
-    "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
-    "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
-    "src/browser/utils/messages/modelMessageTransform.ts#coalesceAssistantParts",
-  ],
-  law: {
-    statement:
-      "For every history and config, the stage leaves its input as it was: the model messages it was given serialize the same after the call.",
-    authority: `${DECISION} (F7): transformModelMessages must not edit its input when a law covers it cheaply, as here (input unchanged after the call). messagePipeline.ts, sanitizeAssistantModelMessages: "Avoid mutating the original message (which can be reused in debug logging)".`,
-    limits: "Only what JSON shows is compared: object identity is not.",
-  },
-  histories: histories(["a thinking block streamed in parts", "string content"]),
-  resolve,
-  model,
-  reached: (plan) => reached(plan),
-  driver: (plan, observe) => drive(plan, observe),
-  check: (_plan, observations, expected) => checkInput(observations, expected),
-  calibrations: [
-    {
-      name: "the input loses its messages",
-      law: "input stays as given",
-      history: { constructed: "a signed thinking run streamed in three parts" },
-      corrupt: (trace) =>
-        trace.map((observation) =>
-          observation.checkpoint === INPUT ? { ...observation, value: "[]" } : observation
-        ),
-    },
-  ],
-});
+propTest(
+  "the provider request stage builds a request the provider accepts and replays each response as it was sent",
+  { seed: 1, maxRuns: 100, timeout: 60_000 },
+  EXAMPLES.reduce((p, history) => p.example([history]), stageProperty)
+);

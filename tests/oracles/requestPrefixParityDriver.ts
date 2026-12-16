@@ -669,8 +669,12 @@ function buildTools(wire: Wire, registry: ToolCallDisplayRegistry): Record<strin
     deep_json: plainTool({ success: true, tree: deep(300) }),
     plan_lookalike: plainTool({ success: true, output: lookalike("plan") }),
     agent_lookalike: plainTool({ success: true, output: lookalike("agent") }),
-    // Never runs: its input nests past the bound (REJECTED_INPUT_KINDS calls bash instead).
+    // Never run: their input nests past the bound or is not an object (REJECTED_INPUT_KINDS calls
+    // bash instead).
     deep_input: plainTool({ success: true, output: "never" }),
+    array_input: plainTool({ success: true, output: "never" }),
+    null_input: plainTool({ success: true, output: "never" }),
+    string_input: plainTool({ success: true, output: "never" }),
     image_like: plainTool({
       success: true,
       images: [{ path: "/tmp/chart.png", thumbnail: { data: ONE_PIXEL_PNG, width: 1, height: 1 } }],
