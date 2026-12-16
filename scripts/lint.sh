@@ -51,9 +51,33 @@ run_oxlint() {
   while IFS= read -r arg; do
     [ -n "$arg" ] && oxlint_args+=("$arg")
   done <<<"$listing"
-  echo "Running oxlint (type-aware rules: make lint-eslint, or CI)..."
   # More threads barely help: the JS plugins (Tailwind, the local rules) dominate the run time.
-  bun x oxlint -c .oxlintrc.json --threads 4 --deny-warnings "${oxlint_args[@]}" "${FIX_ARGS[@]}"
+  # So the native rules check every file and the JS rules that read only the linted file check
+  # only the changed files (scripts/lib/oxlint_split.js says why that gives the same verdict).
+  # --fix, --full (CI) and XUM_OXLINT_SPLIT=0 run every rule on every file.
+  local selection=full
+  if [ "${#FIX_ARGS[@]}" -eq 0 ] && [ "$MODE" != full ] && [ "${XUM_OXLINT_SPLIT:-1}" != 0 ]; then
+    node "$SCRIPT_DIR/lib/oxlint_split.js" --configs
+    selection="$(node "$SCRIPT_DIR/lib/oxlint_split.js")"
+  fi
+  if [ "${selection%% *}" = full ]; then
+    echo "Running oxlint (type-aware rules: make lint-eslint, or CI)..."
+    bun x oxlint -c .oxlintrc.json --threads 4 --deny-warnings "${oxlint_args[@]}" "${FIX_ARGS[@]}"
+    return
+  fi
+  local js_files=()
+  if [[ "$selection" == *$'\n'* ]]; then
+    while IFS= read -r file; do
+      [ -n "$file" ] && js_files+=("$file")
+    done <<<"${selection#*$'\n'}"
+  fi
+  echo "Running oxlint: native rules on all files, own-file JS-plugin rules on ${#js_files[@]} changed file(s) (XUM_OXLINT_SPLIT=0 runs all rules on all files)..."
+  local status=0
+  bun x oxlint -c .oxlintrc.split-native.json --threads 4 --deny-warnings "${oxlint_args[@]}" || status=1
+  if [ "${#js_files[@]}" -gt 0 ]; then
+    bun x oxlint -c .oxlintrc.split-js.json --threads 4 --deny-warnings "${js_files[@]}" || status=1
+  fi
+  return "$status"
 }
 
 # Workflow runtime and packaged skill workflow sources are executable JS embedded

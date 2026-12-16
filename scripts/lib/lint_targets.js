@@ -181,9 +181,18 @@ function main(cwd = process.cwd(), env = process.env) {
   return [`files ${base}`, ...selection.files].join("\n") + "\n";
 }
 
+/** The gitignored lint files (e.g. src/version.ts), which a git diff never lists. Sorted. */
+function listIgnoredLintFiles(cwd) {
+  return sorted(
+    listFiles(cwd, ["--cached", "--others", "--ignored", "--exclude-standard"]).filter(isLintFile)
+  );
+}
+
 module.exports = {
   LINT_FILE_PATTERNS,
   FULL_LINT_TRIGGERS,
+  listChangedFiles,
+  listIgnoredLintFiles,
   selectLintTargets,
   resolveBase,
   listLintFiles,
