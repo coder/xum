@@ -17280,6 +17280,16 @@ export class TaskService implements AgentTaskIntegration {
     return this.sendTerminalWakePrompt(wake, sendOptions);
   }
 
+  /** The owner still reads hard-stopped, with no turn, queued message or send under way. */
+  private ownerStillStoppedAndIdle(ownerWorkspaceId: string): boolean {
+    return (
+      this.interruptedParentWorkspaceIds.has(ownerWorkspaceId) &&
+      !this.aiService.isStreaming(ownerWorkspaceId) &&
+      !this.workspaceService.isBusyForMessage(ownerWorkspaceId) &&
+      !this.workspaceService.hasQueuedMessages(ownerWorkspaceId)
+    );
+  }
+
   /**
    * A quiet delivery (TerminalWakeDeliveryMode): the wake's prompt joins the owner's history as
    * a synthetic row the chat shows, as a sub-agent's report row does, and starts no turn. A
@@ -17301,6 +17311,13 @@ export class TaskService implements AgentTaskIntegration {
   /** writeTerminalWakeIntoHistory's row; false when it was not written (the wake stays pending). */
   private async appendQuietWakeRow(wake: TerminalWakeDelivery): Promise<boolean> {
     const { ownerWorkspaceId } = wake;
+    // The drain read "quiet" before its awaits. An owner the user resumed since then may already
+    // have loaded its history for the new turn, which would never read a row written now: the
+    // wake stays pending for the idle drain after that turn, which sends it.
+    if (!this.ownerStillStoppedAndIdle(ownerWorkspaceId)) {
+      this.terminalAttention.scheduleTerminalAttentionDrainAfterIdle(ownerWorkspaceId);
+      return false;
+    }
     // Left pending, as a refused send leaves a wake: a later drain revalidates it against the
     // context the mutation leaves (a clear retires the workflow references it removes).
     if (this.workspaceService.isContextMutating(ownerWorkspaceId)) return false;

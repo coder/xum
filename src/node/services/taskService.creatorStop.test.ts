@@ -946,6 +946,41 @@ describe("a creator's Stop and the work it delegated", () => {
     }).toEqual({ duringClear: [], afterClear: [{ shown: true }], wakes: [] });
   });
 
+  // The drain reads "quiet" before its awaits. A user send that lands meanwhile resumes the
+  // creator (resetAutoResumeCount, then its turn's stream), and that turn has already read its
+  // history: the result waits for the drain after the turn, which wakes the creator with it.
+  test("a workflow run's result that the creator's resumed turn cannot read stays owed", async () => {
+    const fx = await fixture("workflow-resumed");
+    const report = "Workflow finished";
+    const runId = await saveFinishedWorkflowRun(fx, report);
+    await stopCreator(fx, "hard", undefined);
+    spyOn(fx.host.workspaceService, "getWorkflowInvocationCurrentness").mockImplementation(() => {
+      // The user's next send, while the drain revalidates the run.
+      fx.taskService.resetAutoResumeCount(CREATOR);
+      fx.live.add(CREATOR);
+      return Promise.resolve("current");
+    });
+    const wakesBefore = wakesOf(fx).length;
+    fx.taskService.noteWorkflowRunTerminalAttention({
+      ownerWorkspaceId: CREATOR,
+      runId,
+      status: "completed",
+    });
+    await flushTerminalAttentionDrains(fx.taskService);
+    const duringTurn = {
+      rows: await rowsCarrying(fx, report),
+      wakes: wakesOf(fx).slice(wakesBefore),
+    };
+    // The resumed turn ends; the drain after it wakes the creator.
+    fx.live.delete(CREATOR);
+    fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+    await flushTerminalAttentionDrains(fx.taskService);
+    expect<unknown>({ duringTurn, wakes: wakesOf(fx).slice(wakesBefore) }).toEqual({
+      duringTurn: { rows: [], wakes: [] },
+      wakes: [`message:${CREATOR}`],
+    });
+  });
+
   // A workflow step's hard timeout ends what the run owns, its sub-agents, and nothing of its
   // creator tree: its delegated turns, and the sub-agents under the workspaces they run in, keep
   // running. Pinned: whether a workflow-scoped Stop ends them is a decision of its own.
