@@ -2518,7 +2518,9 @@ describe("WorkspaceService interruptStream", () => {
 
       expect(result.success).toBe(true);
       expect(markParentWorkspaceInterrupted).toHaveBeenCalledWith(workspaceId);
-      expect(terminateAllDescendantAgentTasks).toHaveBeenCalledWith(workspaceId);
+      expect(terminateAllDescendantAgentTasks).toHaveBeenCalledWith(workspaceId, {
+        quietStoppedOwners: true,
+      });
       expect(resetAutoResumeCount).toHaveBeenCalledTimes(2);
       expect(sendNextUserQueuedMessage).toHaveBeenCalledTimes(1);
       expect(restoreQueueToInput).not.toHaveBeenCalled();

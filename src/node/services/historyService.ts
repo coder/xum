@@ -1876,13 +1876,17 @@ export class HistoryService {
     }
 
     try {
+      // 0o600, as the publication branch stages them: the archive is a new file (the old one is
+      // the tombstone), and so is chat.jsonl in an archive-only session (Q2).
       if (finalArchiveContents !== null) {
-        await files.writeFileAtomic(archivePath, finalArchiveContents);
+        await files.writeFileAtomic(archivePath, finalArchiveContents, { mode: 0o600 });
       }
       if (finalChatContents === null) {
         await files.promises.rm(this.getChatHistoryPath(workspaceId), { force: true });
       } else {
-        await files.writeFileAtomic(this.getChatHistoryPath(workspaceId), finalChatContents);
+        await files.writeFileAtomic(this.getChatHistoryPath(workspaceId), finalChatContents, {
+          mode: 0o600,
+        });
       }
     } catch (error) {
       let committed = false;
@@ -2083,15 +2087,16 @@ export class HistoryService {
    * batch of parsed messages and the raw bytes of its lines. Uses raw byte scanning for \n to handle
    * multi-byte UTF-8 safely at chunk boundaries.
    *
-   * Returns false when the visitor stopped iteration early, true otherwise —
-   * so multi-file iteration (archive + chat.jsonl) can honor early exits.
+   * A visitor that returns false ends the read of this file. The visitor's false is the only stop
+   * signal: iterateHistoryPair reads it to leave the other file unread, so no return value has to
+   * repeat it.
    */
   private async iterateForward(
     file: string | PinnedHistoryFile | undefined,
     visitor: (messages: MuxMessage[], rawBytes: Buffer) => boolean | void | Promise<boolean | void>
-  ): Promise<boolean> {
+  ): Promise<void> {
     const pinned = typeof file === "string" ? await this.openHistoryFile(file) : (file ?? null);
-    if (pinned === null) return true; // No history
+    if (pinned === null) return; // No history
     const { handle: fh, size: fileSize } = pinned;
     try {
       let readPos = 0;
@@ -2132,18 +2137,14 @@ export class HistoryService {
 
         if (messages.length > 0) {
           const shouldContinue = await visitor(messages, buffer.subarray(0, lastNewline + 1));
-          if (shouldContinue === false) return false;
+          if (shouldContinue === false) return;
         }
       }
 
       // Handle remaining carryover (last line without trailing newline). A line that is no row
       // is skipped, but a visitor's I/O failure is never swallowed.
       const msg = parseHistoryRow(carryoverBytes.toString("utf-8"));
-      if (msg) {
-        const shouldContinue = await visitor([msg], carryoverBytes);
-        if (shouldContinue === false) return false;
-      }
-      return true;
+      if (msg) await visitor([msg], carryoverBytes);
     } finally {
       if (pinned !== file) await fh.close();
     }
@@ -2152,16 +2153,14 @@ export class HistoryService {
   /**
    * Read a history file from end to start in chunks, calling visitor with each
    * batch of parsed messages (newest first within each chunk), from the lines of
-   * historyLinesBackward.
-   *
-   * Returns false when the visitor stopped iteration early, true otherwise.
+   * historyLinesBackward. A visitor that returns false ends the read of this file.
    */
   private async iterateBackward(
     file: string | PinnedHistoryFile | undefined,
     visitor: (messages: MuxMessage[]) => boolean | void | Promise<boolean | void>
-  ): Promise<boolean> {
+  ): Promise<void> {
     const pinned = typeof file === "string" ? await this.openHistoryFile(file) : (file ?? null);
-    if (pinned === null) return true; // No history
+    if (pinned === null) return; // No history
     const { handle: fh, size: fileSize } = pinned;
     try {
       for await (const lines of historyLinesBackward(fh, fileSize)) {
@@ -2172,10 +2171,9 @@ export class HistoryService {
           .filter((message): message is MuxMessage => message !== null);
         if (messages.length > 0) {
           const shouldContinue = await visitor(messages);
-          if (shouldContinue === false) return false;
+          if (shouldContinue === false) return;
         }
       }
-      return true;
     } finally {
       if (pinned !== file) await fh.close();
     }
@@ -2356,7 +2354,8 @@ export class HistoryService {
           if (contents === null) {
             await this.files.promises.rm(targetPath, { force: true });
           } else {
-            await this.files.writeFileAtomic(targetPath, contents);
+            // The new workspace's history files: history files stay private (Q2).
+            await this.files.writeFileAtomic(targetPath, contents, { mode: 0o600 });
           }
         }
         return Ok(undefined);
@@ -2427,17 +2426,20 @@ export class HistoryService {
     direction: "forward" | "backward",
     visitor: (messages: MuxMessage[]) => boolean | void | Promise<boolean | void>
   ): Promise<void> {
+    // The visitor's false ends the whole iteration, so the second file stays unread.
+    let stopped = false;
+    const visit = async (messages: MuxMessage[]) => {
+      const shouldContinue = await visitor(messages);
+      stopped = shouldContinue === false;
+      return shouldContinue;
+    };
     if (direction === "forward") {
       // Archived rows are strictly older than active rows.
-      const completed = await this.iterateForward(files.get("archive"), visitor);
-      if (completed) {
-        await this.iterateForward(files.get("chat"), visitor);
-      }
+      await this.iterateForward(files.get("archive"), visit);
+      if (!stopped) await this.iterateForward(files.get("chat"), visit);
     } else {
-      const completed = await this.iterateBackward(files.get("chat"), visitor);
-      if (completed) {
-        await this.iterateBackward(files.get("archive"), visitor);
-      }
+      await this.iterateBackward(files.get("chat"), visit);
+      if (!stopped) await this.iterateBackward(files.get("archive"), visit);
     }
   }
 
@@ -2537,7 +2539,12 @@ export class HistoryService {
       // readHistorySequenceFloor reads only a regular file at the floor path, so a link or an
       // empty directory there holds no floor: remove it, and nothing is lost even if a crash
       // follows. writeFileAtomic would write a link's target and cannot rename onto a directory.
-      const existing = await this.files.promises.lstat(floorPath).catch(() => undefined);
+      // Only a missing path holds nothing to remove. Any other lstat failure leaves a link there
+      // unknown, and writing past it would write the reservation through the link.
+      const existing = await this.files.promises.lstat(floorPath).catch((error: unknown) => {
+        if (isErrnoWithCode(error, "ENOENT")) return undefined;
+        throw error;
+      });
       if (existing?.isSymbolicLink()) await files.promises.unlink(floorPath);
       else if (existing?.isDirectory()) await files.promises.rmdir(floorPath);
       await files.writeFileAtomic(floorPath, JSON.stringify({ next }), { mode: 0o600 });
@@ -3266,7 +3273,8 @@ export class HistoryService {
       // Append + fsync BEFORE rewriting chat.jsonl: a crash must never lose
       // sealed rows, only (at worst) duplicate them, which the dedupe above heals.
       if (assertStillOwned) await assertStillOwned();
-      const fh = await this.files.promises.open(archivePath, "a+");
+      // 0o600 when this rotation creates the archive: history files stay private (Q2).
+      const fh = await this.files.promises.open(archivePath, "a+", 0o600);
       try {
         // A failed archive write can leave a torn tail while chat still contains
         // the complete rows. Delimit that evidence before replaying those rows.

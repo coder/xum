@@ -9,7 +9,7 @@ import * as path from "node:path";
 
 import type { SendMessageOptions } from "@/common/orpc/types";
 import type { AutoModelRoutingRecord } from "@/common/types/autoModelRouting";
-import { createMuxMessage, type MuxMessage } from "@/common/types/message";
+import { createMuxMessage, type MuxMessage, type MuxMessageMetadata } from "@/common/types/message";
 import { filterEmptyAssistantMessages } from "@/browser/utils/messages/modelMessageTransform";
 import type { SendMessageError } from "@/common/types/errors";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
@@ -44,6 +44,15 @@ import * as contextLimits from "@/common/utils/compaction/contextLimit";
 import { CompactionPendingState } from "./compactionPendingState";
 import { POST_COMPACTION_STATE_FILENAME } from "@/constants/compaction";
 import { log } from "./log";
+import { TokenBudgetStrategy } from "./contextManagement/strategies/tokenBudget";
+import { applyBoundedToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
+import {
+  launchBoundFor,
+  readTurnLaunch,
+  recordTurnLaunch,
+  type LaunchRecordStore,
+  type LaunchToolPolicy,
+} from "./launchToolPolicy";
 
 const workspaceId = "token-budget-session";
 const model = "openai:gpt-4o";
@@ -2439,6 +2448,43 @@ describe("AgentSession token-budget lifecycle", () => {
     }
   );
 
+  // A delegated turn's wake after that turn settled has no correlation: its Continue keeps the
+  // wake's answer instead, so it runs as the wake did, and is no wake row itself.
+  test("a settled rollover of a delegated turn's wake continues as that wake", async () => {
+    const h = await setup();
+    const wake: MuxMessageMetadata = {
+      type: "bash-monitor-wake",
+      delegatedWork: true,
+      records: [
+        {
+          processId: "ci",
+          wakeUpdatedAt: "2026-01-01T00:00:00.000Z:1",
+          kind: "match",
+          displayName: "ci",
+          filter: "READY",
+          filterExclude: false,
+        },
+      ],
+    };
+    expect(
+      (
+        await h.session.sendMessage(
+          "Monitor matched",
+          { ...options, muxMetadata: wake },
+          { synthetic: true, agentInitiated: true }
+        )
+      ).success
+    ).toBe(true);
+    // The fresh window's request is prepared before it streams, and its tools are built then.
+    const prepare = spyOn(h.aiService, "prepareStreamMessage");
+    expect((await h.requests[0].onStepSettled?.(step(127_000)))?.decision).toBe("rollover");
+    await h.finishAndDispatch();
+    const wakeOrigin = { kind: "process-wake", delegatedWork: true } as const;
+    expect(prepare.mock.calls.map(([request]) => request.turnOrigin)).toEqual([wakeOrigin]);
+    expect(h.requests[1].turnOrigin).toEqual(wakeOrigin);
+    expect((await allRows(h)).at(-1)?.metadata?.muxMetadata?.type).not.toBe("bash-monitor-wake");
+  });
+
   test.each([
     ["at the hard ceiling", step(127_000), false],
     ["without session_history", step(120_000, { sessionHistoryAvailable: false }), false],
@@ -3949,6 +3995,158 @@ describe("AgentSession token-budget lifecycle", () => {
       expect(rolloverRows(await allRows(h))).toHaveLength(0);
     }
   );
+
+  // AIService's launch rule over an in-memory record whose previous launch disabled
+  // session_history. `record` stores a row's launch, as TurnRequestBuilder's start() does.
+  const noHistory = [{ regex_match: "session_history", action: "disable" as const }];
+  function boundByNarrowLaunch(
+    h: AgentSessionHarness,
+    narrow: LaunchToolPolicy["toolPolicy"] = noHistory
+  ) {
+    let stored: LaunchToolPolicy = {
+      agentId: "narrow",
+      toolPolicy: narrow,
+      turnUserRowId: "earlier",
+    };
+    const store: LaunchRecordStore = {
+      read: () => stored,
+      write: (_id, launch) => {
+        stored = launch;
+        return Promise.resolve();
+      },
+    };
+    const cfg = { projects: new Map() };
+    spyOn(h.aiService, "sendResolutionConfig").mockImplementation((id, row) => {
+      const launch = readTurnLaunch(store, row ? [row] : [], row?.id, cfg, id);
+      return { cfg, launchBound: launchBoundFor(store, cfg, id, launch.launchesTurn) };
+    });
+    spyOn(h.aiService, "recordSendLaunch").mockImplementation((id, row, resolved) =>
+      recordTurnLaunch(store, id, readTurnLaunch(store, [row], row.id, cfg, id), resolved, {
+        compaction: false,
+      })
+    );
+    return {
+      stored: () => stored,
+      record: (turnUserRowId: string) => {
+        stored = { agentId: "exec", toolPolicy: noHistory, turnUserRowId };
+      },
+    };
+  }
+
+  test.each([true, false])(
+    "after a narrower launch, a send with a rollover due rolls over only when it launches (%p)",
+    async (launchesTurn) => {
+      const h = await setup();
+      boundByNarrowLaunch(h);
+      await seedHistory(h, 120_000);
+      const result = await h.session.sendMessage(
+        "Keep my transcript reachable",
+        options,
+        launchesTurn ? { launchesTurn } : undefined
+      );
+      if (launchesTurn) {
+        expect(result.success).toBe(true);
+        expect(rolloverRows(await allRows(h))).toHaveLength(1);
+      } else {
+        expect(result).toMatchObject({ success: false, error: { type: "context_budget_blocked" } });
+        expect(h.requests).toHaveLength(0);
+      }
+    }
+  );
+
+  // A launch refused at final assembly never started, so its launch is not recorded yet.
+  test("after a narrower launch, a launching send over the ceiling rolls over instead of blocking", async () => {
+    const h = await setup({ failure: (attempt) => (attempt === 1 ? exceeded : undefined) });
+    boundByNarrowLaunch(h);
+    await seedHistory(h, 20_000);
+    const result = await h.session.sendMessage("Too large after final assembly", options, {
+      launchesTurn: true,
+    });
+    expect(result.success).toBe(true);
+    await h.secondRequest.promise;
+    expect(rolloverRows(await allRows(h))).toHaveLength(1);
+  });
+
+  // The retry of a launch refused at final assembly runs on a copy of its row (new id, the
+  // source's launchId); the bound the builder applies to that copy is the one asserted.
+  async function recoveryCopyBound(launchesTurn: boolean, narrow?: LaunchToolPolicy["toolPolicy"]) {
+    const h = await setup({ failure: (attempt) => (attempt === 1 ? exceeded : undefined) });
+    boundByNarrowLaunch(h, narrow);
+    await seedHistory(h, 20_000);
+    const result = await h.session.sendMessage(
+      "Too large after final assembly",
+      options,
+      launchesTurn ? { launchesTurn } : undefined
+    );
+    expect(result.success).toBe(true);
+    const retry = await h.secondRequest.promise;
+    expect(rolloverRows(await allRows(h))).toHaveLength(1);
+    const copy = retry.messages.findLast((row) => row.role === "user" && !isHandoffRow(row));
+    assert(copy);
+    return { copy, bound: h.aiService.sendResolutionConfig(workspaceId, copy).launchBound };
+  }
+
+  test("after a narrower launch, the rollover copy of a launch refused at final assembly runs with the new agent's tools", async () => {
+    const { copy, bound } = await recoveryCopyBound(true);
+    expect(copy.metadata?.launchId).toBeDefined();
+    expect(copy.id).not.toBe(copy.metadata?.launchId);
+    expect(applyBoundedToolPolicyToNames(["session_history"], undefined, bound)).toEqual([
+      "session_history",
+    ]);
+  });
+
+  test("the rollover copy of an automatic send stays within the stored launch", async () => {
+    const noBash = [{ regex_match: "bash", action: "disable" as const }];
+    const { copy, bound } = await recoveryCopyBound(false, noBash);
+    expect(copy.metadata?.launchId).toBeUndefined();
+    expect(bound).toEqual(noBash);
+  });
+
+  test("a launch recovery that is no longer current records no launch", async () => {
+    const prepare = Reflect.get(TokenBudgetStrategy.prototype, "prepareRecovery");
+    // The recovery goes stale once its history check resolves: a newer send owns the record.
+    spyOn(TokenBudgetStrategy.prototype, "prepareRecovery").mockImplementation(function (
+      this: TokenBudgetStrategy,
+      input
+    ) {
+      return prepare.call(this, { ...input, isCurrent: () => false });
+    });
+    const h = await setup({ failure: (attempt) => (attempt === 1 ? exceeded : undefined) });
+    const launches = boundByNarrowLaunch(h, [{ regex_match: "bash", action: "disable" }]);
+    await seedHistory(h, 20_000);
+    await h.session.sendMessage("Too large after final assembly", options, { launchesTurn: true });
+    expect(h.requests).toHaveLength(1);
+    expect(launches.stored().turnUserRowId).toBe("earlier");
+  });
+
+  test("a stream-phase recovery of a launch stays within the launch it recorded", async () => {
+    const h = await setup();
+    const launches = boundByNarrowLaunch(h);
+    await seedHistory(h, 20_000);
+    const sent = await h.session.sendMessage("Finish the migration", options, {
+      launchesTurn: true,
+    });
+    expect(sent.success).toBe(true);
+    const request = await h.waitForRequest(1);
+    const launchRow = request.messages.findLast(
+      (row) => row.role === "user" && row.metadata?.launchId === row.id
+    );
+    assert(launchRow);
+    launches.record(launchRow.id);
+    const streamError = {
+      workspaceId,
+      messageId: "assistant-1",
+      error: "context limit",
+      errorType: "context_exceeded" as const,
+    };
+    h.aiEmitter.emit("error", streamError);
+    h.completions[0].settle({ status: "failed", streamError });
+    expect(
+      await h.session.waitForPendingStreamErrorRecoveryDecision(streamError.messageId)
+    ).not.toBe("retry-started");
+    expect(h.requests).toHaveLength(1);
+    expect(rolloverRows(await allRows(h))).toHaveLength(0);
+  });
 
   test("restoring history access unblocks a settled rollover without resetting first", async () => {
     const h = await setup();

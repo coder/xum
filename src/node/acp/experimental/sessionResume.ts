@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import path from "node:path";
-import { realpath } from "node:fs/promises";
 import type { LoadSessionRequest, LoadSessionResponse } from "@agentclientprotocol/sdk";
 import { isWorktreeRuntime, type RuntimeMode } from "@/common/types/runtime";
 import type { NegotiatedCapabilities } from "../capabilities";
@@ -8,6 +7,7 @@ import { buildConfigOptions } from "../configOptions";
 import { resolveAgentAiSettings, type ResolvedAiSettings } from "../resolveAgentAiSettings";
 import type { ServerConnection } from "../serverConnection";
 import type { SessionManager } from "../sessionManager";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 type WorkspaceInfo = NonNullable<
   Awaited<ReturnType<ServerConnection["client"]["workspace"]["getInfo"]>>
@@ -64,7 +64,7 @@ export async function canonicalizePathForWorkspaceMatch(value: string): Promise<
   const resolvedPath = stripTrailingPathSeparators(path.normalize(path.resolve(trimmed)));
 
   try {
-    const realPathValue = await realpath(resolvedPath);
+    const realPathValue = await realpathKeepingBackslash(resolvedPath);
     return normalizePathCasingForComparison(
       stripTrailingPathSeparators(path.normalize(realPathValue))
     );

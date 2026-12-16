@@ -4,8 +4,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// The chat composer (docs/02 §5): the field, then compact controls: agent menu, one model chip
-/// with the thinking level (its popover sets both), context ring, attach, Stop and Send. One row
-/// on regular width.
+/// with the thinking level (its popover sets both), context ring, attach, Stop and Send.
 struct Composer: View {
     @Binding var text: String
     var focused: FocusState<Bool>.Binding
@@ -65,14 +64,16 @@ struct Composer: View {
     var onPickThinking: ((ThinkingLevel) -> Void)? = nil
 
     @Environment(AppModel.self) private var app
-    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var rowWidth: CGFloat?
     @ScaledMetric(relativeTo: .subheadline) private var chipSpace: CGFloat = 150
-    private static let minimumFieldWidth: CGFloat = 150
+    @ScaledMetric(relativeTo: .body) private var roundButton = ComposerMetrics.roundButton
     @State private var showModels = false
     @State private var showPhotos = false
     @State private var showFiles = false
     @State private var photoItems: [PhotosPickerItem] = []
+
+    // Send and Stop draw inside a larger tap target. Match that visible inset on the agent side.
+    private var buttonInset: CGFloat { max(0, (XumMetrics.touchTarget - roundButton) / 2) }
 
     private var canSend: Bool {
         ready && hasContent && processingAttachments == 0 && !sending
@@ -83,12 +84,6 @@ struct Composer: View {
     }
 
     private var showsSend: Bool { !isStreaming || hasContent || sending }
-
-    // Reserve Stop and Send together so typing during a turn never moves the field to a
-    // different branch of the view tree and drops keyboard focus.
-    private var inlineField: Bool {
-        sizeClass == .regular && (rowWidth ?? .infinity) >= chipSpace + Self.minimumFieldWidth + 4 * XumMetrics.touchTarget
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -101,20 +96,13 @@ struct Composer: View {
             }
             if oneRow {
                 HStack(alignment: .bottom, spacing: ComposerMetrics.spacing) {
-                    field
+                    field.padding(.leading, buttonInset)
                     actionButtons
                 }
-            } else if inlineField {
-                HStack(spacing: 0) {
-                    agentChip
-                    field.padding(.horizontal, 10).frame(minWidth: Self.minimumFieldWidth)
-                    modelChip
-                    actions
-                }
             } else {
-                field
+                field.padding(.horizontal, 8)
                 let buttons: CGFloat = isStreaming && showsSend ? 4 : 3
-                let wrap = (rowWidth ?? .infinity) + 8 < chipSpace + buttons * XumMetrics.touchTarget
+                let wrap = (rowWidth ?? .infinity) < buttonInset + chipSpace + buttons * XumMetrics.touchTarget
                 let layout = wrap ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 0))
                                   : AnyLayout(HStackLayout(spacing: 0))
                 layout {
@@ -126,12 +114,11 @@ struct Composer: View {
                     actions
                 }
                 .environment(\.composerChipsTight, true)
-                .padding(.leading, -8)
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowWidth = $0 }
-        .padding(.init(top: 8, leading: 14, bottom: 4, trailing: 6))
+        .padding(.init(top: 8, leading: 6, bottom: 4, trailing: 6))
         // A Menu lifts its glass ancestor along with the paperclip when the field is empty.
         .background { Color.clear.glassRect(26).allowsHitTesting(false) }
         .onChange(of: focusRequester?.requests ?? ComposerFocusRequests()) { old, new in
@@ -229,8 +216,9 @@ struct Composer: View {
                 Text(name).truncationMode(.tail)
             }
             .composerChip()
-            .frame(minWidth: XumMetrics.touchTarget)
+            .frame(minWidth: XumMetrics.touchTarget, alignment: .leading)
         }
+        .padding(.leading, buttonInset)
         .accessibilityLabel("Agent: \(name)")
     }
 

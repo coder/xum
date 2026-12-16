@@ -1,6 +1,7 @@
 import { constants } from "fs";
 import * as fs from "fs/promises";
 import * as path from "path";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /*
  * Host-local background records live under /tmp, which the macOS agent sandbox lets agent
@@ -22,7 +23,7 @@ const NO_FOLLOW =
  * /tmp), so that it opens with NO_FOLLOW. No agent command can change `tempRoot` itself.
  */
 export async function realRecordPath(tempRoot: string, target: string): Promise<string> {
-  return path.join(await fs.realpath(tempRoot), path.relative(tempRoot, target));
+  return path.join(await realpathKeepingBackslash(tempRoot), path.relative(tempRoot, target));
 }
 
 /** Opens the record at `realPath` (see realRecordPath) as a regular file, never through a symlink. */

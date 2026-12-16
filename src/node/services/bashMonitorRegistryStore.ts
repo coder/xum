@@ -17,6 +17,7 @@ import { log } from "@/node/services/log";
 import { isWatcherName } from "@/node/services/watchers/watcherName";
 import { isErrnoWithCode } from "@/node/utils/fs";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
+import { delegatedWorkField, readDelegatedWorkFlag } from "@/node/config/delegatedWork";
 import type { ProcessIdentity } from "@/node/utils/concurrency/processLiveness";
 
 export const BASH_MONITOR_REGISTRY_DIR = "bash-monitor-registry";
@@ -130,6 +131,11 @@ export interface BashMonitorRegistryRecord {
   terminal?: BashMonitorTerminalSummary;
   lost?: BashMonitorLostSummary;
   durable?: DurableWatcherSpec;
+  /**
+   * Whether the stream that spawned the process ran delegated work, which its wake runs as.
+   * Absent in a row an older build wrote: that wake runs as the workspace's row says.
+   */
+  delegatedWork?: boolean;
 }
 
 const BashMonitorRegistryRecordSchema = z
@@ -169,6 +175,8 @@ const BashMonitorRegistryRecordSchema = z
       })
       .optional(),
     durable: DurableWatcherSpecSchema.optional(),
+    // Read one way (readDelegatedWorkFlag): a malformed value refuses, it never drops the row.
+    delegatedWork: z.unknown().optional().transform(readDelegatedWorkFlag),
   })
   .strip();
 
@@ -230,6 +238,7 @@ export class BashMonitorRegistryStore {
         script: boundBashMonitorRegistryScript(payload.script),
         createdAt: payload.createdAt,
         ...(payload.durable != null ? { durable: payload.durable } : {}),
+        ...delegatedWorkField(payload.delegatedWork),
       };
       const dir = this.dir(record.ownerWorkspaceId);
       await fsPromises.mkdir(dir, { recursive: true });
@@ -483,10 +492,12 @@ export class BashMonitorRegistryStore {
       log.debug("Skipping malformed bash monitor registry record", { error: parsed.error });
       return null;
     }
-    const { durable, script } = parsed.data;
+    const { delegatedWork, ...data } = parsed.data;
+    const record = { ...data, ...delegatedWorkField(delegatedWork) };
+    const { durable, script } = record;
     if (durable != null) {
-      return { ...parsed.data, script: boundBashMonitorRegistryScript(durable.script) };
+      return { ...record, script: boundBashMonitorRegistryScript(durable.script) };
     }
-    return script == null ? null : { ...parsed.data, script };
+    return script == null ? null : { ...record, script };
   }
 }

@@ -5,6 +5,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /**
  * Longest Unix socket path in bytes. `sockaddr_un.sun_path` holds 108 bytes on Linux and 104 on
@@ -86,7 +87,7 @@ export function assertSocketPathFits(socketPath: string): void {
 async function assertParentsTrusted(dir: string, ownerUid: number): Promise<void> {
   const parent = path.dirname(dir);
   await assertAncestorsTrusted(path.resolve(parent), ownerUid);
-  await assertAncestorsTrusted(await fs.realpath(parent), ownerUid);
+  await assertAncestorsTrusted(await realpathKeepingBackslash(parent), ownerUid);
 }
 
 /**

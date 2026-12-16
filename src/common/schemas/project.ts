@@ -5,6 +5,7 @@ import {
   salvageAgentSandbox,
 } from "@/common/config/schemas/agentSandbox";
 import { WorkspaceMCPOverridesSchema } from "@/common/orpc/schemas/mcp";
+import { ToolPolicySchema } from "@/common/orpc/schemas/stream";
 import {
   AGENT_MESSAGE_DISPATCH_MODE_DESCRIPTION,
   AgentMessageDispatchModeSchema,
@@ -196,7 +197,11 @@ export const WorkspaceConfigSchema = z.object({
   }),
   createdByDelegatedWork: z.literal(true).optional().meta({
     description:
-      "Monotone: this workspace was created by another agent's delegated work, a sub-agent's or a workspace below one in the creator tree, so no turn in it may arm a durable watcher. Written in the same config write that registers a delegated target whose owner runs delegated work, and by workspace removal on the workspaces such a removed workspace created, which removal moves up to a creator that may run none. Never cleared.",
+      "Monotone: this workspace was created by another agent's delegated work, a sub-agent's or a workspace below one in the creator tree, so a send in it that the user did not type and that carries no delegated-work answer of its own (a goal continuation, a peer message, a heartbeat turn, a wake whose process record predates that answer) runs as delegated work and may not arm a durable watcher or set a heartbeat. The user's own turns there may, as in any workspace; every delegated turn, and the wake of each process it spawned, may not wherever it runs. Written in the same config write that registers a delegated target whose owner runs delegated work, and by workspace removal on the workspaces such a removed workspace created, which removal moves up to a creator that may run none. Never cleared.",
+  }),
+  hardStoppedAt: z.string().optional().meta({
+    description:
+      "When the user last hard-Stopped this workspace (ISO time). Until a row the user typed lands in its history after this time, delegated work's results owed to it (a delegated turn's, a workflow run's) join its history quietly instead of starting a turn, after a restart too: startup reads it back into the stopped state that memory held. Written by a hard Stop, and deleted when that Stop or this write fails; a user send writes nothing, its row ends the stop. Older builds keep the key and ignore it.",
   }),
   inheritedMessagingIsolation: MessagingIsolationSchema.optional().meta({
     description:
@@ -272,6 +277,17 @@ export const WorkspaceConfigSchema = z.object({
   reportedAt: z.string().optional().meta({
     description: "ISO 8601 timestamp for when an agent task reported completion (optional).",
   }),
+  launchToolPolicy: z
+    .object({
+      agentId: z.string(),
+      toolPolicy: ToolPolicySchema,
+      turnUserRowId: z.string().optional(),
+    })
+    .optional()
+    .meta({
+      description:
+        "The agent tool policy of this workspace's last launched turn (a user's send, a task's start or a delegated turn's start) and that turn's user row. Every other send of the workspace (goal continuations, completion and finish prompts, retries) runs with at most these tools, so an edit to the agent definition cannot add tools to them.",
+    }),
   taskModelString: z.string().optional().meta({
     description: "Model string used to run this agent task (used for restart-safe resumptions).",
   }),

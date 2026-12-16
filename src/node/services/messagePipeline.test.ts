@@ -28,7 +28,11 @@ import {
 import { neutralizeAgentEnvelopeLookalikesInModelToolParts } from "@/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider";
 import { INTERRUPTED_TOOL_RESULT } from "@/node/utils/messages/answerInterruptedToolCalls";
 import { createTestHistoryService } from "./testHistoryService";
-import { prepareMessagesForProvider, sanitizeAssistantModelMessages } from "./messagePipeline";
+import {
+  prepareMessagesForProvider,
+  requireProviderRows,
+  sanitizeAssistantModelMessages,
+} from "./messagePipeline";
 import { SUPPORTED_PROVIDERS } from "@/common/constants/providers";
 import { extractToolMediaAsUserMessagesFromModelMessages } from "@/node/utils/messages/extractToolMediaAsUserMessagesFromModelMessages";
 import { createToolAttachmentSummaryText } from "@/node/utils/messages/toolResultAttachments";
@@ -194,11 +198,11 @@ describe("prepareMessagesForProvider log purity", () => {
 
     const first = await prepareMessagesForProvider({
       ...baseOptions,
-      messagesWithSentinel: messages,
+      messagesWithSentinel: requireProviderRows(messages, "test"),
     });
     const second = await prepareMessagesForProvider({
       ...baseOptions,
-      messagesWithSentinel: messages,
+      messagesWithSentinel: requireProviderRows(messages, "test"),
     });
 
     expect(second).toEqual(first);
@@ -221,7 +225,7 @@ describe("prepareMessagesForProvider log purity", () => {
 
     const result = await prepareMessagesForProvider({
       ...baseOptions,
-      messagesWithSentinel: messages,
+      messagesWithSentinel: requireProviderRows(messages, "test"),
     });
 
     const serialized = JSON.stringify(result);
@@ -251,7 +255,7 @@ describe("reasoning replay in built provider requests", () => {
     modelString = `${provider}:model`
   ): Promise<ModelMessage[]> {
     return prepareMessagesForProvider({
-      messagesWithSentinel: messages,
+      messagesWithSentinel: requireProviderRows(messages, "test"),
       effectiveAgentId: "exec",
       toolNamesForSentinel: [],
       providerForMessages: provider,
@@ -426,7 +430,7 @@ describe("reasoning replay in built provider requests", () => {
     const replayedTexts = async (history: MuxMessage[], receiptRows?: MuxMessage[]) =>
       reasoningRequestParts(
         await prepareMessagesForProvider({
-          messagesWithSentinel: history,
+          messagesWithSentinel: requireProviderRows(history, "test"),
           replayReceiptMessages: receiptRows,
           effectiveAgentId: "exec",
           toolNamesForSentinel: [],
@@ -982,7 +986,7 @@ describe("tool-call thought signatures in built provider requests", () => {
     toolCallReplayNamespace: string
   ): Promise<ModelMessage[]> {
     return prepareMessagesForProvider({
-      messagesWithSentinel: messages,
+      messagesWithSentinel: requireProviderRows(messages, "test"),
       effectiveAgentId: "exec",
       toolNamesForSentinel: [],
       providerForMessages,
@@ -1129,7 +1133,7 @@ describe("step boundaries in built provider requests", () => {
 
   function build(messages: MuxMessage[], provider = "anthropic"): Promise<ModelMessage[]> {
     return prepareMessagesForProvider({
-      messagesWithSentinel: messages,
+      messagesWithSentinel: requireProviderRows(messages, "test"),
       effectiveAgentId: "exec",
       toolNamesForSentinel: [],
       providerForMessages: provider,
@@ -1245,7 +1249,7 @@ describe("step boundaries in built provider requests", () => {
       { type: "text", text: "Both started." },
     ];
     const result = await prepareMessagesForProvider({
-      messagesWithSentinel: history(parts, [0]),
+      messagesWithSentinel: requireProviderRows(history(parts, [0]), "test"),
       effectiveAgentId: "exec",
       toolNamesForSentinel: [],
       providerForMessages: "anthropic",
@@ -1391,7 +1395,7 @@ describe("Anthropic native web search in built provider requests", () => {
 
   function build(provider: string, toolCallReplayNamespace?: string): Promise<ModelMessage[]> {
     return prepareMessagesForProvider({
-      messagesWithSentinel: history,
+      messagesWithSentinel: requireProviderRows(history, "test"),
       effectiveAgentId: "exec",
       toolNamesForSentinel: [],
       providerForMessages: provider,
@@ -1470,7 +1474,7 @@ describe("Anthropic native web search in built provider requests", () => {
   it("replays a failed search as the server tool's error, and other clients the client pair", async () => {
     const build = (provider: string) =>
       prepareMessagesForProvider({
-        messagesWithSentinel: failed,
+        messagesWithSentinel: requireProviderRows(failed, "test"),
         effectiveAgentId: "exec",
         toolNamesForSentinel: [],
         providerForMessages: provider,
@@ -1568,7 +1572,7 @@ describe("prepareMessagesForProvider: MCP tool results", () => {
     history.push(createMuxMessage("user-last", "user", "Thanks.", { historySequence: 99 }));
     const messages = await prepareMessagesForProvider({
       ...options,
-      messagesWithSentinel: history,
+      messagesWithSentinel: requireProviderRows(history, "test"),
     });
     return messages.flatMap((message) =>
       message.role === "tool"
@@ -1699,7 +1703,7 @@ describe("agent message payload rows in built provider requests", () => {
     thinking: ThinkingLevel = "off"
   ): Promise<ModelMessage[]> {
     return prepareMessagesForProvider({
-      messagesWithSentinel: messages,
+      messagesWithSentinel: requireProviderRows(messages, "test"),
       effectiveAgentId: "exec",
       toolNamesForSentinel: [],
       providerForMessages: provider,

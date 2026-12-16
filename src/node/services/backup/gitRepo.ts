@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { listBackupManagedPathSpellings } from "@/common/compat/legacyMux";
 import { execFileAsync, type ExecFileAsyncOptions } from "@/node/utils/disposableExec";
-import { isErrnoWithCode } from "@/node/utils/fs";
+import { isErrnoWithCode, realpathKeepingBackslash } from "@/node/utils/fs";
 import {
   BackupAuthFailedError,
   BackupRemoteUnreachableError,
@@ -299,7 +299,7 @@ async function matchesConfiguredRepoUrl(
   if (actual === configured || actual === effective) return true;
   if (!path.isAbsolute(actual) || !isRelativeLocalRepoPath(configured)) return false;
   try {
-    return (await fs.realpath(actual)) === (await fs.realpath(effective));
+    return (await realpathKeepingBackslash(actual)) === (await realpathKeepingBackslash(effective));
   } catch {
     return false;
   }

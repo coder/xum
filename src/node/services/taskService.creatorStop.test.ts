@@ -9,19 +9,28 @@
  *
  * Run: bun test ./src/node/services/taskService.creatorStop.test.ts
  */
+import * as fsPromises from "fs/promises";
 import * as path from "path";
 import assert from "node:assert";
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { Ok, type Result } from "@/common/types/result";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test, vi } from "bun:test";
+import { Err, Ok, type Result } from "@/common/types/result";
+import {
+  STARTUP_HARD_STOP_READ_CONCURRENCY,
+  STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+} from "@/constants/startupRecovery";
 import { TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS } from "@/constants/terminationTimeouts";
-import type { MuxMessage, WorkspaceTurnTaskCorrelation } from "@/common/types/message";
+import {
+  createMuxMessage,
+  type MuxMessage,
+  type WorkspaceTurnTaskCorrelation,
+} from "@/common/types/message";
 import type { StreamEndEvent } from "@/common/types/stream";
 import type { Config } from "@/node/config";
 import { createStartedTurnHandle } from "@/node/services/agentSession.testHarness";
 import { HistoryService } from "@/node/services/historyService";
 import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import type { TaskService } from "@/node/services/taskService";
-import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
+import type { SendMessageInternalOptions, WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import type { StopStreamOptions } from "@/node/services/turnEngine/types";
 import type { WorkspaceTurnCreateArgs } from "@/node/services/workspaceTurnManager";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
@@ -46,6 +55,7 @@ import {
   createTaskServiceTestRoot,
   flushTerminalAttentionDrains,
   removeTaskServiceTestRoot,
+  withStopBoundsPassed,
 } from "@/node/services/taskService.shared.testHarness";
 import {
   createFrontendWorkspaceMetadata,
@@ -57,6 +67,12 @@ const CREATOR = "creator";
 const EXISTING = "existing";
 const MODEL = "anthropic:claude-opus-4-6";
 const ROW_TIMEOUT_MS = 30_000;
+/** `vi` with the fake-timer methods bun implements but bun-types does not declare. */
+const fakeTimers = vi as typeof vi & {
+  useFakeTimers(): void;
+  useRealTimers(): void;
+  advanceTimersByTime(ms: number): void;
+};
 
 /** What a user reads of a child: still running, ended with its result, or stopped for good. */
 type Phase = "running" | "settled" | "stopped" | `other:${string}`;
@@ -166,6 +182,7 @@ async function createFixture(rootDir: string) {
   // A stop of one of these streams never settles while the run lasts: dispose releases it.
   const hung = new Set<string>();
   const hungStops = Promise.withResolvers<Result<void>>();
+  const endsAsStopArrives = new Map<string, () => Promise<void>>();
   // A stopped stream reports its abort afterwards, as StreamManager does: a stop that names no
   // reason is a "system" abort, which keeps a workspace turn resumable.
   const aborts: Array<Promise<void>> = [];
@@ -184,11 +201,17 @@ async function createFixture(rootDir: string) {
   };
   const ai = createAIServiceMocks(config, {
     isStreaming: mock((workspaceId: string) => live.has(workspaceId)),
-    stopStream: mock((workspaceId: string, options?: StopStreamOptions): Promise<Result<void>> => {
-      if (hung.has(workspaceId)) return hungStops.promise;
-      if (live.delete(workspaceId)) aborts.push(reportAbort(workspaceId, options));
-      return Promise.resolve(Ok(undefined));
-    }),
+    stopStream: mock(
+      async (workspaceId: string, options?: StopStreamOptions): Promise<Result<void>> => {
+        // The stream ends on its own just as the stop reaches it.
+        const endsFirst = endsAsStopArrives.get(workspaceId);
+        endsAsStopArrives.delete(workspaceId);
+        await endsFirst?.();
+        if (hung.has(workspaceId)) return hungStops.promise;
+        if (live.delete(workspaceId)) aborts.push(reportAbort(workspaceId, options));
+        return Ok(undefined);
+      }
+    ),
   });
   const host = createWorkspaceServiceMocks({
     create: createdTargetMock(config, projectPath),
@@ -221,6 +244,7 @@ async function createFixture(rootDir: string) {
     projectPath,
     live,
     hung,
+    endsAsStopArrives,
     stops,
     host,
     historyService,
@@ -242,6 +266,49 @@ async function createFixture(rootDir: string) {
 }
 
 type Fixture = Awaited<ReturnType<typeof createFixture>>;
+
+/**
+ * Xum restarts on the fixture's root: a new backend keeps nothing of the old one's memory and
+ * runs its startup; the old one starts nothing more. Returns the turns the new backend
+ * starts in a workspace, as wakesOf does.
+ */
+async function restartBackend(
+  fx: Fixture,
+  /** Runs on the new backend before its startup: the work startup begins first. */
+  beforeStartup?: (taskService: TaskService) => Promise<void>
+) {
+  const backend = await newBackend(fx);
+  await beforeStartup?.(backend.taskService);
+  // Desktop startup: restart recovery, then the housekeeping that re-queues what is owed.
+  await backend.taskService.initialize();
+  await flushTerminalAttentionDrains(backend.taskService);
+  return backend;
+}
+
+/** A new backend on the fixture's root, before its startup (restartBackend runs it). */
+async function newBackend(fx: Fixture) {
+  const config = await createTestConfig(fx.config.rootDir);
+  const ai = createAIServiceMocks(config);
+  const host = createWorkspaceServiceMocks({
+    create: createdTargetMock(config, fx.projectPath),
+    remove: createConfigBackedRemoveMock(config),
+  });
+  const historyService = new HistoryService(config);
+  const { taskService } = createTaskServiceHarness(config, {
+    aiService: ai.aiService,
+    workspaceService: host.workspaceService,
+    historyService,
+  });
+  return {
+    config,
+    taskService,
+    historyService,
+    wakes: (): string[] => [
+      ...host.sendMessage.mock.calls.map((call) => `message:${String(call[0])}`),
+      ...host.resumeStream.mock.calls.map((call) => `resume:${String(call[0])}`),
+    ],
+  };
+}
 
 const SUB_AGENT_PHASES: Record<string, Phase> = {
   queued: "running",
@@ -408,6 +475,48 @@ async function startTurn(
   };
 }
 
+/** The creator's running follow-up turn on its sub-agent `subAgentId`, as task_send_message sends. */
+async function startFollowUpTurn(fx: Fixture, subAgentId: string): Promise<void> {
+  const created = await workspaceTurnManagerFor(fx.taskService).createWorkspaceTurn({
+    ownerWorkspaceId: CREATOR,
+    prompt: "Continue.",
+    title: "Follow-up",
+    attentionPolicy: "notify_on_terminal",
+    workspace: { mode: "existing", workspaceId: subAgentId },
+    allowAgentWorkspace: true,
+    sendMessage: async (_workspaceId, _message, _options, internal) => {
+      await internal?.onAccepted?.();
+      return Ok(undefined);
+    },
+  });
+  assert(created.success, `createWorkspaceTurn failed: ${JSON.stringify(created)}`);
+  expect(await activeTurnTargets(fx)).toContain(subAgentId);
+}
+
+/**
+ * A running workflow step under the creator, with a running task(kind: "workspace") turn it
+ * delegated and a sub-agent under that turn's workspace.
+ */
+async function startStep(fx: Fixture) {
+  await startSubAgent(fx, CREATOR, "step");
+  await fx.config.editConfig((cfg) => {
+    const step = cfg.projects.get(fx.projectPath)?.workspaces.find(({ id }) => id === "step");
+    if (step != null) step.workflowTask = { runId: "run1", stepId: "slow" };
+    return cfg;
+  });
+  const turn = await startTurn(fx, { mode: "new" }, false, "step");
+  const under = await startSubAgent(fx, turn.workspaceId, "under");
+  return { turn, under };
+}
+
+/** The targets of the turns that still run, as a restart would resume them. */
+async function activeTurnTargets(fx: Fixture): Promise<string[]> {
+  const turns = await workspaceTurnManagerFor(fx.taskService).listAllWorkspaceTurns({
+    statuses: ["queued", "starting", "running"],
+  });
+  return turns.map((turn) => turn.workspaceId);
+}
+
 /** A child that does not end on its own in this run: only a Stop ends it. */
 function keepsRunning(child: Child): Child {
   return { ...child, settle: () => Promise.resolve() };
@@ -522,12 +631,16 @@ async function rowsCarrying(fx: Fixture, text: string): Promise<Array<{ shown: b
 }
 
 /** A finished notify_on_terminal workflow run of the creator, as its durable run store holds it. */
-async function saveFinishedWorkflowRun(fx: Fixture, report: string): Promise<string> {
-  const runId = "wfr_creator_stop";
-  const runStore = new WorkflowRunStore({ sessionDir: path.join(fx.config.sessionsDir, CREATOR) });
+async function saveFinishedWorkflowRun(
+  fx: Fixture,
+  report: string,
+  owner = CREATOR
+): Promise<string> {
+  const runId = `wfr_${owner}_stop`;
+  const runStore = new WorkflowRunStore({ sessionDir: path.join(fx.config.sessionsDir, owner) });
   await runStore.createRun({
     id: runId,
-    workspaceId: CREATOR,
+    workspaceId: owner,
     workflow: {
       name: "research",
       description: "Research workflow",
@@ -869,6 +982,658 @@ describe("a creator's Stop and the work it delegated", () => {
     ROW_TIMEOUT_MS
   );
 
+  // task_stop of a sub-agent ends the turns that run on it (a follow-up the creator sent it) before
+  // it stops the sub-agent's own stream. Each turn costs that Stop at most the stop bound, as a
+  // hard Stop's turns do: the Stop ends, and a restart wakes nobody for the turn it stopped.
+  // Calibration: the control (no turn on the sub-agent) passes on main, where an unbounded turn
+  // interrupt hangs the Stop.
+  test.each([
+    { name: "a turn on it", turnOnIt: true },
+    { name: "no turn on it", turnOnIt: false },
+  ])(
+    "task_stop of a sub-agent whose stream never stops, with $name, ends within the stop bound",
+    async (row) => {
+      const fx = await fixture("task-stop-hung");
+      await startSubAgent(fx, CREATOR, "sub");
+      if (row.turnOnIt) await startFollowUpTurn(fx, "sub");
+      fx.hung.add("sub");
+      const stop = await withStopBoundsPassed(() =>
+        guarded(fx.taskService.stopDescendantAgentTask(CREATOR, "sub"))
+      );
+      const wakesBefore = wakesOf(fx).length;
+      await workspaceTurnManagerFor(
+        fx.taskService
+      ).recoverTerminalWorkspaceTurnAttentionNotifications();
+      fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+      await flushTerminalAttentionDrains(fx.taskService);
+      expect({
+        stop: stop.settled ? (stop.value.success ? "ended" : "failed") : "hung",
+        activeTurns: await activeTurnTargets(fx),
+        wakesAfterRestart: wakesOf(fx).slice(wakesBefore),
+      }).toEqual({ stop: "ended", activeTurns: [], wakesAfterRestart: [] });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A delegated turn on a disposable workspace ends with that workspace's removal, which takes
+  // the task tree's lifecycle lock (WorkspaceService.remove; the fake host's remove refuses a
+  // caller that holds it). task_stop ends such turns once it released that lock, so the
+  // workspace goes, and a turn whose stream stops at once costs it no stop bound.
+  test(
+    "task_stop of a sub-agent ends its delegated turn on a disposable workspace without waiting for the stop bound",
+    async () => {
+      const fx = await fixture("task-stop-disposable");
+      await startSubAgent(fx, CREATOR, "sub");
+      const turn = await startTurn(fx, { mode: "new", disposable: true }, false, "sub");
+      let boundsPassed = 0;
+      const stop = await withStopBoundsPassed(
+        () => guarded(fx.taskService.stopDescendantAgentTask(CREATOR, "sub")),
+        () => boundsPassed++
+      );
+      const lockFree = await guarded(
+        fx.taskService.withTaskTreeLifecycleLock("sub", () => Promise.resolve(true))
+      );
+      expect({
+        ended: stop.settled,
+        boundsPassed,
+        targetRemoved: findWorkspaceInConfig(fx.config, turn.workspaceId) == null,
+        lockFree: lockFree.settled,
+      }).toEqual({ ended: true, boundsPassed: 0, targetRemoved: true, lockFree: true });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // An archive stops an active sub-agent and its sub-agent descendants, and ends no turn the
+  // sub-agent delegated: it also leaves the sub-agents under that turn's workspace running, so no
+  // turn keeps running over a stopped part of its tree.
+  test(
+    "archiving a sub-agent leaves its delegated turn and the sub-agent under that turn's workspace running",
+    async () => {
+      const fx = await fixture("archive-delegated");
+      const sub = await startSubAgent(fx, CREATOR, "sub");
+      const turn = await startTurn(fx, { mode: "new" }, false, "sub");
+      const under = await startSubAgent(fx, turn.workspaceId, "under");
+      // WorkspaceService.archiveUnlocked, under the sub-agent's task-tree lock.
+      await fx.taskService.withTaskTreeLifecycleLock("sub", () =>
+        fx.taskService.stopAgentTaskForArchiveWhileTaskTreeLocked("sub")
+      );
+      await fx.abortsReported();
+      const [subAfter, turnAfter, underAfter] = await readChildren([sub, turn, under], fx);
+      expect({ sub: subAfter, turn: turnAfter, under: underAfter }).toEqual({
+        sub: { live: false, phase: "stopped", waiter: "none" },
+        turn: { live: true, phase: "running", waiter: "none" },
+        under: { live: true, phase: "running", waiter: "none" },
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // Every owner a hard Stop stops stays quiet as the root does, until the user or its creator
+  // sends to it: a result that lands while the Stop runs starts no turn of a stopped sub-agent in
+  // the middle of the tree (R → M → L), nor of the owner of a turn the Stop ends.
+  async function stopWhileLeafReports(fx: Fixture) {
+    const mid = keepsRunning(await startSubAgent(fx, CREATOR, "mid"));
+    const leaf = await startSubAgent(fx, "mid", "leaf");
+    await flushTerminalAttentionDrains(fx.taskService);
+    const wakesBefore = wakesOf(fx).length;
+    fx.endsAsStopArrives.set(leaf.workspaceId, () => leaf.settle());
+    await stopCreator(fx, "hard", undefined);
+    await fx.abortsReported();
+    await flushTerminalAttentionDrains(fx.taskService);
+    return {
+      phases: [await mid.phase(), await leaf.phase()],
+      wakesSinceStop: wakesOf(fx).slice(wakesBefore),
+    };
+  }
+
+  test(
+    "a result that lands as a hard Stop reaches a leaf starts no turn of the stopped sub-agent above it",
+    async () => {
+      const fx = await fixture("quiet-mid");
+      expect(await stopWhileLeafReports(fx)).toEqual({
+        phases: ["stopped", "settled"],
+        wakesSinceStop: [],
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  test(
+    "a stopped sub-agent in the middle of the tree stays quiet across a restart, and its creator's message reaches it",
+    async () => {
+      const fx = await fixture("quiet-mid-restart");
+      const stopped = await stopWhileLeafReports(fx);
+      const restarted = await restartBackend(fx);
+      const restartWakes = restarted.wakes();
+      const sent = await restarted.taskService.sendAgentTreeMessage(CREATOR, "mid", "Go on.");
+      expect({
+        wakesSinceStop: stopped.wakesSinceStop,
+        restartWakes,
+        sent: sent.success,
+        afterSend: restarted.wakes().slice(restartWakes.length),
+      }).toEqual({ wakesSinceStop: [], restartWakes: [], sent: true, afterSend: ["message:mid"] });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // The creator's message to a stopped sub-agent reactivates it (guidanceTargetIsInactive), and
+  // that send saves a row that is not synthetic: the startup read counts it as typed after the
+  // stop, so a restart keeps the sub-agent resumed and removes its stamp. Passes at 1c8952b4462
+  // too; it pins that the lift reaches the restart.
+  test(
+    "a stopped sub-agent that its creator sent new work stays resumed across a restart",
+    async () => {
+      const fx = await fixture("quiet-mid-guided");
+      await stopWhileLeafReports(fx);
+      // The user resumes the creator (its send's reset).
+      fx.taskService.resetAutoResumeCount(CREATOR);
+      // WorkspaceService.sendMessage: the row it saves, its reset, and its acceptance.
+      let sends = 0;
+      fx.host.sendMessage.mockImplementation((async (
+        workspaceId: string,
+        message: string,
+        _options: unknown,
+        internal?: SendMessageInternalOptions
+      ) => {
+        await fx.historyService.appendToHistory(
+          workspaceId,
+          createMuxMessage(`sent-${++sends}`, "user", message, {
+            timestamp: Date.now(),
+            ...(internal?.synthetic === true ? { synthetic: true } : {}),
+          })
+        );
+        if (internal?.skipAutoResumeReset !== true)
+          fx.taskService.resetAutoResumeCount(workspaceId);
+        await internal?.onAccepted?.();
+        return Ok(undefined);
+      }) as never);
+      const sent = await fx.taskService.sendAgentTreeMessage(CREATOR, "mid", "New work.");
+      await flushTerminalAttentionDrains(fx.taskService);
+      const restarted = await restartBackend(fx);
+      const restartWakes = restarted.wakes();
+      const runId = await saveFinishedWorkflowRun(fx, "Workflow finished", "mid");
+      restarted.taskService.noteWorkflowRunTerminalAttention({
+        ownerWorkspaceId: "mid",
+        runId,
+        status: "completed",
+      });
+      await flushTerminalAttentionDrains(restarted.taskService);
+      expect({
+        sent: sent.success,
+        stamp: findWorkspaceInConfig(fx.config, "mid")?.hardStoppedAt,
+        afterRestart: restarted.wakes().slice(restartWakes.length),
+      }).toEqual({ sent: true, stamp: undefined, afterRestart: ["message:mid"] });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A result owed to the stopped M is still held at the restart (a context change in flight held
+  // its delivery), so only M's stamp can keep it quiet there: the restart starts no turn of M, and
+  // the creator's message still reaches M.
+  test(
+    "a result owed at a restart to a stopped sub-agent in the middle of the tree starts no turn of it",
+    async () => {
+      const fx = await fixture("quiet-mid-owed");
+      await startSubAgent(fx, CREATOR, "mid");
+      const turn = await startTurn(fx, { mode: "new" }, false, "mid");
+      spyOn(fx.host.workspaceService, "isContextMutating").mockImplementation(() => true);
+      const wakesBefore = wakesOf(fx).length;
+      await stopCreator(fx, "hard", () => turn.settle());
+      await fx.abortsReported();
+      await flushTerminalAttentionDrains(fx.taskService);
+      const beforeRestart = wakesOf(fx).slice(wakesBefore);
+      const restarted = await restartBackend(fx);
+      const restartWakes = restarted.wakes();
+      const sent = await restarted.taskService.sendAgentTreeMessage(CREATOR, "mid", "Go on.");
+      expect({
+        beforeRestart,
+        restartWakes,
+        sent: sent.success,
+        afterSend: restarted.wakes().slice(restartWakes.length),
+      }).toEqual({ beforeRestart: [], restartWakes: [], sent: true, afterSend: ["message:mid"] });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A wake of a turn's owner that began preparing before the Stop listed the turn (after Phase A
+  // released the owner) must fail its admission: the listing advances the owner's stop epoch and
+  // latches it while the turn stops, as Phase A does for a stopped sub-agent.
+  test(
+    "a hard Stop fences the owner of a turn it stops while the turn stops",
+    async () => {
+      const fx = await fixture("quiet-owner-fence");
+      await startSubAgent(fx, CREATOR, "mid");
+      const turn = await startTurn(fx, { mode: "new" }, false, "mid");
+      const manager = workspaceTurnManagerFor(fx.taskService);
+      let epochAtListing = -1;
+      for (const method of ["listAllWorkspaceTurns", "listWorkspaceTurnTasks"] as const) {
+        const list = manager[method].bind(manager) as (...args: unknown[]) => Promise<unknown>;
+        spyOn(manager, method).mockImplementation(((...args: unknown[]) => {
+          epochAtListing = fx.taskService.getWorkspaceStopEpoch("mid");
+          return list(...args);
+        }) as never);
+      }
+      let duringTurnStop: unknown;
+      fx.endsAsStopArrives.set(turn.workspaceId, () => {
+        duringTurnStop = {
+          epochAdvanced: fx.taskService.getWorkspaceStopEpoch("mid") !== epochAtListing,
+          latched: fx.taskService.isWorkspaceStopInProgress("mid"),
+        };
+        return Promise.resolve();
+      });
+      await stopCreator(fx, "hard", undefined);
+      expect({
+        duringTurnStop,
+        latchedAfter: fx.taskService.isWorkspaceStopInProgress("mid"),
+      }).toEqual({
+        duringTurnStop: { epochAdvanced: true, latched: true },
+        latchedAfter: false,
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // The quiet marks cost the Stop nothing it did before: when the turns of its reach cannot be
+  // read, it loses only the marks of their owners and stops its sub-agents as before.
+  test(
+    "a hard Stop whose turn listing fails still stops its sub-agents",
+    async () => {
+      const fx = await fixture("quiet-listing-fails");
+      const sub = await startSubAgent(fx, CREATOR, "sub");
+      const manager = workspaceTurnManagerFor(fx.taskService);
+      const unreadable = () =>
+        Promise.reject(new Error("EIO: the handle directory cannot be read"));
+      spyOn(manager, "listAllWorkspaceTurns").mockImplementation(unreadable);
+      spyOn(manager, "listWorkspaceTurnTasks").mockImplementation(unreadable);
+      await stopCreator(fx, "hard", undefined);
+      await fx.abortsReported();
+      const [after] = await readChildren([sub], fx);
+      expect(after).toEqual({ live: false, phase: "stopped", waiter: "none" });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // The Stop contains its sub-agents before it reads any turn (one listing, after Phase B): a
+  // listing that never answers holds only the turns, never a sub-agent's stream.
+  test(
+    "a hard Stop whose turn-owner listing never settles still stops its sub-agents' streams",
+    async () => {
+      const fx = await fixture("quiet-listing-hangs");
+      await startSubAgent(fx, CREATOR, "sub");
+      const listing = Promise.withResolvers<never[]>();
+      spyOn(workspaceTurnManagerFor(fx.taskService), "listWorkspaceTurnTasks").mockImplementation(
+        () => listing.promise
+      );
+      const stopReachedSub = Promise.withResolvers<void>();
+      fx.endsAsStopArrives.set("sub", () => {
+        stopReachedSub.resolve();
+        return Promise.resolve();
+      });
+      const stop = beginStop(fx, "hard", undefined);
+      const reached = await guarded(stopReachedSub.promise);
+      listing.resolve([]);
+      await stop;
+      await fx.abortsReported();
+      expect({ subStreamStopped: reached.settled, subLive: fx.live.has("sub") }).toEqual({
+        subStreamStopped: true,
+        subLive: false,
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  /** The config writes during `body` that changed some row's hardStoppedAt. */
+  async function countStampWrites(fx: Fixture, body: () => Promise<void>): Promise<number> {
+    const stampsOf = () =>
+      JSON.stringify(
+        [...fx.config.loadConfigOrDefault().projects.values()]
+          .flatMap((project) => project.workspaces)
+          .map((row) => [row.id, row.hardStoppedAt])
+      );
+    let writes = 0;
+    const edit = fx.config.editConfig.bind(fx.config);
+    const spy = spyOn(fx.config, "editConfig").mockImplementation(async (...args) => {
+      const before = stampsOf();
+      const result = await edit(...args);
+      if (stampsOf() !== before) writes++;
+      return result;
+    });
+    try {
+      await body();
+    } finally {
+      spy.mockRestore();
+    }
+    return writes;
+  }
+
+  /** Rows with a hard Stop of one minute ago, as a previous run's Stop left them. */
+  async function saveStampedRows(fx: Fixture, ids: readonly string[]): Promise<string> {
+    const hardStoppedAt = new Date(Date.now() - 60_000).toISOString();
+    await fx.config.editConfig((cfg) => {
+      for (const id of ids) {
+        cfg.projects.get(fx.projectPath)?.workspaces.push(
+          projectWorkspace(fx.projectPath, id, id, {
+            runtimeConfig: { type: "local" },
+            parentWorkspaceId: CREATOR,
+            creatorWorkspaceId: CREATOR,
+            taskStatus: "interrupted",
+            agentType: "explore",
+            hardStoppedAt,
+          })
+        );
+      }
+      return cfg;
+    });
+    return hardStoppedAt;
+  }
+
+  // Each stamp is a full config rewrite: a Stop stamps every owner it quiets in one write, beside
+  // the root's own (markHardStop).
+  test(
+    "a hard Stop over several owners stamps them in one config write",
+    async () => {
+      const fx = await fixture("stamp-batch");
+      for (const id of ["a", "b", "c"]) await startSubAgent(fx, CREATOR, id);
+      const writes = await countStampWrites(fx, () => stopCreator(fx, "hard", undefined));
+      expect({
+        writes,
+        stamped: ["a", "b", "c"].map(
+          (id) => findWorkspaceInConfig(fx.config, id)?.hardStoppedAt != null
+        ),
+      }).toEqual({ writes: 2, stamped: [true, true, true] });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A startup reads every stamped row's history: never more than the pool's size at once.
+  test(
+    "a startup reads at most a pool of stamped rows' histories at once",
+    async () => {
+      const fx = await fixture("stamp-pool");
+      const ids = Array.from({ length: STARTUP_HARD_STOP_READ_CONCURRENCY + 3 }, (_, i) => `s${i}`);
+      await saveStampedRows(fx, ids);
+      const backend = await newBackend(fx);
+      const read = backend.historyService.iterateFullHistory.bind(backend.historyService);
+      const poolFull = Promise.withResolvers<void>();
+      let inFlight = 0;
+      let most = 0;
+      spyOn(backend.historyService, "iterateFullHistory").mockImplementation(async (...args) => {
+        if (!ids.includes(args[0])) return read(...args);
+        inFlight++;
+        most = Math.max(most, inFlight);
+        if (inFlight === STARTUP_HARD_STOP_READ_CONCURRENCY) poolFull.resolve();
+        await poolFull.promise;
+        try {
+          return await read(...args);
+        } finally {
+          inFlight--;
+        }
+      });
+      await backend.taskService.initialize();
+      expect(most).toBe(STARTUP_HARD_STOP_READ_CONCURRENCY);
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A history scan cannot be cancelled: one past its bound still reads its file, so its slot stays
+  // taken until it settles, and the rows queued behind a pool of such scans fail closed in time
+  // (bound shortened here), stopped, instead of starting more scans.
+  test(
+    "a startup whose pool is held by scans that never answer starts no more scans",
+    async () => {
+      const fx = await fixture("stamp-pool-stalled");
+      const ids = Array.from({ length: STARTUP_HARD_STOP_READ_CONCURRENCY + 1 }, (_, i) => `s${i}`);
+      await saveStampedRows(fx, ids);
+      const backend = await newBackend(fx);
+      const read = backend.historyService.iterateFullHistory.bind(backend.historyService);
+      let started = 0;
+      let stalls = true;
+      spyOn(backend.historyService, "iterateFullHistory").mockImplementation((...args) => {
+        if (!stalls || !ids.includes(args[0])) return read(...args);
+        started++;
+        return new Promise(() => undefined);
+      });
+      const originalSetTimeout = globalThis.setTimeout;
+      const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+        handler: () => void,
+        timeout?: number
+      ) =>
+        originalSetTimeout(
+          handler,
+          timeout === STARTUP_RECOVERY_PROBE_TIMEOUT_MS ? 300 : timeout
+        )) as typeof setTimeout);
+      let settled = false;
+      try {
+        settled = (await guarded(backend.taskService.recoverInterruptedTasks())).settled;
+      } finally {
+        timers.mockRestore();
+      }
+      // The queued row fails closed: stopped, as the rows whose scans stalled. Its history answers
+      // again for the result's delivery.
+      stalls = false;
+      const queued = ids[STARTUP_HARD_STOP_READ_CONCURRENCY];
+      const runId = await saveFinishedWorkflowRun(fx, "Workflow finished", queued);
+      backend.taskService.noteWorkflowRunTerminalAttention({
+        ownerWorkspaceId: queued,
+        runId,
+        status: "completed",
+      });
+      await flushTerminalAttentionDrains(backend.taskService);
+      expect({ settled, started, wakes: backend.wakes() }).toEqual({
+        settled: true,
+        started: STARTUP_HARD_STOP_READ_CONCURRENCY,
+        wakes: [],
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A send that clears a row's stop (resetAutoResumeCount) while that row's read still waits for
+  // a slot came after the stop the read is about: the read must not stop the row again.
+  test(
+    "a stop cleared while its startup read waits for a slot stays cleared",
+    async () => {
+      const fx = await fixture("stamp-pool-cleared");
+      const ids = Array.from({ length: STARTUP_HARD_STOP_READ_CONCURRENCY + 1 }, (_, i) => `s${i}`);
+      const queued = ids[STARTUP_HARD_STOP_READ_CONCURRENCY];
+      await saveStampedRows(fx, ids);
+      const backend = await newBackend(fx);
+      const read = backend.historyService.iterateFullHistory.bind(backend.historyService);
+      const poolFull = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      let inFlight = 0;
+      spyOn(backend.historyService, "iterateFullHistory").mockImplementation(async (...args) => {
+        if (!ids.includes(args[0]) || args[0] === queued) return read(...args);
+        if (++inFlight === STARTUP_HARD_STOP_READ_CONCURRENCY) poolFull.resolve();
+        await gate.promise;
+        return read(...args);
+      });
+      const recovery = backend.taskService.recoverInterruptedTasks();
+      await poolFull.promise;
+      backend.taskService.resetAutoResumeCount(queued);
+      gate.resolve();
+      await recovery;
+      const runId = await saveFinishedWorkflowRun(fx, "Workflow finished", queued);
+      backend.taskService.noteWorkflowRunTerminalAttention({
+        ownerWorkspaceId: queued,
+        runId,
+        status: "completed",
+      });
+      await flushTerminalAttentionDrains(backend.taskService);
+      expect(backend.wakes()).toEqual([`message:${queued}`]);
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A stamp the user typed after no longer holds: the startup that reads it removes it, so the
+  // next one does not read that row again. One that still holds stays.
+  test(
+    "a startup removes the stamps that no longer hold and keeps the ones that do",
+    async () => {
+      const fx = await fixture("stamp-gc");
+      await saveStampedRows(fx, ["resumed", "held"]);
+      await fx.historyService.appendToHistory(
+        "resumed",
+        createMuxMessage("typed", "user", "Carry on.", { timestamp: Date.now() })
+      );
+      await restartBackend(fx);
+      expect({
+        resumed: findWorkspaceInConfig(fx.config, "resumed")?.hardStoppedAt,
+        held: findWorkspaceInConfig(fx.config, "held")?.hardStoppedAt != null,
+      }).toEqual({ resumed: undefined, held: true });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // The removal of lifted stamps is bounded as the reads are: a config write that never settles
+  // costs startup recovery at most STARTUP_RECOVERY_PROBE_TIMEOUT_MS (shortened here).
+  test(
+    "startup recovery finishes when the removal of a lifted stamp never settles",
+    async () => {
+      const fx = await fixture("stamp-gc-hangs");
+      await saveStampedRows(fx, ["resumed"]);
+      await fx.historyService.appendToHistory(
+        "resumed",
+        createMuxMessage("typed", "user", "Carry on.", { timestamp: Date.now() })
+      );
+      const backend = await newBackend(fx);
+      const edit = backend.config.editConfig.bind(backend.config);
+      const removesStamp = (...args: Parameters<typeof edit>) =>
+        args[0](structuredClone(backend.config.loadConfigOrDefault())).projects
+          .get(fx.projectPath)
+          ?.workspaces.find((row) => row.id === "resumed")?.hardStoppedAt == null;
+      spyOn(backend.config, "editConfig").mockImplementation((...args) =>
+        removesStamp(...args) ? new Promise(() => undefined) : edit(...args)
+      );
+      const originalSetTimeout = globalThis.setTimeout;
+      const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+        handler: () => void,
+        timeout?: number
+      ) =>
+        originalSetTimeout(
+          handler,
+          timeout === STARTUP_RECOVERY_PROBE_TIMEOUT_MS ? 300 : timeout
+        )) as typeof setTimeout);
+      try {
+        const recovered = await guarded(backend.taskService.recoverInterruptedTasks());
+        expect(recovered.settled).toBe(true);
+      } finally {
+        timers.mockRestore();
+      }
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // Peer sends never lift a stopped workspace's quiet (skipAutoResumeReset), and one through the
+  // stopped tree is refused (isPeerChainInterrupted), on main too: the chain holds the root.
+  test(
+    "a peer message to a stopped sub-agent in the middle of the tree starts no turn of it",
+    async () => {
+      const fx = await fixture("quiet-mid-peer");
+      await stopWhileLeafReports(fx);
+      const wakesBefore = wakesOf(fx).length;
+      await fx.taskService.sendAgentTreeMessage(EXISTING, "mid", "From a peer.");
+      await flushTerminalAttentionDrains(fx.taskService);
+      expect(wakesOf(fx).slice(wakesBefore)).toEqual([]);
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  test(
+    "a hard Stop stamps the owner of a turn it ends below the root",
+    async () => {
+      const fx = await fixture("quiet-turn-owner");
+      const target = await startTurn(fx, { mode: "new" });
+      const deeper = await startTurn(fx, { mode: "new" }, false, target.workspaceId);
+      await stopCreator(fx, "hard", undefined);
+      await fx.abortsReported();
+      expect({
+        deeper: await deeper.phase(),
+        ownerStamped: findWorkspaceInConfig(fx.config, target.workspaceId)?.hardStoppedAt != null,
+      }).toEqual({ deeper: "stopped", ownerStamped: true });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // Guard: the quiet stays inside the stopped tree. A sub-agent of another workspace is resumed by
+  // its child's report while the Stop runs, as without it.
+  test(
+    "a sub-agent outside the hard-stopped tree is still resumed by its child's report",
+    async () => {
+      const fx = await fixture("quiet-outside");
+      await fx.config.editConfig((cfg) => {
+        cfg.projects
+          .get(fx.projectPath)
+          ?.workspaces.push(
+            projectWorkspace(fx.projectPath, "other", "other", { runtimeConfig: { type: "local" } })
+          );
+        return cfg;
+      });
+      const outside = await startSubAgent(fx, "other", "outside");
+      fx.live.delete(outside.workspaceId);
+      const child = await startSubAgent(fx, "outside", "outside-child");
+      await startSubAgent(fx, CREATOR, "sub");
+      const wakesBefore = wakesOf(fx).length;
+      await stopCreator(fx, "hard", () => child.settle());
+      await fx.abortsReported();
+      await flushTerminalAttentionDrains(fx.taskService);
+      expect(wakesOf(fx).slice(wakesBefore)).toEqual(["resume:outside"]);
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // The turns of one Stop end together: two turns whose streams never stop cost it one bound, not
+  // one each. Calibration: interrupting them one by one requests the second stream stop only after
+  // the first bound passed.
+  test(
+    "task_stop of a sub-agent requests every hung turn's stream stop before the first bound passes",
+    async () => {
+      const fx = await fixture("task-stop-two-hung");
+      await startSubAgent(fx, CREATOR, "sub");
+      await startSubAgent(fx, "sub", "grandchild");
+      await startFollowUpTurn(fx, "sub");
+      await startFollowUpTurn(fx, "grandchild");
+      fx.hung.add("sub");
+      fx.hung.add("grandchild");
+      // The fixture's stopStream asks `hung` first: each ask is a requested stream stop.
+      const events: string[] = [];
+      const asks = fx.hung.has.bind(fx.hung);
+      fx.hung.has = (workspaceId: string) => {
+        events.push(`stop:${workspaceId}`);
+        return asks(workspaceId);
+      };
+      const stop = await withStopBoundsPassed(
+        () => guarded(fx.taskService.stopDescendantAgentTask(CREATOR, "sub")),
+        () => events.push("bound")
+      );
+      expect({
+        ended: stop.settled,
+        beforeFirstBound: events.slice(0, events.indexOf("bound")).sort(),
+      }).toEqual({ ended: true, beforeFirstBound: ["stop:grandchild", "stop:sub"] });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // The Stop holds the sub-agent's task-tree lifecycle lock (stopDescendantAgentTask), so a turn
+  // that held the Stop held every later Stop of that tree too. Calibration: on main the second
+  // Stop waits behind the first.
+  test(
+    "a task_stop that waits on a turn whose stream never stops lets the next Stop of the tree run once the bound passes",
+    async () => {
+      const fx = await fixture("task-stop-lock");
+      await startSubAgent(fx, CREATOR, "sub");
+      await startFollowUpTurn(fx, "sub");
+      fx.hung.add("sub");
+      const second = await withStopBoundsPassed(async () => {
+        const first = fx.taskService.stopDescendantAgentTask(CREATOR, "sub");
+        fx.stops.push(first);
+        return await guarded(fx.taskService.stopDescendantAgentTask(CREATOR, "sub"));
+      });
+      expect(second.settled ? (second.value.success ? "ended" : "failed") : "hung").toBe("ended");
+    },
+    ROW_TIMEOUT_MS
+  );
+
   // Startup recovery re-enqueues the wake of every interrupted turn its owner was not told of; the
   // turns a hard Stop ended owe none (suppressTerminalAttention), so a restart wakes nobody.
   test("a restart after a hard Stop starts no creator turn for the turns it stopped", async () => {
@@ -946,6 +1711,246 @@ describe("a creator's Stop and the work it delegated", () => {
     }).toEqual({ duringClear: [], afterClear: [{ shown: true }], wakes: [] });
   });
 
+  // A hard Stop's quiet outlives a restart: a result still owed to the stopped creator when Xum
+  // restarts joins its history quietly, as it would have in the same run, and starts no creator
+  // turn (verifier F1 on #8748). It is owed because a context clear in flight held its quiet
+  // write, or because the run ended as Xum exited, before its attention was noted.
+  test.each([
+    {
+      owed: "a context clear in flight held its quiet write",
+      beforeRestart: (fx: Fixture, runId: string) => {
+        spyOn(fx.host.workspaceService, "isContextMutating").mockImplementation(() => true);
+        fx.taskService.noteWorkflowRunTerminalAttention({
+          ownerWorkspaceId: CREATOR,
+          runId,
+          status: "completed",
+        });
+        return flushTerminalAttentionDrains(fx.taskService);
+      },
+    },
+    { owed: "it ended as Xum exited", beforeRestart: () => Promise.resolve() },
+  ])(
+    "a workflow run's result owed to a stopped creator at a restart, as $owed, starts no creator turn",
+    async (row) => {
+      const fx = await fixture("workflow-restart");
+      await stopCreator(fx, "hard", undefined);
+      const report = "Workflow finished";
+      const runId = await saveFinishedWorkflowRun(fx, report);
+      await row.beforeRestart(fx, runId);
+      const beforeRestart = await rowsCarrying(fx, report);
+
+      const restarted = await restartBackend(fx);
+      expect<unknown>({
+        beforeRestart,
+        wakes: restarted.wakes(),
+        rows: await rowsCarrying(fx, report),
+      }).toEqual({ beforeRestart: [], wakes: [], rows: [{ shown: true }] });
+    }
+  );
+
+  // A delegated turn that ends during the creator's hard Stop owes the creator its result quietly
+  // (DURING_SCENARIOS); held by a context clear in flight until a restart, it stays quiet too.
+  test("a delegated turn's result owed to a stopped creator at a restart starts no creator turn", async () => {
+    const fx = await fixture("turn-restart");
+    const turn = await startTurn(fx, { mode: "new" });
+    spyOn(fx.host.workspaceService, "isContextMutating").mockImplementation(() => true);
+    await stopCreator(fx, "hard", () => turn.settle());
+    await flushTerminalAttentionDrains(fx.taskService);
+    const beforeRestart = await rowsCarrying(fx, turn.result);
+
+    const restarted = await restartBackend(fx);
+    expect<unknown>({
+      beforeRestart,
+      wakes: restarted.wakes(),
+      rows: await rowsCarrying(fx, turn.result),
+    }).toEqual({ beforeRestart: [], wakes: [], rows: [{ shown: true }] });
+  });
+
+  // Startup starts the durable watchers before task recovery (ServiceContainer.startupCoreSteps,
+  // on the server and the desktop path), so a watcher of the stopped creator can wake it, and its
+  // wake turn end, before recovery reads the stop back. A watcher's wake is no delegated result
+  // and runs, as in the run that stopped the creator; the stream end drains what is owed to the
+  // creator (TaskService.admitStreamEnd), and that drain must read the persisted stop too.
+  test("a delegated turn's result owed at a restart stays quiet when a watcher's wake turn of the creator ends first", async () => {
+    const fx = await fixture("turn-restart-watcher");
+    const turn = await startTurn(fx, { mode: "new" });
+    spyOn(fx.host.workspaceService, "isContextMutating").mockImplementation(() => true);
+    await stopCreator(fx, "hard", () => turn.settle());
+    await flushTerminalAttentionDrains(fx.taskService);
+
+    const restarted = await restartBackend(fx, async (taskService) => {
+      await streamEnd(taskService, {
+        type: "stream-end",
+        workspaceId: CREATOR,
+        messageId: "watcher-wake-reply",
+        metadata: { model: MODEL, finishReason: "stop" },
+        parts: [{ type: "text", text: "The watched job is still running." }],
+      });
+      await flushTerminalAttentionDrains(taskService);
+    });
+    expect<unknown>({
+      wakes: restarted.wakes(),
+      rows: await rowsCarrying(fx, turn.result),
+    }).toEqual({ wakes: [], rows: [{ shown: true }] });
+  });
+
+  // Each stamped row's history read is bounded and delays only its own workspace's drains: a
+  // read that never answers (a FIFO for chat.jsonl, a hung mount) holds that creator quiet once
+  // the bound passes, and a drain of another workspace runs at once.
+  test("a stopped creator whose history never answers stays quiet, and another workspace's drain still delivers", async () => {
+    const fx = await fixture("refill-stall");
+    await stopCreator(fx, "hard", undefined);
+    const creatorRun = await saveFinishedWorkflowRun(fx, "Creator's workflow finished");
+    const otherRun = await saveFinishedWorkflowRun(fx, "Other workflow finished", EXISTING);
+    const next = await newBackend(fx);
+    const read = next.historyService.iterateFullHistory.bind(next.historyService);
+    // Only the startup read of the stop never answers: the drain's own reads of the creator's
+    // history then run, so the row sees what the creator gets once the bound passed.
+    let stalled = false;
+    spyOn(next.historyService, "iterateFullHistory").mockImplementation((workspaceId, ...rest) => {
+      if (workspaceId !== CREATOR || stalled) return read(workspaceId, ...rest);
+      stalled = true;
+      return new Promise(() => undefined);
+    });
+    fakeTimers.useFakeTimers();
+    try {
+      for (const [ownerWorkspaceId, runId] of [
+        [EXISTING, otherRun],
+        [CREATOR, creatorRun],
+      ]) {
+        next.taskService.noteWorkflowRunTerminalAttention({
+          ownerWorkspaceId,
+          runId,
+          status: "completed",
+        });
+      }
+      // The creator's drain waits out its read, so wait for the other one's wake alone, yielding
+      // to file I/O, which the fake timers leave running.
+      for (let tick = 0; tick < 2_000 && next.wakes().length === 0; tick++) {
+        await fsPromises.stat(fx.config.rootDir);
+      }
+      const whileStalled = next.wakes();
+      fakeTimers.advanceTimersByTime(STARTUP_RECOVERY_PROBE_TIMEOUT_MS);
+      fakeTimers.useRealTimers();
+      await flushTerminalAttentionDrains(next.taskService);
+      expect<unknown>({
+        whileStalled,
+        wakes: next.wakes(),
+        rows: await rowsCarrying(fx, "Creator's workflow finished"),
+      }).toEqual({
+        whileStalled: [`message:${EXISTING}`],
+        wakes: [`message:${EXISTING}`],
+        rows: [{ shown: true }],
+      });
+    } finally {
+      fakeTimers.useRealTimers();
+    }
+  });
+
+  // A read that started before the creator's user send answers for the history it saw: the send
+  // cleared the stop meanwhile, so the read must not stop the creator again. Clients can connect
+  // while recovery still runs: a recovery past its startup bound keeps running.
+  test("a stopped creator's user send during the startup read of its stop keeps it resumed", async () => {
+    const fx = await fixture("refill-race");
+    await stopCreator(fx, "hard", undefined);
+    const next = await newBackend(fx);
+    const read = next.historyService.iterateFullHistory.bind(next.historyService);
+    const gate = Promise.withResolvers<void>();
+    const scanned = Promise.withResolvers<void>();
+    spyOn(next.historyService, "iterateFullHistory").mockImplementation(
+      async (workspaceId, ...rest) => {
+        // The scan reads the history before the send's row lands, and answers after it.
+        const answer = await read(workspaceId, ...rest);
+        if (workspaceId === CREATOR) {
+          scanned.resolve();
+          await gate.promise;
+        }
+        return answer;
+      }
+    );
+    const recovery = next.taskService.recoverInterruptedTasks();
+    await scanned.promise;
+    const typed = await next.historyService.appendToHistory(
+      CREATOR,
+      createMuxMessage("user-next", "user", "Next", { timestamp: Date.now() + 1 })
+    );
+    expect(typed.success).toBe(true);
+    next.taskService.resetAutoResumeCount(CREATOR);
+    gate.resolve();
+    await recovery;
+    const runId = await saveFinishedWorkflowRun(fx, "Workflow finished");
+    next.taskService.noteWorkflowRunTerminalAttention({
+      ownerWorkspaceId: CREATOR,
+      runId,
+      status: "completed",
+    });
+    await flushTerminalAttentionDrains(next.taskService);
+    expect(next.wakes()).toEqual([`message:${CREATOR}`]);
+  });
+
+  // A Stop that did not take, or whose row write failed, leaves no stop on the creator's row: the
+  // stop lasts as long as the memory of the run it happened in, and a restart wakes the creator
+  // for a result owed to it, as before the stop was persisted.
+  test.each([
+    {
+      // The write landed, then failed (a sync after the rename, say): the key is on disk.
+      failure: "row write fails after it landed",
+      arrange: (fx: Fixture) => {
+        const edit = fx.config.editConfig.bind(fx.config);
+        let failed = false;
+        spyOn(fx.config, "editConfig").mockImplementation(async (fn, options) => {
+          await edit(fn, options);
+          if (!failed && findWorkspaceInConfig(fx.config, CREATOR)?.hardStoppedAt != null) {
+            failed = true;
+            throw new Error("disk full");
+          }
+        });
+      },
+    },
+    {
+      failure: "stream does not stop",
+      arrange: (fx: Fixture) => {
+        spyOn(fx.creatorHost.session(CREATOR), "interruptStream").mockImplementation(() =>
+          Promise.resolve(Err("the stream did not stop"))
+        );
+      },
+    },
+  ])("a hard Stop whose $failure leaves the creator woken after a restart", async (row) => {
+    const fx = await fixture("failed-stop");
+    row.arrange(fx);
+    await fx.creatorHost.service.interruptStream(CREATOR, { retireBashMonitorAttention: true });
+    await saveFinishedWorkflowRun(fx, "Workflow finished");
+    const restarted = await restartBackend(fx);
+    expect<unknown>({
+      stamp: findWorkspaceInConfig(fx.config, CREATOR)?.hardStoppedAt,
+      wakes: restarted.wakes(),
+    }).toEqual({ stamp: undefined, wakes: [`message:${CREATOR}`] });
+  });
+
+  // The quiet lasts until the creator's next user send, across restarts: a result after that send
+  // wakes the creator, after a later restart too. The send writes its row, then
+  // WorkspaceService.sendMessage calls resetAutoResumeCount.
+  test("a stopped creator's next user send after a restart ends the quiet for good", async () => {
+    const fx = await fixture("workflow-restart-resumed");
+    await stopCreator(fx, "hard", undefined);
+    const first = await restartBackend(fx);
+    const typed = await fx.historyService.appendToHistory(
+      CREATOR,
+      createMuxMessage("user-next", "user", "Next", { timestamp: Date.now() + 1 })
+    );
+    expect(typed.success).toBe(true);
+    first.taskService.resetAutoResumeCount(CREATOR);
+    const second = await restartBackend(fx);
+    const runId = await saveFinishedWorkflowRun(fx, "Workflow finished");
+    second.taskService.noteWorkflowRunTerminalAttention({
+      ownerWorkspaceId: CREATOR,
+      runId,
+      status: "completed",
+    });
+    await flushTerminalAttentionDrains(second.taskService);
+    expect(second.wakes()).toEqual([`message:${CREATOR}`]);
+  });
+
   // The drain reads "quiet" before its awaits. A user send that lands meanwhile resumes the
   // creator (resetAutoResumeCount, then its turn's stream), and that turn has already read its
   // history: the result waits for the drain after the turn, which wakes the creator with it.
@@ -981,34 +1986,84 @@ describe("a creator's Stop and the work it delegated", () => {
     });
   });
 
-  // A workflow step's hard timeout ends what the run owns, its sub-agents, and nothing of its
-  // creator tree: its delegated turns, and the sub-agents under the workspaces they run in, keep
-  // running. Pinned: whether a workflow-scoped Stop ends them is a decision of its own.
-  test("a workflow step's hard timeout ends its sub-agent and leaves its delegated work running", async () => {
-    const fx = await fixture("timeout");
-    await startSubAgent(fx, CREATOR, "step");
-    await fx.config.editConfig((cfg) => {
-      const step = cfg.projects.get(fx.projectPath)?.workspaces.find(({ id }) => id === "step");
-      if (step != null) step.workflowTask = { runId: "run1", stepId: "slow" };
-      return cfg;
-    });
-    const child = await startSubAgent(fx, "step", "child");
-    const turn = await startTurn(fx, { mode: "new" }, false, "step");
-    const under = await startSubAgent(fx, turn.workspaceId, "under");
-    await fx.taskService.failAgentTaskForHardTimeout("step", {
-      workflowRunId: "run1",
-      stepId: "slow",
-      inputHash: "hash",
-      reason: "timed out",
-    });
-    await fx.abortsReported();
-    const [childAfter, turnAfter, underAfter] = await readChildren([child, turn, under], fx);
-    expect({ child: childAfter, turn: turnAfter, under: underAfter }).toEqual({
-      child: { live: false, phase: "stopped", waiter: "none" },
-      turn: { live: true, phase: "running", waiter: "none" },
-      under: { live: true, phase: "running", waiter: "none" },
-    });
-  });
+  // A workflow run's Stop (a step's hard timeout, interruptRun) ends what the run's tasks
+  // delegated, as a hard Stop ends what its creator delegated: a step's task(kind: "workspace")
+  // turns and the sub-agents under the workspaces they run in. It reaches only from the run's own
+  // tasks, so the run's parent keeps its own turns. Decision by the root maintainer, 2026-12-16.
+  const WORKFLOW_STOPS = {
+    "hard timeout": (fx: Fixture) =>
+      fx.taskService.failAgentTaskForHardTimeout("step", {
+        workflowRunId: "run1",
+        stepId: "slow",
+        inputHash: "hash",
+        reason: "timed out",
+      }),
+    // WorkflowTaskServiceAdapter.interruptRun
+    interruptRun: (fx: Fixture) =>
+      fx.taskService.terminateAllDescendantAgentTasks(CREATOR, { workflowRunId: "run1" }),
+  };
+  test.each(Object.keys(WORKFLOW_STOPS) as Array<keyof typeof WORKFLOW_STOPS>)(
+    "a workflow step's %s ends its delegated work, and leaves the parent's own turn running",
+    async (via) => {
+      const fx = await fixture("workflow-stop");
+      const own = await startTurn(fx, { mode: "new" });
+      const step = await startStep(fx);
+      await WORKFLOW_STOPS[via](fx);
+      await fx.abortsReported();
+      const [turn, under, ownAfter] = await readChildren([step.turn, step.under, own], fx);
+      const stopped: Omit<ChildOutcome, "heardWithNextSend"> = {
+        live: false,
+        phase: "stopped",
+        waiter: "none",
+      };
+      expect({ turn, under, own: ownAfter }).toEqual({
+        turn: stopped,
+        under: stopped,
+        own: { live: true, phase: "running", waiter: "none" },
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // The hard timeout runs under the step's event lock: a delegated turn whose stream never stops
+  // costs it at most the stop bound, and the lock is free once the call returns.
+  test(
+    "a workflow step's hard timeout ends within the stop bound when its delegated turn's stream never stops",
+    async () => {
+      const fx = await fixture("workflow-stop-hung");
+      const step = await startStep(fx);
+      fx.hung.add(step.turn.workspaceId);
+      const timedOut = await withStopBoundsPassed(() =>
+        guarded(WORKFLOW_STOPS["hard timeout"](fx))
+      );
+      expect({ ended: timedOut.settled, turn: await step.turn.phase() }).toEqual({
+        ended: true,
+        turn: "stopped",
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // task_stop of a sub-agent reaches as far as a hard Stop of it would: the turns it delegated,
+  // and the sub-agents under the workspaces they run in.
+  test(
+    "task_stop of a sub-agent ends the turn it delegated and the sub-agent under that turn's workspace",
+    async () => {
+      const fx = await fixture("task-stop-delegated");
+      await startSubAgent(fx, CREATOR, "sub");
+      const turn = await startTurn(fx, { mode: "new" }, false, "sub");
+      const under = await startSubAgent(fx, turn.workspaceId, "under");
+      const stopped = await fx.taskService.stopDescendantAgentTask(CREATOR, "sub");
+      expect(stopped.success).toBe(true);
+      await fx.abortsReported();
+      const [turnAfter, underAfter] = await readChildren([turn, under], fx);
+      expect({ turn: turnAfter, under: underAfter }).toEqual({
+        turn: { live: false, phase: "stopped", waiter: "none" },
+        under: { live: false, phase: "stopped", waiter: "none" },
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
 
   test.each(PARITY_ROWS)(
     "a soft Stop leaves $name running on the $path path",

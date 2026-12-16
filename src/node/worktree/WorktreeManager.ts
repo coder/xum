@@ -33,6 +33,7 @@ import {
 import { syncLocalGitSubmodules } from "@/node/runtime/submoduleSync";
 import { syncXumignoreFiles } from "./xumignore";
 import { GitProgressParser, isGitProgressLine } from "./gitProgress";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 type GitExecOptions = Pick<ExecFileAsyncOptions, "env" | "signal" | "timeoutMs"> | undefined;
 
@@ -119,7 +120,7 @@ async function originFetchTarget(
     repoProc.result
       .then(async ({ stdout }) => {
         const [toplevel = "", commonDir = ""] = stdout.trim().split("\n");
-        return [toplevel, await fsPromises.realpath(path.resolve(projectPath, commonDir))];
+        return [toplevel, await realpathKeepingBackslash(path.resolve(projectPath, commonDir))];
       })
       // An unreadable repository fails the fetch itself, which falls back to local refs.
       .catch(() => [path.resolve(projectPath), path.resolve(projectPath)]),

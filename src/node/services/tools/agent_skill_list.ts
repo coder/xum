@@ -449,7 +449,7 @@ export const createAgentSkillListTool: ToolFactory = (config: ToolConfiguration)
         } of roots) {
           let skillsRootReal: string;
           try {
-            skillsRootReal = await nodeHostFiles.promises.realpath(skillsRoot);
+            skillsRootReal = await nodeHostFiles.realpathKeepingBackslash(skillsRoot);
           } catch (error) {
             log.warn(
               `Skipping ${scope} skills root '${skillsRoot}' because path could not be resolved: ${getErrorMessage(error)}`

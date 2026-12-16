@@ -157,15 +157,6 @@ describeIntegration("mux run smoke tests", () => {
     }
   }, 60000);
 
-  test("set_exit_code tool sets process exit code", async () => {
-    const result = await runMuxRun(
-      buildSmokeRunArgs(
-        "Use the set_exit_code tool to set the exit code to 150. Do not explain, just call the tool."
-      ),
-      { timeoutMs: 45000, muxRoot }
-    );
-
-    // Should exit with the code we specified
-    expect(result.exitCode).toBe(150);
-  }, 60000);
+  // set_exit_code's exit path is tested against a scripted model in
+  // src/cli/run.setExitCode.test.ts: a live model does not always call the tool when asked.
 });

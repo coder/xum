@@ -1,3 +1,4 @@
+import { launchesTurnFields, launchesTurnOf, launchIdFields } from "@/common/utils/launchesTurn";
 import type { CompactionHistoryDeletion } from "./compactionCancellation";
 import type { BridgedCallsByBashCall, TurnBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import { getSendProviderOptions } from "@/common/utils/ai/chatServiceTier";
@@ -76,7 +77,8 @@ import {
   type StreamErrorRecoveryOutcome,
 } from "./turnCoordinator";
 export type { StreamErrorRecoveryOutcome } from "./turnCoordinator";
-import type { StreamMessageOptions } from "@/node/services/turnRequestBuilder";
+import type { StreamMessageOptions, StreamTurnOrigin } from "@/node/services/turnRequestBuilder";
+import { processWakeAnswer, streamContinuationMuxMetadata } from "@/node/config/delegatedWork";
 import type { HistoryService } from "@/node/services/historyService";
 import type {
   QueueCutReceipt,
@@ -464,6 +466,33 @@ function resolveStreamMuxMetadata(
     : undefined;
 }
 
+/**
+ * StreamTurnOrigin of a stream: a process wake or a continuation of one (the send's own
+ * metadata, or the user row it replays) with the answer it carries (processWakeAnswer), or the
+ * user's own message, one that is neither synthetic nor agent-initiated. Any other send has none.
+ */
+function resolveTurnOrigin(
+  options: MuxMessageMetadata | undefined,
+  lastUserMessage: MuxMessage | undefined,
+  agentInitiated: boolean | undefined
+): StreamTurnOrigin | undefined {
+  const wake = processWakeAnswer(options ?? lastUserMessage?.metadata?.muxMetadata);
+  if (wake != null) return { kind: "process-wake", ...wake };
+  return isUserOwnSend(lastUserMessage, agentInitiated) ? { kind: "user" } : undefined;
+}
+
+/** A send the user typed: neither synthetic (a row Xum wrote) nor agent-initiated. */
+function isUserOwnSend(
+  lastUserMessage: MuxMessage | undefined,
+  agentInitiated: boolean | undefined
+): boolean {
+  return (
+    agentInitiated !== true &&
+    lastUserMessage != null &&
+    lastUserMessage.metadata?.synthetic !== true
+  );
+}
+
 function manualSendPreservesGoalActivation(
   goal: Pick<GoalRecordV1, "lastUserActivationAtMs"> | null,
   enqueuedAtMs?: number
@@ -692,6 +721,24 @@ function compactionFollowUpText(muxMetadata: CompactionRequestMetadata): string 
  * hooks a second time as a system send, and its row gets the admission context. Built here from
  * the hook outcome, never from client input (stripClientPluginSendHookFields drops a client's).
  */
+/**
+ * A compaction request with its follow-up's launchesTurn set to `launches`, never taken from the
+ * metadata it arrived with. Other metadata passes through.
+ */
+function withCompactionFollowUpLaunch<T extends MuxMessageMetadata | undefined>(
+  metadata: T,
+  launches: boolean
+): T {
+  if (metadata?.type !== "compaction-request") return metadata;
+  const followUp = metadata.parsed.followUpContent;
+  if (followUp == null || (followUp.launchesTurn === true) === launches) return metadata;
+  const { launchesTurn: _dropped, ...rest } = followUp;
+  return {
+    ...metadata,
+    parsed: { ...metadata.parsed, followUpContent: { ...rest, ...launchesTurnFields(launches) } },
+  };
+}
+
 function withHookedCompactionFollowUp(
   muxMetadata: Extract<MuxMessageMetadata, { type: "compaction-request" }>,
   context: PluginHookContextEntry[] | undefined
@@ -752,6 +799,8 @@ interface StopContinuationProvenance {
   autoModelRouting?: AutoModelRoutingRecord;
   /** The stream was a delegated workspace turn: WorkspaceTurnManager owns its end. */
   delegatedWorkspaceTurn: boolean;
+  /** Who sent the stream's turn: a process wake's continuation runs as the wake did. */
+  turnOrigin?: StreamTurnOrigin;
   /**
    * A client outside this session owns the turn's end: an ACP prompt (its `prompt()` resolves on
    * this stream-end) or a caller with `callerOwnsTurnEnd` (`xum run`, which stops waiting and can
@@ -1059,6 +1108,8 @@ export interface AgentSessionStreamManager {
 /** Keeps AgentSession coupled only to the AI operations and events it consumes. */
 export interface AgentSessionAIService {
   getWorkspaceMetadata: AIService["getWorkspaceMetadata"];
+  sendResolutionConfig: AIService["sendResolutionConfig"];
+  recordSendLaunch: AIService["recordSendLaunch"];
   /** Builds the session's runtimes. Test doubles of AIService pass one too (nodeRuntimeFactory). */
   readonly runtimeFactory: RuntimeFactory;
   createModelWithPinnedOptions: AIService["createModelWithPinnedOptions"];
@@ -1254,6 +1305,12 @@ interface SendMessageInternalOptions {
   goalId?: string;
   /** Automatic sub-agent turn provenance persisted on the user row (see TaskTurnKind). */
   taskTurnKind?: TaskTurnKind;
+  /**
+   * This send launches its turn (a user's send, a task's start or a delegated turn's start): its
+   * user row carries `launchesTurn`, so its agent's tools become the workspace's launch tool
+   * policy (launchToolPolicy.ts). Unset on every other send, which runs within that policy.
+   */
+  launchesTurn?: boolean;
   startStreamInBackground?: boolean;
   onAccepted?: () => Promise<void> | void;
   onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;
@@ -2033,6 +2090,8 @@ export class AgentSession {
     /** Automatic sub-agent turn provenance, so retries and follow-ups keep it. */
     taskTurnKind?: TaskTurnKind;
     workspaceTurnMetadata?: Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
+    /** Who sent this stream's turn; its continuations run as it did (streamContinuationMuxMetadata). */
+    turnOrigin?: StreamTurnOrigin;
     /** The Stop epoch at this turn's admission: a Stop since then fences its turn.stop continuation. */
     admissionStopEpoch: number;
     /** autoRetryStops when this turn's stream started: a Stop since then arms no retry for it. */
@@ -5871,10 +5930,16 @@ export class AgentSession {
     // A manual /compact whose follow-up the hooks checked: that run's context belongs to the
     // follow-up (the message the model acts on), so it travels there instead of onto this
     // summarization request. Context from texts batched behind the request stays on this row.
-    const persistedMuxMetadata =
+    const hookedMuxMetadata =
       pluginSend.followUpHook != null && routedMuxMetadata?.type === "compaction-request"
         ? withHookedCompactionFollowUp(routedMuxMetadata, pluginSend.followUpHook.context)
         : routedMuxMetadata;
+    // A /compact follow-up launches its turn exactly when this send does; a flag that arrived in
+    // the metadata is dropped.
+    const persistedMuxMetadata = withCompactionFollowUpLaunch(
+      hookedMuxMetadata,
+      launchesTurnOf(internal)
+    );
 
     const userMessage = createMuxMessage(
       messageId,
@@ -5903,6 +5968,7 @@ export class AgentSession {
         // cannot reactivate its successor during chat-tail reconciliation.
         ...(goalKind != null && internal?.goalId != null ? { goalId: internal.goalId } : {}),
         ...(taskTurnKind != null ? { taskTurnKind } : {}),
+        ...launchIdFields(launchesTurnOf(internal), messageId),
         // Persist the queue-entry authoring time so goal-safety reconciliation
         // can re-derive the pre-goal/post-goal distinction after a restart.
         ...(internal?.enqueuedAtMs != null ? { enqueuedAtMs: internal.enqueuedAtMs } : {}),
@@ -6030,6 +6096,7 @@ export class AgentSession {
         goalKind,
         goalId: internal?.goalId,
         taskTurnKind,
+        launchesTurn: launchesTurnOf(internal),
         muxMetadata: typedMuxMetadata,
         // Pre-gate decision: the follow-up re-gates against the post-compaction context.
         autoModelRouting: routedOptions.autoModelRoutingRecord,
@@ -7424,6 +7491,7 @@ export class AgentSession {
     if (signal?.aborted) cancelAdmission();
     else signal?.addEventListener("abort", cancelAdmission, { once: true });
     const optionsMuxMetadata = options?.muxMetadata as MuxMessageMetadata | undefined;
+    const lastUserMessage = findLastRetryUserMessage(messages);
     let prepared: Result<PreparedStreamMessage, SendMessageError>;
     try {
       prepared = await this.aiService.prepareStreamMessage({
@@ -7457,9 +7525,12 @@ export class AgentSession {
           extractAcpDelegatedTools(optionsMuxMetadata),
         muxMetadata: resolveStreamMuxMetadata(
           optionsMuxMetadata,
-          findLastRetryUserMessage(messages)?.metadata?.muxMetadata,
+          lastUserMessage?.metadata?.muxMetadata,
           messages
         ),
+        // The prepared request builds its tools now, so it needs the origin streamWithHistory
+        // resolves for the same turn: a process wake's window runs as the wake did.
+        turnOrigin: resolveTurnOrigin(optionsMuxMetadata, lastUserMessage, agentInitiated),
         recordFileState: this.fileChangeTracker.record.bind(this.fileChangeTracker),
         recordProposedPlan: this.recordProposedPlan,
         postCompactionAttachments: null,
@@ -9265,11 +9336,14 @@ export class AgentSession {
         lastUserMessage?.metadata?.muxMetadata,
         requestMessages
       );
+      const turnOrigin = resolveTurnOrigin(optionsMuxMetadata, lastUserMessage, agentInitiated);
       // Mid-stream compaction runs after the original send options have already been resolved against
-      // history (notably bash-monitor wakes). Persist the actual correlation used by this stream so the
-      // post-compaction continuation remains the same delegated workspace turn.
+      // history (notably bash-monitor wakes). Persist the actual correlation and turn origin used by
+      // this stream so the post-compaction continuation remains the same delegated workspace turn,
+      // and a process wake's continuation runs as the wake did.
       if (this.activeStreamContext != null) {
         this.activeStreamContext.workspaceTurnMetadata = streamMuxMetadata;
+        this.activeStreamContext.turnOrigin = turnOrigin;
       }
       const acpPromptId =
         normalizeAcpPromptId(options?.acpPromptId) ?? extractAcpPromptId(optionsMuxMetadata);
@@ -9348,6 +9422,7 @@ export class AgentSession {
         delegatedToolNames,
         autoModelRouting: options?.autoModelRoutingRecord,
         muxMetadata: streamMuxMetadata,
+        turnOrigin,
         recordFileState,
         recordProposedPlan: this.recordProposedPlan,
         postCompactionAttachments,
@@ -11167,6 +11242,7 @@ export class AgentSession {
       streamModel: context.modelString,
       autoModelRouting: context.autoModelRouting,
       delegatedWorkspaceTurn: context.workspaceTurnMetadata != null,
+      turnOrigin: context.turnOrigin,
       externallyOwnedTurn: this.isExternallyOwnedTurn(payload, context.options),
       admissionStopEpoch: context.admissionStopEpoch ?? this.getStopEpoch(),
       startedByUserMessage: this.turnStartedByUserMessage,
@@ -11197,8 +11273,12 @@ export class AgentSession {
     options: SendMessageOptions,
     provenance: StopContinuationProvenance
   ): SendMessageOptions & { autoModelRoutingRecord?: AutoModelRoutingRecord } {
+    // A delegated workspace turn queues no continuation (runTurnStopHooks), so only the turn
+    // origin can apply here.
+    const muxMetadata = streamContinuationMuxMetadata({ turnOrigin: provenance.turnOrigin });
     return {
       ...pickStartupRetrySendOptions(options),
+      ...(muxMetadata != null ? { muxMetadata } : {}),
       ...(options.additionalSystemContext !== undefined
         ? { additionalSystemContext: options.additionalSystemContext }
         : {}),
@@ -11714,6 +11794,8 @@ export class AgentSession {
       workspaceTurnContinuation?: boolean;
       /** Automatic sub-agent turn provenance carried to the dispatched send. */
       taskTurnKind?: TaskTurnKind;
+      /** The send launches its turn (SendMessageInternalOptions.launchesTurn). */
+      launchesTurn?: boolean;
       /** Goal-loop provenance carried to the dispatched send (seals the entry). */
       goalKind?: GoalSyntheticMessageKind;
       goalId?: string;
@@ -13470,6 +13552,8 @@ export class AgentSession {
       // reconciliation (Codex P2 PRRT_kwDOPxxmWM6cIv2E).
       goalId: persistedGoalId,
       taskTurnKind: persistedTaskTurnKind,
+      // The follow-up of a send that launched its turn is the rest of that launch.
+      ...launchesTurnFields(followUp.launchesTurn),
       goalContinuation: persistedGoalKind === GOAL_CONTINUATION_KIND,
       // Codex P1 (PRRT_kwDOPxxmWM6cPuMw): re-derived admission guard for the
       // redispatched goal turn (see buildGoalRedispatchAdmission above).

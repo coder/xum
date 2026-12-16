@@ -10,6 +10,7 @@ import {
 } from "@/common/types/message";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
 import type { AutoModelRoutingRecord } from "@/common/types/autoModelRouting";
+import { launchesTurnFields } from "@/common/utils/launchesTurn";
 
 export function buildAutoCompactionFollowUp(params: {
   messageText: string;
@@ -20,6 +21,8 @@ export function buildAutoCompactionFollowUp(params: {
   goalKind?: GoalSyntheticMessageKind;
   goalId?: string;
   taskTurnKind?: TaskTurnKind;
+  /** The diverted send launches its turn; its follow-up then does too. */
+  launchesTurn?: boolean;
   muxMetadata?: MuxMessageMetadata;
   workspaceTurnMetadata?: Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
   autoModelRouting?: AutoModelRoutingRecord;
@@ -35,6 +38,7 @@ export function buildAutoCompactionFollowUp(params: {
     model: params.autoModelRouting?.model ?? params.modelForStream,
     agentId: params.options.agentId,
     ...pickPreservedSendOptions(params.options),
+    ...launchesTurnFields(params.launchesTurn),
   };
 
   if (params.agentInitiated === true) {

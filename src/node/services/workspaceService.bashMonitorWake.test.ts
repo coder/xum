@@ -35,6 +35,7 @@ import assert from "@/common/utils/assert";
 import * as os from "os";
 import type { SendMessageOptions } from "@/common/orpc/types";
 import { createMuxMessage, type MuxMessage, type MuxMessageMetadata } from "@/common/types/message";
+import { streamContinuationMuxMetadata } from "@/node/config/delegatedWork";
 import type { WorkspaceActivitySnapshot } from "@/common/types/workspace";
 import { WorkspaceGoalService } from "./workspaceGoalService";
 import { waitForCondition } from "./testDispatchHelpers";
@@ -372,12 +373,14 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       h: { workspaceId: string },
       manager: BackgroundProcessManager,
       script: string,
-      displayName: string
+      displayName: string,
+      workspaceTurnHandleId?: string
     ) {
       return manager.spawn(new LocalRuntime(process.cwd()), h.workspaceId, script, {
         cwd: process.cwd(),
         displayName,
         exitWake: true,
+        ...(workspaceTurnHandleId != null ? { workspaceTurnHandleId } : {}),
       });
     }
 
@@ -607,6 +610,31 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       });
     });
 
+    // A delegated turn's reply goes out in a root target, which is also the user's workspace: only
+    // the wakes of the processes that turn's streams spawned end, and the user's own still wake.
+    test("retiring a delegated turn's exit wakes leaves the wakes of the workspace's other processes", async () => {
+      await withRealManager(async (h, manager) => {
+        const gate = path.join(os.tmpdir(), `exit-wake-scope-gate-${process.pid}-${Date.now()}`);
+        const script = `while [ ! -f '${gate}' ]; do sleep 0.05; done; exit 0`;
+        try {
+          const turnJob = await spawnWithExitWake(h, manager, script, "turn-job", "wst_turn");
+          const userJob = await spawnWithExitWake(h, manager, script, "user-job");
+          assert(turnJob.success && userJob.success, "spawn failed");
+          const scope = { workspaceTurnHandleId: "wst_turn" };
+          expect(
+            manager.listRunningExitWakeProcesses(h.workspaceId, scope).map((job) => job.processId)
+          ).toEqual([turnJob.processId]);
+
+          h.service.retireExitWakes(h.workspaceId, scope);
+          expect(
+            manager.listRunningExitWakeProcesses(h.workspaceId).map((job) => job.processId)
+          ).toEqual([userJob.processId]);
+        } finally {
+          await fsPromises.writeFile(gate, "");
+        }
+      });
+    });
+
     // A sub-agent reports (TaskService.publishChildFinalReport), or Xum releases its held report:
     // any later wake of its processes would only reawaken it for a stale late report. A process
     // started after the report still wakes it.
@@ -806,6 +834,47 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       await h.finish();
     }
   });
+
+  // A wake's continuation (a mid-stream compaction's follow-up, a context-budget Continue, a
+  // turn.stop continuation) carries the wake's answer, but it delivers no wake.
+  test.each(["a continuation row", "a compaction request's follow-up"] as const)(
+    "%s of a wake leaves an owed wake to dispatch",
+    async (shape) => {
+      const h = await createActiveWakeHarness();
+      try {
+        const continuation = streamContinuationMuxMetadata({
+          turnOrigin: { kind: "process-wake", delegatedWork: true },
+        });
+        assert(continuation != null, "a wake's continuation carries the wake's answer");
+        const muxMetadata: MuxMessageMetadata =
+          shape === "a continuation row"
+            ? continuation
+            : {
+                type: "compaction-request",
+                rawCommand: "/compact",
+                parsed: {
+                  followUpContent: {
+                    text: "Continue",
+                    model: h.model,
+                    agentId: "exec",
+                    muxMetadata: continuation,
+                  },
+                },
+              };
+        await h.historyService.appendToHistory(
+          h.workspaceId,
+          createMuxMessage("wake-continuation", "user", "Continue", {
+            timestamp: Date.now(),
+            muxMetadata,
+          })
+        );
+        await h.addAttention(7);
+        expect(h.dispatch).toHaveBeenCalledTimes(1);
+      } finally {
+        await h.finish();
+      }
+    }
+  );
 
   test("an archived owner's wake is held without an idle-retry loop and dispatches on unarchive", async () => {
     const h = await createActiveWakeHarness();
@@ -1585,6 +1654,7 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       expect(sessionResult).toMatchObject({ success: false, error: "cancellation write failed" });
       expect(partialDeleted).toHaveBeenCalledWith(h.workspaceId);
       expect(descendants).toHaveBeenCalledWith(h.workspaceId, {
+        quietStoppedOwners: true,
         retireBashMonitorAttention: expect.any(Function) as unknown,
       });
       expect(queueRestored).toHaveBeenCalledTimes(1);

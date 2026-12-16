@@ -30,6 +30,7 @@ import {
   realpathOfNearest,
   tempWritePaths,
 } from "./sandboxPaths";
+import { realpathKeepingBackslashSync } from "@/node/utils/fs";
 
 export { AgentSandboxStartError };
 
@@ -616,12 +617,13 @@ function linkedWorktreeGitDir(dotGitFile: string): string | undefined {
   try {
     const pointer = gitDirPointer(dotGitFile);
     if (pointer === undefined) return undefined;
-    const gitDir = fs.realpathSync(pointer);
+    const gitDir = realpathKeepingBackslashSync(pointer);
     if (path.basename(path.dirname(gitDir)) !== "worktrees") return undefined;
     if (!isFile(path.join(path.dirname(path.dirname(gitDir)), "HEAD"))) return undefined;
     const backPointer = fs.readFileSync(path.join(gitDir, "gitdir"), "utf8").trim();
     const pointsBack =
-      fs.realpathSync(path.resolve(gitDir, backPointer)) === fs.realpathSync(dotGitFile);
+      realpathKeepingBackslashSync(path.resolve(gitDir, backPointer)) ===
+      realpathKeepingBackslashSync(dotGitFile);
     return pointsBack ? gitDir : undefined;
   } catch {
     return undefined;
@@ -632,7 +634,7 @@ function linkedWorktreeGitDir(dotGitFile: string): string | undefined {
 function namedCommonDir(gitDir: string): string | undefined {
   try {
     const named = fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim();
-    return fs.realpathSync(path.resolve(gitDir, named));
+    return realpathKeepingBackslashSync(path.resolve(gitDir, named));
   } catch {
     return undefined;
   }

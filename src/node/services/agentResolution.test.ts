@@ -93,6 +93,7 @@ describe("resolveAgentForStream transport failures (#4438)", () => {
     );
     try {
       return await resolveAgentForStream({
+        launchBound: null,
         runtimeFactory: nodeRuntimeFactory,
         workspaceId: CHILD_WORKSPACE_ID,
         metadata,
@@ -156,6 +157,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata,
@@ -223,6 +225,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata,
@@ -293,6 +296,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata: createSubagentMetadata({ projectPath, agentId: "", agentType: customAgentId }),
@@ -361,6 +365,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata,
@@ -429,6 +434,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata,
@@ -483,6 +489,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata,
@@ -548,6 +555,7 @@ describe("resolveAgentForStream agent identity", () => {
     };
 
     const result = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: CHILD_WORKSPACE_ID,
       metadata,
@@ -611,6 +619,7 @@ describe("resolveAgentForStream strict resolution", () => {
       ...(params.agentAiDefaults ? { agentAiDefaults: params.agentAiDefaults } : {}),
     };
     return await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: PARENT_WORKSPACE_ID,
       metadata: createTopLevelMetadata(params.projectPath),
@@ -946,6 +955,7 @@ describe("resolveAgentForStream per-request agent definition cache", () => {
       runtimeConfig: DEFAULT_RUNTIME_CONFIG,
     };
     const resolved = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: metadata.id,
       metadata,
@@ -1192,6 +1202,7 @@ describe("resolveAgentForStream caller tool policy keeps the advertised tool set
           runtimeConfig: DEFAULT_RUNTIME_CONFIG,
         };
     const resolved = await resolveAgentForStream({
+      launchBound: null,
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: metadata.id,
       metadata,
@@ -1310,6 +1321,7 @@ describe("resolveAgentForStream agentAiSettingsChain (Cursor model: fast)", () =
     process.env.XUM_ROOT = path.join(tempDir.path, "xum-home");
     try {
       const result = await resolveAgentForStream({
+        launchBound: null,
         runtimeFactory: nodeRuntimeFactory,
         workspaceId: CHILD_WORKSPACE_ID,
         metadata,
@@ -1395,6 +1407,7 @@ describe("resolveAgentForStream with an unreachable foreign plugin agent (plugin
     };
     const resolve = (requestedAgentId: string) =>
       resolveAgentForStream({
+        launchBound: null,
         runtimeFactory: nodeRuntimeFactory,
         workspaceId: "main-workspace",
         metadata,
@@ -1466,6 +1479,7 @@ describe("resolveAgentForStream with the project's secrets", () => {
     };
     const resolve = (sandboxEnv?: NodeJS.ProcessEnv) =>
       resolveAgentForStream({
+        launchBound: null,
         runtimeFactory: nodeRuntimeFactory,
         workspaceId: metadata.id,
         metadata,
