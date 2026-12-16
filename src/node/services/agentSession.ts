@@ -482,11 +482,19 @@ function resolveTurnOrigin(
       ...delegatedWorkField(readDelegatedWorkFlag(marker.delegatedWork)),
     };
   }
-  const userOwn =
+  return isUserOwnSend(lastUserMessage, agentInitiated) ? { kind: "user" } : undefined;
+}
+
+/** A send the user typed: neither synthetic (a row Xum wrote) nor agent-initiated. */
+function isUserOwnSend(
+  lastUserMessage: MuxMessage | undefined,
+  agentInitiated: boolean | undefined
+): boolean {
+  return (
     agentInitiated !== true &&
     lastUserMessage != null &&
-    lastUserMessage.metadata?.synthetic !== true;
-  return userOwn ? { kind: "user" } : undefined;
+    lastUserMessage.metadata?.synthetic !== true
+  );
 }
 
 function manualSendPreservesGoalActivation(
