@@ -51,9 +51,33 @@ run_oxlint() {
   while IFS= read -r arg; do
     [ -n "$arg" ] && oxlint_args+=("$arg")
   done <<<"$listing"
-  echo "Running oxlint (type-aware rules: make lint-eslint, or CI)..."
   # More threads barely help: the JS plugins (Tailwind, the local rules) dominate the run time.
-  bun x oxlint -c .oxlintrc.json --threads 4 --deny-warnings "${oxlint_args[@]}" "${FIX_ARGS[@]}"
+  # So the native rules check every file and the JS rules that read only the linted file check
+  # only the changed files (scripts/lib/oxlint_split.js says why that gives the same verdict).
+  # --fix, --full (CI) and XUM_OXLINT_SPLIT=0 run every rule on every file.
+  local selection=full
+  if [ "${#FIX_ARGS[@]}" -eq 0 ] && [ "$MODE" != full ] && [ "${XUM_OXLINT_SPLIT:-1}" != 0 ]; then
+    node "$SCRIPT_DIR/lib/oxlint_split.js" --configs
+    selection="$(node "$SCRIPT_DIR/lib/oxlint_split.js")"
+  fi
+  if [ "${selection%% *}" = full ]; then
+    echo "Running oxlint (type-aware rules: make lint-eslint, or CI)..."
+    bun x oxlint -c .oxlintrc.json --threads 4 --deny-warnings "${oxlint_args[@]}" "${FIX_ARGS[@]}"
+    return
+  fi
+  local js_files=()
+  if [[ "$selection" == *$'\n'* ]]; then
+    while IFS= read -r file; do
+      [ -n "$file" ] && js_files+=("$file")
+    done <<<"${selection#*$'\n'}"
+  fi
+  echo "Running oxlint: native rules on all files, own-file JS-plugin rules on ${#js_files[@]} changed file(s) (XUM_OXLINT_SPLIT=0 runs all rules on all files)..."
+  local status=0
+  bun x oxlint -c .oxlintrc.split-native.json --threads 4 --deny-warnings "${oxlint_args[@]}" || status=1
+  if [ "${#js_files[@]}" -gt 0 ]; then
+    bun x oxlint -c .oxlintrc.split-js.json --threads 4 --deny-warnings "${js_files[@]}" || status=1
+  fi
+  return "$status"
 }
 
 # Workflow runtime and packaged skill workflow sources are executable JS embedded
@@ -138,11 +162,34 @@ run_changed_eslint() {
     "${changed_files[@]}" "${FIX_ARGS[@]}"
 }
 
-run_oxlint
-case "$MODE" in
-  eslint) run_changed_eslint ;;
-  full) run_full_eslint "--full" ;;
-esac
+# --eslint without --fix runs oxlint and ESLint at once: they read the same files, write nothing,
+# and the run fails when either fails, so the verdict is the one a sequential run gives (and an
+# oxlint finding no longer hides the ESLint findings). oxlint's output prints when it ends, so the
+# two reports do not interleave. --fix stays sequential: both linters would write the same files.
+run_parallel_eslint() {
+  local oxlint_log
+  oxlint_log="$(mktemp "${TMPDIR:-/tmp}/lint-oxlint.XXXXXX")"
+  run_oxlint >"$oxlint_log" 2>&1 &
+  local oxlint_pid=$!
+  run_changed_eslint &
+  local eslint_pid=$!
+  local eslint_status=0 oxlint_status=0
+  wait "$eslint_pid" || eslint_status=$?
+  wait "$oxlint_pid" || oxlint_status=$?
+  cat "$oxlint_log"
+  rm -f "$oxlint_log"
+  [ "$oxlint_status" -eq 0 ] && [ "$eslint_status" -eq 0 ]
+}
+
+if [ "$MODE" = eslint ] && [ "${#FIX_ARGS[@]}" -eq 0 ]; then
+  run_parallel_eslint
+else
+  run_oxlint
+  case "$MODE" in
+    eslint) run_changed_eslint ;;
+    full) run_full_eslint "--full" ;;
+  esac
+fi
 
 if [ "${#FIX_ARGS[@]}" -eq 0 ]; then
   echo "Lint checks passed!"
