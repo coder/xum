@@ -2188,6 +2188,19 @@ describe("redactSecretLike", () => {
       );
     });
 
+    // A key's escaped quoted value that a line break ends holds only the key names before its end:
+    // a name on a line below is a key of its own, and a value read for it from the quoted value
+    // would end before it starts.
+    it.each([0, 1, 2])(
+      "hides a key pair below a key's quoted value that a line break ends, escaped %i times",
+      (layers) => {
+        let text = 'passwd=\\"passwd\npasswd="Cookie:\n passwd=SEKRITSEKRIT9\nnext line';
+        for (let i = 0; i < layers; i++) text = JSON.stringify(text);
+
+        expect(redactSecretLike(text)).not.toContain("SEKRIT");
+      }
+    );
+
     // A header name inside a key's quoted value reads on over the name of a curl cookie behind it,
     // so only the key pass's output shows that header: its value goes with the word glued to it.
     it.each(

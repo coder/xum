@@ -380,9 +380,12 @@ const ANY_LINE_BREAK = new RegExp(String.raw`[${LINE_BREAK_CHARS}]|\\[nr]`);
 /**
  * Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. A
  * key inside the segments glued to an earlier value is a key pair of its own, as on main: its value
- * can lie past them (`password="a"'b'secret: <value>`).
+ * can lie past them (`password="a"'b'secret: <value>`). So is a key name inside a quoted value (see
+ * `keysInsideQuotedValue`). `across` collects the spans that the reader reads behind as well: there
+ * the values inside a quoted value read on to their own delimiter, and a value that
+ * OWN_QUOTE_BEHIND_A_CLOSE opens is left out, so the keys inside it read as pairs of their own.
  */
-function keyValueSpans(text: string, pattern: RegExp): Span[] {
+function keyValueSpans(text: string, pattern: RegExp, across?: Span[]): Span[] {
   const spans: Span[] = [];
   let glueEnd = 0;
   for (const match of text.matchAll(pattern)) {
@@ -390,8 +393,123 @@ function keyValueSpans(text: string, pattern: RegExp): Span[] {
     const end = keyValueEnd(text, match, glueEnd);
     glueEnd = Math.max(glueEnd, end);
     spans.push({ at, removed: end - at });
+    spans.push(...keysInsideQuotedValue(text, pattern, at, end));
+    if (across !== undefined) {
+      OWN_QUOTE_BEHIND_A_CLOSE.lastIndex = at;
+      if (!OWN_QUOTE_BEHIND_A_CLOSE.test(text)) across.push({ at, removed: end - at });
+      across.push(...keysInsideQuotedValue(text, pattern, at, end, true));
+    }
   }
-  return spans;
+  across?.sort((a, b) => a.at - b.at);
+  return spans.sort((a, b) => a.at - b.at);
+}
+
+// A key's value that opens at a quote like the one before the key's name, behind a word, a marker
+// or a closing quote (`"d"secret:",secret:"`): NOT_THE_KEYS_CLOSING_QUOTE opens it, though the
+// quote may close the string the key sits in. The reader also reads the key pass's output without
+// such a value, with the keys inside it as pairs of their own (#8757), as it read before the rule
+// opened it.
+const OWN_QUOTE_BEHIND_A_CLOSE = new RegExp(
+  String.raw`(?<=(?<keyQuote>\\{0,${ESCAPE_RUN_MAX}}["'])[\w-]{1,${NAME_RUN_MAX}}${BLANK_CHAR}{0,${GAP_MAX}}[:=]${BLANK_CHAR}{0,${GAP_MAX}})\k<keyQuote>(?=[\s.,;:!?)\]}>\x60]|$)`,
+  "y"
+);
+// The quoted part of a key's quoted value, without the text glued behind it.
+const QUOTED_PART = new RegExp(String.raw`(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE})`, "y");
+// The blanks behind a quoted value and the shell word behind them, on the value's line.
+const WORD_BEHIND = new RegExp(String.raw`${BLANK_CHAR}*(?:${UNQUOTED_VALUE})?`, "y");
+
+/**
+ * Where the quoted part of the quoted value that starts at `at` ends: behind the delimiter that
+ * closes it, or at the end of the text, which a value that no delimiter closes reads to. -1 where no
+ * quoted value starts at `at`.
+ */
+function quotedPartEnd(text: string, at: number): number {
+  QUOTED_PART.lastIndex = at;
+  return QUOTED_PART.test(text) ? QUOTED_PART.lastIndex : -1;
+}
+
+/**
+ * The values of the key names inside the quoted part of the quoted value that starts at `at` and,
+ * with what is glued to it, ends at `end` (#8758): such a name opens a value of its own, so the
+ * redaction fails toward redacting (`"d"secret:",secret:" <value>`). Its value ends no later than
+ * the shell word behind the quoted value, on that value's line, so it never takes a line below. The
+ * reader's read (`readOn`) lets a value that a delimiter of its own closes read on to it, over a
+ * line break, as the value of a key outside a quoted value reads (#8757). The text glued behind
+ * the quoted part holds no such name: there a key name goes with the value
+ * (`password="decoy"token: secret: <value>`).
+ */
+function keysInsideQuotedValue(
+  text: string,
+  pattern: RegExp,
+  at: number,
+  end: number,
+  readOn = false
+): Span[] {
+  const searchEnd = nameSearchEnd(text, at, end);
+  if (searchEnd === -1) return [];
+  WORD_BEHIND.lastIndex = end;
+  WORD_BEHIND.test(text);
+  const limit = WORD_BEHIND.lastIndex;
+  const sticky = stickyOf(pattern);
+  const spans: Span[] = [];
+  // Each key is matched once, at its name.
+  let pos = at + 1;
+  for (;;) {
+    const name = KEY_NAME.exec(text.slice(pos, searchEnd));
+    if (name === null) return spans;
+    sticky.lastIndex = pos + name.index;
+    const match = sticky.exec(text);
+    if (match === null) {
+      pos += name.index + 1;
+      continue;
+    }
+    const span = insideValueSpan(text, match, limit, readOn);
+    if (span !== null) spans.push(span);
+    pos = match.index + match[0].length;
+  }
+}
+
+/**
+ * Where the search for key names inside the quoted value that starts at `at` and ends at `end`
+ * ends, or -1 where it holds none: at the end of its quoted part, or at its own end where a line
+ * break ends it before its delimiter, below which a name is a key of its own.
+ */
+function nameSearchEnd(text: string, at: number, end: number): number {
+  // Most quoted values hold no key name: they cost one search of their text.
+  if (!QUOTED_VALUE_START.test(text.charAt(at)) || !KEY_NAME.test(text.slice(at + 1, end))) {
+    return -1;
+  }
+  return Math.min(quotedPartEnd(text, at), end);
+}
+
+/**
+ * The span of the value of a key that `match` found inside a quoted value, or null where it is
+ * empty. It ends no later than `limit`, except in the reader's read (`readOn`): there it reads to its
+ * own end, unless it is a quoted value that no delimiter closes, which would take the lines below to
+ * the end of the text.
+ */
+function insideValueSpan(
+  text: string,
+  match: RegExpExecArray,
+  limit: number,
+  readOn: boolean
+): Span | null {
+  const valueAt = match.index + match[1].length;
+  const matchEnd = match.index + match[0].length;
+  const readsOn = readOn && quotedPartEnd(text, valueAt) !== text.length;
+  const valueEnd = readsOn ? matchEnd : Math.min(matchEnd, limit);
+  return valueEnd > valueAt ? { at: valueAt, removed: valueEnd - valueAt } : null;
+}
+
+// The sticky copy of each key pattern, which matches only where it is asked to.
+const STICKY_PATTERNS = new Map<RegExp, RegExp>();
+function stickyOf(pattern: RegExp): RegExp {
+  let sticky = STICKY_PATTERNS.get(pattern);
+  if (sticky === undefined) {
+    sticky = new RegExp(pattern.source, pattern.flags.replace("g", "") + "y");
+    STICKY_PATTERNS.set(pattern, sticky);
+  }
+  return sticky;
 }
 
 // A quoted segment glued behind a quoted value's glue is part of the word too (`"bar"'<value>'`,
@@ -423,6 +541,10 @@ function keyValueEnd(text: string, match: RegExpExecArray, glueEnd: number): num
   return GLUED_SEGMENTS.test(text) ? GLUED_SEGMENTS.lastIndex : end;
 }
 
+const sameSpans = (a: Span[], b: Span[]): boolean =>
+  a.length === b.length &&
+  a.every((span, i) => span.at === b[i].at && span.removed === b[i].removed);
+
 /**
  * Where the marker goes over each key pair's value in `text` (`edits`; the key stays), and the key
  * pass's outputs that the reader reads behind (`outputs`, see `readsBehindKeys`). `onRemoved` hears
@@ -436,7 +558,8 @@ function keyValueEdits(
   text: string,
   onRemoved: (removed: string) => void
 ): { edits: Span[]; outputs: Span[][] } {
-  const whole = keyValueSpans(text, SECRET_KEY_VALUE_PATTERN);
+  const across: Span[] = [];
+  const whole = keyValueSpans(text, SECRET_KEY_VALUE_PATTERN, across);
   const crossesLine = (span: Span): boolean =>
     ANY_LINE_BREAK.test(text.slice(span.at, span.at + span.removed));
   const reads = whole.some(crossesLine)
@@ -448,6 +571,9 @@ function keyValueEdits(
   const read = new Set(whole.map((span) => `${span.at}:${span.removed}`));
   const edits = [...whole];
   const outputs = [whole];
+  // The values of key names inside a quoted value, read on over a line break to the quote that
+  // closes them: the reader reads behind them too (#8757), and the markers stay on their lines.
+  if (!sameSpans(across, whole)) outputs.push(across);
   for (const spans of reads) {
     const added = spans.filter((span) => !read.has(`${span.at}:${span.removed}`));
     if (added.length === 0) continue;
@@ -1175,10 +1301,14 @@ const KEY_VALUE_AT = new RegExp(SECRET_KEY_VALUE_PATTERN.source, "iy");
  * The keys are read only as far as `keyAt` asks: a key whose value starts at or before a position
  * has its name before it, so the search for names reads only the text up to that position, and
  * goes on from the last key's end. The header's value reads on past each position it asks for, so
- * each character of the value is searched once, and each key is matched once, at its name.
+ * each character of the value is searched once, and each key is matched once, at its name. The key
+ * names inside the last key's quoted value have values of their own, which a delimiter of their own
+ * can close past the outer value, over a line break (see `keysInsideQuotedValue`, #8757): `keyAt`
+ * gives the key that reaches furthest.
  */
 function keysFrom(text: string, from: number): KeyAt {
   let last: KeyValue | undefined;
+  let inside: KeyValue[] = [];
   let glueEnd = 0;
   let pos = from;
   return (at) => {
@@ -1196,10 +1326,19 @@ function keysFrom(text: string, from: number): KeyAt {
       glueEnd = Math.max(glueEnd, keyValueEnd(text, match, glueEnd));
       pos = match.index + match[0].length;
       last = { at: valueAt, removed: glueEnd - valueAt, bare: pos };
+      inside = keysInsideQuotedValue(text, SECRET_KEY_VALUE_PATTERN, valueAt, glueEnd, true).map(
+        (span) => ({ ...span, bare: span.at + span.removed })
+      );
     }
     // A key read before the last ends before the last one's name, so before `at`, or with the
-    // segments glued to its value, where the last one ends too.
-    return last !== undefined && last.at <= at ? last : undefined;
+    // segments glued to its value, where the last one ends too. A key inside the last one's quoted
+    // value can reach further.
+    if (last === undefined || last.at > at) return undefined;
+    let far = last;
+    for (const span of inside) {
+      if (span.at <= at && span.at + span.removed > far.at + far.removed) far = span;
+    }
+    return far;
   };
 }
 
