@@ -142,3 +142,10 @@ export function summarizeHeartbeatSettings(
       : "the global default interval";
   return `Heartbeat is ${status} for this workspace at ${interval}${scheduleSuffix}.`;
 }
+
+/**
+ * The heartbeat tool's refusal of "set" for delegated work (ToolConfiguration.delegatedWork): a
+ * heartbeat starts turns that no one attends, and a sub-agent cannot schedule one either.
+ */
+export const HEARTBEAT_DELEGATED_WORK_REFUSAL =
+  'Delegated work cannot set a heartbeat: it starts turns no one attends. Ask the owner to set one, or use action "unset" to remove one.';
