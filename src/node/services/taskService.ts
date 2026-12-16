@@ -3924,6 +3924,12 @@ interface TreeStopOptions {
   onStopsReleased?: () => Promise<void>;
   /** Each workspace the Stop ends work in, sub-agent or turn target, as it latches or ends it. */
   retireBashMonitorAttention?: (workspaceId: string) => void;
+  /**
+   * A hard Stop of the root (WorkspaceService.interruptStream): every owner it stops, a stopped
+   * sub-agent or the owner of a turn it ends, stays quiet as the root does (markStoppedOwnerQuiet)
+   * until the user or its creator sends to it.
+   */
+  quietStoppedOwners?: boolean;
 }
 
 /** A drain's snapshot plus the owner's config entry, which exists and is not archived. */
@@ -15467,6 +15473,7 @@ export class TaskService implements AgentTaskIntegration {
     );
     const stopReleaseDeadlineMs = Date.now() + TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS;
 
+    const quietOwners: string[] = [];
     const interruptedTaskIds: string[] = [];
     const latched: string[] = [];
     const capturedExecutionsById = new Map<
@@ -15484,6 +15491,9 @@ export class TaskService implements AgentTaskIntegration {
       const cfg = this.config.loadConfigOrDefault();
       const index = this.buildAgentTaskIndex(cfg);
       const descendants = this.listStoppedAgentTaskIds(cfg, index, workspaceId, options);
+      quietOwners.push(
+        ...(await this.quietStoppedOwnersOf(cfg, workspaceId, descendants, options))
+      );
       if (descendants.length === 0) {
         return interruptedTaskIds;
       }
@@ -15581,6 +15591,8 @@ export class TaskService implements AgentTaskIntegration {
         }
       }
     } finally {
+      // Unlocked, as the root's own stamp (markHardStop): the marks above already hold in memory.
+      const stamped = this.persistHardStops(quietOwners);
       // Phase B (unlocked, bounded, concurrent) then Phase C via recheckWorkspaceStopRelease.
       if (latched.length > 0) {
         await this.runWorkspaceStopCleanup(latched, {
@@ -15593,6 +15605,7 @@ export class TaskService implements AgentTaskIntegration {
       // After Phase B, which stopped the sub-agents below them; on every exit, a tree without
       // sub-agents included.
       await this.interruptDelegatedTurnsOfTree(workspaceId, options);
+      await stamped;
     }
     let stopsReleasedError: { error: unknown } | undefined;
     if (options?.onStopsReleased != null) {
@@ -15623,6 +15636,46 @@ export class TaskService implements AgentTaskIntegration {
 
     if (stopsReleasedError != null) throw stopsReleasedError.error;
     return interruptedTaskIds;
+  }
+
+  /**
+   * The owners a hard Stop of `rootId` stops besides the root: the sub-agents it stops, and every
+   * workspace of its reach (listStopReach) that owns an active turn the Stop ends. Each is marked
+   * quiet before this returns, so a result that lands while the Stop runs starts no turn of it,
+   * as markHardStop does for the root. Called in Phase A, under the mutex.
+   */
+  private async quietStoppedOwnersOf(
+    cfg: ReturnType<Config["loadConfigOrDefault"]>,
+    rootId: string,
+    stoppedTaskIds: readonly string[],
+    options: TreeStopOptions | undefined
+  ): Promise<string[]> {
+    if (options?.quietStoppedOwners !== true) return [];
+    for (const id of stoppedTaskIds) this.markStoppedOwnerQuiet(id);
+    const reach = new Set(listStopReach(cfg, [rootId]));
+    const turns = await this.getWorkspaceTurnManager().listAllWorkspaceTurns({
+      statuses: ["queued", "starting", "running"],
+    });
+    const turnOwners = turns
+      .map((turn) => turn.ownerWorkspaceId)
+      .filter((owner) => owner !== rootId && reach.has(owner));
+    for (const owner of turnOwners) this.markStoppedOwnerQuiet(owner);
+    return [...new Set([...stoppedTaskIds, ...turnOwners])];
+  }
+
+  /** Each owner's hard-Stop stamp, in parallel (persistHardStop never rejects). */
+  private async persistHardStops(workspaceIds: readonly string[]): Promise<void> {
+    await Promise.all(workspaceIds.map((id) => this.persistHardStop(id)));
+  }
+
+  /**
+   * A stopped owner's quiet, in memory: what the user's hard Stop gives the root
+   * (markParentWorkspaceInterrupted) without its stop epochs or the drop of parked peer sends,
+   * which the Stop's latches already cover. resetAutoResumeCount lifts it.
+   */
+  private markStoppedOwnerQuiet(workspaceId: string): void {
+    this.consecutiveAutoResumes.delete(workspaceId);
+    this.interruptedParentWorkspaceIds.add(workspaceId);
   }
 
   /**

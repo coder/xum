@@ -179,6 +179,7 @@ async function createFixture(rootDir: string) {
   // A stop of one of these streams never settles while the run lasts: dispose releases it.
   const hung = new Set<string>();
   const hungStops = Promise.withResolvers<Result<void>>();
+  const endsAsStopArrives = new Map<string, () => Promise<void>>();
   // A stopped stream reports its abort afterwards, as StreamManager does: a stop that names no
   // reason is a "system" abort, which keeps a workspace turn resumable.
   const aborts: Array<Promise<void>> = [];
@@ -197,11 +198,17 @@ async function createFixture(rootDir: string) {
   };
   const ai = createAIServiceMocks(config, {
     isStreaming: mock((workspaceId: string) => live.has(workspaceId)),
-    stopStream: mock((workspaceId: string, options?: StopStreamOptions): Promise<Result<void>> => {
-      if (hung.has(workspaceId)) return hungStops.promise;
-      if (live.delete(workspaceId)) aborts.push(reportAbort(workspaceId, options));
-      return Promise.resolve(Ok(undefined));
-    }),
+    stopStream: mock(
+      async (workspaceId: string, options?: StopStreamOptions): Promise<Result<void>> => {
+        // The stream ends on its own just as the stop reaches it.
+        const endsFirst = endsAsStopArrives.get(workspaceId);
+        endsAsStopArrives.delete(workspaceId);
+        await endsFirst?.();
+        if (hung.has(workspaceId)) return hungStops.promise;
+        if (live.delete(workspaceId)) aborts.push(reportAbort(workspaceId, options));
+        return Ok(undefined);
+      }
+    ),
   });
   const host = createWorkspaceServiceMocks({
     create: createdTargetMock(config, projectPath),
@@ -234,6 +241,7 @@ async function createFixture(rootDir: string) {
     projectPath,
     live,
     hung,
+    endsAsStopArrives,
     stops,
     host,
     historyService,
@@ -1052,6 +1060,112 @@ describe("a creator's Stop and the work it delegated", () => {
         turn: { live: true, phase: "running", waiter: "none" },
         under: { live: true, phase: "running", waiter: "none" },
       });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // Every owner a hard Stop stops stays quiet as the root does, until the user or its creator
+  // sends to it: a result that lands while the Stop runs starts no turn of a stopped sub-agent in
+  // the middle of the tree (R → M → L), nor of the owner of a turn the Stop ends.
+  async function stopWhileLeafReports(fx: Fixture) {
+    const mid = keepsRunning(await startSubAgent(fx, CREATOR, "mid"));
+    const leaf = await startSubAgent(fx, "mid", "leaf");
+    await flushTerminalAttentionDrains(fx.taskService);
+    const wakesBefore = wakesOf(fx).length;
+    fx.endsAsStopArrives.set(leaf.workspaceId, () => leaf.settle());
+    await stopCreator(fx, "hard", undefined);
+    await fx.abortsReported();
+    await flushTerminalAttentionDrains(fx.taskService);
+    return {
+      phases: [await mid.phase(), await leaf.phase()],
+      wakesSinceStop: wakesOf(fx).slice(wakesBefore),
+    };
+  }
+
+  test(
+    "a result that lands as a hard Stop reaches a leaf starts no turn of the stopped sub-agent above it",
+    async () => {
+      const fx = await fixture("quiet-mid");
+      expect(await stopWhileLeafReports(fx)).toEqual({
+        phases: ["stopped", "settled"],
+        wakesSinceStop: [],
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  test(
+    "a stopped sub-agent in the middle of the tree stays quiet across a restart, and its creator's message reaches it",
+    async () => {
+      const fx = await fixture("quiet-mid-restart");
+      const stopped = await stopWhileLeafReports(fx);
+      const restarted = await restartBackend(fx);
+      const restartWakes = restarted.wakes();
+      const sent = await restarted.taskService.sendAgentTreeMessage(CREATOR, "mid", "Go on.");
+      expect({
+        wakesSinceStop: stopped.wakesSinceStop,
+        restartWakes,
+        sent: sent.success,
+        afterSend: restarted.wakes().slice(restartWakes.length),
+      }).toEqual({ wakesSinceStop: [], restartWakes: [], sent: true, afterSend: ["message:mid"] });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // Peer sends never lift a stopped workspace's quiet (skipAutoResumeReset), and one through the
+  // stopped tree is refused (isPeerChainInterrupted), on main too: the chain holds the root.
+  test(
+    "a peer message to a stopped sub-agent in the middle of the tree starts no turn of it",
+    async () => {
+      const fx = await fixture("quiet-mid-peer");
+      await stopWhileLeafReports(fx);
+      const wakesBefore = wakesOf(fx).length;
+      await fx.taskService.sendAgentTreeMessage(EXISTING, "mid", "From a peer.");
+      await flushTerminalAttentionDrains(fx.taskService);
+      expect(wakesOf(fx).slice(wakesBefore)).toEqual([]);
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  test(
+    "a hard Stop stamps the owner of a turn it ends below the root",
+    async () => {
+      const fx = await fixture("quiet-turn-owner");
+      const target = await startTurn(fx, { mode: "new" });
+      const deeper = await startTurn(fx, { mode: "new" }, false, target.workspaceId);
+      await stopCreator(fx, "hard", undefined);
+      await fx.abortsReported();
+      expect({
+        deeper: await deeper.phase(),
+        ownerStamped: findWorkspaceInConfig(fx.config, target.workspaceId)?.hardStoppedAt != null,
+      }).toEqual({ deeper: "stopped", ownerStamped: true });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // Guard: the quiet stays inside the stopped tree. A sub-agent of another workspace is resumed by
+  // its child's report while the Stop runs, as without it.
+  test(
+    "a sub-agent outside the hard-stopped tree is still resumed by its child's report",
+    async () => {
+      const fx = await fixture("quiet-outside");
+      await fx.config.editConfig((cfg) => {
+        cfg.projects
+          .get(fx.projectPath)
+          ?.workspaces.push(
+            projectWorkspace(fx.projectPath, "other", "other", { runtimeConfig: { type: "local" } })
+          );
+        return cfg;
+      });
+      const outside = await startSubAgent(fx, "other", "outside");
+      fx.live.delete(outside.workspaceId);
+      const child = await startSubAgent(fx, "outside", "outside-child");
+      await startSubAgent(fx, CREATOR, "sub");
+      const wakesBefore = wakesOf(fx).length;
+      await stopCreator(fx, "hard", () => child.settle());
+      await fx.abortsReported();
+      await flushTerminalAttentionDrains(fx.taskService);
+      expect(wakesOf(fx).slice(wakesBefore)).toEqual(["resume:outside"]);
     },
     ROW_TIMEOUT_MS
   );

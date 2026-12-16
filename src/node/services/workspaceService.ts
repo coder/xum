@@ -17998,13 +17998,16 @@ export class WorkspaceService
           try {
             const interruptedTaskIds = await (retiring
               ? this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId, {
+                  quietStoppedOwners: true,
                   retireBashMonitorAttention: (taskId) => {
                     descendantRetirements.push(
                       this.retireStoppedDescendantBashMonitorAttention(taskId)
                     );
                   },
                 })
-              : this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId));
+              : this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId, {
+                  quietStoppedOwners: true,
+                }));
             if (interruptedTaskIds && interruptedTaskIds.length > 0) {
               log.debug("Cascade-interrupted descendant tasks on interrupt", {
                 workspaceId,
