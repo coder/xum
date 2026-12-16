@@ -22,6 +22,7 @@ import {
   backgroundOutputLogPath,
 } from "./backgroundProcessExecutor";
 import { execBuffered } from "@/node/utils/runtime/helpers";
+import { KILL_GROUP_GRACE_MS } from "@/node/runtime/backgroundCommands";
 import { Ok, Err, type Result } from "@/common/types/result";
 import assert from "@/common/utils/assert";
 import { getErrorMessage } from "@/common/utils/errors";
@@ -65,8 +66,8 @@ const MAX_BACKGROUND_BASH_TAIL_BYTES = 1_000_000;
 // Host file lock serializing background spawns per workspace across backends (#4873).
 // A regular file inside the workspace records root: record scanners only read directories.
 export const SPAWN_NAME_LOCK_FILENAME = ".spawn-name.lock";
-// Matches the SIGTERM grace of buildKillGroupCommand.
-const ORPHAN_KILL_GRACE_MS = 2_000;
+// The SIGTERM grace of buildKillGroupCommand, so an orphan's stop waits as a record's does.
+const ORPHAN_KILL_GRACE_MS = KILL_GROUP_GRACE_MS;
 // `ps -o etime=` has whole seconds, and a record's startTime is taken just after the spawn.
 const ORPHAN_START_TOLERANCE_MS = 5_000;
 // Held from the name probe until the new record's meta.json is written (one local spawn).
