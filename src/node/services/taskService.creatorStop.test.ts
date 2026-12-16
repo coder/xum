@@ -30,7 +30,7 @@ import { createStartedTurnHandle } from "@/node/services/agentSession.testHarnes
 import { HistoryService } from "@/node/services/historyService";
 import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import type { TaskService } from "@/node/services/taskService";
-import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
+import type { SendMessageInternalOptions, WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import type { StopStreamOptions } from "@/node/services/turnEngine/types";
 import type { WorkspaceTurnCreateArgs } from "@/node/services/workspaceTurnManager";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
@@ -1116,6 +1116,57 @@ describe("a creator's Stop and the work it delegated", () => {
     ROW_TIMEOUT_MS
   );
 
+  // The creator's message to a stopped sub-agent reactivates it (guidanceTargetIsInactive), and
+  // that send saves a row that is not synthetic: the startup read counts it as typed after the
+  // stop, so a restart keeps the sub-agent resumed and removes its stamp. Passes at 1c8952b4462
+  // too; it pins that the lift reaches the restart.
+  test(
+    "a stopped sub-agent that its creator sent new work stays resumed across a restart",
+    async () => {
+      const fx = await fixture("quiet-mid-guided");
+      await stopWhileLeafReports(fx);
+      // The user resumes the creator (its send's reset).
+      fx.taskService.resetAutoResumeCount(CREATOR);
+      // WorkspaceService.sendMessage: the row it saves, its reset, and its acceptance.
+      let sends = 0;
+      fx.host.sendMessage.mockImplementation((async (
+        workspaceId: string,
+        message: string,
+        _options: unknown,
+        internal?: SendMessageInternalOptions
+      ) => {
+        await fx.historyService.appendToHistory(
+          workspaceId,
+          createMuxMessage(`sent-${++sends}`, "user", message, {
+            timestamp: Date.now(),
+            ...(internal?.synthetic === true ? { synthetic: true } : {}),
+          })
+        );
+        if (internal?.skipAutoResumeReset !== true)
+          fx.taskService.resetAutoResumeCount(workspaceId);
+        await internal?.onAccepted?.();
+        return Ok(undefined);
+      }) as never);
+      const sent = await fx.taskService.sendAgentTreeMessage(CREATOR, "mid", "New work.");
+      await flushTerminalAttentionDrains(fx.taskService);
+      const restarted = await restartBackend(fx);
+      const restartWakes = restarted.wakes();
+      const runId = await saveFinishedWorkflowRun(fx, "Workflow finished", "mid");
+      restarted.taskService.noteWorkflowRunTerminalAttention({
+        ownerWorkspaceId: "mid",
+        runId,
+        status: "completed",
+      });
+      await flushTerminalAttentionDrains(restarted.taskService);
+      expect({
+        sent: sent.success,
+        stamp: findWorkspaceInConfig(fx.config, "mid")?.hardStoppedAt,
+        afterRestart: restarted.wakes().slice(restartWakes.length),
+      }).toEqual({ sent: true, stamp: undefined, afterRestart: ["message:mid"] });
+    },
+    ROW_TIMEOUT_MS
+  );
+
   // A result owed to the stopped M is still held at the restart (a context change in flight held
   // its delivery), so only M's stamp can keep it quiet there: the restart starts no turn of M, and
   // the creator's message still reaches M.
@@ -1326,7 +1377,7 @@ describe("a creator's Stop and the work it delegated", () => {
 
   // A history scan cannot be cancelled: one past its bound still reads its file, so its slot stays
   // taken until it settles, and the rows queued behind a pool of such scans fail closed in time
-  // (bound shortened here) instead of starting more scans.
+  // (bound shortened here), stopped, instead of starting more scans.
   test(
     "a startup whose pool is held by scans that never answer starts no more scans",
     async () => {
@@ -1336,8 +1387,9 @@ describe("a creator's Stop and the work it delegated", () => {
       const backend = await newBackend(fx);
       const read = backend.historyService.iterateFullHistory.bind(backend.historyService);
       let started = 0;
+      let stalls = true;
       spyOn(backend.historyService, "iterateFullHistory").mockImplementation((...args) => {
-        if (!ids.includes(args[0])) return read(...args);
+        if (!stalls || !ids.includes(args[0])) return read(...args);
         started++;
         return new Promise(() => undefined);
       });
@@ -1350,15 +1402,28 @@ describe("a creator's Stop and the work it delegated", () => {
           handler,
           timeout === STARTUP_RECOVERY_PROBE_TIMEOUT_MS ? 300 : timeout
         )) as typeof setTimeout);
+      let settled = false;
       try {
-        const recovered = await guarded(backend.taskService.recoverInterruptedTasks());
-        expect({ settled: recovered.settled, started }).toEqual({
-          settled: true,
-          started: STARTUP_HARD_STOP_READ_CONCURRENCY,
-        });
+        settled = (await guarded(backend.taskService.recoverInterruptedTasks())).settled;
       } finally {
         timers.mockRestore();
       }
+      // The queued row fails closed: stopped, as the rows whose scans stalled. Its history answers
+      // again for the result's delivery.
+      stalls = false;
+      const queued = ids[STARTUP_HARD_STOP_READ_CONCURRENCY];
+      const runId = await saveFinishedWorkflowRun(fx, "Workflow finished", queued);
+      backend.taskService.noteWorkflowRunTerminalAttention({
+        ownerWorkspaceId: queued,
+        runId,
+        status: "completed",
+      });
+      await flushTerminalAttentionDrains(backend.taskService);
+      expect({ settled, started, wakes: backend.wakes() }).toEqual({
+        settled: true,
+        started: STARTUP_HARD_STOP_READ_CONCURRENCY,
+        wakes: [],
+      });
     },
     ROW_TIMEOUT_MS
   );

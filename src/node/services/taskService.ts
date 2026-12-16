@@ -21580,6 +21580,7 @@ export class TaskService implements AgentTaskIntegration {
       log.warn("No hard-Stop read slot freed in time; the workspace stays stopped", {
         workspaceId,
       });
+      this.restoreHardStop(workspaceId, clears);
       return true;
     }
     const slot = acquired.value;
@@ -21615,10 +21616,19 @@ export class TaskService implements AgentTaskIntegration {
         error: getErrorMessage(error),
       });
     }
-    if (holds && clears === (this.stoppedStateClears.get(workspaceId) ?? 0)) {
+    if (holds) this.restoreHardStop(workspaceId, clears);
+    return holds;
+  }
+
+  /**
+   * Marks a workspace whose persisted hard Stop holds stopped again, unless a send cleared its
+   * stop since the read was queued (`clears`, see readHardStopInPool): that send came after the
+   * stop the read is about. Every path that reads a stop as holding restores it here.
+   */
+  private restoreHardStop(workspaceId: string, clears: number): void {
+    if (clears === (this.stoppedStateClears.get(workspaceId) ?? 0)) {
       this.interruptedParentWorkspaceIds.add(workspaceId);
     }
-    return holds;
   }
 
   /**
