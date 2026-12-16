@@ -12,6 +12,8 @@ enum SpeechVoice: String, CaseIterable {
 }
 
 struct SpeechPhrases {
+    enum FlushReason { case deadline, limit, boundary }
+
     static let limit = 400
     private(set) var pending = ""
 
@@ -19,7 +21,7 @@ struct SpeechPhrases {
         // The server's limit counts JavaScript UTF-16 code units, not graphemes.
         for scalar in delta.unicodeScalars {
             if pending.utf16.count + scalar.utf16.count > Self.limit {
-                flush(keepingLastWord: true, emit: emit)
+                flush(.limit, emit: emit)
             }
             pending.unicodeScalars.append(scalar)
             if ".!?。！？\n".unicodeScalars.contains(scalar) ||
@@ -29,15 +31,18 @@ struct SpeechPhrases {
         }
     }
 
-    mutating func flush(keepingLastWord: Bool = false, emit: (String) -> Void) {
+    mutating func flush(_ reason: FlushReason = .boundary, emit: (String) -> Void) {
         let text = pending.trimmingCharacters(in: .whitespacesAndNewlines)
-        if keepingLastWord, pending.last?.isWhitespace == false, let space = text.lastIndex(where: \.isWhitespace) {
-            pending = String(text[text.index(after: space)...])
-            emit(String(text[..<space]).trimmingCharacters(in: .whitespacesAndNewlines))
-        } else {
-            pending = ""
-            if !text.isEmpty { emit(text) }
+        if reason != .boundary, pending.last?.isWhitespace == false {
+            if let space = text.lastIndex(where: \.isWhitespace) {
+                pending = String(text[text.index(after: space)...])
+                emit(String(text[..<space]).trimmingCharacters(in: .whitespacesAndNewlines))
+                return
+            }
+            if reason == .deadline { return }
         }
+        pending = ""
+        if !text.isEmpty { emit(text) }
     }
 }
 
@@ -89,16 +94,15 @@ final class VoiceAssistant {
         guard !phrases.pending.isEmpty, timer == nil else { return }
         timer = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-            self?.flush(keepingLastWord: true)
-            self?.scheduleFlush()
+            self?.flush(.deadline)
         }
     }
 
-    func flush(keepingLastWord: Bool = false) {
+    func flush(_ reason: SpeechPhrases.FlushReason = .boundary) {
         guard listening else { return }
         timer?.cancel()
         timer = nil
-        phrases.flush(keepingLastWord: keepingLastWord, emit: enqueue)
+        phrases.flush(reason, emit: enqueue)
         if !listening { interrupt() }
     }
 

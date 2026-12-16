@@ -7,10 +7,12 @@ struct VoiceAssistantTests {
     @Test func phrasesStartEarlyAndRespectTheWireLimitWithoutSplittingSurrogatePairs() {
         var phrases = SpeechPhrases()
         var sent: [String] = []
-        phrases.append("  Ready! Starting") { sent.append($0) }
+        phrases.append("  Ready! Star") { sent.append($0) }
         #expect(sent == ["Ready!"])
-        phrases.append(" work now") { sent.append($0) }
-        phrases.flush(keepingLastWord: true) { sent.append($0) }
+        phrases.flush(.deadline) { sent.append($0) }
+        #expect(sent == ["Ready!"])
+        phrases.append("ting work now") { sent.append($0) }
+        phrases.flush(.deadline) { sent.append($0) }
         #expect(sent.last == "Starting work")
         let longWord = String(repeating: "🙂", count: 408)
         phrases.append(" " + longWord) { sent.append($0) }
