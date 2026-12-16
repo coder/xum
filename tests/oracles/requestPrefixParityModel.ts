@@ -3286,16 +3286,19 @@ export function checkReload(plan: Plan, observations: readonly Observation[]): V
 }
 
 /**
- * Each call whose streamed input Xum rejected, with the turn and step that made it (null: no
- * request of its turn follows the step: a Stop came during it, or the request after it fails to
- * build, PlanEnd `rejected`).
+ * Each call whose streamed input Xum rejected for its depth, with the turn and step that made it
+ * (null: no request of its turn follows the step: a Stop came during it, or the request after it
+ * fails to build, PlanEnd `rejected`). A non-object input (NON_OBJECT_INPUTS) is the tool schema's
+ * rejection, whose result is the SDK's invalid-input error without the depth rejection text.
  */
 function rejectedInputCalls(plan: Plan): { turn: number; step: number | null; call: PlanCall }[] {
   return plan.turns.flatMap((turn) => {
     const followed = turn.end.kind === "rejected" ? turn.steps.length - 1 : turn.steps.length;
     return [...turn.steps, ...(turn.partial ? [turn.partial] : [])].flatMap((step, k) =>
       step.calls
-        .filter((call) => REJECTED_INPUT_KINDS[call.kind] != null)
+        .filter(
+          (call) => REJECTED_INPUT_KINDS[call.kind] != null && !(call.kind in NON_OBJECT_INPUTS)
+        )
         .map((call) => ({ turn: turn.index, step: k < followed ? k : null, call }))
     );
   });

@@ -2370,7 +2370,8 @@ const CONSTRUCTED: readonly Construction[] = [
   },
   {
     // A step of calls whose streamed input is not an object runs none of them: the tool's object
-    // schema rejects each one, and every request carries its input as {}.
+    // schema rejects each one, and every request carries its input as {}. With no text, the
+    // assistant row holds these calls alone.
     name: "a step of calls whose streamed inputs are not objects, on Anthropic",
     enters: [
       "a streamed tool input that is an array",
@@ -2381,7 +2382,9 @@ const CONSTRUCTED: readonly Construction[] = [
       chat(generated, {
         wire: "anthropic",
         turns: [
-          turn({ steps: [step({ calls: ["array_input", "null_input", "string_input"] })] }),
+          turn({
+            steps: [step({ text: null, calls: ["array_input", "null_input", "string_input"] })],
+          }),
           turn(),
         ],
       }),
