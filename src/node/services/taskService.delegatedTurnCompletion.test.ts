@@ -257,6 +257,41 @@ describe("delegated turn completion parity", () => {
     expect(turn).toEqual(subAgent);
   });
 
+  // The prompt continues the same delegated work: a turn's prompt carries the turn's correlation
+  // (its wst_ handle and turn ID), so the stream it starts ends the same handle, and that stream's
+  // final response is the work's report. The recovered stream carries only what the prompt's send
+  // carried, so a prompt without the correlation would leave the handle unsettled.
+  test.each(DELEGATION_PATHS)(
+    "%s: the final response after a recovery prompt is the work's report",
+    async (delegation) => {
+      const work = await startDelegatedWork[delegation]();
+      await endStream(work, {
+        messageId: "msg-unfinished",
+        finishReason: "length",
+        parts: [{ type: "text", text: "Partial findings, cut off" }],
+      });
+      const prompt = promptsTo(work, RECOVERY_PROMPT_MARKER).at(-1);
+      assert(prompt, "the work must be asked to finish");
+      const sent = prompt[2] as Pick<StreamEndEvent["metadata"], "agentId" | "muxMetadata">;
+
+      await endStream(work, {
+        messageId: "msg-recovered",
+        finishReason: "stop",
+        parts: [{ type: "text", text: "Recovered final answer" }],
+        metadata: {
+          ...(sent.agentId != null ? { agentId: sent.agentId } : {}),
+          ...(sent.muxMetadata != null ? { muxMetadata: sent.muxMetadata } : {}),
+        },
+      });
+
+      const result = await creatorAwait(work);
+      expect({ status: result?.status, reportMarkdown: result?.reportMarkdown }).toEqual({
+        status: "completed",
+        reportMarkdown: "Recovered final answer",
+      });
+    }
+  );
+
   // ---------------------------------------------------------------------------------------------
   // Plans
 
