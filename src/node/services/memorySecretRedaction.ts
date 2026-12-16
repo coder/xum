@@ -1778,11 +1778,48 @@ function breaksToRead(text: string, strings: readonly Span[]): Span[] {
   return breaks;
 }
 
-/** `decoded` with a line feed for each break that `breaksToRead` reads, if it holds one. */
+/**
+ * `decoded` read with line feeds: once with one for each break that `breaksToRead` reads, if it
+ * holds one, and once more with one only for those that join its lines (`joiningBreaks`), where
+ * that is fewer.
+ */
 function withBreaksAsLineFeeds(decoded: DecodedText, strings: readonly Span[]): DecodedText[] {
-  const { text, origin } = decoded;
-  const breaks = breaksToRead(text, strings);
+  const breaks = breaksToRead(decoded.text, strings);
   if (breaks.length === 0) return [];
+  const joining = joiningBreaks(breaks);
+  const readings = [withLineFeedsAt(decoded, breaks)];
+  if (joining.length < breaks.length) readings.push(withLineFeedsAt(decoded, joining));
+  return readings;
+}
+
+// A text whose breaks are of more than one kind can be two layers of text spliced together: a raw
+// line between lines that a U+2028 joins (an escaped header's open value above
+// `password=:'Cookie:\n<value>`, #8737), or a curl line that holds `\n` between lines that `\\n`
+// joins. Read with a line feed at every break, the inner line ends at its own escape, and a cookie
+// header there ends its line with no value. So that text is read once more with a line feed only
+// for the breaks that join its lines: its U+2028s and U+2029s where it holds them, else every
+// escaped break but the shallowest. The reading at every break stays, because other lines of the
+// same text need their escapes read as line ends (#8702, #8703): JSON.stringify writes a U+2028 raw
+// beside the escapes it writes.
+function joiningBreaks(breaks: readonly Span[]): readonly Span[] {
+  // A U+2028 or U+2029 is one character; an escaped break is a backslash run and its letter.
+  let separators = false;
+  let shallowest = Number.POSITIVE_INFINITY;
+  let deepest = 0;
+  for (const { removed } of breaks) {
+    if (removed === 1) separators = true;
+    else {
+      shallowest = Math.min(shallowest, removed);
+      deepest = Math.max(deepest, removed);
+    }
+  }
+  if (separators && deepest > 0) return breaks.filter((found) => found.removed === 1);
+  return shallowest < deepest ? breaks.filter((found) => found.removed !== shallowest) : breaks;
+}
+
+/** `decoded` with a line feed for each of `breaks`. */
+function withLineFeedsAt(decoded: DecodedText, breaks: readonly Span[]): DecodedText {
+  const { text, origin } = decoded;
   const parts: string[] = [];
   const starts: number[] = [];
   let from = 0;
@@ -1795,7 +1832,7 @@ function withBreaksAsLineFeeds(decoded: DecodedText, strings: readonly Span[]): 
   for (let position = from; position < text.length; position++) starts.push(origin(position));
   parts.push(text.slice(from));
   const end = origin(text.length);
-  return [{ text: parts.join(""), origin: (position) => starts[position] ?? end, base: text }];
+  return { text: parts.join(""), origin: (position) => starts[position] ?? end, base: text };
 }
 
 /**

@@ -3461,6 +3461,16 @@ const VALUES_OPEN_BEHIND_AN_ESCAPED_HEADER: readonly CapWitness[] = [
     cap: 40,
     lineBreak: "\n",
   },
+  // #8737: the header's open value reads over a U+2028 or U+2029 to the escaped line break inside
+  // the credential's line, and takes the name of the cookie header there. The reading with line
+  // feeds read that escape as a line end too, so the cookie header's value ended its line empty.
+  ...(["\u2028", "\u2029"] as const).map((lineBreak) => ({
+    name: `an escaped cookie header with an open quote over a ${lineBreak === "\u2028" ? "U+2028" : "U+2029"} and a cookie header behind a key's value of punctuation that the cap cuts`,
+    head: ["\\", "'", "Set-Cookie: ", "token=", "'"],
+    shape: "cookie header behind a key's value of punctuation with a pair at the end of its line",
+    cap: 40,
+    lineBreak,
+  })),
 ];
 
 oracleProperty({

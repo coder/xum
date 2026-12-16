@@ -3064,6 +3064,20 @@ describe("redactSecretLike", () => {
       "keys behind words whose quoted values cross a line",
       repeated(`a"password="\nb"'x'\n`, 2_500),
     ],
+    // #8737: a text whose breaks are of two kinds is read once more, with line feeds at the kind
+    // that joins its lines only.
+    [
+      "escaped headers with open values over U+2028s, above cookie headers behind keys",
+      repeated(`\\'Set-Cookie: token='\u2028password=:'Cookie:\\nx token=:\u2028`, 1_800),
+    ],
+    [
+      "cookie headers behind keys, between lines that a deeper escaped break joins",
+      repeated(String.raw`"Cookie: x\\npassword=:'Cookie:\nx token=:\\n`, 2_500),
+    ],
+    [
+      "glued curl segments with one-layer escapes, between U+2028s",
+      repeated(String.raw`curl -H 'Cookie:''password='\n'' x ` + "\u2028", 2_800),
+    ],
   ])(
     "scans %s in linear time",
     (_label, textAt) => {
@@ -3105,7 +3119,29 @@ describe("redactWithinCap", () => {
   // The calibration of DECISION_6, a limit of the cap law in tests/oracles (#8737): lines that a
   // break escaped twice or three times joins, around a credential whose own line holds a one-layer
   // escape. The law no longer draws these texts, so these rows show that the limit still covers a
-  // secret that shows, on main too. Once a fix hides them, drop the limit and draw them again.
+  // secret that shows, on main too. Here a `"` opens the first line, and the end of the text cuts
+  // that string: the text it holds reads the deeper breaks as one-layer escapes and the
+  // credential's own escape as a raw line break, so no reading keeps the credential's line whole.
+  // Once a fix hides them, drop the limit and draw them again.
+  it.each([
+    [
+      "a cookie header in a key's quoted value, below a cut string, between breaks escaped twice",
+      "\n" + String.raw`"Cookie: x\\npassword=:'Cookie:\n${SPLICED} token=:\\n `,
+    ],
+    [
+      "a cookie header in a key's quoted value, below a cut string, between breaks escaped three times",
+      "\n" + String.raw`"Set-Cookie: x\\\\npassword=:'Cookie:\n${SPLICED} token=:\\\\n `,
+    ],
+  ])("still shows a secret over spliced layers of escaping: %s", (_label, text) => {
+    expect(redactSecretLike(text)).toContain(SPLICED);
+    // The cap law's own violation: a window that ends ten characters into the secret shows them.
+    const cap = text.indexOf(SPLICED) + 10;
+    expect(redactWithinCap(text, cap, { cut: true })).toContain(SPLICED.slice(0, 10));
+  });
+
+  // Two of DECISION_6's calibration notes that main shows: the text is read once more with line
+  // feeds only at the deeper breaks that join its lines, which keeps the credential's line whole
+  // (#8737).
   it.each([
     [
       "a cookie header in a key's quoted value, between breaks escaped twice",
@@ -3115,11 +3151,30 @@ describe("redactWithinCap", () => {
       "a cookie header in a key's quoted value, between breaks escaped three times",
       "\n" + String.raw`'Set-Cookie: \\\\n  password=:'Cookie:\n${SPLICED} token=:\\\\n `,
     ],
-  ])("still shows a secret over spliced layers of escaping: %s", (_label, text) => {
-    expect(redactSecretLike(text)).toContain(SPLICED);
-    // The cap law's own violation: a window that ends ten characters into the secret shows them.
-    const cap = text.indexOf(SPLICED) + 10;
-    expect(redactWithinCap(text, cap, { cut: true })).toContain(SPLICED.slice(0, 10));
+  ])("hides a secret over spliced layers of escaping at the deeper breaks: %s", (_label, text) => {
+    expect(runsShown(redactSecretLike(text), SPLICED)).toEqual([]);
+    for (let cap = 1; cap <= text.length; cap++) {
+      expect(runsShown(redactWithinCap(text, cap, { cut: true }), SPLICED)).toEqual([]);
+    }
+  });
+
+  // #8737: an escaped header's open value reads over a U+2028 or U+2029 to the escape in the next
+  // line and takes the name of the cookie header there. Read with line feeds at the separators
+  // only, that line stays whole, and its cookie header's value goes on over the escape to the
+  // secret.
+  it.each([
+    ["a U+2028", "\u2028"],
+    ["a U+2029", "\u2029"],
+  ])("hides a secret below an escaped header's open value across %s", (_label, separator) => {
+    const text =
+      String.raw`\'Set-Cookie: token='` +
+      separator +
+      String.raw`password=:'Cookie:\n${SPLICED} token=: eyJhbGciOi` +
+      "\\";
+    expect(runsShown(redactSecretLike(text), SPLICED)).toEqual([]);
+    for (let cap = 1; cap <= text.length; cap++) {
+      expect(runsShown(redactWithinCap(text, cap, { cut: true }), SPLICED)).toEqual([]);
+    }
   });
 
   // Two more of DECISION_6's calibration notes, which main shows too: the key's own quote sits
