@@ -3,6 +3,7 @@ import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import type { SpeechEvent, SpeechInput } from "@/common/orpc/schemas/api";
 import { Err, Ok, type Result } from "@/common/types/result";
 import { getErrorMessage } from "@/common/utils/errors";
+import { normalizeOpenAICompatibleBaseURL } from "@/common/utils/providers/baseUrl";
 import { isProviderDisabledInConfig } from "@/common/utils/providers/isProviderDisabled";
 import { resolveProviderCredentials } from "@/node/utils/providerRequirements";
 import { ProvidersConfigStore, type Config } from "@/node/config";
@@ -94,7 +95,7 @@ export class VoiceService {
     if (!apiKey) {
       return Err("Configure an OpenAI API key in Settings → Providers to use speech.");
     }
-    const url = new URL(baseUrl ?? OPENAI_BASE_URL);
+    const url = new URL(normalizeOpenAICompatibleBaseURL(baseUrl ?? OPENAI_BASE_URL));
     url.pathname = `${url.pathname.replace(/\/+$/, "")}/audio/speech`;
     return Ok({ url, apiKey });
   }

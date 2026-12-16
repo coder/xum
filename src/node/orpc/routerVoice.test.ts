@@ -15,12 +15,12 @@ import { router } from "./router";
 const phrase = { text: "A private phrase.", model: "tts-1", voice: "nova" } as const;
 const experiment = EXPERIMENT_IDS.VOICE_ASSISTANT;
 
-function setup() {
+function setup(baseUrl = "https://proxy.test/v1/") {
   const home = new DisposableTempDir("voice-speak");
   const key = join(home.path, "api-key");
   writeFileSync(key, "sk-from-file\n");
   const providers = new ProvidersConfigStore(home.path);
-  providers.saveProvidersConfig({ openai: { apiKeyFile: key, baseUrl: "https://proxy.test/v1/" } });
+  providers.saveProvidersConfig({ openai: { apiKeyFile: key, baseUrl } });
   const experimentsService = new ExperimentsService({
     xumHome: home.path,
     telemetryService: new TelemetryService(home.path),
@@ -52,6 +52,21 @@ function setup() {
 }
 
 describe("voice.speak", () => {
+  test.each([
+    ["https://proxy.test", "https://proxy.test/v1/audio/speech"],
+    ["https://proxy.test/", "https://proxy.test/audio/speech"],
+    [
+      "https://proxy.test/custom/api/?version=7",
+      "https://proxy.test/custom/api/audio/speech?version=7",
+    ],
+  ])("uses the OpenAI provider's speech endpoint for %s", async (baseUrl, expected) => {
+    using h = setup(baseUrl);
+    await h.experimentsService.setOverride(experiment, true);
+    h.fetch.mockResolvedValueOnce(new Response(Uint8Array.of(0, 1)));
+    await Array.fromAsync(await h.client.voice.speak(phrase));
+    expect(new Request(...h.fetch.mock.calls[0]).url).toBe(expected);
+  });
+
   test("posts a bounded phrase to the configured provider and delivers PCM before EOF", async () => {
     using h = setup();
     await h.experimentsService.setOverride(experiment, true);
@@ -64,6 +79,7 @@ describe("voice.speak", () => {
     expect(await first).toEqual({ done: false, value: { type: "audio", audioBase64: "AID/" } });
     const request = new Request(...h.fetch.mock.calls[0]);
     expect(request.url).toBe("https://proxy.test/v1/audio/speech");
+    expect(request.redirect).toBe("error");
     expect(request.method).toBe("POST");
     expect(request.headers.get("authorization")).toBe("Bearer sk-from-file");
     expect(request.headers.get("content-type")).toBe("application/json");
@@ -103,10 +119,12 @@ describe("voice.speak", () => {
       const events = await h.client.voice.speak(phrase, { signal: controller.signal });
       const pending = events.next();
       await reading.promise;
+      const request = new Request(...h.fetch.mock.calls[0]);
+      expect(request.signal.aborted).toBe(false);
       if (action === "abort") controller.abort();
       else await events.return();
       expect((await pending).done).toBe(true);
-      expect(h.fetch.mock.calls[0][1]?.signal?.aborted).toBe(true);
+      expect(request.signal.aborted).toBe(true);
       expect(cancelled).toBe(true);
       expect(body.locked).toBe(false);
     }
@@ -156,6 +174,7 @@ describe("voice.speak", () => {
         headers: { "content-type": "application/octet-stream" },
       }),
       Response.json({ error: diagnostic }),
+      new Response(diagnostic, { headers: { "content-type": "text/plain" } }),
       new Error(diagnostic),
     ]) {
       if (response instanceof Error) h.fetch.mockRejectedValueOnce(response);
