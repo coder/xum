@@ -369,7 +369,9 @@ import type { WorkspaceGoalService } from "@/node/services/workspaceGoalService"
  * runs it (runsDelegatedWork): the user's own message, or a background process's wake with
  * the answer its records carry. Absent for any other send.
  */
-export type StreamTurnOrigin = { kind: "user" } | { kind: "process-wake"; delegatedWork?: boolean };
+export type StreamTurnOrigin =
+  | { kind: "user" }
+  | { kind: "process-wake"; delegatedWork?: boolean; workspaceTurnHandleId?: string };
 
 /** Options used to prepare and execute a turn. */
 export interface StreamMessageOptions {
@@ -1157,6 +1159,19 @@ function runsDelegatedWork(
     return turnOrigin.delegatedWork;
   }
   return isDelegatedWorkspace(cfg, metadata.id);
+}
+
+/**
+ * ToolConfiguration.workspaceTurnHandleId: the delegated workspace turn whose work the stream
+ * runs, if any. A process wake runs as the process that woke it did, whatever turn it continues:
+ * a wake of the user's own process during a held delegated turn carries none.
+ */
+function workspaceTurnHandleIdOf(
+  muxMetadata: MuxMessageMetadata | undefined,
+  turnOrigin: StreamTurnOrigin | undefined
+): string | undefined {
+  if (turnOrigin?.kind === "process-wake") return turnOrigin.workspaceTurnHandleId;
+  return parseWorkspaceTurnTaskCorrelation(muxMetadata)?.taskHandleId;
 }
 
 /**
@@ -3628,6 +3643,7 @@ export class TurnRequestBuilder {
       goalToolContext,
       isSubagent: Boolean(metadata.parentWorkspaceId),
       delegatedWork,
+      workspaceTurnHandleId: workspaceTurnHandleIdOf(muxMetadata, opts.turnOrigin),
       scratchWorkspace: metadata.kind === "scratch",
       workflowAgentOutputSchema: agentReportOutputSchema(
         metadata,

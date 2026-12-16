@@ -15,7 +15,10 @@ import type {
 } from "@/common/types/message";
 import type { Result } from "@/common/types/result";
 import type { LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
-import type { RunningExitWakeProcess } from "@/node/services/backgroundProcessManager";
+import type {
+  ExitWakeScope,
+  RunningExitWakeProcess,
+} from "@/node/services/backgroundProcessManager";
 import type { JobActivity } from "@/node/utils/processGroupActivity";
 import type { RetiredExitWake } from "@/node/services/bashMonitorWakeReconciler";
 import type { StreamErrorRecoveryOutcome } from "@/node/services/agentSession";
@@ -792,8 +795,14 @@ export interface WorkspaceLifecycleHost {
   getStoppablePreparingWorkspaceTurn(workspaceId: string): WorkspaceTurnTaskCorrelation | undefined;
   waitForIdle(workspaceId: string): Promise<void>;
   hasRunningBackgroundBashProcesses(workspaceId: string): Promise<boolean>;
-  /** Background processes that wake this workspace when they exit (bash-only `&` and moved calls). */
-  listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[];
+  /**
+   * Background processes that wake this workspace when they exit (bash-only `&` and moved calls),
+   * only those in `scope` when given.
+   */
+  listRunningExitWakeProcesses(
+    workspaceId: string,
+    scope?: ExitWakeScope
+  ): RunningExitWakeProcess[];
   /** What each of these processes shows now: CPU time and written files (processGroupActivity.ts). */
   readProcessActivity(
     workspaceId: string,
@@ -803,9 +812,9 @@ export interface WorkspaceLifecycleHost {
    * Ends every exit wake of this workspace's processes, running or exited with the wake
    * undelivered, as a Stop does. Called as a sub-agent reports: a wake after its report would only
    * start a stale late report. Returns the ended wakes of the processes that exited on their own,
-   * whose result the report then names.
+   * whose result the report then names. With `scope`, only the wakes of the processes in it.
    */
-  retireExitWakes(workspaceId: string): RetiredExitWake[];
+  retireExitWakes(workspaceId: string, scope?: ExitWakeScope): RetiredExitWake[];
   hasUntrackableExternalAppOpen(workspaceId: string): Promise<boolean>;
   isSnapshotArchiveEligibilityMutationSensitive(
     workspaceId: string,
@@ -994,6 +1003,13 @@ export interface AgentTaskIntegration {
     expectedAttemptId?: string
   ): Promise<void>;
   markParentWorkspaceInterrupted(workspaceId: string): void;
+  /**
+   * Writes a hard Stop on the workspace's row (Workspace.hardStoppedAt), after any earlier stamp
+   * write of it; a write that fails deletes the key. Never rejects.
+   */
+  persistHardStop(workspaceId: string): Promise<void>;
+  /** Deletes the row's hard Stop, after any earlier stamp write of it: the Stop failed. */
+  liftHardStop(workspaceId: string): Promise<void>;
   latchHardInterruptCascade(workspaceId: string): (() => void) | undefined;
   terminateAllDescendantAgentTasks(
     workspaceId: string,
@@ -1091,16 +1107,16 @@ export interface WorkspaceTurnTaskHost {
   /**
    * The workspace's live delegated-turn registration was released (the turn settled, or recovery
    * or stale cleanup dropped it). TaskService then delivers peer messages that waited for that
-   * turn to finish (#4997), and ends the report hold of that turn. Called synchronously from the
-   * release; implementations only schedule or update memory.
+   * turn to finish (#4997), and ends the report hold of that turn (`handleId`). Called
+   * synchronously from the release; implementations only schedule or update memory.
    */
-  onWorkspaceTurnRegistrationReleased(workspaceId: string): void;
+  onWorkspaceTurnRegistrationReleased(workspaceId: string, handleId?: string): void;
   /**
    * A new delegated turn registered on the workspace (not an update of the live one). TaskService
    * counts registrations so a peer message that waited for an earlier turn is dropped (#5271), and
-   * ends the report hold of the turn it replaced. Synchronous.
+   * ends the report hold of the turn it replaced (`replacedHandleId`). Synchronous.
    */
-  onWorkspaceTurnRegistered(workspaceId: string): void;
+  onWorkspaceTurnRegistered(workspaceId: string, replacedHandleId?: string): void;
   countActiveAgentTasks(config: ReturnType<Config["loadConfigOrDefault"]>): number;
   editWorkspaceEntry(
     workspaceId: string,

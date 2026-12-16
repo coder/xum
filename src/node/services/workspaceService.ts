@@ -469,6 +469,7 @@ import type {
   MonitorStoppedPayload,
   OutputShownPayload,
   RunningExitWakeProcess,
+  ExitWakeScope,
 } from "@/node/services/backgroundProcessManager";
 import {
   BashMonitorRegistryStore,
@@ -11821,8 +11822,11 @@ export class WorkspaceService
     return await this.externalEditors.hasExternalEditorOpen(workspaceId);
   }
 
-  listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[] {
-    return this.backgroundProcessManager.listRunningExitWakeProcesses(workspaceId);
+  listRunningExitWakeProcesses(
+    workspaceId: string,
+    scope?: ExitWakeScope
+  ): RunningExitWakeProcess[] {
+    return this.backgroundProcessManager.listRunningExitWakeProcesses(workspaceId, scope);
   }
 
   /**
@@ -11843,8 +11847,13 @@ export class WorkspaceService
     );
   }
 
-  retireExitWakes(workspaceId: string): RetiredExitWake[] {
-    return this.bashMonitorWakeReconciler.retireExitWakes(workspaceId);
+  retireExitWakes(workspaceId: string, scope?: ExitWakeScope): RetiredExitWake[] {
+    return this.bashMonitorWakeReconciler.retireExitWakes(
+      workspaceId,
+      scope != null
+        ? this.backgroundProcessManager.listExitWakeScopeProcessIds(workspaceId, scope)
+        : undefined
+    );
   }
 
   /**
@@ -17835,6 +17844,24 @@ export class WorkspaceService
     return userStop;
   }
 
+  /**
+   * The hard Stop's mark: synchronous in memory, then the row write it returns. Persisted after
+   * the mark, against the persist-first default: a result that lands during the row write already
+   * reads the creator stopped and joins its history quietly, so the order fails closed.
+   * interruptStream returns only once the write settled, and a restart reads the stop back from
+   * the row (Workspace.hardStoppedAt).
+   */
+  private markHardStop(workspaceId: string): Promise<void> | undefined {
+    this.agentTaskIntegration?.markParentWorkspaceInterrupted(workspaceId);
+    return this.agentTaskIntegration?.persistHardStop(workspaceId);
+  }
+
+  /** A hard Stop that did not take: clears the mark, and the row write it returns lifts it. */
+  private undoHardStop(workspaceId: string): Promise<void> | undefined {
+    this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
+    return this.agentTaskIntegration?.liftHardStop(workspaceId);
+  }
+
   async interruptStream(
     workspaceId: string,
     options?: {
@@ -17846,6 +17873,7 @@ export class WorkspaceService
     }
   ): Promise<Result<void>> {
     let releaseHardStopLatch: (() => void) | undefined;
+    let hardStopStamp: Promise<void> | undefined;
     let finalizeCompactionStop:
       | ((cleanupSucceeded: boolean | Promise<boolean>) => Promise<Result<void>>)
       | undefined;
@@ -17854,7 +17882,7 @@ export class WorkspaceService
       if (!options?.soft) {
         // Mark before attempting the session interrupt to close races where a child
         // could report between stop initiation and descendant cascade termination.
-        this.agentTaskIntegration?.markParentWorkspaceInterrupted(workspaceId);
+        hardStopStamp = this.markHardStop(workspaceId);
         // Latch synchronously at the request boundary, BEFORE the session-interrupt await
         // below: the suppression mark above is level-triggered (a user resume clears it), so
         // a peer send from a still-running descendant entering during that await — or during
@@ -18060,7 +18088,7 @@ export class WorkspaceService
         }
         // Interrupt failed, so clear hard-interrupt suppression we set above.
         if (!options?.soft) {
-          this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
+          hardStopStamp = this.undoHardStop(workspaceId);
         }
         log.error("Failed to stop stream:", stopResult.error);
         return Err(stopResult.error);
@@ -18086,7 +18114,7 @@ export class WorkspaceService
     } catch (error) {
       if (!options?.soft) {
         // Keep suppression state consistent if interrupt setup/stop throws.
-        this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
+        hardStopStamp = this.undoHardStop(workspaceId);
       }
       const errorMessage = getErrorMessage(error);
       log.error("Unexpected error in interruptStream handler:", error);
@@ -18095,6 +18123,7 @@ export class WorkspaceService
       // Every early return/throw abandons V2 qualification while still joining the exact Stop.
       await finalizeCompactionStop?.(false);
       releaseHardStopLatch?.();
+      await hardStopStamp;
     }
   }
 

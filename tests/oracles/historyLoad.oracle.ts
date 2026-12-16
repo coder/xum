@@ -7,12 +7,12 @@
  * allocation, `appendToHistoryIfTailMatches`, the removals that move it (`deleteMessage`,
  * `deleteMessages`, `truncateAfterMessage`, `truncateHistory`) and sealed-history rotation in
  * `src/node/services/historyService.ts`, the provider scanner in `historyScanner.ts`,
- * `lineAppendBytes`' torn-tail newline in `historyAppendProvenance.ts`, and the two boundary
- * predicates in `compactionBoundary.ts`. Out of scope, each for a later oracle (Decision by Thomas
- * Kosiewski (GitHub ThomasK33), 2026-12-06, HL-S A): the scanner's reset-evidence probes and
- * plain-row fast path, the append receipts and their certification, truncate-transaction recovery
- * and context-reset fencing (the last three are the HistoryServiceParts a test may replace), and
- * the page, since and status reads.
+ * `lineAppendBytes`' torn-tail newline and `appendChat`'s file mode in
+ * `historyAppendProvenance.ts`, and the two boundary predicates in `compactionBoundary.ts`. Out of
+ * scope, each for a later oracle (Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06,
+ * HL-S A): the scanner's reset-evidence probes and plain-row fast path, the append receipts and
+ * their certification, truncate-transaction recovery and context-reset fencing (the last three are
+ * the HistoryServiceParts a test may replace), and the page, since and status reads.
  *
  * ```ts
  * getHistoryFromLatestBoundary(ws) // → the rows from the latest boundary on, archive first
@@ -113,6 +113,11 @@
  * SessionLocks that refuse a lock already held, and records every read, every append's result and
  * each file's lines.
  *
+ * Under umask 022, every history file a call creates or rewrites (chat.jsonl, chat-archive.jsonl,
+ * history-sequence-floor.json) has mode 0o600 when the call returns ("file modes"). The session
+ * directory's 0o700 keeps them from other users today, so this law is a second layer; the files a
+ * history starts with are written at 0o600, and only POSIX modes are judged.
+ *
  * For every append, removal and rotation whose history write lock is reclaimed while it runs, the
  * call leaves the session directory as the successor left it, but for removing its own temporary
  * files, and an append or removal reclaimed before it changes chat.jsonl or the archive returns Err
@@ -177,6 +182,10 @@ import { createTestHistoryService } from "@/node/services/testHistoryService";
 import { historyWriteLockPath } from "@/node/services/workspaceRemoval";
 import { acquireProcessFileLock } from "@/node/utils/concurrency/fileLock";
 import { markLockOwnerDead } from "@/node/utils/concurrency/fileLockTestHelpers";
+
+// As the bun test setup does: the approximate tokenizer, since truncateHistory below 1.0 counts
+// every row's tokens, and the real one runs in a worker that only a build or Bun can load.
+process.env.XUM_APPROX_TOKENIZER ??= "1";
 
 const WS = "ws";
 const MAX = Number.MAX_SAFE_INTEGER;
@@ -1402,13 +1411,16 @@ async function openRoot(
         index < lines.length - 1 || newline ? [line.bytes, Buffer.from("\n")] : [line.bytes]
       )
     );
+  // The files a history starts with are private, as the service leaves its own ("file modes").
+  const PRIVATE = { mode: 0o600 } as const;
   if (plan.archive)
     await fs.writeFile(
       path.join(dir, CHAT_ARCHIVE_FILE_NAME),
-      joined(plan.archive, !(plan.archiveTornEnd ?? false))
+      joined(plan.archive, !(plan.archiveTornEnd ?? false)),
+      PRIVATE
     );
   if (plan.chat)
-    await fs.writeFile(path.join(dir, CHAT_FILE_NAME), joined(plan.chat, !plan.tornEnd));
+    await fs.writeFile(path.join(dir, CHAT_FILE_NAME), joined(plan.chat, !plan.tornEnd), PRIVATE);
   const floorPath = path.join(dir, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
   const listening: net.Server[] = [];
   if (plan.floorName === "a directory") await fs.mkdir(floorPath);
@@ -1425,9 +1437,9 @@ async function openRoot(
     });
     listening.push(server);
   } else if (plan.floorName === "a symlink" && plan.floor !== null) {
-    await fs.writeFile(path.join(dir, "floor-target.json"), plan.floor);
+    await fs.writeFile(path.join(dir, "floor-target.json"), plan.floor, PRIVATE);
     await fs.symlink("floor-target.json", floorPath);
-  } else if (plan.floor !== null) await fs.writeFile(floorPath, plan.floor);
+  } else if (plan.floor !== null) await fs.writeFile(floorPath, plan.floor, PRIVATE);
   const reentered: string[] = [];
   const counted = countedFiles(wrap ? wrap(created.files) : created.files);
   const locks = heldLocks(buildSessionLocks(SessionLocksNode), reentered);
@@ -2334,7 +2346,9 @@ interface OpHistory {
    * live-counter law's grammar only): an older build removes chat.jsonl's newest row and leaves
    * the floor as it was; 7 to 9 (the sequences law's grammar only): this build removes the newest
    * row with deleteMessages (7) or truncateAfterMessage (8), or every row with truncateHistory at
-   * 1.0 (9), each of which reserves the removed sequences in the floor file.
+   * 1.0 (9), each of which reserves the removed sequences in the floor file; 10 (the mode law's
+   * grammar only): truncateHistory below 1.0, at TRUNCATE_FRACTIONS[form modulo its length],
+   * which rewrites the archive and chat.jsonl that the cut leaves.
    */
   kind: number;
   form: number;
@@ -2351,6 +2365,10 @@ const REMOVE_NEWEST = 6;
 const REMOVALS = ["deleteMessages", "truncateAfterMessage", "truncateHistory"] as const;
 type Removal = (typeof REMOVALS)[number];
 const FIRST_REMOVAL = REMOVE_NEWEST + 1;
+/** truncateHistory below 1.0 (OpHistory.kind 10): no grammar but the mode law's makes it. */
+const PARTIAL_TRUNCATION = FIRST_REMOVAL + REMOVALS.length;
+/** The fractions of the rows' tokens that a partial truncation cuts. */
+const TRUNCATE_FRACTIONS = [0.1, 0.5, 0.9] as const;
 const isAppend = (kind: number): boolean => kind < RESTART || kind === SECOND_APPEND;
 const opFields = {
   form: fc.nat({ max: APPEND_FORMS.length - 1 }),
@@ -2399,6 +2417,7 @@ type PlanOp =
   | { kind: "restart" }
   | { kind: "remove newest" }
   | { kind: "removal"; method: Removal }
+  | { kind: "partial truncation"; fraction: number }
   | AppendOp;
 interface OpsPlan extends FilePlan {
   ops: PlanOp[];
@@ -2415,6 +2434,11 @@ function resolveOps(history: OpsHistory): OpsPlan {
   const ops = history.ops.map((op, index): PlanOp => {
     if (op.kind === RESTART) return { kind: "restart" };
     if (op.kind === REMOVE_NEWEST) return { kind: "remove newest" };
+    if (op.kind === PARTIAL_TRUNCATION)
+      return {
+        kind: "partial truncation",
+        fraction: TRUNCATE_FRACTIONS[op.form % TRUNCATE_FRACTIONS.length],
+      };
     if (op.kind >= FIRST_REMOVAL)
       return { kind: "removal", method: REMOVALS[op.kind - FIRST_REMOVAL] };
     const form = APPEND_FORMS[op.form];
@@ -2771,6 +2795,8 @@ interface Drive {
   files?: boolean;
   /** At the end, the calls that re-entered a lock or left a handle open. */
   audits?: boolean;
+  /** Each history file's mode at load and after each op (`<label>: modes`), under umask 022. */
+  modes?: boolean;
   /**
    * A successor reclaims the history write lock during the last op (LockReclaim), recorded at
    * `op <i>: reclaim`; a last op that restarts runs the new service's first provider read, which
@@ -2778,6 +2804,8 @@ interface Drive {
    * as appendManyToHistory of its one row, which takes appendChat's atomic branch.
    */
   reclaim?: { at: number; batch: boolean };
+  /** Every append on this backend runs as appendManyToHistory of its one row (atomic branch). */
+  batch?: boolean;
 }
 
 /** Each op at `op <i>`, and what `drive` asks for at `load` and after each op. */
@@ -2798,7 +2826,11 @@ async function driveOps(
         chat: fileTokens(files.chat),
       });
     }
+    if (drive.modes) observe(`${label}: modes`, await fileModes(root));
   };
+  // A umask of 022 lets a file the service creates without a mode come out group- and
+  // world-readable (0o644), so the mode law can see it; umask 077 would hide it.
+  const umask = drive.modes ? process.umask(0o022) : undefined;
   try {
     let service = root.service;
     let restarts = 0;
@@ -2835,6 +2867,16 @@ async function driveOps(
         );
         observe(checkpoint, outcome);
         endIfHung(outcome);
+      } else if (op.kind === "partial truncation") {
+        const checkpoint = `op ${index}: truncateHistory at ${op.fraction}`;
+        const outcome = await attempt(
+          root,
+          checkpoint,
+          () => service.truncateHistory(WS, op.fraction),
+          () => null
+        );
+        observe(checkpoint, outcome);
+        endIfHung(outcome);
       } else {
         const sent = explicitSequence(op, held);
         const message = messageFor(op, sent);
@@ -2844,7 +2886,7 @@ async function driveOps(
           root,
           checkpoint,
           () =>
-            reclaimed && drive.reclaim?.batch
+            (reclaimed && drive.reclaim?.batch) || (drive.batch && !op.second)
               ? service.appendManyToHistory(WS, [
                   message as unknown as Parameters<HistoryService["appendToHistory"]>[1],
                 ])
@@ -2882,8 +2924,22 @@ async function driveOps(
       observe("lock re-entries", root.audits.reentries);
       observe("open handles", root.audits.leaks);
     }
+    if (umask !== undefined) process.umask(umask);
     await root.cleanup();
   }
+}
+
+/**
+ * Each history file's permission bits in octal, or null when it is absent or no regular file (a
+ * directory or a link in the floor's place is no file this build wrote).
+ */
+async function fileModes(root: Root): Promise<Record<string, string | null>> {
+  const modes: Record<string, string | null> = {};
+  for (const name of HISTORY_FILES) {
+    const stat = await fs.lstat(path.join(root.dir, name)).catch(() => null);
+    modes[name] = stat?.isFile() ? (stat.mode & 0o777).toString(8) : null;
+  }
+  return modes;
 }
 
 /** What the model knows: the files' lines and the newest sequence they held. */
@@ -3189,7 +3245,13 @@ const OPS_MEASURED = [
   ...REMOVAL_STATES,
 ];
 const op = (
-  kind: "append" | "restart" | "second append" | "remove newest" | Removal,
+  kind:
+    | "append"
+    | "restart"
+    | "second append"
+    | "remove newest"
+    | Removal
+    | "truncateHistory below 1.0",
   form = 0,
   sequence: AppendSequence = "no metadata"
 ): OpHistory => ({
@@ -3201,6 +3263,7 @@ const op = (
     deleteMessages: FIRST_REMOVAL,
     truncateAfterMessage: FIRST_REMOVAL + 1,
     truncateHistory: FIRST_REMOVAL + 2,
+    "truncateHistory below 1.0": PARTIAL_TRUNCATION,
   }[kind],
   form,
   sequence: sequenceNamed(sequence),
@@ -4955,6 +5018,241 @@ oracleProperty({
             ? { ...observation, value: ["load: full: 1 left open"] }
             : observation
         ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "file modes": the history files stay private.
+// ---------------------------------------------------------------------------------------------
+
+const DECISION_FILE_MODES =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (Q2): history files stay 0o600.";
+
+/**
+ * The mode law's grammar: the sequences law's, with truncateHistory below 1.0 among the removals,
+ * and in a history whose `batch` is set every append on this backend runs as appendManyToHistory.
+ */
+interface ModeHistory extends OpsHistory {
+  /** Every append on this backend runs as appendManyToHistory of its one row (Drive.batch). */
+  batch: boolean;
+}
+type ModePlan = OpsPlan & { batch: boolean };
+const modeHistory: fc.Arbitrary<ModeHistory> = fc.record({
+  ...fileFields,
+  ops: fc.array(
+    fc.record({
+      kind: fc.oneof(
+        { arbitrary: fc.nat({ max: SECOND_APPEND }), weight: 4 },
+        {
+          arbitrary: fc.constantFrom(
+            ...REMOVALS.map((_, index) => FIRST_REMOVAL + index),
+            PARTIAL_TRUNCATION
+          ),
+          weight: 1,
+        }
+      ),
+      ...opFields,
+    }),
+    { minLength: 1, maxLength: MAX_FRESH_OPS }
+  ),
+  batch: fc.boolean(),
+});
+const resolveModes = (history: ModeHistory): ModePlan => ({
+  ...resolveOps(history),
+  batch: history.batch,
+});
+
+/**
+ * The states the mode law needs: calls that create chat.jsonl, rotations that make the archive,
+ * and partial truncations, which write the archive and chat.jsonl they leave as new files.
+ */
+const MODE_STATES = [
+  "append to a missing or empty chat.jsonl",
+  "boundary appended",
+  "rotation at load",
+  "append after a restart",
+  "batch append to a missing or empty chat.jsonl",
+  "truncateHistory below 1.0 of an archive",
+  "truncateHistory below 1.0 of an archive without chat.jsonl",
+];
+function modesReached(plan: ModePlan): string[] {
+  const [first] = plan.ops;
+  const cut =
+    first.kind === "partial truncation" && (plan.archive ?? []).some((line) => isRow(line.kind));
+  return [
+    ...opsReached(plan),
+    ...(plan.batch &&
+    first.kind === "append" &&
+    !first.second &&
+    (plan.chat === null || plan.chat.length === 0)
+      ? ["batch append to a missing or empty chat.jsonl"]
+      : []),
+    ...(cut ? ["truncateHistory below 1.0 of an archive"] : []),
+    ...(cut && plan.chat === null
+      ? ["truncateHistory below 1.0 of an archive without chat.jsonl"]
+      : []),
+  ];
+}
+/** Rows in the archive for a partial truncation to cut: it keeps the newer ones. */
+const ARCHIVED_ROWS = [
+  line(MESSAGE, { role: USER }),
+  line(MESSAGE, { role: ASSISTANT }),
+  line(MESSAGE, { role: USER }),
+];
+/** A partial truncation of ARCHIVED_ROWS as the first op, at form 0's fraction: it cuts a row. */
+const cutsTheArchive = (generated: ModeHistory, noChat: boolean): ModeHistory => ({
+  ...withOps(generated, op("truncateHistory below 1.0", 0)),
+  archive: ARCHIVED_ROWS,
+  seal: line(COMPACTION_BOUNDARY),
+  noChat,
+  chat: [],
+  tornEnd: false,
+  floor: floorNamed("absent"),
+  base: 0,
+  batch: false,
+});
+const MODE_PATHS = [
+  {
+    name: "appends that create chat.jsonl, then a boundary append that makes the archive",
+    enters: ["append to a missing or empty chat.jsonl", "boundary appended"],
+    build: (generated: ModeHistory): ModeHistory => ({
+      ...withOps(
+        generated,
+        op("append"),
+        op("append", appendNamed("assistant text")),
+        op("append", appendNamed("compaction boundary")),
+        op("append")
+      ),
+      archive: [],
+      noChat: false,
+      chat: [],
+      tornEnd: false,
+      // No floor: one near Number.MAX_SAFE_INTEGER lets only the first append through, so no
+      // rotation makes the archive whose mode the calibration reads.
+      floor: floorNamed("absent"),
+      base: 0,
+      batch: false,
+    }),
+  },
+  {
+    ...AUDITED_PATHS[0],
+    build: (generated: ModeHistory): ModeHistory => ({
+      ...AUDITED_PATHS[0].build(generated),
+      batch: false,
+    }),
+  },
+  {
+    // appendChat's atomic branch writes chat.jsonl whole, so the batch's first row creates it.
+    name: "batch appends that create chat.jsonl",
+    enters: [
+      "append to a missing or empty chat.jsonl",
+      "batch append to a missing or empty chat.jsonl",
+    ],
+    build: (generated: ModeHistory): ModeHistory => ({
+      ...withOps(generated, op("append"), op("append", appendNamed("assistant text"))),
+      archive: [],
+      noChat: false,
+      chat: [],
+      tornEnd: false,
+      floor: floorNamed("absent"),
+      base: 0,
+      batch: true,
+    }),
+  },
+  {
+    name: "truncateHistory below 1.0 of an archive and chat.jsonl",
+    enters: ["truncateHistory below 1.0 of an archive"],
+    build: (generated: ModeHistory): ModeHistory => cutsTheArchive(generated, false),
+  },
+  {
+    name: "truncateHistory below 1.0 of an archive without chat.jsonl",
+    enters: [
+      "truncateHistory below 1.0 of an archive",
+      "truncateHistory below 1.0 of an archive without chat.jsonl",
+    ],
+    build: (generated: ModeHistory): ModeHistory => cutsTheArchive(generated, true),
+  },
+];
+
+/** Every regular history file at every checkpoint has mode 0o600; a call that threw or hung ends it. */
+function checkModes(observations: readonly Observation[]): Verdict {
+  for (const observation of observations) {
+    if (observation.checkpoint.endsWith(": modes")) {
+      const open = Object.entries(observation.value as Record<string, string | null>).filter(
+        ([, mode]) => mode !== null && mode !== "600"
+      );
+      if (open.length > 0)
+        return violation(
+          observation.checkpoint,
+          open.map(([name, mode]) => `${name} has mode 0o${mode}`).join(", "),
+          "file modes"
+        );
+      continue;
+    }
+    const outcome =
+      (observation.value as { outcome?: Outcome<unknown> } | null)?.outcome ??
+      (observation.value as Outcome<unknown>);
+    if (typeof outcome !== "object" || outcome === null) continue;
+    if ("threw" in outcome)
+      return violation(observation.checkpoint, `the call threw ${outcome.threw}`, "no brick");
+    if ("hung" in outcome) return violation(observation.checkpoint, outcome.hung, "no brick");
+  }
+  return pass;
+}
+
+oracleProperty({
+  id: "history-load-file-modes",
+  owns: [
+    "src/node/services/historyService.ts#HistoryService.appendToHistory",
+    "src/node/services/historyService.ts#HistoryService.rotateSealedHistoryUnlocked",
+    "src/node/services/historyService.ts#HistoryService.deleteMessages",
+    "src/node/services/historyService.ts#HistoryService.truncateAfterMessage",
+    "src/node/services/historyService.ts#HistoryService.truncateHistory",
+    "src/node/services/historyAppendProvenance.ts#HistoryAppendProvenance.appendChat",
+  ],
+  law: {
+    statement:
+      "For every chat.jsonl and archive of the grammar and every sequence of appends, restarts, this build's removals and rotations, run under umask 022, every history file a call creates or rewrites (chat.jsonl, chat-archive.jsonl, history-sequence-floor.json) has mode 0o600 when the call returns.",
+    authority: `${DECISION_FILE_MODES} historyService.ts, reserveRemovedHistorySequencesUnderWriteLock (it writes the floor with { mode: 0o600 }).`,
+    limits:
+      "The files a history starts with are written by the driver at 0o600 and judged only once a call rewrites them; the directory's mode is not judged, and a directory or a link in the floor's place is no file this build wrote. The session directory's 0o700 is what keeps these files from other users today, so this law is a second layer. POSIX only. No file system call fails.",
+  },
+  histories: {
+    arbitrary: modeHistory,
+    runs: 10,
+    fixedSeeds: [1],
+    bases: 1,
+    states: MODE_STATES,
+    measured: [...new Set([...OPS_MEASURED, ...FRESH_STATES])].filter(
+      (state) => !MODE_STATES.includes(state)
+    ),
+    constructed: MODE_PATHS,
+  },
+  resolve: resolveModes,
+  reached: modesReached,
+  model: () => null,
+  driver: (plan, observe) =>
+    driveOps(plan, observe, { reads: READS, modes: true, batch: plan.batch }),
+  check: (_plan, observations) => checkModes(observations),
+  calibrations: [
+    {
+      name: "the archive's mode after rotation reads 0o644",
+      law: "file modes",
+      history: {
+        constructed:
+          "appends that create chat.jsonl, then a boundary append that makes the archive",
+      },
+      corrupt: (trace) => {
+        let done = false;
+        return trace.map((observation) => {
+          const modes = observation.value as Record<string, string | null>;
+          if (done || !observation.checkpoint.endsWith(": modes") || !modes[CHAT_ARCHIVE_FILE_NAME])
+            return observation;
+          done = true;
+          return { ...observation, value: { ...modes, [CHAT_ARCHIVE_FILE_NAME]: "644" } };
+        });
+      },
     },
   ],
 });

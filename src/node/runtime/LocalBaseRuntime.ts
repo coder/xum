@@ -61,7 +61,7 @@ import {
   linuxBirth,
   type HolderEvidence,
 } from "@/node/utils/concurrency/processLiveness";
-import { isErrnoWithCode } from "@/node/utils/fs";
+import { isErrnoWithCode, realpathKeepingBackslash } from "@/node/utils/fs";
 import {
   hasProcessGroups,
   listProcessGroupMembers,
@@ -445,6 +445,15 @@ async function removeCreatedFolders(created: readonly string[]): Promise<void> {
   for (const folder of created) {
     await fsPromises.rmdir(folder).catch(() => undefined);
   }
+}
+
+/**
+ * The file a write to `canonicalPath` (absolute) replaces: its realpath, so the write keeps every
+ * symlink on the way. Rejects when the path names nothing (the write then creates the path). The
+ * agent sandbox's file gate resolves with the same function, so it judges the file this writes.
+ */
+function writeTarget(canonicalPath: string): Promise<string> {
+  return realpathKeepingBackslash(canonicalPath);
 }
 
 // The PATH of Xum's own commands outside the agent sandbox: macOS System Integrity Protection
@@ -832,7 +841,7 @@ export abstract class LocalBaseRuntime implements Runtime {
       async start() {
         // Resolve symlinks to write through them (preserves the symlink)
         try {
-          resolvedPath = await fsPromises.realpath(canonicalPath);
+          resolvedPath = await writeTarget(canonicalPath);
           // Save original permissions to restore after write
           const stat = await fsPromises.stat(resolvedPath);
           originalMode = stat.mode;

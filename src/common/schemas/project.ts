@@ -199,6 +199,10 @@ export const WorkspaceConfigSchema = z.object({
     description:
       "Monotone: this workspace was created by another agent's delegated work, a sub-agent's or a workspace below one in the creator tree, so a send in it that the user did not type and that carries no delegated-work answer of its own (a goal continuation, a peer message, a heartbeat turn, a wake whose process record predates that answer) runs as delegated work and may not arm a durable watcher or set a heartbeat. The user's own turns there may, as in any workspace; every delegated turn, and the wake of each process it spawned, may not wherever it runs. Written in the same config write that registers a delegated target whose owner runs delegated work, and by workspace removal on the workspaces such a removed workspace created, which removal moves up to a creator that may run none. Never cleared.",
   }),
+  hardStoppedAt: z.string().optional().meta({
+    description:
+      "When the user last hard-Stopped this workspace (ISO time). Until a row the user typed lands in its history after this time, delegated work's results owed to it (a delegated turn's, a workflow run's) join its history quietly instead of starting a turn, after a restart too: startup reads it back into the stopped state that memory held. Written by a hard Stop, and deleted when that Stop or this write fails; a user send writes nothing, its row ends the stop. Older builds keep the key and ignore it.",
+  }),
   inheritedMessagingIsolation: MessagingIsolationSchema.optional().meta({
     description:
       'Messaging isolation this workspace kept when the isolated task that created it, or one of that task\'s creators, was removed: a workflow task ("workflow") or a best-of candidate ("best-of"). Removal moves the workspace up to its creator\'s own creator, which carries no workflowTask or bestOf, so the isolation is written here in the same config write. task_send_message then refuses its peer messages as before. Set only by workspace removal.',

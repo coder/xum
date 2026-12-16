@@ -170,6 +170,7 @@
     "zod-to-json-schema": "^3.25.2"
   },
   "devDependencies": {
+    "@anomaly/tear": "0.3.0",
     "@babel/core": "^7.29.7",
     "@babel/preset-env": "^7.29.7",
     "@babel/preset-react": "^7.29.7",
@@ -378,6 +379,7 @@
   "patchedDependencies": {
     "@ai-sdk/xai@4.0.37": "patches/@ai-sdk%2Fxai@4.0.37.patch",
     "trpc-cli@0.12.4": "patches/trpc-cli@0.12.4.patch",
-    "react-remove-scroll@2.7.2": "patches/react-remove-scroll@2.7.2.patch"
+    "react-remove-scroll@2.7.2": "patches/react-remove-scroll@2.7.2.patch",
+    "@tanstack/oracles@0.0.7": "patches/@tanstack%2Foracles@0.0.7.patch"
   }
 }

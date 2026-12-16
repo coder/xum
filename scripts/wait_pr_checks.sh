@@ -42,10 +42,10 @@ for arg in "$@"; do
   esac
 done
 
-# Polling every 30s reduces GitHub API churn while still giving timely readiness updates.
-POLL_INTERVAL_SECS=30
-
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=./lib/poll_interval.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/poll_interval.sh"
 CHECK_REVIEWS_SCRIPT="$SCRIPT_DIR/check_pr_reviews.sh"
 CHECK_FILTERS_SCRIPT="$SCRIPT_DIR/lib/pr_check_filters.sh"
 SKIP_FETCH_SYNC="${MUX_SKIP_FETCH_SYNC:-0}"
@@ -356,7 +356,8 @@ while true; do
       ;;
     10)
       echo -ne "\r⏳ Checks in progress... (${LAST_MERGE_STATE})  "
-      sleep "$POLL_INTERVAL_SECS"
+      pr_poll_pause
+      sleep "$PR_POLL_PAUSE_SECS"
       ;;
     *)
       echo "❌ assertion failed: unexpected checks status code '$rc'" >&2

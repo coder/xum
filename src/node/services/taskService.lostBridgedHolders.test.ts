@@ -18,15 +18,19 @@ import {
   createTaskServiceTestRoot,
   flushTerminalAttentionDrains,
   removeTaskServiceTestRoot,
+  withStopBoundsPassed,
 } from "@/node/services/taskService.shared.testHarness";
 import {
+  createAIServiceMocks,
   createTestConfig,
   createWorkspaceServiceMocks,
   findWorkspaceInConfig,
   projectWorkspace,
   saveWorkspaces,
   testTaskSettings,
+  workspaceTurnRecord,
 } from "@/node/services/taskService.testHarness";
+import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { workspaceUseLeasesFor } from "@/node/services/workspaceUseLeases";
 import { getSelfIdentity, linuxBirth } from "@/node/utils/concurrency/processLiveness";
@@ -41,6 +45,8 @@ const PARENT = "parent-bash-only";
 const CHILD = "child-held";
 const GRANDCHILD = "grandchild-held";
 const OUT = "/tmp/probe/out.md";
+/** A workspace a held child's own task(kind: "workspace") turn created. */
+const DELEGATED_TARGET = "delegated-target";
 
 let rootDir: string;
 beforeEach(async () => {
@@ -182,6 +188,14 @@ async function restartOver(
     turnDuringFirstNotice?: { to: string; toolPolicy: ToolPolicy };
     /** The user resets this workspace's context while the first notice to it is on its way. */
     resetDuringFirstNoticeTo?: string;
+    /**
+     * The parent's follow-up turn on this child runs: the child streams again in the new process
+     * before task recovery (a durable watcher's wake can start first), and its stream stop never
+     * returns.
+     */
+    hungTurnOn?: string;
+    /** This child's own task(kind: "workspace") turn runs in a workspace it created. */
+    delegatedTurnOf?: string;
   } = {}
 ) {
   const config = await createTestConfig(rootDir);
@@ -193,6 +207,14 @@ async function restartOver(
       ...[PARENT, ...(options.moreParents ?? [])].map((id) =>
         projectWorkspace(projectPath, id, id, { runtimeConfig: { type: "local" } })
       ),
+      ...(options.delegatedTurnOf != null
+        ? [
+            projectWorkspace(projectPath, DELEGATED_TARGET, DELEGATED_TARGET, {
+              runtimeConfig: { type: "local" },
+              creatorWorkspaceId: options.delegatedTurnOf,
+            }),
+          ]
+        : []),
       ...children.map(({ id, parent, row }) =>
         projectWorkspace(projectPath, id, id, {
           runtimeConfig: { type: "local" },
@@ -288,7 +310,34 @@ async function restartOver(
     onWorkspaceTurnSettled,
     getContextMutationEpoch: mock(() => contextEpoch),
   });
-  const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
+  if (options.delegatedTurnOf != null) {
+    await new TaskHandleStore(config).upsertWorkspaceTurn(
+      workspaceTurnRecord(options.delegatedTurnOf, DELEGATED_TARGET, "wst_delegated", "running", {
+        createdWorkspace: true,
+      })
+    );
+  }
+  const live = new Set([
+    options.hungTurnOn,
+    options.delegatedTurnOf != null ? DELEGATED_TARGET : undefined,
+  ]);
+  const hungTurnOn = options.hungTurnOn;
+  if (hungTurnOn != null) {
+    await new TaskHandleStore(config).upsertWorkspaceTurn(
+      workspaceTurnRecord(PARENT, hungTurnOn, "wst_followup", "running")
+    );
+  }
+  const { aiService } = createAIServiceMocks(config, {
+    isStreaming: mock((workspaceId: string) => live.has(workspaceId)),
+    stopStream: mock(
+      (workspaceId: string): Promise<Result<void>> =>
+        workspaceId === hungTurnOn ? new Promise(() => undefined) : Promise.resolve(Ok(undefined))
+    ),
+  });
+  const { historyService, taskService } = createTaskServiceHarness(config, {
+    workspaceService,
+    aiService,
+  });
   late.historyService = historyService;
   const onIdleWait = options.onIdleWait;
   if (onIdleWait != null) idle.wait = () => onIdleWait(historyService, resetContext);
@@ -366,6 +415,65 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
       expect(sendsTo(PARENT)).toHaveLength(1);
     }
   );
+
+  // The child's stop interrupts the parent's follow-up turn on it first, and that turn's stream
+  // stop never returns: each turn costs the stop at most the stop bound, so startup still finishes
+  // and the parent is told. Calibration: an unbounded turn interrupt never lets recovery end.
+  test("a child with a follow-up turn whose stream never stops is stopped, and startup recovery finishes", async () => {
+    const { config, taskService, sendsTo } = await restartOver(
+      [child(CHILD, PARENT, { taskStatus: "running" })],
+      [{ holder: PARENT, taskId: CHILD }],
+      { hungTurnOn: CHILD }
+    );
+
+    const recovered = await withStopBoundsPassed(() =>
+      Promise.race([
+        taskService.recoverInterruptedTasks().then(() => "finished"),
+        Bun.sleep(5_000).then(() => "hung"),
+      ])
+    );
+
+    expect({
+      recovered,
+      status: findWorkspaceInConfig(config, CHILD)?.taskStatus,
+      notices: sendsTo(PARENT).length,
+    }).toEqual({ recovered: "finished", status: "interrupted", notices: 1 });
+  }, 30_000);
+
+  // Recovery stops lost holders' children one after another and drains the queue once at its
+  // end: a drain between those stops could launch a queued child it cancels next. A child's
+  // stop that also ends the turn the child delegated schedules no drain of its own either.
+  test("stopping a held child that delegated a turn ends that turn and schedules no queue drain", async () => {
+    const { config, taskService } = await restartOver(
+      [child(CHILD, PARENT, { taskStatus: "running" })],
+      [{ holder: PARENT, taskId: CHILD }],
+      { delegatedTurnOf: CHILD }
+    );
+    let stopping = 0;
+    let drainsDuringStops = 0;
+    const stop = taskService.stopDescendantAgentTask.bind(taskService);
+    spyOn(taskService, "stopDescendantAgentTask").mockImplementation(async (...args) => {
+      stopping++;
+      try {
+        return await stop(...args);
+      } finally {
+        stopping--;
+      }
+    });
+    const schedule = taskService.scheduleMaybeStartQueuedTasks.bind(taskService);
+    spyOn(taskService, "scheduleMaybeStartQueuedTasks").mockImplementation(() => {
+      if (stopping > 0) drainsDuringStops++;
+      schedule();
+    });
+
+    await taskService.recoverInterruptedTasks();
+
+    const turn = await new TaskHandleStore(config).getWorkspaceTurn(CHILD, "wst_delegated");
+    expect({ turn: turn?.status, drainsDuringStops }).toEqual({
+      turn: "interrupted",
+      drainsDuringStops: 0,
+    });
+  });
 
   // Two backends can share one root (the desktop app beside a `xum server`), and both start over
   // the same cut call: one of them tells the parent, once.
