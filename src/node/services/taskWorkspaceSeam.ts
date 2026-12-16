@@ -933,6 +933,12 @@ export interface AgentTaskIntegration {
   resetAutoResumeCount(workspaceId: string): void;
   /** The workspace left the config: drop the task's in-memory marks (#5028). */
   noteWorkspaceRemoved(workspaceId: string): void;
+  /**
+   * Resolves once this process's patch jobs that need the workspace settled: its own patch (a
+   * workspace turn's target's, kept in its owner's store) and the patches generating into its
+   * store (its own workspace turns' targets'). Never throws.
+   */
+  waitForPatchJobsOf(workspaceId: string): Promise<void>;
   backgroundForegroundWaitsForWorkspace(workspaceId: string): number;
   markInterruptedTaskRunning(workspaceId: string): Promise<boolean>;
   /**
@@ -1128,8 +1134,22 @@ export interface WorkspaceTurnTaskHost {
   markTaskForegroundRelevant(taskId: string): void;
   maybeStartPatchGenerationForReportedTask(
     workspaceId: string,
-    options?: { refreshForContinuation?: boolean }
+    options?: {
+      refreshForContinuation?: boolean;
+      /**
+       * The store a workspace with no parent (a target a workspace turn created) keeps its patch
+       * in: its owner's. A sub-agent's patch stays in its parent's store.
+       */
+      ownerWorkspaceId?: string;
+      /**
+       * The agent the turn ran, which decides whether it makes a patch. A workspace turn's
+       * per-turn agent is never saved on its target, so the target's saved one can differ.
+       */
+      agentId?: string;
+    }
   ): Promise<void>;
+  /** Resolves once the workspace's patch generation in this process settled (none: at once). */
+  waitForPatchGeneration(workspaceId: string): Promise<void>;
   registerBackgroundableForegroundWaiter(
     workspaceId: string,
     waiter: BackgroundableForegroundWaiter

@@ -161,6 +161,7 @@ function createWorkspaceTurnManagerHost(
     listAgentTaskExecutionEntries: listAgentTaskWorkspaces,
     markTaskForegroundRelevant: () => undefined,
     maybeStartPatchGenerationForReportedTask: () => Promise.resolve(),
+    waitForPatchGeneration: () => Promise.resolve(),
     registerBackgroundableForegroundWaiter: (workspaceId, waiter) => {
       const waiters = foregroundWaiters.get(workspaceId) ?? new Set();
       waiters.add(waiter);

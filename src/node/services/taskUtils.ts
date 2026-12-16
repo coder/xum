@@ -5,7 +5,12 @@
 import assert from "node:assert/strict";
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import type { Runtime } from "@/node/runtime/Runtime";
-import type { RuntimeConfig } from "@/common/types/runtime";
+import {
+  isLocalProjectRuntime,
+  isSshSharedProjectDirRuntime,
+  type RuntimeConfig,
+} from "@/common/types/runtime";
+import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import { execBuffered } from "@/node/utils/runtime/helpers";
 import { shellQuote } from "@/common/utils/shell";
 import { resolveModelFallbackChain } from "@/common/utils/ai/modelFallbacks";
@@ -20,6 +25,21 @@ export function coerceNonEmptyString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Whether a workspace runs in a checkout it does not own: its parent's (isolation "none"), or a
+ * project directory (the local project-dir runtime, or SSH with isolation "none", where a new
+ * workspace is the project directory itself). Removing it deletes no files, and what it commits is
+ * already in that directory.
+ */
+export function runsInSharedCheckout(ws: WorkspaceConfigEntry): boolean {
+  const runtimeConfig = ws.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG;
+  return (
+    ws.taskIsolation === "none" ||
+    isLocalProjectRuntime(runtimeConfig) ||
+    isSshSharedProjectDirRuntime(runtimeConfig)
+  );
 }
 
 export async function tryReadGitHeadCommitSha(
@@ -255,6 +275,25 @@ export function getTaskDepthFromConfig(
   workspaceId: string
 ): number {
   return creatorDepthOf(buildConfigCreatorTree(config), workspaceId);
+}
+
+/**
+ * Whether a sub-agent (a row with parentWorkspaceId) is among the workspace's creators, at any
+ * depth: a sub-agent's task(kind: "workspace") created it, or created one of its creators.
+ */
+export function createdBySubAgent(
+  config: ReturnType<Config["loadConfigOrDefault"]>,
+  workspaceId: string
+): boolean {
+  const rows = [...config.projects.values()].flatMap((project) => project.workspaces);
+  const subAgentIds = new Set(
+    rows.filter((row) => Boolean(row.parentWorkspaceId)).map((row) => row.id)
+  );
+  const tree = buildCreatorTree(rows);
+  for (let id = tree.creatorById.get(workspaceId); id != null; id = tree.creatorById.get(id)) {
+    if (subAgentIds.has(id)) return true;
+  }
+  return false;
 }
 
 /**

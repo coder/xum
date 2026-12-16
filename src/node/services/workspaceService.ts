@@ -4499,6 +4499,15 @@ export class WorkspaceService
     this.worktreeArchiveSnapshotService = service;
   }
 
+  /**
+   * A patch job can still read a removed workspace's checkout (a workspace turn's target) or write
+   * into its store (its own turns' targets): removal lets those settle first, so the patch is
+   * whole and the roll-up carries it, not its pending marker.
+   */
+  private async waitForPatchJobsOf(workspaceId: string): Promise<void> {
+    await this.agentTaskIntegration?.waitForPatchJobsOf(workspaceId);
+  }
+
   setAgentTaskIntegration(integration: AgentTaskIntegration): void {
     this.agentTaskIntegration = integration;
   }
@@ -8204,6 +8213,7 @@ export class WorkspaceService
 
       // Raw terminal listeners may enqueue timing writes; join those before rollup/removal.
       await this.sessionTimingService?.waitForIdle(workspaceId);
+      await this.waitForPatchJobsOf(workspaceId);
       const sessionDir = path.join(this.config.sessionsDir, workspaceId);
 
       let parentWorkspaceId: string | null = null;
