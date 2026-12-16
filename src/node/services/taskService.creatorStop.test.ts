@@ -9,10 +9,12 @@
  *
  * Run: bun test ./src/node/services/taskService.creatorStop.test.ts
  */
+import * as fsPromises from "fs/promises";
 import * as path from "path";
 import assert from "node:assert";
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test, vi } from "bun:test";
 import { Err, Ok, type Result } from "@/common/types/result";
+import { STARTUP_RECOVERY_PROBE_TIMEOUT_MS } from "@/constants/startupRecovery";
 import { TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS } from "@/constants/terminationTimeouts";
 import {
   createMuxMessage,
@@ -61,6 +63,12 @@ const CREATOR = "creator";
 const EXISTING = "existing";
 const MODEL = "anthropic:claude-opus-4-6";
 const ROW_TIMEOUT_MS = 30_000;
+/** `vi` with the fake-timer methods bun implements but bun-types does not declare. */
+const fakeTimers = vi as typeof vi & {
+  useFakeTimers(): void;
+  useRealTimers(): void;
+  advanceTimersByTime(ms: number): void;
+};
 
 /** What a user reads of a child: still running, ended with its result, or stopped for good. */
 type Phase = "running" | "settled" | "stopped" | `other:${string}`;
@@ -257,23 +265,31 @@ async function restartBackend(
   /** Runs on the new backend before its startup: the work startup begins first. */
   beforeStartup?: (taskService: TaskService) => Promise<void>
 ) {
+  const backend = await newBackend(fx);
+  await beforeStartup?.(backend.taskService);
+  // Desktop startup: restart recovery, then the housekeeping that re-queues what is owed.
+  await backend.taskService.initialize();
+  await flushTerminalAttentionDrains(backend.taskService);
+  return backend;
+}
+
+/** A new backend on the fixture's root, before its startup (restartBackend runs it). */
+async function newBackend(fx: Fixture) {
   const config = await createTestConfig(fx.config.rootDir);
   const ai = createAIServiceMocks(config);
   const host = createWorkspaceServiceMocks({
     create: createdTargetMock(config, fx.projectPath),
     remove: createConfigBackedRemoveMock(config),
   });
+  const historyService = new HistoryService(config);
   const { taskService } = createTaskServiceHarness(config, {
     aiService: ai.aiService,
     workspaceService: host.workspaceService,
-    historyService: new HistoryService(config),
+    historyService,
   });
-  await beforeStartup?.(taskService);
-  // Desktop startup: restart recovery, then the housekeeping that re-queues what is owed.
-  await taskService.initialize();
-  await flushTerminalAttentionDrains(taskService);
   return {
     taskService,
+    historyService,
     wakes: (): string[] => [
       ...host.sendMessage.mock.calls.map((call) => `message:${String(call[0])}`),
       ...host.resumeStream.mock.calls.map((call) => `resume:${String(call[0])}`),
@@ -560,12 +576,16 @@ async function rowsCarrying(fx: Fixture, text: string): Promise<Array<{ shown: b
 }
 
 /** A finished notify_on_terminal workflow run of the creator, as its durable run store holds it. */
-async function saveFinishedWorkflowRun(fx: Fixture, report: string): Promise<string> {
-  const runId = "wfr_creator_stop";
-  const runStore = new WorkflowRunStore({ sessionDir: path.join(fx.config.sessionsDir, CREATOR) });
+async function saveFinishedWorkflowRun(
+  fx: Fixture,
+  report: string,
+  owner = CREATOR
+): Promise<string> {
+  const runId = `wfr_${owner}_stop`;
+  const runStore = new WorkflowRunStore({ sessionDir: path.join(fx.config.sessionsDir, owner) });
   await runStore.createRun({
     id: runId,
-    workspaceId: CREATOR,
+    workspaceId: owner,
     workflow: {
       name: "research",
       description: "Research workflow",
@@ -1065,6 +1085,100 @@ describe("a creator's Stop and the work it delegated", () => {
       wakes: restarted.wakes(),
       rows: await rowsCarrying(fx, turn.result),
     }).toEqual({ wakes: [], rows: [{ shown: true }] });
+  });
+
+  // Each stamped row's history read is bounded and delays only its own workspace's drains: a
+  // read that never answers (a FIFO for chat.jsonl, a hung mount) holds that creator quiet once
+  // the bound passes, and a drain of another workspace runs at once.
+  test("a stopped creator whose history never answers stays quiet, and another workspace's drain still delivers", async () => {
+    const fx = await fixture("refill-stall");
+    await stopCreator(fx, "hard", undefined);
+    const creatorRun = await saveFinishedWorkflowRun(fx, "Creator's workflow finished");
+    const otherRun = await saveFinishedWorkflowRun(fx, "Other workflow finished", EXISTING);
+    const next = await newBackend(fx);
+    const read = next.historyService.iterateFullHistory.bind(next.historyService);
+    // Only the startup read of the stop never answers: the drain's own reads of the creator's
+    // history then run, so the row sees what the creator gets once the bound passed.
+    let stalled = false;
+    spyOn(next.historyService, "iterateFullHistory").mockImplementation((workspaceId, ...rest) => {
+      if (workspaceId !== CREATOR || stalled) return read(workspaceId, ...rest);
+      stalled = true;
+      return new Promise(() => undefined);
+    });
+    fakeTimers.useFakeTimers();
+    try {
+      for (const [ownerWorkspaceId, runId] of [
+        [EXISTING, otherRun],
+        [CREATOR, creatorRun],
+      ]) {
+        next.taskService.noteWorkflowRunTerminalAttention({
+          ownerWorkspaceId,
+          runId,
+          status: "completed",
+        });
+      }
+      // The creator's drain waits out its read, so wait for the other one's wake alone, yielding
+      // to file I/O, which the fake timers leave running.
+      for (let tick = 0; tick < 2_000 && next.wakes().length === 0; tick++) {
+        await fsPromises.stat(fx.config.rootDir);
+      }
+      const whileStalled = next.wakes();
+      fakeTimers.advanceTimersByTime(STARTUP_RECOVERY_PROBE_TIMEOUT_MS);
+      fakeTimers.useRealTimers();
+      await flushTerminalAttentionDrains(next.taskService);
+      expect<unknown>({
+        whileStalled,
+        wakes: next.wakes(),
+        rows: await rowsCarrying(fx, "Creator's workflow finished"),
+      }).toEqual({
+        whileStalled: [`message:${EXISTING}`],
+        wakes: [`message:${EXISTING}`],
+        rows: [{ shown: true }],
+      });
+    } finally {
+      fakeTimers.useRealTimers();
+    }
+  });
+
+  // A read that started before the creator's user send answers for the history it saw: the send
+  // cleared the stop meanwhile, so the read must not stop the creator again. Clients can connect
+  // while recovery still runs: a recovery past its startup bound keeps running.
+  test("a stopped creator's user send during the startup read of its stop keeps it resumed", async () => {
+    const fx = await fixture("refill-race");
+    await stopCreator(fx, "hard", undefined);
+    const next = await newBackend(fx);
+    const read = next.historyService.iterateFullHistory.bind(next.historyService);
+    const gate = Promise.withResolvers<void>();
+    const scanned = Promise.withResolvers<void>();
+    spyOn(next.historyService, "iterateFullHistory").mockImplementation(
+      async (workspaceId, ...rest) => {
+        // The scan reads the history before the send's row lands, and answers after it.
+        const answer = await read(workspaceId, ...rest);
+        if (workspaceId === CREATOR) {
+          scanned.resolve();
+          await gate.promise;
+        }
+        return answer;
+      }
+    );
+    const recovery = next.taskService.recoverInterruptedTasks();
+    await scanned.promise;
+    const typed = await next.historyService.appendToHistory(
+      CREATOR,
+      createMuxMessage("user-next", "user", "Next", { timestamp: Date.now() + 1 })
+    );
+    expect(typed.success).toBe(true);
+    next.taskService.resetAutoResumeCount(CREATOR);
+    gate.resolve();
+    await recovery;
+    const runId = await saveFinishedWorkflowRun(fx, "Workflow finished");
+    next.taskService.noteWorkflowRunTerminalAttention({
+      ownerWorkspaceId: CREATOR,
+      runId,
+      status: "completed",
+    });
+    await flushTerminalAttentionDrains(next.taskService);
+    expect(next.wakes()).toEqual([`message:${CREATOR}`]);
   });
 
   // A Stop that did not take, or whose row write failed, leaves no stop on the creator's row: the
