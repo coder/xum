@@ -94,6 +94,7 @@ import type { AIService } from "@/node/services/aiService";
 import type { TaskService } from "@/node/services/taskService";
 import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles";
 import type { SessionFiles } from "@/node/services/sessionFiles/sessionFiles";
+import { ownedWrites } from "@/node/services/sessionFiles/ownedWrites";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import type { SessionLocks } from "@/node/services/sessionLocks/sessionLocks";
 import { isErrnoWithCode } from "@/node/utils/fs";
@@ -799,6 +800,14 @@ async function* historyLinesBackward(
   yield [{ offset: 0, bytes: carryover }];
 }
 
+/** A publication's own ownership check when it has one, else the history write lock's. */
+function publicationOwnership(
+  publication: HistoryPublicationObserver | undefined,
+  assertStillOwned: (() => Promise<void>) | undefined
+): (() => Promise<void>) | undefined {
+  return publication?.assertStillOwned ?? assertStillOwned;
+}
+
 /**
  * The parts of history storage that keep a protocol of their own; each replaces whole. Defaults:
  * file-backed append receipts, file-backed truncate recovery, and the journal's reset fence.
@@ -1459,7 +1468,8 @@ export class HistoryService {
         .filter((sequence): sequence is number => isNonNegativeInteger(sequence));
       const nextSequence = await this.reserveRemovedHistorySequencesUnderWriteLock(
         workspaceId,
-        messages
+        messages,
+        assertStillOwned
       );
       await assertStillOwned();
       if (!isCurrent()) return false;
@@ -1467,16 +1477,22 @@ export class HistoryService {
       // deleted transcript on downgrade. Full deletion also authorizes malformed bytes.
       this.files.rmSync(this.getPartialPath(workspaceId), { force: true });
       let committed = false;
-      await this.rewriteHistoryFilesUnlocked(workspaceId, null, null, {
-        isCurrent,
-        assertStillOwned,
-        onCommitted: () => {
-          committed = true;
-          this.sequenceCounters.set(workspaceId, nextSequence);
-          onCommitted(sequences);
-          return undefined;
+      await this.rewriteHistoryFilesUnlocked(
+        workspaceId,
+        null,
+        null,
+        {
+          isCurrent,
+          assertStillOwned,
+          onCommitted: () => {
+            committed = true;
+            this.sequenceCounters.set(workspaceId, nextSequence);
+            onCommitted(sequences);
+            return undefined;
+          },
         },
-      });
+        assertStillOwned
+      );
       // The cleared chat's `xum tool` calls go too, a streaming bash call's included.
       if (committed) await dropBridgeCallsOfMessages(this.getSessionDir(workspaceId), "all");
       return isCurrent();
@@ -1771,9 +1787,12 @@ export class HistoryService {
     workspaceId: string,
     finalArchiveContents: Buffer | null,
     finalChatContents: Buffer | null,
-    publication?: HistoryPublicationObserver
+    publication: HistoryPublicationObserver | undefined,
+    /** Runs before each write of the transaction: a holder that lost the lock stops there. */
+    assertStillOwned: (() => Promise<void>) | undefined
   ): Promise<void> {
     this.getAppendProvenance(workspaceId).invalidate();
+    const files = ownedWrites(this.files, assertStillOwned);
     const archivePath = this.getChatArchivePath(workspaceId);
     const { marker: markerPath, tombstone: archiveTombstonePath } =
       this.truncateRecovery.artifactPaths(workspaceId);
@@ -1805,12 +1824,13 @@ export class HistoryService {
           publication.onCommitted();
           return;
         }
-        await this.files.promises.rm(this.getChatHistoryPath(workspaceId), { force: true });
+        await files.promises.rm(this.getChatHistoryPath(workspaceId), { force: true });
       } else {
         await this.publishHistoryUnderWriteLock(
           this.getChatHistoryPath(workspaceId),
           finalChatContents,
-          publication
+          publication,
+          assertStillOwned
         );
       }
       return;
@@ -1826,27 +1846,27 @@ export class HistoryService {
         publication
       );
     }
-    await this.files.writeFileAtomic(markerPath, markerContents);
+    await files.writeFileAtomic(markerPath, markerContents);
     try {
-      await this.files.promises.rename(archivePath, archiveTombstonePath);
+      await files.promises.rename(archivePath, archiveTombstonePath);
     } catch (error) {
-      await this.files.promises.rm(markerPath, { force: true });
+      await files.promises.rm(markerPath, { force: true });
       throw error;
     }
 
     try {
       if (finalArchiveContents !== null) {
-        await this.files.writeFileAtomic(archivePath, finalArchiveContents);
+        await files.writeFileAtomic(archivePath, finalArchiveContents);
       }
       if (finalChatContents === null) {
-        await this.files.promises.rm(this.getChatHistoryPath(workspaceId), { force: true });
+        await files.promises.rm(this.getChatHistoryPath(workspaceId), { force: true });
       } else {
-        await this.files.writeFileAtomic(this.getChatHistoryPath(workspaceId), finalChatContents);
+        await files.writeFileAtomic(this.getChatHistoryPath(workspaceId), finalChatContents);
       }
     } catch (error) {
       let committed = false;
       try {
-        committed = await this.truncateRecovery.recover(workspaceId);
+        committed = await this.truncateRecovery.recover(workspaceId, assertStillOwned);
       } catch (recoveryError) {
         log.error("Failed to recover history truncation after write failure", {
           workspaceId,
@@ -1860,8 +1880,8 @@ export class HistoryService {
     }
 
     try {
-      await this.files.promises.rm(archiveTombstonePath);
-      await this.files.promises.rm(markerPath, { force: true });
+      await files.promises.rm(archiveTombstonePath);
+      await files.promises.rm(markerPath, { force: true });
     } catch (error) {
       this.sealedRotationChecked.delete(workspaceId);
       log.warn("History truncation cleanup deferred to the next operation", {
@@ -2471,10 +2491,13 @@ export class HistoryService {
    * counter. A crash between the floor write and the rewrite only leaves a gap. Appends never
    * write the floor; their rows witness their own sequences. Older builds ignore the file and
    * may still reuse after their own removals, so keep the defenses against reused sequences.
+   * `assertStillOwned` runs before each of its writes: a holder that lost the lock to a
+   * successor must not write the successor's floor.
    */
   private async reserveRemovedHistorySequencesUnderWriteLock(
     workspaceId: string,
-    removed: readonly MuxMessage[]
+    removed: readonly MuxMessage[],
+    assertStillOwned: (() => Promise<void>) | undefined
   ): Promise<number> {
     const floor = await this.readHistorySequenceFloor(workspaceId);
     // `removed` covers rows the scanners skip (oversized lines) but a rewrite still removes.
@@ -2485,16 +2508,17 @@ export class HistoryService {
       floor
     );
     if (next > floor) {
+      const files = ownedWrites(this.files, assertStillOwned);
       const sessionDir = this.getSessionDir(workspaceId);
-      await this.files.ensurePrivateDir(sessionDir);
+      await files.ensurePrivateDir(sessionDir);
       const floorPath = path.join(sessionDir, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
       // readHistorySequenceFloor reads only a regular file at the floor path, so a link or an
       // empty directory there holds no floor: remove it, and nothing is lost even if a crash
       // follows. writeFileAtomic would write a link's target and cannot rename onto a directory.
       const existing = await this.files.promises.lstat(floorPath).catch(() => undefined);
-      if (existing?.isSymbolicLink()) await this.files.promises.unlink(floorPath);
-      else if (existing?.isDirectory()) await this.files.promises.rmdir(floorPath);
-      await this.files.writeFileAtomic(floorPath, JSON.stringify({ next }), { mode: 0o600 });
+      if (existing?.isSymbolicLink()) await files.promises.unlink(floorPath);
+      else if (existing?.isDirectory()) await files.promises.rmdir(floorPath);
+      await files.writeFileAtomic(floorPath, JSON.stringify({ next }), { mode: 0o600 });
     }
     return next;
   }
@@ -3203,7 +3227,7 @@ export class HistoryService {
     // one (a hand edit, a stale partial) stops witnessing its sequence once it leaves chat.jsonl.
     // Reserve the sealed rows' sequences while chat.jsonl still holds them, before the archive
     // changes, as every path that removes rows does.
-    await this.reserveRemovedHistorySequencesUnderWriteLock(workspaceId, []);
+    await this.reserveRemovedHistorySequencesUnderWriteLock(workspaceId, [], assertStillOwned);
     if (linesToArchive.length > 0) {
       // Append + fsync BEFORE rewriting chat.jsonl: a crash must never lose
       // sealed rows, only (at worst) duplicate them, which the dedupe above heals.
@@ -3748,7 +3772,11 @@ export class HistoryService {
           return updateResult;
         }
       } else if (shouldDeleteErroredPlaceholder) {
-        const deleteMessageResult = await this.deleteMessageUnderWriteLock(workspaceId, partial.id);
+        const deleteMessageResult = await this.deleteMessageUnderWriteLock(
+          workspaceId,
+          partial.id,
+          assertStillOwned
+        );
         if (
           !deleteMessageResult.success &&
           !deleteMessageResult.error.includes("not found in history")
@@ -3780,7 +3808,9 @@ export class HistoryService {
     workspaceId: string,
     message: MuxMessage,
     /** The next free sequence, from refreshSequenceCounterUnderWriteLock under the same lock. */
-    next: number
+    next: number,
+    /** The history write lock's check; the context-reset fence runs it before its write. */
+    assertStillOwned: () => Promise<void>
   ): Promise<Result<void>> {
     try {
       // withCrossProcessWriteLock, which every caller holds, made the session directory.
@@ -3809,7 +3839,12 @@ export class HistoryService {
         workspaceId,
       };
 
-      await this.contextResetFence.beforeAppend(workspaceId, [message]);
+      await this.contextResetFence.beforeAppend(
+        workspaceId,
+        [message],
+        undefined,
+        assertStillOwned
+      );
       await this.getAppendProvenance(workspaceId).appendChat(
         Buffer.from(JSON.stringify(historyEntry) + "\n")
       );
@@ -4170,7 +4205,12 @@ export class HistoryService {
     assertStillOwned: () => Promise<void>
   ): Promise<Result<void>> {
     const next = await this.refreshSequenceCounterUnderWriteLock(workspaceId);
-    const result = await this._appendToHistoryUnlocked(workspaceId, message, next);
+    const result = await this._appendToHistoryUnlocked(
+      workspaceId,
+      message,
+      next,
+      assertStillOwned
+    );
     if (result.success) {
       // A new durable boundary seals the previous epoch — rotate it out of
       // chat.jsonl so subsequent reads/rewrites stay O(active epoch).
@@ -4879,7 +4919,12 @@ export class HistoryService {
       // temp-and-rename helper the other history mutations use, under the
       // cross-process append lock (r50) so a foreign backend's row cannot
       // land between this read and the replace and be silently deleted.
-      await this.contextResetFence.beforeAppend(workspaceId, messages, publication);
+      await this.contextResetFence.beforeAppend(
+        workspaceId,
+        messages,
+        publication,
+        assertStillOwned
+      );
       // A single accepted trigger needs no batch rewrite. Keep ordinary typing append-only
       // while provenance still owns torn-tail handling and exact byte certification.
       const atomic = !publication || messages.length !== 1;
@@ -4887,7 +4932,8 @@ export class HistoryService {
         Buffer.from(this.serializeHistoryEntries(messages, workspaceId)),
         atomic,
         publication && atomic
-          ? (filePath, bytes) => this.publishHistoryUnderWriteLock(filePath, bytes, publication)
+          ? (filePath, bytes) =>
+              this.publishHistoryUnderWriteLock(filePath, bytes, publication, assertStillOwned)
           : undefined,
         publication && !atomic
           ? (filePath, bytes, createsFile) =>
@@ -5022,9 +5068,11 @@ export class HistoryService {
               1
             )
           );
-          nextSequence = await this.reserveRemovedHistorySequencesUnderWriteLock(workspaceId, [
-            current,
-          ]);
+          nextSequence = await this.reserveRemovedHistorySequencesUnderWriteLock(
+            workspaceId,
+            [current],
+            assertStillOwned
+          );
           await assertStillOwned();
           if (!isCurrent()) return Ok("skipped");
         }
@@ -5205,9 +5253,11 @@ export class HistoryService {
   private async publishHistoryUnderWriteLock(
     historyPath: string,
     bytes: Buffer,
-    publication?: HistoryPublicationObserver
+    publication: HistoryPublicationObserver | undefined,
+    assertStillOwned: (() => Promise<void>) | undefined
   ): Promise<void> {
-    if (!publication) return this.files.writeFileAtomic(historyPath, bytes);
+    if (!publication)
+      return ownedWrites(this.files, assertStillOwned).writeFileAtomic(historyPath, bytes);
 
     const stagedPath = `${historyPath}.publication-${randomUUID()}`;
     let committed = false;
@@ -5316,7 +5366,12 @@ export class HistoryService {
       );
 
       // Atomic write prevents corruption if app crashes mid-write
-      await this.publishHistoryUnderWriteLock(historyPath, historyEntries, publication);
+      await this.publishHistoryUnderWriteLock(
+        historyPath,
+        historyEntries,
+        publication,
+        assertStillOwned
+      );
 
       // Compaction updates the streamed summary row in-place with boundary
       // metadata — seal the previous epoch once that lands. Check the persisted
@@ -5547,7 +5602,7 @@ export class HistoryService {
     return this.withRecoveredHistoryWriteResultLock(
       workspaceId,
       "Failed to delete messages",
-      async () => {
+      async (assertStillOwned) => {
         this.getAppendProvenance(workspaceId).invalidate();
         try {
           const { rows, messages } = await this.readHistoryForRewrite(
@@ -5567,10 +5622,14 @@ export class HistoryService {
           );
           const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
             workspaceId,
-            messages.filter((message) => ids.has(message.id))
+            messages.filter((message) => ids.has(message.id)),
+            assertStillOwned
           );
-          await this.fenceDeletedMessagesUnderHistoryLock(workspaceId, rows, ids);
-          await this.files.writeFileAtomic(this.getChatHistoryPath(workspaceId), historyEntries);
+          await this.fenceDeletedMessagesUnderHistoryLock(workspaceId, rows, ids, assertStillOwned);
+          await ownedWrites(this.files, assertStillOwned).writeFileAtomic(
+            this.getChatHistoryPath(workspaceId),
+            historyEntries
+          );
 
           const maxSeq = filteredMessages.reduce((max, message) => {
             const sequence = message.metadata?.historySequence;
@@ -5614,10 +5673,13 @@ export class HistoryService {
    * messages may already have been appended.
    */
   async deleteMessage(workspaceId: string, messageId: string): Promise<Result<void>> {
-    return this.withRecoveredHistoryWriteResultLock(workspaceId, "Failed to delete message", () =>
-      this.deleteMessageUnderWriteLock(workspaceId, messageId).then((result) =>
-        result.success ? Ok(undefined) : result
-      )
+    return this.withRecoveredHistoryWriteResultLock(
+      workspaceId,
+      "Failed to delete message",
+      (assertStillOwned) =>
+        this.deleteMessageUnderWriteLock(workspaceId, messageId, assertStillOwned).then((result) =>
+          result.success ? Ok(undefined) : result
+        )
     );
   }
 
@@ -5625,6 +5687,7 @@ export class HistoryService {
     workspaceId: string,
     rows: HistoryRewriteRow[],
     deletedIds: ReadonlySet<string>,
+    assertStillOwned: (() => Promise<void>) | undefined,
     newerMessageCount = 0
   ): Promise<void> {
     // Cleanup must retire foreign compactors only when the actual removed
@@ -5653,13 +5716,17 @@ export class HistoryService {
     ) {
       // Call only after serialization admits the rewrite, immediately before
       // its write. A later disk failure must not restore the old generation.
-      await this.getContinuousCompactionJournal(workspaceId).advanceGenerationUnderHistoryLock();
+      await this.getContinuousCompactionJournal(workspaceId).advanceGenerationUnderHistoryLock(
+        undefined,
+        assertStillOwned
+      );
     }
   }
 
   private async deleteMessageUnderWriteLock(
     workspaceId: string,
-    messageId: string
+    messageId: string,
+    assertStillOwned: (() => Promise<void>) | undefined
   ): Promise<Result<number[]>> {
     this.getAppendProvenance(workspaceId).invalidate();
     // The sequences of the removed rows (every row with this id), for callers that publish them.
@@ -5696,15 +5763,20 @@ export class HistoryService {
         );
         const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
           workspaceId,
-          archiveMessages.filter((msg) => msg.id === messageId)
+          archiveMessages.filter((msg) => msg.id === messageId),
+          assertStillOwned
         );
         await this.fenceDeletedMessagesUnderHistoryLock(
           workspaceId,
           archiveRows,
           new Set([messageId]),
+          assertStillOwned,
           messages.length
         );
-        await this.files.writeFileAtomic(this.getChatArchivePath(workspaceId), archiveEntries);
+        await ownedWrites(this.files, assertStillOwned).writeFileAtomic(
+          this.getChatArchivePath(workspaceId),
+          archiveEntries
+        );
         // The reservation already covers the cached counter.
         this.sequenceCounters.set(workspaceId, reservedNext);
         return Ok(sequencesOf(archiveMessages));
@@ -5717,11 +5789,17 @@ export class HistoryService {
 
       const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
         workspaceId,
-        messages.filter((msg) => msg.id === messageId)
+        messages.filter((msg) => msg.id === messageId),
+        assertStillOwned
       );
-      await this.fenceDeletedMessagesUnderHistoryLock(workspaceId, rows, new Set([messageId]));
+      await this.fenceDeletedMessagesUnderHistoryLock(
+        workspaceId,
+        rows,
+        new Set([messageId]),
+        assertStillOwned
+      );
       // Atomic write prevents corruption if app crashes mid-write
-      await this.files.writeFileAtomic(historyPath, historyEntries);
+      await ownedWrites(this.files, assertStillOwned).writeFileAtomic(historyPath, historyEntries);
 
       // Keep the sequence counter monotonic, now and after a restart: the floor file
       // (reservedNext) keeps the deleted sequences from being reused.
@@ -5887,6 +5965,7 @@ export class HistoryService {
               keepTargetMessage,
               messages,
               rows,
+              assertStillOwned,
               replacement,
               publication,
               options?.precondition
@@ -5921,7 +6000,8 @@ export class HistoryService {
           const archiveMaxSeq = await this.getArchiveTailMaxSequence(workspaceId);
           const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
             workspaceId,
-            removedMessages
+            removedMessages,
+            assertStillOwned
           );
 
           // A real edit must retire captured provider context; missing targets,
@@ -5935,7 +6015,12 @@ export class HistoryService {
               replacement?.isCurrent
             );
           }
-          await this.publishHistoryUnderWriteLock(historyPath, historyEntries, publication);
+          await this.publishHistoryUnderWriteLock(
+            historyPath,
+            historyEntries,
+            publication,
+            assertStillOwned
+          );
 
           // Update sequence counter to continue from where we truncated.
           // Self-healing read path: skip malformed persisted historySequence values.
@@ -5994,6 +6079,7 @@ export class HistoryService {
     /** Active-epoch messages already read by the caller; all of them are discarded on this branch. */
     activeEpochMessages: MuxMessage[],
     activeEpochRows: HistoryRewriteRow[],
+    assertStillOwned: (() => Promise<void>) | undefined,
     replacement?: CompactionReplacementEdit,
     publication?: HistoryPublicationObserver,
     precondition?: HistoryEditPrecondition
@@ -6036,12 +6122,13 @@ export class HistoryService {
       }
       const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
         workspaceId,
-        removedMessages
+        removedMessages,
+        assertStillOwned
       );
       if (tailCutChangesProviderContext(removedMessages)) {
         await this.getContinuousCompactionJournal(workspaceId).advanceGenerationUnderHistoryLock(
           replacement?.onGenerationAdvanced,
-          publication?.assertStillOwned,
+          publicationOwnership(publication, assertStillOwned),
           replacement?.isCurrent
         );
       }
@@ -6054,7 +6141,8 @@ export class HistoryService {
           truncatedMessages,
           retireReexposedCompactionFollowUp(truncatedMessages, removedMessages)
         ),
-        publication
+        publication,
+        assertStillOwned
       );
       // chat.jsonl may contain sealed epochs again — allow the lazy check to re-run.
       this.sealedRotationChecked.delete(workspaceId);
@@ -6253,14 +6341,21 @@ export class HistoryService {
             // attachments from legacy sessions whose transcript is already empty.
             const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
               workspaceId,
-              messages
+              messages,
+              assertStillOwned
             );
             if (options?.fenceEmptyHistory || archiveRows.length > 0 || chatRows.length > 0) {
               await this.getContinuousCompactionJournal(
                 workspaceId
               ).advanceGenerationUnderHistoryLock(undefined, assertStillOwned);
             }
-            await this.rewriteHistoryFilesUnlocked(workspaceId, null, null);
+            await this.rewriteHistoryFilesUnlocked(
+              workspaceId,
+              null,
+              null,
+              undefined,
+              assertStillOwned
+            );
             this.sequenceCounters.set(workspaceId, reservedNext);
             await this.dropBridgeCallsOfRemovedRows(workspaceId, messages);
             return Ok(allSequences);
@@ -6319,12 +6414,19 @@ export class HistoryService {
             }
             const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
               workspaceId,
-              messages
+              messages,
+              assertStillOwned
             );
             await this.getContinuousCompactionJournal(
               workspaceId
-            ).advanceGenerationUnderHistoryLock();
-            await this.rewriteHistoryFilesUnlocked(workspaceId, null, null);
+            ).advanceGenerationUnderHistoryLock(undefined, assertStillOwned);
+            await this.rewriteHistoryFilesUnlocked(
+              workspaceId,
+              null,
+              null,
+              undefined,
+              assertStillOwned
+            );
             this.sequenceCounters.set(workspaceId, reservedNext);
             await this.dropBridgeCallsOfRemovedRows(workspaceId, messages);
             return Ok(allSequences);
@@ -6373,19 +6475,22 @@ export class HistoryService {
           );
           const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
             workspaceId,
-            deletedMessages
+            deletedMessages,
+            assertStillOwned
           );
           // Trimming sealed or display-only rows does not change a compactor's
           // active provider context, so only an active-context cut retires it.
           if (activeContextChanged) {
             await this.getContinuousCompactionJournal(
               workspaceId
-            ).advanceGenerationUnderHistoryLock();
+            ).advanceGenerationUnderHistoryLock(undefined, assertStillOwned);
           }
           await this.rewriteHistoryFilesUnlocked(
             workspaceId,
             remainingArchive.length > 0 ? remainingArchive : null,
-            remainingChat
+            remainingChat,
+            undefined,
+            assertStillOwned
           );
           this.sealedRotationChecked.delete(workspaceId);
 
