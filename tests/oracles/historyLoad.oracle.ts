@@ -60,7 +60,8 @@
  * would pass Number.MAX_SAFE_INTEGER are refused with the files unchanged and an Err that names the
  * refused sequence as a whole number, so "1e+300" names no 1, 3 or 0 ("sequences are fresh"). No
  * read, no append of a valid message and no removal throws or returns Err, but for that refusal and
- * a removal's Err that names a row it did not find ("no brick").
+ * a removal's Err that names a row it did not find, and a read right after a removal returns the
+ * rows the removal left ("no brick").
  * After a service's first getHistoryFromLatestBoundary and after every accepted boundary append,
  * chat.jsonl holds no row before its latest durable boundary, and the archive gains every sealed
  * row it did not already hold, exactly once; it already holds a byte-for-byte copy of one of its
@@ -102,19 +103,19 @@
  * Constructed histories put the rotated BOM boundary, every non-message JSON value, sequences at
  * 2^53 - 2, 2^53 and 1e300 in a row, the floor file and the input, a floor that leaves just the
  * room the appends need, one at Number.MAX_SAFE_INTEGER and one of exactly 2^53, each removal of
- * the row at Number.MAX_SAFE_INTEGER before a restart and a stale append, floor files no build
- * wrote, appends with no chat.jsonl or an empty one, a torn tail with two appends, a stale
- * boundary append before chat.jsonl rotated, a second backend's append between two appends, an
- * oversized boundary, an oversized malformed one and one that is no JSON, an oversized row among
- * the unreadable lines after a garbage floor (the provider scan never parses it), a newline at a
- * scan chunk's first byte, both reset floors, a garbage-only file, a boundary with malformed
- * parts, a BOM-wrapped replay copy, an archive torn at its end, and a load whose rotation seals
- * the newest sequence ahead of an older one (past a linked floor file, a floor directory, a floor
- * FIFO, a floor socket, and at Number.MAX_SAFE_INTEGER, with rivals that seal it last, twice, in a
- * line that is no row, or ahead of no lower safe sequence) into every campaign. The driver runs
- * real HistoryServices on a temporary root, through a SessionFiles that counts open handles and
- * SessionLocks that refuse a lock already held, and records every read, every append's result and
- * each file's lines.
+ * the row at Number.MAX_SAFE_INTEGER before a restart and a stale append, truncateHistory at 1.0
+ * over an archive, floor files no build wrote, appends with no chat.jsonl or an empty one, a torn
+ * tail with two appends, a stale boundary append before chat.jsonl rotated, a second backend's
+ * append between two appends, an oversized boundary, an oversized malformed one and one that is no
+ * JSON, an oversized row among the unreadable lines after a garbage floor (the provider scan never
+ * parses it), a newline at a scan chunk's first byte, both reset floors, a garbage-only file, a
+ * boundary with malformed parts, a BOM-wrapped replay copy, an archive torn at its end, and a load
+ * whose rotation seals the newest sequence ahead of an older one (past a linked floor file, a floor
+ * directory, a floor FIFO, a floor socket, and at Number.MAX_SAFE_INTEGER, with rivals that seal it
+ * last, twice, in a line that is no row, or ahead of no lower safe sequence) into every campaign.
+ * The driver runs real HistoryServices on a temporary root, through a SessionFiles that counts open
+ * handles and SessionLocks that refuse a lock already held, and records every read, every append's
+ * result and each file's lines.
  *
  * Under umask 022, every history file a call creates or rewrites (chat.jsonl, chat-archive.jsonl,
  * history-sequence-floor.json) has mode 0o600 when the call returns ("file modes"). The session
@@ -215,6 +216,8 @@ const DECISION_WHOLE_NUMBER =
   'Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (#8690 follow-up): a refusal names each sequence it owes as a whole number of its text, never as digits inside another number, so "next sequence is 1e+300" names no 1, 3 or 0.';
 const DECISION_PLAIN_AFTER_REMOVAL =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (#8690 follow-up): a plain append (one that provides no sequence) after one of this build's removals must succeed with a fresh safe sequence.";
+const DECISION_Q17 =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-16 (Q17 = A): every read right after a removal returns Ok with the rows the removal left (none after truncateHistory 1.0; the rest after the newest row's removal).";
 const DECISION_P1 =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (P1): this build's removals never brick: no removal throws or returns Err but for a row it did not find, every read right after one returns Ok, and every append after one that the sequences law does not refuse returns Ok.";
 const DECISION_Q3 =
@@ -2867,6 +2870,8 @@ async function driveOps(
       else if (op.kind === "removal") {
         const checkpoint = `op ${index}: ${op.method}`;
         const id = await newestId(root);
+        // The row the removal names, so a check can model the rows it leaves.
+        observe(`${checkpoint}: id`, id);
         const outcome = await attempt(
           root,
           checkpoint,
@@ -2971,6 +2976,22 @@ const appendedLine = (op: AppendOp, sequence: number): ModelLine => ({
   role: op.read.role as Role,
   counted: true,
 });
+
+/**
+ * The model's lines once `method` returned Ok for the row named `id`: truncateHistory at 1.0 leaves
+ * none, deleteMessages every line but the rows with that id, and truncateAfterMessage every line
+ * but the rows from that one on. Both keep the lines that are no rows byte for byte
+ * (historyService.ts serializeHistoryRewrite, and serializeHistoryTruncation's "Partial cuts are
+ * not full clears"), which a window's scan still counts.
+ */
+function linesAfterRemoval(lines: readonly ModelLine[], method: Removal, id: string): ModelLine[] {
+  if (method === "truncateHistory") return [];
+  const named = (line: ModelLine) =>
+    isRow(line.kind) && (line.read as { id?: unknown } | undefined)?.id === id;
+  if (method === "deleteMessages") return lines.filter((line) => !named(line));
+  const at = lines.findIndex(named);
+  return at === -1 ? [...lines] : lines.filter((line, index) => index < at || !isRow(line.kind));
+}
 
 const recordAt = (observations: readonly Observation[], index: number): AppendRecord | undefined =>
   observed(observations, `op ${index}: append`) as AppendRecord | undefined;
@@ -3204,6 +3225,11 @@ const opsReached = (plan: OpsPlan): string[] => {
         ? [`${method} removes the row at Number.MAX_SAFE_INTEGER, then an append`]
         : []
     ),
+    // No op before it removes the archive a history starts with: only truncateHistory does.
+    ...(plan.archive !== null &&
+    plan.ops.some((op) => op.kind === "removal" && op.method === "truncateHistory")
+      ? ["truncateHistory at 1.0 over an archive"]
+      : []),
   ];
 };
 /**
@@ -3255,6 +3281,7 @@ const OPS_MEASURED = [
   "append after an older build removed the newest row",
   "floor of exactly 2^53",
   "plain append after a removal",
+  "truncateHistory at 1.0 over an archive",
   ...REMOVAL_STATES,
 ];
 const op = (
@@ -3606,6 +3633,7 @@ const FRESH_STATES = [
   "safe sequences run out",
   "plain append after a removal",
   "refused boundary append before any rotation",
+  "truncateHistory at 1.0 over an archive",
   ...REMOVAL_STATES,
 ];
 
@@ -3651,8 +3679,8 @@ oracleProperty({
   ],
   law: {
     statement:
-      'For every file of the grammar and every sequence of appends, restarts and this build\'s removals (deleteMessages and truncateAfterMessage of chat.jsonl\'s newest row, truncateHistory at 1.0), each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1, where a next of exactly 2^53 holds Number.MAX_SAFE_INTEGER) held and every earlier append took, so no two are equal, and after one of those removals an append with none returns Ok with such a sequence and an explicit one that is not refused returns Ok; no removal throws or returns Err, but for an Err that names a row it did not find, and every read right after a removal returns Ok ("no brick"); an explicit sequence below the next one (at most the newest held), one that is no safe non-negative integer, and any append once Number.MAX_SAFE_INTEGER is held are refused with chat.jsonl and the archive unchanged and an Err that names the refused sequence (and, for one below the next, the next) as a whole number of its text, so "next sequence is 1e+300" names no 1, 3 or 0.',
-    authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE} ${DECISION_EXHAUSTED} ${DECISION_FLOOR_AT_MAX} ${DECISION_WHOLE_NUMBER} ${DECISION_PLAIN_AFTER_REMOVAL} ${DECISION_P1} ${AGENTS}`,
+      'For every file of the grammar and every sequence of appends, restarts and this build\'s removals (deleteMessages and truncateAfterMessage of chat.jsonl\'s newest row, truncateHistory at 1.0), each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1, where a next of exactly 2^53 holds Number.MAX_SAFE_INTEGER) held and every earlier append took, so no two are equal, and after one of those removals an append with none returns Ok with such a sequence and an explicit one that is not refused returns Ok; no removal throws or returns Err, but for an Err that names a row it did not find, and every read right after a removal returns Ok with the rows the removal left ("no brick"); an explicit sequence below the next one (at most the newest held), one that is no safe non-negative integer, and any append once Number.MAX_SAFE_INTEGER is held are refused with chat.jsonl and the archive unchanged and an Err that names the refused sequence (and, for one below the next, the next) as a whole number of its text, so "next sequence is 1e+300" names no 1, 3 or 0.',
+    authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE} ${DECISION_EXHAUSTED} ${DECISION_FLOOR_AT_MAX} ${DECISION_WHOLE_NUMBER} ${DECISION_PLAIN_AFTER_REMOVAL} ${DECISION_P1} ${DECISION_Q17} ${AGENTS}`,
     limits:
       "Safe sequences in the archive a history starts with increase in file order and stay below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the sequences it seals in the floor file). No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc; the live-counter law judges that case). Of the appends that are owed no refusal, this law judges a refusal only after a removal; the round-trip and no-brick laws judge the others over histories without removals. The reads run only right after a removal, so a read that fails only after a later append goes unjudged. Of the owned removals, no history calls deleteMessage, truncateAfterMessage of an archived row or truncateHistory below 1.0, so their own branches go unjudged.",
   },
@@ -3687,6 +3715,22 @@ oracleProperty({
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("deleteMessages"), op("append", 0, "next"), op("append")),
           archive: [],
+          noChat: false,
+          chat: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT })],
+          tornEnd: false,
+          floor: floorNamed("absent"),
+          base: 0,
+        }),
+      },
+      {
+        // truncateHistory renames the archive to a tombstone before it removes it; a tombstone
+        // left behind makes the next read's recovery rename it back, so the reads get the
+        // archive's rows again (DECISION_Q17).
+        name: "an archive and chat.jsonl, then truncateHistory at 1.0",
+        enters: ["truncateHistory at 1.0 over an archive"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("truncateHistory"), op("append")),
+          archive: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT })],
           noChat: false,
           chat: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT })],
           tornEnd: false,
@@ -3888,6 +3932,8 @@ oracleProperty({
   driver: (plan, observe) => driveOps(plan, observe, { reads: READS, afterRemovalsOnly: true }),
   check: (plan, observations, model) => {
     const states = appendStates(plan, observations);
+    // The lines every read sees: the files, each accepted append, and what each removal left.
+    let lines = [...model.lines];
     for (const [index, op] of plan.ops.entries()) {
       if (op.kind === "removal") {
         const checkpoint = `op ${index}: ${op.method}`;
@@ -3898,17 +3944,19 @@ oracleProperty({
         if ("hung" in outcome) return violation(checkpoint, outcome.hung, "no brick");
         if ("err" in outcome && !/not found/i.test(outcome.err))
           return violation(checkpoint, `the removal returned Err ${outcome.err}`, "no brick");
-        for (const read of READS) {
-          const at = `op ${index}: ${read}`;
-          const got = observed(observations, at) as Outcome<unknown> | undefined;
-          if (!got) return violation(at, "the driver recorded no read", "no brick");
-          if (!("ok" in got))
-            return violation(
-              at,
-              `the read after the removal failed: ${JSON.stringify(got)}`,
-              "no brick"
-            );
-        }
+        if ("ok" in outcome)
+          lines = linesAfterRemoval(
+            lines,
+            op.method,
+            String(observed(observations, `${checkpoint}: id`))
+          );
+        const reads = checkReads(
+          observations,
+          `op ${index}`,
+          expectedReads(lines, plan),
+          "no brick"
+        );
+        if (reads) return reads;
         continue;
       }
       if (op.kind !== "append") continue;
@@ -3922,6 +3970,8 @@ oracleProperty({
       const state = states.get(index);
       const held = state?.held ?? model.held;
       const refusal = state?.refusal;
+      if (!refusal && "ok" in record.outcome && typeof record.assigned === "number")
+        lines.push(appendedLine(op, record.assigned));
       if (refusal) {
         const refused = checkRefusal(checkpoint, record, refusal, "sequences are fresh");
         if (refused) return refused;
@@ -3973,6 +4023,26 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "op 0: provider"
             ? { ...observation, value: { err: "Failed to read history: EIO: i/o error" } }
+            : observation
+        ),
+    },
+    {
+      // An Ok that brings the removed rows back, as a tombstone left behind does (DECISION_Q17).
+      name: "a read after truncateHistory returns the archive's rows",
+      law: "no brick",
+      history: { constructed: "an archive and chat.jsonl, then truncateHistory at 1.0" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "op 0: full"
+            ? {
+                ...observation,
+                value: {
+                  ok: [
+                    entry("a0", "user", textParts(TEXTS[0]), withSequence(0)),
+                    entry("a1", "assistant", textParts(TEXTS[0]), withSequence(1)),
+                  ].map(fingerprint),
+                },
+              }
             : observation
         ),
     },
