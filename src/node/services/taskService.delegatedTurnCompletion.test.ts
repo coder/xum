@@ -588,4 +588,37 @@ describe("delegated turn completion parity", () => {
       }).toEqual({ askedForThePlanAgain: true, status: run.openStatus });
     }
   );
+
+  // A plan run asked for its plan again reports the plan its next stream proposes. That stream
+  // carries only what the prompt's send carried (the agent and, on a turn, the correlation), as a
+  // production stream does, so the agent that decides the plan is the one the prompt resolved.
+  test.each(DELEGATION_PATHS.map((delegation) => ({ delegation })))(
+    "$delegation: a plan run asked for its plan again reports the plan its next stream proposes",
+    async ({ delegation }) => {
+      const run = await startPlanRun[delegation]("plan");
+      // No plan file yet: this propose_plan is no report, and the work is asked again.
+      await endAtProposePlan(run);
+      const prompt = promptsTo(run, "propose_plan").at(-1);
+      assert(prompt, "the work must be asked for its plan again");
+      const sent = prompt[2] as Pick<StreamEndEvent["metadata"], "agentId" | "muxMetadata">;
+      await using _plan = await writePlan(run.planPath, PLAN_TEXT);
+
+      await endStream(run, {
+        ...proposePlanEnding(),
+        messageId: "assistant-plan-output-2",
+        metadata: {
+          stopCause: { kind: "required-tool" },
+          ...(sent.agentId != null ? { agentId: sent.agentId } : {}),
+          ...(sent.muxMetadata != null ? { muxMetadata: sent.muxMetadata } : {}),
+        },
+      });
+
+      const result = await creatorAwait(run);
+      expect({
+        status: result?.status,
+        reportMarkdown: result?.reportMarkdown,
+        title: result?.title,
+      }).toEqual({ status: "completed", reportMarkdown: PLAN_TEXT, title: "Proposed plan" });
+    }
+  );
 });
