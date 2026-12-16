@@ -4903,6 +4903,31 @@ oracleProperty({
         build: (generated: ReclaimHistory) => reclaimAt(generated, 12, op("deleteMessages")),
       },
       {
+        name: "deleteMessages reclaimed before it unlinks a linked floor file",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, 18, op("deleteMessages")),
+          floor: floorNamed("a symlink"),
+        }),
+      },
+      {
+        name: "deleteMessages reclaimed before it removes a floor directory",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, 18, op("deleteMessages")),
+          floor: floorNamed("a directory"),
+        }),
+      },
+      {
+        name: "truncateHistory reclaimed before it renames the archive",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, 26, op("truncateHistory")),
+          archive: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT })],
+          seal: line(COMPACTION_BOUNDARY),
+        }),
+      },
+      {
         name: "truncateHistory reclaimed before it writes",
         enters: ["removal reclaimed before it changed the files"],
         build: (generated: ReclaimHistory) => reclaimAt(generated, 12, op("truncateHistory")),
