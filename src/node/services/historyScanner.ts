@@ -938,8 +938,10 @@ export async function openHistorySnapshot(
 ): Promise<OpenHistorySnapshot> {
   const { boundaryRowCeiling } = limits;
   const files = new Map<HistoryArtifact, HistorySnapshotFile>();
+  // Every descriptor this opened, so a snapshot whose stat fails still closes it.
+  const handles: fs.FileHandle[] = [];
   const close = async () => {
-    await Promise.all([...files.values()].map((file) => file.handle.close()));
+    await Promise.all(handles.map((handle) => handle.close()));
   };
   try {
     for (const artifact of ["chat", "archive"] as const) {
@@ -950,8 +952,7 @@ export async function openHistorySnapshot(
         if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
         throw error;
       }
-      // Register before stat so a failed snapshot still closes its descriptor.
-      files.set(artifact, { handle, size: 0, stamp: "missing", boundaryRowCeiling });
+      handles.push(handle);
       const stat = await handle.stat();
       files.set(artifact, {
         handle,
