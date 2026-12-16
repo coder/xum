@@ -174,7 +174,6 @@ import { useCoderWorkspace } from "@/browser/hooks/useCoderWorkspace";
 import { useTutorial } from "@/browser/contexts/TutorialContext";
 import { useContextMenuPosition } from "@/browser/hooks/useContextMenuPosition";
 import { usePowerMode } from "@/browser/contexts/PowerModeContext";
-import { useProvidersConfig } from "@/browser/hooks/useProvidersConfig";
 import { useVoiceInput } from "@/browser/hooks/useVoiceInput";
 import { SpeechButton } from "./SpeechButton";
 import { VoiceInputButton } from "./VoiceInputButton";
@@ -657,10 +656,10 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
   );
   const { startSequence: startTutorial } = useTutorial();
 
-  const { config: providers } = useProvidersConfig();
+  const { config: providersConfig } = useProvidersConfig();
   // Codex OAuth alone cannot transcribe or speak. Key files and environment keys work for both.
   const voiceAvailable =
-    providers?.openai?.isEnabled !== false && hasOpenAIApiKey(providers?.openai);
+    providersConfig?.openai?.isEnabled !== false && hasOpenAIApiKey(providersConfig?.openai);
 
   // Voice input - appends transcribed text to input
   const voiceInput = useVoiceInput({
@@ -743,7 +742,6 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
   const workspaceIdForUsage = variant === "workspace" ? props.workspaceId : "";
   const usage = useWorkspaceUsage(workspaceIdForUsage);
   const { has1MContext } = useProviderOptions();
-  const { config: providersConfig } = useProvidersConfig();
   const lastUsage = usage?.liveUsage ?? usage?.lastContextUsage;
   // Token counts come from usage metadata, but context limits/1M eligibility should
   // follow the currently selected model unless a stream is actively running.
