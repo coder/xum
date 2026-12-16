@@ -388,6 +388,11 @@ async function startTurn(
   };
 }
 
+/** A child that does not end on its own in this run: only a Stop ends it. */
+function keepsRunning(child: Child): Child {
+  return { ...child, settle: () => Promise.resolve() };
+}
+
 async function settleAll(children: readonly Child[]): Promise<void> {
   // Leaves first, as a tree ends.
   for (const child of [...children].reverse()) await child.settle();
@@ -530,20 +535,35 @@ const HEARD_WITH_NEXT_SEND: Record<Settles, (foreground: boolean) => unknown> = 
  * child still streams. A child still running when the Stop reaches it reads stopped for good,
  * and the creator's wait on it was rejected. A child that ended on its own keeps its result.
  */
-function hardStopOutcome(
-  children: ReadonlyArray<{ foreground: boolean }>,
-  settles: Settles
-): ExpectedStopOutcome {
-  const endedOnItsOwn = settles !== "after";
+function hardStopOutcome(children: readonly ChildSpec[], settles: Settles): ExpectedStopOutcome {
   return {
-    children: children.map(({ foreground }) => ({
-      live: false,
-      phase: endedOnItsOwn ? "settled" : "stopped",
-      waiter: foreground ? (endedOnItsOwn ? "resolved" : "rejected") : "none",
-      heardWithNextSend: HEARD_WITH_NEXT_SEND[settles](foreground),
-    })),
+    children: children.map((child) =>
+      hardStopChildOutcome(child.foreground, child.settles ?? settles)
+    ),
     wakesSinceStop: [],
   };
+}
+
+function hardStopChildOutcome(
+  foreground: boolean,
+  settles: Settles
+): ExpectedStopOutcome["children"][number] {
+  const endedOnItsOwn = settles !== "after";
+  return {
+    live: false,
+    phase: endedOnItsOwn ? "settled" : "stopped",
+    waiter: foreground ? (endedOnItsOwn ? "resolved" : "rejected") : "none",
+    heardWithNextSend: HEARD_WITH_NEXT_SEND[settles](foreground),
+  };
+}
+
+/**
+ * A child of a scenario: whether the creator's task call awaits it, and, when it ends at another
+ * moment than the run's, that moment ("after": still running when the Stop reaches it).
+ */
+interface ChildSpec {
+  foreground: boolean;
+  settles?: Settles;
 }
 
 describe("a creator's Stop and the work it delegated", () => {
@@ -572,8 +592,8 @@ describe("a creator's Stop and the work it delegated", () => {
 
   type Path = "sub-agent" | "workspace turn";
   interface Scenario {
-    /** Which children the creator's task call awaits, in launch order. */
-    children: Array<{ foreground: boolean }>;
+    /** The children, in launch order. */
+    children: ChildSpec[];
     paths: Partial<Record<Path, Launch>>;
   }
 
@@ -620,14 +640,18 @@ describe("a creator's Stop and the work it delegated", () => {
     },
   };
 
-  const PARITY_ROWS = Object.entries(SCENARIOS).flatMap(([name, scenario]) =>
-    Object.entries(scenario.paths).map(([pathName, launch]) => ({
-      name,
-      path: pathName,
-      children: scenario.children,
-      launch,
-    }))
-  );
+  /** One row per scenario and path. */
+  function rowsOf(scenarios: Record<string, Scenario>) {
+    return Object.entries(scenarios).flatMap(([name, scenario]) =>
+      Object.entries(scenario.paths).map(([pathName, launch]) => ({
+        name,
+        path: pathName,
+        children: scenario.children,
+        launch,
+      }))
+    );
+  }
+  const PARITY_ROWS = rowsOf(SCENARIOS);
 
   test.each(PARITY_ROWS)(
     "a hard Stop stops $name on the $path path, and starts no creator turn",
@@ -639,8 +663,26 @@ describe("a creator's Stop and the work it delegated", () => {
   );
 
   // The creator's rule for a result that lands while its hard Stop runs: it starts no creator turn
-  // and reaches the creator with its next user-started turn.
-  test.each(PARITY_ROWS.filter((row) => row.name === "a running background child"))(
+  // and reaches the creator with its next user-started turn. With a child the creator awaits still
+  // running, the result waits for the Stop to end that child before it can be delivered.
+  const DURING_SCENARIOS: Record<string, Scenario> = {
+    "a background child": SCENARIOS["a running background child"],
+    "a background child, while a child the creator awaits still runs,": {
+      children: [{ foreground: false }, { foreground: true, settles: "after" }],
+      paths: {
+        "sub-agent": async (fx) => [
+          await startSubAgent(fx, CREATOR, "sub"),
+          keepsRunning(await startSubAgent(fx, CREATOR, "awaited", true)),
+        ],
+        "workspace turn": async (fx) => [
+          await startTurn(fx, { mode: "new" }),
+          keepsRunning(await startTurn(fx, { mode: "new" }, true)),
+        ],
+      },
+    },
+  };
+
+  test.each(rowsOf(DURING_SCENARIOS))(
     "$name that ends during a hard Stop reaches the creator with its next send on the $path path",
     async (row) => {
       const outcome = await runStop(await fixture("hard"), row.launch, "hard", "during");
