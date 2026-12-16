@@ -170,6 +170,14 @@ include fmt.mk
 
 # Use the package binary instead of its internal path so native-preview can change wrappers safely.
 TSGO := bun run tsgo
+# typecheck keeps tsgo's incremental state (per-file hashes, signatures and diagnostics) under
+# node_modules/.cache, so a rerun after a small edit rechecks only what the edit can affect
+# (~2 s instead of ~18 s per warm run). A fresh checkout (CI) has no state and checks everything.
+# The state stores each file's diagnostics, so errors in unchanged files are still reported.
+# TSGO_INCREMENTAL=0 checks everything from scratch.
+TSGO_INCREMENTAL ?= 1
+TSGO_BUILDINFO_DIR := node_modules/.cache/tsgo
+tsgo_incremental = $(if $(filter 1,$(TSGO_INCREMENTAL)),--incremental --tsBuildInfoFile $(TSGO_BUILDINFO_DIR)/$(1).tsbuildinfo)
 
 # Node.js version check
 REQUIRED_NODE_VERSION := 20
@@ -813,10 +821,11 @@ typecheck: node_modules/.installed vscode/node_modules/.installed src/version.ts
 		"$(TSGO) --noEmit -p tsconfig.tooling.json"
 else
 typecheck: node_modules/.installed vscode/node_modules/.installed src/version.ts $(BUILTIN_AGENTS_GENERATED) $(BUILTIN_SKILLS_GENERATED) $(BUILTIN_WORKFLOWS_GENERATED) $(WORKFLOW_RUNTIME_SOURCES_GENERATED) $(LAYOUT_AUDIT_SCRIPT_GENERATED)
+	@mkdir -p $(TSGO_BUILDINFO_DIR)
 	@bun x concurrently -g \
-		"$(TSGO) --noEmit" \
-		"$(TSGO) --noEmit -p tsconfig.main.json" \
-		"$(TSGO) --noEmit -p tsconfig.tooling.json"
+		"$(TSGO) --noEmit $(call tsgo_incremental,root)" \
+		"$(TSGO) --noEmit -p tsconfig.main.json $(call tsgo_incremental,main)" \
+		"$(TSGO) --noEmit -p tsconfig.tooling.json $(call tsgo_incremental,tooling)"
 endif
 
 # tsconfig.tooling.json type-checks vscode/src (which needs the extension's own devDependencies,
