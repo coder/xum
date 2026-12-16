@@ -478,7 +478,23 @@ async function startFollowUpTurn(fx: Fixture, subAgentId: string): Promise<void>
     },
   });
   assert(created.success, `createWorkspaceTurn failed: ${JSON.stringify(created)}`);
-  expect(await activeTurnTargets(fx)).toEqual([subAgentId]);
+  expect(await activeTurnTargets(fx)).toContain(subAgentId);
+}
+
+/**
+ * A running workflow step under the creator, with a running task(kind: "workspace") turn it
+ * delegated and a sub-agent under that turn's workspace.
+ */
+async function startStep(fx: Fixture) {
+  await startSubAgent(fx, CREATOR, "step");
+  await fx.config.editConfig((cfg) => {
+    const step = cfg.projects.get(fx.projectPath)?.workspaces.find(({ id }) => id === "step");
+    if (step != null) step.workflowTask = { runId: "run1", stepId: "slow" };
+    return cfg;
+  });
+  const turn = await startTurn(fx, { mode: "new" }, false, "step");
+  const under = await startSubAgent(fx, turn.workspaceId, "under");
+  return { turn, under };
 }
 
 /** The targets of the turns that still run, as a restart would resume them. */
@@ -987,6 +1003,38 @@ describe("a creator's Stop and the work it delegated", () => {
     ROW_TIMEOUT_MS
   );
 
+  // The turns of one Stop end together: two turns whose streams never stop cost it one bound, not
+  // one each. Calibration: interrupting them one by one requests the second stream stop only after
+  // the first bound passed.
+  test(
+    "task_stop of a sub-agent requests every hung turn's stream stop before the first bound passes",
+    async () => {
+      const fx = await fixture("task-stop-two-hung");
+      await startSubAgent(fx, CREATOR, "sub");
+      await startSubAgent(fx, "sub", "grandchild");
+      await startFollowUpTurn(fx, "sub");
+      await startFollowUpTurn(fx, "grandchild");
+      fx.hung.add("sub");
+      fx.hung.add("grandchild");
+      // The fixture's stopStream asks `hung` first: each ask is a requested stream stop.
+      const events: string[] = [];
+      const asks = fx.hung.has.bind(fx.hung);
+      fx.hung.has = (workspaceId: string) => {
+        events.push(`stop:${workspaceId}`);
+        return asks(workspaceId);
+      };
+      const stop = await withStopBoundsPassed(
+        () => guarded(fx.taskService.stopDescendantAgentTask(CREATOR, "sub")),
+        () => events.push("bound")
+      );
+      expect({
+        ended: stop.settled,
+        beforeFirstBound: events.slice(0, events.indexOf("bound")).sort(),
+      }).toEqual({ ended: true, beforeFirstBound: ["stop:grandchild", "stop:sub"] });
+    },
+    ROW_TIMEOUT_MS
+  );
+
   // The Stop holds the sub-agent's task-tree lifecycle lock (stopDescendantAgentTask), so a turn
   // that held the Stop held every later Stop of that tree too. Calibration: on main the second
   // Stop waits behind the first.
@@ -1359,34 +1407,84 @@ describe("a creator's Stop and the work it delegated", () => {
     });
   });
 
-  // A workflow step's hard timeout ends what the run owns, its sub-agents, and nothing of its
-  // creator tree: its delegated turns, and the sub-agents under the workspaces they run in, keep
-  // running. Pinned: whether a workflow-scoped Stop ends them is a decision of its own.
-  test("a workflow step's hard timeout ends its sub-agent and leaves its delegated work running", async () => {
-    const fx = await fixture("timeout");
-    await startSubAgent(fx, CREATOR, "step");
-    await fx.config.editConfig((cfg) => {
-      const step = cfg.projects.get(fx.projectPath)?.workspaces.find(({ id }) => id === "step");
-      if (step != null) step.workflowTask = { runId: "run1", stepId: "slow" };
-      return cfg;
-    });
-    const child = await startSubAgent(fx, "step", "child");
-    const turn = await startTurn(fx, { mode: "new" }, false, "step");
-    const under = await startSubAgent(fx, turn.workspaceId, "under");
-    await fx.taskService.failAgentTaskForHardTimeout("step", {
-      workflowRunId: "run1",
-      stepId: "slow",
-      inputHash: "hash",
-      reason: "timed out",
-    });
-    await fx.abortsReported();
-    const [childAfter, turnAfter, underAfter] = await readChildren([child, turn, under], fx);
-    expect({ child: childAfter, turn: turnAfter, under: underAfter }).toEqual({
-      child: { live: false, phase: "stopped", waiter: "none" },
-      turn: { live: true, phase: "running", waiter: "none" },
-      under: { live: true, phase: "running", waiter: "none" },
-    });
-  });
+  // A workflow run's Stop (a step's hard timeout, interruptRun) ends what the run's tasks
+  // delegated, as a hard Stop ends what its creator delegated: a step's task(kind: "workspace")
+  // turns and the sub-agents under the workspaces they run in. It reaches only from the run's own
+  // tasks, so the run's parent keeps its own turns. Decision by the root maintainer, 2026-12-16.
+  const WORKFLOW_STOPS = {
+    "hard timeout": (fx: Fixture) =>
+      fx.taskService.failAgentTaskForHardTimeout("step", {
+        workflowRunId: "run1",
+        stepId: "slow",
+        inputHash: "hash",
+        reason: "timed out",
+      }),
+    // WorkflowTaskServiceAdapter.interruptRun
+    interruptRun: (fx: Fixture) =>
+      fx.taskService.terminateAllDescendantAgentTasks(CREATOR, { workflowRunId: "run1" }),
+  };
+  test.each(Object.keys(WORKFLOW_STOPS) as Array<keyof typeof WORKFLOW_STOPS>)(
+    "a workflow step's %s ends its delegated work, and leaves the parent's own turn running",
+    async (via) => {
+      const fx = await fixture("workflow-stop");
+      const own = await startTurn(fx, { mode: "new" });
+      const step = await startStep(fx);
+      await WORKFLOW_STOPS[via](fx);
+      await fx.abortsReported();
+      const [turn, under, ownAfter] = await readChildren([step.turn, step.under, own], fx);
+      const stopped: Omit<ChildOutcome, "heardWithNextSend"> = {
+        live: false,
+        phase: "stopped",
+        waiter: "none",
+      };
+      expect({ turn, under, own: ownAfter }).toEqual({
+        turn: stopped,
+        under: stopped,
+        own: { live: true, phase: "running", waiter: "none" },
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // The hard timeout runs under the step's event lock: a delegated turn whose stream never stops
+  // costs it at most the stop bound, and the lock is free once the call returns.
+  test(
+    "a workflow step's hard timeout ends within the stop bound when its delegated turn's stream never stops",
+    async () => {
+      const fx = await fixture("workflow-stop-hung");
+      const step = await startStep(fx);
+      fx.hung.add(step.turn.workspaceId);
+      const timedOut = await withStopBoundsPassed(() =>
+        guarded(WORKFLOW_STOPS["hard timeout"](fx))
+      );
+      expect({ ended: timedOut.settled, turn: await step.turn.phase() }).toEqual({
+        ended: true,
+        turn: "stopped",
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // task_stop of a sub-agent reaches as far as a hard Stop of it would: the turns it delegated,
+  // and the sub-agents under the workspaces they run in.
+  test(
+    "task_stop of a sub-agent ends the turn it delegated and the sub-agent under that turn's workspace",
+    async () => {
+      const fx = await fixture("task-stop-delegated");
+      await startSubAgent(fx, CREATOR, "sub");
+      const turn = await startTurn(fx, { mode: "new" }, false, "sub");
+      const under = await startSubAgent(fx, turn.workspaceId, "under");
+      const stopped = await fx.taskService.stopDescendantAgentTask(CREATOR, "sub");
+      expect(stopped.success).toBe(true);
+      await fx.abortsReported();
+      const [turnAfter, underAfter] = await readChildren([turn, under], fx);
+      expect({ turn: turnAfter, under: underAfter }).toEqual({
+        turn: { live: false, phase: "stopped", waiter: "none" },
+        under: { live: false, phase: "stopped", waiter: "none" },
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
 
   test.each(PARITY_ROWS)(
     "a soft Stop leaves $name running on the $path path",
