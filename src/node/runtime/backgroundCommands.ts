@@ -202,20 +202,22 @@ export function buildSpawnCommand(options: SpawnCommandOptions): string {
   );
 }
 
-/** The SIGTERM grace of buildKillGroupCommand, in tenths of a second. */
-const KILL_GRACE_TENTHS = 20;
+/** How long a stop waits for a process group to exit on SIGTERM before it sends SIGKILL. */
+export const KILL_GROUP_GRACE_MS = 2_000;
+/** The grace counted in the 0.1 s polls of buildKillGroupCommand. */
+const KILL_GRACE_TENTHS = KILL_GROUP_GRACE_MS / 100;
 
 /**
  * Build the command that kills a process group and prints the exit code a stop publishes.
  *
  * Uses negative PID to kill entire process group.
  * Relies on set -m ensuring PID === PGID (process is its own group leader).
- * Sends SIGTERM, gives the group up to 2 seconds to exit, then SIGKILL if still running, and
- * prints EXIT_CODE_SIGKILL after a force kill, else EXIT_CODE_SIGTERM. The grace ends as soon as
- * the group is gone, so a stop of a process that exits on SIGTERM returns at once instead of
- * after a fixed 2 s (task_stop, workspace cleanup). A `sleep`
- * without fractional seconds (strict POSIX, some BusyBox builds) fails at once, so that host
- * waits in whole seconds and keeps the full grace. buildPublishExitCodeCommand writes that code: the
+ * Sends SIGTERM, gives the group up to KILL_GROUP_GRACE_MS to exit, then SIGKILL if still running,
+ * and prints EXIT_CODE_SIGKILL after a force kill, else EXIT_CODE_SIGTERM. The grace ends as soon
+ * as the group is gone, so a stop of a process that exits on SIGTERM returns at once instead of
+ * after the whole grace (task_stop, workspace cleanup). A `sleep` without fractional seconds
+ * (strict POSIX, some BusyBox builds) fails at once, so that host waits in whole seconds and keeps
+ * the full grace. buildPublishExitCodeCommand writes that code: the
  * kill runs outside the macOS agent sandbox (a sandboxed kill cannot signal another sandbox),
  * and the write must not, because a sandboxed command can put a link in place of its record.
  *
