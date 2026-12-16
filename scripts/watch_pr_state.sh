@@ -45,12 +45,14 @@ set -euo pipefail
 # bypass what this script prints, so it runs gh without them.
 unset GH_DEBUG DEBUG
 
-POLL_SECS=60
 READ_TIMEOUT_SECS=30
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=./lib/pr_check_filters.sh
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/pr_check_filters.sh"
+# shellcheck source=./lib/poll_interval.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/poll_interval.sh"
 
 PRS=()
 STATE=()
@@ -282,7 +284,7 @@ poll() {
 
 now=$(date +%s)
 deadline=$((now + DEADLINE_MINS * 60))
-echo "Watching ${PRS[*]} ($MODE) for up to $DEADLINE_MINS min, one poll per ${POLL_SECS}s." >&2
+echo "Watching ${PRS[*]} ($MODE) for up to $DEADLINE_MINS min, one poll every ${PR_POLL_FLOOR_SECS}-$((PR_POLL_FLOOR_SECS + PR_POLL_JITTER_SECS))s." >&2
 while :; do
   poll
   outcome=ok
@@ -298,9 +300,10 @@ while :; do
     fail) finish fail 1 ;;
   esac
   now=$(date +%s)
-  if ((now + POLL_SECS > deadline)); then
+  pr_poll_pause
+  if ((now + PR_POLL_PAUSE_SECS > deadline)); then
     echo "⏰ The deadline passes before the next poll." >&2
     finish timeout 3
   fi
-  sleep "$POLL_SECS"
+  sleep "$PR_POLL_PAUSE_SECS"
 done
