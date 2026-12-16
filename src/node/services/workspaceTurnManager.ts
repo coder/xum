@@ -1077,13 +1077,6 @@ function restartLaunchOf(
   };
 }
 
-/** An active record; null (a record that is gone) is none. */
-function isActiveWorkspaceTurnRecord(
-  record: WorkspaceTurnTaskHandleRecord | null
-): record is WorkspaceTurnTaskHandleRecord {
-  return record != null && isActiveWorkspaceTurnTaskStatus(record.status);
-}
-
 /** Marker persisted by settleStaleWorkspaceTurn when restart recovery interrupts a handle. */
 const WORKSPACE_TURN_STALE_RESTART_ERROR = "Workspace turn interrupted after restart";
 /** Statuses that occupy a task slot; the global turn counts read only these. */
@@ -1764,6 +1757,10 @@ export class WorkspaceTurnManager {
   private readonly startedAtMs = Date.now();
   /** This backend's one pass over the turns a restart left running in disposable targets. */
   private restartRedrives: Promise<void> | undefined;
+  /** Handles of the pass's candidates it has decided (they went on, or it settled them). */
+  private readonly restartRedrivesDecided = new Set<string>();
+  /** The pass has ended: it decided every candidate it listed. */
+  private restartRedrivesDone = false;
   private readonly activeWorkspaceTurnHandleByWorkspaceId = new LiveWorkspaceTurnRegistrations(
     (workspaceId, replacedHandleId) =>
       this.taskHost.onWorkspaceTurnRegistered(workspaceId, replacedHandleId),
@@ -6726,18 +6723,18 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * "keep": callers must keep the record active. It is live in this backend, or another live
-   * backend holds its live-owner lock (#4446), including when this backend returns early before
-   * settling anything: dropping it there undercounted another backend's live turn (#4801).
+   * "keep": callers must keep the record active. It is live in this backend, the restart pass
+   * has yet to decide it (restartRedrivePending), or another live backend holds its live-owner
+   * lock (#4446), including when this backend returns early before settling anything: dropping
+   * it there undercounted another backend's live turn (#4801).
    * undefined: this call settled the record, it is inactive, or an early return found its lock
    * held by this backend, absent or dead. Those keep the old skip, so a stale handle never counts
    * as active (a new turn would otherwise queue behind it until a later call settles it).
    */
   private async settleStaleWorkspaceTurn(
-    staleRecord: WorkspaceTurnTaskHandleRecord
+    record: WorkspaceTurnTaskHandleRecord
   ): Promise<"keep" | undefined> {
-    const record = await this.afterRestartRedrive(staleRecord);
-    if (!isActiveWorkspaceTurnRecord(record)) return;
+    if (this.restartRedrivePending(record)) return "keep";
     // Admission exclusion also covers sends whose user row is not durable yet.
     const admission = this.workspaceService.acquireIdleTurnExclusion(record.workspaceId);
     if (!admission.success) return await this.keepIfOwnedElsewhere(record.handleId);
@@ -6800,18 +6797,21 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * The restart pass for disposable targets (redriveRestartedDisposableTurns) decides a turn that
-   * a restart left running in one before any stale settlement can: a drain or a read can reach
-   * settleStaleWorkspaceTurn before task recovery runs (startup starts durable watchers first).
-   * Returns the record as it reads after the pass. A kept target's turn keeps the stale path: the
-   * sweep settles it interrupted, and the target's own startup auto-retry continues it.
+   * Whether the restart pass for disposable targets (redriveRestartedDisposableTurns) has yet to
+   * decide this turn. Until it has, every reader counts the turn as live ("keep"): a drain or a
+   * read can reach settleStaleWorkspaceTurn before task recovery runs (startup starts durable
+   * watchers first), and only the pass may decide the turn. The reader starts the pass and never
+   * awaits it: the pass itself reads turns through settleStaleWorkspaceTurn (deciding a turn
+   * lists its target's own active turns) and takes the locks a reader may hold, so a reader that
+   * awaited it could wait on itself. A kept target's turn keeps the stale path: the sweep settles
+   * it interrupted, and the target's own startup auto-retry continues it.
    */
-  private async afterRestartRedrive(
-    record: WorkspaceTurnTaskHandleRecord
-  ): Promise<WorkspaceTurnTaskHandleRecord | null> {
-    if (!this.isRestartedDisposableTurn(record)) return record;
-    await this.redriveRestartedDisposableTurns();
-    return await this.taskHandleStore.getWorkspaceTurn(record.ownerWorkspaceId, record.handleId);
+  private restartRedrivePending(record: WorkspaceTurnTaskHandleRecord): boolean {
+    if (this.restartRedrivesDone || !this.isRestartedDisposableTurn(record)) return false;
+    if (this.restartRedrivesDecided.has(record.handleId)) return false;
+    // Not awaited (see above). Task recovery awaits the same pass, bounded.
+    void this.redriveRestartedDisposableTurns();
+    return true;
   }
 
   /**
@@ -6830,8 +6830,9 @@ export class WorkspaceTurnManager {
   /**
    * Task recovery's re-drive of the turns a restart left running in disposable targets, run once
    * per backend by whichever comes first: task recovery, or a stale settlement of one of those
-   * turns. Each goes on in place on its handle, as a running sub-agent does, or is left to the
-   * stale settlement (interrupted) when nothing can continue it. Never rejects.
+   * turns. The pass decides each itself: it goes on in place on its handle, as a running
+   * sub-agent does, or the pass settles it through the stale settlement (interrupted) when
+   * nothing can continue it. Never rejects; only task recovery awaits it.
    */
   redriveRestartedDisposableTurns(): Promise<void> {
     this.restartRedrives ??= this.redriveRestartedTurns().catch((error: unknown) => {
@@ -6841,18 +6842,39 @@ export class WorkspaceTurnManager {
   }
 
   private async redriveRestartedTurns(): Promise<void> {
-    const records = await this.taskHandleStore.listAllWorkspaceTurns({ statuses: ["running"] });
-    for (const record of records) {
-      if (!this.isRestartedDisposableTurn(record)) continue;
-      try {
-        await this.redriveRestartedTurn(record);
-      } catch (error: unknown) {
-        log.warn("Workspace turn restart re-drive failed", {
-          handleId: record.handleId,
-          error: getErrorMessage(error),
-        });
+    try {
+      const records = await this.taskHandleStore.listAllWorkspaceTurns({ statuses: ["running"] });
+      for (const record of records) {
+        if (this.isRestartedDisposableTurn(record)) await this.decideRestartedTurn(record);
       }
+    } finally {
+      this.restartRedrivesDone = true;
     }
+  }
+
+  /**
+   * Re-drives one candidate, or marks it decided and settles it as any stale turn is, so its
+   * outcome never waits for a later sweep.
+   */
+  private async decideRestartedTurn(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+    let outcome: "decided" | "left" = "left";
+    try {
+      outcome = await this.redriveRestartedTurn(record);
+    } catch (error: unknown) {
+      log.warn("Workspace turn restart re-drive failed", {
+        handleId: record.handleId,
+        error: getErrorMessage(error),
+      });
+    }
+    this.restartRedrivesDecided.add(record.handleId);
+    if (outcome === "decided") return;
+    // The pass's own record may be older than the store's (a failed send wrote its charge).
+    const current = await this.taskHandleStore.getWorkspaceTurn(
+      record.ownerWorkspaceId,
+      record.handleId
+    );
+    if (current == null || !isActiveWorkspaceTurnTaskStatus(current.status)) return;
+    await this.settleStaleWorkspaceTurn(current);
   }
 
   /**
@@ -6862,19 +6884,26 @@ export class WorkspaceTurnManager {
    * anchor row of the turn, an ending history already holds, another backend's turn, or a send
    * that fails. A spent recovery budget settles the turn error.
    */
-  private async redriveRestartedTurn(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
+  private async redriveRestartedTurn(
+    record: WorkspaceTurnTaskHandleRecord
+  ): Promise<"decided" | "left"> {
     if (await this.isLiveWorkspaceTurn(record)) {
       this.registerRestartedTurn(record);
-      return;
+      return "decided";
     }
     const anchors = await this.restartRedriveAnchors(record);
-    if (anchors == null) return;
+    if (anchors == null) return "left";
     const charge = await this.chargeRestartRedrive(record);
-    if (charge === "stale") return;
-    if (charge === "exhausted") return this.settleSpentRestartRedrive(record);
+    if (charge === "stale") return "left";
+    if (charge === "exhausted") {
+      await this.settleSpentRestartRedrive(record);
+      return "decided";
+    }
     this.registerRestartedTurn(record);
     const sent = await this.sendRestartPrompt(record, anchors, charge);
-    if (!sent.success) this.unregisterRestartedTurn(record);
+    if (sent.success) return "decided";
+    this.unregisterRestartedTurn(record);
+    return "left";
   }
 
   /**

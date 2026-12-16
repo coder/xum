@@ -242,15 +242,24 @@ describe("TaskService: a delegated workspace turn running at a restart in a disp
   // ends with one): that read must leave the turn to the restart's re-drive.
   test("is neither settled nor removed by a drain that runs before recovery", async () => {
     const ctx = await setUp({ disposable: true });
-    let beforeRecovery: Awaited<ReturnType<typeof ctx.observe>> | undefined;
+    let beforeRecovery: unknown;
     const next = await ctx.restart({
       beforeRecovery: async (backend) => {
-        await workspaceTurnManagerFor(backend.taskService).countActiveWorkspaceTurns();
-        beforeRecovery = await ctx.observe(backend);
+        const manager = workspaceTurnManagerFor(backend.taskService);
+        // The drain counts the turn live and starts the restart pass without waiting for it.
+        const counted = await manager.countActiveWorkspaceTurns();
+        await manager.redriveRestartedDisposableTurns();
+        beforeRecovery = { counted, ...(await ctx.observe(backend)) };
       },
     });
     expect({ beforeRecovery, after: await ctx.observe(next) }).toEqual({
-      beforeRecovery: { status: "running", sendsIntoTurn: 1, ownerWakes: 0, removed: [] },
+      beforeRecovery: {
+        counted: 1,
+        status: "running",
+        sendsIntoTurn: 1,
+        ownerWakes: 0,
+        removed: [],
+      },
       after: { status: "running", sendsIntoTurn: 1, ownerWakes: 0, removed: [] },
     });
   });

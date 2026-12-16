@@ -6857,6 +6857,22 @@ export class TaskService implements AgentTaskIntegration {
    * the queue drain is scheduled like any runtime drain instead of awaiting the forks, init hooks
    * and first turns it launches.
    */
+  /**
+   * The workspace turn manager's restart pass over disposable targets, bounded, so a pass that
+   * waits on something startup holds cannot hold startup: until the pass decides a turn, every
+   * reader counts it live, and the pass settles each turn itself, however long it takes.
+   */
+  private async awaitRestartRedrives(signal: AbortSignal | undefined): Promise<void> {
+    const outcome = await raceWithAbortAndTimeout(
+      this.getWorkspaceTurnManager().redriveRestartedDisposableTurns(),
+      { signal, timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS }
+    );
+    if (outcome.kind !== "timeout") return;
+    log.warn("Startup recovery went on before the restart re-drive of disposable targets ended", {
+      timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+    });
+  }
+
   async recoverInterruptedTasks(options?: { signal?: AbortSignal }): Promise<void> {
     const startupStartedAt = Date.now();
     const startupConfig = this.config.loadConfigOrDefault();
@@ -6906,7 +6922,7 @@ export class TaskService implements AgentTaskIntegration {
     // (reservation is a CAS on `queued`), and the re-drives below only touch snapshot candidates.
     if (startupRecoveryCancelled(options, "queue-drain")) return;
     // Before the sweep below: a turn a restart left running in a disposable target goes on.
-    await this.getWorkspaceTurnManager().redriveRestartedDisposableTurns();
+    await this.awaitRestartRedrives(options?.signal);
     // The drain sweeps stale workspace turns even with an empty queue (see the field's comment).
     this.staleTurnSweepRequestedGeneration += 1;
     this.scheduleMaybeStartQueuedTasks();
