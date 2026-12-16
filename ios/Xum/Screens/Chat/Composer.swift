@@ -1,3 +1,4 @@
+import AVFAudio
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -15,6 +16,7 @@ struct Composer: View {
     @Binding var modelId: String
     @Binding var thinking: ThinkingLevel
     var agents: [AgentDescriptor]?
+    var voiceChat: ChatStore?
     /// The auto model routing experiment is on and Auto is the model dimension's pick: the chip
     /// reads Auto and the picker pins its row (ModelSelector's trigger).
     var autoRouting = false
@@ -87,11 +89,14 @@ struct Composer: View {
     // Reserve Stop and Send together so typing during a turn never moves the field to a
     // different branch of the view tree and drops keyboard focus.
     private var inlineField: Bool {
-        sizeClass == .regular && (rowWidth ?? .infinity) >= chipSpace + Self.minimumFieldWidth + 4 * XumMetrics.touchTarget
+        sizeClass == .regular && (rowWidth ?? .infinity) >= chipSpace + Self.minimumFieldWidth + (voiceChat == nil ? 4 : 5) * XumMetrics.touchTarget
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let error = voiceChat?.voice.error {
+                Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive)
+            }
             if let onCancelEdit { editBanner(onCancel: onCancelEdit) }
             if !reviews.isEmpty {
                 ComposerReviewStrip(reviews: reviews, onDetach: onDetachReview, onDelete: onDeleteReview)
@@ -113,7 +118,7 @@ struct Composer: View {
                 }
             } else {
                 field
-                let buttons: CGFloat = isStreaming && showsSend ? 4 : 3
+                let buttons: CGFloat = (isStreaming && showsSend ? 4 : 3) + (voiceChat == nil ? 0 : 1)
                 let wrap = (rowWidth ?? .infinity) + 8 < chipSpace + buttons * XumMetrics.touchTarget
                 let layout = wrap ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 0))
                                   : AnyLayout(HStackLayout(spacing: 0))
@@ -326,6 +331,21 @@ struct Composer: View {
     /// Stop never leaves while a turn runs: alone on an empty field, beside Send (which queues)
     /// once there is text (docs/02 §5).
     @ViewBuilder private var actionButtons: some View {
+        if let voiceChat {
+            let listening = voiceChat.voice.listening
+            Button(action: voiceChat.toggleListening) {
+                Image(systemName: listening ? "speaker.wave.2.fill" : "speaker.slash")
+                    .composerRoundButton(prominent: listening)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(listening ? "Mute spoken replies" : "Listen to spoken replies")
+            .keyboardShortcut("l", modifiers: [.command, .shift])
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+                if note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue {
+                    voiceChat.voice.mute()
+                }
+            }
+        }
         if isStreaming {
             Button(action: onStop) {
                 Image(systemName: "stop.fill")

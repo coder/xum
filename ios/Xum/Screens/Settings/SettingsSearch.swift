@@ -73,7 +73,7 @@ enum SettingsRowAnchor: Hashable {
     case heartbeatTool, heartbeatInterval, heartbeatPrompt, customInstructions
     case globalMemories, dreamCost, dreamEdits, dreamTimeout
     case routePriority, addCustomProvider, bashAiCalls, evaluationCredential
-    case modelsFilter, addCustomModel, builtInModels, modelFallbacks, autoRoutingTiers
+    case modelsFilter, addCustomModel, builtInModels, modelFallbacks, autoRoutingTiers, voiceAssistant
     case mcpToolSearch, mcpServers, mcpAddServer, pluginsInstalled
     case runtimeScope, defaultIsolation, projectIsolation, workspaceIsolation
     case coderArchive, worktreeArchive, defaultProjectDir
@@ -595,6 +595,9 @@ private let settingDefinitions: [SettingDefinition] = [
     SettingDefinition(section: .models, label: "Model fallbacks",
                       description: "When a model refuses to respond, retry the turn with other models in order.",
                       keywords: ["refuses", "retry", "fallback chain"], anchor: .modelFallbacks),
+    SettingDefinition(section: .models, label: "Voice assistant",
+                      description: "Choose the OpenAI speech model and voice for spoken replies.",
+                      keywords: ["listen", "audio", "text to speech", "tts"], experiment: "voice-assistant", anchor: .voiceAssistant),
     SettingDefinition(section: .models, label: "Auto routing tiers",
                       description: "Evaluation model and the difficulty tiers Auto picks between.",
                       keywords: ["evaluation model", "difficulty", "tiers", "classify", "auto"], experiment: "auto-model-routing", anchor: .autoRoutingTiers),

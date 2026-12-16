@@ -239,6 +239,20 @@ struct RestoredInput: Equatable, Sendable {
 @Observable
 final class ChatStore {
     let workspaceId: String
+    let voice: VoiceAssistant
+    @ObservationIgnored private var spokenStream: String?
+
+    func toggleListening() {
+        // Tokens already received before the tap belong to the muted interval.
+        flushDeltas()
+        if voice.listening { voice.mute() } else { voice.listen() }
+    }
+
+    private func interruptSpeech() {
+        spokenStream = nil
+        if voice.listening { voice.interrupt() }
+    }
+
     /// The replay being built. While a reconnect replays, `heldTranscript` keeps the last complete
     /// transcript on screen and is swapped out at `caught-up` (docs/02 §3.3).
     ///
@@ -348,6 +362,7 @@ final class ChatStore {
     init(workspaceId: String, client: APIClient, call injected: ComposerDraft.Call? = nil, clock: StreamClock = .live) {
         self.workspaceId = workspaceId
         self.client = client
+        voice = VoiceAssistant(client: client)
         self.clock = clock
         stream = WatchedStream(clock: clock)
         call = injected ?? { try await client.call($0, $1) }
@@ -519,6 +534,7 @@ final class ChatStore {
     }
 
     func stop() {
+        voice.mute()
         task?.cancel()
         task = nil
         flushDeltas()
@@ -561,6 +577,7 @@ final class ChatStore {
                 connectionError = error.localizedDescription
             }
             if Task.isCancelled { return }
+            interruptSpeech()
             stream.detach()
             reconnectAttempt += 1
             let delay = ReconnectBackoff.delay(attempt: reconnectAttempt)
@@ -589,6 +606,7 @@ final class ChatStore {
 
     /// A new replay starts: the transcript on screen stays until it reaches `caught-up`.
     func beginReplay() {
+        interruptSpeech()
         if caughtUp {
             heldTranscript = rows
             heldAnsweredQuestionIds = answeredQuestionIds
@@ -718,6 +736,7 @@ final class ChatStore {
         case "stream-lifecycle":
             let phase = ev["phase"]?.string
             lifecyclePhase = phase
+            if phase == "interrupted" || phase == "failed" { interruptSpeech() }
             // The server reports `streaming` just before `stream-start`: until it arrives the turn
             // is still starting, or the chat looks idle for a frame (#8346).
             preparing = phase == "preparing" || (phase == "streaming" && streamingMessageId == nil)
@@ -744,6 +763,11 @@ final class ChatStore {
             upsert(m)
             evidence.streamStarted(id: id, historySequence: ev["historySequence"])
             streamingMessageId = id
+            let meta = ev["metadata"] ?? ev
+            let kind = meta["muxMetadata"]?["type"]?.string
+            let maintenance = ["context-budget-warning", "context-window-lead-in", "compaction-request", "workflow-result"].contains(kind)
+            let hidden = SpecialMessage.isHidden(role: "assistant", meta: meta)
+            spokenStream = m.compaction == nil && !maintenance && !hidden ? id : nil
             startingSendArrived()
             awaitingStart = false
             preparing = false
@@ -755,6 +779,11 @@ final class ChatStore {
             }
             if lastErrorFromStream { lastError = nil }
         case "stream-delta":
+            if caughtUp, voice.listening, let spokenStream, spokenStream == ev["messageId"]?.string,
+               ev["replay"]?.bool != true, (ev["workspaceId"]?.string ?? workspaceId) == workspaceId,
+               let delta = ev["delta"]?.string {
+                voice.append(delta)
+            }
             applyingTextDelta = true
             defer { applyingTextDelta = false }
             mutate(ev["messageId"]?.string) { m in
@@ -786,6 +815,7 @@ final class ChatStore {
         case "reasoning-end":
             mutate(ev["messageId"]?.string) { m in m.reasoningEndedAt = m.reasoningEndedAt ?? Date() }
         case "stream-rewind":
+            if voice.listening { voice.interrupt() }
             // A refused response's output, discarded before the turn retried on a fallback model:
             // the parts first stamped from `fromTimestamp` up to this event's `timestamp`.
             guard let from = ev["fromTimestamp"]?.double, let until = ev["timestamp"]?.double else { return }
@@ -795,6 +825,7 @@ final class ChatStore {
                 for id in taken { m.partStampedAt[id] = nil }
             }
         case "tool-call-start":
+            if let spokenStream, spokenStream == ev["messageId"]?.string { voice.flush() }
             mutate(ev["messageId"]?.string) { m in
                 guard let tid = ev["toolCallId"]?.string else { return }
                 // `timestamp` is when the model emitted the call; parallel calls run one at a time,
@@ -834,6 +865,14 @@ final class ChatStore {
                 }
             }
         case "stream-end":
+            if let spokenStream, spokenStream == ev["messageId"]?.string {
+                if ev["metadata"]?["partial"]?.bool == true || ev["metadata"]?["error"]?.string != nil {
+                    voice.interrupt()
+                } else {
+                    voice.flush()
+                }
+                self.spokenStream = nil
+            }
             mutate(ev["messageId"]?.string) { m in
                 if let parts = ev["parts"]?.array {
                     // Keep the end times measured live; the persisted parts have none.
@@ -890,6 +929,7 @@ final class ChatStore {
                 sandboxApprovals.append(SandboxApproval(toolCallId: tid, script: ev["script"]?.string ?? "", reason: ev["reason"]?.string ?? ""))
             }
         case "stream-abort":
+            interruptSpeech()
             sandboxApprovals = []
             spawnRollback()
             lastAbortReason = ev["abortReason"]?.string ?? lastAbortReason
@@ -905,6 +945,7 @@ final class ChatStore {
             // The retries ended without another stream-end or stream-abort.
             spawnRollback()
         case "stream-error", "error":
+            interruptSpeech()
             let failure = StreamFailure(message: ev["error"]?.string ?? "Stream failed", type: ev["errorType"]?.string ?? "unknown")
             if let id = ev["messageId"]?.string {
                 if !caughtUp, position(of: id) == nil {
@@ -968,6 +1009,7 @@ final class ChatStore {
         evidence.record(ev)
         guard let m = persistedMessage(ev) else { return }
         let i = position(of: m.id)
+        if caughtUp, m.role == .user, i == nil { interruptSpeech() }
         if m.parts.isEmpty, m.role == .assistant, i != nil { return }
         var merged = m
         if let i {
@@ -1268,6 +1310,7 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
 
     /// A send that starts a turn: "Starting…" from the tap until the server reports the turn.
     private func beginStartingTurn(sendId: String? = nil, at tap: Date? = nil) {
+        interruptSpeech()
         awaitingStart = true
         startingTurn = true
         startingSendId = sendId
@@ -1603,6 +1646,7 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
         guard let q = queued, isStreaming, sendingQueuedNowId != q.id else { return }
         queuedActionError = nil
         sendingQueuedNowId = q.id
+        interruptSpeech()
         do {
             _ = try await call("workspace/interruptStream", ["workspaceId": .string(workspaceId), "options": ["sendQueuedImmediately": true]])
         } catch {
@@ -2106,6 +2150,7 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
 
     /// Stop, as the web client's stopStream: fence the draft's re-sends first, then interrupt.
     func interrupt() async throws {
+        interruptSpeech()
         await draft.abortRetries()
         // A new chat's first message still on its way (no draft entry) is fenced the same way:
         // looked up first, so one that has not arrived is refused instead of starting after Stop.
@@ -2134,6 +2179,7 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
 
     /// RetryBarrier's Stop while an automatic retry is armed: stopStream with disableAutoRetry.
     func stopRetrying() async {
+        interruptSpeech()
         retryError = nil
         await draft.abortRetries()
         do {

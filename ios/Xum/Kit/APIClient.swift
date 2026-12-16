@@ -315,6 +315,7 @@ struct APIClient: Sendable {
     /// `buffering` bounds the events waiting for a slow consumer; the default keeps them all.
     func subscribe(_ procedure: String, _ body: JSONValue? = nil,
                    buffering: AsyncThrowingStream<JSONValue, Error>.Continuation.BufferingPolicy = .unbounded,
+                   finite: Bool = false,
                    opened: (@MainActor @Sendable () async -> Void)? = nil) -> AsyncThrowingStream<JSONValue, Error> {
         let req = request(procedure, body: body, stream: true)
         let session = Self.streamSession
@@ -341,17 +342,22 @@ struct APIClient: Sendable {
                         guard (200..<300).contains(code) else { throw APIError.http(code, "") }
                         await opened?()
                     }
+                    let emit: (JSONValue) -> Void = { event in
+                        if case .dropped = continuation.yield(event), finite {
+                            continuation.finish(throwing: APIError.transport("The response exceeded the stream buffer."))
+                        }
+                    }
                     if let open {
                         let (chunks, response) = try await open(req)
                         try await accept(response)
-                        try await Self.readEvents(chunks: chunks) { continuation.yield($0) }
+                        try await Self.readEvents(chunks: chunks, emit)
                     } else {
                         let (bytes, response) = try await session.bytes(for: req)
                         try await accept(response)
-                        try await Self.readEvents(bytes) { continuation.yield($0) }
+                        try await Self.readEvents(bytes, emit)
                     }
                     // A stream the server closed can mean it went away.
-                    if !Task.isCancelled { await onTransportFailure?() }
+                    if !finite, !Task.isCancelled { await onTransportFailure?() }
                     continuation.finish()
                 } catch {
                     if !Task.isCancelled, !(error is APIError), !Self.isCancellation(error) { await onTransportFailure?() }
