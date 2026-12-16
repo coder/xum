@@ -109,7 +109,7 @@ describe("applyToolOutputRedaction", () => {
 
   // The removed image tools' toModelOutput sent their result without thumbnails and the resolved
   // source path, so their own result replays that way. code_execution has no toModelOutput: its
-  // copy of a nested call's result went out whole and replays whole (requestPrefixParity.oracle.ts).
+  // copy of a nested call's result went out whole and replays whole (requestPrefixParity.tear.test.ts).
   it("scrubs a removed image tool's own result and keeps another tool's copy as sent", () => {
     const imageResult = {
       success: true,

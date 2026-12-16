@@ -1,5 +1,5 @@
 {
-  "about": "Live check for decision 12 of tests/oracles/requestPrefixParity.oracle.ts (2026-12-08): an OpenAI Responses request that sends inline the reasoning item and assistant message an earlier step of the turn sent by item_reference reads the cache entry that step wrote. Recorded request bodies (no headers) and response usage; the developer message is stored once under `system` and each body names it by sha256.",
+  "about": "Live check for decision 12 of src/node/services/requestPrefixParity.tear.test.ts (2026-12-08): an OpenAI Responses request that sends inline the reasoning item and assistant message an earlier step of the turn sent by item_reference reads the cache entry that step wrote. Recorded request bodies (no headers) and response usage; the developer message is stored once under `system` and each body names it by sha256.",
   "model": "gpt-6.2-sol",
   "route": "OpenAI Responses through the workspace AI gateway, store unset (the SDK default, true), prompt_cache_key per chat",
   "sdk": {

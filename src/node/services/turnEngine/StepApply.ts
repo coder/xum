@@ -355,7 +355,7 @@ export interface StepApplyDeps {
 
 /**
  * A tool output as the row keeps it: what the turn sent for it, so the next turn's rebuild
- * repeats those bytes (prompt-cache prefix, requestPrefixParity.oracle.ts).
+ * repeats those bytes (prompt-cache prefix, requestPrefixParity.tear.test.ts).
  * - `undefined` went out as JSON null (the AI SDK's toJSONValue). A part without an output is no
  *   readable row (isReadableHistoryMessage), so the whole assistant row vanished from every later
  *   request.

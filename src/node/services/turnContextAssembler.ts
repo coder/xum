@@ -431,7 +431,7 @@ function recordsOf(rows: MuxMessage[]): Map<string, McpAppContextRecord> {
 }
 
 /**
- * MCP Apps context blocks (decision 10 of tests/oracles/requestPrefixParity.oracle.ts). A block
+ * MCP Apps context blocks (decision 10 of src/node/services/requestPrefixParity.tear.test.ts). A block
  * stays where it was first sent: the row records it (MuxMetadata.mcpAppContext), and every later
  * request sends it there again, so the request repeats the bytes the last one sent and the
  * provider's prompt cache holds. The live `context` goes in only when it is not the newest

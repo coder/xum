@@ -20,7 +20,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * resolved source path the transcript showed, and their toModelOutput sent each result without
  * them (stripImageToolOutputForModel), so the rebuild sends it the same way. Every other tool's
  * result went out whole and replays whole, also where it is shaped like theirs: stripping such a
- * result changed bytes the provider had cached (requestPrefixParity.oracle.ts).
+ * result changed bytes the provider had cached (requestPrefixParity.tear.test.ts).
  */
 const LEGACY_IMAGE_TOOLS: ReadonlySet<string> = new Set(["image_generate", "image_edit"]);
 
