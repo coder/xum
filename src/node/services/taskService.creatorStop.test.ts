@@ -1144,6 +1144,44 @@ describe("a creator's Stop and the work it delegated", () => {
     ROW_TIMEOUT_MS
   );
 
+  // A wake of a turn's owner that began preparing before the Stop listed the turn (after Phase A
+  // released the owner) must fail its admission: the listing advances the owner's stop epoch and
+  // latches it while the turn stops, as Phase A does for a stopped sub-agent.
+  test(
+    "a hard Stop fences the owner of a turn it stops while the turn stops",
+    async () => {
+      const fx = await fixture("quiet-owner-fence");
+      await startSubAgent(fx, CREATOR, "mid");
+      const turn = await startTurn(fx, { mode: "new" }, false, "mid");
+      const manager = workspaceTurnManagerFor(fx.taskService);
+      let epochAtListing = -1;
+      for (const method of ["listAllWorkspaceTurns", "listWorkspaceTurnTasks"] as const) {
+        const list = manager[method].bind(manager) as (...args: unknown[]) => Promise<unknown>;
+        spyOn(manager, method).mockImplementation(((...args: unknown[]) => {
+          epochAtListing = fx.taskService.getWorkspaceStopEpoch("mid");
+          return list(...args);
+        }) as never);
+      }
+      let duringTurnStop: unknown;
+      fx.endsAsStopArrives.set(turn.workspaceId, () => {
+        duringTurnStop = {
+          epochAdvanced: fx.taskService.getWorkspaceStopEpoch("mid") !== epochAtListing,
+          latched: fx.taskService.isWorkspaceStopInProgress("mid"),
+        };
+        return Promise.resolve();
+      });
+      await stopCreator(fx, "hard", undefined);
+      expect({
+        duringTurnStop,
+        latchedAfter: fx.taskService.isWorkspaceStopInProgress("mid"),
+      }).toEqual({
+        duringTurnStop: { epochAdvanced: true, latched: true },
+        latchedAfter: false,
+      });
+    },
+    ROW_TIMEOUT_MS
+  );
+
   // The quiet marks cost the Stop nothing it did before: when the turns of its reach cannot be
   // read, it loses only the marks of their owners and stops its sub-agents as before.
   test(
@@ -1282,6 +1320,82 @@ describe("a creator's Stop and the work it delegated", () => {
       });
       await backend.taskService.initialize();
       expect(most).toBe(STARTUP_HARD_STOP_READ_CONCURRENCY);
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A history scan cannot be cancelled: one past its bound still reads its file, so its slot stays
+  // taken until it settles, and the rows queued behind a pool of such scans fail closed in time
+  // (bound shortened here) instead of starting more scans.
+  test(
+    "a startup whose pool is held by scans that never answer starts no more scans",
+    async () => {
+      const fx = await fixture("stamp-pool-stalled");
+      const ids = Array.from({ length: STARTUP_HARD_STOP_READ_CONCURRENCY + 1 }, (_, i) => `s${i}`);
+      await saveStampedRows(fx, ids);
+      const backend = await newBackend(fx);
+      const read = backend.historyService.iterateFullHistory.bind(backend.historyService);
+      let started = 0;
+      spyOn(backend.historyService, "iterateFullHistory").mockImplementation((...args) => {
+        if (!ids.includes(args[0])) return read(...args);
+        started++;
+        return new Promise(() => undefined);
+      });
+      const originalSetTimeout = globalThis.setTimeout;
+      const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+        handler: () => void,
+        timeout?: number
+      ) =>
+        originalSetTimeout(
+          handler,
+          timeout === STARTUP_RECOVERY_PROBE_TIMEOUT_MS ? 300 : timeout
+        )) as typeof setTimeout);
+      try {
+        const recovered = await guarded(backend.taskService.recoverInterruptedTasks());
+        expect({ settled: recovered.settled, started }).toEqual({
+          settled: true,
+          started: STARTUP_HARD_STOP_READ_CONCURRENCY,
+        });
+      } finally {
+        timers.mockRestore();
+      }
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // A send that clears a row's stop (resetAutoResumeCount) while that row's read still waits for
+  // a slot came after the stop the read is about: the read must not stop the row again.
+  test(
+    "a stop cleared while its startup read waits for a slot stays cleared",
+    async () => {
+      const fx = await fixture("stamp-pool-cleared");
+      const ids = Array.from({ length: STARTUP_HARD_STOP_READ_CONCURRENCY + 1 }, (_, i) => `s${i}`);
+      const queued = ids[STARTUP_HARD_STOP_READ_CONCURRENCY];
+      await saveStampedRows(fx, ids);
+      const backend = await newBackend(fx);
+      const read = backend.historyService.iterateFullHistory.bind(backend.historyService);
+      const poolFull = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      let inFlight = 0;
+      spyOn(backend.historyService, "iterateFullHistory").mockImplementation(async (...args) => {
+        if (!ids.includes(args[0]) || args[0] === queued) return read(...args);
+        if (++inFlight === STARTUP_HARD_STOP_READ_CONCURRENCY) poolFull.resolve();
+        await gate.promise;
+        return read(...args);
+      });
+      const recovery = backend.taskService.recoverInterruptedTasks();
+      await poolFull.promise;
+      backend.taskService.resetAutoResumeCount(queued);
+      gate.resolve();
+      await recovery;
+      const runId = await saveFinishedWorkflowRun(fx, "Workflow finished", queued);
+      backend.taskService.noteWorkflowRunTerminalAttention({
+        ownerWorkspaceId: queued,
+        runId,
+        status: "completed",
+      });
+      await flushTerminalAttentionDrains(backend.taskService);
+      expect(backend.wakes()).toEqual([`message:${queued}`]);
     },
     ROW_TIMEOUT_MS
   );

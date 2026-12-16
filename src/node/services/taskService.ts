@@ -15755,9 +15755,13 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<void> {
     const turns = await this.listActiveTurnsOwnedBy(owners);
     for (const turn of turns) retireBashMonitorAttention?.(turn.workspaceId);
-    const stamped = this.quietTurnOwners(turns, quietRootId);
-    await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
-    await stamped;
+    const quieted = this.quietTurnOwners(turns, quietRootId);
+    try {
+      await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
+      await quieted.stamped;
+    } finally {
+      quieted.release();
+    }
     if (turns.length > 0) this.scheduleMaybeStartQueuedTasks();
   }
 
@@ -15770,11 +15774,18 @@ export class TaskService implements AgentTaskIntegration {
   private quietTurnOwners(
     turns: readonly WorkspaceTurnTaskHandleRecord[],
     quietRootId: string | undefined
-  ): Promise<void> {
-    if (quietRootId == null) return Promise.resolve();
-    const owners = turns.map((turn) => turn.ownerWorkspaceId).filter((id) => id !== quietRootId);
+  ): { stamped: Promise<void>; release: () => void } {
+    if (quietRootId == null) return { stamped: Promise.resolve(), release: () => undefined };
+    const owners = [
+      ...new Set(turns.map((turn) => turn.ownerWorkspaceId).filter((id) => id !== quietRootId)),
+    ];
+    // Fenced as Phase A fences a stopped sub-agent, synchronously after the listing: the epoch
+    // bump makes a wake already preparing for the owner fail its admission, and the latch refuses
+    // a new one until the turns ended and the stamps are written.
+    for (const owner of owners) this.bumpWorkspaceStopEpoch(owner);
+    const release = this.taskStopLatch.latchWorkspaceStopsInProgress(owners);
     for (const owner of owners) this.markStoppedOwnerQuiet(owner);
-    return this.persistHardStops(owners);
+    return { stamped: this.persistHardStops(owners), release };
   }
 
   /** The active turns `owners` own. */
@@ -21498,8 +21509,8 @@ export class TaskService implements AgentTaskIntegration {
 
   /**
    * Starts this process's read of each persisted hard Stop, once: one read per stamped row, at most
-   * STARTUP_HARD_STOP_READ_CONCURRENCY at a time, so a row whose history never answers delays only
-   * its own workspace's drains and holds one slot for at most the read's bound. Once every read
+   * STARTUP_HARD_STOP_READ_CONCURRENCY scans at a time, so a row whose history never answers delays
+   * only its own workspace's drains for at most the read's bound (readHardStopInPool). Once every read
    * settled, the stamps that no longer hold are removed (removeLiftedHardStops).
    */
   private hardStopReadsOnce(): ReadonlyMap<string, Promise<void>> {
@@ -21514,14 +21525,9 @@ export class TaskService implements AgentTaskIntegration {
       if (id == null || stoppedAt == null || hardStoppedAt == null) continue;
       reads.set(
         id,
-        (async () => {
-          const slot = await pool.acquire();
-          try {
-            if (!(await this.readHardStop(id, stoppedAt))) lifted.set(id, hardStoppedAt);
-          } finally {
-            slot.release();
-          }
-        })()
+        this.readHardStopInPool(pool, id, stoppedAt).then((holds) => {
+          if (!holds) lifted.set(id, hardStoppedAt);
+        })
       );
     }
     this.hardStopReads = reads;
@@ -21547,16 +21553,59 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
+   * One row's read through the pool. Its slot is freed only once the history scan itself settles:
+   * the scan takes no abort signal, so one the read gave up on (readHardStop's bound) still holds
+   * its file, and the pool must count it, or stalled scans would pile up past its size. The wait
+   * for a slot is bounded as the read is: a pool held by scans that never answer fails the rows
+   * queued behind them closed (holding) instead of holding startup recovery.
+   */
+  private async readHardStopInPool(
+    pool: AsyncSemaphore,
+    workspaceId: string,
+    stoppedAt: number
+  ): Promise<boolean> {
+    // Taken when the read is queued: a user's or creator's send that lands while the read waits
+    // for a slot clears the stop too (resetAutoResumeCount), and must not be undone.
+    const clears = this.stoppedStateClears.get(workspaceId) ?? 0;
+    const acquiring = pool.acquire();
+    const acquired = await raceWithAbortAndTimeout(acquiring, {
+      timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+    });
+    if (acquired.kind !== "ok") {
+      // A slot that frees later goes straight to the next queued read.
+      acquiring.then(
+        (late) => late.release(),
+        () => undefined
+      );
+      log.warn("No hard-Stop read slot freed in time; the workspace stays stopped", {
+        workspaceId,
+      });
+      return true;
+    }
+    const slot = acquired.value;
+    const scan = this.hardStopStillHolds(workspaceId, stoppedAt);
+    scan.then(
+      () => slot.release(),
+      () => slot.release()
+    );
+    return await this.readHardStop(workspaceId, scan, clears);
+  }
+
+  /**
    * One row's read, bounded: a history that does not answer within the bound (a FIFO, a hung
    * mount) or fails counts as holding, which fails closed for that workspace only.
    */
-  private async readHardStop(workspaceId: string, stoppedAt: number): Promise<boolean> {
+  private async readHardStop(
+    workspaceId: string,
+    scan: Promise<boolean>,
+    /** stoppedStateClears when the read was queued (readHardStopInPool). */
+    clears: number
+  ): Promise<boolean> {
     // A user send that lands during the read clears the stop after the read took its snapshot
     // (a history scan holds no lock while it reads), so its answer is stale then.
-    const clears = this.stoppedStateClears.get(workspaceId) ?? 0;
     let holds = true;
     try {
-      const read = await raceWithAbortAndTimeout(this.hardStopStillHolds(workspaceId, stoppedAt), {
+      const read = await raceWithAbortAndTimeout(scan, {
         timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
       });
       holds = read.kind !== "ok" || read.value;
