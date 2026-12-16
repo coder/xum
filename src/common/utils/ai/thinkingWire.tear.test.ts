@@ -74,7 +74,7 @@ async function judge<P, E>(spec: LawSpec<P, E>, history: number): Promise<Verdic
 }
 
 /**
- * The model of the thinking-wire oracle (thinkingWire.oracle.ts): the route table its histories
+ * The model, ported from the thinking-wire oracle: the route table its histories
  * pick from, and a table of what each provider documents about its thinking fields, written from
  * the providers' pages and never from Xum's code. Nothing here imports production. Each rule
  * names its row (A1b, R1k ...) in the evidence table of the oracle's pull request, and each row
@@ -1720,7 +1720,7 @@ const LEAD =
 const LEAD_PL6 =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07";
 const DOCS =
-  "The provider pages in thinkingWireModel.ts's source key, fetched 2026-12-05 (O2a, G5a and the OpenRouter defaults on 2026-12-06); each rule names its row (A1b, R1k ...).";
+  "The provider pages in the source key of the model above, fetched 2026-12-05 (O2a, G5a and the OpenRouter defaults on 2026-12-06); each rule names its row (A1b, R1k ...).";
 const UNDOCUMENTED =
   "Copilot (no GitHub page documents a thinking field), custom providers and a Coder OpenAI-compatible instance (the user's server), and models no docs row covers (GPT-6.2's values beyond no `none`, Gemini 3.5 Flash and 2.5, grok-4-1-fast, grok-4, deepseek-chat, kimi-k2, glm-4.6) are outside it. Catalog-only ids such as grok-4.3 are not generated.";
 
