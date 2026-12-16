@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
+import { batchedDelegatedWork, delegatedWorkField } from "@/node/config/delegatedWork";
 
 import { BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import type { BashMonitorWakeDisplayRecord, MuxMessageMetadata } from "@/common/types/message";
@@ -104,6 +105,8 @@ export interface BashMonitorProcessSnapshot {
   /** A durable watcher's run: DurableWatchers owns its row and restarts it. */
   durable?: DurableWatcherSpec;
   matchesCount?: number;
+  /** BackgroundProcess.delegatedWork; absent when unknown (a row an older build wrote). */
+  delegatedWork?: boolean;
 }
 
 export type BashMonitorWakeDeliveryState =
@@ -218,6 +221,7 @@ interface DerivedSignal {
   deadRegistryRow: boolean;
   retired: boolean;
   watcher?: Pick<DurableWatcherSpec, "context">;
+  delegatedWork?: boolean;
 }
 
 interface DispatchState {
@@ -584,6 +588,7 @@ function buildMetadata(
 ): Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }> {
   return {
     type: "bash-monitor-wake",
+    ...delegatedWorkField(batchedDelegatedWork(signals.map((signal) => signal.delegatedWork))),
     records: signals.map((signal) => ({
       processId: signal.processId,
       wakeUpdatedAt: wakeUpdatedAt(signal),
@@ -1276,6 +1281,7 @@ export class BashMonitorWakeReconciler {
       deadRegistryRow,
       retired: snapshot.retired,
       ...(snapshot.durable != null ? { watcher: { context: snapshot.durable.context } } : {}),
+      ...delegatedWorkField(snapshot.delegatedWork),
     };
   }
 
@@ -1297,6 +1303,7 @@ export class BashMonitorWakeReconciler {
         : {}),
       ...(record.terminal != null ? { terminal: record.terminal } : {}),
       ...(record.lost != null ? { lost: record.lost } : {}),
+      ...delegatedWorkField(record.delegatedWork),
       retired: true,
     };
   }

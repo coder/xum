@@ -358,6 +358,13 @@ import type { FileState } from "@/node/services/agentSession";
 import type { ActiveTurnThinkingOverride } from "@/node/services/thinkingOverride";
 import type { WorkspaceGoalService } from "@/node/services/workspaceGoalService";
 
+/**
+ * Who sent the turn a stream runs, where that decides delegated work in a workspace whose row
+ * runs it (runsDelegatedWork): the user's own message, or a background process's wake with
+ * the answer its records carry. Absent for any other send.
+ */
+export type StreamTurnOrigin = { kind: "user" } | { kind: "process-wake"; delegatedWork?: boolean };
+
 /** Options used to prepare and execute a turn. */
 export interface StreamMessageOptions {
   messages: MuxMessage[];
@@ -433,6 +440,8 @@ export interface StreamMessageOptions {
   /** Internal rollover admission contract; never serialized into send options/history. */
   requestAssemblySnapshot?: RequestAssemblySnapshot;
   muxMetadata?: MuxMessageMetadata;
+  /** StreamTurnOrigin; AgentSession resolves it from the send and its user row. */
+  turnOrigin?: StreamTurnOrigin;
   openaiTruncationModeOverride?: "auto" | "disabled";
   /**
    * Compaction requests only: the share of the compaction input budget to trim to (default 1).
@@ -1115,21 +1124,25 @@ function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boo
 
 /**
  * Whether the stream runs delegated work (ToolConfiguration.delegatedWork): the workspace is a
- * sub-agent, the stream carries a delegated workspace turn's correlation, or the workspace's row
- * says a sub-agent's work created it (isDelegatedWorkspace). The last also refuses the user's own
- * turns there: a delegated turn's processes can wake the workspace after the turn settled, without
- * its correlation, and nothing yet tells such a wake from the user's turn.
+ * sub-agent, or the stream carries a delegated workspace turn's correlation. Otherwise the user's
+ * own turn never does, and a process's wake runs as the stream that spawned the process did. Any
+ * other send, and a wake whose record predates that answer, runs as the workspace's row says
+ * (isDelegatedWorkspace).
  */
 function runsDelegatedWork(
   metadata: WorkspaceMetadata,
   muxMetadata: MuxMessageMetadata | undefined,
+  turnOrigin: StreamTurnOrigin | undefined,
   cfg: ReturnType<Config["loadConfigOrDefault"]>
 ): boolean {
-  return (
-    Boolean(metadata.parentWorkspaceId) ||
-    parseWorkspaceTurnTaskCorrelation(muxMetadata) != null ||
-    isDelegatedWorkspace(cfg, metadata.id)
-  );
+  if (metadata.parentWorkspaceId || parseWorkspaceTurnTaskCorrelation(muxMetadata) != null) {
+    return true;
+  }
+  if (turnOrigin?.kind === "user") return false;
+  if (turnOrigin?.kind === "process-wake" && turnOrigin.delegatedWork != null) {
+    return turnOrigin.delegatedWork;
+  }
+  return isDelegatedWorkspace(cfg, metadata.id);
 }
 
 /**
@@ -2720,7 +2733,7 @@ export class TurnRequestBuilder {
       effectiveAgentId === "compact" ||
       muxMetadata?.type === "compaction-request" ||
       latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request";
-    const delegatedWork = runsDelegatedWork(metadata, muxMetadata, cfg);
+    const delegatedWork = runsDelegatedWork(metadata, muxMetadata, opts.turnOrigin, cfg);
     const turnToolMode = resolveTurnToolMode({
       workspace: bashOnlyWorkspaceInputOf({
         experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),

@@ -1,3 +1,4 @@
+import { delegatedWorkField } from "@/node/config/delegatedWork";
 import type { Secret } from "@/common/types/secrets";
 import { secretsToRecord } from "@/common/types/secrets";
 import type { ProjectsConfig } from "@/common/types/project";
@@ -178,6 +179,8 @@ async function launch(
       displayName: durable.name,
       isForeground: false,
       monitor,
+      // The run's wakes run as the stream that armed it did (no delegated work may arm one).
+      ...delegatedWorkField(record.delegatedWork),
     }
   );
   if (!spawned.success) {

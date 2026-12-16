@@ -375,9 +375,10 @@ export interface ToolConfiguration {
   isSubagent?: boolean;
   /**
    * This stream runs work another agent delegated: a sub-agent's, a turn sent with
-   * task(kind: "workspace"), or any turn in a workspace a sub-agent's work created. Unlike
-   * isSubagent it holds per stream, so a workspace a top-level owner created serves the user's
-   * own turns as any workspace does. Such work arms no durable watcher.
+   * task(kind: "workspace"), the wake of a process such work spawned, or a send other than the
+   * user's own in a workspace a sub-agent's work created. Unlike isSubagent it holds per stream,
+   * so the user's own turns outside a sub-agent are never delegated work. Such work arms no
+   * durable watcher.
    */
   delegatedWork?: boolean;
   /** A scratch chat (no repository). */

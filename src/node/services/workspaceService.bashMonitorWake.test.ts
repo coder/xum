@@ -35,6 +35,7 @@ import assert from "@/common/utils/assert";
 import * as os from "os";
 import type { SendMessageOptions } from "@/common/orpc/types";
 import { createMuxMessage, type MuxMessage, type MuxMessageMetadata } from "@/common/types/message";
+import { streamContinuationMuxMetadata } from "@/node/config/delegatedWork";
 import type { WorkspaceActivitySnapshot } from "@/common/types/workspace";
 import { WorkspaceGoalService } from "./workspaceGoalService";
 import { waitForCondition } from "./testDispatchHelpers";
@@ -806,6 +807,47 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       await h.finish();
     }
   });
+
+  // A wake's continuation (a mid-stream compaction's follow-up, a context-budget Continue, a
+  // turn.stop continuation) carries the wake's answer, but it delivers no wake.
+  test.each(["a continuation row", "a compaction request's follow-up"] as const)(
+    "%s of a wake leaves an owed wake to dispatch",
+    async (shape) => {
+      const h = await createActiveWakeHarness();
+      try {
+        const continuation = streamContinuationMuxMetadata({
+          turnOrigin: { kind: "process-wake", delegatedWork: true },
+        });
+        assert(continuation != null, "a wake's continuation carries the wake's answer");
+        const muxMetadata: MuxMessageMetadata =
+          shape === "a continuation row"
+            ? continuation
+            : {
+                type: "compaction-request",
+                rawCommand: "/compact",
+                parsed: {
+                  followUpContent: {
+                    text: "Continue",
+                    model: h.model,
+                    agentId: "exec",
+                    muxMetadata: continuation,
+                  },
+                },
+              };
+        await h.historyService.appendToHistory(
+          h.workspaceId,
+          createMuxMessage("wake-continuation", "user", "Continue", {
+            timestamp: Date.now(),
+            muxMetadata,
+          })
+        );
+        await h.addAttention(7);
+        expect(h.dispatch).toHaveBeenCalledTimes(1);
+      } finally {
+        await h.finish();
+      }
+    }
+  );
 
   test("an archived owner's wake is held without an idle-retry loop and dispatches on unarchive", async () => {
     const h = await createActiveWakeHarness();

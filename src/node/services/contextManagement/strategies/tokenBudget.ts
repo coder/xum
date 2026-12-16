@@ -60,6 +60,7 @@ import type { SettledStepBudget, SettledStepOutcome } from "../../streamManager"
 import type { OnTurnStartStage, TurnStartStage } from "../../turnRequestBuilder";
 import type { RequestAssemblySnapshot } from "../../events/eventSpine";
 import { createUnknownSendMessageError } from "../../utils/sendMessageError";
+import { streamContinuationMuxMetadata } from "@/node/config/delegatedWork";
 import { log } from "../../log";
 import type { ContextManagementDependencies } from "../contextManagementService";
 import type { SessionContextHost } from "../sessionContextHost";
@@ -686,7 +687,7 @@ export class TokenBudgetStrategy {
         options: context.options,
         model: step.model,
         muxMetadata: {
-          ...(context.workspaceTurnMetadata ?? { type: "normal" }),
+          ...(streamContinuationMuxMetadata(context) ?? { type: "normal" }),
           contextBudgetContinuation: true,
         },
         autoModelRouting: context.autoModelRouting,
