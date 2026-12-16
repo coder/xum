@@ -24,6 +24,7 @@ import type { TaskService } from "@/node/services/taskService";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import type { StopStreamOptions } from "@/node/services/turnEngine/types";
 import type { WorkspaceTurnCreateArgs } from "@/node/services/workspaceTurnManager";
+import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import {
   createAIServiceMocks,
   createTestConfig,
@@ -488,10 +489,10 @@ function rowText(message: MuxMessage): string {
 }
 
 /**
- * The creator's next user send, through the real WorkspaceService; returns, per child, whether
- * the history that send's turn sees holds the child's result before the user's message.
+ * The creator's next user send, through the real WorkspaceService; returns, per result, whether
+ * the history that send's turn sees holds it before the user's message.
  */
-async function sendNext(fx: Fixture, children: readonly Child[]): Promise<boolean[]> {
+async function sendNext(fx: Fixture, results: readonly string[]): Promise<boolean[]> {
   const next = await fx.creatorHost.service.sendMessage(CREATOR, "Next", {
     model: MODEL,
     agentId: "exec",
@@ -503,7 +504,35 @@ async function sendNext(fx: Fixture, children: readonly Child[]): Promise<boolea
     (message) => message.role === "user" && rowText(message) === "Next"
   );
   const seen = history.data.slice(0, userMessage).map(rowText).join("\n");
-  return children.map((child) => seen.includes(child.result));
+  return results.map((result) => seen.includes(result));
+}
+
+/** A finished notify_on_terminal workflow run of the creator, as its durable run store holds it. */
+async function saveFinishedWorkflowRun(fx: Fixture, report: string): Promise<string> {
+  const runId = "wfr_creator_stop";
+  const runStore = new WorkflowRunStore({ sessionDir: path.join(fx.config.sessionsDir, CREATOR) });
+  await runStore.createRun({
+    id: runId,
+    workspaceId: CREATOR,
+    workflow: {
+      name: "research",
+      description: "Research workflow",
+      scope: "built-in",
+      executable: true,
+    },
+    source: "export default function workflow() { return { reportMarkdown: 'done' }; }\n",
+    args: {},
+    attentionPolicy: "notify_on_terminal",
+    now: "2026-06-19T00:00:00.000Z",
+  });
+  await runStore.appendStatus(runId, "running", "2026-06-19T00:00:01.000Z");
+  await runStore.appendNextEvent(runId, {
+    type: "result",
+    at: "2026-06-19T00:00:02.000Z",
+    result: { reportMarkdown: report },
+  });
+  await runStore.appendStatus(runId, "completed", "2026-06-19T00:00:03.000Z");
+  return runId;
 }
 
 /**
@@ -525,7 +554,10 @@ async function runStop(
   await fx.abortsReported();
   const afterStop = await readChildren(children, fx);
   await flushTerminalAttentionDrains(fx.taskService);
-  const heard = await sendNext(fx, children);
+  const heard = await sendNext(
+    fx,
+    children.map((child) => child.result)
+  );
   if (settles === "after") await settleAll(children);
   await fx.abortsReported();
   fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
@@ -827,6 +859,34 @@ describe("a creator's Stop and the work it delegated", () => {
     fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
     await flushTerminalAttentionDrains(fx.taskService);
     expect(wakesOf(fx).slice(wakesBefore)).toEqual([]);
+  });
+
+  // A workflow run's result is delegated work too: one that ends while a hard Stop holds the idle
+  // creator joins its history quietly, where the creator's next user turn reads it, and starts no
+  // turn. Without a Stop, it wakes the creator.
+  test.each([
+    { stop: "hard" as const, wakes: [], heard: true },
+    { stop: "none" as const, wakes: [`message:${CREATOR}`], heard: OPEN },
+  ])("a workflow run that ends after a $stop Stop of the idle creator", async (row) => {
+    const fx = await fixture(`workflow-${row.stop}`);
+    const report = "Workflow finished";
+    const runId = await saveFinishedWorkflowRun(fx, report);
+    const wakesBefore = wakesOf(fx).length;
+    await stopCreator(fx, row.stop, undefined);
+    fx.taskService.noteWorkflowRunTerminalAttention({
+      ownerWorkspaceId: CREATOR,
+      runId,
+      status: "completed",
+    });
+    await flushTerminalAttentionDrains(fx.taskService);
+    const [heard] = await sendNext(fx, [report]);
+    // Delivered once: a drain after the next send owes the run nothing.
+    fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+    await flushTerminalAttentionDrains(fx.taskService);
+    expect<unknown>({ wakes: wakesOf(fx).slice(wakesBefore), heard }).toEqual({
+      wakes: row.wakes,
+      heard: row.heard,
+    });
   });
 
   // A workflow step's hard timeout ends what the run owns, its sub-agents, and nothing of its
