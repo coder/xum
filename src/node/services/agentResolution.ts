@@ -26,7 +26,6 @@ import { resolvePersistedAgentIdCandidates } from "@/common/utils/agentIds";
 import { getErrorMessage } from "@/common/utils/errors";
 import {
   applyToolPolicyToNames,
-  boundToolPolicy,
   buildRequiredToolPatterns,
   type ToolPolicy,
 } from "@/common/utils/tools/toolPolicy";
@@ -45,7 +44,8 @@ import { resolveAgentInheritanceChain } from "@/node/services/agentDefinitions/r
 import { resolveAgentAiSettingsChain } from "@/node/services/agentDefinitions/resolveNodeAgentAiSettings";
 import { resolveToolPolicyForAgent } from "@/node/services/agentDefinitions/resolveToolPolicy";
 import { log } from "./log";
-import { findWorkspaceEntry, getTaskDepthFromConfig } from "./taskUtils";
+import { getTaskDepthFromConfig } from "./taskUtils";
+import { launchBoundToolPolicy } from "./launchToolPolicy";
 import { createAssistantMessageId } from "./utils/messageIds";
 import { isCompactionRequestMetadata } from "./contextManagement/compactionRequests";
 import type { MuxMessage } from "@/common/types/message";
@@ -294,7 +294,6 @@ export async function resolveAgentForStream(
     disableWorkspaceAgents,
     strictAgentResolution,
     automaticGoalTurn = false,
-    launchesTurn = false,
     callerToolPolicy,
     cfg,
     emitError,
@@ -630,13 +629,7 @@ export async function resolveAgentForStream(
     disableTaskToolsForDepth: shouldDisableTaskToolsForDepth,
   });
   // A send that launches no turn runs with at most its launch's tools (see launchesTurn).
-  const launchBound = launchesTurn
-    ? undefined
-    : findWorkspaceEntry(cfg, workspaceId)?.workspace.launchToolPolicy;
-  const agentToolPolicy =
-    launchBound == null
-      ? definitionToolPolicy
-      : boundToolPolicy(definitionToolPolicy, launchBound.toolPolicy);
+  const agentToolPolicy = launchBoundToolPolicy(definitionToolPolicy, opts);
 
   const { composeWithCallerPolicy, composeForUnion } =
     createCallerPolicyComposers(callerToolPolicy);

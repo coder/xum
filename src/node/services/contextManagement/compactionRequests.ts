@@ -10,6 +10,7 @@ import {
 } from "@/common/types/message";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
 import type { AutoModelRoutingRecord } from "@/common/types/autoModelRouting";
+import { launchesTurnFields } from "@/node/services/launchToolPolicy";
 
 export function buildAutoCompactionFollowUp(params: {
   messageText: string;
@@ -37,6 +38,7 @@ export function buildAutoCompactionFollowUp(params: {
     model: params.autoModelRouting?.model ?? params.modelForStream,
     agentId: params.options.agentId,
     ...pickPreservedSendOptions(params.options),
+    ...launchesTurnFields(params.launchesTurn),
   };
 
   if (params.agentInitiated === true) {
@@ -53,10 +55,6 @@ export function buildAutoCompactionFollowUp(params: {
 
   if (params.taskTurnKind != null) {
     followUp.taskTurnKind = params.taskTurnKind;
-  }
-
-  if (params.launchesTurn === true) {
-    followUp.launchesTurn = true;
   }
 
   if (params.fileParts && params.fileParts.length > 0) {

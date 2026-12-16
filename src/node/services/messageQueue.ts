@@ -1,6 +1,7 @@
 import type { CompactionReplacementCapture } from "./compactionCancellation";
 import { Err, type Result } from "@/common/types/result";
 import { randomUUID } from "node:crypto";
+import { launchesTurnFields, launchesTurnOf } from "./launchToolPolicy";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
 import assert from "@/common/utils/assert";
 import type { FilePart, SendMessageOptions, WorkspaceChatMessage } from "@/common/orpc/types";
@@ -947,9 +948,7 @@ export class MessageQueue {
     if (internal?.agentInitiated === true) {
       entry.agentInitiatedCount += 1;
     }
-    if (internal?.launchesTurn === true) {
-      entry.launchesTurnCount += 1;
-    }
+    entry.launchesTurnCount += Number(launchesTurnOf(internal));
 
     // Reorder only after muxMetadata/callbacks are populated: correlation revalidation must see
     // the promoted entry's own workspace-turn metadata, or skipped same-turn continuations would
@@ -1439,7 +1438,7 @@ export class MessageQueue {
       ...(allAddsAreSynthetic ? { synthetic: true } : {}),
       ...(allAddsAreAgentInitiated ? { agentInitiated: true } : {}),
       // A batch that mixes a launch with other input runs within the last launch's tools.
-      ...(entry.launchesTurnCount === entry.addCount ? { launchesTurn: true } : {}),
+      ...launchesTurnFields(entry.launchesTurnCount === entry.addCount),
       ...(entry.goalKind != null ? { goalKind: entry.goalKind, goalId: entry.goalId } : {}),
       ...(entry.taskTurnKind != null ? { taskTurnKind: entry.taskTurnKind } : {}),
       ...(entry.onCanceled != null ? { onCanceled: entry.onCanceled } : {}),

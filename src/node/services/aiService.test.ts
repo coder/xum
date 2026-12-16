@@ -3239,6 +3239,125 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
 
   // #5402: an automatic goal turn whose agent no longer resolves never falls back to exec.
   // Ordinary sends keep the exec fallback (the test above).
+  // The launch record is the fix's wiring: a launch's user row records its agent's tool policy on
+  // the workspace entry, and the next automatic send of the workspace runs within it even after
+  // an edit to the agent definition (launchToolPolicy.ts).
+  describe("an automatic send keeps the tool policy its turn launched with", () => {
+    const NO_BASH = [
+      "---",
+      "name: Editor",
+      "base: exec",
+      "tools:",
+      "  remove:",
+      "    - bash",
+      "---",
+      "Edits.",
+      "",
+    ];
+    const WITH_BASH = [
+      "---",
+      "name: Editor",
+      "base: exec",
+      "tools:",
+      "  add:",
+      "    - bash",
+      "---",
+      "Edits.",
+      "",
+    ];
+
+    async function setUp(name: string) {
+      const xumHome = new DisposableTempDir(`ai-service-launch-policy-${name}`);
+      const projectPath = path.join(xumHome.path, "project");
+      const agentFile = path.join(projectPath, ".xum", "agents", "editor.md");
+      await fs.mkdir(path.dirname(agentFile), { recursive: true });
+      await fs.writeFile(agentFile, NO_BASH.join("\n"));
+      const workspaceId = `workspace-launch-policy-${name}`;
+      const metadata = createLocalWorkspaceMetadata(workspaceId, projectPath);
+      const localTool = (description: string) =>
+        tool({
+          description,
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: () => Promise.resolve(""),
+        });
+      const harness = createHarness(xumHome.path, metadata, {
+        allTools: { bash: localTool("bash"), file_read: localTool("read") },
+      });
+      spyOn(agentResolution, "resolveAgentForStream").mockRestore();
+      await harness.config.editConfig((current) => {
+        current.projects.set(projectPath, {
+          workspaces: [{ id: workspaceId, name: metadata.name, path: projectPath }],
+        });
+        return current;
+      });
+      const stream = async (
+        messages: Array<ReturnType<typeof createMuxMessage>>,
+        goalTurn: boolean
+      ) => {
+        const before = harness.startStreamCalls.length;
+        const result = await harness.service.streamMessage({
+          messages,
+          workspaceId,
+          modelString: "openai:gpt-5.2",
+          thinkingLevel: "off",
+          agentId: "editor",
+          ...(goalTurn
+            ? {
+                workspaceGoalService: {
+                  getGoal: mock(() => Promise.resolve(null)),
+                } as unknown as WorkspaceGoalService,
+                goalTurnKind: GOAL_CONTINUATION_KIND,
+              }
+            : {}),
+        });
+        expect(result.success).toBe(true);
+        expect(harness.startStreamCalls).toHaveLength(before + 1);
+        // Tools outside the active policy stay advertised but refuse at execution (#5253).
+        const started = harness.startStreamCalls[before];
+        return applyToolPolicyToNames(
+          Object.keys(started?.tools ?? {}),
+          started?.toolPolicy
+        ).sort();
+      };
+      const recorded = () =>
+        harness.config
+          .loadConfigOrDefault()
+          .projects.get(projectPath)
+          ?.workspaces.find((entry) => entry.id === workspaceId)?.launchToolPolicy;
+      return { xumHome, agentFile, stream, recorded };
+    }
+
+    it("a goal continuation after an edit that adds bash runs without bash; the user's next send gets it", async () => {
+      const { xumHome, agentFile, stream, recorded } = await setUp("goal");
+      using _home = xumHome;
+      const launch = createMuxMessage("launch", "user", "edit the file", { launchesTurn: true });
+      expect(await stream([launch], false)).toEqual(["file_read"]);
+      expect(recorded()).toMatchObject({ agentId: "editor", turnUserRowId: "launch" });
+
+      await fs.writeFile(agentFile, WITH_BASH.join("\n"));
+      const continuation = createMuxMessage("continuation", "user", "continue the goal");
+      const reply = createMuxMessage("reply", "assistant", "done");
+      expect(await stream([launch, reply, continuation], true)).toEqual(["file_read"]);
+      expect(recorded()?.turnUserRowId).toBe("launch");
+
+      const next = createMuxMessage("next", "user", "now run it", { launchesTurn: true });
+      expect(await stream([launch, reply, continuation, next], false)).toEqual([
+        "bash",
+        "file_read",
+      ]);
+      expect(recorded()).toMatchObject({ agentId: "editor", turnUserRowId: "next" });
+    });
+
+    it("a retry of the launch row after the edit runs without bash", async () => {
+      const { xumHome, agentFile, stream } = await setUp("retry");
+      using _home = xumHome;
+      const launch = createMuxMessage("launch", "user", "edit the file", { launchesTurn: true });
+      expect(await stream([launch], false)).toEqual(["file_read"]);
+      await fs.writeFile(agentFile, WITH_BASH.join("\n"));
+      expect(await stream([launch], false)).toEqual(["file_read"]);
+    });
+  });
+
   describe("automatic goal turns whose agent is unavailable (#5402)", () => {
     async function streamGoalTurn(
       name: string,

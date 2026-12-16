@@ -1,3 +1,4 @@
+import { launchesTurnFields, launchesTurnOf } from "@/node/services/launchToolPolicy";
 import type { CompactionHistoryDeletion } from "./compactionCancellation";
 import type { BridgedCallsByBashCall, TurnBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import { getSendProviderOptions } from "@/common/utils/ai/chatServiceTier";
@@ -692,21 +693,21 @@ function compactionFollowUpText(muxMetadata: CompactionRequestMetadata): string 
  * hooks a second time as a system send, and its row gets the admission context. Built here from
  * the hook outcome, never from client input (stripClientPluginSendHookFields drops a client's).
  */
-/** The compaction request with its follow-up's launchesTurn set to `launches`, never inherited. */
-function withCompactionFollowUpLaunch(
-  metadata: Extract<MuxMessageMetadata, { type: "compaction-request" }>,
+/**
+ * A compaction request with its follow-up's launchesTurn set to `launches`, never taken from the
+ * metadata it arrived with. Other metadata passes through.
+ */
+function withCompactionFollowUpLaunch<T extends MuxMessageMetadata | undefined>(
+  metadata: T,
   launches: boolean
-): Extract<MuxMessageMetadata, { type: "compaction-request" }> {
+): T {
+  if (metadata?.type !== "compaction-request") return metadata;
   const followUp = metadata.parsed.followUpContent;
-  if (followUp == null) return metadata;
-  if ((followUp.launchesTurn === true) === launches) return metadata;
+  if (followUp == null || (followUp.launchesTurn === true) === launches) return metadata;
   const { launchesTurn: _dropped, ...rest } = followUp;
   return {
     ...metadata,
-    parsed: {
-      ...metadata.parsed,
-      followUpContent: launches ? { ...rest, launchesTurn: true } : rest,
-    },
+    parsed: { ...metadata.parsed, followUpContent: { ...rest, ...launchesTurnFields(launches) } },
   };
 }
 
@@ -5901,10 +5902,10 @@ export class AgentSession {
         : routedMuxMetadata;
     // A /compact follow-up launches its turn exactly when this send does; a flag that arrived in
     // the metadata is dropped.
-    const persistedMuxMetadata =
-      hookedMuxMetadata?.type === "compaction-request"
-        ? withCompactionFollowUpLaunch(hookedMuxMetadata, internal?.launchesTurn === true)
-        : hookedMuxMetadata;
+    const persistedMuxMetadata = withCompactionFollowUpLaunch(
+      hookedMuxMetadata,
+      launchesTurnOf(internal)
+    );
 
     const userMessage = createMuxMessage(
       messageId,
@@ -5933,7 +5934,7 @@ export class AgentSession {
         // cannot reactivate its successor during chat-tail reconciliation.
         ...(goalKind != null && internal?.goalId != null ? { goalId: internal.goalId } : {}),
         ...(taskTurnKind != null ? { taskTurnKind } : {}),
-        ...(internal?.launchesTurn === true ? { launchesTurn: true } : {}),
+        ...launchesTurnFields(launchesTurnOf(internal)),
         // Persist the queue-entry authoring time so goal-safety reconciliation
         // can re-derive the pre-goal/post-goal distinction after a restart.
         ...(internal?.enqueuedAtMs != null ? { enqueuedAtMs: internal.enqueuedAtMs } : {}),
@@ -6061,7 +6062,7 @@ export class AgentSession {
         goalKind,
         goalId: internal?.goalId,
         taskTurnKind,
-        launchesTurn: internal?.launchesTurn === true,
+        launchesTurn: launchesTurnOf(internal),
         muxMetadata: typedMuxMetadata,
         // Pre-gate decision: the follow-up re-gates against the post-compaction context.
         autoModelRouting: routedOptions.autoModelRoutingRecord,
@@ -13505,7 +13506,7 @@ export class AgentSession {
       goalId: persistedGoalId,
       taskTurnKind: persistedTaskTurnKind,
       // The follow-up of a send that launched its turn is the rest of that launch.
-      ...(followUp.launchesTurn === true ? { launchesTurn: true } : {}),
+      ...launchesTurnFields(followUp.launchesTurn),
       goalContinuation: persistedGoalKind === GOAL_CONTINUATION_KIND,
       // Codex P1 (PRRT_kwDOPxxmWM6cPuMw): re-derived admission guard for the
       // redispatched goal turn (see buildGoalRedispatchAdmission above).

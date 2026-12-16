@@ -106,9 +106,7 @@ async function setUp(tempDir: DisposableTempDir, shape: Shape) {
   return { agentFile, resolve, record };
 }
 
-async function toolsOf(
-  result: Awaited<ReturnType<typeof resolveAgentForStream>>
-): Promise<string[]> {
+function toolsOf(result: Awaited<ReturnType<typeof resolveAgentForStream>>): string[] {
   expect(result.success).toBe(true);
   if (!result.success) return [];
   return applyToolPolicyToNames(TOOLS, result.data.effectiveToolPolicy);
@@ -125,7 +123,7 @@ describe("an automatic send keeps the tool policy its turn launched with", () =>
       using tempDir = new DisposableTempDir("launch-tool-policy");
       const { agentFile, resolve, record } = await setUp(tempDir, shape);
       const launch = await resolve({ launchesTurn: true });
-      expect(await toolsOf(launch)).toEqual(["file_read", "file_edit_replace_string"]);
+      expect(toolsOf(launch)).toEqual(["file_read", "file_edit_replace_string"]);
       if (!launch.success) return;
       record(launch);
       const pin = {
@@ -144,7 +142,7 @@ describe("an automatic send keeps the tool policy its turn launched with", () =>
         ...(shape === "goal continuation" ? { automaticGoalTurn: true } : {}),
         ...(shape === "delegated turn's prompt to finish" ? { strictAgentResolution: pin } : {}),
       });
-      expect(await toolsOf(automatic)).toEqual(["file_read", "file_edit_replace_string"]);
+      expect(toolsOf(automatic)).toEqual(["file_read", "file_edit_replace_string"]);
     });
   }
 
@@ -163,7 +161,7 @@ describe("an automatic send keeps the tool policy its turn launched with", () =>
         "  - file_edit_.*",
       ])
     );
-    expect(await toolsOf(await resolve({}))).toEqual(["file_read"]);
+    expect(toolsOf(await resolve({}))).toEqual(["file_read"]);
   });
 
   test("a sub-agent whose definition was deleted falls back to exec with at most its launch tools", async () => {
@@ -173,7 +171,7 @@ describe("an automatic send keeps the tool policy its turn launched with", () =>
     await fs.rm(agentFile);
     const automatic = await resolve({});
     expect(automatic.success && automatic.data.effectiveAgentId).toBe("exec");
-    expect(await toolsOf(automatic)).toEqual(["file_read", "file_edit_replace_string"]);
+    expect(toolsOf(automatic)).toEqual(["file_read", "file_edit_replace_string"]);
   });
 
   test("an automatic send that names a different agent runs with at most the launch's tools", async () => {
@@ -182,7 +180,7 @@ describe("an automatic send keeps the tool policy its turn launched with", () =>
     record(await resolve({ launchesTurn: true }));
     const automatic = await resolve({ requestedAgentId: "exec", automaticGoalTurn: true });
     expect(automatic.success && automatic.data.effectiveAgentId).toBe("exec");
-    expect(await toolsOf(automatic)).toEqual(["file_read", "file_edit_replace_string"]);
+    expect(toolsOf(automatic)).toEqual(["file_read", "file_edit_replace_string"]);
   });
 
   test("a delegated exec turn over a no-bash launch gets exec's tools, and so does its prompt to finish", async () => {
@@ -194,10 +192,10 @@ describe("an automatic send keeps the tool policy its turn launched with", () =>
       launchesTurn: true,
       strictAgentResolution: true,
     });
-    expect(await toolsOf(delegated)).toEqual(TOOLS);
+    expect(toolsOf(delegated)).toEqual(TOOLS);
     record(delegated);
     const finish = await resolve({ requestedAgentId: "exec", strictAgentResolution: true });
-    expect(await toolsOf(finish)).toEqual(TOOLS);
+    expect(toolsOf(finish)).toEqual(TOOLS);
   });
 
   test("the user's next turn reads the edited definition", async () => {
@@ -205,6 +203,6 @@ describe("an automatic send keeps the tool policy its turn launched with", () =>
     const { agentFile, resolve, record } = await setUp(tempDir, "goal continuation");
     record(await resolve({ launchesTurn: true }));
     await fs.writeFile(agentFile, definition(["add:", "  - bash", "  - bash_.*"]));
-    expect(await toolsOf(await resolve({ launchesTurn: true }))).toContain("bash");
+    expect(toolsOf(await resolve({ launchesTurn: true }))).toContain("bash");
   });
 });

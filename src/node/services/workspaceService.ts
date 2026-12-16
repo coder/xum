@@ -1,3 +1,4 @@
+import { launchesTurnOf } from "@/node/services/launchToolPolicy";
 import { humanId } from "human-id";
 import { assertParentAdmitsChild } from "@/node/services/creatorAdmission";
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
@@ -16905,7 +16906,7 @@ export class WorkspaceService
             goalKind: internal?.goalKind,
             goalId: internal?.goalId,
             taskTurnKind: internal?.taskTurnKind,
-            launchesTurn: internal?.launchesTurn,
+            launchesTurn: launchesTurnOf(internal),
             cancelState: internal?.cancelState,
             cancelSignal: internal?.cancelSignal,
             withdrawAcceptedOnCancel: internal?.withdrawAcceptedOnCancel,
@@ -17135,7 +17136,7 @@ export class WorkspaceService
             // A turn-end task prompt (required report) queues behind the live turn; its
             // provenance must reach the dispatched send.
             taskTurnKind: internal?.taskTurnKind,
-            launchesTurn: internal?.launchesTurn,
+            launchesTurn: launchesTurnOf(internal),
             dedupeKey: internal?.queueDedupeKey,
             promoteAheadOfHiddenTurnEnd: internal?.promoteAheadOfHiddenTurnEnd,
             cancelState: internal?.cancelState,
@@ -17319,7 +17320,7 @@ export class WorkspaceService
         goalKind: internal?.goalKind,
         goalId: internal?.goalId,
         taskTurnKind: internal?.taskTurnKind,
-        launchesTurn: internal?.launchesTurn,
+        launchesTurn: launchesTurnOf(internal),
         goalContinuation: internal?.goalContinuation,
         startStreamInBackground: internal?.startStreamInBackground,
         cancelState: internal?.cancelState,
