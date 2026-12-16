@@ -21,6 +21,8 @@ const TARGET = "target0001";
 const INNER_TARGET = "target0002";
 const HANDLE = "wst_restart_turn";
 const INNER_HANDLE = "wst_inner_turn";
+const SIBLING_TARGET = "target0003";
+const SIBLING_HANDLE = "wst_sibling_turn";
 
 /** A turn the previous run left running: its owner, the target it runs in, and its handle. */
 interface RunningTurn {
@@ -43,6 +45,13 @@ const INNER_TURN: RunningTurn = {
   ownerWorkspaceId: TARGET,
   workspaceId: INNER_TARGET,
   handleId: INNER_HANDLE,
+  ageMs: 50_000,
+};
+/** OWNER's second turn, in a target of its own. */
+const SIBLING_TURN: RunningTurn = {
+  ownerWorkspaceId: OWNER,
+  workspaceId: SIBLING_TARGET,
+  handleId: SIBLING_HANDLE,
   ageMs: 50_000,
 };
 
@@ -127,8 +136,9 @@ async function previousRun(turns: readonly RunningTurn[], disposable: boolean) {
 }
 
 /** `workspace:handle` of a send or stream: the turn it runs in, or "uncorrelated". */
-function correlationOf(workspaceId: string, muxMetadata: MuxMessageMetadata | undefined): string {
-  const handle = muxMetadata?.type === "workspace-turn-task" ? muxMetadata.taskHandleId : null;
+function correlationOf(workspaceId: string, muxMetadata: unknown): string {
+  const metadata = muxMetadata as MuxMessageMetadata | undefined;
+  const handle = metadata?.type === "workspace-turn-task" ? metadata.taskHandleId : null;
   return `${workspaceId}:${handle ?? "uncorrelated"}`;
 }
 
@@ -216,6 +226,17 @@ test("a restart continues a disposable target's turn and the turn that target ru
     statuses: { [HANDLE]: "running", [INNER_HANDLE]: "running" },
     turnStreams: [`${TARGET}:${HANDLE}`, `${INNER_TARGET}:${INNER_HANDLE}`],
     sent: [`${TARGET}:${HANDLE}`, `${INNER_TARGET}:${INNER_HANDLE}`],
+    removed: [],
+    targetsKept: true,
+  });
+}, 40_000);
+
+test("a restart continues an owner's two running turns, each in its disposable target", async () => {
+  expect(await restart([TURN, SIBLING_TURN], true)).toEqual({
+    startupSettled: true,
+    statuses: { [HANDLE]: "running", [SIBLING_HANDLE]: "running" },
+    turnStreams: [`${TARGET}:${HANDLE}`, `${SIBLING_TARGET}:${SIBLING_HANDLE}`],
+    sent: [`${TARGET}:${HANDLE}`, `${SIBLING_TARGET}:${SIBLING_HANDLE}`],
     removed: [],
     targetsKept: true,
   });
