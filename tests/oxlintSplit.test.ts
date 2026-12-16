@@ -3,8 +3,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-type Block = { rules?: Record<string, unknown>; jsPlugins?: unknown[] };
-type Config = Block & { overrides?: Block[] };
+interface Block {
+  rules?: Record<string, unknown>;
+  jsPlugins?: unknown[];
+}
+interface Config extends Block {
+  overrides?: Block[];
+}
 
 // Local shape for the untyped CommonJS helper; only the members these tests exercise.
 interface OxlintSplitModule {
