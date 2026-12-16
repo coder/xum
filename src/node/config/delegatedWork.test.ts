@@ -90,6 +90,20 @@ describe("delegated work across removals", () => {
     expect(plain).not.toHaveProperty("createdByDelegatedWork");
   });
 
+  // Any in-memory write can leave the key undefined; JSON drops it, and so must the save repair.
+  it("reads a key a write left undefined as unstamped, before and after the save", async () => {
+    writeRows([row("root"), row("plain", { creatorWorkspaceId: "root" })]);
+    const config = new Config(tempDir);
+    await config.editConfig((cfg) => {
+      for (const workspace of cfg.projects.get(PROJECT)?.workspaces ?? []) {
+        workspace.createdByDelegatedWork = undefined;
+      }
+      return cfg;
+    });
+    expect(delegatedOf(config)).toEqual([]);
+    expect(delegatedOf(new Config(tempDir))).toEqual([]);
+  });
+
   // createSharedCheckout (isolation "none") registers through addWorkspace's delegation option.
   // A sub-agent row can go without the removal's relink (a pruned missing checkout, a heal of a
   // duplicate id): the birth stamp keeps the shared workspace refused.

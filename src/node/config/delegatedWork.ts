@@ -37,6 +37,26 @@ export function delegatedWorkStampOf(
 }
 
 /**
+ * The fields of a delegated registration through Config.addWorkspace (createSharedCheckout's
+ * isolation "none" target), with the same birth stamp; none without a delegation.
+ */
+export function delegatedRegistrationFields<T extends { creatorWorkspaceId: string }>(
+  config: DelegatedWorkConfig,
+  delegation: T | undefined
+): Partial<T> & { createdByDelegatedWork?: true } {
+  if (delegation == null) return {};
+  return { ...delegation, ...delegatedWorkStampOf(config, delegation.creatorWorkspaceId) };
+}
+
+/**
+ * The stamp a rewrite of an existing row keeps from it: the row's own, and no key when it has
+ * none, so a metadata round trip neither lifts a stamp nor adds one.
+ */
+export function keptDelegatedWorkStamp(row: Workspace): { createdByDelegatedWork?: true } {
+  return row.createdByDelegatedWork === true ? { createdByDelegatedWork: true } : {};
+}
+
+/**
  * Removal of `removedId`: when it runs delegated work, every workspace that names it as its
  * creator is stamped createdByDelegatedWork. Removal moves those workspaces up
  * (relinkCreatedWorkspaces), possibly to a creator that runs no delegated work, so without the
@@ -55,11 +75,19 @@ export function keepDelegatedWorkOfCreatedWorkspaces(
 }
 
 /**
- * Load and save repair of the stamp. It is monotone, so any value other than `true` (hand edit,
- * corruption) reads as `true`: a damaged stamp can only refuse a durable watcher, never allow one.
+ * Load and save repair of the stamp. Only a missing key (or one an in-memory write left
+ * undefined, which JSON drops) reads as unstamped. It is monotone, so any other value than
+ * `true` (a hand edit such as false, null or "yes", or corruption) reads as `true`: a damaged
+ * stamp can only refuse a durable watcher, never allow one, and deleting the key is the one way to
+ * lift it.
  */
 export function normalizeDelegatedWorkStamp(workspace: Workspace): Workspace {
-  if (!Object.hasOwn(workspace, "createdByDelegatedWork")) return workspace;
   const stamp: unknown = workspace.createdByDelegatedWork;
-  return stamp === true ? workspace : { ...workspace, createdByDelegatedWork: true };
+  if (stamp === true) return workspace;
+  if (stamp === undefined) {
+    if (!Object.hasOwn(workspace, "createdByDelegatedWork")) return workspace;
+    const { createdByDelegatedWork: _absent, ...rest } = workspace;
+    return rest;
+  }
+  return { ...workspace, createdByDelegatedWork: true };
 }

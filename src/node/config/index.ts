@@ -138,7 +138,12 @@ import { isProviderAutoRouteEligible } from "@/node/utils/providerRequirements";
 import { getContainerName as getDockerContainerName } from "@/node/runtime/DockerRuntime";
 import { deriveProjectHierarchy } from "@/common/utils/subProjects";
 import { backfillCreatorWorkspaceIds, relinkCreatedWorkspaces } from "./creatorWorkspaceIds";
-import { keepDelegatedWorkOfCreatedWorkspaces, normalizeDelegatedWorkStamp } from "./delegatedWork";
+import {
+  delegatedRegistrationFields,
+  keepDelegatedWorkOfCreatedWorkspaces,
+  keptDelegatedWorkStamp,
+  normalizeDelegatedWorkStamp,
+} from "./delegatedWork";
 import {
   keepIsolationOfCreatedWorkspaces,
   normalizeInheritedMessagingIsolation,
@@ -5936,8 +5941,8 @@ export class Config {
           delegatedCreation: existing.delegatedCreation,
           // Written only at birth (#5569): kept from the row, never taken from metadata.
           bornWithoutDelegation: existing.bornWithoutDelegation,
-          // Monotone and server-owned: a metadata round trip never lifts the stamp.
-          createdByDelegatedWork: existing.createdByDelegatedWork,
+          // Monotone and server-owned: kept from the row, never taken from metadata.
+          ...keptDelegatedWorkStamp(existing),
           // Monotone (#5174): a metadata round trip never un-marks a migrated plan.
           remotePlanMigrated: existing.remotePlanMigrated,
         };
@@ -5950,7 +5955,8 @@ export class Config {
           ...(options.unrelatedWorkspaceConsentPending === true
             ? { unrelatedWorkspaceConsentPending: true as const }
             : {}),
-          ...options.delegation,
+          // The delegation with its birth stamp, in the same write, as create() writes them.
+          ...delegatedRegistrationFields(config, options.delegation),
         });
       }
 
