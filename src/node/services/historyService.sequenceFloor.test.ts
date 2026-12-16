@@ -231,6 +231,27 @@ describe("historySequence floor", () => {
     expect(await nextSequence(restart())).toBe(3);
   });
 
+  // macOS fails the open of a socket with EOPNOTSUPP, not Linux's ENXIO (the open(2) man page),
+  // so a socket at the floor path there must read as no floor too.
+  test("an open of the floor that fails with EOPNOTSUPP does not break allocation", async () => {
+    await seed();
+    const files: typeof store.files = {
+      ...store.files,
+      promises: {
+        ...store.files.promises,
+        open: ((target, ...rest) =>
+          String(target) === floorPath()
+            ? Promise.reject(
+                Object.assign(new Error("EOPNOTSUPP: operation not supported on socket, open"), {
+                  code: "EOPNOTSUPP",
+                })
+              )
+            : store.files.promises.open(target, ...rest)) as typeof store.files.promises.open,
+      },
+    };
+    expect(await nextSequence(new HistoryService(store.config, files))).toBe(3);
+  });
+
   // No open reads a Unix socket (ENXIO), and a socket holds no floor, so it reads as none.
   test("a socket in place of the floor file does not break allocation", async () => {
     await seed();
