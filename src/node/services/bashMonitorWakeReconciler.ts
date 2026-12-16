@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
-import { batchedDelegatedWork, delegatedWorkField } from "@/node/config/delegatedWork";
+import {
+  batchedDelegatedWork,
+  batchedWorkspaceTurnHandle,
+  delegatedWorkField,
+  workspaceTurnHandleField,
+} from "@/node/config/delegatedWork";
 
 import { BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import type { BashMonitorWakeDisplayRecord, MuxMessageMetadata } from "@/common/types/message";
@@ -107,6 +112,8 @@ export interface BashMonitorProcessSnapshot {
   matchesCount?: number;
   /** BackgroundProcess.delegatedWork; absent when unknown (a row an older build wrote). */
   delegatedWork?: boolean;
+  /** BackgroundProcess.workspaceTurnHandleId, in memory only: a registry row has none. */
+  workspaceTurnHandleId?: string;
 }
 
 export type BashMonitorWakeDeliveryState =
@@ -222,6 +229,7 @@ interface DerivedSignal {
   retired: boolean;
   watcher?: Pick<DurableWatcherSpec, "context">;
   delegatedWork?: boolean;
+  workspaceTurnHandleId?: string;
 }
 
 interface DispatchState {
@@ -589,6 +597,9 @@ function buildMetadata(
   return {
     type: "bash-monitor-wake",
     ...delegatedWorkField(batchedDelegatedWork(signals.map((signal) => signal.delegatedWork))),
+    ...workspaceTurnHandleField(
+      batchedWorkspaceTurnHandle(signals.map((signal) => signal.workspaceTurnHandleId))
+    ),
     records: signals.map((signal) => ({
       processId: signal.processId,
       wakeUpdatedAt: wakeUpdatedAt(signal),
@@ -1026,13 +1037,14 @@ export class BashMonitorWakeReconciler {
   /**
    * Ends every exit wake of this owner's processes: those still running and those that exited
    * with the wake undelivered, as consumeForStop does (see WorkspaceHost.retireExitWakes), and
-   * withdraws an in-flight wake that may carry one. Monitors keep their wakes. Returns the ended
-   * wakes that were owed: those of an exit of the process's own.
+   * withdraws an in-flight wake that may carry one. Monitors keep their wakes. With `only`, ends
+   * just the wakes of those processes (ExitWakeScope). Returns the ended wakes that were owed:
+   * those of an exit of the process's own.
    */
-  retireExitWakes(ownerWorkspaceId: string): RetiredExitWake[] {
+  retireExitWakes(ownerWorkspaceId: string, only?: ReadonlySet<string>): RetiredExitWake[] {
     const live = this.args.processManager
       .pullMonitorWakeSignals(ownerWorkspaceId)
-      .filter(canStillWake);
+      .filter((snapshot) => canStillWake(snapshot) && (only?.has(snapshot.processId) ?? true));
     if (live.length === 0) return [];
     this.abortDispatch(ownerWorkspaceId);
     for (const snapshot of live) {
@@ -1282,6 +1294,7 @@ export class BashMonitorWakeReconciler {
       retired: snapshot.retired,
       ...(snapshot.durable != null ? { watcher: { context: snapshot.durable.context } } : {}),
       ...delegatedWorkField(snapshot.delegatedWork),
+      ...workspaceTurnHandleField(snapshot.workspaceTurnHandleId),
     };
   }
 

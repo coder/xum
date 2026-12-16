@@ -381,6 +381,11 @@ export interface ToolConfiguration {
    * durable watcher.
    */
   delegatedWork?: boolean;
+  /**
+   * The handle of the delegated workspace turn this stream runs (its workspace-turn correlation):
+   * the background processes it spawns are that turn's own (BackgroundProcess.workspaceTurnHandleId).
+   */
+  workspaceTurnHandleId?: string;
   /** A scratch chat (no repository). */
   scratchWorkspace?: boolean;
   /** Experiments inherited from parent (for subagent spawning) */

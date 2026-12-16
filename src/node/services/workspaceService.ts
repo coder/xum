@@ -468,6 +468,7 @@ import type {
   MonitorStoppedPayload,
   OutputShownPayload,
   RunningExitWakeProcess,
+  ExitWakeScope,
 } from "@/node/services/backgroundProcessManager";
 import {
   BashMonitorRegistryStore,
@@ -11820,8 +11821,11 @@ export class WorkspaceService
     return await this.externalEditors.hasExternalEditorOpen(workspaceId);
   }
 
-  listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[] {
-    return this.backgroundProcessManager.listRunningExitWakeProcesses(workspaceId);
+  listRunningExitWakeProcesses(
+    workspaceId: string,
+    scope?: ExitWakeScope
+  ): RunningExitWakeProcess[] {
+    return this.backgroundProcessManager.listRunningExitWakeProcesses(workspaceId, scope);
   }
 
   /**
@@ -11842,8 +11846,13 @@ export class WorkspaceService
     );
   }
 
-  retireExitWakes(workspaceId: string): RetiredExitWake[] {
-    return this.bashMonitorWakeReconciler.retireExitWakes(workspaceId);
+  retireExitWakes(workspaceId: string, scope?: ExitWakeScope): RetiredExitWake[] {
+    return this.bashMonitorWakeReconciler.retireExitWakes(
+      workspaceId,
+      scope != null
+        ? this.backgroundProcessManager.listExitWakeScopeProcessIds(workspaceId, scope)
+        : undefined
+    );
   }
 
   /**

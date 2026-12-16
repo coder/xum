@@ -1388,23 +1388,24 @@ interface LiveWorkspaceTurnRegistration {
  */
 class LiveWorkspaceTurnRegistrations extends Map<string, LiveWorkspaceTurnRegistration> {
   constructor(
-    private readonly onRegistered: (workspaceId: string) => void,
-    private readonly onReleased: (workspaceId: string) => void
+    private readonly onRegistered: (workspaceId: string, replacedHandleId?: string) => void,
+    private readonly onReleased: (workspaceId: string, handleId: string) => void
   ) {
     super();
   }
 
   override set(workspaceId: string, registration: LiveWorkspaceTurnRegistration): this {
     // An update of the live turn (e.g. marking it accepted) is not a new turn.
-    const isNewTurn = super.get(workspaceId)?.handleId !== registration.handleId;
+    const replaced = super.get(workspaceId)?.handleId;
     super.set(workspaceId, registration);
-    if (isNewTurn) this.onRegistered(workspaceId);
+    if (replaced !== registration.handleId) this.onRegistered(workspaceId, replaced);
     return this;
   }
 
   override delete(workspaceId: string): boolean {
+    const released = super.get(workspaceId);
     const deleted = super.delete(workspaceId);
-    if (deleted) this.onReleased(workspaceId);
+    if (released != null) this.onReleased(workspaceId, released.handleId);
     return deleted;
   }
 }
@@ -1732,8 +1733,10 @@ export class WorkspaceTurnManager {
   parallelSlotRecheckMs = 10_000;
   private parallelSlotRecheck: ReturnType<typeof setInterval> | undefined;
   private readonly activeWorkspaceTurnHandleByWorkspaceId = new LiveWorkspaceTurnRegistrations(
-    (workspaceId) => this.taskHost.onWorkspaceTurnRegistered(workspaceId),
-    (workspaceId) => this.taskHost.onWorkspaceTurnRegistrationReleased(workspaceId)
+    (workspaceId, replacedHandleId) =>
+      this.taskHost.onWorkspaceTurnRegistered(workspaceId, replacedHandleId),
+    (workspaceId, handleId) =>
+      this.taskHost.onWorkspaceTurnRegistrationReleased(workspaceId, handleId)
   );
   private lastWorkspaceTurnCreatedAtMs = 0;
   private readonly taskHandleStore: TaskHandleStore;
