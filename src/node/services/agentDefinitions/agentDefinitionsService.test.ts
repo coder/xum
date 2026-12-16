@@ -326,6 +326,15 @@ describe("agentDefinitionsService", () => {
       creator: "root" as const,
       marked: true,
     },
+    // Removing the sub-agent moved the workspace up to the owner; its row's stamp still says so.
+    {
+      chat: "a stamped workspace whose sub-agent was removed",
+      experiment: true,
+      meta: { creatorWorkspaceId: "owner" },
+      creator: "root" as const,
+      stamped: true,
+      marked: false,
+    },
   ])("the agent list of $chat marks bash-only refusals: $marked", async (scenario) => {
     using project = new DisposableTempDir("agent-list-bash-only");
     using home = new DisposableTempDir("agent-list-bash-only-home");
@@ -353,7 +362,10 @@ describe("agentDefinitionsService", () => {
       const workspaces = [
         row("owner"),
         row("sub", { parentWorkspaceId: "owner", creatorWorkspaceId: "owner" }),
-        row(metadata.id, scenario.meta),
+        row(metadata.id, {
+          ...scenario.meta,
+          ...(scenario.stamped === true ? { createdByDelegatedWork: true } : {}),
+        }),
       ];
       await fs.writeFile(
         path.join(home.path, "config.json"),
