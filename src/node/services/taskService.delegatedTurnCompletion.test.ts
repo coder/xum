@@ -9,6 +9,7 @@ import type { StreamEndEvent } from "@/common/types/stream";
 import type { WorkspaceMetadata } from "@/common/types/workspace";
 import type { TaskService } from "@/node/services/taskService";
 import { TaskHandleStore } from "@/node/services/taskHandleStore";
+import { MAX_TASK_RECOVERY_ATTEMPTS } from "@/node/services/taskStructuredOutput";
 import {
   createAIServiceMocks,
   createTestConfig,
@@ -261,9 +262,6 @@ describe("delegated turn completion parity", () => {
     }).toEqual({ askedToFinish: true, status: work.openStatus });
   });
 
-  /** The sub-agent path's MAX_TASK_RECOVERY_ATTEMPTS, which taskService.ts does not export. */
-  const RECOVERY_BUDGET = 5;
-
   // The sub-agent path's recovery budget (MAX_TASK_RECOVERY_ATTEMPTS prompts) bounds a turn too,
   // and work that uses it up fails as a sub-agent fails. The two paths are compared with each
   // other, so the turn must reproduce the sub-agent's status and error text, not a copy of them.
@@ -272,7 +270,7 @@ describe("delegated turn completion parity", () => {
     for (const delegation of DELEGATION_PATHS) {
       const work = await startDelegatedWork[delegation](path.join(rootDir, delegation));
       // One ending more than the budget prompts for.
-      for (let ending = 1; ending <= RECOVERY_BUDGET + 1; ending++) {
+      for (let ending = 1; ending <= MAX_TASK_RECOVERY_ATTEMPTS + 1; ending++) {
         await endStream(work, {
           messageId: `msg-unfinished-${ending}`,
           finishReason: "stop",
@@ -287,7 +285,7 @@ describe("delegated turn completion parity", () => {
       });
     }
     const [subAgent, turn] = outcomes;
-    expect(subAgent).toMatchObject({ prompts: RECOVERY_BUDGET, status: "error" });
+    expect(subAgent).toMatchObject({ prompts: MAX_TASK_RECOVERY_ATTEMPTS, status: "error" });
     expect(turn).toEqual(subAgent);
   });
 

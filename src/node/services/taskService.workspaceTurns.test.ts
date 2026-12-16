@@ -1216,24 +1216,6 @@ describe("TaskService", () => {
     expect(await terminalAttentionStore.listPending(parentId)).toHaveLength(1);
   });
 
-  test("workspace-turn stream-end with non-stop finish marks the handle error", async () => {
-    const { parentId, taskService } = await startWorkspaceTurnForTest(rootDir);
-
-    await streamEnd(
-      taskService,
-      workspaceTurnStreamEndEvent(parentId, "msg_truncated", "Partial", { finishReason: "length" })
-    );
-
-    const snapshot = await workspaceTurnSnapshot(taskService, parentId);
-    expect(snapshot).toMatchObject({
-      status: "error",
-      workspaceId: "childworkspace",
-      messageId: "msg_truncated",
-      error: "Workspace turn ended before completion (finishReason: length)",
-    });
-    expect(snapshot?.reportMarkdown).toBeUndefined();
-  });
-
   test("workspace-turn tool-calls stream-end defers to a queued wake continuation", async () => {
     // A queued bash-monitor wake cuts the correlated stream at a tool boundary
     // (finishReason "tool-calls") while the child seamlessly continues the

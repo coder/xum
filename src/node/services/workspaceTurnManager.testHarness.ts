@@ -128,6 +128,9 @@ function createWorkspaceTurnManagerHost(
     heldWorkspaceTurnCorrelation: () => undefined,
     isDescendantAgentTaskInConfig: isDescendant,
     isForegroundAwaiting: (workspaceId) => foregroundAwaitCounts.has(workspaceId),
+    // Without TaskService's agent discovery only the built-in plan agent is plan-like, and no
+    // plan file is read; suites that need either use createTaskServiceStack.
+    isPlanLikeAgentInWorkspace: (_workspaceId, agentId) => Promise.resolve(agentId === "plan"),
     latchWorkspaceStopsInProgress: () => () => undefined,
     listActiveBackgroundWorkflowRunIds: async (workspaceId, referencedRunIds) => {
       if (referencedRunIds.length === 0) return [];
@@ -167,6 +170,7 @@ function createWorkspaceTurnManagerHost(
       waiters.add(waiter);
       foregroundWaiters.set(workspaceId, waiters);
     },
+    readProposedPlan: () => Promise.resolve(null),
     releaseRetainedStopLatches: () => undefined,
     resolveWorkspaceAISettings,
     scheduleMaybeStartQueuedTasks: () => undefined,

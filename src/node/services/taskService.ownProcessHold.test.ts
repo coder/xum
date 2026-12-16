@@ -990,8 +990,8 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         expect(reports[1]).toStartWith(HELD_REPLY);
       });
 
-      // Only a reply waits: a turn cut off before it completed fails the delegated turn at once,
-      // as it would with no job running.
+      // Only a reply waits: a turn cut off before it completed has none to hold, so its work is
+      // asked to finish on the same handle at once, as it would be with no job running.
       test("a turn cut off at the output limit is no reply to hold", async () => {
         const ctx = await setUp();
         await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
@@ -1010,7 +1010,15 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
           parts: [{ type: "text", text: "The API check is runn" }],
         });
         await ctx.settle();
-        expect(await turn.status()).toBe("error");
+        const prompt = ctx.sendMessage.mock.calls.find(
+          ([workspaceId, content]) =>
+            workspaceId === CHILD &&
+            content.includes("Your stream ended without a final assistant response")
+        );
+        // The prompt continues the same delegated turn, and its turn is the child's live work.
+        expect(prompt?.[2]).toMatchObject({ muxMetadata: turn.muxMetadata });
+        ctx.runtime.busy = true;
+        expect(await turn.status()).toBe("running");
         expect(ctx.taskService.heldWorkspaceTurnCorrelation(CHILD)).toBeUndefined();
         await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
         expect(ctx.nudges()).toHaveLength(0);

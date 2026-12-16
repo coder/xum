@@ -1122,6 +1122,11 @@ export interface WorkspaceTurnTaskHost {
     taskId: string
   ): boolean;
   isForegroundAwaiting(workspaceId: string): boolean;
+  /**
+   * Whether `agentId` is plan-like (has propose_plan in its chain) as the workspace resolves it:
+   * the probe a sub-agent's stream end uses, applied to the agent a delegated turn's stream ran.
+   */
+  isPlanLikeAgentInWorkspace(workspaceId: string, agentId: string): Promise<boolean>;
   latchWorkspaceStopsInProgress(workspaceIds: readonly string[]): () => void;
   listActiveBackgroundWorkflowRunIds(
     workspaceId: string,
@@ -1159,6 +1164,15 @@ export interface WorkspaceTurnTaskHost {
     workspaceId: string,
     waiter: BackgroundableForegroundWaiter
   ): void;
+  /**
+   * The workspace's plan for a successful propose_plan: the non-empty file at the workspace's own
+   * canonical plan path (never `proposedPlanPath`, the model's claim), or null without one. The
+   * read a plan sub-agent's report uses.
+   */
+  readProposedPlan(
+    workspaceId: string,
+    proposedPlanPath: string
+  ): Promise<{ content: string; path: string } | null>;
   releaseRetainedStopLatches(workspaceId: string): void;
   resolveWorkspaceAISettings(
     workspace: {
