@@ -11,7 +11,8 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { MockLanguageModelV3 } from "ai/test";
 import { createMuxMessage, type MuxMessageMetadata } from "@/common/types/message";
-import { Ok } from "@/common/types/result";
+import { Err, Ok } from "@/common/types/result";
+import assert from "@/common/utils/assert";
 import { createConfigStores } from "@/node/config";
 import { HistoryService } from "@/node/services/historyService";
 import type {
@@ -194,18 +195,24 @@ function correlationOf(workspaceId: string, muxMetadata: unknown): string {
 }
 
 /** Xum starts on that state, as the server and the desktop app do; returns what it did. */
+type PreviousRun = Awaited<ReturnType<typeof previousRun>>;
+/** Runs just before startup, once every spy of the fixture is in place. */
+type BeforeStartup = (
+  manager: WorkspaceTurnManager,
+  container: ServiceContainer,
+  previous: PreviousRun
+) => void | Promise<void>;
+
 async function restart(
   turns: readonly RunningTurn[],
   disposable: boolean,
-  beforeStartup?: (manager: WorkspaceTurnManager) => void
+  beforeStartup?: BeforeStartup,
+  /** The state an earlier restart of this row left, instead of a fresh previous run. */
+  earlier?: PreviousRun
 ) {
-  const { stores, projectPath } = await previousRun(turns, disposable);
+  const previous = earlier ?? (await previousRun(turns, disposable));
+  const { stores, projectPath } = previous;
   services = new ServiceContainer(stores);
-  beforeStartup?.(
-    (
-      services.taskService as unknown as { getWorkspaceTurnManager(): WorkspaceTurnManager }
-    ).getWorkspaceTurnManager()
-  );
   const targets = new Set(turns.map((turn) => turn.workspaceId));
   const model = streamsUntilAbortedModel();
   const factory = (services.aiService as unknown as { providerModelFactory: ProviderModelFactory })
@@ -247,6 +254,13 @@ async function restart(
   });
 
   const container = services;
+  await beforeStartup?.(
+    (
+      container.taskService as unknown as { getWorkspaceTurnManager(): WorkspaceTurnManager }
+    ).getWorkspaceTurnManager(),
+    container,
+    previous
+  );
   const startup = container.initializeCore().then(() => container.runStartupHousekeeping());
   // Bounded, so startup that waits forever fails the row instead of hanging it.
   const startupSettled = await Promise.race([
@@ -278,6 +292,7 @@ async function restart(
     if (await container.taskService.isWorkspaceHardStopped(target)) stopped.push(target);
   }
   return {
+    previous,
     store,
     /** Targets a hard Stop holds after the restart. */
     stopped,
@@ -346,7 +361,7 @@ test("a restart settles a turn whose target's history never answers and continue
     });
   });
   const { store, live, ...seen } = outcome;
-  expect(seen).toEqual({
+  expect(seen).toMatchObject({
     startupSettled: true,
     statuses: { [HANDLE]: "interrupted", [SIBLING_HANDLE]: "running" },
     turnStreams: [`${SIBLING_TARGET}:${SIBLING_HANDLE}`],
@@ -394,6 +409,138 @@ test("a restart sends no prompt to a turn deferred on a nested disposable turn, 
     sent: [`${INNER_TARGET}:${INNER_HANDLE}`],
     turnStreams: [`${INNER_TARGET}:${INNER_HANDLE}`],
     removed: [],
+  });
+}, 40_000);
+
+/** A workspace's persisted hard Stop, stamped now (after every row its history holds). */
+async function stampHardStop(previous: PreviousRun, workspaceId: string) {
+  await previous.stores.config.editConfig((cfg) => {
+    const row = cfg.projects
+      .get(previous.projectPath)
+      ?.workspaces.find((workspace) => workspace.id === workspaceId);
+    assert(row != null, `workspace ${workspaceId} must exist`);
+    row.hardStoppedAt = new Date().toISOString();
+    return cfg;
+  });
+}
+
+// Another backend's Stop holds the handle's publication lock when the restart charges the turn:
+// the charge waits for it, reads the Stop, and sends nothing.
+test("a restart's charge of a turn waits for a Stop another backend is writing, and the Stop wins", async () => {
+  let releaseStop = () => undefined as void;
+  const outcome = await restart([TURN], true, async (_manager, _container, previous) => {
+    const otherBackend = new TaskHandleStore(previous.stores.config);
+    const held = Promise.withResolvers<void>();
+    const released = new Promise<void>((resolve) => (releaseStop = resolve));
+    void otherBackend.withWorkspaceTurnPublicationLock(HANDLE, async (lock) => {
+      held.resolve();
+      await released;
+      const record = await otherBackend.getWorkspaceTurn(OWNER, HANDLE);
+      assert(record != null, "the turn's handle must exist");
+      await lock.assertStillOwned();
+      await otherBackend.upsertWorkspaceTurn({
+        ...record,
+        status: "interrupted",
+        updatedAt: new Date().toISOString(),
+      });
+    });
+    await held.promise;
+    // Long enough for the restart to reach the charge; the Stop is written while it waits.
+    setTimeout(() => releaseStop(), 2_000);
+  });
+  expect({
+    status: outcome.statuses[HANDLE],
+    sendsIntoTarget: outcome.sent.filter((send) => send.startsWith(`${TARGET}:`)),
+    turnStreams: outcome.turnStreams,
+  }).toEqual({ status: "interrupted", sendsIntoTarget: [], turnStreams: [] });
+}, 40_000);
+
+// The restart prompt is accepted, then its stream cannot start (the model cannot be created): the
+// turn ends as a launch that fails there does, its handle no longer counts live, and the owner
+// hears of it.
+test("a restart prompt whose stream cannot start settles the turn and tells its owner", async () => {
+  let registered: unknown = "unread";
+  let manager: WorkspaceTurnManager | undefined;
+  const outcome = await restart([TURN], true, (turnManager, container) => {
+    manager = turnManager;
+    const factory = (
+      container.aiService as unknown as { providerModelFactory: ProviderModelFactory }
+    ).providerModelFactory;
+    spyOn(factory, "resolveAndCreateModel").mockImplementation(() =>
+      Promise.resolve(Err({ type: "unknown" as const, raw: "the model cannot be created" }))
+    );
+  });
+  registered = (
+    manager as unknown as {
+      activeWorkspaceTurnHandleByWorkspaceId: { get(workspaceId: string): unknown };
+    }
+  ).activeWorkspaceTurnHandleByWorkspaceId.get(TARGET);
+  expect({
+    status: outcome.statuses[HANDLE],
+    registered,
+    ownerTold: outcome.sent.includes(`${OWNER}:uncorrelated`),
+  }).toEqual({ status: "error", registered: undefined, ownerTold: true });
+}, 40_000);
+
+// Shutdown while the restart decides its first turn: that turn's send fails for the shutdown, and
+// it and the later turn are left running for the next startup, which re-drives both.
+test("a restart that shuts down while it decides a turn leaves both turns to the next restart", async () => {
+  let firstManager: WorkspaceTurnManager | undefined;
+  const first = await restart([TURN, SIBLING_TURN], true, (manager, container) => {
+    firstManager = manager;
+    // The user quits as the first restart prompt goes out: shutdown aborts startup's work
+    // (ServiceContainer.dispose's first step), and the send fails for it.
+    const shutdown = (container as unknown as { startupHousekeepingAbort: AbortController })
+      .startupHousekeepingAbort;
+    spyOn(container.workspaceService, "sendMessage").mockImplementation(() => {
+      shutdown.abort();
+      return Promise.resolve(Err({ type: "unknown" as const, raw: "Server is shutting down" }));
+    });
+  });
+  const afterShutdown = first.statuses;
+  await services?.dispose();
+  await services?.shutdown();
+  services = undefined;
+  mock.restore();
+  // The process exits, and its live-owner locks go with it.
+  const ownerLocks = (
+    firstManager as unknown as { turnOwnerLocks: Map<string, () => Promise<void>> }
+  ).turnOwnerLocks;
+  for (const release of ownerLocks.values()) await release();
+  const next = await restart([TURN, SIBLING_TURN], true, undefined, first.previous);
+  expect({
+    afterShutdown,
+    next: {
+      statuses: next.statuses,
+      sent: next.sent.filter((send) => !send.startsWith(`${OWNER}:`)),
+    },
+  }).toEqual({
+    afterShutdown: { [HANDLE]: "running", [SIBLING_HANDLE]: "running" },
+    next: {
+      statuses: { [HANDLE]: "running", [SIBLING_HANDLE]: "running" },
+      sent: [`${TARGET}:${HANDLE}`, `${SIBLING_TARGET}:${SIBLING_HANDLE}`],
+    },
+  });
+}, 90_000);
+
+// The root owner's hard Stop was stamped, but the previous run ended before the Stop reached the
+// turns under it: the outer turn (deferred on the nested one) and the nested turn its target runs
+// are both still running. Neither is re-driven: the outer turn settles interrupted, and its
+// disposable target's removal takes the nested turn's handle (that target owns it) with it.
+test("a restart re-drives no turn under a stopped root owner, nested or deferred", async () => {
+  const outcome = await restart(
+    [{ ...TURN, deferredEnding: "outer-ending" }, INNER_TURN],
+    true,
+    (_manager, _container, previous) => stampHardStop(previous, OWNER)
+  );
+  expect({
+    sendsIntoTargets: outcome.sent.filter((send) => !send.startsWith(`${OWNER}:`)),
+    turnStreams: outcome.turnStreams,
+    statuses: outcome.statuses,
+  }).toEqual({
+    sendsIntoTargets: [],
+    turnStreams: [],
+    statuses: { [HANDLE]: "interrupted", [INNER_HANDLE]: undefined },
   });
 }, 40_000);
 
