@@ -50,6 +50,7 @@ _Automated by the `<workflow-name>` workflow (GitHub Actions)._
 ## Before the first push of a fix
 
 - Find every other code path that reads the same input or makes the same decision: search for the function, the constant, the file name and the error text. Make each one agree with the fix and cover it with a test, or say in the PR body why it does not need the change. For a CI path filter, list every file the job reads (configs, `Makefile`, `package.json`, `bun.lock`, the workflow file) and check that a change to each one triggers the job.
+- For an iOS feature or route change, check **Try the demo**. Follow a badge or setting into its detail, exercise the action, then reopen it. Keep offline fixtures and updates in `ios/Xum/Demo/` consistent and cover the behavior in `ios/XumTests/Demo*`. If the action needs an external service, keep it unavailable and note that limit in the PR.
 - Asked to fix a CI failure: reproduce it locally and get it green there first.
 
 ## Readiness loop
