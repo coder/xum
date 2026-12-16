@@ -379,16 +379,17 @@ const ANY_LINE_BREAK = new RegExp(String.raw`[${LINE_BREAK_CHARS}]|\\[nr]`);
 
 /**
  * Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. A
- * key inside the segments glued to the last value is a key pair of its own, as on main: its value
+ * key inside the segments glued to an earlier value is a key pair of its own, as on main: its value
  * can lie past them (`password="a"'b'secret: <value>`).
  */
 function keyValueSpans(text: string, pattern: RegExp): Span[] {
   const spans: Span[] = [];
-  let valueEnd = 0;
+  let glueEnd = 0;
   for (const match of text.matchAll(pattern)) {
     const at = match.index + match[1].length;
-    valueEnd = keyValueEnd(text, match, valueEnd);
-    spans.push({ at, removed: valueEnd - at });
+    const end = keyValueEnd(text, match, glueEnd);
+    glueEnd = Math.max(glueEnd, end);
+    spans.push({ at, removed: end - at });
   }
   return spans;
 }
@@ -410,13 +411,13 @@ const QUOTED_VALUE_START = /["'\\]/;
 
 /**
  * Where the value of a key pattern's `match` in `text` ends, with the segments glued to it. A value
- * that ends inside the segments glued to the last value, which end at `glueEnd`, goes on with them
- * to their end, which reading again from inside them would find too: so each character of the
- * text is read for glued segments once.
+ * that ends inside the segments glued to an earlier value, which end at `glueEnd`, gets none of its
+ * own: the earlier value's marker goes over them, and a span to their end for each key inside them
+ * would have the passes over the spans read them once per key.
  */
 function keyValueEnd(text: string, match: RegExpExecArray, glueEnd: number): number {
   const end = match.index + match[0].length;
-  if (end <= glueEnd) return glueEnd;
+  if (end <= glueEnd) return end;
   if (!QUOTED_VALUE_START.test(text.charAt(match.index + match[1].length))) return end;
   GLUED_SEGMENTS.lastIndex = end;
   return GLUED_SEGMENTS.test(text) ? GLUED_SEGMENTS.lastIndex : end;
@@ -1164,7 +1165,7 @@ const KEY_VALUE_AT = new RegExp(SECRET_KEY_VALUE_PATTERN.source, "iy");
  */
 function keysFrom(text: string, from: number): KeyAt {
   let last: Span | undefined;
-  let valueEnd = 0;
+  let glueEnd = 0;
   let pos = from;
   return (at) => {
     for (;;) {
@@ -1177,11 +1178,13 @@ function keysFrom(text: string, from: number): KeyAt {
         continue;
       }
       const valueAt = match.index + match[1].length;
-      valueEnd = keyValueEnd(text, match, valueEnd);
-      last = { at: valueAt, removed: valueEnd - valueAt };
+      // A key inside the segments glued to an earlier key's quoted value reaches their end too.
+      glueEnd = Math.max(glueEnd, keyValueEnd(text, match, glueEnd));
+      last = { at: valueAt, removed: glueEnd - valueAt };
       pos = match.index + match[0].length;
     }
-    // A key read before the last ends before the last one's name, so before `at`.
+    // A key read before the last ends before the last one's name, so before `at`, or with the
+    // segments glued to its value, where the last one ends too.
     return last !== undefined && last.at <= at ? last : undefined;
   };
 }

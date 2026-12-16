@@ -3045,13 +3045,21 @@ describe("redactSecretLike", () => {
       "a long run behind a glued quoted segment",
       repeated("c", 100_000, { head: `password="a"'b'`, tail: `"` }),
     ],
-    // A key inside the segments glued to a key's quoted value ends with them, read once.
+    // A key inside the segments glued to a key's quoted value gets none of its own, so they are
+    // read once.
     [
       "keys inside the segments glued to a key's quoted value, before a run of dots",
       (fraction: number) =>
         `password="a"${`'y'token="z"`.repeat(Math.round(3_000 * fraction))}` +
         ".".repeat(Math.round(30_000 * fraction)),
     ],
+    // Keys whose values glue to the next key: a marker to the end of the glued segments for each
+    // key made the passes over the markers read the segments once per key.
+    [
+      "key pairs whose quoted values each have a glued segment",
+      repeated(`password="a"'b'`, 10_000),
+    ],
+    ["keys behind words, each value glued to the next word", repeated(`a"password="b"c`, 10_000)],
     [
       "keys behind words whose quoted values cross a line",
       repeated(`a"password="\nb"'x'\n`, 2_500),
