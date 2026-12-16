@@ -2003,6 +2003,25 @@ oracleProperty({
             { kind: "ordinary", form: 3 }
           ),
       },
+      // A JSON cookie key on the last line of a note escaped twice: its value's closing quote sits
+      // behind three backslashes, and the closes of the two strings around it follow at once
+      // (memorySecretRedaction.ts, followsClose). The quote and both closes stay. Only generated
+      // bases reached this close before, and they change with the shapes (the gap check of #8756).
+      {
+        name: "a JSON cookie key at the end of a note escaped twice",
+        enters: ["JSON-escaped note"],
+        build: (): NoteHistory => ({
+          lines: [
+            {
+              kind: "credential",
+              shape: shapeNamed("json cookie key at the end of its line"),
+              body: "BCDFGHJKLMNPQRSTVWXYZ0123",
+              lead: 0,
+            },
+          ],
+          layers: 2,
+        }),
+      },
     ],
   },
   resolve: resolveOrdinaryNote,
