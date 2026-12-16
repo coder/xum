@@ -48,7 +48,12 @@ const DELEGATION_PATHS: readonly DelegationPath[] = ["sub-agent", "workspace tur
 
 /** Delegated work whose stream a test ends. */
 interface DelegatedWork {
+  config: Config;
   taskService: TaskService;
+  /** The workspace that delegated the work. */
+  creatorWorkspaceId: string;
+  /** The ID the creator awaits: the sub-agent's workspace ID, or the turn's wst_ handle. */
+  taskId: string;
   /** The workspace the delegated work runs in. */
   workspaceId: string;
   /** Metadata a stream of this work carries (a turn's correlation, the agent it runs). */
@@ -61,12 +66,53 @@ interface DelegatedWork {
   openStatus: string;
 }
 
-function isRecoveryPromptTo(workspaceId: string, call: unknown[]): boolean {
-  return (
-    call[0] === workspaceId &&
-    typeof call[1] === "string" &&
-    call[1].includes(RECOVERY_PROMPT_MARKER)
+/** One stream end of the work: its metadata defaults to the work's own (see endStream). */
+interface Ending {
+  messageId: string;
+  finishReason?: StreamEndEvent["metadata"]["finishReason"];
+  parts: StreamEndEvent["parts"];
+  /** Replaces the work's stream metadata, e.g. with what a prompt's send carried. */
+  metadata?: Partial<StreamEndEvent["metadata"]>;
+}
+
+async function endStream(work: DelegatedWork, ending: Ending): Promise<void> {
+  await streamEnd(work.taskService, {
+    type: "stream-end",
+    workspaceId: work.workspaceId,
+    messageId: ending.messageId,
+    metadata: {
+      model: "openai:gpt-5.5-pro",
+      ...(ending.metadata ?? work.streamMetadata),
+      ...(ending.finishReason != null ? { finishReason: ending.finishReason } : {}),
+    },
+    parts: ending.parts,
+  });
+  await flushTerminalAttentionDrains(work.taskService);
+}
+
+/** The prompts sent to the work's workspace that contain `marker`. */
+function promptsTo(work: DelegatedWork, marker: string): unknown[][] {
+  return work.sendMessage.mock.calls.filter(
+    (call: unknown[]) =>
+      call[0] === work.workspaceId && typeof call[1] === "string" && call[1].includes(marker)
   );
+}
+
+/** The creator's view of the work: one non-blocking task_await, as the creator's tool runs it. */
+async function creatorAwait(work: DelegatedWork): Promise<Record<string, unknown> | undefined> {
+  const awaitTool = createTaskAwaitTool({
+    ...createTestToolConfig(work.config.rootDir, {
+      workspaceId: work.creatorWorkspaceId,
+      sessionsDir: path.join(work.config.sessionsDir, work.creatorWorkspaceId),
+    }),
+    taskService: work.taskService,
+    workspaceTurnManager: workspaceTurnManagerFor(work.taskService),
+  });
+  const awaited = (await awaitTool.execute!(
+    { task_ids: [work.taskId], timeout_secs: 0 },
+    mockToolCallOptions
+  )) as { results: Array<Record<string, unknown>> };
+  return awaited.results[0];
 }
 
 describe("delegated turn completion parity", () => {
@@ -78,10 +124,10 @@ describe("delegated turn completion parity", () => {
     await removeTaskServiceTestRoot(rootDir);
   });
 
-  /** A running explore sub-agent of a root workspace. */
-  async function startSubAgent(): Promise<DelegatedWork> {
-    const config = await createTestConfig(rootDir);
-    const projectPath = path.join(rootDir, "repo");
+  /** A running explore sub-agent of a root workspace, with its Xum root under `root`. */
+  async function startSubAgent(root = rootDir): Promise<DelegatedWork> {
+    const config = await createTestConfig(root);
+    const projectPath = path.join(root, "repo");
     const parentId = "parent-111";
     const childId = "child-222";
     await saveWorkspaces(
@@ -102,7 +148,10 @@ describe("delegated turn completion parity", () => {
     const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
     const { taskService } = createTaskServiceHarness(config, { workspaceService });
     return {
+      config,
       taskService,
+      creatorWorkspaceId: parentId,
+      taskId: childId,
       workspaceId: childId,
       streamMetadata: { agentId: "explore" },
       sendMessage,
@@ -111,14 +160,17 @@ describe("delegated turn completion parity", () => {
     };
   }
 
-  /** A running exec turn in a new workspace of a root workspace. */
-  async function startTurn(): Promise<DelegatedWork> {
-    const { parentId, taskService, workspaceMocks, created } =
-      await startWorkspaceTurnForTest(rootDir);
+  /** A running exec turn in a new workspace of a root workspace, with its Xum root under `root`. */
+  async function startTurn(root = rootDir): Promise<DelegatedWork> {
+    const { config, parentId, taskService, workspaceMocks, created } =
+      await startWorkspaceTurnForTest(root);
     // Only the turn's own prompt so far; what follows is the stream end's doing.
     workspaceMocks.sendMessage.mockClear();
     return {
+      config,
       taskService,
+      creatorWorkspaceId: parentId,
+      taskId: created.taskId,
       workspaceId: created.workspaceId,
       streamMetadata: {
         agentId: "exec",
@@ -131,18 +183,14 @@ describe("delegated turn completion parity", () => {
     };
   }
 
-  const startDelegatedWork: Record<DelegationPath, () => Promise<DelegatedWork>> = {
+  const startDelegatedWork: Record<DelegationPath, (root?: string) => Promise<DelegatedWork>> = {
     "sub-agent": startSubAgent,
     "workspace turn": startTurn,
   };
 
   // Endings that are not a final response: the model stopped early, said nothing, or the provider
   // did not say how the stream ended (a missing finish reason is no proof of a clean stop).
-  const UNFINISHED_ENDINGS: ReadonlyArray<{
-    ending: string;
-    finishReason: StreamEndEvent["metadata"]["finishReason"];
-    parts: StreamEndEvent["parts"];
-  }> = [
+  const UNFINISHED_ENDINGS: ReadonlyArray<Omit<Ending, "messageId"> & { ending: string }> = [
     {
       ending: "a length finish with text",
       finishReason: "length",
@@ -171,25 +219,42 @@ describe("delegated turn completion parity", () => {
   )("$delegation: $ending asks the work to finish on the same handle", async (row) => {
     const work = await startDelegatedWork[row.delegation]();
 
-    await streamEnd(work.taskService, {
-      type: "stream-end",
-      workspaceId: work.workspaceId,
-      messageId: "msg-unfinished",
-      metadata: {
-        model: "openai:gpt-5.5-pro",
-        ...work.streamMetadata,
-        ...(row.finishReason != null ? { finishReason: row.finishReason } : {}),
-      },
-      parts: row.parts,
-    });
-    await flushTerminalAttentionDrains(work.taskService);
+    await endStream(work, { messageId: "msg-unfinished", ...row });
 
     expect({
-      askedToFinish: work.sendMessage.mock.calls.some((call) =>
-        isRecoveryPromptTo(work.workspaceId, call)
-      ),
+      askedToFinish: promptsTo(work, RECOVERY_PROMPT_MARKER).length > 0,
       status: await work.readStatus(),
     }).toEqual({ askedToFinish: true, status: work.openStatus });
+  });
+
+  /** The sub-agent path's MAX_TASK_RECOVERY_ATTEMPTS, which taskService.ts does not export. */
+  const RECOVERY_BUDGET = 5;
+
+  // The sub-agent path's recovery budget (MAX_TASK_RECOVERY_ATTEMPTS prompts) bounds a turn too,
+  // and work that uses it up fails as a sub-agent fails. The two paths are compared with each
+  // other, so the turn must reproduce the sub-agent's status and error text, not a copy of them.
+  test("work that never finishes uses up the same recovery budget and fails the same way on both paths", async () => {
+    const outcomes: Array<{ prompts: number; status: unknown; error: unknown }> = [];
+    for (const delegation of DELEGATION_PATHS) {
+      const work = await startDelegatedWork[delegation](path.join(rootDir, delegation));
+      // One ending more than the budget prompts for.
+      for (let ending = 1; ending <= RECOVERY_BUDGET + 1; ending++) {
+        await endStream(work, {
+          messageId: `msg-unfinished-${ending}`,
+          finishReason: "stop",
+          parts: [],
+        });
+      }
+      const result = await creatorAwait(work);
+      outcomes.push({
+        prompts: promptsTo(work, RECOVERY_PROMPT_MARKER).length,
+        status: result?.status,
+        error: result?.error,
+      });
+    }
+    const [subAgent, turn] = outcomes;
+    expect(subAgent).toMatchObject({ prompts: RECOVERY_BUDGET, status: "error" });
+    expect(turn).toEqual(subAgent);
   });
 
   // ---------------------------------------------------------------------------------------------
@@ -223,71 +288,41 @@ describe("delegated turn completion parity", () => {
     return { [Symbol.asyncDispose]: () => fsPromises.rm(planPath, { force: true }) };
   }
 
-  /** The creator's view of a handle: one non-blocking task_await, as the creator's tool runs it. */
-  async function creatorAwait(
-    config: Config,
-    taskService: TaskService,
-    creatorWorkspaceId: string,
-    taskId: string
-  ): Promise<Record<string, unknown> | undefined> {
-    const awaitTool = createTaskAwaitTool({
-      ...createTestToolConfig(rootDir, {
-        workspaceId: creatorWorkspaceId,
-        sessionsDir: path.join(config.sessionsDir, creatorWorkspaceId),
-      }),
-      taskService,
-      workspaceTurnManager: workspaceTurnManagerFor(taskService),
-    });
-    const awaited = (await awaitTool.execute!(
-      { task_ids: [taskId], timeout_secs: 0 },
-      mockToolCallOptions
-    )) as { results: Array<Record<string, unknown>> };
-    return awaited.results[0];
-  }
-
   /**
-   * A stream end in which the agent's propose_plan succeeded. A plan agent requires propose_plan,
-   * so its stream stops at the tool's result (a required-tool stop) with no text after it.
+   * A stream end in which the agent's propose_plan succeeded and returned `planPath`. A plan agent
+   * requires propose_plan, so its stream stops at the tool's result (a required-tool stop) with no
+   * text after it.
    */
-  function proposePlanStreamEnd(
-    workspaceId: string,
-    metadata: Partial<StreamEndEvent["metadata"]>
-  ): StreamEndEvent {
+  function proposePlanEnding(planPath = "/tmp/test-plan.md"): Ending {
     return {
-      type: "stream-end",
-      workspaceId,
       messageId: "assistant-plan-output",
-      metadata: {
-        model: "openai:gpt-4o-mini",
-        finishReason: "tool-calls",
-        stopCause: { kind: "required-tool" },
-        ...metadata,
-      },
+      finishReason: "tool-calls",
       parts: [
         {
           type: "dynamic-tool",
           toolCallId: "propose-plan-call-1",
           toolName: "propose_plan",
           state: "output-available",
-          output: { success: true, planPath: "/tmp/test-plan.md" },
+          output: { success: true, planPath },
           input: { plan: "test plan" },
         },
       ],
     };
   }
 
-  /** A plan run whose propose_plan stream end a test delivers. */
-  interface PlanRun {
-    config: Config;
-    taskService: TaskService;
-    creatorWorkspaceId: string;
-    /** The ID the creator awaits: the sub-agent's workspace ID, or the turn's wst_ handle. */
-    taskId: string;
-    /** The workspace the plan agent runs in. */
-    workspaceId: string;
-    streamMetadata: Partial<StreamEndEvent["metadata"]>;
-    /** Where the plan agent's plan file lives (its workspace's canonical plan path). */
+  /** A running plan run: delegated work whose agent writes its plan to `planPath`. */
+  type PlanRun = DelegatedWork & {
+    /** The canonical plan path of the workspace the plan agent runs in. */
     planPath: string;
+  };
+
+  /** Ends a plan run's stream at a successful propose_plan (with the run's own metadata). */
+  async function endAtProposePlan(run: PlanRun, planPath?: string): Promise<void> {
+    const ending = proposePlanEnding(planPath);
+    await endStream(run, {
+      ...ending,
+      metadata: { ...run.streamMetadata, stopCause: { kind: "required-tool" } },
+    });
   }
 
   /** A running plan-like sub-agent (mirrors the handoffAndCleanup plan harness). */
@@ -330,7 +365,7 @@ describe("delegated turn completion parity", () => {
       runtimeConfig,
       namedWorkspacePath: childWorkspacePath,
     }));
-    const { workspaceService } = createWorkspaceServiceMocks({ getInfo });
+    const { workspaceService, sendMessage } = createWorkspaceServiceMocks({ getInfo });
     const { aiService } = createAIServiceMocks(config);
     const { taskService } = createTaskServiceHarness(config, { workspaceService, aiService });
     return {
@@ -339,7 +374,10 @@ describe("delegated turn completion parity", () => {
       creatorWorkspaceId: parentId,
       taskId: childId,
       workspaceId: childId,
-      streamMetadata: { agentId },
+      streamMetadata: { model: "openai:gpt-4o-mini", agentId },
+      sendMessage,
+      readStatus: () => Promise.resolve(findWorkspaceInConfig(config, childId)?.taskStatus),
+      openStatus: "awaiting_report",
       planPath: path.join(os.homedir(), ".xum", "plans", projectName, `${childName}.md`),
     };
   }
@@ -409,6 +447,8 @@ describe("delegated turn completion parity", () => {
       created.data.taskId
     );
     assert(record, "the turn's handle record must exist");
+    // Only the turn's own prompt so far; what follows is the stream end's doing.
+    sendMessage.mockClear();
     return {
       config,
       taskService,
@@ -416,9 +456,14 @@ describe("delegated turn completion parity", () => {
       taskId: created.data.taskId,
       workspaceId: created.data.workspaceId,
       streamMetadata: {
+        model: "openai:gpt-4o-mini",
         agentId,
         muxMetadata: workspaceTurnMuxMetadata(parentId, created.data.taskId, record.turnId),
       },
+      sendMessage,
+      readStatus: async () =>
+        (await workspaceTurnSnapshot(taskService, parentId, created.data.taskId))?.status,
+      openStatus: "running",
       planPath: path.join(os.homedir(), ".xum", "plans", target.projectName, `${target.name}.md`),
     };
   }
@@ -440,15 +485,9 @@ describe("delegated turn completion parity", () => {
     const run = await startPlanRun[row.delegation](row.agentId);
     await using _plan = await writePlan(run.planPath, PLAN_TEXT);
 
-    await streamEnd(run.taskService, proposePlanStreamEnd(run.workspaceId, run.streamMetadata));
-    await flushTerminalAttentionDrains(run.taskService);
+    await endAtProposePlan(run);
 
-    const result = await creatorAwait(
-      run.config,
-      run.taskService,
-      run.creatorWorkspaceId,
-      run.taskId
-    );
+    const result = await creatorAwait(run);
     expect({
       status: result?.status,
       reportMarkdown: result?.reportMarkdown,
