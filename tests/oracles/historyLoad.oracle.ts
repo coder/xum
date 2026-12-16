@@ -108,6 +108,18 @@
  * SessionLocks that refuse a lock already held, and records every read, every append's result and
  * each file's lines.
  *
+ * For every append, removal and rotation whose history write lock is reclaimed while it runs, the
+ * call leaves the session directory as the successor left it, but for removing its own temporary
+ * files, and an append or removal reclaimed before it changes chat.jsonl or the archive returns Err
+ * ("reclaimed lock"). Its histories are files of the grammar and appends, restarts and this build's
+ * removals, and only the last call is reclaimed: an append, a removal, or after a restart the
+ * provider read that rotates at load. The successor marks the holder dead, as a lock is lost
+ * in-process, takes the lock after one of the call's file system calls returns while the lock file
+ * exists, and appends one row to chat.jsonl, changing nothing else. The last append runs as
+ * appendToHistory, or as appendManyToHistory of one row, which replaces chat.jsonl whole
+ * (appendChat's atomic branch). An append reclaimed after it changed the files may return Ok
+ * because its receipt is best effort, and an Err would invite a replay of an accepted row.
+ *
  * Limits: reset floors come only from the two shapes above, so no other line holds reset evidence
  * and no reset row is over the line limit. An oversized message right after a garbage floor stays
  * excluded with the floor's unreadable run when its own JSON holds a `"reset"` value token or it
@@ -119,8 +131,8 @@
  * without raising the floor. No history calls deleteMessage, truncateAfterMessage of an archived
  * row or truncateHistory below 1.0, so the sequences law owns their own branches without judging
  * them. The driver runs one call at a time, so a call that acquires a held lock re-enters it. No
- * lock is contended, and outside the fail-closed law no file is replaced while a read runs and no
- * file system call fails.
+ * lock is contended but by the reclaimed-lock law's successor, and outside the fail-closed law no
+ * file is replaced while a read runs and no file system call fails.
  */
 
 import fc from "fast-check";
@@ -157,6 +169,9 @@ import { buildSessionLocks } from "@/node/services/sessionLocks/buildSessionLock
 import { SessionLocksNode } from "@/node/services/sessionLocks/nodeSessionLocks";
 import type { SessionLocks } from "@/node/services/sessionLocks/sessionLocks";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
+import { historyWriteLockPath } from "@/node/services/workspaceRemoval";
+import { acquireProcessFileLock } from "@/node/utils/concurrency/fileLock";
+import { markLockOwnerDead } from "@/node/utils/concurrency/fileLockTestHelpers";
 
 const WS = "ws";
 const MAX = Number.MAX_SAFE_INTEGER;
@@ -1174,6 +1189,8 @@ interface Root {
   restart: () => HistoryService;
   dir: string;
   root: string;
+  /** The file of the workspace's history write lock. */
+  lockPath: string;
   /** Charge the re-entries and leaked handles since the last call to `checkpoint`. */
   audit: (checkpoint: string) => void;
   audits: Audits;
@@ -1372,6 +1389,7 @@ async function openRoot(
     restart: () => new HistoryService(located, counted.files, locks),
     dir,
     root: created.tempDir,
+    lockPath: historyWriteLockPath(created.config.rootDir, WS),
     audit: (checkpoint) => {
       if (reentered.length > charged)
         audits.reentries.push(`${checkpoint}: ${reentered.slice(charged).join(", ")}`);
@@ -2154,22 +2172,20 @@ const opsHistory: fc.Arbitrary<OpsHistory> = fc.record({
 });
 /** The sequences law's grammar: appends, restarts and this build's removals, one op in five. */
 const MAX_FRESH_OPS = 4;
-const freshOpsHistory: fc.Arbitrary<OpsHistory> = fc.record({
-  ...fileFields,
-  ops: fc.array(
-    fc.record({
-      kind: fc.oneof(
-        { arbitrary: fc.nat({ max: SECOND_APPEND }), weight: 4 },
-        {
-          arbitrary: fc.constantFrom(...REMOVALS.map((_, index) => FIRST_REMOVAL + index)),
-          weight: 1,
-        }
-      ),
-      ...opFields,
-    }),
-    { minLength: 1, maxLength: MAX_FRESH_OPS }
-  ),
-});
+const freshOps: fc.Arbitrary<OpHistory[]> = fc.array(
+  fc.record({
+    kind: fc.oneof(
+      { arbitrary: fc.nat({ max: SECOND_APPEND }), weight: 4 },
+      {
+        arbitrary: fc.constantFrom(...REMOVALS.map((_, index) => FIRST_REMOVAL + index)),
+        weight: 1,
+      }
+    ),
+    ...opFields,
+  }),
+  { minLength: 1, maxLength: MAX_FRESH_OPS }
+);
+const freshOpsHistory: fc.Arbitrary<OpsHistory> = fc.record({ ...fileFields, ops: freshOps });
 
 interface AppendOp {
   kind: "append";
@@ -2389,6 +2405,170 @@ function explicitSequence(op: AppendOp, held: number): number | undefined {
   return UNSAFE_INPUTS[op.sequence];
 }
 
+/** What a reclaim during the last op left (`op <i>: reclaim`). */
+interface ReclaimRecord {
+  reclaimed: boolean;
+  /** At the reclaim, chat.jsonl or the archive differed from its bytes before the call. */
+  changedBefore: boolean;
+  /** The session directory's entries the call changed after the reclaim, by name. */
+  changedAfter: string[];
+}
+
+/** The row the successor appends to chat.jsonl once it holds the lock. */
+const SUCCESSOR_ROW = JSON.stringify({
+  id: "successor",
+  role: "user",
+  parts: [{ type: "text", text: "the successor's row" }],
+  metadata: {},
+});
+
+/** Each entry of a directory by name: a digest of a file's bytes, or what else it is. */
+async function snapshotDir(dir: string): Promise<Map<string, string>> {
+  const entries = new Map<string, string>();
+  for (const name of (await fs.readdir(dir).catch(() => [])).sort()) {
+    const target = path.join(dir, name);
+    const stat = await fs.lstat(target);
+    entries.set(
+      name,
+      stat.isFile()
+        ? createHash("sha256")
+            .update(await fs.readFile(target))
+            .digest("hex")
+        : stat.isSymbolicLink()
+          ? `link to ${await fs.readlink(target)}`
+          : "not a file"
+    );
+  }
+  return entries;
+}
+
+/**
+ * A successor that reclaims the history write lock in the middle of one call, the way a lock is
+ * lost in-process (fileLockTestHelpers' markLockOwnerDead: the holder's recorded owner becomes a
+ * dead pid): it takes the lock, appends a row to chat.jsonl and records the session directory.
+ * It acts once the call's `at`-th file system call returns, or the first later one while the lock
+ * file exists, so the call holds the lock it loses.
+ */
+class LockReclaim {
+  private armed = false;
+  private calls = 0;
+  private taken: Promise<void> | undefined;
+  private successor: AsyncDisposable | undefined;
+  private root: Root | undefined;
+  private before: { files: FileBytes; names: ReadonlySet<string> } | undefined;
+  private changedBefore = false;
+  private left = new Map<string, string>();
+
+  constructor(private readonly at: number) {}
+
+  /** The files layer that counts the call's file system calls and reclaims after one. */
+  readonly wrap = (files: SessionFiles): SessionFiles => {
+    const after =
+      <A extends unknown[], R>(call: (...args: A) => Promise<R>) =>
+      async (...args: A): Promise<R> => {
+        try {
+          return await call(...args);
+        } finally {
+          await this.afterCall();
+        }
+      };
+    const promises = { ...files.promises };
+    for (const [name, call] of Object.entries(files.promises))
+      if (typeof call === "function")
+        (promises as Record<string, unknown>)[name] = after(
+          (call as (...args: unknown[]) => Promise<unknown>).bind(files.promises)
+        );
+    return {
+      ...files,
+      promises,
+      writeFileAtomic: after(files.writeFileAtomic.bind(files)),
+      fsyncParentDirectory: after(files.fsyncParentDirectory.bind(files)),
+      ensurePrivateDir: after(files.ensurePrivateDir.bind(files)),
+    };
+  };
+
+  /** Counts from here: the last op is about to start. */
+  async arm(root: Root): Promise<void> {
+    this.root = root;
+    this.before = {
+      files: await readFiles(root),
+      names: new Set((await snapshotDir(root.dir)).keys()),
+    };
+    this.armed = true;
+  }
+
+  private async afterCall(): Promise<void> {
+    if (!this.armed || this.taken) return;
+    this.calls++;
+    if (this.calls < this.at || !this.root) return;
+    const held = await fs.access(this.root.lockPath).then(
+      () => true,
+      () => false
+    );
+    if (!held || this.taken) return;
+    this.taken = this.take(this.root);
+    await this.taken;
+  }
+
+  private async take(root: Root): Promise<void> {
+    const now = await readFiles(root);
+    const before = this.before?.files;
+    this.changedBefore =
+      before !== undefined &&
+      (!sameBytes(now.chat, before.chat) || !sameBytes(now.archive, before.archive));
+    await markLockOwnerDead(root.lockPath);
+    this.successor = await acquireProcessFileLock({
+      lockPath: root.lockPath,
+      timeoutMs: 1000,
+      label: "successor",
+    });
+    await fs.mkdir(root.dir, { recursive: true });
+    const torn = now.chat !== null && now.chat.length > 0 && now.chat[now.chat.length - 1] !== 10;
+    await fs.appendFile(
+      path.join(root.dir, CHAT_FILE_NAME),
+      `${torn ? "\n" : ""}${SUCCESSOR_ROW}\n`
+    );
+    this.left = await snapshotDir(root.dir);
+  }
+
+  /** Stops counting and records what the call changed after the reclaim. */
+  async settle(): Promise<ReclaimRecord> {
+    this.armed = false;
+    await this.taken;
+    if (!this.taken || !this.root)
+      return { reclaimed: false, changedBefore: false, changedAfter: [] };
+    const now = await snapshotDir(this.root.dir);
+    const names = this.before?.names ?? new Set<string>();
+    const changedAfter = [...new Set([...this.left.keys(), ...now.keys()])]
+      .filter(
+        (name) =>
+          this.left.get(name) !== now.get(name) &&
+          // A file the call made before the reclaim is its own to remove, but for a history file:
+          // the successor appended to chat.jsonl.
+          !(
+            !now.has(name) &&
+            !names.has(name) &&
+            !(HISTORY_FILES as readonly string[]).includes(name)
+          )
+      )
+      .sort();
+    await this.release();
+    return { reclaimed: true, changedBefore: this.changedBefore, changedAfter };
+  }
+
+  async release(): Promise<void> {
+    const successor = this.successor;
+    this.successor = undefined;
+    await successor?.[Symbol.asyncDispose]();
+  }
+}
+
+const HISTORY_FILES = [
+  CHAT_FILE_NAME,
+  CHAT_ARCHIVE_FILE_NAME,
+  HISTORY_SEQUENCE_FLOOR_FILE_NAME,
+] as const;
+
 /** What the driver records besides each append. */
 interface Drive {
   /** The reads at load and after each op; none, no read at all. */
@@ -2397,6 +2577,13 @@ interface Drive {
   files?: boolean;
   /** At the end, the calls that re-entered a lock or left a handle open. */
   audits?: boolean;
+  /**
+   * A successor reclaims the history write lock during the last op (LockReclaim), recorded at
+   * `op <i>: reclaim`; a last op that restarts runs the new service's first provider read, which
+   * rotates at load, at `op <i>: load`. With `batch`, a last op that appends on this backend runs
+   * as appendManyToHistory of its one row, which takes appendChat's atomic branch.
+   */
+  reclaim?: { at: number; batch: boolean };
 }
 
 /** Each op at `op <i>`, and what `drive` asks for at `load` and after each op. */
@@ -2405,7 +2592,8 @@ async function driveOps(
   observe: (checkpoint: string, value: unknown) => void,
   drive: Drive
 ): Promise<void> {
-  const root = await openRoot(plan);
+  const reclaim = drive.reclaim && new LockReclaim(drive.reclaim.at);
+  const root = await openRoot(plan, reclaim?.wrap);
   const after = async (service: HistoryService, label: string) => {
     if (drive.reads.length > 0)
       await observeReads(root, service, label, plan, observe, drive.reads);
@@ -2424,9 +2612,23 @@ async function driveOps(
     let held = plan.held;
     await after(service, "load");
     for (const [index, op] of plan.ops.entries()) {
+      const reclaimed = index === plan.ops.length - 1 ? reclaim : undefined;
+      await reclaimed?.arm(root);
       if (op.kind === "restart") {
         service = root.restart();
         restarts++;
+        if (reclaimed) {
+          const checkpoint = `op ${index}: load`;
+          const loaded = service;
+          const outcome = await attempt(
+            root,
+            checkpoint,
+            () => loaded.getHistoryFromLatestBoundary(WS),
+            (data) => data.map(fingerprint)
+          );
+          observe(checkpoint, outcome);
+          endIfHung(outcome);
+        }
       } else if (op.kind === "remove newest") await removeNewestRow(root);
       else if (op.kind === "removal") {
         const checkpoint = `op ${index}: ${op.method}`;
@@ -2448,10 +2650,14 @@ async function driveOps(
           root,
           checkpoint,
           () =>
-            (op.second ? (second ??= root.restart()) : service).appendToHistory(
-              WS,
-              message as unknown as Parameters<HistoryService["appendToHistory"]>[1]
-            ),
+            reclaimed && drive.reclaim?.batch
+              ? service.appendManyToHistory(WS, [
+                  message as unknown as Parameters<HistoryService["appendToHistory"]>[1],
+                ])
+              : (op.second ? (second ??= root.restart()) : service).appendToHistory(
+                  WS,
+                  message as unknown as Parameters<HistoryService["appendToHistory"]>[1]
+                ),
           () => null
         );
         const now = await readFiles(root);
@@ -2473,9 +2679,11 @@ async function driveOps(
         if ("ok" in outcome && Number.isSafeInteger(assigned))
           held = Math.max(held, assigned as number);
       }
+      if (reclaimed) observe(`op ${index}: reclaim`, await reclaimed.settle());
       await after(service, `op ${index}`);
     }
   } finally {
+    await reclaim?.release();
     if (drive.audits) {
       observe("lock re-entries", root.audits.reentries);
       observe("open handles", root.audits.leaks);
@@ -4551,6 +4759,315 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "open handles"
             ? { ...observation, value: ["load: full: 1 left open"] }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "reclaimed lock": a call that loses its history write lock stops writing.
+// ---------------------------------------------------------------------------------------------
+
+const DECISION_RECLAIMED_LOCK =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (P6, Option A): a call whose history write lock is reclaimed changes no file of the successor's after the reclaim, and an append or removal reclaimed before it changed chat.jsonl or the archive returns Err.";
+
+/** The last op's file system call after which the successor reclaims the lock, at most. */
+const MAX_RECLAIM_AT = 48;
+/** A batch append's read of chat.jsonl before it replaces it (appendChat's atomic branch). */
+const BATCH_AT = 19;
+
+interface ReclaimHistory extends OpsHistory {
+  /** The successor reclaims after the last op's `at`-th file system call (LockReclaim). */
+  at: number;
+  /** A last op that appends on this backend runs as appendManyToHistory (Drive.reclaim). */
+  batch: boolean;
+}
+type ReclaimPlan = OpsPlan & { at: number; batch: boolean };
+
+const reclaimHistory: fc.Arbitrary<ReclaimHistory> = fc.record({
+  ...fileFields,
+  ops: freshOps,
+  at: fc.integer({ min: 1, max: MAX_RECLAIM_AT }),
+  batch: fc.boolean(),
+});
+
+function resolveReclaim(history: ReclaimHistory): ReclaimPlan {
+  const plan = resolveOps(history);
+  const last = plan.ops[plan.ops.length - 1];
+  return {
+    ...plan,
+    at: history.at,
+    batch: history.batch && last.kind === "append" && !last.second,
+  };
+}
+
+const RECLAIM_STATES = [
+  "append reclaimed before it changed the files",
+  "append reclaimed after it changed the files",
+  "batch append reclaimed before it changed the files",
+  "batch append reclaimed after it changed the files",
+  "boundary append reclaimed after it changed the files",
+  "boundary append reclaimed before it changed the files",
+  "removal reclaimed before it changed the files",
+  "rotation at load reclaimed",
+];
+const RECLAIM_MEASURED = ["removal reclaimed after it changed the files", "reclaim never reached"];
+
+/** Where the reclaim landed in the last op, from its record. */
+function reclaimStates(plan: ReclaimPlan, trace: readonly Observation[]): string[] {
+  const index = plan.ops.length - 1;
+  const record = observed(trace, `op ${index}: reclaim`) as ReclaimRecord | undefined;
+  if (!record?.reclaimed) return ["reclaim never reached"];
+  const op = plan.ops[index];
+  const when = record.changedBefore ? "after" : "before";
+  if (op.kind === "restart") return ["rotation at load reclaimed"];
+  if (op.kind === "removal") return [`removal reclaimed ${when} it changed the files`];
+  if (op.kind === "append") {
+    const kind = plan.batch ? "batch append" : op.boundary ? "boundary append" : "append";
+    return [`${kind} reclaimed ${when} it changed the files`];
+  }
+  return [];
+}
+
+/** The outcome of op `index`, wherever its kind records it. */
+function opOutcome(
+  plan: OpsPlan,
+  observations: readonly Observation[],
+  index: number
+): { checkpoint: string; outcome: Outcome<unknown> | undefined } {
+  const op = plan.ops[index];
+  if (op.kind === "append") {
+    const checkpoint = `op ${index}: append`;
+    return { checkpoint, outcome: recordAt(observations, index)?.outcome };
+  }
+  const checkpoint =
+    op.kind === "removal"
+      ? `op ${index}: ${op.method}`
+      : op.kind === "restart" && index === plan.ops.length - 1
+        ? `op ${index}: load`
+        : undefined;
+  return {
+    checkpoint: checkpoint ?? `op ${index}`,
+    outcome:
+      checkpoint === undefined
+        ? undefined
+        : (observed(observations, checkpoint) as Outcome<unknown> | undefined),
+  };
+}
+
+function checkReclaim(plan: ReclaimPlan, observations: readonly Observation[]): Verdict {
+  for (const index of plan.ops.keys()) {
+    const { checkpoint, outcome } = opOutcome(plan, observations, index);
+    if (outcome && "threw" in outcome)
+      return violation(checkpoint, `the call threw ${outcome.threw}`, "no brick");
+    if (outcome && "hung" in outcome) return violation(checkpoint, outcome.hung, "no brick");
+  }
+  const index = plan.ops.length - 1;
+  const at = `op ${index}: reclaim`;
+  const record = observed(observations, at) as ReclaimRecord | undefined;
+  if (!record) return violation(at, "the driver recorded no reclaim", "reclaimed lock");
+  if (!record.reclaimed) return pass;
+  if (record.changedAfter.length > 0)
+    return violation(
+      at,
+      `after the reclaim the call changed ${record.changedAfter.join(", ")}`,
+      "reclaimed lock",
+      { actual: record.changedAfter, expected: [] }
+    );
+  const op = plan.ops[index];
+  const { checkpoint, outcome } = opOutcome(plan, observations, index);
+  if ((op.kind === "append" || op.kind === "removal") && !record.changedBefore && outcome)
+    if ("ok" in outcome)
+      return violation(
+        checkpoint,
+        "reclaimed before it changed chat.jsonl or the archive, the call returned Ok",
+        "reclaimed lock",
+        { actual: outcome, expected: "Err" }
+      );
+  return pass;
+}
+
+/** The file system call after which each constructed history reclaims, found on today's code. */
+const reclaimAt = (generated: OpsHistory, at: number, ...ops: OpHistory[]): ReclaimHistory => ({
+  ...withOps(generated, ...ops),
+  archive: [],
+  noChat: false,
+  chat: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT })],
+  tornEnd: false,
+  floor: floorNamed("absent"),
+  base: 0,
+  at,
+  batch: false,
+});
+
+oracleProperty({
+  id: "history-load-reclaimed-lock",
+  owns: [
+    "src/node/services/historyService.ts#HistoryService.appendToHistoryUnderWriteLock",
+    "src/node/services/historyService.ts#HistoryService._appendToHistoryUnlocked",
+    "src/node/services/historyService.ts#HistoryService.rotateAfterBoundaryWriteUnlocked",
+    "src/node/services/historyService.ts#HistoryService.reserveRemovedHistorySequencesUnderWriteLock",
+    "src/node/services/historyService.ts#HistoryService.ensureSealedHistoryRotatedUnlocked",
+    "src/node/services/historyService.ts#HistoryService.rotateSealedHistoryUnlocked",
+    "src/node/services/historyService.ts#HistoryService.withCrossProcessWriteLock",
+    "src/node/services/historyService.ts#HistoryService.withHistoryWriteFileLock",
+    "src/node/services/historyService.ts#HistoryService.deleteMessages",
+    "src/node/services/historyService.ts#HistoryService.truncateAfterMessage",
+    "src/node/services/historyService.ts#HistoryService.truncateHistory",
+    "src/node/services/historyService.ts#HistoryService.rewriteHistoryFilesUnlocked",
+    "src/node/services/historyService.ts#HistoryService.publishHistoryUnderWriteLock",
+    "src/node/services/historyAppendProvenance.ts#replaceChatIfOwned",
+    "src/node/services/historyAppendProvenance.ts#appendChatIfOwned",
+    "src/node/services/historyContextResetFence.ts#JournalContextResetFence.beforeAppend",
+    "src/node/services/sessionFiles/ownedWrites.ts#ownedWrites",
+  ],
+  law: {
+    statement:
+      "For every append, removal and rotation whose history write lock is reclaimed while it runs, the call leaves the session directory as the successor left it, but for removing its own temporary files, and an append or removal reclaimed before it changes chat.jsonl or the archive returns Err.",
+    authority: `${DECISION_RECLAIMED_LOCK} historyService.ts, ensureSealedHistoryRotatedUnlocked ("a reclaimed stale lock must stop rotation before its destructive steps") and withCrossProcessWriteLock ("Receipt finalization must also leave a successor's provenance untouched after reclamation"); fileLock.ts, the module doc (holders "expose assertStillOwned for critical sections"); fileLockTestHelpers.ts, markLockOwnerDead (a lost lock in-process).`,
+    limits:
+      "A read whose rotation at load is reclaimed returns what it reads. An append or removal reclaimed after it changed chat.jsonl or the archive may return Ok. The driver reclaims only after a file system call returns, so a reclaim between an ownership check and the write it guards is out of reach; no lock prevents it.",
+  },
+  histories: {
+    arbitrary: reclaimHistory,
+    runs: 10,
+    fixedSeeds: [1],
+    bases: 1,
+    states: RECLAIM_STATES,
+    measured: [...new Set([...OPS_MEASURED, ...FRESH_STATES, ...RECLAIM_MEASURED])].filter(
+      (state) => !RECLAIM_STATES.includes(state)
+    ),
+    constructed: [
+      {
+        name: "an append reclaimed before it writes",
+        enters: ["append reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => reclaimAt(generated, 10, op("append")),
+      },
+      {
+        name: "an append reclaimed after its row, before its receipt",
+        enters: ["append reclaimed after it changed the files"],
+        build: (generated: ReclaimHistory) => reclaimAt(generated, 21, op("append")),
+      },
+      {
+        name: "a batch append reclaimed before it replaces chat.jsonl",
+        enters: ["batch append reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, BATCH_AT, op("append")),
+          batch: true,
+        }),
+      },
+      {
+        name: "a batch append reclaimed after it replaced chat.jsonl",
+        enters: ["batch append reclaimed after it changed the files"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, BATCH_AT + 2, op("append")),
+          batch: true,
+        }),
+      },
+      {
+        name: "deleteMessages reclaimed before it writes",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => reclaimAt(generated, 12, op("deleteMessages")),
+      },
+      {
+        name: "deleteMessages reclaimed before it unlinks a linked floor file",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, 18, op("deleteMessages")),
+          floor: floorNamed("a symlink"),
+        }),
+      },
+      {
+        name: "deleteMessages reclaimed before it removes a floor directory",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, 18, op("deleteMessages")),
+          floor: floorNamed("a directory"),
+        }),
+      },
+      {
+        name: "truncateHistory reclaimed before it renames the archive",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, 26, op("truncateHistory")),
+          archive: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT })],
+          seal: line(COMPACTION_BOUNDARY),
+        }),
+      },
+      {
+        name: "truncateHistory reclaimed before it writes",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => reclaimAt(generated, 12, op("truncateHistory")),
+      },
+      {
+        name: "deleteMessages reclaimed after its compaction fence, before its rewrite",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => reclaimAt(generated, 26, op("deleteMessages")),
+      },
+      {
+        name: "truncateAfterMessage reclaimed after its compaction fence, before its rewrite",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => reclaimAt(generated, 23, op("truncateAfterMessage")),
+      },
+      {
+        name: "truncateHistory reclaimed after its compaction fence, before its rewrite",
+        enters: ["removal reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => reclaimAt(generated, 23, op("truncateHistory")),
+      },
+      {
+        name: "a boundary append reclaimed before its rotation writes the floor",
+        enters: ["boundary append reclaimed after it changed the files"],
+        build: (generated: ReclaimHistory) =>
+          reclaimAt(generated, 28, op("append", appendNamed("compaction boundary"))),
+      },
+      {
+        name: "a reset boundary append reclaimed before its compaction fence writes",
+        enters: ["boundary append reclaimed before it changed the files"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, 7, op("append", appendNamed("reset boundary"))),
+          chat: [],
+        }),
+      },
+      {
+        name: "a restart's first provider read reclaimed while it rotates",
+        enters: ["rotation at load reclaimed"],
+        build: (generated: ReclaimHistory) => ({
+          ...reclaimAt(generated, 12, op("restart")),
+          chat: [line(MESSAGE), line(COMPACTION_BOUNDARY), line(MESSAGE, { role: ASSISTANT })],
+        }),
+      },
+    ],
+  },
+  resolve: resolveReclaim,
+  reached: (plan, trace) => [...opsReached(plan), ...reclaimStates(plan, trace)],
+  model: () => null,
+  driver: (plan, observe) =>
+    driveOps(plan, observe, { reads: [], reclaim: { at: plan.at, batch: plan.batch } }),
+  check: (plan, observations) => checkReclaim(plan, observations),
+  calibrations: [
+    {
+      name: "the call changes chat.jsonl after the reclaim",
+      law: "reclaimed lock",
+      history: { constructed: "a boundary append reclaimed before its rotation writes the floor" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "op 0: reclaim"
+            ? {
+                ...observation,
+                value: { ...(observation.value as ReclaimRecord), changedAfter: [CHAT_FILE_NAME] },
+              }
+            : observation
+        ),
+    },
+    {
+      name: "a removal reclaimed before it wrote returns Ok",
+      law: "reclaimed lock",
+      history: { constructed: "deleteMessages reclaimed before it writes" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "op 0: deleteMessages"
+            ? { ...observation, value: { ok: null } }
             : observation
         ),
     },
