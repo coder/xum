@@ -9204,8 +9204,11 @@ describe("AIService durable watchers and heartbeats for delegated work", () => {
         display_name: "ci",
         run_in_background: true,
       } as const;
-      /** A bash-only call that moves to the background at once (registerMigratedProcess). */
-      const MOVED = bashInput({ command: "sleep 30", description: "ci", async_after_ms: 0 });
+      /**
+       * A bash-only call that starts in the foreground and moves to the background after 100 ms
+       * (registerMigratedProcess); async_after_ms 0 would start it in the background.
+       */
+      const MOVED = bashInput({ command: "sleep 30", description: "ci", async_after_ms: 100 });
       nodeAssert(MOVED != null, "a bash-only input");
 
       /** One bash call of the stream `turn` in `workspaceId`; returns its process ID. */
