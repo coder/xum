@@ -1672,6 +1672,39 @@ function storeDelegatedTargetCreators(
   return filledIds;
 }
 
+/**
+ * The pin a turn's prompt to finish resolves its agent with, from the retry snapshots of the turn's
+ * anchor rows, oldest first. It fails closed (a strict pin by ID) wherever the launch's pin is
+ * unknown:
+ * - the launch row is the newest anchor with a snapshot; a newer row without one, such as a peer
+ *   message carrying the turn's correlation, says nothing about the pin;
+ * - no anchor with a snapshot, a launch pin that does not parse, or any anchor that pins strictly
+ *   while the launch row pins nothing, all pin strictly by ID.
+ * A launch row that pins nothing, among anchors that pin nothing, sends no pin.
+ */
+function turnLaunchAgentPin(
+  snapshots: ReadonlyArray<{ strictAgentResolution?: unknown } | undefined>
+): Pick<SendMessageOptions, "strictAgentResolution"> {
+  const launch = snapshots.findLast((snapshot) => snapshot != null);
+  // A snapshot that is not an object cannot show what the launch pinned.
+  if (!isPlainObject(launch)) return { strictAgentResolution: true };
+  const parsed = SendMessageOptionsSchema.shape.strictAgentResolution.safeParse(
+    launch.strictAgentResolution
+  );
+  if (!parsed.success) return { strictAgentResolution: true };
+  if (parsed.data != null && parsed.data !== false) return { strictAgentResolution: parsed.data };
+  const pinnedElsewhere = snapshots.some((snapshot) =>
+    isStrictPin(snapshot?.strictAgentResolution)
+  );
+  if (pinnedElsewhere) return { strictAgentResolution: true };
+  return parsed.data == null ? {} : { strictAgentResolution: parsed.data };
+}
+
+/** Any pin other than none or an explicit false, malformed ones included, counts as strict. */
+function isStrictPin(pin: unknown): boolean {
+  return pin != null && pin !== false;
+}
+
 export class WorkspaceTurnManager {
   private readonly workspaceTurnSettlementLocks = new MutexMap<string>();
   /**
@@ -8044,18 +8077,17 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * The strict-agent pin the turn was launched with, from its newest anchor row in the target's
-   * history (the row's retry snapshot, schema-validated as any persisted row): the prompt resolves
-   * its agent as strictly as the launch did, so a changed or vanished definition fails loudly
-   * instead of widening to another definition or the exec fallback. Without a readable anchor the
-   * provenance is unknown, so the prompt still resolves its agent strictly by ID.
+   * The strict-agent pin the turn was launched with (turnLaunchAgentPin), from the turn's anchor
+   * rows in the target's history: the prompt resolves its agent as strictly as the launch did, so a
+   * changed or vanished definition fails loudly instead of widening to another definition or the
+   * exec fallback.
    */
   private async readTurnLaunchAgentPin(
     record: WorkspaceTurnTaskHandleRecord
   ): Promise<Pick<SendMessageOptions, "strictAgentResolution">> {
     const history = await this.historyService.getHistoryFromLatestBoundary(record.workspaceId);
-    const anchor = history.success
-      ? history.data.findLast(
+    const anchors = history.success
+      ? history.data.filter(
           (message) =>
             message.role === "user" &&
             this.isWorkspaceTurnAnchorForRecord(record, {
@@ -8063,12 +8095,8 @@ export class WorkspaceTurnManager {
               metadata: message.metadata as Record<string, unknown> | undefined,
             })
         )
-      : undefined;
-    if (anchor == null) return { strictAgentResolution: true };
-    const parsed = SendMessageOptionsSchema.shape.strictAgentResolution.safeParse(
-      anchor.metadata?.retrySendOptions?.strictAgentResolution
-    );
-    return parsed.success && parsed.data != null ? { strictAgentResolution: parsed.data } : {};
+      : [];
+    return turnLaunchAgentPin(anchors.map((anchor) => anchor.metadata?.retrySendOptions));
   }
 
   /**

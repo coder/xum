@@ -627,6 +627,60 @@ describe("delegated turn completion parity", () => {
     expect((prompt[2] as SendMessageOptions).strictAgentResolution).toEqual(row.expected);
   });
 
+  // The pin fails closed: a newer row of the turn without a retry snapshot (a peer message carries
+  // the correlation and nothing else) is not its launch row, and a launch pin that does not parse
+  // still resolves the agent strictly. A launch row that pins nothing keeps sending no pin.
+  type LaunchPin = SendMessageOptions["strictAgentResolution"];
+  test.each([
+    {
+      rows: "a newer peer message follows the pinned launch row",
+      launchPin: LAUNCH_PIN as unknown,
+      peerMessage: true,
+      expected: LAUNCH_PIN as LaunchPin,
+    },
+    {
+      rows: "the launch row's pin is malformed",
+      launchPin: { expectedScope: 42 } as unknown,
+      peerMessage: false,
+      expected: true as LaunchPin,
+    },
+    {
+      rows: "the launch row pins nothing",
+      launchPin: undefined as unknown,
+      peerMessage: false,
+      expected: undefined as LaunchPin,
+    },
+  ])("workspace turn: when $rows, the prompt to finish sends the launch pin", async (row) => {
+    const work = await startTurn();
+    const append = async (message: MuxMessage) => {
+      const appended = await work.historyService.appendToHistory(work.workspaceId, message);
+      assert(appended.success, "the turn's row must reach the history");
+    };
+    await append(
+      createMuxMessage("msg-launch", "user", "Review the change", {
+        muxMetadata: work.streamMetadata.muxMetadata,
+        retrySendOptions: {
+          model: "openai:gpt-5.5-pro",
+          agentId: "restricted_reviewer",
+          ...(row.launchPin !== undefined ? { strictAgentResolution: row.launchPin } : {}),
+        },
+      } as MuxMessage["metadata"])
+    );
+    if (row.peerMessage) {
+      await append(
+        createMuxMessage("msg-peer", "user", "A note from a peer", {
+          muxMetadata: work.streamMetadata.muxMetadata,
+        } as MuxMessage["metadata"])
+      );
+    }
+
+    await endStream(work, { messageId: "msg-unfinished", finishReason: "stop", parts: [] });
+
+    const prompt = promptsTo(work, RECOVERY_PROMPT_MARKER).at(-1);
+    assert(prompt, "the work must be asked to finish");
+    expect((prompt[2] as SendMessageOptions).strictAgentResolution).toEqual(row.expected);
+  });
+
   // ---------------------------------------------------------------------------------------------
   // Plans
 
