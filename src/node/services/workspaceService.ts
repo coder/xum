@@ -17850,6 +17850,7 @@ export class WorkspaceService
     }
   ): Promise<Result<void>> {
     let releaseHardStopLatch: (() => void) | undefined;
+    let hardStopStamp: Promise<void> | undefined;
     let finalizeCompactionStop:
       | ((cleanupSucceeded: boolean | Promise<boolean>) => Promise<Result<void>>)
       | undefined;
@@ -17859,6 +17860,11 @@ export class WorkspaceService
         // Mark before attempting the session interrupt to close races where a child
         // could report between stop initiation and descendant cascade termination.
         this.agentTaskIntegration?.markParentWorkspaceInterrupted(workspaceId);
+        // Persisted after the mark, against the persist-first default: a result that lands
+        // during the row write already reads the creator stopped and joins its history
+        // quietly, so the order fails closed. The Stop returns only once the write settled
+        // (finally below), and a restart reads the stop back from the row.
+        hardStopStamp = this.agentTaskIntegration?.persistHardStop(workspaceId);
         // Latch synchronously at the request boundary, BEFORE the session-interrupt await
         // below: the suppression mark above is level-triggered (a user resume clears it), so
         // a peer send from a still-running descendant entering during that await — or during
@@ -18065,6 +18071,7 @@ export class WorkspaceService
         // Interrupt failed, so clear hard-interrupt suppression we set above.
         if (!options?.soft) {
           this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
+          hardStopStamp = this.agentTaskIntegration?.liftHardStop(workspaceId);
         }
         log.error("Failed to stop stream:", stopResult.error);
         return Err(stopResult.error);
@@ -18091,6 +18098,7 @@ export class WorkspaceService
       if (!options?.soft) {
         // Keep suppression state consistent if interrupt setup/stop throws.
         this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
+        hardStopStamp = this.agentTaskIntegration?.liftHardStop(workspaceId);
       }
       const errorMessage = getErrorMessage(error);
       log.error("Unexpected error in interruptStream handler:", error);
@@ -18099,6 +18107,7 @@ export class WorkspaceService
       // Every early return/throw abandons V2 qualification while still joining the exact Stop.
       await finalizeCompactionStop?.(false);
       releaseHardStopLatch?.();
+      await hardStopStamp;
     }
   }
 

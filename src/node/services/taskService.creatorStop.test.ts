@@ -12,9 +12,13 @@
 import * as path from "path";
 import assert from "node:assert";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { Ok, type Result } from "@/common/types/result";
+import { Err, Ok, type Result } from "@/common/types/result";
 import { TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS } from "@/constants/terminationTimeouts";
-import type { MuxMessage, WorkspaceTurnTaskCorrelation } from "@/common/types/message";
+import {
+  createMuxMessage,
+  type MuxMessage,
+  type WorkspaceTurnTaskCorrelation,
+} from "@/common/types/message";
 import type { StreamEndEvent } from "@/common/types/stream";
 import type { Config } from "@/node/config";
 import { createStartedTurnHandle } from "@/node/services/agentSession.testHarness";
@@ -1012,13 +1016,75 @@ describe("a creator's Stop and the work it delegated", () => {
     }
   );
 
-  // The quiet lasts until the creator's next user send (resetAutoResumeCount, which
-  // WorkspaceService.sendMessage calls), across restarts: a result after that send wakes the
-  // creator, after a later restart too.
+  // A delegated turn that ends during the creator's hard Stop owes the creator its result quietly
+  // (DURING_SCENARIOS); held by a context clear in flight until a restart, it stays quiet too.
+  test("a delegated turn's result owed to a stopped creator at a restart starts no creator turn", async () => {
+    const fx = await fixture("turn-restart");
+    const turn = await startTurn(fx, { mode: "new" });
+    spyOn(fx.host.workspaceService, "isContextMutating").mockImplementation(() => true);
+    await stopCreator(fx, "hard", () => turn.settle());
+    await flushTerminalAttentionDrains(fx.taskService);
+    const beforeRestart = await rowsCarrying(fx, turn.result);
+
+    const restarted = await restartBackend(fx);
+    expect<unknown>({
+      beforeRestart,
+      wakes: restarted.wakes(),
+      rows: await rowsCarrying(fx, turn.result),
+    }).toEqual({ beforeRestart: [], wakes: [], rows: [{ shown: true }] });
+  });
+
+  // A Stop that did not take, or whose row write failed, leaves no stop on the creator's row: the
+  // stop lasts as long as the memory of the run it happened in, and a restart wakes the creator
+  // for a result owed to it, as before the stop was persisted.
+  test.each([
+    {
+      // The write landed, then failed (a sync after the rename, say): the key is on disk.
+      failure: "row write fails after it landed",
+      arrange: (fx: Fixture) => {
+        const edit = fx.config.editConfig.bind(fx.config);
+        let failed = false;
+        spyOn(fx.config, "editConfig").mockImplementation(async (fn, options) => {
+          await edit(fn, options);
+          if (!failed && findWorkspaceInConfig(fx.config, CREATOR)?.hardStoppedAt != null) {
+            failed = true;
+            throw new Error("disk full");
+          }
+        });
+      },
+    },
+    {
+      failure: "stream does not stop",
+      arrange: (fx: Fixture) => {
+        spyOn(fx.creatorHost.session(CREATOR), "interruptStream").mockImplementation(() =>
+          Promise.resolve(Err("the stream did not stop"))
+        );
+      },
+    },
+  ])("a hard Stop whose $failure leaves the creator woken after a restart", async (row) => {
+    const fx = await fixture("failed-stop");
+    row.arrange(fx);
+    await fx.creatorHost.service.interruptStream(CREATOR, { retireBashMonitorAttention: true });
+    await saveFinishedWorkflowRun(fx, "Workflow finished");
+    const restarted = await restartBackend(fx);
+    expect<unknown>({
+      stamp: findWorkspaceInConfig(fx.config, CREATOR)?.hardStoppedAt,
+      wakes: restarted.wakes(),
+    }).toEqual({ stamp: undefined, wakes: [`message:${CREATOR}`] });
+  });
+
+  // The quiet lasts until the creator's next user send, across restarts: a result after that send
+  // wakes the creator, after a later restart too. The send writes its row, then
+  // WorkspaceService.sendMessage calls resetAutoResumeCount.
   test("a stopped creator's next user send after a restart ends the quiet for good", async () => {
     const fx = await fixture("workflow-restart-resumed");
     await stopCreator(fx, "hard", undefined);
     const first = await restartBackend(fx);
+    const typed = await fx.historyService.appendToHistory(
+      CREATOR,
+      createMuxMessage("user-next", "user", "Next", { timestamp: Date.now() + 1 })
+    );
+    expect(typed.success).toBe(true);
     first.taskService.resetAutoResumeCount(CREATOR);
     const second = await restartBackend(fx);
     const runId = await saveFinishedWorkflowRun(fx, "Workflow finished");
