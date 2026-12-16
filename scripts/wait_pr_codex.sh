@@ -49,13 +49,13 @@ if [ $# -eq 2 ]; then
   fi
 fi
 
-# Polling every 30s reduces GitHub API churn while still giving timely readiness updates.
-POLL_INTERVAL_SECS=30
-
 # Comment/review authors come back as this login, but a reaction's `user.login` is the
 # bot's User login with a "[bot]" suffix; the reaction matchers accept both.
 BOT_LOGIN_GRAPHQL="chatgpt-codex-connector"
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=./lib/poll_interval.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/poll_interval.sh"
 CHECK_CODEX_COMMENTS_SCRIPT="$SCRIPT_DIR/check_codex_comments.sh"
 SKIP_FETCH_SYNC="${MUX_SKIP_FETCH_SYNC:-0}"
 # shellcheck source=./lib/branch_sync_guard.sh
@@ -691,7 +691,8 @@ while true; do
       ;;
     10)
       echo -ne "\r⏳ Waiting for Codex response... (requested at ${LAST_REQUEST_AT})  "
-      sleep "$POLL_INTERVAL_SECS"
+      pr_poll_pause
+      sleep "$PR_POLL_PAUSE_SECS"
       ;;
     *)
       echo "❌ assertion failed: unexpected Codex status code '$rc'" >&2

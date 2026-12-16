@@ -291,7 +291,10 @@ export async function sendWorkspaceMessage(
   const result = await context.workspaceService.sendMessage(
     input.workspaceId,
     input.message,
-    input.options
+    input.options,
+    // The user chose this send's agent: its turn runs with that agent's tools, and the sends
+    // that follow from it automatically run within them (launchToolPolicy.ts).
+    { launchesTurn: true }
   );
   return result.success
     ? { success: true as const, data: {} }

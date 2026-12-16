@@ -1,3 +1,11 @@
+import type { MuxMessage } from "@/common/types/message";
+import {
+  configLaunchRecordStore,
+  launchBoundFor,
+  readTurnLaunch,
+  recordTurnLaunch,
+  type LaunchRecordStore,
+} from "@/node/services/launchToolPolicy";
 import { createAssistantMessageId } from "@/node/services/utils/messageIds";
 import type { TurnBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import { workspaceSecrets } from "@/node/services/utils/multiProjectSecrets";
@@ -192,6 +200,8 @@ export class AIService extends EventEmitter {
   private readonly experimentsService?: ExperimentsService;
   /** Builds every runtime of this service and of its sessions (AgentSessionAIService). */
   readonly runtimeFactory: RuntimeFactory;
+  /** Where launches are kept: hostServices.launchRecords, else the workspace's config entry. */
+  readonly launchRecords: LaunchRecordStore;
 
   /**
    * Tracks queued DevTools run metadata by assistant message id so stream-end/abort
@@ -241,6 +251,7 @@ export class AIService extends EventEmitter {
     // workspaceService.sessionListeners.test.ts instead.
     this.setMaxListeners(0);
     this.runtimeFactory = hostServices.runtimeFactory ?? nodeRuntimeFactory;
+    this.launchRecords = hostServices.launchRecords ?? configLaunchRecordStore(config);
     this.workspaceMcpOverridesService =
       workspaceMcpOverridesService ?? new WorkspaceMcpOverridesService(config);
     this.providersConfigStore = providersConfigStore ?? new ProvidersConfigStore(config.rootDir);
@@ -269,6 +280,7 @@ export class AIService extends EventEmitter {
     );
     this.turnRequestBuilder = new TurnRequestBuilder({
       config: this.config,
+      launchRecords: this.launchRecords,
       providersConfigStore: this.providersConfigStore,
       secretsStore: this.secretsStore,
       historyService: this.historyService,
@@ -984,7 +996,7 @@ export class AIService extends EventEmitter {
         disableWorkspaceAgents: options.disableWorkspaceAgents ?? false,
         automaticGoalTurn: true,
         callerToolPolicy: undefined,
-        cfg: this.config.loadConfigOrDefault(),
+        ...this.sendResolutionConfig(workspaceId, undefined),
         emitError: () => undefined,
       });
       return resolution.success ? null : formatSendMessageError(resolution.error).message;
@@ -1127,6 +1139,47 @@ export class AIService extends EventEmitter {
       ? resolveWorkspaceRootPath(metadata, runtime)
       : null;
     return resolveXumToolScope(this.config, metadata, workspacePath, projectCheckoutRoot);
+  }
+
+  /**
+   * The config and launch bound for resolving the agent of the send whose user row is `turnRow`
+   * (undefined: a send that wrote no row, which launches nothing). The launch rule is the request
+   * builder's (readTurnLaunch), so a check before the turn (the token budget's) bounds it the same.
+   */
+  sendResolutionConfig(
+    workspaceId: string,
+    turnRow: MuxMessage | undefined
+  ): {
+    cfg: ReturnType<Config["loadConfigOrDefault"]>;
+    launchBound: ReturnType<typeof launchBoundFor>;
+  } {
+    const cfg = this.config.loadConfigOrDefault();
+    const rows = turnRow === undefined ? [] : [turnRow];
+    const launch = readTurnLaunch(this.launchRecords, rows, turnRow?.id, cfg, workspaceId);
+    return {
+      cfg,
+      launchBound: launchBoundFor(this.launchRecords, cfg, workspaceId, launch.launchesTurn),
+    };
+  }
+
+  /**
+   * Records the launch of a send whose request never started: a refusal at final assembly comes
+   * before the builder's start() records it. The token budget's recovery copy keeps the source
+   * row's launchId, which then names the stored record, so the copy runs within this launch, as
+   * a stream-phase copy does. A row that is no launch, or that the record names, writes nothing;
+   * a compaction turn records nothing, as in the builder.
+   */
+  async recordSendLaunch(
+    workspaceId: string,
+    turnRow: MuxMessage,
+    resolved: Parameters<typeof recordTurnLaunch>[3]
+  ): Promise<void> {
+    const cfg = this.config.loadConfigOrDefault();
+    const launch = readTurnLaunch(this.launchRecords, [turnRow], turnRow.id, cfg, workspaceId);
+    const compaction =
+      resolved.agentId === "compact" ||
+      turnRow.metadata?.muxMetadata?.type === "compaction-request";
+    await recordTurnLaunch(this.launchRecords, workspaceId, launch, resolved, { compaction });
   }
 
   /** Build a candidate without publishing stream ownership or touching accepted history. */

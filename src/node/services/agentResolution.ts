@@ -80,6 +80,14 @@ export interface ResolveAgentOptions {
    * their pinned (first) candidate.
    */
   automaticGoalTurn?: boolean;
+  /**
+   * The workspace's launch policy this send runs within (launchBoundFor), or null for a send that
+   * launches its turn (a user's send, a task's start or a delegated turn's start) or when none is
+   * stored. Every other send (goal continuations, completion and finish prompts, retries) runs
+   * with at most these tools, whatever agent it resolves, so an edit to a definition cannot add
+   * tools. Required, never defaulted: a caller that left it out would run unbounded.
+   */
+  launchBound: ToolPolicy | null;
   /** Caller-supplied tool policy (applied AFTER agent policy for further restriction). */
   callerToolPolicy: ToolPolicy | undefined;
   /** Loaded config from Config.loadConfigOrDefault(). */
@@ -114,6 +122,13 @@ export interface AgentResolutionResult {
   taskSettings: ProjectsConfig["taskSettings"] & {};
   taskDepth: number;
   shouldDisableTaskToolsForDepth: boolean;
+  /** The agent's own tool policy, before the caller's: what a launch records. */
+  agentToolPolicy: ToolPolicy;
+  /**
+   * The launch policy this send runs within, applied apart from effectiveToolPolicy: a tool is
+   * enabled only where both enable it (applyBoundedToolPolicyToNames). Null for a launch.
+   */
+  launchBound: ToolPolicy | null;
   /** Composed tool policy: agent → caller (in application order). */
   effectiveToolPolicy: ToolPolicy | undefined;
   /**
@@ -612,11 +627,14 @@ export async function resolveAgentForStream(
   // --- Tool policy composition ---
   // Agent policy establishes baseline (deny-all + enable whitelist + runtime restrictions).
   // Caller policy then narrows further if needed.
-  const agentToolPolicy = resolveToolPolicyForAgent({
+  const definitionToolPolicy = resolveToolPolicyForAgent({
     agents: agentsForInheritance,
     isSubagent: isSubagentWorkspace,
     disableTaskToolsForDepth: shouldDisableTaskToolsForDepth,
   });
+  const agentToolPolicy = definitionToolPolicy;
+  // A send that launches no turn runs with at most its launch's tools (see launchBound).
+  const launchBound = opts.launchBound;
 
   const { composeWithCallerPolicy, composeForUnion } =
     createCallerPolicyComposers(callerToolPolicy);
@@ -732,6 +750,8 @@ export async function resolveAgentForStream(
 
   return Ok({
     effectiveAgentId,
+    agentToolPolicy,
+    launchBound,
     agentDefinition,
     agentDiscoveryRuntime,
     agentDiscoveryPath,

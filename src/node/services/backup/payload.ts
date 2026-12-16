@@ -25,7 +25,7 @@ import { projectPathHashSuffix } from "@/node/services/memoryService";
 import { MEMORY_MAX_FILE_BYTES, MEMORY_MAX_FILES_PER_SCOPE } from "@/common/constants/memory";
 import { percentDecodedForms } from "@/common/utils/agentPluginSource";
 import { isPlainObject } from "@/common/utils/isPlainObject";
-import { isErrnoWithCode } from "@/node/utils/fs";
+import { isErrnoWithCode, realpathKeepingBackslash } from "@/node/utils/fs";
 import type { BackupCommandApproval, BackupProjectImport } from "@/common/orpc/schemas/backup";
 
 export const BACKUP_SCHEMA_VERSION = 1;
@@ -588,7 +588,7 @@ interface BackupRoot {
 }
 
 async function resolveRoot(root: string): Promise<BackupRoot> {
-  const canonical = await fs.realpath(root);
+  const canonical = await realpathKeepingBackslash(root);
   const stat = await fs.lstat(canonical);
   if (!stat.isDirectory()) throw new Error(`'${root}' is not a directory`);
   return { path: canonical, dev: stat.dev, ino: stat.ino };
@@ -1006,7 +1006,7 @@ const SKIPPED_SKILL_LINK_ERRORS = ["ENOENT", "ENOTDIR", "ELOOP"] as const;
  */
 async function realpathOfSkillLink(linkPath: string): Promise<string | null> {
   try {
-    return await fs.realpath(linkPath);
+    return await realpathKeepingBackslash(linkPath);
   } catch (error) {
     if (SKIPPED_SKILL_LINK_ERRORS.some((code) => isErrnoWithCode(error, code))) return null;
     throw error;

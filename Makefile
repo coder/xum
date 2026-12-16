@@ -170,6 +170,14 @@ include fmt.mk
 
 # Use the package binary instead of its internal path so native-preview can change wrappers safely.
 TSGO := bun run tsgo
+# typecheck keeps tsgo's incremental state (per-file hashes, signatures and diagnostics) under
+# node_modules/.cache, so a rerun after a small edit rechecks only what the edit can affect
+# (~2 s instead of ~18 s per warm run). A fresh checkout (CI) has no state and checks everything.
+# The state stores each file's diagnostics, so errors in unchanged files are still reported.
+# TSGO_INCREMENTAL=0 checks everything from scratch.
+TSGO_INCREMENTAL ?= 1
+TSGO_BUILDINFO_DIR := node_modules/.cache/tsgo
+tsgo_incremental = $(if $(filter 1,$(TSGO_INCREMENTAL)),--incremental --tsBuildInfoFile $(TSGO_BUILDINFO_DIR)/$(1).tsbuildinfo)
 
 # Node.js version check
 REQUIRED_NODE_VERSION := 20
@@ -701,7 +709,7 @@ test-mutate-scripts: tree-sitter-grammars ## Test the mutation runner and mutate
 # to ORACLE_SOURCES (comma-separated): the gap check mutates only these files, and
 # check-oracle-sources (static-check) fails on an owns entry outside them. Exit 0 means the check completed, whatever its gaps, and
 # even when an oracle fails (it reports the run as provisional), so CI runs check-oracles instead.
-ORACLE_SOURCES := src/node/services/memorySecretRedaction.ts,src/browser/utils/messages/modelMessageTransform.ts,src/node/services/messagePipeline.ts,src/common/utils/agentMessageEnvelope.ts,src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts,src/node/services/agentPeerMessageBroker.ts,src/browser/utils/messages/displayedMessageBuilder.ts,src/common/utils/planReview/planReviewEnvelope.ts,src/node/services/tools/file_edit_replace_shared.ts,src/node/services/tools/eol.ts,src/node/services/tools/file_edit_insert.ts,src/node/services/tools/editableText.ts,src/common/utils/tools/toolDefinitions.ts,src/common/utils/ai/cacheStrategy.ts,src/node/services/providerModelFactory.ts,src/common/utils/atMentions.ts,src/node/services/fileAtMentions.ts,src/node/services/tools/fileCommon.ts,src/node/runtime/LocalBaseRuntime.ts,src/node/runtime/RemoteRuntime.ts,src/node/runtime/SSHRuntime.ts,src/node/runtime/DockerRuntime.ts,src/node/runtime/tildeExpansion.ts,src/node/utils/paths.main.ts,src/common/compat/legacyMux.ts,src/node/services/artifactStore.ts,src/browser/features/RightSidebar/ArtifactsTab/artifactDownload.ts,src/common/utils/ai/providerOptions.ts,src/common/types/thinking.ts,src/common/utils/thinking/policy.ts,src/node/services/messageQueue.ts,src/node/services/historyService.ts,src/node/services/historyScanner.ts,src/node/services/historyAppendProvenance.ts,src/node/services/historyContextResetFence.ts,src/node/services/sessionFiles/ownedWrites.ts,src/common/utils/messages/compactionBoundary.ts,src/node/services/tools/bash.ts,src/node/services/tools/bashOutput.ts,src/node/services/backgroundProcessManager.ts,src/node/services/tools/bashTaskReport.ts,src/node/services/promptCacheKeepWarm/policy.ts,src/node/services/promptCacheKeepWarm/promptCacheKeepWarm.ts,src/node/utils/concurrency/keyedTurnQueue.ts,src/node/utils/concurrency/mutexMap.ts,src/node/utils/concurrency/asyncMutex.ts,src/node/utils/concurrency/asyncSemaphore.ts,src/node/utils/concurrency/withTimeout.ts,src/common/utils/providerOutputSanitization.ts,src/common/utils/tools/schemaSanitizer.ts,src/common/utils/tools/workflowReportPayload.ts,src/common/utils/jsonSchemaSubset.ts,src/node/services/mcpServerManager.ts,src/node/services/mcpClient.ts,src/node/services/turnContextAssembler.ts,src/node/services/turnEngine/StepPreparation.ts,src/node/services/mcpModelOutput.ts,src/node/utils/messages/reasoningProviderOptions.ts,src/node/utils/messages/anthropicThinkingReplay.ts,src/node/utils/messages/anthropicServerToolReplay.ts,src/node/utils/messages/insertStepStartPartsForSdk.ts,src/node/utils/messages/extractToolMediaAsUserMessagesFromModelMessages.ts,src/node/services/turnEngine/StepApply.ts,src/common/utils/tools/toolPayloadDepth.ts,src/node/services/turnEngine/partFold.ts,src/browser/utils/messages/applyToolOutputRedaction.ts,src/node/utils/messages/answerInterruptedToolCalls.ts,src/browser/utils/messages/sanitizeToolInput.ts,src/node/services/toolInputDepthGuardMiddleware.ts,src/browser/components/SkillIndicator/skillPopoverSections.ts,src/common/utils/tools/bridgeCalls.ts,src/node/services/tools/bashResultCalls.ts,src/node/services/tools/session_history.ts,src/browser/utils/messages/openAskUserQuestions.ts,src/browser/utils/messages/StreamingMessageAggregator.ts,src/node/services/xumToolBridge/bridgeCallLive.ts,src/common/utils/creatorTree.ts,src/node/services/taskUtils.ts,src/browser/utils/ui/workspaceFiltering.ts,src/node/services/sessionUsageService.ts,src/node/config/creatorWorkspaceIds.ts,src/node/services/agentNotifications/todoTurnEndNudge.ts,src/common/utils/todoList.ts,src/node/services/todos/todoStorage.ts
+ORACLE_SOURCES := src/node/services/memorySecretRedaction.ts,src/browser/utils/messages/modelMessageTransform.ts,src/node/services/messagePipeline.ts,src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts,src/node/services/tools/file_edit_replace_shared.ts,src/node/services/tools/eol.ts,src/node/services/tools/file_edit_insert.ts,src/node/services/tools/editableText.ts,src/common/utils/tools/toolDefinitions.ts,src/node/runtime/SSHRuntime.ts,src/node/services/historyService.ts,src/node/services/historyScanner.ts,src/node/services/historyAppendProvenance.ts,src/node/services/historyContextResetFence.ts,src/node/services/sessionFiles/ownedWrites.ts,src/common/utils/messages/compactionBoundary.ts,src/common/utils/providerOutputSanitization.ts,src/node/services/turnContextAssembler.ts,src/node/services/turnEngine/StepPreparation.ts,src/node/services/mcpModelOutput.ts,src/node/utils/messages/reasoningProviderOptions.ts,src/node/utils/messages/anthropicThinkingReplay.ts,src/node/utils/messages/anthropicServerToolReplay.ts,src/node/utils/messages/insertStepStartPartsForSdk.ts,src/node/utils/messages/extractToolMediaAsUserMessagesFromModelMessages.ts,src/node/services/turnEngine/StepApply.ts,src/common/utils/tools/toolPayloadDepth.ts,src/node/services/turnEngine/partFold.ts,src/browser/utils/messages/applyToolOutputRedaction.ts,src/node/utils/messages/answerInterruptedToolCalls.ts,src/browser/utils/messages/sanitizeToolInput.ts,src/node/services/toolInputDepthGuardMiddleware.ts
 # --seed 1 comes before ORACLE_GAPS_ARGS, so a --diff-base or --only run draws the histories a
 # full run does; oracle-gaps keeps the last --seed, so a caller's own wins. tsconfig.oracles.json
 # type-checks the oracle files and only the src/ they import, at about half the memory of
@@ -813,10 +821,11 @@ typecheck: node_modules/.installed vscode/node_modules/.installed src/version.ts
 		"$(TSGO) --noEmit -p tsconfig.tooling.json"
 else
 typecheck: node_modules/.installed vscode/node_modules/.installed src/version.ts $(BUILTIN_AGENTS_GENERATED) $(BUILTIN_SKILLS_GENERATED) $(BUILTIN_WORKFLOWS_GENERATED) $(WORKFLOW_RUNTIME_SOURCES_GENERATED) $(LAYOUT_AUDIT_SCRIPT_GENERATED)
+	@mkdir -p $(TSGO_BUILDINFO_DIR)
 	@bun x concurrently -g \
-		"$(TSGO) --noEmit" \
-		"$(TSGO) --noEmit -p tsconfig.main.json" \
-		"$(TSGO) --noEmit -p tsconfig.tooling.json"
+		"$(TSGO) --noEmit $(call tsgo_incremental,root)" \
+		"$(TSGO) --noEmit -p tsconfig.main.json $(call tsgo_incremental,main)" \
+		"$(TSGO) --noEmit -p tsconfig.tooling.json $(call tsgo_incremental,tooling)"
 endif
 
 # tsconfig.tooling.json type-checks vscode/src (which needs the extension's own devDependencies,

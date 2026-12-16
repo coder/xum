@@ -156,8 +156,8 @@ async function assertSafeCatalogSkillsRoot(cloneDir: string, skillsRoot: string)
     throw new Error("Unsafe catalog skills root (non-directory): skills");
   }
 
-  const cloneDirReal = await nodeHostFiles.promises.realpath(cloneDir);
-  const skillsRootReal = await nodeHostFiles.promises.realpath(skillsRoot);
+  const cloneDirReal = await nodeHostFiles.realpathKeepingBackslash(cloneDir);
+  const skillsRootReal = await nodeHostFiles.realpathKeepingBackslash(skillsRoot);
   const clonePrefix = cloneDirReal.endsWith(path.sep) ? cloneDirReal : `${cloneDirReal}${path.sep}`;
   if (skillsRootReal !== cloneDirReal && !skillsRootReal.startsWith(clonePrefix)) {
     throw new Error("Unsafe catalog skills root (resolves outside clone): skills");

@@ -25,6 +25,7 @@ import { SessionFilesMemory } from "./sessionFiles/memorySessionFiles.testHarnes
 import { SessionLocksMemory } from "./sessionLocks/memorySessionLocks.testHarness";
 import { StreamManager } from "./streamManager";
 import { Config } from "@/node/config";
+import type { LaunchRecordStore, LaunchToolPolicy } from "./launchToolPolicy";
 import { HistoryService } from "./historyService";
 import { buildSessionFiles } from "./sessionFiles/buildSessionFiles.testHarness";
 import { buildSessionLocks } from "./sessionLocks/buildSessionLocks.testHarness";
@@ -34,9 +35,34 @@ export const IN_MEMORY_WORKSPACE_PATH = "/ws";
 const WORKSPACE_ID = "inmemoryproof";
 const MODEL = "anthropic:claude-haiku-4-5";
 
+/** A launch store in memory: the loop records and reads launches without Config's file lock. */
+export interface MemoryLaunchRecords extends LaunchRecordStore {
+  readonly records: ReadonlyMap<string, LaunchToolPolicy>;
+  /** How many reads the loop made through the store. */
+  reads(): number;
+}
+
+function memoryLaunchRecords(): MemoryLaunchRecords {
+  const records = new Map<string, LaunchToolPolicy>();
+  let reads = 0;
+  return {
+    records,
+    reads: () => reads,
+    read: (_cfg, workspaceId) => {
+      reads++;
+      return records.get(workspaceId);
+    },
+    write: (workspaceId, launch) => {
+      records.set(workspaceId, launch);
+      return Promise.resolve();
+    },
+  };
+}
+
 export interface InMemoryLoop {
   readonly clock: TestEffectRunner;
   readonly harness: AgentSessionHarness;
+  readonly launchRecords: MemoryLaunchRecords;
   send(text: string): Promise<void>;
   /** Resolves once the turn's stream ended. */
   waitForStreamEnd(): Promise<void>;
@@ -61,6 +87,7 @@ export async function makeInMemoryLoop(input: {
   const clock = makeTestEffectRunner();
   const lockDeps = Layer.mergeAll(Layer.succeed(HostClockTag)(clock.hostClock), input.host.layer);
   const config = new Config(input.configRoot);
+  const launchRecords = memoryLaunchRecords();
   const historyService = new HistoryService(
     config,
     buildSessionFiles(SessionFilesMemory),
@@ -104,7 +131,7 @@ export async function makeInMemoryLoop(input: {
     undefined,
     undefined,
     undefined,
-    { runtimeFactory, hostFiles: input.host.files, hostPaths: input.host.paths }
+    { runtimeFactory, hostFiles: input.host.files, hostPaths: input.host.paths, launchRecords }
   );
   const factory = Reflect.get(service, "providerModelFactory") as ProviderModelFactory;
   factory.resolveAndCreateModel = () =>
@@ -149,6 +176,7 @@ export async function makeInMemoryLoop(input: {
   return {
     clock,
     harness,
+    launchRecords,
     async send(text) {
       const result = await harness.session.sendMessage(text, { model: MODEL, agentId: "exec" });
       if (!result.success) throw new Error(JSON.stringify(result.error));

@@ -154,6 +154,16 @@ describe("idempotent sends (real host)", () => {
       if (!condition()) throw new Error(`timed out waiting for ${label}`);
     }
     /** Start a turn that stays streaming until stopped. */
+    // The texts of the rows that launch their turn (their launchId is their own id).
+    const launchRows = async () => {
+      const rows = await historyService.getHistoryFromLatestBoundary(workspaceId);
+      if (!rows.success) throw new Error(rows.error);
+      return rows.data
+        .filter((row) => row.role === "user" && row.metadata?.launchId === row.id)
+        .map((row) =>
+          row.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
+        );
+    };
     const startBusyTurn = async (text: string) => {
       expect(await workspaceService.sendMessage(workspaceId, text, sendOptions)).toEqual(
         Ok(undefined)
@@ -188,10 +198,27 @@ describe("idempotent sends (real host)", () => {
       startPlan,
       streamCalls: () => streamCalls,
       userRows,
+      launchRows,
       until,
       startBusyTurn,
     };
   }
+
+  // A held input re-sent is a new manual send: its turn is a launch, so the automatic sends after
+  // it run within its agent's tools, not the previous launch's (launchToolPolicy.ts).
+  test("a held input re-sent launches its turn", async () => {
+    const h = await createStack();
+    await h.startBusyTurn("first");
+    expect(await h.workspaceService.sendMessage(workspaceId, "follow-up", sendOptions)).toEqual(
+      Ok(undefined)
+    );
+    expect(await h.workspaceService.interruptStream(workspaceId)).toMatchObject({ success: true });
+    await h.until(() => h.session.getHeldInputs().length === 1, "Stop to hold the queued send");
+    const held = h.session.getHeldInputs()[0];
+    await h.until(() => !h.session.isBusy(), "the stopped turn to settle");
+    expect(await h.workspaceService.sendHeldInput(workspaceId, held.id)).toEqual(Ok(undefined));
+    expect(await h.launchRows()).toEqual(["follow-up"]);
+  });
 
   test("a held Retry whose first try left a durable row then failed finds it, adds no row, and drops the entry (ID-less client)", async () => {
     const h = await createStack();

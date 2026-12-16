@@ -108,6 +108,25 @@ export interface WorkspaceTurnTaskHandleRecord {
   terminalAttentionNotifiedAt?: string;
 }
 
+/**
+ * finalMessageRef as the handle store reads it: unknown keys kept, as on the record (see
+ * WorkspaceTurnTaskHandleRecordSchema). The shared schema stays strict for the tool schemas.
+ */
+const FinalMessageRefKeepingUnknownKeysSchema = WorkspaceTurnFinalMessageRefSchema.extend({
+  usageSummary: WorkspaceTurnFinalMessageRefSchema.shape.usageSummary
+    .unwrap()
+    .passthrough()
+    .optional(),
+}).passthrough();
+
+/**
+ * A handle record keeps the keys this build does not know (passthrough): a newer build's field
+ * costs this build nothing, the record still reads (it would read as missing, and its owner's scan
+ * incomplete), and a read-modify-write saves the field back unchanged instead of dropping it. Tool
+ * results pick the fields they show (task_await, knownFinalMessageRefFields), so an unknown key
+ * never reaches the model. Builds before this one still refuse unknown keys
+ * (withoutSettledRecoveryAttempts).
+ */
 const WorkspaceTurnTaskHandleRecordSchema = z
   .object({
     kind: z.literal("workspace_turn"),
@@ -126,7 +145,7 @@ const WorkspaceTurnTaskHandleRecordSchema = z
     thinkingLevel: z.unknown().optional(),
     messageId: z.string().optional(),
     reportMarkdown: z.string().optional(),
-    finalMessageRef: WorkspaceTurnFinalMessageRefSchema.optional(),
+    finalMessageRef: FinalMessageRefKeepingUnknownKeysSchema.optional(),
     finalMessage: z
       .object({
         messageId: z.string().min(1),
@@ -143,7 +162,7 @@ const WorkspaceTurnTaskHandleRecordSchema = z
     directParentResultDeliveredAt: z.string().optional(),
     terminalAttentionNotifiedAt: z.string().optional(),
   })
-  .strict();
+  .passthrough();
 
 /**
  * The record as written: a settled turn asks nothing more of its work, and a build before

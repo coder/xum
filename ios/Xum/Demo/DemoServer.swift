@@ -165,9 +165,8 @@ actor DemoServer {
         case .chat(let id): chatReplay(id)
         case .stats(let id): [state.stats(id)]
         case .timeline(let id): [state.timelineSnapshot(id)]
-        // The demo's chats start no workflows.
-        case .workflows: [["type": "snapshot", "runs": []]]
-        case .backgroundBashes: [["processes": [], "foregroundToolCallIds": []]]
+        case .workflows(let id): [["type": "snapshot", "runs": .array(state.checkoutRun(id).map { [$0] } ?? [])]]
+        case .backgroundBashes(let id): [state.buildProcesses(id)]
         case .watchers(let id): [state.watcherList(id)]
         // The real server opens with the snapshot, empty sections included, so a send never
         // waits for notes that cannot load (#8623).
@@ -180,6 +179,10 @@ actor DemoServer {
         case "projects/list": return .ok(state.projectList())
         case "workspace/list": return .ok(.array(body?["archived"]?.bool == true ? state.archivedWorkspaces : state.activeWorkspaces))
         case "workspace/activity/list": return .ok(.object(state.activity))
+        case "workflows/interrupt", "workflows/resume":
+            return updateCheckoutRun(body, resume: procedure == "workflows/resume")
+        case "workspace/backgroundBashes/getOutput", "workspace/backgroundBashes/terminate":
+            return buildMonitor(body, terminate: procedure == "workspace/backgroundBashes/terminate")
         case "config/getConfig": return .ok(state.config)
         case "providers/getConfig": return .ok(state.providers)
         case "agents/list": return .ok(state.fixtures.agents)
@@ -486,6 +489,9 @@ nonisolated struct DemoState: Sendable {
     let fixtures: DemoFixtures
     var workspaces: [JSONValue]
     var activity: [String: JSONValue]
+    let openedAt = Date()
+    var checkoutUpdatedAt: Date?
+    var artifactPins: [DemoShelf: JSONValue] = [:]
     var histories: [String: [JSONValue]]
     var drafts: [String: DemoDraft] = [:]
     /// Creation-draft records (`drafts/creation-drafts/<id>.json`), by draft id.
@@ -532,7 +538,7 @@ nonisolated struct DemoState: Sendable {
     var runtimeStatuses: [String: String] = [:]
     /// Replies that `workspace.stats.clear` took out of each workspace's timing.
     var statsCleared: [String: Set<String>] = [:]
-/// The branch a checkout switched to, by workspace, overriding the fixture's current branch.
+    /// Side chats use the checkout owner as the key.
     var branchCheckout: [String: String] = [:]
     /// `workspace.setPostCompactionExclusion` items (`plan`, `file:<path>`), by workspace.
     var postCompactionExcluded: [String: Set<String>] = [:]

@@ -220,7 +220,6 @@ describe("backgroundCommands", () => {
       const result = buildKillGroupCommand(1234);
 
       expect(result).toContain("kill -15 -1234 2>/dev/null || true");
-      expect(result).toContain("sleep 2");
       expect(result).toContain("kill -0 -1234");
       expect(result).toContain("kill -9 -1234 2>/dev/null || true");
       expect(result).toContain("echo 137;"); // SIGKILL exit code
@@ -454,6 +453,32 @@ describe("backgroundCommands", () => {
       expect(killed.trim()).toBe("143");
       execFileSync("bash", ["-c", buildPublishExitCodeCommand(143, exitCodePath)]);
       expect(await recordedExitCode(exitCodePath)).toBe(143);
+    }, 10000);
+
+    // The grace ends when the group is gone: a stop of a process that exits on SIGTERM must not
+    // wait out the 2 s a process that ignores it gets before the SIGKILL.
+    it("returns 143 before the grace ends when the group exits on SIGTERM", async () => {
+      const { pid, outputPath } = spawnScript("echo started\nexec sleep 30");
+      expect(await waitForFile(outputPath, "started")).not.toBeNull();
+      const started = Date.now();
+      const killed = execFileSync("bash", ["-c", buildKillGroupCommand(pid)], { encoding: "utf8" });
+      expect({ code: killed.trim(), early: Date.now() - started < 1500 }).toEqual({
+        code: "143",
+        early: true,
+      });
+    }, 10000);
+
+    it("SIGKILLs a group that ignores SIGTERM after a 2 s grace and returns 137", async () => {
+      const { pid, outputPath } = spawnScript(
+        "trap '' TERM\necho started\nwhile :; do sleep 0.05; done"
+      );
+      expect(await waitForFile(outputPath, "started")).not.toBeNull();
+      const started = Date.now();
+      const killed = execFileSync("bash", ["-c", buildKillGroupCommand(pid)], { encoding: "utf8" });
+      expect({ code: killed.trim(), graced: Date.now() - started >= 2000 }).toEqual({
+        code: "137",
+        graced: true,
+      });
     }, 10000);
   });
 

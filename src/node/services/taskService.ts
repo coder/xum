@@ -18,7 +18,11 @@ import {
 } from "@/constants/terminationTimeouts";
 import { SLOW_STARTUP_WARN_THRESHOLD_MS } from "@/constants/startup";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
-import { STARTUP_RECOVERY_PROBE_TIMEOUT_MS } from "@/constants/startupRecovery";
+import {
+  STARTUP_HARD_STOP_READ_CONCURRENCY,
+  STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+} from "@/constants/startupRecovery";
+import { AsyncSemaphore } from "@/node/utils/concurrency/asyncSemaphore";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import {
@@ -3858,6 +3862,65 @@ interface TerminalDrainSnapshot {
   readonly queuedWorkflowRunIds: readonly string[];
 }
 
+/**
+ * Every workspace a Stop of `roots` reaches: the roots and their creator trees, that is the
+ * sub-agents below them, the workspaces their task(kind: "workspace") turns created, and so on
+ * down. A hard Stop, a workflow run's Stop and task_stop of a sub-agent all end the turns these
+ * workspaces own and the sub-agents among them.
+ */
+function listStopReach(
+  cfg: ReturnType<Config["loadConfigOrDefault"]>,
+  roots: readonly string[]
+): string[] {
+  const tree = buildConfigCreatorTree(cfg);
+  return [
+    ...new Set(
+      roots.flatMap((root) => [root, ...listCreatorDescendants(tree, root).map(({ id }) => id)])
+    ),
+  ];
+}
+
+/** A task_stop's reach (listStopReach) for "delegated work", or none for "sub-agents". */
+function subAgentStopReach(
+  cfg: ReturnType<Config["loadConfigOrDefault"]>,
+  taskId: string,
+  stopReach: SubAgentStopReach
+): string[] {
+  return stopReach === "delegated work" ? listStopReach(cfg, [taskId]) : [];
+}
+
+/**
+ * How far task_stop of a sub-agent reaches: "sub-agents" (the sub-agent and its sub-agent
+ * descendants) or "delegated work" (also the sub-agents under the workspaces its turns created).
+ */
+type SubAgentStopReach = "sub-agents" | "delegated work";
+
+/**
+ * The turns a workspace of `reach` owns that run on a target the Stop does not end as a sub-agent
+ * (a turn on one of `stoppedTaskIds` ends with that sub-agent's stop).
+ */
+function listTurnsDelegatedBeyond(
+  turns: readonly WorkspaceTurnTaskHandleRecord[],
+  reach: readonly string[],
+  stoppedTaskIds: readonly string[]
+): WorkspaceTurnTaskHandleRecord[] {
+  const owners = new Set(reach);
+  const stopped = new Set(stoppedTaskIds);
+  return turns.filter(
+    (turn) => owners.has(turn.ownerWorkspaceId) && !stopped.has(turn.workspaceId)
+  );
+}
+
+/** What task_stop of a sub-agent stopped, and what its reach holds for the turns it delegated. */
+interface SubAgentStopOutcome {
+  stoppedTaskIds: string[];
+  latchedTaskIds: readonly string[];
+  /** listStopReach of the stopped sub-agent, or none when the Stop reaches only sub-agents. */
+  reach: readonly string[];
+  /** The agent tasks the Stop ended, a turn on which ends with that task's stop. */
+  reachedTaskIds: readonly string[];
+}
+
 /** terminateAllDescendantAgentTasks's options. */
 interface TreeStopOptions {
   /** Keeps the Stop to this workflow run's own tasks. */
@@ -3865,6 +3928,12 @@ interface TreeStopOptions {
   onStopsReleased?: () => Promise<void>;
   /** Each workspace the Stop ends work in, sub-agent or turn target, as it latches or ends it. */
   retireBashMonitorAttention?: (workspaceId: string) => void;
+  /**
+   * A hard Stop of the root (WorkspaceService.interruptStream): every owner it stops, a stopped
+   * sub-agent or the owner of a turn it ends, stays quiet as the root does (markStoppedOwnerQuiet)
+   * until the user or its creator sends to it.
+   */
+  quietStoppedOwners?: boolean;
 }
 
 /** A drain's snapshot plus the owner's config entry, which exists and is not archived. */
@@ -4994,6 +5063,8 @@ export class TaskService implements AgentTaskIntegration {
   private readonly hardStopStampWrites = new Map<string, Promise<void>>();
   /** This process's one read of each persisted hard Stop, by workspace (hardStopReadsOnce). */
   private hardStopReads: ReadonlyMap<string, Promise<void>> | undefined;
+  /** hardStopReadsOnce's removal of the stamps its reads found lifted. */
+  private liftedHardStopsRemoved: Promise<void> = Promise.resolve();
   /**
    * How often each workspace's stopped state was cleared (resetAutoResumeCount): a hard-Stop read
    * that a clear overtook restores nothing (readHardStop).
@@ -10631,6 +10702,8 @@ export class TaskService implements AgentTaskIntegration {
             acceptanceOrigin: "automatic",
             allowQueuedAgentTask: true,
             agentInitiated: true,
+            // The task's first turn, with the agent its creator chose (launchToolPolicy.ts).
+            launchesTurn: true,
             turnAdmission: admission.token,
             admissionStale: () => admission.token.admissionStale(),
             // The row that accepts the brief carries its id: only that row, never this
@@ -11774,6 +11847,8 @@ export class TaskService implements AgentTaskIntegration {
           {
             acceptanceOrigin: "automatic",
             agentInitiated: true,
+            // The task's first turn, with the agent its creator chose (launchToolPolicy.ts).
+            launchesTurn: true,
             turnAdmission: token,
             admissionStale: () => token.admissionStale(),
           }
@@ -14714,13 +14789,43 @@ export class TaskService implements AgentTaskIntegration {
       this.stopDescendantAgentTaskUnderLifecycleLock(
         ancestorWorkspaceId,
         taskId,
-        options.drainQueue ?? true
+        options.drainQueue ?? true,
+        "Task stopped",
+        "delegated work"
       )
     );
     if (!stopped.success) return stopped;
+    // Outside the lifecycle lock: a delegated turn on a disposable workspace ends with that
+    // workspace's removal, which takes the lock itself (WorkspaceService.remove).
+    await this.interruptTurnsDelegatedBeyond(
+      stopped.data.reach,
+      stopped.data.reachedTaskIds,
+      options.drainQueue ?? true
+    );
     // Outside the lifecycle lock: nothing that drops a latch can wait behind this Stop.
     await this.waitForWorkspaceStopsToRelease(stopped.data.latchedTaskIds, releaseDeadlineMs);
     return Ok({ stoppedTaskIds: stopped.data.stoppedTaskIds });
+  }
+
+  /**
+   * The turns task_stop's reach delegated beyond the sub-agents it stopped, ended after those
+   * sub-agents' stops (Phase B), as a hard Stop ends its delegated turns: at once, each within
+   * the stop bound. Never throws: the Stop already ended its sub-agents.
+   */
+  private async interruptTurnsDelegatedBeyond(
+    reach: readonly string[],
+    stoppedTaskIds: readonly string[],
+    /** False while more stops follow (stopDescendantAgentTask's drainQueue). */
+    drainQueue: boolean
+  ): Promise<void> {
+    try {
+      const owned = await this.listActiveTurnsOwnedBy(reach);
+      const turns = listTurnsDelegatedBeyond(owned, reach, stoppedTaskIds);
+      await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
+      if (drainQueue && turns.length > 0) this.scheduleMaybeStartQueuedTasks();
+    } catch (error: unknown) {
+      log.error("Failed to interrupt the turns a stopped sub-agent delegated", { error });
+    }
   }
 
   /**
@@ -14761,14 +14866,21 @@ export class TaskService implements AgentTaskIntegration {
     taskId: string,
     drainQueue = true,
     /** What the stopped tasks' report waiters reject with. */
-    waiterRejection = "Task stopped"
-  ): Promise<Result<{ stoppedTaskIds: string[]; latchedTaskIds: readonly string[] }, string>> {
+    waiterRejection = "Task stopped",
+    /**
+     * "delegated work": the Stop also ends the sub-agents under the workspaces the sub-agent's
+     * turns created (listStopReach), for a caller that then ends those turns once the lock is
+     * released (stopDescendantAgentTask). "sub-agents": only the sub-agent and its sub-agent
+     * descendants, for a caller that ends no delegated turn (an archive, startup recovery), so it
+     * never stops the sub-agents under a turn that keeps running.
+     */
+    stopReach: SubAgentStopReach = "sub-agents"
+  ): Promise<Result<SubAgentStopOutcome, string>> {
     const stoppedTaskIds: string[] = [];
     const metadataToEmit = new Set<string>();
-    const activeHandlesById = new Map<
-      string,
-      Array<{ ownerWorkspaceId: string; handleId: string }>
-    >();
+    const activeHandles: WorkspaceTurnTaskHandleRecord[] = [];
+    let reach: readonly string[] = [];
+    let reachedTaskIds: readonly string[] = [];
     const latched: string[] = [];
     const goalPausesOwed: string[] = [];
 
@@ -14787,7 +14899,9 @@ export class TaskService implements AgentTaskIntegration {
         return Err("Task is not a descendant of this workspace");
       }
 
-      const taskIds = [taskId, ...this.listDescendantAgentTaskIdsFromIndex(index, taskId)];
+      reach = subAgentStopReach(cfg, taskId, stopReach);
+      const taskIds = this.listSubAgentStopTaskIds(index, taskId, reach);
+      reachedTaskIds = taskIds;
       taskIds.sort(
         (left, right) =>
           this.getTaskDepthFromParentById(index.parentById, right) -
@@ -14817,21 +14931,15 @@ export class TaskService implements AgentTaskIntegration {
           continue;
         }
         const status = current.workspace.taskStatus ?? "running";
-        const activeHandles = activeWorkspaceTurns.filter((turn) => turn.workspaceId === id);
+        const handles = activeWorkspaceTurns.filter((turn) => turn.workspaceId === id);
         const executionActive =
           ACTIVE_AGENT_TASK_STATUSES.has(status) || this.aiService.isStreaming(id);
-        if (!executionActive && activeHandles.length === 0) {
+        if (!executionActive && handles.length === 0) {
           // Already terminal with nothing live: the persisted status is the stop marker.
           this.taskStopLatch.markWorkspaceStopPersisted(id);
           continue;
         }
-        activeHandlesById.set(
-          id,
-          activeHandles.map((handle) => ({
-            ownerWorkspaceId: handle.ownerWorkspaceId,
-            handleId: handle.handleId,
-          }))
-        );
+        activeHandles.push(...handles);
 
         // Stop cancels the durable queue too, but never guidance authored after this snapshot.
         const canceledGuidance = new Set(
@@ -14873,7 +14981,7 @@ export class TaskService implements AgentTaskIntegration {
       }
     } finally {
       if (latched.length > 0) {
-        await this.finishSubtreeStopCleanup(latched, activeHandlesById);
+        await this.finishSubtreeStopCleanup(latched, activeHandles);
       }
     }
     // Unlocked: the explicit pause appends the child's goal-pause boundary row.
@@ -14883,40 +14991,41 @@ export class TaskService implements AgentTaskIntegration {
       await this.emitWorkspaceMetadata(id);
     }
     if (drainQueue) await this.maybeStartQueuedTasks();
-    return Ok({ stoppedTaskIds, latchedTaskIds: latched });
+    return Ok({ stoppedTaskIds, latchedTaskIds: latched, reach, reachedTaskIds });
+  }
+
+  /**
+   * The agent tasks task_stop of `taskId` ends: the sub-agent, its sub-agent descendants, and the
+   * sub-agents its reach (listStopReach) holds, those under the workspaces its
+   * task(kind: "workspace") turns created, as a hard Stop of it would.
+   */
+  private listSubAgentStopTaskIds(
+    index: AgentTaskIndex,
+    taskId: string,
+    reach: readonly string[]
+  ): string[] {
+    return [
+      ...new Set([
+        taskId,
+        ...this.listDescendantAgentTaskIdsFromIndex(index, taskId),
+        ...reach.filter((id) => index.byId.has(id)),
+      ]),
+    ];
   }
 
   /**
    * Phase B of a subtree stop (unlocked): workspace-turn handles are interrupted first —
    * interruptWorkspaceTurn awaits its own stopStream, which must not run under the global mutex
    * either — then every latched descendant's queue clear and stop, once, bounded and concurrent.
+   * The turns are interrupted at once, each within the bound a tree Stop gives one, so a turn
+   * whose stream never stops does not hold the Stop, and with it the task-tree lifecycle lock
+   * and a startup recovery that stops a lost holder's child.
    */
   private async finishSubtreeStopCleanup(
     latched: readonly string[],
-    activeHandlesById: ReadonlyMap<string, Array<{ ownerWorkspaceId: string; handleId: string }>>
+    activeHandles: readonly WorkspaceTurnTaskHandleRecord[]
   ): Promise<void> {
-    for (const [id, handles] of activeHandlesById) {
-      for (const handle of handles) {
-        const interrupted = await this.getWorkspaceTurnManager().interruptWorkspaceTurn(
-          handle.ownerWorkspaceId,
-          handle.handleId,
-          { scheduleQueueDrain: false }
-        );
-        if (!interrupted.success) {
-          log.warn("stopDescendantAgentTask: interruptWorkspaceTurn failed", {
-            taskId: id,
-            handleId: handle.handleId,
-            error: interrupted.error,
-          });
-          continue;
-        }
-        await this.terminalAttention.suppressTerminalAttention({
-          ownerWorkspaceId: handle.ownerWorkspaceId,
-          sourceKind: "workspace_turn",
-          sourceId: handle.handleId,
-        });
-      }
-    }
+    await Promise.all(activeHandles.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
     await this.runWorkspaceStopCleanup(latched, {
       label: "stopDescendantAgentTask",
       abandonPartial: false,
@@ -15374,6 +15483,7 @@ export class TaskService implements AgentTaskIntegration {
     );
     const stopReleaseDeadlineMs = Date.now() + TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS;
 
+    const quietOwners: string[] = [];
     const interruptedTaskIds: string[] = [];
     const latched: string[] = [];
     const capturedExecutionsById = new Map<
@@ -15391,6 +15501,7 @@ export class TaskService implements AgentTaskIntegration {
       const cfg = this.config.loadConfigOrDefault();
       const index = this.buildAgentTaskIndex(cfg);
       const descendants = this.listStoppedAgentTaskIds(cfg, index, workspaceId, options);
+      quietOwners.push(...this.quietStoppedSubAgents(descendants, options));
       if (descendants.length === 0) {
         return interruptedTaskIds;
       }
@@ -15488,6 +15599,9 @@ export class TaskService implements AgentTaskIntegration {
         }
       }
     } finally {
+      // Unlocked, as the root's own stamp (markHardStop): the marks above already hold in memory.
+      // The owners of the turns the Stop ends are marked by interruptDelegatedTurnsOfTree.
+      const stamped = this.persistHardStops(quietOwners);
       // Phase B (unlocked, bounded, concurrent) then Phase C via recheckWorkspaceStopRelease.
       if (latched.length > 0) {
         await this.runWorkspaceStopCleanup(latched, {
@@ -15500,6 +15614,7 @@ export class TaskService implements AgentTaskIntegration {
       // After Phase B, which stopped the sub-agents below them; on every exit, a tree without
       // sub-agents included.
       await this.interruptDelegatedTurnsOfTree(workspaceId, options);
+      await stamped;
     }
     let stopsReleasedError: { error: unknown } | undefined;
     if (options?.onStopsReleased != null) {
@@ -15533,10 +15648,37 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * The agent tasks a Stop of `workspaceId` ends. A workflow run's Stop keeps to the run's own
-   * sub-agent descendants. A tree Stop also ends every sub-agent in the workspace's creator tree:
-   * those beneath the workspaces its task(kind: "workspace") calls created, whose turns it ends
-   * too (interruptDelegatedTurnsOfTree).
+   * The sub-agents a hard Stop stops, each marked quiet as markHardStop marks the root, in Phase A
+   * before the Stop ends anything: a result that lands while the Stop runs starts no turn of them.
+   */
+  private quietStoppedSubAgents(
+    stoppedTaskIds: readonly string[],
+    options: TreeStopOptions | undefined
+  ): readonly string[] {
+    if (options?.quietStoppedOwners !== true) return [];
+    for (const id of stoppedTaskIds) this.markStoppedOwnerQuiet(id);
+    return stoppedTaskIds;
+  }
+
+  /** Each owner's hard-Stop stamp, in parallel (persistHardStop never rejects). */
+  private persistHardStops(workspaceIds: readonly string[]): Promise<void> {
+    return this.writeHardStopStamps(workspaceIds);
+  }
+
+  /**
+   * A stopped owner's quiet, in memory: what the user's hard Stop gives the root
+   * (markParentWorkspaceInterrupted) without its stop epochs or the drop of parked peer sends,
+   * which the Stop's latches already cover. resetAutoResumeCount lifts it.
+   */
+  private markStoppedOwnerQuiet(workspaceId: string): void {
+    this.consecutiveAutoResumes.delete(workspaceId);
+    this.interruptedParentWorkspaceIds.add(workspaceId);
+  }
+
+  /**
+   * The agent tasks a Stop of `workspaceId` ends: the sub-agents its stop roots reach
+   * (listStopReach), and for a tree Stop every sub-agent descendant too. A workflow run's Stop
+   * reaches only from the run's own tasks, so its parent's other work keeps running.
    */
   private listStoppedAgentTaskIds(
     cfg: ReturnType<Config["loadConfigOrDefault"]>,
@@ -15544,34 +15686,58 @@ export class TaskService implements AgentTaskIntegration {
     workspaceId: string,
     options: { workflowRunId?: string } | undefined
   ): string[] {
-    const descendants = this.listDescendantAgentTaskIdsFromIndex(index, workspaceId);
-    const workflowRunId = options?.workflowRunId;
-    if (workflowRunId != null) {
-      return descendants.filter((taskId) =>
-        this.isWorkflowRunDescendant(index, taskId, workflowRunId)
-      );
-    }
-    const created = listCreatorDescendants(buildConfigCreatorTree(cfg), workspaceId)
-      .map((descendant) => descendant.id)
-      .filter((id) => index.byId.has(id));
-    return [...new Set([...descendants, ...created])];
+    const roots = this.listStopRoots(index, workspaceId, options);
+    const descendants =
+      options?.workflowRunId == null
+        ? this.listDescendantAgentTaskIdsFromIndex(index, workspaceId)
+        : [];
+    const reached = listStopReach(cfg, roots).filter(
+      (id) => id !== workspaceId && index.byId.has(id)
+    );
+    return [...new Set([...descendants, ...reached])];
   }
 
   /**
-   * A tree Stop's delegated turns: every active turn that `rootId` or a workspace in its creator
-   * tree owns ends with an explicit interrupt, on any target (mode "existing" included), so a
-   * restart does not resume it and it owes no wake, as task_stop's does. A user's hard Stop then
-   * drains what its root is owed while the root reads stopped, so a result that landed during the
-   * Stop joins the root's history quietly (TerminalWakeDeliveryMode). Never throws: it runs in the
-   * cascade's finally.
+   * Where a Stop of `workspaceId` starts reaching from. A tree Stop starts at the workspace. A
+   * workflow run's Stop starts at each of the run's own tasks under it, and at the workspace only
+   * when it is one of them (a step's hard timeout): never at the run's parent, whose own turns
+   * and sub-agents the run did not start (decision by the root maintainer, 2026-12-16).
+   */
+  private listStopRoots(
+    index: AgentTaskIndex,
+    workspaceId: string,
+    options: { workflowRunId?: string } | undefined
+  ): string[] {
+    const workflowRunId = options?.workflowRunId;
+    if (workflowRunId == null) return [workspaceId];
+    const runTasks = this.listDescendantAgentTaskIdsFromIndex(index, workspaceId).filter((id) =>
+      this.isWorkflowRunDescendant(index, id, workflowRunId)
+    );
+    return this.isWorkflowRunDescendant(index, workspaceId, workflowRunId)
+      ? [workspaceId, ...runTasks]
+      : runTasks;
+  }
+
+  /**
+   * A Stop's delegated turns: every active turn that a workspace the Stop reaches owns
+   * (listStopReach from its roots) ends with an explicit interrupt, on any target (mode "existing"
+   * included), so a restart does not resume it and it owes no wake, as task_stop's does. A user's
+   * hard Stop then drains what its root is owed while the root reads stopped, so a result that
+   * landed during the Stop joins the root's history quietly (TerminalWakeDeliveryMode). Never
+   * throws: it runs in the cascade's finally.
    */
   private async interruptDelegatedTurnsOfTree(
     rootId: string,
     options: TreeStopOptions | undefined
   ): Promise<void> {
-    if (options?.workflowRunId != null) return;
     try {
-      await this.interruptActiveTurnsOfCreatorTree(rootId, options?.retireBashMonitorAttention);
+      const cfg = this.config.loadConfigOrDefault();
+      const roots = this.listStopRoots(this.buildAgentTaskIndex(cfg), rootId, options);
+      await this.interruptActiveTurnsOf(
+        listStopReach(cfg, roots),
+        options?.retireBashMonitorAttention,
+        options?.quietStoppedOwners === true ? rootId : undefined
+      );
     } catch (error: unknown) {
       log.error("Failed to interrupt the delegated turns of a stopped tree", { rootId, error });
     }
@@ -15585,22 +15751,51 @@ export class TaskService implements AgentTaskIntegration {
    * target's removal only moves the workspaces it created up to its owner, while their own turns
    * stop beside it. No test covers a real worktree removal racing a deeper turn's interrupt.
    */
-  private async interruptActiveTurnsOfCreatorTree(
-    rootId: string,
-    retireBashMonitorAttention: ((workspaceId: string) => void) | undefined
+  private async interruptActiveTurnsOf(
+    owners: readonly string[],
+    retireBashMonitorAttention: ((workspaceId: string) => void) | undefined,
+    /** A hard Stop's root: the owners of the turns it ends, the root aside, are quieted. */
+    quietRootId?: string
   ): Promise<void> {
-    const turns = await this.listActiveTurnsOfCreatorTree(rootId);
+    const turns = await this.listActiveTurnsOwnedBy(owners);
     for (const turn of turns) retireBashMonitorAttention?.(turn.workspaceId);
-    await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
+    const quieted = this.quietTurnOwners(turns, quietRootId);
+    try {
+      await Promise.all(turns.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
+      await quieted.stamped;
+    } finally {
+      quieted.release();
+    }
     if (turns.length > 0) this.scheduleMaybeStartQueuedTasks();
   }
 
-  /** The active turns `rootId` and its creator tree own. */
-  private async listActiveTurnsOfCreatorTree(
-    rootId: string
+  /**
+   * A hard Stop's turn owners, marked quiet as its stopped sub-agents are, before their turns end,
+   * then stamped. They come from the one listing of the Stop's turns, after Phase B, as before the
+   * marks existed: the Stop's containment of its sub-agents never waits on that read. So a turn
+   * owner's quiet starts at that listing, not at the Stop.
+   */
+  private quietTurnOwners(
+    turns: readonly WorkspaceTurnTaskHandleRecord[],
+    quietRootId: string | undefined
+  ): { stamped: Promise<void>; release: () => void } {
+    if (quietRootId == null) return { stamped: Promise.resolve(), release: () => undefined };
+    const owners = [
+      ...new Set(turns.map((turn) => turn.ownerWorkspaceId).filter((id) => id !== quietRootId)),
+    ];
+    // Fenced as Phase A fences a stopped sub-agent, synchronously after the listing: the epoch
+    // bump makes a wake already preparing for the owner fail its admission, and the latch refuses
+    // a new one until the turns ended and the stamps are written.
+    for (const owner of owners) this.bumpWorkspaceStopEpoch(owner);
+    const release = this.taskStopLatch.latchWorkspaceStopsInProgress(owners);
+    for (const owner of owners) this.markStoppedOwnerQuiet(owner);
+    return { stamped: this.persistHardStops(owners), release };
+  }
+
+  /** The active turns `owners` own. */
+  private async listActiveTurnsOwnedBy(
+    owners: readonly string[]
   ): Promise<WorkspaceTurnTaskHandleRecord[]> {
-    const tree = buildConfigCreatorTree(this.config.loadConfigOrDefault());
-    const owners = [rootId, ...listCreatorDescendants(tree, rootId).map(({ id }) => id)];
     const manager = this.getWorkspaceTurnManager();
     const perOwner = await Promise.all(
       owners.map((owner) =>
@@ -15621,18 +15816,15 @@ export class TaskService implements AgentTaskIntegration {
       timeoutMs: TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS,
     });
     if (outcome.kind !== "ok") {
-      log.warn(
-        "terminateAllDescendantAgentTasks: interruptWorkspaceTurn timed out; retaining stop latch",
-        {
-          handleId: turn.handleId,
-          workspaceId: turn.workspaceId,
-        }
-      );
+      log.warn("Stop: interruptWorkspaceTurn timed out; retaining stop latch", {
+        handleId: turn.handleId,
+        workspaceId: turn.workspaceId,
+      });
     }
   }
 
   /**
-   * One turn of a tree Stop, as stopDescendantAgentTask ends a sub-agent's turn handle. The turn
+   * One turn a Stop ends: a tree Stop's, or a turn on a sub-agent stopDescendantAgentTask stops. The turn
    * owes its owner no wake, as a sub-agent the Stop ends does not: the suppression is written as
    * soon as the interrupt is, before the stream stop that may never return, as Phase A writes a
    * sub-agent's before Phase B stops its stream. Otherwise a restart while the stream hangs would
@@ -15653,7 +15845,7 @@ export class TaskService implements AgentTaskIntegration {
       }
     );
     if (!interrupted.success) {
-      log.warn("terminateAllDescendantAgentTasks: interruptWorkspaceTurn failed", {
+      log.warn("Stop: interruptWorkspaceTurn failed", {
         handleId: turn.handleId,
         error: interrupted.error,
       });
@@ -21219,58 +21411,85 @@ export class TaskService implements AgentTaskIntegration {
 
   /** AgentTaskIntegration (see its doc). A failed write deletes the key: the Stop then lasts as long as memory. */
   persistHardStop(workspaceId: string): Promise<void> {
+    return this.writeHardStopStamps([workspaceId]);
+  }
+
+  /**
+   * Stamps every row of `workspaceIds` with one hard Stop in one config edit, after each row's
+   * earlier hard-Stop writes: a Stop over many owners rewrites the config once, not once per owner.
+   * A failed write deletes the keys, so the Stop lasts as long as memory.
+   */
+  private writeHardStopStamps(workspaceIds: readonly string[]): Promise<void> {
+    const ids = [...new Set(workspaceIds)];
+    if (ids.length === 0) return Promise.resolve();
     const hardStoppedAt = getIsoNow();
-    return this.chainHardStopWrite(workspaceId, async () => {
+    return this.chainHardStopWrites(ids, async () => {
       try {
-        await this.editWorkspaceEntry(
-          workspaceId,
-          (workspace) => {
-            workspace.hardStoppedAt = hardStoppedAt;
-          },
-          { allowMissing: true }
-        );
+        await this.editHardStopStamps(ids, (workspace) => {
+          workspace.hardStoppedAt = hardStoppedAt;
+        });
       } catch (error: unknown) {
         log.warn("Failed to persist a hard Stop; it lasts until Xum restarts", {
-          workspaceId,
+          workspaceIds: ids,
           error: getErrorMessage(error),
         });
-        await this.deleteHardStopStamp(workspaceId);
+        await this.deleteHardStopStamps(ids);
       }
     });
   }
 
   /** AgentTaskIntegration (see its doc). */
   liftHardStop(workspaceId: string): Promise<void> {
-    return this.chainHardStopWrite(workspaceId, () => this.deleteHardStopStamp(workspaceId));
+    return this.chainHardStopWrites([workspaceId], () => this.deleteHardStopStamps([workspaceId]));
   }
 
-  private async deleteHardStopStamp(workspaceId: string): Promise<void> {
+  /** Deletes the rows' stamps in one config edit, each only while `keep` (by default always). */
+  private async deleteHardStopStamps(
+    workspaceIds: readonly string[],
+    keep: (workspace: WorkspaceConfigEntry) => boolean = () => true
+  ): Promise<void> {
     try {
-      await this.editWorkspaceEntry(
-        workspaceId,
-        (workspace) => {
-          delete workspace.hardStoppedAt;
-        },
-        { allowMissing: true }
-      );
+      await this.editHardStopStamps(workspaceIds, (workspace) => {
+        if (keep(workspace)) delete workspace.hardStoppedAt;
+      });
     } catch (error: unknown) {
-      log.warn("Failed to delete a hard Stop from its row", {
-        workspaceId,
+      log.warn("Failed to delete a hard Stop from its rows", {
+        workspaceIds,
         error: getErrorMessage(error),
       });
     }
   }
 
-  /** Runs `write` after the workspace's earlier hard-Stop writes, so the last one wins. */
-  private chainHardStopWrite(workspaceId: string, write: () => Promise<void>): Promise<void> {
-    const next: Promise<void> = (this.hardStopStampWrites.get(workspaceId) ?? Promise.resolve())
+  /** One config edit over the rows of `workspaceIds` that still exist. */
+  private async editHardStopStamps(
+    workspaceIds: readonly string[],
+    edit: (workspace: WorkspaceConfigEntry) => void
+  ): Promise<void> {
+    const ids = new Set(workspaceIds);
+    await this.config.editConfig((config) => {
+      for (const project of config.projects.values()) {
+        for (const workspace of project.workspaces) {
+          if (workspace.id != null && ids.has(workspace.id)) edit(workspace);
+        }
+      }
+      return config;
+    });
+  }
+
+  /** Runs `write` after the rows' earlier hard-Stop writes, so the last one wins for each row. */
+  private chainHardStopWrites(
+    workspaceIds: readonly string[],
+    write: () => Promise<void>
+  ): Promise<void> {
+    const earlier = workspaceIds.map((id) => this.hardStopStampWrites.get(id) ?? Promise.resolve());
+    const next: Promise<void> = Promise.all(earlier)
       .then(write)
       .finally(() => {
-        if (this.hardStopStampWrites.get(workspaceId) === next) {
-          this.hardStopStampWrites.delete(workspaceId);
+        for (const id of workspaceIds) {
+          if (this.hardStopStampWrites.get(id) === next) this.hardStopStampWrites.delete(id);
         }
       });
-    this.hardStopStampWrites.set(workspaceId, next);
+    for (const id of workspaceIds) this.hardStopStampWrites.set(id, next);
     return next;
   }
 
@@ -21282,36 +21501,116 @@ export class TaskService implements AgentTaskIntegration {
    */
   private async hardStopsRefilled(): Promise<void> {
     await Promise.all(this.hardStopReadsOnce().values());
+    // Bounded as each read is: a config write that never settles must not hold startup recovery.
+    // The write stays in its chain (chainHardStopWrites), so a later stamp or lift orders after it.
+    const removed = await raceWithAbortAndTimeout(this.liftedHardStopsRemoved, {
+      timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+    });
+    if (removed.kind !== "ok") {
+      log.warn("Removing lifted hard Stops did not finish in time; startup goes on");
+    }
   }
 
   /**
-   * Starts this process's read of each persisted hard Stop, once: one read per stamped row, in
-   * parallel, so a row whose history never answers delays only its own workspace's drains.
+   * Starts this process's read of each persisted hard Stop, once: one read per stamped row, at most
+   * STARTUP_HARD_STOP_READ_CONCURRENCY scans at a time, so a row whose history never answers delays
+   * only its own workspace's drains for at most the read's bound (readHardStopInPool). Once every read
+   * settled, the stamps that no longer hold are removed (removeLiftedHardStops).
    */
   private hardStopReadsOnce(): ReadonlyMap<string, Promise<void>> {
     if (this.hardStopReads != null) return this.hardStopReads;
     const reads = new Map<string, Promise<void>>();
+    const lifted = new Map<string, string>();
+    const pool = new AsyncSemaphore(STARTUP_HARD_STOP_READ_CONCURRENCY);
     const config = this.config.loadConfigOrDefault();
     for (const row of [...config.projects.values()].flatMap((project) => project.workspaces)) {
       const stoppedAt = hardStopTimeOf(row);
-      if (row.id == null || stoppedAt == null) continue;
-      reads.set(row.id, this.readHardStop(row.id, stoppedAt));
+      const { id, hardStoppedAt } = row;
+      if (id == null || stoppedAt == null || hardStoppedAt == null) continue;
+      reads.set(
+        id,
+        this.readHardStopInPool(pool, id, stoppedAt).then((holds) => {
+          if (!holds) lifted.set(id, hardStoppedAt);
+        })
+      );
     }
     this.hardStopReads = reads;
+    this.liftedHardStopsRemoved = Promise.all(reads.values()).then(() =>
+      this.removeLiftedHardStops(lifted)
+    );
     return reads;
+  }
+
+  /**
+   * The stamps a startup read found the user typed after, in one config edit: a resumed row costs
+   * no read at the next start. A row stamped again since (another value) keeps its new stamp.
+   */
+  private async removeLiftedHardStops(lifted: ReadonlyMap<string, string>): Promise<void> {
+    if (lifted.size === 0) return;
+    const ids = [...lifted.keys()];
+    await this.chainHardStopWrites(ids, () =>
+      this.deleteHardStopStamps(
+        ids,
+        (workspace) => workspace.id != null && workspace.hardStoppedAt === lifted.get(workspace.id)
+      )
+    );
+  }
+
+  /**
+   * One row's read through the pool. Its slot is freed only once the history scan itself settles:
+   * the scan takes no abort signal, so one the read gave up on (readHardStop's bound) still holds
+   * its file, and the pool must count it, or stalled scans would pile up past its size. The wait
+   * for a slot is bounded as the read is: a pool held by scans that never answer fails the rows
+   * queued behind them closed (holding) instead of holding startup recovery.
+   */
+  private async readHardStopInPool(
+    pool: AsyncSemaphore,
+    workspaceId: string,
+    stoppedAt: number
+  ): Promise<boolean> {
+    // Taken when the read is queued: a user's or creator's send that lands while the read waits
+    // for a slot clears the stop too (resetAutoResumeCount), and must not be undone.
+    const clears = this.stoppedStateClears.get(workspaceId) ?? 0;
+    const acquiring = pool.acquire();
+    const acquired = await raceWithAbortAndTimeout(acquiring, {
+      timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+    });
+    if (acquired.kind !== "ok") {
+      // A slot that frees later goes straight to the next queued read.
+      acquiring.then(
+        (late) => late.release(),
+        () => undefined
+      );
+      log.warn("No hard-Stop read slot freed in time; the workspace stays stopped", {
+        workspaceId,
+      });
+      this.restoreHardStop(workspaceId, clears);
+      return true;
+    }
+    const slot = acquired.value;
+    const scan = this.hardStopStillHolds(workspaceId, stoppedAt);
+    scan.then(
+      () => slot.release(),
+      () => slot.release()
+    );
+    return await this.readHardStop(workspaceId, scan, clears);
   }
 
   /**
    * One row's read, bounded: a history that does not answer within the bound (a FIFO, a hung
    * mount) or fails counts as holding, which fails closed for that workspace only.
    */
-  private async readHardStop(workspaceId: string, stoppedAt: number): Promise<void> {
+  private async readHardStop(
+    workspaceId: string,
+    scan: Promise<boolean>,
+    /** stoppedStateClears when the read was queued (readHardStopInPool). */
+    clears: number
+  ): Promise<boolean> {
     // A user send that lands during the read clears the stop after the read took its snapshot
     // (a history scan holds no lock while it reads), so its answer is stale then.
-    const clears = this.stoppedStateClears.get(workspaceId) ?? 0;
     let holds = true;
     try {
-      const read = await raceWithAbortAndTimeout(this.hardStopStillHolds(workspaceId, stoppedAt), {
+      const read = await raceWithAbortAndTimeout(scan, {
         timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
       });
       holds = read.kind !== "ok" || read.value;
@@ -21321,7 +21620,17 @@ export class TaskService implements AgentTaskIntegration {
         error: getErrorMessage(error),
       });
     }
-    if (holds && clears === (this.stoppedStateClears.get(workspaceId) ?? 0)) {
+    if (holds) this.restoreHardStop(workspaceId, clears);
+    return holds;
+  }
+
+  /**
+   * Marks a workspace whose persisted hard Stop holds stopped again, unless a send cleared its
+   * stop since the read was queued (`clears`, see readHardStopInPool): that send came after the
+   * stop the read is about. Every path that reads a stop as holding restores it here.
+   */
+  private restoreHardStop(workspaceId: string, clears: number): void {
+    if (clears === (this.stoppedStateClears.get(workspaceId) ?? 0)) {
       this.interruptedParentWorkspaceIds.add(workspaceId);
     }
   }

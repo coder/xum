@@ -170,11 +170,9 @@ struct DemoBreadthTests {
         #expect(seen.all.isEmpty)
     }
 
-    /// The Workspace Info branch picker runs entirely on the demo: the fixture answers the same
-    /// git calls the web BranchSelector runs, a checkout rewrites the current branch, and a
-    /// workspace without a branches fixture reads as outside git.
     @Test func theBranchPickerRunsOnTheDemoServer() async throws {
-        let client = demoClient()
+        let (app, list, seen) = try await entered()
+        let client = try #require(app.servers.currentClient)
         let store = WorkspaceInfoStore(workspaceId: workspaceId, client: client)
         await store.loadBranches()
         #expect(store.branchIsGit == true)
@@ -193,9 +191,50 @@ struct DemoBreadthTests {
         await reread.loadBranches()
         #expect(reread.branch == "main")
 
-        let outside = WorkspaceInfoStore(workspaceId: "2e6fb04d93", client: client)
-        await outside.loadBranches()
-        #expect(outside.branchIsGit == false)
+        let side = try await app.openSideChat(from: workspaceId)
+        let sideInfo = WorkspaceInfoStore(workspaceId: side.id, client: client)
+        await sideInfo.loadBranches()
+        #expect(sideInfo.branchIsGit == true && sideInfo.branch == "main")
+        await sideInfo.checkoutBranch("origin/rate-limit", isRemote: true)
+        #expect(sideInfo.checkoutError == nil && sideInfo.branch == "rate-limit")
+        await app.discardSideChat(side)
+        await demoWait { list.workspace(side.id) == nil }
+        let parentAfterSide = WorkspaceInfoStore(workspaceId: workspaceId, client: client)
+        await parentAfterSide.loadBranches()
+        #expect(parentAfterSide.branch == "rate-limit")
+
+        // A fork reads as its own fresh checkout named after the fork, without moving its source.
+        let fork = try await list.actions.fork(workspaceId)
+        let forkInfo = WorkspaceInfoStore(workspaceId: fork.id, client: client)
+        await forkInfo.loadBranches()
+        #expect(forkInfo.branchIsGit == true && forkInfo.branch == fork.name)
+        #expect(forkInfo.localBranches == [fork.name, "main"] && forkInfo.remotes == ["origin"])
+        await forkInfo.loadRemoteBranches("origin")
+        #expect(forkInfo.remoteBranches["origin"] == ["origin/main"])
+        await forkInfo.checkoutBranch("main")
+        #expect(forkInfo.checkoutError == nil && forkInfo.branch == "main")
+        await forkInfo.loadBranches()
+        #expect(forkInfo.localBranches.contains(fork.name))
+        await forkInfo.checkoutBranch(fork.name)
+        #expect(forkInfo.branch == fork.name && forkInfo.checkoutError == nil)
+        let sourceAfterFork = WorkspaceInfoStore(workspaceId: workspaceId, client: client)
+        await sourceAfterFork.loadBranches()
+        #expect(sourceAfterFork.branch == "rate-limit")
+
+        for workspace in list.workspaces + (try await list.actions.listArchived()) where !workspace.isSideChat {
+            let info = WorkspaceInfoStore(workspaceId: workspace.id, client: client)
+            await info.loadBranches()
+            #expect(info.branchIsGit == true && info.branch == workspace.name, "\(workspace.name)")
+            #expect(info.localBranches.contains(workspace.name))
+        }
+
+        // A scratch chat is not a git repository.
+        let scratch = try await client.call("workspace/createScratch", ["title": "Scratch"])
+        let scratchId = try #require(scratch["metadata"]?["id"]?.string)
+        let scratchInfo = WorkspaceInfoStore(workspaceId: scratchId, client: client)
+        await scratchInfo.loadBranches()
+        #expect(scratchInfo.branchIsGit == false)
+        #expect(seen.all.isEmpty)
     }
 
     @Test func clearingAChatEmptiesItAndTheQueueEndpointsAnswer() async throws {
