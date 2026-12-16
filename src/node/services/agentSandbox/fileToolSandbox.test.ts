@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
@@ -22,6 +23,8 @@ import {
   writeSkill,
 } from "@/node/services/tools/testHelpers";
 import { createXumAgentsWriteTool } from "@/node/services/tools/xum_agents_write";
+
+import { AgentSandboxPathError, fileToolSandboxGate } from "./fileToolSandbox";
 
 const callOptions: ToolExecutionOptions<unknown> = {
   toolCallId: "call",
@@ -227,3 +230,43 @@ describe.skipIf(process.platform !== "darwin" || !isAgentSandboxSupported())(
     });
   }
 );
+
+// A backslash is an ordinary name character on POSIX; Windows reads it as a separator.
+describe.skipIf(process.platform === "win32")("the file gate under a name with a backslash", () => {
+  it("judges the file a write through a backslash link lands on, not its slash spelling", async () => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gate-backslash-")));
+    try {
+      // In the workspace, a decoy a/b and a link a\b to a host file outside it.
+      const workspace = path.join(root, "workspace");
+      const hostFile = path.join(root, "host.txt");
+      await fs.mkdir(path.join(workspace, "a"), { recursive: true });
+      await fs.writeFile(path.join(workspace, "a", "b"), "decoy");
+      await fs.writeFile(hostFile, "host");
+      await fs.symlink(hostFile, path.join(workspace, "a\\b"));
+      const runtime = new LocalRuntime(workspace);
+      runtime.agentSandboxPolicy = () => ({
+        writeRoots: [workspace],
+        gitCommonDirs: [],
+        denyWrite: [],
+        denyRead: [],
+        allowRead: [workspace],
+        network: "allowlist",
+        allowedHosts: [],
+        allowLocalBinding: true,
+      });
+      const gate = fileToolSandboxGate(runtime, workspace);
+      const verdict = (target: string) =>
+        gate(target, "write").then(
+          () => "allowed",
+          (error: unknown) => (error instanceof AgentSandboxPathError ? "blocked" : String(error))
+        );
+
+      expect({
+        link: await verdict(path.join(workspace, "a\\b")),
+        decoy: await verdict(path.join(workspace, "a", "b")),
+      }).toEqual({ link: "blocked", decoy: "allowed" });
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});
