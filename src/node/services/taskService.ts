@@ -21486,7 +21486,14 @@ export class TaskService implements AgentTaskIntegration {
    */
   private async hardStopsRefilled(): Promise<void> {
     await Promise.all(this.hardStopReadsOnce().values());
-    await this.liftedHardStopsRemoved;
+    // Bounded as each read is: a config write that never settles must not hold startup recovery.
+    // The write stays in its chain (chainHardStopWrites), so a later stamp or lift orders after it.
+    const removed = await raceWithAbortAndTimeout(this.liftedHardStopsRemoved, {
+      timeoutMs: STARTUP_RECOVERY_PROBE_TIMEOUT_MS,
+    });
+    if (removed.kind !== "ok") {
+      log.warn("Removing lifted hard Stops did not finish in time; startup goes on");
+    }
   }
 
   /**

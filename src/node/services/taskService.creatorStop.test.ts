@@ -300,6 +300,7 @@ async function newBackend(fx: Fixture) {
     historyService,
   });
   return {
+    config,
     taskService,
     historyService,
     wakes: (): string[] => [
@@ -1301,6 +1302,45 @@ describe("a creator's Stop and the work it delegated", () => {
         resumed: findWorkspaceInConfig(fx.config, "resumed")?.hardStoppedAt,
         held: findWorkspaceInConfig(fx.config, "held")?.hardStoppedAt != null,
       }).toEqual({ resumed: undefined, held: true });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // The removal of lifted stamps is bounded as the reads are: a config write that never settles
+  // costs startup recovery at most STARTUP_RECOVERY_PROBE_TIMEOUT_MS (shortened here).
+  test(
+    "startup recovery finishes when the removal of a lifted stamp never settles",
+    async () => {
+      const fx = await fixture("stamp-gc-hangs");
+      await saveStampedRows(fx, ["resumed"]);
+      await fx.historyService.appendToHistory(
+        "resumed",
+        createMuxMessage("typed", "user", "Carry on.", { timestamp: Date.now() })
+      );
+      const backend = await newBackend(fx);
+      const edit = backend.config.editConfig.bind(backend.config);
+      const removesStamp = (...args: Parameters<typeof edit>) =>
+        args[0](structuredClone(backend.config.loadConfigOrDefault())).projects
+          .get(fx.projectPath)
+          ?.workspaces.find((row) => row.id === "resumed")?.hardStoppedAt == null;
+      spyOn(backend.config, "editConfig").mockImplementation((...args) =>
+        removesStamp(...args) ? new Promise(() => undefined) : edit(...args)
+      );
+      const originalSetTimeout = globalThis.setTimeout;
+      const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+        handler: () => void,
+        timeout?: number
+      ) =>
+        originalSetTimeout(
+          handler,
+          timeout === STARTUP_RECOVERY_PROBE_TIMEOUT_MS ? 300 : timeout
+        )) as typeof setTimeout);
+      try {
+        const recovered = await guarded(backend.taskService.recoverInterruptedTasks());
+        expect(recovered.settled).toBe(true);
+      } finally {
+        timers.mockRestore();
+      }
     },
     ROW_TIMEOUT_MS
   );
