@@ -709,7 +709,7 @@ test-mutate-scripts: tree-sitter-grammars ## Test the mutation runner and mutate
 # to ORACLE_SOURCES (comma-separated): the gap check mutates only these files, and
 # check-oracle-sources (static-check) fails on an owns entry outside them. Exit 0 means the check completed, whatever its gaps, and
 # even when an oracle fails (it reports the run as provisional), so CI runs check-oracles instead.
-ORACLE_SOURCES := src/browser/utils/messages/modelMessageTransform.ts,src/node/services/messagePipeline.ts,src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts,src/node/runtime/SSHRuntime.ts,src/node/services/historyService.ts,src/node/services/historyScanner.ts,src/node/services/historyAppendProvenance.ts,src/node/services/historyContextResetFence.ts,src/node/services/sessionFiles/ownedWrites.ts,src/common/utils/messages/compactionBoundary.ts,src/common/utils/providerOutputSanitization.ts
+ORACLE_SOURCES := src/browser/utils/messages/modelMessageTransform.ts,src/node/services/messagePipeline.ts,src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts,src/node/runtime/SSHRuntime.ts,src/node/services/historyService.ts,src/node/services/historyScanner.ts,src/node/services/historyAppendProvenance.ts,src/node/services/historyContextResetFence.ts,src/node/services/sessionFiles/ownedWrites.ts,src/common/utils/messages/compactionBoundary.ts
 # --seed 1 comes before ORACLE_GAPS_ARGS, so a --diff-base or --only run draws the histories a
 # full run does; oracle-gaps keeps the last --seed, so a caller's own wins. tsconfig.oracles.json
 # type-checks the oracle files and only the src/ they import, at about half the memory of
