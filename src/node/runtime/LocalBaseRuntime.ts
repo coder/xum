@@ -447,6 +447,62 @@ async function removeCreatedFolders(created: readonly string[]): Promise<void> {
   }
 }
 
+/** The symlinks a write follows before it gives up, as Linux's own ELOOP limit does. */
+const MAX_WRITE_SYMLINK_HOPS = 40;
+
+/**
+ * The file a write to `canonicalPath` (absolute) replaces: its realpath, so the write keeps every
+ * symlink on the way. Rejects when the path names nothing (the write then creates the path).
+ *
+ * On POSIX this is realpath(3) walked by hand, one name at a time with lstat and readlink, because
+ * Bun breaks both shortcuts: its fs.realpath turns a backslash, an ordinary name character there,
+ * into a slash (Node keeps it), so under Bun (`xum run`, Terminal-Bench) a write to `a\b.txt`
+ * overwrote `a/b.txt` when both existed; and its fs.createWriteStream drops a `..` with the name
+ * before it, as path.normalize does, where the kernel would resolve a symlinked folder first. So
+ * the walk applies each `..` to the part it has already resolved, and returns a path without one.
+ */
+async function writeTarget(canonicalPath: string): Promise<string> {
+  if (path.sep !== "/") {
+    return fsPromises.realpath(canonicalPath);
+  }
+  // The names still to walk, the next one last.
+  const pending = canonicalPath.split("/").reverse();
+  let resolved = "";
+  let hops = 0;
+  for (let name = pending.pop(); name !== undefined; name = pending.pop()) {
+    const step = await walkName(resolved, name);
+    if (typeof step === "string") {
+      resolved = step;
+      continue;
+    }
+    if (++hops > MAX_WRITE_SYMLINK_HOPS) {
+      throw new Error(`Too many symlinks to write through: ${canonicalPath}`);
+    }
+    if (step.link.startsWith("/")) {
+      resolved = "";
+    }
+    pending.push(...step.link.split("/").reverse());
+  }
+  return resolved === "" ? "/" : resolved;
+}
+
+/**
+ * One name of writeTarget's walk from `resolved` (a path free of symlinks and `..`): the path it
+ * leads to, or the link it names, whose own names the walk takes next.
+ */
+async function walkName(resolved: string, name: string): Promise<string | { link: string }> {
+  if (name === "" || name === ".") {
+    return resolved;
+  }
+  if (name === "..") {
+    return resolved.slice(0, resolved.lastIndexOf("/"));
+  }
+  const next = `${resolved}/${name}`;
+  return (await fsPromises.lstat(next)).isSymbolicLink()
+    ? { link: await fsPromises.readlink(next) }
+    : next;
+}
+
 // The PATH of Xum's own commands outside the agent sandbox: macOS System Integrity Protection
 // keeps these folders read-only, also for extraWritePaths. /usr/local/bin is not one of them
 // (Homebrew on Intel owns it).
@@ -832,7 +888,7 @@ export abstract class LocalBaseRuntime implements Runtime {
       async start() {
         // Resolve symlinks to write through them (preserves the symlink)
         try {
-          resolvedPath = await fsPromises.realpath(canonicalPath);
+          resolvedPath = await writeTarget(canonicalPath);
           // Save original permissions to restore after write
           const stat = await fsPromises.stat(resolvedPath);
           originalMode = stat.mode;
