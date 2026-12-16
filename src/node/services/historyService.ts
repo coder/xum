@@ -2499,10 +2499,11 @@ export class HistoryService {
 
   /**
    * A missing floor file, or a link that O_NOFOLLOW refuses, reads as 0, and so does a directory,
-   * FIFO, socket, oversized or malformed file in its place (self-healing): none of them holds a
-   * floor. Any other failure to read it (EACCES, EPERM, EIO) throws, so the call fails: the file may
-   * hold sequences that removed rows held, and a caller that went on without it could issue one of
-   * them again. The error names the file, so the user can fix it and retry.
+   * FIFO, socket (ENXIO on Linux, EOPNOTSUPP on macOS), oversized or malformed file in its place
+   * (self-healing): none of them holds a floor. Any other failure to read it (EACCES, EPERM, EIO,
+   * EMFILE) throws, so the call fails: the file may hold sequences that removed rows held, and a
+   * caller that went on without it could issue one of them again. The error names the file, so the
+   * user can fix it and retry.
    */
   private async readHistorySequenceFloor(workspaceId: string): Promise<number> {
     const floorPath = path.join(this.getSessionDir(workspaceId), HISTORY_SEQUENCE_FLOOR_FILE_NAME);
@@ -2522,10 +2523,12 @@ export class HistoryService {
           (this.files.constants.O_NONBLOCK ?? 0)
       );
     } catch (error) {
-      // No file there, a link that O_NOFOLLOW refuses, or a socket, which no open reads. A
-      // directory or a FIFO opens, and the stat below finds it is no file.
+      // No file there, a link that O_NOFOLLOW refuses, or a socket, which no open reads: Linux
+      // fails it with ENXIO and macOS with EOPNOTSUPP. A directory or a FIFO opens, and the stat
+      // below finds it is no file.
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ELOOP" || code === "ENXIO") return 0;
+      if (code === "ENOENT" || code === "ELOOP" || code === "ENXIO" || code === "EOPNOTSUPP")
+        return 0;
       throw unreadable(error);
     }
     try {
