@@ -588,6 +588,45 @@ describe("delegated turn completion parity", () => {
     });
   });
 
+  // A turn launched with an explicit agent pins that agent's definition (its scope, source and
+  // base chain), and its prompt to finish resolves the agent as strictly: a changed definition must
+  // fail loudly, not widen to another definition or the exec fallback. The pin comes from the
+  // turn's launch row in the target's history; without one the prompt still resolves strictly.
+  const LAUNCH_PIN = {
+    expectedScope: "project" as const,
+    expectedSource: "/repo/.mux/agents",
+    expectedChain: [
+      { id: "restricted_reviewer", scope: "project" as const, source: "/repo/.mux/agents" },
+      { id: "exec", scope: "built-in" as const, source: "built-in" },
+    ],
+  };
+  test.each([
+    { launchRow: "the turn's launch row pins its agent", expected: LAUNCH_PIN },
+    { launchRow: "the turn's launch row is gone", expected: true as const },
+  ])("workspace turn: when $launchRow, the prompt to finish keeps the pin", async (row) => {
+    const work = await startTurn();
+    if (row.expected !== true) {
+      const appended = await work.historyService.appendToHistory(
+        work.workspaceId,
+        createMuxMessage("msg-launch", "user", "Review the change", {
+          muxMetadata: work.streamMetadata.muxMetadata,
+          retrySendOptions: {
+            model: "openai:gpt-5.5-pro",
+            agentId: "restricted_reviewer",
+            strictAgentResolution: LAUNCH_PIN,
+          },
+        } as MuxMessage["metadata"])
+      );
+      assert(appended.success, "the launch row must reach the history");
+    }
+
+    await endStream(work, { messageId: "msg-unfinished", finishReason: "stop", parts: [] });
+
+    const prompt = promptsTo(work, RECOVERY_PROMPT_MARKER).at(-1);
+    assert(prompt, "the work must be asked to finish");
+    expect((prompt[2] as SendMessageOptions).strictAgentResolution).toEqual(row.expected);
+  });
+
   // ---------------------------------------------------------------------------------------------
   // Plans
 

@@ -151,6 +151,8 @@ import type {
 } from "@/common/types/stream";
 import { formatSendMessageError } from "@/node/services/utils/sendMessageError";
 import type { SendMessageError } from "@/common/types/errors";
+import type { SendMessageOptions } from "@/common/orpc/types";
+import { SendMessageOptionsSchema } from "@/common/orpc/schemas/stream";
 import { taskRecoveryPromptDedupeKey } from "@/constants/agentMessaging";
 import {
   findFinalAssistantResponseInParts,
@@ -8042,6 +8044,34 @@ export class WorkspaceTurnManager {
   }
 
   /**
+   * The strict-agent pin the turn was launched with, from its newest anchor row in the target's
+   * history (the row's retry snapshot, schema-validated as any persisted row): the prompt resolves
+   * its agent as strictly as the launch did, so a changed or vanished definition fails loudly
+   * instead of widening to another definition or the exec fallback. Without a readable anchor the
+   * provenance is unknown, so the prompt still resolves its agent strictly by ID.
+   */
+  private async readTurnLaunchAgentPin(
+    record: WorkspaceTurnTaskHandleRecord
+  ): Promise<Pick<SendMessageOptions, "strictAgentResolution">> {
+    const history = await this.historyService.getHistoryFromLatestBoundary(record.workspaceId);
+    const anchor = history.success
+      ? history.data.findLast(
+          (message) =>
+            message.role === "user" &&
+            this.isWorkspaceTurnAnchorForRecord(record, {
+              role: message.role,
+              metadata: message.metadata as Record<string, unknown> | undefined,
+            })
+        )
+      : undefined;
+    if (anchor == null) return { strictAgentResolution: true };
+    const parsed = SendMessageOptionsSchema.shape.strictAgentResolution.safeParse(
+      anchor.metadata?.retrySendOptions?.strictAgentResolution
+    );
+    return parsed.success && parsed.data != null ? { strictAgentResolution: parsed.data } : {};
+  }
+
+  /**
    * The admission probe of a turn's prompt to finish, which WorkspaceService checks at every gate
    * before the turn starts: a Stop since the charge (its stop generation moved), or the end of the
    * turn's live registration, refuses the prompt.
@@ -8067,10 +8097,12 @@ export class WorkspaceTurnManager {
     prompt: TurnRecoveryPrompt,
     charge: { stopEpoch: number }
   ): Promise<Result<void, SendMessageError>> {
+    const launchPin = await this.readTurnLaunchAgentPin(record);
     const result = await this.workspaceService.sendMessage(
       record.workspaceId,
       buildTaskCompletionRecoveryMessage(prompt.completionKind, false, { reason: "stream_end" }),
       {
+        ...launchPin,
         model: coerceNonEmptyString(event.metadata.model) ?? record.modelString ?? defaultModel,
         agentId: prompt.agentId ?? TASK_RECOVERY_FALLBACK_AGENT_ID,
         ...(event.metadata.thinkingLevel != null
