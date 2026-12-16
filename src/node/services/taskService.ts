@@ -14765,10 +14765,7 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<Result<{ stoppedTaskIds: string[]; latchedTaskIds: readonly string[] }, string>> {
     const stoppedTaskIds: string[] = [];
     const metadataToEmit = new Set<string>();
-    const activeHandlesById = new Map<
-      string,
-      Array<{ ownerWorkspaceId: string; handleId: string }>
-    >();
+    const activeHandles: WorkspaceTurnTaskHandleRecord[] = [];
     const latched: string[] = [];
     const goalPausesOwed: string[] = [];
 
@@ -14817,21 +14814,15 @@ export class TaskService implements AgentTaskIntegration {
           continue;
         }
         const status = current.workspace.taskStatus ?? "running";
-        const activeHandles = activeWorkspaceTurns.filter((turn) => turn.workspaceId === id);
+        const handles = activeWorkspaceTurns.filter((turn) => turn.workspaceId === id);
         const executionActive =
           ACTIVE_AGENT_TASK_STATUSES.has(status) || this.aiService.isStreaming(id);
-        if (!executionActive && activeHandles.length === 0) {
+        if (!executionActive && handles.length === 0) {
           // Already terminal with nothing live: the persisted status is the stop marker.
           this.taskStopLatch.markWorkspaceStopPersisted(id);
           continue;
         }
-        activeHandlesById.set(
-          id,
-          activeHandles.map((handle) => ({
-            ownerWorkspaceId: handle.ownerWorkspaceId,
-            handleId: handle.handleId,
-          }))
-        );
+        activeHandles.push(...handles);
 
         // Stop cancels the durable queue too, but never guidance authored after this snapshot.
         const canceledGuidance = new Set(
@@ -14873,7 +14864,7 @@ export class TaskService implements AgentTaskIntegration {
       }
     } finally {
       if (latched.length > 0) {
-        await this.finishSubtreeStopCleanup(latched, activeHandlesById);
+        await this.finishSubtreeStopCleanup(latched, activeHandles);
       }
     }
     // Unlocked: the explicit pause appends the child's goal-pause boundary row.
@@ -14890,33 +14881,15 @@ export class TaskService implements AgentTaskIntegration {
    * Phase B of a subtree stop (unlocked): workspace-turn handles are interrupted first —
    * interruptWorkspaceTurn awaits its own stopStream, which must not run under the global mutex
    * either — then every latched descendant's queue clear and stop, once, bounded and concurrent.
+   * The turns are interrupted at once, each within the bound a tree Stop gives one, so a turn
+   * whose stream never stops does not hold the Stop, and with it the task-tree lifecycle lock
+   * and a startup recovery that stops a lost holder's child.
    */
   private async finishSubtreeStopCleanup(
     latched: readonly string[],
-    activeHandlesById: ReadonlyMap<string, Array<{ ownerWorkspaceId: string; handleId: string }>>
+    activeHandles: readonly WorkspaceTurnTaskHandleRecord[]
   ): Promise<void> {
-    for (const [id, handles] of activeHandlesById) {
-      for (const handle of handles) {
-        const interrupted = await this.getWorkspaceTurnManager().interruptWorkspaceTurn(
-          handle.ownerWorkspaceId,
-          handle.handleId,
-          { scheduleQueueDrain: false }
-        );
-        if (!interrupted.success) {
-          log.warn("stopDescendantAgentTask: interruptWorkspaceTurn failed", {
-            taskId: id,
-            handleId: handle.handleId,
-            error: interrupted.error,
-          });
-          continue;
-        }
-        await this.terminalAttention.suppressTerminalAttention({
-          ownerWorkspaceId: handle.ownerWorkspaceId,
-          sourceKind: "workspace_turn",
-          sourceId: handle.handleId,
-        });
-      }
-    }
+    await Promise.all(activeHandles.map((turn) => this.interruptTreeStopTurnWithinBound(turn)));
     await this.runWorkspaceStopCleanup(latched, {
       label: "stopDescendantAgentTask",
       abandonPartial: false,
@@ -15621,18 +15594,15 @@ export class TaskService implements AgentTaskIntegration {
       timeoutMs: TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS,
     });
     if (outcome.kind !== "ok") {
-      log.warn(
-        "terminateAllDescendantAgentTasks: interruptWorkspaceTurn timed out; retaining stop latch",
-        {
-          handleId: turn.handleId,
-          workspaceId: turn.workspaceId,
-        }
-      );
+      log.warn("Stop: interruptWorkspaceTurn timed out; retaining stop latch", {
+        handleId: turn.handleId,
+        workspaceId: turn.workspaceId,
+      });
     }
   }
 
   /**
-   * One turn of a tree Stop, as stopDescendantAgentTask ends a sub-agent's turn handle. The turn
+   * One turn a Stop ends: a tree Stop's, or a turn on a sub-agent stopDescendantAgentTask stops. The turn
    * owes its owner no wake, as a sub-agent the Stop ends does not: the suppression is written as
    * soon as the interrupt is, before the stream stop that may never return, as Phase A writes a
    * sub-agent's before Phase B stops its stream. Otherwise a restart while the stream hangs would
@@ -15653,7 +15623,7 @@ export class TaskService implements AgentTaskIntegration {
       }
     );
     if (!interrupted.success) {
-      log.warn("terminateAllDescendantAgentTasks: interruptWorkspaceTurn failed", {
+      log.warn("Stop: interruptWorkspaceTurn failed", {
         handleId: turn.handleId,
         error: interrupted.error,
       });

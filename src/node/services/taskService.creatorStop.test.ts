@@ -52,6 +52,7 @@ import {
   createTaskServiceTestRoot,
   flushTerminalAttentionDrains,
   removeTaskServiceTestRoot,
+  withStopBoundsPassed,
 } from "@/node/services/taskService.shared.testHarness";
 import {
   createFrontendWorkspaceMetadata,
@@ -460,6 +461,32 @@ async function startTurn(
     phase: () => turnPhase(fx, workspaceId, correlation),
     waiter: track(wait),
   };
+}
+
+/** The creator's running follow-up turn on its sub-agent `subAgentId`, as task_send_message sends. */
+async function startFollowUpTurn(fx: Fixture, subAgentId: string): Promise<void> {
+  const created = await workspaceTurnManagerFor(fx.taskService).createWorkspaceTurn({
+    ownerWorkspaceId: CREATOR,
+    prompt: "Continue.",
+    title: "Follow-up",
+    attentionPolicy: "notify_on_terminal",
+    workspace: { mode: "existing", workspaceId: subAgentId },
+    allowAgentWorkspace: true,
+    sendMessage: async (_workspaceId, _message, _options, internal) => {
+      await internal?.onAccepted?.();
+      return Ok(undefined);
+    },
+  });
+  assert(created.success, `createWorkspaceTurn failed: ${JSON.stringify(created)}`);
+  expect(await activeTurnTargets(fx)).toEqual([subAgentId]);
+}
+
+/** The targets of the turns that still run, as a restart would resume them. */
+async function activeTurnTargets(fx: Fixture): Promise<string[]> {
+  const turns = await workspaceTurnManagerFor(fx.taskService).listAllWorkspaceTurns({
+    statuses: ["queued", "starting", "running"],
+  });
+  return turns.map((turn) => turn.workspaceId);
 }
 
 /** A child that does not end on its own in this run: only a Stop ends it. */
@@ -923,6 +950,59 @@ describe("a creator's Stop and the work it delegated", () => {
         nextSend: "admitted",
         wakesAfterRestart: [],
       });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // task_stop of a sub-agent ends the turns that run on it (a follow-up the creator sent it) before
+  // it stops the sub-agent's own stream. Each turn costs that Stop at most the stop bound, as a
+  // hard Stop's turns do: the Stop ends, and a restart wakes nobody for the turn it stopped.
+  // Calibration: the control (no turn on the sub-agent) passes on main, where an unbounded turn
+  // interrupt hangs the Stop.
+  test.each([
+    { name: "a turn on it", turnOnIt: true },
+    { name: "no turn on it", turnOnIt: false },
+  ])(
+    "task_stop of a sub-agent whose stream never stops, with $name, ends within the stop bound",
+    async (row) => {
+      const fx = await fixture("task-stop-hung");
+      await startSubAgent(fx, CREATOR, "sub");
+      if (row.turnOnIt) await startFollowUpTurn(fx, "sub");
+      fx.hung.add("sub");
+      const stop = await withStopBoundsPassed(() =>
+        guarded(fx.taskService.stopDescendantAgentTask(CREATOR, "sub"))
+      );
+      const wakesBefore = wakesOf(fx).length;
+      await workspaceTurnManagerFor(
+        fx.taskService
+      ).recoverTerminalWorkspaceTurnAttentionNotifications();
+      fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+      await flushTerminalAttentionDrains(fx.taskService);
+      expect({
+        stop: stop.settled ? (stop.value.success ? "ended" : "failed") : "hung",
+        activeTurns: await activeTurnTargets(fx),
+        wakesAfterRestart: wakesOf(fx).slice(wakesBefore),
+      }).toEqual({ stop: "ended", activeTurns: [], wakesAfterRestart: [] });
+    },
+    ROW_TIMEOUT_MS
+  );
+
+  // The Stop holds the sub-agent's task-tree lifecycle lock (stopDescendantAgentTask), so a turn
+  // that held the Stop held every later Stop of that tree too. Calibration: on main the second
+  // Stop waits behind the first.
+  test(
+    "a task_stop that waits on a turn whose stream never stops lets the next Stop of the tree run once the bound passes",
+    async () => {
+      const fx = await fixture("task-stop-lock");
+      await startSubAgent(fx, CREATOR, "sub");
+      await startFollowUpTurn(fx, "sub");
+      fx.hung.add("sub");
+      const second = await withStopBoundsPassed(async () => {
+        const first = fx.taskService.stopDescendantAgentTask(CREATOR, "sub");
+        fx.stops.push(first);
+        return await guarded(fx.taskService.stopDescendantAgentTask(CREATOR, "sub"));
+      });
+      expect(second.settled ? (second.value.success ? "ended" : "failed") : "hung").toBe("ended");
     },
     ROW_TIMEOUT_MS
   );
