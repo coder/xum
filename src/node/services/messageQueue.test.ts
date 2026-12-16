@@ -275,12 +275,29 @@ describe("MessageQueue", () => {
       expect(enqueuedAtMs).toBe(newerAuthoredAtMs);
     });
 
-    it("falls back to enqueue-time sampling when authoring time is absent", () => {
-      const before = Date.now();
-      queue.add("plain add");
+    it("falls back to the queue's clock when authoring time is absent", () => {
+      let clock = 1_000;
+      const clocked = new MessageQueue({ now: () => clock });
+      clocked.add("plain add");
+      clock = 2_000;
+      // Batches into the same entry: the newer enqueue time wins, as with authoredAtMs.
+      clocked.add("second plain add");
 
-      const { enqueuedAtMs } = queue.dequeueNext();
-      expect(enqueuedAtMs).toBeGreaterThanOrEqual(before);
+      const { enqueuedAtMs } = clocked.dequeueNext();
+      expect(enqueuedAtMs).toBe(2_000);
+    });
+  });
+
+  describe("entry ids", () => {
+    it("takes each new entry's id from the queue's id source", () => {
+      let next = 0;
+      const ids = new MessageQueue({ newEntryId: () => `entry-${++next}` });
+      ids.add("user text");
+      // A synthetic send never batches with a user entry, so it opens a second entry.
+      ids.add("background text", undefined, { synthetic: true });
+
+      expect(ids.dequeueNext().entryId).toBe("entry-1");
+      expect(ids.dequeueNext().entryId).toBe("entry-2");
     });
   });
 
