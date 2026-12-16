@@ -1522,9 +1522,9 @@ function ladderOf(env: Env, raw: string): Level[] {
 }
 
 /**
- * The listed levels, or every level where listing them throws. The policy's throw is the policy
- * oracle's to judge (probe 14); a caller that skips the policy still sends each level, so the
- * laws judge those requests instead of the history failing with no verdict.
+ * The listed levels, or every level where listing them throws. The policy's throw is for
+ * thinking/policy.test.ts to judge (probe 14); a caller that skips the policy still sends each
+ * level, so the laws judge those requests instead of the history failing with no verdict.
  */
 function listedOrEvery(env: Env, raw: string): Level[] {
   try {
@@ -1536,7 +1536,7 @@ function listedOrEvery(env: Env, raw: string): Level[] {
 
 /**
  * The level the policy clamps each level to, the level a request at it runs at; each level
- * itself where clamping throws (see listedOrEvery). The clamp is the policy oracle's to judge.
+ * itself where clamping throws (see listedOrEvery). The clamp is policy.test.ts's to judge.
  */
 function clampedOrSelf(env: Env, raw: string): Record<Level, Level> {
   return Object.fromEntries(
@@ -2104,7 +2104,7 @@ const LAW_THINKING_WIRE_LEVEL_SENT = defineLaw({
     statement:
       "For every model and route whose docs row names the default of the model's effort or Gemini thinking level, every level a caller can send, listed or not and off included, sets the field unless the policy clamps it to off or to that default (the level the request runs at): Claude's effort (A1e: medium on Opus 5.5 and Haiku 5.5, high on the others), OpenAI's (medium on GPT-6 Luna, GPT-6.1 Sol, GPT-5.6 and GPT-5.5: O1d, O1e, O1g, O1h), Gemini's level (G1a, G1b, G1g), Grok's effort (high, X1d), DeepSeek's (high, D1a), Kimi K3's (max, K1a), Muse's (max on Wonder and Ember, high on Spark, M1c) and GLM 5.3's (max, Z1a). For every Claude model whose docs row says a request without `thinking` does not think (A2c), on the Claude API and Bedrock, every level a caller can send that the policy clamps to a level other than off sets `thinking`.",
     authority: `${DOCS} ${LEAD}: PL-3 adopted for the routes where a docs row names the default. ${LEAD}: PL-5 widens it to every level a caller can send, judged at the level the policy clamps it to, so a level that runs at the default may leave the field out (Kimi K3 without an effort runs at max, K1a). ${LEAD_PL6}: PL-6a adopted (a Claude model off by default sets \`thinking\` at every level the policy clamps above off) and PL-6b adopted (off is judged at the level the policy clamps it to, like every other level).`,
-    limits: `${UNDOCUMENTED} OpenRouter names no default (R1i: each model's metadata decides), and no page names one for GPT-6.2, GPT-6 Astra, Gemini 3.7 Flash or GLM 5.3 Flash. Claude 4.5 and older on Bedrock Converse send no thinking at any level (#7180), and OpenRouter decides per model whether a request without reasoning thinks (R1i). Off that the policy keeps as off is judged by "off is off", and the value a field takes by "documented values", "distinct levels" and "monotone". The clamp is the policy's (the policy oracle judges it, probe 14).`,
+    limits: `${UNDOCUMENTED} OpenRouter names no default (R1i: each model's metadata decides), and no page names one for GPT-6.2, GPT-6 Astra, Gemini 3.7 Flash or GLM 5.3 Flash. Claude 4.5 and older on Bedrock Converse send no thinking at any level (#7180), and OpenRouter decides per model whether a request without reasoning thinks (R1i). Off that the policy keeps as off is judged by "off is off", and the value a field takes by "documented values", "distinct levels" and "monotone". The clamp is the policy's (policy.test.ts judges it, probe 14).`,
   },
   resolve: resolveWire,
   model: sentRule,

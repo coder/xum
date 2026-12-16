@@ -1784,7 +1784,7 @@ function breaksToRead(text: string, strings: readonly Span[]): Span[] {
       string++;
     }
     // A span starts at its string's opening `"`, and no break starts with a quote, so `at` never
-    // equals the break's index: no note tells `<=` from `<` here, and the gap check lists it.
+    // equals the break's index: no note tells `<=` from `<` here, and the old gap check listed it.
     const inString = string < strings.length && strings[string].at <= found.index;
     if (found[0].length === 1 || !inString)
       breaks.push({ at: found.index, removed: found[0].length });
@@ -2015,9 +2015,9 @@ function jsonLayers(text: string): number {
 
 /**
  * How many rounds after the first may take more by a decoded reading before redaction fails
- * closed: as many as the oracle's texts need. Of 360,000 texts of its laws, 25 take more in the
- * second round and none in the third, and no JSON-escaped chunk of this repository takes more after
- * the first. Each round is a pass over the whole text.
+ * closed: as many as the retired oracle's texts needed. Of 360,000 texts of its laws, 25 took more
+ * in the second round and none in the third, and no JSON-escaped chunk of this repository takes
+ * more after the first. Each round is a pass over the whole text.
  */
 const REDACTION_ROUNDS_MAX = 1;
 

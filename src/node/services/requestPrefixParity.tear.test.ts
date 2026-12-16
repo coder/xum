@@ -190,7 +190,7 @@
  * - The Messages API combines consecutive turns of one role (documented: "Consecutive user or
  *   assistant turns in your request will be combined into a single turn"), so an Anthropic
  *   request is compared as its sequence of (role, block) pairs.
- * - `cache_control` moves to the newest blocks on every request (cacheStrategy.oracle.ts owns
+ * - `cache_control` moves to the newest blocks on every request (cacheStrategy.tear.test.ts owns
  *   where it goes), so both sides drop it.
  * - A response's `caller: {type: "direct"}` on a tool_use block is the default; the AI SDK sends
  *   it back in-turn and the rebuild does not (observed; decision L1).
@@ -243,7 +243,7 @@
  *   items, and both APIs take earlier calls of tools the request no longer offers (assumed: the
  *   bodies are observed here, never sent live).
  *
- * Limits: the system prompt and tools sections (other code and other oracles); compaction and a
+ * Limits: the system prompt and tools sections (other code and other tests); compaction and a
  * new context, which start cold on purpose (promptCachePrefixMonitor.ts:183); the `images`
  * option at a step boundary (Anthropic's own rule); L2's exception for a thinking-strip receipt
  * the turn writes is not generated (no generated turn changes its thinking within it). No
@@ -1665,7 +1665,7 @@ type Json = Record<string, unknown>;
 const isRecord = (value: unknown): value is Json =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** A cache marker moves to the newest block on every request (cacheStrategy.oracle.ts). */
+/** A cache marker moves to the newest block on every request (cacheStrategy.tear.test.ts). */
 function withoutCacheMarker(block: Json): Json {
   const { cache_control: _marker, ...rest } = block;
   if (Array.isArray(rest.content)) {
@@ -3953,7 +3953,7 @@ function checkDeepRow(
 
 /**
  * Over the direct build (L5): each tool call of the request it builds has exactly one result, in
- * the message right after the call's own, as L3 and modelMessageTransform.oracle.ts's "tool calls
+ * the message right after the call's own, as L3 and messagePipeline.tear.test.ts's "tool calls
  * answered in place" say for every history. Reads the driver's "direct: tool blocks": each
  * message's `call <id>` and `result <id>` in order.
  */
@@ -8565,9 +8565,9 @@ const LAW_REQUEST_PREFIX_RELOAD_CHANGES_NOTHING = defineLaw({
 const LAW_REQUEST_PREFIX_NO_THROW = defineLaw({
   id: "request-prefix-no-throw",
   law: {
-    statement: `For every history StreamManager can write (partial rows from Stop / provider error included), and every history holding rows no current writer writes (corrupt rows, rows without metadata), building the request does not throw; over those rows, each tool call of the request it builds has exactly one result, in the message right after the call's own (modelMessageTransform.oracle.ts's "tool calls answered in place", held over Q2's rows). ${CONTEXT_ALONE_RULE}`,
-    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_Q}: (Q2) L5 covers corrupt rows and rows without metadata that no current writer writes; the oracle feeds such rows directly (Option A). ${DECISION_R7}: (decision 10, a new clause, Option A) "${CONTEXT_ALONE_RULE}" One result per call is modelMessageTransform.oracle.ts's law "tool calls answered in place" (every tool_use is answered in the next message, for every history, well-formed or corrupt), held here over Q2's rows, which that oracle does not generate; L3 says the same of the generated rebuilds (each call has exactly one result right after its message). ${DECISIONS}`,
-    limits: `${SCOPE} No writer can put a row it does not write in chat.jsonl, so the driver feeds those rows, with turn 0's history after them, straight to the request build (a direct call): the history read's own filter is historyLoad.oracle.ts's, and this law judges that the build returns and answers each call it sends once, not what else it sends for them, which no authority fixes. The rows are the ones CORRUPT_ROWS lists, each one isReadableHistoryMessage takes. Rows that all leave the request (LEAVING_ROWS: a /workflow display-only row and a budget-rejected row, which current writers write) are fed the same way, with turn 0's MCP Apps context, and the request's records are written after it as turnRequestBuilder writes them (recordRequestRows): no generated turn builds a request that no history row reaches. Over that build, the context clause reads the request's last block (its last message's last content part, whose text must be the live context's) and each rewrite of chat.jsonl its records make (none); a turn 0 without a live context gives it nothing to judge. ${NOT_GENERATED}`,
+    statement: `For every history StreamManager can write (partial rows from Stop / provider error included), and every history holding rows no current writer writes (corrupt rows, rows without metadata), building the request does not throw; over those rows, each tool call of the request it builds has exactly one result, in the message right after the call's own (messagePipeline.tear.test.ts's "tool calls answered in place", held over Q2's rows). ${CONTEXT_ALONE_RULE}`,
+    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_Q}: (Q2) L5 covers corrupt rows and rows without metadata that no current writer writes; the oracle feeds such rows directly (Option A). ${DECISION_R7}: (decision 10, a new clause, Option A) "${CONTEXT_ALONE_RULE}" One result per call is messagePipeline.tear.test.ts's law "tool calls answered in place" (every tool_use is answered in the next message, for every history, well-formed or corrupt), held here over Q2's rows, which that test does not generate; L3 says the same of the generated rebuilds (each call has exactly one result right after its message). ${DECISIONS}`,
+    limits: `${SCOPE} No writer can put a row it does not write in chat.jsonl, so the driver feeds those rows, with turn 0's history after them, straight to the request build (a direct call): the history read's own filter is historyLoad.tear.test.ts's, and this law judges that the build returns and answers each call it sends once, not what else it sends for them, which no authority fixes. The rows are the ones CORRUPT_ROWS lists, each one isReadableHistoryMessage takes. Rows that all leave the request (LEAVING_ROWS: a /workflow display-only row and a budget-rejected row, which current writers write) are fed the same way, with turn 0's MCP Apps context, and the request's records are written after it as turnRequestBuilder writes them (recordRequestRows): no generated turn builds a request that no history row reaches. Over that build, the context clause reads the request's last block (its last message's last content part, whose text must be the live context's) and each rewrite of chat.jsonl its records make (none); a turn 0 without a live context gives it nothing to judge. ${NOT_GENERATED}`,
   },
   resolve: resolveChat,
   model: (plan) => expectedOf(plan),

@@ -820,7 +820,7 @@ export interface HistoryServiceParts {
   contextResetFence: HistoryContextResetFence;
   /**
    * The largest oversized compaction boundary row the provider scan re-reads, by default
-   * SESSION_HISTORY_MAX_BOUNDARY_ROW_BYTES. No production caller sets it: the history oracle
+   * SESSION_HISTORY_MAX_BOUNDARY_ROW_BYTES. No production caller sets it: historyLoad.tear.test.ts
    * lowers it, because reads of a boundary over 64 MiB take longer than its deadline.
    */
   boundaryRowCeiling: number;

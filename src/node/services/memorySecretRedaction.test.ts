@@ -3134,9 +3134,9 @@ describe("redactWithinCap", () => {
     expect(redactWithinCap(text, CAP, { cut: true })).toBe(`${"x".repeat(CAP - 11)} [redacted]`);
   });
 
-  // The calibration of DECISION_6, a limit of the cap law in tests/oracles (#8737): lines that a
+  // The calibration of DECISION_6, a limit of the retired oracle's cap law (#8737): lines that a
   // break escaped twice or three times joins, around a credential whose own line holds a one-layer
-  // escape. The law no longer draws these texts, so these rows show that the limit still covers a
+  // escape. Its tear port draws no such texts, so these rows show that the limit still covers a
   // secret that shows, on main too. Here a `"` opens the first line, and the end of the text cuts
   // that string: the text it holds reads the deeper breaks as one-layer escapes and the
   // credential's own escape as a raw line break, so no reading keeps the credential's line whole.
