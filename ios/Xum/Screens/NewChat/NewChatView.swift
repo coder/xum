@@ -25,6 +25,9 @@ struct NewChatView: View {
     @State private var composerSelection: TextSelection?
     @FocusState private var composerFocused: Bool
     @State private var fileCompletions = FileCompletionLoader()
+    // Don't reopen the menu on the completed token until the next edit.
+    @State private var pickedInline: String?
+    @State private var skillList: (server: String, path: String, discovery: FirstSend.SkillDiscovery)?
     @State private var composerTop: CGFloat = 260
     private static let newChatSpace = "newChat"
     @State private var agentId = ""
@@ -67,6 +70,7 @@ struct NewChatView: View {
     /// reset must not erase that server's draft).
     private var composerText: Binding<String> {
         Binding(get: { message }, set: {
+            pickedInline = nil
             message = $0
             draft?.setText($0)
         })
@@ -163,6 +167,7 @@ struct NewChatView: View {
             }
         }
         .presentationDetents([.large])
+        .horizontalStatusBar()
         .sheet(isPresented: $addingProject) {
             AddProjectView { path in select(path) }
                 .xumPresentationTheme()
@@ -229,10 +234,12 @@ struct NewChatView: View {
 
     // MARK: Project and fork source
 
-    /// The bottom composer bar: the field and controls, with the file-suggestion menu above.
     private var composerBar: some View {
         let fileScope = fileCompletionScope
-        let fileToken = cursorOffset(in: message).flatMap { FileCompletions.token(in: message, cursor: $0) }
+        let caret = cursorOffset(in: message)
+        let fileToken = caret.flatMap { FileCompletions.token(in: message, cursor: $0) }
+        let inlineToken = fileToken == nil && pickedInline != message ? caret.flatMap { InlineSkills.token(in: message, cursor: $0) } : nil
+        let inlineRows = inlineToken.map { InlineSkills.suggestions($0.partial, skills: discovery.skills) } ?? []
         let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken, server: model.servers.currentID)
         return Composer(
             text: composerText, focused: $composerFocused, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
@@ -259,6 +266,10 @@ struct NewChatView: View {
             // retained pro preference on a route that cannot send it shows no badge.
             proActive: proRows.available && proRows.shownMode == "pro"
         )
+        .task(id: [model.servers.currentID, agentPath, inlineToken == nil ? nil : "$"]) {
+            if case .loaded = discovery { return }
+            await loadSkills()
+        }
         .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
             fileCompletions.setClient(model.servers.currentClient)
             await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
@@ -268,10 +279,14 @@ struct NewChatView: View {
             let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
             if let fileToken, !fileRows.isEmpty {
                 SlashMenu(suggestions: fileRows, maxHeight: room) { s in
-                    let picked = FileCompletions.apply(s, token: fileToken, to: message)
                     fileCompletions.clear()
-                    composerText.wrappedValue = picked.text
-                    composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+                    applySuggestion(FileCompletions.apply(s, token: fileToken, to: message))
+                }
+            } else if let inlineToken, !inlineRows.isEmpty {
+                SlashMenu(suggestions: inlineRows, maxHeight: room) { s in
+                    let picked = InlineSkills.apply(s, token: inlineToken, to: message)
+                    applySuggestion(picked)
+                    pickedInline = picked.text
                 }
             }
         }
@@ -301,6 +316,11 @@ struct NewChatView: View {
         case .workspace: selectedPath.map(FileCompletions.Scope.project)
         case .fork: forkSource.map { .workspace($0.id) } ?? selectedPath.map(FileCompletions.Scope.project)
         }
+    }
+
+    private func applySuggestion(_ picked: (text: String, cursor: Int)) {
+        composerText.wrappedValue = picked.text
+        composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
     }
 
     private func cursorOffset(in text: String) -> Int? {
@@ -413,6 +433,20 @@ struct NewChatView: View {
         choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path], global: model.serverConfig)
         Task { await loadBranches(path) }
         Task { await loadAvailability(path) }
+    }
+
+    private var discovery: FirstSend.SkillDiscovery {
+        guard let skillList, skillList.server == model.servers.currentID, skillList.path == agentPath else { return .loading }
+        return skillList.discovery
+    }
+
+    private func loadSkills() async {
+        skillList = nil
+        pickedInline = nil
+        guard let server = model.servers.currentID, let path = agentPath, let client = model.servers.currentClient else { return }
+        let result = try? await client.call("agentSkills/list", ["projectPath": .string(path)])
+        guard !Task.isCancelled, server == model.servers.currentID, path == agentPath else { return }
+        skillList = (server, path, result.map { .loaded(InvocableSkill.list($0)) } ?? .failed)
     }
 
     private func loadAgents() async {
@@ -560,8 +594,8 @@ struct NewChatView: View {
         model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true
     }
 
-    private var selectionOptions: [String: JSONValue] {
-        selection.sendOptions(autoRouting: autoRoutingOn)
+    private var firstSendOptions: [String: JSONValue] {
+        FirstSend.options(selection.sendOptions(autoRouting: autoRoutingOn), message: message, skills: discovery.skills)
     }
 
     private var branchNames: [String]? {
@@ -573,6 +607,7 @@ struct NewChatView: View {
     /// Everything but the text: the composer adds that (and waits out attachments being read).
     private var ready: Bool {
         guard !sending, model.modelsLoaded, processingAttachments == 0 else { return false }
+        guard discovery.action(for: message) != .wait else { return false }
         switch startFrom {
         case .scratch: return true
         case .fork: return forkSource != nil
@@ -722,6 +757,15 @@ struct NewChatView: View {
         sending = true
         defer { sending = false }
         let serverID = model.servers.currentID
+        let path = agentPath
+        if discovery.action(for: message) == .retry {
+            await loadSkills()
+            guard model.servers.currentID == serverID, agentPath == path else { return }
+            guard discovery.action(for: message) == .send else {
+                error = "Could not load skills. Try sending again."
+                return
+            }
+        }
         // The draft this submit owns, captured before any await: after the flush (or the
         // create) the sheet may sit on another server, whose store is a different record.
         let submittedDraft = startFrom == .workspace ? draft : nil
@@ -738,14 +782,14 @@ struct NewChatView: View {
             }
             // The flush awaited server calls: the create must not go to another server than
             // the one the draft (and the trust check) belong to.
-            guard model.servers.currentID == serverID else { return }
+            guard model.servers.currentID == serverID, agentPath == path, discovery.action(for: message) == .send else { return }
             let id: String
             switch startFrom {
             case .fork:
                 guard let source = forkSource else { return }
-                id = try await model.fork(source.id, message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
+                id = try await model.fork(source.id, message: message, model: modelId, agentId: agentId, thinking: thinking, selection: firstSendOptions)
             case .scratch:
-                id = try await model.createScratch(projectPath: nil, message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
+                id = try await model.createScratch(projectPath: nil, message: message, model: modelId, agentId: agentId, thinking: thinking, selection: firstSendOptions)
             case .workspace:
                 guard let project = selectedProject else { return }
                 // The form stays editable while this runs: remember what was submitted.
@@ -756,7 +800,7 @@ struct NewChatView: View {
                 let submission = submittedDraft?.submissionSnapshot()
                 id = try await model.createWorkspace(projectPath: project.path, runtimeConfig: submittedChoice.runtimeConfig(submitted, devcontainerPath: devcontainerPath),
                                                      trunk: trunk.flatMap { branchNames?.contains($0) == true ? $0 : nil },
-                                                     message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions,
+                                                     message: message, model: modelId, agentId: agentId, thinking: thinking, selection: firstSendOptions,
                                                      attachments: submittedDraft?.attachments ?? [])
                 remember(submitted, submittedChoice, project.path, devcontainerPath: devcontainerPath, serverID: serverID)
                 // The workspace exists: the submitted draft's job is done (the send keeps
