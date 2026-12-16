@@ -551,4 +551,41 @@ describe("delegated turn completion parity", () => {
       }).toEqual({ promptsToTheWork: 0, status: "completed", reportMarkdown: PLAN_TEXT });
     }
   );
+
+  // The plan is the file at the work's canonical plan path, under its own plan home. The path
+  // propose_plan returns is the model's to write, so a file elsewhere is never the plan: the
+  // canonical file is reported, and without one the work is asked for its plan again.
+  test.each(DELEGATION_PATHS.map((delegation) => ({ delegation })))(
+    "$delegation: a propose_plan path outside the plan home reports the canonical plan",
+    async ({ delegation }) => {
+      const run = await startPlanRun[delegation]("plan");
+      await using _plan = await writePlan(run.planPath, PLAN_TEXT);
+      const outside = path.join(rootDir, "elsewhere", "plan.md");
+      await using _outside = await writePlan(outside, "# Not the plan\n");
+
+      await endAtProposePlan(run, outside);
+
+      const result = await creatorAwait(run);
+      expect({ status: result?.status, reportMarkdown: result?.reportMarkdown }).toEqual({
+        status: "completed",
+        reportMarkdown: PLAN_TEXT,
+      });
+    }
+  );
+
+  test.each(DELEGATION_PATHS.map((delegation) => ({ delegation })))(
+    "$delegation: a propose_plan path outside the plan home, with no canonical plan, asks for the plan again",
+    async ({ delegation }) => {
+      const run = await startPlanRun[delegation]("plan");
+      const outside = path.join(rootDir, "elsewhere", "plan.md");
+      await using _outside = await writePlan(outside, "# Not the plan\n");
+
+      await endAtProposePlan(run, outside);
+
+      expect({
+        askedForThePlanAgain: promptsTo(run, "propose_plan").length > 0,
+        status: await run.readStatus(),
+      }).toEqual({ askedForThePlanAgain: true, status: run.openStatus });
+    }
+  );
 });
