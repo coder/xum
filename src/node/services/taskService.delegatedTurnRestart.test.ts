@@ -238,6 +238,19 @@ describe("TaskService: a delegated workspace turn running at a restart in a disp
     });
   });
 
+  // Two backends on one root: the first runs the turn's live work, and its restart keeps the
+  // turn's live-owner lock, so the second backend's restart leaves the turn to it.
+  test("whose target streams in one backend gets no prompt from a second backend's restart", async () => {
+    const ctx = await setUp({ disposable: true });
+    const first = await ctx.restart({ streaming: new Set([TARGET]) });
+    const second = await ctx.restart();
+    const untouched = { status: "running", sendsIntoTurn: 0, ownerWakes: 0, removed: [] };
+    expect({ first: await ctx.observe(first), second: await ctx.observe(second) }).toEqual({
+      first: untouched,
+      second: untouched,
+    });
+  });
+
   // A drain can count or list the owner's turns before task recovery runs (a watcher's wake turn
   // ends with one): that read must leave the turn to the restart's re-drive.
   test("is neither settled nor removed by a drain that runs before recovery", async () => {
