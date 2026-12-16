@@ -27,6 +27,7 @@ export const EXPERIMENT_IDS = {
   PERF_FLIGHT_RECORDER: "perfFlightRecorder",
   RELAXED_SESSION_DURABILITY: "relaxedSessionDurability",
   BASH_ONLY: "bash-only",
+  VOICE_ASSISTANT: "voice-assistant",
 } as const;
 
 export type ExperimentId = (typeof EXPERIMENT_IDS)[keyof typeof EXPERIMENT_IDS];
@@ -72,6 +73,13 @@ export interface ExperimentDefinition {
  * Use Record<ExperimentId, ExperimentDefinition> to ensure exhaustive coverage.
  */
 export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
+  [EXPERIMENT_IDS.VOICE_ASSISTANT]: {
+    id: EXPERIMENT_IDS.VOICE_ASSISTANT,
+    name: "Voice assistant",
+    description:
+      "Listen to spoken replies in a chat. While listening, new assistant text goes to your configured OpenAI provider for AI-generated speech and may incur charges.",
+    enabledByDefault: false,
+  },
   [EXPERIMENT_IDS.TOKEN_BUDGET]: {
     id: EXPERIMENT_IDS.TOKEN_BUDGET,
     name: "Token-budget context windows",
@@ -287,6 +295,7 @@ export const EXPERIMENT_WINDOW_POLICY: Record<ExperimentId, "frozen" | "revocabl
   [EXPERIMENT_IDS.CONTINUOUS_COMPACTION]: "frozen",
   [EXPERIMENT_IDS.TOKEN_BUDGET]: "frozen",
   [EXPERIMENT_IDS.AUTO_MODEL_ROUTING]: "revocable",
+  [EXPERIMENT_IDS.VOICE_ASSISTANT]: "live",
   [EXPERIMENT_IDS.SESSION_TAPES]: "frozen",
   [EXPERIMENT_IDS.PERF_FLIGHT_RECORDER]: "frozen",
   [EXPERIMENT_IDS.RELAXED_SESSION_DURABILITY]: "live",
