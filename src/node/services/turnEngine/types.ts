@@ -318,7 +318,7 @@ export interface StreamRequestConfig {
   contextBudgetTurnAnchor?: TurnBudgetAnchor;
   toolPolicy?: ToolPolicy;
   /** The launch policy the turn runs within, applied apart from toolPolicy (launchToolPolicy.ts). */
-  toolPolicyBound?: ToolPolicy;
+  toolPolicyBound?: ToolPolicy | null;
   /**
    * Tool-search deferral state. Owned and mutated by
    * aiService/tool_catalog_search.execute; prepareStep reads it each step to

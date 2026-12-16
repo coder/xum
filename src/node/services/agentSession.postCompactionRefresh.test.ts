@@ -186,6 +186,7 @@ describe("AgentSession post-compaction refresh trigger", () => {
     const aiService: AgentSessionAIService = {
       ...createStreamLifecycleMocks(),
       runtimeFactory: nodeRuntimeFactory,
+      automaticSendConfig: () => ({ cfg: { projects: new Map() }, launchBound: null }),
       on(eventName: string, listener: (...args: unknown[]) => void) {
         handlers.set(eventName, listener);
       },

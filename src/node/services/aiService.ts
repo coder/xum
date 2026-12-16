@@ -1,3 +1,8 @@
+import {
+  configLaunchRecordStore,
+  launchBoundFor,
+  type LaunchRecordStore,
+} from "@/node/services/launchToolPolicy";
 import { createAssistantMessageId } from "@/node/services/utils/messageIds";
 import type { TurnBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import { workspaceSecrets } from "@/node/services/utils/multiProjectSecrets";
@@ -192,6 +197,8 @@ export class AIService extends EventEmitter {
   private readonly experimentsService?: ExperimentsService;
   /** Builds every runtime of this service and of its sessions (AgentSessionAIService). */
   readonly runtimeFactory: RuntimeFactory;
+  /** Where launches are kept: hostServices.launchRecords, else the workspace's config entry. */
+  readonly launchRecords: LaunchRecordStore;
 
   /**
    * Tracks queued DevTools run metadata by assistant message id so stream-end/abort
@@ -241,6 +248,7 @@ export class AIService extends EventEmitter {
     // workspaceService.sessionListeners.test.ts instead.
     this.setMaxListeners(0);
     this.runtimeFactory = hostServices.runtimeFactory ?? nodeRuntimeFactory;
+    this.launchRecords = hostServices.launchRecords ?? configLaunchRecordStore(config);
     this.workspaceMcpOverridesService =
       workspaceMcpOverridesService ?? new WorkspaceMcpOverridesService(config);
     this.providersConfigStore = providersConfigStore ?? new ProvidersConfigStore(config.rootDir);
@@ -269,6 +277,7 @@ export class AIService extends EventEmitter {
     );
     this.turnRequestBuilder = new TurnRequestBuilder({
       config: this.config,
+      launchRecords: this.launchRecords,
       providersConfigStore: this.providersConfigStore,
       secretsStore: this.secretsStore,
       historyService: this.historyService,
@@ -984,7 +993,7 @@ export class AIService extends EventEmitter {
         disableWorkspaceAgents: options.disableWorkspaceAgents ?? false,
         automaticGoalTurn: true,
         callerToolPolicy: undefined,
-        cfg: this.config.loadConfigOrDefault(),
+        ...this.automaticSendConfig(workspaceId),
         emitError: () => undefined,
       });
       return resolution.success ? null : formatSendMessageError(resolution.error).message;
@@ -1127,6 +1136,18 @@ export class AIService extends EventEmitter {
       ? resolveWorkspaceRootPath(metadata, runtime)
       : null;
     return resolveXumToolScope(this.config, metadata, workspacePath, projectCheckoutRoot);
+  }
+
+  /**
+   * The config and launch bound for resolving a send that launches no turn, read from this
+   * service's launch store (launchToolPolicy.ts). Every automatic resolution takes both.
+   */
+  automaticSendConfig(workspaceId: string): {
+    cfg: ReturnType<Config["loadConfigOrDefault"]>;
+    launchBound: ReturnType<typeof launchBoundFor>;
+  } {
+    const cfg = this.config.loadConfigOrDefault();
+    return { cfg, launchBound: launchBoundFor(this.launchRecords, cfg, workspaceId, false) };
   }
 
   /** Build a candidate without publishing stream ownership or touching accepted history. */

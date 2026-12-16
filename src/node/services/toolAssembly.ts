@@ -38,7 +38,7 @@ export interface ApplyToolPolicyAndGrantsOptions {
    * The launch policy this send runs within, applied apart from `effectiveToolPolicy`: a tool is
    * active only where both enable it (launchToolPolicy.ts).
    */
-  launchBound?: ToolPolicy;
+  launchBound?: ToolPolicy | null;
   /**
    * #5253: when set, advertise the union of these policies (every agent the
    * workspace can switch to) and refuse, at execution time, calls that
@@ -119,7 +119,7 @@ function canRefuseAtExecution(name: string, tool: Tool): boolean {
  */
 function applySwitchableAgentPolicies(
   tools: Record<string, Tool>,
-  activePolicy: { policy: ToolPolicy | undefined; bound: ToolPolicy | undefined },
+  activePolicy: { policy: ToolPolicy | undefined; bound: ToolPolicy | null | undefined },
   switchablePolicies: ToolPolicy[],
   activeAgentId: string,
   callerToolPolicy: ToolPolicy | undefined

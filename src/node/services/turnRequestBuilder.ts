@@ -80,7 +80,12 @@ import {
   type ToolConfiguration,
 } from "@/common/utils/tools/tools";
 import type { Config, ProvidersConfigStore, SecretsStore } from "@/node/config";
-import { readTurnLaunch, recordTurnLaunch } from "@/node/services/launchToolPolicy";
+import {
+  launchBoundFor,
+  readTurnLaunch,
+  recordTurnLaunch,
+  type LaunchRecordStore,
+} from "@/node/services/launchToolPolicy";
 import { getRuntimeType, getXumEnv } from "@/node/runtime/initHook";
 import { type WorkspaceRuntimeContext } from "@/node/runtime/runtimeHelpers";
 import { AgentDefinitionRequestCache } from "@/node/services/agentDefinitions/agentDefinitionsService";
@@ -1071,7 +1076,7 @@ interface SystemPromptToolset {
 /** The turn's tool policy and the launch bound it runs within, applied apart (launchToolPolicy.ts). */
 interface ActiveToolPolicy {
   policy: ToolPolicy | undefined;
-  bound: ToolPolicy | undefined;
+  bound: ToolPolicy | null;
 }
 
 /**
@@ -1392,10 +1397,14 @@ export interface LoopHostServices {
   hostPaths?: HostPaths;
   /** The runtimes of AIService and the sessions. Absent: the Node layer (tests that build AIService by hand). */
   runtimeFactory?: RuntimeFactory;
+  /** Where launches are kept (launchToolPolicy.ts). Absent: the workspace's config entry. */
+  launchRecords?: LaunchRecordStore;
 }
 
 interface TurnRequestBuilderDependencies {
   config: Config;
+  /** AIService's launch store (its hostServices.launchRecords, or the config entry). */
+  launchRecords: LaunchRecordStore;
   providersConfigStore: ProvidersConfigStore;
   secretsStore: Pick<SecretsStore, "getEffectiveSecrets">;
   historyService: HistoryService;
@@ -2684,7 +2693,8 @@ export class TurnRequestBuilder {
     // follow the same sandbox.
     const projectSecretsRecord = await secretsToRecord(projectSecrets);
     // A send that launches no turn runs with at most its launch's tools (launchToolPolicy.ts).
-    const turnLaunch = readTurnLaunch(messages, turnUserRowId, cfg, workspaceId);
+    const { launchRecords } = this.dependencies;
+    const turnLaunch = readTurnLaunch(launchRecords, messages, turnUserRowId, cfg, workspaceId);
     const resolveAgentForStreamStartedAt = this.hostClock.nowMs();
     const agentResult = await resolveAgentForStream({
       workspaceId,
@@ -2696,7 +2706,7 @@ export class TurnRequestBuilder {
       strictAgentResolution,
       // Goal kind survives retries, restart resumes and compaction follow-ups (#5402).
       automaticGoalTurn: goalTurnKind != null,
-      launchesTurn: turnLaunch.launchesTurn,
+      launchBound: launchBoundFor(launchRecords, cfg, workspaceId, turnLaunch.launchesTurn),
       disableWorkspaceAgents: disableWorkspaceAgents ?? false,
       callerToolPolicy: toolPolicy,
       cfg,
@@ -4298,7 +4308,7 @@ export class TurnRequestBuilder {
       // At start, not prepare: a request prepared ahead of its start (an on-send rollover) is
       // still this send's launch, and the turn's automatic sends must find its record.
       await recordTurnLaunch(
-        this.dependencies.config,
+        launchRecords,
         workspaceId,
         turnLaunch,
         { agentId: effectiveAgentId, toolPolicy: agentResult.data.agentToolPolicy },

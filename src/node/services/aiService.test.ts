@@ -419,7 +419,7 @@ function resolvedAgentResultFor(
     data: {
       effectiveAgentId: "exec",
       agentToolPolicy: [],
-      launchBound: undefined,
+      launchBound: null,
       agentDefinition: {
         id: "exec",
         scope: "built-in",

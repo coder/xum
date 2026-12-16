@@ -57,7 +57,7 @@ export function applyToolPolicyToNames(toolNames: string[], policy?: ToolPolicy)
 export function applyBoundedToolPolicyToNames(
   names: string[],
   policy: ToolPolicy | undefined,
-  bound: ToolPolicy | undefined
+  bound: ToolPolicy | null | undefined
 ): string[] {
   const enabled = applyToolPolicyToNames(names, policy);
   if (bound == null) return enabled;
@@ -80,7 +80,7 @@ function boundEnabledNames(names: string[], bound: ToolPolicy): string[] {
  */
 export function buildBoundedRequiredToolPatterns(
   policy: ToolPolicy | undefined,
-  bound: ToolPolicy | undefined,
+  bound: ToolPolicy | null | undefined,
   offered: string[]
 ): RegExp[] {
   const patterns = buildRequiredToolPatterns(policy);
@@ -115,7 +115,7 @@ export function buildRequiredToolPatterns(policy?: ToolPolicy): RegExp[] {
 export function applyToolPolicy(
   tools: Record<string, Tool>,
   policy?: ToolPolicy,
-  bound?: ToolPolicy
+  bound?: ToolPolicy | null
 ): Record<string, Tool> {
   const enabledToolNames = new Set(
     applyBoundedToolPolicyToNames(Object.keys(tools), policy, bound)

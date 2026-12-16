@@ -116,6 +116,7 @@ export async function summarizeContinuousCompaction(args: {
     disableWorkspaceAgents: options.disableWorkspaceAgents ?? false,
     callerToolPolicy: [{ regex_match: ".*", action: "disable" }],
     cfg,
+    launchBound: args.aiService.automaticSendConfig(args.workspaceId).launchBound,
     emitError: () => undefined,
     sandboxEnv,
   });

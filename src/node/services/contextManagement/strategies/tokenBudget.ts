@@ -269,7 +269,7 @@ export class TokenBudgetStrategy {
         strictAgentResolution: options?.strictAgentResolution,
         disableWorkspaceAgents: options?.disableWorkspaceAgents ?? false,
         callerToolPolicy: options?.toolPolicy,
-        cfg: this.deps.config.loadConfigOrDefault(),
+        ...this.deps.aiService.automaticSendConfig(this.host.workspaceId),
         emitError: () => undefined,
       });
       return resolved.success ? Ok(resolved.data) : Err(resolved.error);

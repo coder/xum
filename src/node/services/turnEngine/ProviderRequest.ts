@@ -73,7 +73,7 @@ export interface StreamRequestOptions {
   maxOutputTokens?: number;
   callSettingsOverrides?: ResolvedCallSettingsOverrides;
   toolPolicy?: ToolPolicy;
-  toolPolicyBound?: ToolPolicy;
+  toolPolicyBound?: ToolPolicy | null;
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   getQueuedInputStopCause?: () => QueuedInputStopCause | undefined;
   queueSettledStepInput?: () => Promise<void>;

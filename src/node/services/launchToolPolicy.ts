@@ -52,16 +52,42 @@ function agentIdOf(raw: unknown): string {
 }
 
 /**
- * The bound this send runs within: none when the send launches its turn (its tools come from the
- * definition as read now), else the workspace's stored launch policy (none stored: none).
+ * Where launches are kept. The production store is the workspace's config entry (configured
+ * below); the in-memory agent loop passes its own (LoopHostServices.launchRecords), so a turn
+ * there takes no config file lock.
  */
-export function launchBoundOf(send: {
-  launchesTurn?: boolean;
-  cfg: ProjectsConfig;
-  workspaceId: string;
-}): ToolPolicy | undefined {
-  if (send.launchesTurn === true) return undefined;
-  return storedLaunchToolPolicy(send.cfg, send.workspaceId)?.toolPolicy;
+export interface LaunchRecordStore {
+  read(cfg: ProjectsConfig, workspaceId: string): LaunchToolPolicy | undefined;
+  write(
+    workspaceId: string,
+    launch: LaunchToolPolicy,
+    stored: LaunchToolPolicy | undefined
+  ): Promise<void>;
+}
+
+/** The config entry store: reads through storedLaunchToolPolicy, writes through editConfigIfChanged. */
+export function configLaunchRecordStore(
+  config: Pick<Config, "editConfigIfChanged">
+): LaunchRecordStore {
+  return {
+    read: storedLaunchToolPolicy,
+    write: (workspaceId, launch, stored) =>
+      recordLaunchToolPolicy(config, workspaceId, launch, stored),
+  };
+}
+
+/**
+ * The bound a send runs within: null when it launches its turn (its tools come from the
+ * definition as read now) or when nothing is stored, else the stored launch policy.
+ */
+export function launchBoundFor(
+  store: LaunchRecordStore,
+  cfg: ProjectsConfig,
+  workspaceId: string,
+  launchesTurn: boolean
+): ToolPolicy | null {
+  if (launchesTurn) return null;
+  return store.read(cfg, workspaceId)?.toolPolicy ?? null;
 }
 
 /** A send's view of its turn's launch: its user row, the stored launch, and whether it launches. */
@@ -72,13 +98,14 @@ export interface TurnLaunch {
 }
 
 export function readTurnLaunch(
+  store: LaunchRecordStore,
   messages: readonly MuxMessage[],
   turnUserRowId: string | undefined,
   cfg: ProjectsConfig,
   workspaceId: string
 ): TurnLaunch {
   const turnUserRow = findTurnUserRow(messages, turnUserRowId);
-  const stored = storedLaunchToolPolicy(cfg, workspaceId);
+  const stored = store.read(cfg, workspaceId);
   return { turnUserRow, stored, launchesTurn: sendLaunchesTurn(turnUserRow, stored) };
 }
 
@@ -89,15 +116,14 @@ export function readTurnLaunch(
  * working turn and records its own agent.
  */
 export async function recordTurnLaunch(
-  config: Pick<Config, "editConfigIfChanged">,
+  store: LaunchRecordStore,
   workspaceId: string,
   launch: TurnLaunch,
   resolved: { agentId: string; toolPolicy: ToolPolicy },
   turn: { compaction: boolean }
 ): Promise<void> {
   if (!launch.launchesTurn || turn.compaction) return;
-  await recordLaunchToolPolicy(
-    config,
+  await store.write(
     workspaceId,
     {
       ...resolved,

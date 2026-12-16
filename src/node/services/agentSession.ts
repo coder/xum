@@ -1108,6 +1108,7 @@ export interface AgentSessionStreamManager {
 /** Keeps AgentSession coupled only to the AI operations and events it consumes. */
 export interface AgentSessionAIService {
   getWorkspaceMetadata: AIService["getWorkspaceMetadata"];
+  automaticSendConfig: AIService["automaticSendConfig"];
   /** Builds the session's runtimes. Test doubles of AIService pass one too (nodeRuntimeFactory). */
   readonly runtimeFactory: RuntimeFactory;
   createModelWithPinnedOptions: AIService["createModelWithPinnedOptions"];

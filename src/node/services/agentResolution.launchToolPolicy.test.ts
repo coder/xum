@@ -11,6 +11,7 @@ import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { nodeRuntimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
 import { resolveAgentForStream } from "./agentResolution";
+import { configLaunchRecordStore, launchBoundFor } from "./launchToolPolicy";
 
 // A turn's automatic sends (goal continuations, the sub-agent completion prompt, the prompt to
 // finish a delegated turn, retries) resolve the agent definition again. They run with at most the
@@ -89,8 +90,15 @@ async function setUp(tempDir: DisposableTempDir, shape: Shape) {
       toolPolicy: launch.data.agentToolPolicy,
     };
   };
-  const resolve = (extra: Record<string, unknown>) =>
+  // As TurnRequestBuilder does: a launch runs unbounded, every other send within the stored launch.
+  const resolve = ({ launchesTurn, ...extra }: Record<string, unknown>) =>
     resolveAgentForStream({
+      launchBound: launchBoundFor(
+        configLaunchRecordStore({ editConfigIfChanged: () => Promise.resolve() }),
+        cfg,
+        "ws",
+        launchesTurn === true
+      ),
       runtimeFactory: nodeRuntimeFactory,
       workspaceId: "ws",
       metadata,

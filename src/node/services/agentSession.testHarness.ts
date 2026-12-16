@@ -175,6 +175,8 @@ export function createAgentSessionAIServiceFake(
   const getClosingSignal = options.getClosingSignal;
   const aiService: AgentSessionAIServiceFake & EventEmitter = Object.assign(aiEmitter, {
     runtimeFactory: nodeRuntimeFactory,
+    // No stored launch: the fake's automatic resolutions run without a launch bound.
+    automaticSendConfig: () => ({ cfg: { projects: new Map() }, launchBound: null }),
     // Real implementations report failures as Err results, never rejections.
     createModelWithPinnedOptions: mock(() =>
       Promise.resolve(
