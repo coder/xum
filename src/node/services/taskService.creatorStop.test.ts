@@ -809,6 +809,55 @@ describe("a creator's Stop and the work it delegated", () => {
     ROW_TIMEOUT_MS
   );
 
+  // Startup recovery re-enqueues the wake of every interrupted turn its owner was not told of; the
+  // turns a hard Stop ended owe none (suppressTerminalAttention), so a restart wakes nobody.
+  test("a restart after a hard Stop starts no creator turn for the turns it stopped", async () => {
+    const fx = await fixture("restart");
+    const outcome = await runStop(
+      fx,
+      async (stopped) => [await startTurn(stopped, { mode: "new" })],
+      "hard",
+      "after"
+    );
+    expect<unknown>(outcome).toEqual(hardStopOutcome([{ foreground: false }], "after"));
+    const wakesBefore = wakesOf(fx).length;
+    await workspaceTurnManagerFor(
+      fx.taskService
+    ).recoverTerminalWorkspaceTurnAttentionNotifications();
+    fx.taskService.scheduleTerminalAttentionDrain(CREATOR);
+    await flushTerminalAttentionDrains(fx.taskService);
+    expect(wakesOf(fx).slice(wakesBefore)).toEqual([]);
+  });
+
+  // A workflow step's hard timeout ends what the run owns, its sub-agents, and nothing of its
+  // creator tree: its delegated turns, and the sub-agents under the workspaces they run in, keep
+  // running. Pinned: whether a workflow-scoped Stop ends them is a decision of its own.
+  test("a workflow step's hard timeout ends its sub-agent and leaves its delegated work running", async () => {
+    const fx = await fixture("timeout");
+    await startSubAgent(fx, CREATOR, "step");
+    await fx.config.editConfig((cfg) => {
+      const step = cfg.projects.get(fx.projectPath)?.workspaces.find(({ id }) => id === "step");
+      if (step != null) step.workflowTask = { runId: "run1", stepId: "slow" };
+      return cfg;
+    });
+    const child = await startSubAgent(fx, "step", "child");
+    const turn = await startTurn(fx, { mode: "new" }, false, "step");
+    const under = await startSubAgent(fx, turn.workspaceId, "under");
+    await fx.taskService.failAgentTaskForHardTimeout("step", {
+      workflowRunId: "run1",
+      stepId: "slow",
+      inputHash: "hash",
+      reason: "timed out",
+    });
+    await fx.abortsReported();
+    const [childAfter, turnAfter, underAfter] = await readChildren([child, turn, under], fx);
+    expect({ child: childAfter, turn: turnAfter, under: underAfter }).toEqual({
+      child: { live: false, phase: "stopped", waiter: "none" },
+      turn: { live: true, phase: "running", waiter: "none" },
+      under: { live: true, phase: "running", waiter: "none" },
+    });
+  });
+
   test.each(PARITY_ROWS)(
     "a soft Stop leaves $name running on the $path path",
     async (row) => {
