@@ -627,27 +627,34 @@ describe("delegated turn completion parity", () => {
     expect((prompt[2] as SendMessageOptions).strictAgentResolution).toEqual(row.expected);
   });
 
-  // The pin fails closed: a newer row of the turn without a retry snapshot (a peer message carries
-  // the correlation and nothing else) is not its launch row, and a launch pin that does not parse
-  // still resolves the agent strictly. A launch row that pins nothing keeps sending no pin.
+  // The pin fails closed: a newer row of the turn (a peer message carries the correlation, and a
+  // retry snapshot without a pin like every session user row) does not replace the launch row's
+  // pin, and a launch pin that does not parse still resolves the agent strictly. A launch row that
+  // pins nothing keeps sending no pin.
   type LaunchPin = SendMessageOptions["strictAgentResolution"];
   test.each([
     {
       rows: "a newer peer message follows the pinned launch row",
       launchPin: LAUNCH_PIN as unknown,
-      peerMessage: true,
+      peerMessage: "without a snapshot",
+      expected: LAUNCH_PIN as LaunchPin,
+    },
+    {
+      rows: "a newer peer message with its own retry snapshot follows the pinned launch row",
+      launchPin: LAUNCH_PIN as unknown,
+      peerMessage: "with a snapshot",
       expected: LAUNCH_PIN as LaunchPin,
     },
     {
       rows: "the launch row's pin is malformed",
       launchPin: { expectedScope: 42 } as unknown,
-      peerMessage: false,
+      peerMessage: "none",
       expected: true as LaunchPin,
     },
     {
       rows: "the launch row pins nothing",
       launchPin: undefined as unknown,
-      peerMessage: false,
+      peerMessage: "none",
       expected: undefined as LaunchPin,
     },
   ])("workspace turn: when $rows, the prompt to finish sends the launch pin", async (row) => {
@@ -666,10 +673,14 @@ describe("delegated turn completion parity", () => {
         },
       } as MuxMessage["metadata"])
     );
-    if (row.peerMessage) {
+    if (row.peerMessage !== "none") {
       await append(
         createMuxMessage("msg-peer", "user", "A note from a peer", {
           muxMetadata: work.streamMetadata.muxMetadata,
+          // A session user row's snapshot (pickStartupRetrySendOptions) never sets the pin.
+          ...(row.peerMessage === "with a snapshot"
+            ? { retrySendOptions: { model: "openai:gpt-5.5-pro", agentId: "restricted_reviewer" } }
+            : {}),
         } as MuxMessage["metadata"])
       );
     }

@@ -1674,29 +1674,27 @@ function storeDelegatedTargetCreators(
 
 /**
  * The pin a turn's prompt to finish resolves its agent with, from the retry snapshots of the turn's
- * anchor rows, oldest first. It fails closed (a strict pin by ID) wherever the launch's pin is
- * unknown:
- * - the launch row is the newest anchor with a snapshot; a newer row without one, such as a peer
- *   message carrying the turn's correlation, says nothing about the pin;
- * - no anchor with a snapshot, a launch pin that does not parse, or any anchor that pins strictly
- *   while the launch row pins nothing, all pin strictly by ID.
- * A launch row that pins nothing, among anchors that pin nothing, sends no pin.
+ * anchor rows, oldest first. Every user row of the session gets a snapshot, and a later row of the
+ * turn (a peer message) never sets the pin, so the pin comes from the newest snapshot that pins
+ * strictly (isStrictPin), and it fails closed (a strict pin by ID) wherever that pin is unknown:
+ * - that pin does not parse;
+ * - no snapshot pins strictly, and the newest is missing or not an object.
+ * Otherwise the newest snapshot pins nothing (no pin) or false.
  */
 function turnLaunchAgentPin(
   snapshots: ReadonlyArray<{ strictAgentResolution?: unknown } | undefined>
 ): Pick<SendMessageOptions, "strictAgentResolution"> {
-  const launch = snapshots.findLast((snapshot) => snapshot != null);
+  const newest = snapshots.findLast((snapshot) => snapshot != null);
+  const launch =
+    snapshots.findLast(
+      (snapshot) => isPlainObject(snapshot) && isStrictPin(snapshot.strictAgentResolution)
+    ) ?? newest;
   // A snapshot that is not an object cannot show what the launch pinned.
   if (!isPlainObject(launch)) return { strictAgentResolution: true };
   const parsed = SendMessageOptionsSchema.shape.strictAgentResolution.safeParse(
     launch.strictAgentResolution
   );
   if (!parsed.success) return { strictAgentResolution: true };
-  if (parsed.data != null && parsed.data !== false) return { strictAgentResolution: parsed.data };
-  const pinnedElsewhere = snapshots.some((snapshot) =>
-    isStrictPin(snapshot?.strictAgentResolution)
-  );
-  if (pinnedElsewhere) return { strictAgentResolution: true };
   return parsed.data == null ? {} : { strictAgentResolution: parsed.data };
 }
 
