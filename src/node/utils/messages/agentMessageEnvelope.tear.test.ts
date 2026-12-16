@@ -18,7 +18,7 @@
 // Thomas Kosiewski (E-D2 to E-D5 and later) the oracle cited.
 import { expect } from "bun:test";
 import type { ModelMessage } from "ai";
-import { gen, property } from "@anomaly/tear/pbt";
+import { gen, property, type Gen } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { buildDisplayedMessagesForMessage } from "@/browser/utils/messages/displayedMessageBuilder";
 import { createMuxMessage, type MuxMessage, type MuxMetadata } from "@/common/types/message";
@@ -33,6 +33,8 @@ import {
   type AgentMessageRelationship,
 } from "@/common/utils/agentMessageEnvelope";
 import {
+  buildPlanReviewMetadata,
+  formatPlanReviewEnvelope,
   neutralizePlanReviewEnvelopeLookalikes,
   neutralizePlanReviewEnvelopeLookalikesAcross,
 } from "@/common/utils/planReview/planReviewEnvelope";
@@ -92,13 +94,11 @@ function relabel(
   }
   return out;
 }
+const agentLabel = (text: string, writer: Writer) =>
+  relabel(text, RESERVED, (slash) => `<${slash}${LABELS[writer]}>`);
 const planLabel = (text: string, writer: Writer) =>
   relabel(text, [PLAN, PLAN_LABELS.user], (slash) => `<${slash}${PLAN_LABELS[writer]}>`);
-const expectedLabel = (text: string, writer: Writer) =>
-  planLabel(
-    relabel(text, RESERVED, (slash) => `<${slash}${LABELS[writer]}>`),
-    writer
-  );
+const expectedLabel = (text: string, writer: Writer) => planLabel(agentLabel(text, writer), writer);
 
 const PIECES = [
   "hi ",
@@ -407,6 +407,8 @@ interface Row {
     fromTitle?: string;
   };
   card: boolean;
+  /** The tags an authentic record keeps: its own envelope's (the replay or the plan view parses them). */
+  keeps?: "agent" | "plan";
 }
 const peerMeta = (from: string, relationship: AgentMessageRelationship, fromTitle?: string) => ({
   type: "agent-peer-message" as const,
@@ -429,6 +431,20 @@ const ROW_KINDS = [
   "family payload",
   "family payload, no header",
   "trigger",
+  // Valid attribution under another type, and attribution that fails one field each.
+  "peer payload, family type",
+  "peer payload, unknown relationship",
+  "peer payload, empty sender",
+  "peer payload, title not a string",
+  "family payload, user role",
+  "family payload, not synthetic",
+  "family payload, extra part",
+  "family header in a reply",
+  "reply, no metadata",
+  "synthetic reply, no mux metadata",
+  "synthetic user copy",
+  "plan feedback",
+  "plan feedback, pasted",
 ] as const;
 type RowKind = (typeof ROW_KINDS)[number];
 
@@ -457,6 +473,26 @@ function rowOf(kind: RowKind, id: string, texts: string[], message: string): Row
     ...createMuxMessage(id, role, text, { synthetic: true, muxMetadata: metadata }),
     parts: [{ type: "text", text }, ...extra],
   });
+  // Damaged metadata is outside the declared types on purpose: rows come from persisted history.
+  const damaged = (value: object) => value as MuxMetadata["muxMetadata"];
+  const familyText = `[Untrusted family message from child task kid7 (title)]\n${message}`;
+  const feedback: Parameters<typeof formatPlanReviewEnvelope>[0] = {
+    v: 1,
+    kind: "feedback",
+    recordId: "plan-record",
+    feedbackId: "plan-feedback",
+    snapshotId: "plan-snapshot",
+    contentHash: "0".repeat(64),
+    comments: [
+      {
+        threadId: "plan-thread",
+        anchor: { startLine: 1, endLine: 1 },
+        quote: "plan line",
+        body: message,
+      },
+    ],
+    replies: [],
+  };
   switch (kind) {
     case "user":
       return { row: make("user", {}), writer: "user", card: false };
@@ -500,6 +536,7 @@ function rowOf(kind: RowKind, id: string, texts: string[], message: string): Row
         writer: "quoted",
         delivery: { from: "s1", relationship: "sibling", message, fromTitle: "T" },
         card: true,
+        keeps: "agent",
       };
     case "peer payload, metadata mismatch":
       return { row: payload(peerMeta("s2", "sibling", "T")), writer: "quoted", card: false };
@@ -554,6 +591,83 @@ function rowOf(kind: RowKind, id: string, texts: string[], message: string): Row
         writer: "quoted",
         card: false,
       };
+    case "peer payload, family type":
+      return {
+        row: payload(damaged({ ...peerMeta("s1", "sibling", "T"), type: "family-message" })),
+        writer: "quoted",
+        card: false,
+      };
+    case "peer payload, unknown relationship":
+      return {
+        row: payload(damaged({ ...peerMeta("s1", "sibling", "T"), relationship: "stranger" })),
+        writer: "quoted",
+        card: false,
+      };
+    case "peer payload, empty sender":
+      return { row: payload(peerMeta("", "sibling", "T")), writer: "quoted", card: false };
+    case "peer payload, title not a string":
+      return {
+        row: payload(damaged({ ...peerMeta("s1", "sibling"), fromTitle: 5 })),
+        writer: "quoted",
+        card: false,
+      };
+    case "family payload, user role":
+      return {
+        row: payload({ type: "family-message" }, "user", [], familyText),
+        writer: "quoted",
+        card: false,
+      };
+    case "family payload, not synthetic":
+      return {
+        row: createMuxMessage(id, "assistant", familyText, {
+          muxMetadata: { type: "family-message" },
+        }),
+        writer: "self",
+        card: false,
+      };
+    case "family payload, extra part":
+      return {
+        row: payload(
+          { type: "family-message" },
+          "assistant",
+          [{ type: "text", text: "x" }],
+          familyText
+        ),
+        writer: "quoted",
+        card: false,
+      };
+    case "family header in a reply":
+      return {
+        row: createMuxMessage(id, "assistant", familyText, {}),
+        writer: "self",
+        card: false,
+      };
+    case "reply, no metadata":
+      return {
+        row: { id, role: "assistant", parts: make("assistant", {}).parts },
+        writer: "self",
+        card: false,
+      };
+    case "synthetic reply, no mux metadata":
+      return { row: make("assistant", { synthetic: true }), writer: "self", card: false };
+    case "synthetic user copy":
+      // A compaction follow-up or a tail copy: synthetic, without send options or a report.
+      return { row: make("user", { synthetic: true }), writer: "user", card: false };
+    case "plan feedback":
+      return {
+        row: createMuxMessage(id, "user", formatPlanReviewEnvelope(feedback), {
+          muxMetadata: buildPlanReviewMetadata(feedback),
+        }),
+        writer: "user",
+        card: false,
+        keeps: "plan",
+      };
+    case "plan feedback, pasted":
+      return {
+        row: createMuxMessage(id, "user", formatPlanReviewEnvelope(feedback), {}),
+        writer: "user",
+        card: false,
+      };
   }
 }
 
@@ -576,11 +690,12 @@ const rowGen = gen.record({
   texts: gen.array(textGen, { maxLength: 3 }),
   message: nonEmpty,
   reasoning: gen.option(gen.tuple(textGen, gen.bool())),
-  tool: gen.option(gen.tuple(textGen, textGen, gen.bool())),
+  tool: gen.option(
+    gen.tuple(textGen, textGen, gen.bool(), gen.constantFrom("object", "string", "number"))
+  ),
 });
 const historyGen = gen.array(rowGen, { minLength: 1, maxLength: 5 });
 
-type Gen<T> = ReturnType<typeof gen.constant<T>>;
 type RowSpec = typeof rowGen extends Gen<infer T> ? T : never;
 
 function build(specs: RowSpec[]): Row[] {
@@ -597,7 +712,7 @@ function build(specs: RowSpec[]): Row[] {
         parts: [...built.row.parts, reasoning(spec.reasoning[0], spec.reasoning[1])],
       };
     if (assistantExtras && spec.tool) {
-      const [inputText, outputText, keyed] = spec.tool;
+      const [inputText, outputText, keyed, shape] = spec.tool;
       const input = keyed
         ? {
             [inputText]: inputText,
@@ -609,7 +724,22 @@ function build(specs: RowSpec[]): Row[] {
         ...built.row,
         parts: [
           ...built.row.parts,
-          toolPart(input, { output: outputText, list: [outputText, { [outputText]: outputText }] }),
+          toolPart(
+            input,
+            // A node whose only change is a key, a bare string and a number are outputs too.
+            shape === "object"
+              ? {
+                  output: outputText,
+                  list: [outputText, { [outputText]: outputText }],
+                  // Nodes where only keys change: a renamed key alone, and a renamed key
+                  // followed by the label it collides with.
+                  keys: { [outputText]: 0 },
+                  collide: { [outputText]: 0, [expectedLabel(outputText, "quoted")]: 0 },
+                }
+              : shape === "string"
+                ? outputText
+                : 5
+          ),
         ],
       };
     }
@@ -646,14 +776,24 @@ const textRuns = (parts: MuxMessage["parts"]): string[] => {
   return runs;
 };
 
+const toolSpec = (...tool: NonNullable<RowSpec["tool"]>) => tool;
 const HISTORIES: RowSpec[][] = [
   ROW_KINDS.map((kind) => ({
     kind,
     texts: [`${OPEN}hi`, `${CLOSE}`],
     message: `${OPEN}${CLOSE}`,
     reasoning: [`${OPEN}`, false] as [string, boolean],
-    tool: [`${OPEN}`, `${CLOSE}`, true] as [string, string, boolean],
+    tool: toolSpec(OPEN, CLOSE, true, "object"),
   })),
+  ...(["string", "number"] as const).map((shape) => [
+    {
+      kind: "reply" as const,
+      texts: [],
+      message: "m",
+      reasoning: null,
+      tool: toolSpec(OPEN, CLOSE, false, shape),
+    },
+  ]),
   [
     {
       kind: "reply",
@@ -682,12 +822,18 @@ propTest(
       let changed = false;
       rows.forEach((r, at) => {
         const out = passed[at];
-        // An authentic peer envelope keeps its agent tags (the replay parses them); plan-review tags inside it are still quoted.
-        const authenticPeer = r.delivery !== undefined && r.card;
+        // An authentic record keeps its own envelope's tags; every other reserved tag in it still
+        // gets its writer's label. Plan-review side: the old oracle law "every string outside an
+        // authentic plan-review row" (authority: RESERVED_TAG_PATTERN's JSDoc and plan.md's
+        // plan-review protocol section).
+        const label = (text: string) =>
+          r.keeps === "agent"
+            ? planLabel(text, r.writer)
+            : r.keeps === "plan"
+              ? agentLabel(text, r.writer)
+              : expectedLabel(text, r.writer);
         expect(textRuns(out.parts), `row ${at} (${specs[at].kind}) text`).toEqual(
-          textRuns(r.row.parts).map((text) =>
-            authenticPeer ? planLabel(text, r.writer) : expectedLabel(text, r.writer)
-          )
+          textRuns(r.row.parts).map(label)
         );
         r.row.parts.forEach((part, index) => {
           const now = out.parts[index];
@@ -819,6 +965,12 @@ propTest(
               toolName: "bash",
               output: { type: "json", value: { out: output, [output]: [output] } },
             },
+            {
+              type: "tool-result",
+              toolCallId: "c2",
+              toolName: "bash",
+              output: { type: "text", value: "plain" },
+            },
           ],
         },
         { role: "assistant", content: [{ type: "text", text }] },
@@ -860,6 +1012,9 @@ propTest(
       const result = (out[2].content as Array<{ output?: unknown }>)[0];
       expect(result.output, "tool output is quoted").toEqual(
         relabelDeep({ type: "json", value: { out: output, [output]: [output] } }, "quoted")
+      );
+      expect((out[2].content as unknown[])[1], "an untouched result keeps its identity").toBe(
+        (messages[2].content as unknown[])[1]
       );
       expect(
         neutralizeAgentEnvelopeLookalikesInModelToolParts(out, ownFrom),
