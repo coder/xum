@@ -78,19 +78,20 @@ struct ArtifactShelfTests {
     }
 
     @Test(arguments: [
-        (#"{"error":"simulated failure"}"#, "simulated failure"),
-        (#"{"message":"Artifacts are disabled"}"#, "Artifacts are turned off on this server. Turn on the Artifacts experiment in Xum's Settings → Experiments."),
-        (#"{"code":"boom"}"#, "Server error 500"),
+        (#"{"error":"simulated failure"}"#, "simulated failure", false),
+        (#"{"message":"Artifacts are disabled"}"#, "Artifacts are turned off on this server. Turn on the Artifacts experiment in Xum's Settings → Experiments.", true),
+        (#"{"code":"boom"}"#, "Server error 500", false),
     ])
-    func aFailedListingShowsTheServersWordsNotItsBody(body: String, shown: String) async {
+    func aFailedListingShowsTheServersWordsNotItsBody(body: String, shown: String, clearsPins: Bool) async {
         let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { req in
             let failing = req.url?.path().hasSuffix("artifacts/list") == true
-            let data = failing ? body : #"{"success":true}"#
+            let data = failing ? body : #"{"success":true,"data":{"files":[{"path":"docs/a.md"}]}}"#
             return (Data(data.utf8), HTTPURLResponse(url: req.url!, statusCode: failing ? 500 : 200, httpVersion: nil, headerFields: nil)!)
         })
         let store = WorkspaceInfoStore(workspaceId: "w", client: client)
         await store.loadArtifacts()
         #expect(store.artifactsUnavailable == shown)
+        #expect(store.pinnedFiles.isEmpty == clearsPins)
     }
 
     @Test func aMultiProjectWorkspaceHasNoProjectShelf() async {
