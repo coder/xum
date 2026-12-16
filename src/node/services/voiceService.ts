@@ -1,10 +1,14 @@
+import { AsyncIteratorClass } from "@orpc/server";
+import { EXPERIMENT_IDS } from "@/common/constants/experiments";
+import type { SpeechEvent, SpeechInput } from "@/common/orpc/schemas/api";
 import type { Result } from "@/common/types/result";
 import { getErrorMessage } from "@/common/utils/errors";
 import { isProviderDisabledInConfig } from "@/common/utils/providers/isProviderDisabled";
 import { resolveProviderCredentials } from "@/node/utils/providerRequirements";
 import { ProvidersConfigStore, type Config } from "@/node/config";
+import type { ExperimentsService } from "./experimentsService";
 
-const OPENAI_TRANSCRIPTION_URL = "https://api.openai.com/v1/audio/transcriptions";
+const OPENAI_BASE_URL = "https://api.openai.com/v1";
 
 interface OpenAITranscriptionConfig {
   apiKey?: string;
@@ -13,14 +17,125 @@ interface OpenAITranscriptionConfig {
   enabled?: unknown;
 }
 
-/**
- * Voice input service using the OpenAI transcription API.
- */
+async function* readSpeechAudio(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal
+): AsyncGenerator<SpeechEvent, void> {
+  const reader = body.getReader();
+  const cancel = () => {
+    reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  let receivedAudio = false;
+  try {
+    while (!signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done || signal.aborted) break;
+      if (!value.byteLength) continue;
+      receivedAudio = true;
+      yield { type: "audio", audioBase64: Buffer.from(value).toString("base64") };
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+  if (!receivedAudio && !signal.aborted) {
+    yield { type: "error", message: "OpenAI returned no speech audio. Try another model." };
+  }
+}
+
 export class VoiceService {
   private readonly providersConfigStore: ProvidersConfigStore;
 
   constructor(config: Config, providersConfigStore?: ProvidersConfigStore) {
     this.providersConfigStore = providersConfigStore ?? new ProvidersConfigStore(config.rootDir);
+  }
+
+  speak(input: SpeechInput, experiments: ExperimentsService, signal?: AbortSignal) {
+    const disconnect = new AbortController();
+    const stream = this.streamSpeech(
+      input,
+      experiments,
+      signal ? AbortSignal.any([signal, disconnect.signal]) : disconnect.signal
+    );
+    // A generator queues return() behind a pending next(). Abort first so a
+    // disconnect can interrupt fetch or a blocked read even without a caller signal.
+    return new AsyncIteratorClass(
+      () => stream.next(),
+      async ({ kind }) => {
+        if (kind !== "cancelled") return;
+        disconnect.abort();
+        await stream.return();
+      }
+    );
+  }
+
+  private async *streamSpeech(
+    input: SpeechInput,
+    experiments: ExperimentsService,
+    signal: AbortSignal
+  ): AsyncGenerator<SpeechEvent, void> {
+    if (signal.aborted) return;
+    try {
+      if (!experiments.isExperimentEnabled(EXPERIMENT_IDS.VOICE_ASSISTANT)) {
+        yield { type: "error", message: "Enable Voice assistant in Settings → Experiments." };
+        return;
+      }
+      const config = this.providersConfigStore.loadProvidersConfig()?.openai ?? {};
+      if (isProviderDisabledInConfig(config)) {
+        yield { type: "error", message: "Enable OpenAI in Settings → Providers to use speech." };
+        return;
+      }
+      const { apiKey, baseUrl } = resolveProviderCredentials("openai", config);
+      if (!apiKey) {
+        yield {
+          type: "error",
+          message: "Configure an OpenAI API key in Settings → Providers to use speech.",
+        };
+        return;
+      }
+
+      const url = new URL(baseUrl ?? OPENAI_BASE_URL);
+      url.pathname = `${url.pathname.replace(/\/+$/, "")}/audio/speech`;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: input.model,
+          voice: input.voice,
+          input: input.text,
+          response_format: "pcm",
+        }),
+        signal,
+        redirect: "error",
+      });
+      if (
+        !response.ok ||
+        !response.body ||
+        signal.aborted ||
+        /json|^text\//i.test(response.headers.get("content-type") ?? "")
+      ) {
+        await response.body?.cancel();
+        if (!signal.aborted) {
+          yield {
+            type: "error",
+            message: `OpenAI speech unavailable (HTTP ${response.status}). Check the API key, provider URL and speech model.`,
+          };
+        }
+        return;
+      }
+
+      yield* readSpeechAudio(response.body, signal);
+    } catch {
+      if (!signal.aborted) {
+        yield {
+          type: "error",
+          message:
+            "Speech request failed. Check the OpenAI provider URL and connection, then retry.",
+        };
+      }
+    }
   }
 
   /**
@@ -88,7 +203,7 @@ export class VoiceService {
   ): string {
     const baseURL = openaiConfig?.baseUrl ?? openaiConfig?.baseURL;
     if (!baseURL) {
-      return OPENAI_TRANSCRIPTION_URL;
+      return `${OPENAI_BASE_URL}/audio/transcriptions`;
     }
 
     return `${baseURL.replace(/\/+$/, "")}/audio/transcriptions`;

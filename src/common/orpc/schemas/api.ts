@@ -10,6 +10,7 @@ import { WORKTREE_ARCHIVE_BEHAVIORS } from "@/common/config/worktreeArchiveBehav
 import { HEARTBEAT_MAX_INTERVAL_MS, HEARTBEAT_MIN_INTERVAL_MS } from "@/constants/heartbeat";
 import { DEFAULT_GOAL_DEFAULTS } from "@/constants/goals";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
+import { SPEECH_MAX_CHARS, SPEECH_MODELS, SPEECH_VOICES } from "@/common/constants/speech";
 import { MAX_RENDERED_MODELS } from "@/common/constants/ui";
 import { PROJECT_ICON_NAMES } from "@/common/constants/projectIcons";
 import {
@@ -4097,13 +4098,28 @@ export const menu = {
   },
 };
 
-// Voice input (transcription via OpenAI Whisper)
+const SpeechEventSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("audio"), audioBase64: z.string() }),
+  z.object({ type: z.literal("error"), message: z.string() }),
+]);
+export type SpeechEvent = z.infer<typeof SpeechEventSchema>;
+
 export const voice = {
+  speak: {
+    input: z.object({
+      text: z.string().max(SPEECH_MAX_CHARS).trim().min(1),
+      model: z.enum(SPEECH_MODELS),
+      voice: z.enum(SPEECH_VOICES),
+    }),
+    output: eventIterator(SpeechEventSchema),
+  },
   transcribe: {
     input: z.object({ audioBase64: z.string() }),
     output: ResultSchema(z.string(), z.string()),
   },
 };
+
+export type SpeechInput = z.infer<typeof voice.speak.input>;
 
 const DesktopPrereqStatusSchema = z.discriminatedUnion("available", [
   z.object({
