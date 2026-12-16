@@ -945,6 +945,9 @@ const STATES = {
   "a deep key other than input and output": (plan: Plan) =>
     deepCalls(plan).some((call) => call.extra != null),
   "a streamed tool input over the bound": (plan: Plan) => calls(plan, "deep_input"),
+  "a streamed tool input that is an array": (plan: Plan) => calls(plan, "array_input"),
+  "a streamed tool input that is null": (plan: Plan) => calls(plan, "null_input"),
+  "a streamed tool input that is a string": (plan: Plan) => calls(plan, "string_input"),
   // F2 in-turn: no request of its turn carries the call; the next turn's rebuild sends it first.
   "a streamed tool input over the bound beside an untitled web search result": (plan: Plan) =>
     plan.turns.some(
@@ -2362,6 +2365,40 @@ const CONSTRUCTED: readonly Construction[] = [
             end: "stop",
             next: "resume",
           }),
+        ],
+      }),
+  },
+  {
+    // A step of calls whose streamed input is not an object runs none of them: the tool's object
+    // schema rejects each one, and every request carries its input as {}.
+    name: "a step of calls whose streamed inputs are not objects, on Anthropic",
+    enters: [
+      "a streamed tool input that is an array",
+      "a streamed tool input that is null",
+      "a streamed tool input that is a string",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        turns: [
+          turn({ steps: [step({ calls: ["array_input", "null_input", "string_input"] })] }),
+          turn(),
+        ],
+      }),
+  },
+  {
+    name: "a step of calls whose streamed inputs are not objects, on OpenAI",
+    enters: [
+      "a streamed tool input that is an array",
+      "a streamed tool input that is null",
+      "a streamed tool input that is a string",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        turns: [
+          turn({ steps: [step({ calls: ["array_input", "null_input", "string_input"] })] }),
+          turn(),
         ],
       }),
   },
