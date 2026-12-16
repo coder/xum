@@ -157,8 +157,7 @@ struct RegularRootView: View {
     }
 }
 
-/// Sidebar tabs (`.sbtabs`): 48 high capsule on `surface-secondary`; the selected tab is raised with its label,
-/// the others are icon only.
+/// The fixed-height sidebar capsule has room for the selected tab’s label only if it fits on one line.
 struct SidebarTabs: View {
     @Environment(AppModel.self) private var model
 
@@ -174,9 +173,14 @@ struct SidebarTabs: View {
                 Button {
                     model.tab = tab
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: icon)
-                        if selected { Text(label).font(.geist(14, weight: .semibold)) }
+                    let symbol = Image(systemName: icon)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            symbol
+                            if selected { Text(label).font(.geist(14, weight: .semibold)) }
+                        }
+                        .fixedSize()
+                        symbol
                     }
                     .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentSecondary)
                     .frame(maxWidth: selected ? .infinity : 52, minHeight: 40)

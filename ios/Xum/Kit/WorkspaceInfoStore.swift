@@ -372,14 +372,25 @@ final class WorkspaceInfoStore {
         }
     }
 
+    nonisolated static let artifactsDisabled = "Artifacts are disabled"
+
     func loadArtifacts() async {
         async let pinned: Void = loadPinned()
         async let shelf: Void = loadShelf()
-        await loadArtifactList()
+        let disabled = await loadArtifactList()
         _ = await (pinned, shelf)
+        // A disabled experiment invalidates even the cached shelf. Wait for both parallel reads
+        // so a response that started before the toggle cannot put those rows back.
+        if disabled {
+            artifacts = []
+            shelfEntries = []
+            pinnedFiles = []
+            projectShelfAvailable = false
+        }
     }
 
-    private func loadArtifactList() async {
+    private func loadArtifactList() async -> Bool {
+        defer { artifactsLoaded = true }
         do {
             let r = try await client.call("artifacts/list", ws)
             if r["data"]?["available"]?.bool == false {
@@ -394,11 +405,13 @@ final class WorkspaceInfoStore {
             }
         } catch {
             let message = APIError.plainMessage(error) ?? error.localizedDescription
-            artifactsUnavailable = message == "Artifacts are disabled"
-                ? "Artifacts are turned off on this server. Turn on the Artifacts experiment in Xum's Settings → Experiments."
-                : message
+            if message == Self.artifactsDisabled {
+                artifactsUnavailable = "Artifacts are turned off on this server. Turn on the Artifacts experiment in Xum's Settings → Experiments."
+                return true
+            }
+            artifactsUnavailable = message
         }
-        artifactsLoaded = true
+        return false
     }
 
     /// A failed listing keeps the files already listed, as the web does, so an open one stays.

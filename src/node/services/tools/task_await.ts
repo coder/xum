@@ -1,4 +1,5 @@
 import assert from "@/common/utils/assert";
+import { knownFinalMessageRefFields } from "@/common/types/workspaceTurn";
 import { capStructuredResultForModel } from "@/common/utils/workflowRunMessages";
 import { clockOf, nodeClock, type HostClock } from "@/node/utils/hostClock";
 import { tool } from "ai";
@@ -960,7 +961,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               record.reportMarkdown ?? "Workspace turn completed without final text output.",
             title: record.title,
             messageId: record.messageId,
-            finalMessageRef: record.finalMessageRef,
+            finalMessageRef: knownFinalMessageRefFields(record.finalMessageRef),
             ...(await completedWorkspaceTurnHandBack(record)),
           });
           // Interrupted handles persist a human-readable reason (e.g. "superseded by

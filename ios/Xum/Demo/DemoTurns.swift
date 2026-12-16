@@ -396,8 +396,7 @@ extension DemoServer {
         } else {
             activity["hasTodos"] = false
         }
-        state.activity[id] = .object(activity)
-        publish(.activity, ["type": "activity", "workspaceId": .string(id), "activity": .object(activity)])
+        storeActivity(id, .object(activity))
     }
 
     /// The server saves a send's agent, model and thinking level on the workspace.

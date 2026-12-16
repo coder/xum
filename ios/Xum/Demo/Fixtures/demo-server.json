@@ -275,7 +275,7 @@
       "lastThinkingLevel": "medium",
       "hasTodos": false,
       "goal": null,
-      "activeWorkflowRunIds": ["run"]
+      "activeWorkflowRunIds": ["wfr_checkout"]
     },
     "c7a2185e0f": {
       "recency": 1796465400000,
