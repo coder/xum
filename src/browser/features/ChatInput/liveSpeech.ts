@@ -5,12 +5,26 @@ const MAX_PENDING_CHARS = 16_000;
 const PHRASE_DELAY_MS = 300;
 const PHRASE_TARGET = 96;
 const SAMPLE_RATE = 24_000;
+const MAX_QUEUED_FRAMES = 2 * SAMPLE_RATE;
+const MAX_SOURCES = 64;
 
-function phraseLength(text: string, due: boolean): number {
+type Trigger = "delta" | "queued" | "deadline";
+
+function clauseEnd(prefix: string, trigger: Trigger): number {
+  const ready = trigger === "deadline" ? prefix : prefix.replace(/(\d)\.$/u, "$1");
+  let end = 0;
+  for (const match of ready.matchAll(/[\n。！？]|[.!?,;:]+(?=\s|$)/gu)) {
+    end = match.index + match[0].length;
+    if (trigger !== "queued" || match[0] === "\n") break;
+  }
+  return end;
+}
+
+function phraseLength(text: string, trigger: Trigger): number {
   const prefix = text.slice(0, SPEECH_MAX_CHARS);
-  const boundary = /[\n。！？]|[.!?,;:]+(?=\s|$)/u.exec(prefix);
-  if (boundary) return boundary.index + boundary[0].length;
-  if (!due && prefix.length < PHRASE_TARGET) return 0;
+  const end = clauseEnd(prefix, trigger);
+  if (end) return end;
+  if (trigger !== "deadline" && prefix.length < PHRASE_TARGET) return 0;
 
   // The last token may be only part of a word, even when the deadline expires.
   const space = prefix.search(/\s+\S*$/u);
@@ -38,6 +52,8 @@ export class LiveSpeech {
   private timer?: ReturnType<typeof setTimeout>;
   private request?: AbortController;
   private nextStart = 0;
+  private queuedFrames = 0;
+  private resume?: () => void;
   private readonly sources = new Set<AudioBufferSourceNode>();
   private readonly phraseEnds = new Set<AudioBufferSourceNode>();
 
@@ -73,6 +89,9 @@ export class LiveSpeech {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.request?.abort();
+    this.resume?.();
+    this.resume = undefined;
+    this.queuedFrames = 0;
     this.request = undefined;
     this.phraseEnds.clear();
     for (const source of this.sources) source.stop();
@@ -91,13 +110,16 @@ export class LiveSpeech {
     this.onError(message);
   }
 
-  private nextPhrase(due: boolean): string | undefined {
+  private nextPhrase(trigger: Trigger): string | undefined {
     this.pending = this.pending.trimStart();
     if (!this.pending) return;
-    const length = phraseLength(this.pending, due);
+    const length = phraseLength(this.pending, trigger);
     if (!length) {
-      if (this.timer == null && /\s/u.test(this.pending)) {
-        this.timer = setTimeout(() => this.pump(true), PHRASE_DELAY_MS);
+      if (this.timer == null && /\s|\d\.$/u.test(this.pending)) {
+        this.timer = setTimeout(() => {
+          this.timer = undefined;
+          this.pump("deadline");
+        }, PHRASE_DELAY_MS);
       }
       return;
     }
@@ -109,10 +131,10 @@ export class LiveSpeech {
     return text;
   }
 
-  private pump(due = false): void {
+  private pump(trigger: Trigger = "delta"): void {
     // One stream at a time, at most one synthesized phrase ahead of playback.
     if (!this.context || this.request || this.phraseEnds.size >= 2) return;
-    const text = this.nextPhrase(due);
+    const text = this.nextPhrase(trigger);
     if (!text) return;
     this.request = new AbortController();
     const { signal } = this.request;
@@ -121,7 +143,7 @@ export class LiveSpeech {
         if (signal.aborted) return;
         if (this.sources.has(last)) this.phraseEnds.add(last);
         this.request = undefined;
-        this.pump();
+        this.pump("queued");
       },
       () => {
         if (!signal.aborted) {
@@ -129,6 +151,11 @@ export class LiveSpeech {
         }
       }
     );
+  }
+
+  private get availableFrames(): number {
+    if (this.sources.size >= MAX_SOURCES) return 0;
+    return MAX_QUEUED_FRAMES - this.queuedFrames;
   }
 
   private async speak(context: AudioContext, text: string, signal: AbortSignal) {
@@ -142,16 +169,27 @@ export class LiveSpeech {
       signal.throwIfAborted();
       if (done) break;
       if (value.type === "error") throw new Error("Speech request failed");
-      const bytes = carry + atob(value.audioBase64);
-      carry = bytes.length % 2 ? bytes.slice(-1) : "";
-      if (bytes.length >= 2) last = this.play(context, bytes);
+      let bytes = carry + atob(value.audioBase64);
+      while (bytes.length >= 2) {
+        const frames = Math.min(Math.floor(bytes.length / 2), SAMPLE_RATE, this.availableFrames);
+        last = this.play(context, bytes, frames);
+        bytes = bytes.slice(frames * 2);
+        if (this.availableFrames === 0) {
+          await new Promise<void>((resolve) => {
+            this.resume = resolve;
+          });
+          signal.throwIfAborted();
+          this.resume = undefined;
+        }
+      }
+      carry = bytes;
     }
     if (!last || carry) throw new Error("Incomplete speech audio");
     return last;
   }
 
-  private play(context: AudioContext, bytes: string): AudioBufferSourceNode {
-    const buffer = context.createBuffer(1, Math.floor(bytes.length / 2), SAMPLE_RATE);
+  private play(context: AudioContext, bytes: string, frames: number): AudioBufferSourceNode {
+    const buffer = context.createBuffer(1, frames, SAMPLE_RATE);
     const samples = buffer.getChannelData(0);
     for (let i = 0; i < samples.length; i++) {
       const sample = bytes.charCodeAt(i * 2) | (bytes.charCodeAt(i * 2 + 1) << 8);
@@ -162,12 +200,15 @@ export class LiveSpeech {
     source.buffer = buffer;
     source.connect(context.destination);
     source.onended = () => {
-      this.sources.delete(source);
-      if (this.phraseEnds.delete(source)) this.pump();
+      if (!this.sources.delete(source)) return;
+      this.queuedFrames -= frames;
+      this.resume?.();
+      if (this.phraseEnds.delete(source)) this.pump("queued");
     };
     const start = Math.max(context.currentTime, this.nextStart);
     source.start(start);
     this.sources.add(source);
+    this.queuedFrames += frames;
     this.nextStart = start + buffer.duration;
     return source;
   }
