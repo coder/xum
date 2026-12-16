@@ -243,6 +243,35 @@ async function createFixture(rootDir: string) {
 
 type Fixture = Awaited<ReturnType<typeof createFixture>>;
 
+/**
+ * Xum restarts on the fixture's root: a new backend keeps nothing of the old one's memory and
+ * runs its startup; the old one starts nothing more. Returns the turns the new backend
+ * starts in a workspace, as wakesOf does.
+ */
+async function restartBackend(fx: Fixture) {
+  const config = await createTestConfig(fx.config.rootDir);
+  const ai = createAIServiceMocks(config);
+  const host = createWorkspaceServiceMocks({
+    create: createdTargetMock(config, fx.projectPath),
+    remove: createConfigBackedRemoveMock(config),
+  });
+  const { taskService } = createTaskServiceHarness(config, {
+    aiService: ai.aiService,
+    workspaceService: host.workspaceService,
+    historyService: new HistoryService(config),
+  });
+  // Desktop startup: restart recovery, then the housekeeping that re-queues what is owed.
+  await taskService.initialize();
+  await flushTerminalAttentionDrains(taskService);
+  return {
+    taskService,
+    wakes: (): string[] => [
+      ...host.sendMessage.mock.calls.map((call) => `message:${String(call[0])}`),
+      ...host.resumeStream.mock.calls.map((call) => `resume:${String(call[0])}`),
+    ],
+  };
+}
+
 const SUB_AGENT_PHASES: Record<string, Phase> = {
   queued: "running",
   running: "running",
@@ -944,6 +973,62 @@ describe("a creator's Stop and the work it delegated", () => {
       afterClear: await rowsCarrying(fx, report),
       wakes: wakesOf(fx).slice(wakesBefore),
     }).toEqual({ duringClear: [], afterClear: [{ shown: true }], wakes: [] });
+  });
+
+  // A hard Stop's quiet outlives a restart: a result still owed to the stopped creator when Xum
+  // restarts joins its history quietly, as it would have in the same run, and starts no creator
+  // turn (verifier F1 on #8748). It is owed because a context clear in flight held its quiet
+  // write, or because the run ended as Xum exited, before its attention was noted.
+  test.each([
+    {
+      owed: "a context clear in flight held its quiet write",
+      beforeRestart: (fx: Fixture, runId: string) => {
+        spyOn(fx.host.workspaceService, "isContextMutating").mockImplementation(() => true);
+        fx.taskService.noteWorkflowRunTerminalAttention({
+          ownerWorkspaceId: CREATOR,
+          runId,
+          status: "completed",
+        });
+        return flushTerminalAttentionDrains(fx.taskService);
+      },
+    },
+    { owed: "it ended as Xum exited", beforeRestart: () => Promise.resolve() },
+  ])(
+    "a workflow run's result owed to a stopped creator at a restart, as $owed, starts no creator turn",
+    async (row) => {
+      const fx = await fixture("workflow-restart");
+      await stopCreator(fx, "hard", undefined);
+      const report = "Workflow finished";
+      const runId = await saveFinishedWorkflowRun(fx, report);
+      await row.beforeRestart(fx, runId);
+      const beforeRestart = await rowsCarrying(fx, report);
+
+      const restarted = await restartBackend(fx);
+      expect<unknown>({
+        beforeRestart,
+        wakes: restarted.wakes(),
+        rows: await rowsCarrying(fx, report),
+      }).toEqual({ beforeRestart: [], wakes: [], rows: [{ shown: true }] });
+    }
+  );
+
+  // The quiet lasts until the creator's next user send (resetAutoResumeCount, which
+  // WorkspaceService.sendMessage calls), across restarts: a result after that send wakes the
+  // creator, after a later restart too.
+  test("a stopped creator's next user send after a restart ends the quiet for good", async () => {
+    const fx = await fixture("workflow-restart-resumed");
+    await stopCreator(fx, "hard", undefined);
+    const first = await restartBackend(fx);
+    first.taskService.resetAutoResumeCount(CREATOR);
+    const second = await restartBackend(fx);
+    const runId = await saveFinishedWorkflowRun(fx, "Workflow finished");
+    second.taskService.noteWorkflowRunTerminalAttention({
+      ownerWorkspaceId: CREATOR,
+      runId,
+      status: "completed",
+    });
+    await flushTerminalAttentionDrains(second.taskService);
+    expect(second.wakes()).toEqual([`message:${CREATOR}`]);
   });
 
   // The drain reads "quiet" before its awaits. A user send that lands meanwhile resumes the
