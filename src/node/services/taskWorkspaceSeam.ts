@@ -1192,7 +1192,7 @@ export interface WorkspaceTurnTaskHost {
 
 export type WorkspaceTurnManagerHost = Pick<
   AgentTaskIntegration,
-  "withTaskTreeLifecycleLock" | "heldWorkspaceTurnCorrelation"
+  "withTaskTreeLifecycleLock" | "heldWorkspaceTurnCorrelation" | "getWorkspaceStopEpoch"
 > &
   WorkspaceTurnTaskHost;
 

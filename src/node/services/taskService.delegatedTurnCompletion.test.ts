@@ -4,10 +4,15 @@ import * as fsPromises from "fs/promises";
 import * as os from "os";
 import assert from "node:assert";
 import type { Config } from "@/node/config";
-import { Ok, type Result } from "@/common/types/result";
+import type { SendMessageOptions } from "@/common/orpc/types";
+import type { SendMessageError } from "@/common/types/errors";
+import type { HistoryService } from "@/node/services/historyService";
+import { createMuxMessage, type MuxMessage } from "@/common/types/message";
+import { Err, Ok, type Result } from "@/common/types/result";
 import type { StreamEndEvent } from "@/common/types/stream";
 import type { WorkspaceMetadata } from "@/common/types/workspace";
 import type { TaskService } from "@/node/services/taskService";
+import { MessageQueue } from "@/node/services/messageQueue";
 import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import { MAX_TASK_RECOVERY_ATTEMPTS } from "@/node/services/taskStructuredOutput";
 import {
@@ -27,6 +32,7 @@ import {
   workspaceTurnRecord,
   workspaceTurnSnapshot,
 } from "@/node/services/taskService.testHarness";
+import { workspaceTurnManagerInternals } from "@/node/services/taskService.testHarness";
 import {
   createTaskServiceHarness,
   createTaskServiceTestRoot,
@@ -60,6 +66,8 @@ interface DelegatedWork {
   workspaceId: string;
   /** Metadata a stream of this work carries (a turn's correlation, the agent it runs). */
   streamMetadata: Partial<StreamEndEvent["metadata"]>;
+  /** The work's chat history, where each of its streams leaves its assistant message. */
+  historyService: HistoryService;
   /** The host's sendMessage: every prompt Xum sends to a workspace. */
   sendMessage: ReturnType<typeof mock>;
   /** The status of the work's handle: the sub-agent's task status, or the turn handle's. */
@@ -99,20 +107,54 @@ interface Ending {
   metadata?: Partial<StreamEndEvent["metadata"]>;
 }
 
+/** Writes the stream's assistant message to the work's history; returns the stream's metadata. */
+async function writeStreamMessage(
+  work: DelegatedWork,
+  ending: Ending
+): Promise<StreamEndEvent["metadata"]> {
+  const metadata: StreamEndEvent["metadata"] = {
+    model: "openai:gpt-5.5-pro",
+    ...(ending.metadata ?? work.streamMetadata),
+    ...(ending.finishReason != null ? { finishReason: ending.finishReason } : {}),
+  };
+  // A stream writes its assistant message to the work's history before its stream end: what the
+  // creator reads later may be rebuilt from there (history repair, stale recovery).
+  const appended = await work.historyService.appendToHistory(
+    work.workspaceId,
+    createMuxMessage(
+      ending.messageId,
+      "assistant",
+      "",
+      metadata as MuxMessage["metadata"],
+      ending.parts as MuxMessage["parts"]
+    )
+  );
+  assert(appended.success, "the stream's assistant message must reach the history");
+  return metadata;
+}
+
 async function endStream(work: DelegatedWork, ending: Ending): Promise<void> {
+  const metadata = await writeStreamMessage(work, ending);
   work.onStreamEnd?.();
   await streamEnd(work.taskService, {
     type: "stream-end",
     workspaceId: work.workspaceId,
     messageId: ending.messageId,
-    metadata: {
-      model: "openai:gpt-5.5-pro",
-      ...(ending.metadata ?? work.streamMetadata),
-      ...(ending.finishReason != null ? { finishReason: ending.finishReason } : {}),
-    },
+    metadata,
     parts: ending.parts,
   });
   await flushTerminalAttentionDrains(work.taskService);
+}
+
+/**
+ * The work's stream wrote its message, then the process stopped before it handled the stream's
+ * end: after the restart no stream runs and this process holds no live turn, so the creator's
+ * next read recovers the turn from history.
+ */
+async function restartAfterStreamMessage(work: DelegatedWork, ending: Ending): Promise<void> {
+  await writeStreamMessage(work, ending);
+  work.onStreamEnd?.();
+  workspaceTurnManagerInternals(work.taskService).activeWorkspaceTurnHandleByWorkspaceId.clear();
 }
 
 /** The prompts sent to the work's workspace that contain `marker`. */
@@ -171,7 +213,7 @@ describe("delegated turn completion parity", () => {
       testTaskSettings(1, 3)
     );
     const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    const { taskService, historyService } = createTaskServiceHarness(config, { workspaceService });
     return {
       config,
       taskService,
@@ -179,21 +221,36 @@ describe("delegated turn completion parity", () => {
       taskId: childId,
       workspaceId: childId,
       streamMetadata: { agentId: "explore" },
+      historyService,
       sendMessage,
       readStatus: () => Promise.resolve(findWorkspaceInConfig(config, childId)?.taskStatus),
       openStatus: "awaiting_report",
     };
   }
 
-  /** A running exec turn in a new workspace of a root workspace, with its Xum root under `root`. */
-  async function startTurn(root = rootDir): Promise<DelegatedWork> {
+  /**
+   * A running exec turn in a new workspace of a root workspace, with its Xum root under `root`.
+   * `beforeAdmission` runs inside each send, before the send's admission probe is read.
+   */
+  async function startTurn(
+    root = rootDir,
+    options: { beforeAdmission?: () => Promise<void> } = {}
+  ): Promise<DelegatedWork> {
     // startWorkspaceTurnForTest's target.
     const pendingTurns = pendingTurnsOf("childworkspace");
-    const sendMessage = mock((...args: unknown[]): Promise<Result<void>> => {
-      pendingTurns.sent(args[0] as string);
-      return Promise.resolve(Ok(undefined));
-    });
-    const { config, parentId, taskService, workspaceMocks, created } =
+    const sendMessage = mock(
+      async (...args: unknown[]): Promise<Result<void, SendMessageError>> => {
+        await options.beforeAdmission?.();
+        // WorkspaceService refuses a send whose admission probe reads stale at any of its gates.
+        const internal = args[3] as { admissionStale?: () => boolean } | undefined;
+        if (internal?.admissionStale?.() === true) {
+          return Err({ type: "unknown", raw: "The send's admission is stale." });
+        }
+        pendingTurns.sent(args[0] as string);
+        return Ok(undefined);
+      }
+    );
+    const { config, parentId, taskService, historyService, workspaceMocks, created } =
       await startWorkspaceTurnForTest(root, {
         sendMessage,
         hasPendingQueuedOrPreparingTurn: pendingTurns.hasPendingQueuedOrPreparingTurn,
@@ -210,6 +267,7 @@ describe("delegated turn completion parity", () => {
         agentId: "exec",
         muxMetadata: workspaceTurnMuxMetadata(parentId, created.taskId),
       },
+      historyService,
       sendMessage: workspaceMocks.sendMessage,
       readStatus: async () =>
         (await workspaceTurnSnapshot(taskService, parentId, created.taskId))?.status,
@@ -220,7 +278,7 @@ describe("delegated turn completion parity", () => {
 
   const startDelegatedWork: Record<DelegationPath, (root?: string) => Promise<DelegatedWork>> = {
     "sub-agent": startSubAgent,
-    "workspace turn": startTurn,
+    "workspace turn": (root) => startTurn(root),
   };
 
   // Endings that are not a final response: the model stopped early, said nothing, or the provider
@@ -416,6 +474,120 @@ describe("delegated turn completion parity", () => {
     });
   });
 
+  // A turn read back from history follows the rules of a live stream end: an ending that is not a
+  // final response proves no outcome there either. A stream end lost to a restart leaves the turn
+  // to its history, so its unfinished ending settles the turn interrupted, never completed.
+  test("workspace turn: an unfinished ending read back from history after a restart is no report", async () => {
+    const work = await startTurn();
+    await restartAfterStreamMessage(work, {
+      messageId: "msg-unfinished",
+      finishReason: "stop",
+      parts: [],
+    });
+
+    const result = await creatorAwait(work);
+    expect({ status: result?.status, reportMarkdown: result?.reportMarkdown }).toEqual({
+      status: "interrupted",
+      reportMarkdown: undefined,
+    });
+  });
+
+  // The prompt continues its turn only while that turn is the target's next work: once other work
+  // runs first, it loses the turn's correlation, so its reply cannot settle the turn after that
+  // work changed the workspace. A continuation send is marked as one, and both WorkspaceService (at
+  // the send) and the target's queue (when entries are reordered) strip a marked send only.
+  test("workspace turn: a prompt to finish that the user's message overtakes no longer carries its turn", async () => {
+    const work = await startTurn();
+    await endStream(work, { messageId: "msg-unfinished", finishReason: "stop", parts: [] });
+    const prompt = promptsTo(work, RECOVERY_PROMPT_MARKER).at(-1);
+    assert(prompt, "the work must be asked to finish");
+    const [, message, sendOptions, internal] = prompt as [
+      string,
+      string,
+      SendMessageOptions,
+      { workspaceTurnContinuation?: boolean } | undefined,
+    ];
+
+    // Queued as WorkspaceService queues the send, then the user's message is moved ahead of it.
+    const queue = new MessageQueue();
+    queue.add(message, sendOptions, {
+      synthetic: true,
+      agentInitiated: true,
+      workspaceTurnContinuation: internal?.workspaceTurnContinuation,
+    });
+    queue.add("The user's own message", { model: sendOptions.model, agentId: "exec" });
+    queue.setVisibleQueueDispatchMode("tool-end");
+    const first = queue.dequeueNext();
+    const second = queue.dequeueNext();
+
+    const promptCorrelation: unknown = second.options?.muxMetadata;
+    expect({ first: first.message, promptCorrelation }).toEqual({
+      first: "The user's own message",
+      promptCorrelation: undefined,
+    });
+  });
+
+  // A hard Stop wins over a prompt to finish. A Stop that ends after the prompt was charged but
+  // before the send is admitted refuses the prompt: no turn starts after the Stop, and the turn
+  // stays interrupted.
+  test("workspace turn: a Stop that ends before the prompt to finish is admitted refuses the prompt", async () => {
+    const stop: { run?: () => Promise<void> } = {};
+    const admitted: string[] = [];
+    const work = await startTurn(rootDir, {
+      beforeAdmission: async () => {
+        const run = stop.run;
+        stop.run = undefined;
+        await run?.();
+      },
+    });
+    stop.run = async () => {
+      const stopped = await workspaceTurnManagerFor(work.taskService).interruptWorkspaceTurn(
+        work.creatorWorkspaceId,
+        work.taskId
+      );
+      assert(stopped.success, "the Stop must end the turn");
+    };
+    await endStream(work, { messageId: "msg-unfinished", finishReason: "stop", parts: [] });
+    for (const call of promptsTo(work, RECOVERY_PROMPT_MARKER)) {
+      const result = (await work.sendMessage.mock.results[work.sendMessage.mock.calls.indexOf(call)]
+        ?.value) as Result<void, SendMessageError> | undefined;
+      if (result?.success === true) admitted.push(call[1] as string);
+    }
+
+    expect({ admittedPrompts: admitted.length, status: await work.readStatus() }).toEqual({
+      admittedPrompts: 0,
+      status: "interrupted",
+    });
+  });
+
+  // An explicit Stop settles the turn without the settlement path, and its record still drops
+  // recoveryAttempts: an older build, whose strict schema refuses the field, reads a turn stopped
+  // while it was asked to finish.
+  test("workspace turn: a turn stopped while asked to finish has no recoveryAttempts on disk", async () => {
+    const work = await startTurn();
+    await endStream(work, { messageId: "msg-unfinished", finishReason: "stop", parts: [] });
+    const stopped = await workspaceTurnManagerFor(work.taskService).interruptWorkspaceTurn(
+      work.creatorWorkspaceId,
+      work.taskId
+    );
+    assert(stopped.success, "the Stop must end the turn");
+
+    const handleFile = path.join(
+      work.config.sessionsDir,
+      work.creatorWorkspaceId,
+      "task-handles",
+      `${work.taskId}.json`
+    );
+    const onDisk = JSON.parse(await fsPromises.readFile(handleFile, "utf-8")) as Record<
+      string,
+      unknown
+    >;
+    expect({ status: onDisk.status, recoveryAttempts: onDisk.recoveryAttempts }).toEqual({
+      status: "interrupted",
+      recoveryAttempts: undefined,
+    });
+  });
+
   // ---------------------------------------------------------------------------------------------
   // Plans
 
@@ -526,10 +698,14 @@ describe("delegated turn completion parity", () => {
     }));
     const { workspaceService, sendMessage } = createWorkspaceServiceMocks({ getInfo });
     const { aiService } = createAIServiceMocks(config);
-    const { taskService } = createTaskServiceHarness(config, { workspaceService, aiService });
+    const { taskService, historyService } = createTaskServiceHarness(config, {
+      workspaceService,
+      aiService,
+    });
     return {
       config,
       taskService,
+      historyService,
       creatorWorkspaceId: parentId,
       taskId: childId,
       workspaceId: childId,
@@ -616,7 +792,7 @@ describe("delegated turn completion parity", () => {
       sendMessage,
       hasPendingQueuedOrPreparingTurn: pendingTurns.hasPendingQueuedOrPreparingTurn,
     });
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    const { taskService, historyService } = createTaskServiceHarness(config, { workspaceService });
     const created = await workspaceTurnManagerFor(taskService).createWorkspaceTurn({
       ownerWorkspaceId: parentId,
       agentId,
@@ -646,6 +822,7 @@ describe("delegated turn completion parity", () => {
         agentId,
         muxMetadata: workspaceTurnMuxMetadata(parentId, created.data.taskId, record.turnId),
       },
+      historyService,
       sendMessage,
       readStatus: async () =>
         (await workspaceTurnSnapshot(taskService, parentId, created.data.taskId))?.status,
@@ -783,6 +960,22 @@ describe("delegated turn completion parity", () => {
     await using _plan = await writePlan(run.planPath, PLAN_TEXT);
 
     await endAtProposePlan(run);
+
+    const result = await creatorAwait(run);
+    expect({
+      status: result?.status,
+      reportMarkdown: result?.reportMarkdown,
+      title: result?.title,
+    }).toEqual({ status: "completed", reportMarkdown: PLAN_TEXT, title: "Proposed plan" });
+  });
+  // A plan turn read back from history reports its plan as a live stream end does.
+  test("workspace turn: a plan turn's propose_plan read back from history after a restart reports its plan", async () => {
+    const run = await startPlanRun["workspace turn"]("plan");
+    await using _plan = await writePlan(run.planPath, PLAN_TEXT);
+    await restartAfterStreamMessage(run, {
+      ...proposePlanEnding(),
+      metadata: { ...run.streamMetadata, stopCause: { kind: "required-tool" } },
+    });
 
     const result = await creatorAwait(run);
     expect({

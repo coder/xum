@@ -1144,12 +1144,18 @@ export class MockAiStreamPlayer {
           active.partialWriteTimer = null;
         }
         const completedParts = this.buildCompletedParts(active, event.parts);
+        // A reply that ends in its text finished cleanly, and a provider reports that as "stop":
+        // delegated work reads only an explicit "stop" with final text as its final response. A
+        // reply that ends at a tool part keeps no finish reason, as before.
+        const finish =
+          completedParts.at(-1)?.type === "text" ? { finishReason: "stop" as const } : {};
         const payload: StreamEndEvent = {
           type: "stream-end",
           workspaceId,
           messageId,
           metadata: {
             model: event.metadata.model,
+            ...finish,
             ...(active.mode && { mode: active.mode }),
             ...(active.agentId && { agentId: active.agentId }),
             ...(active.thinkingLevel && { thinkingLevel: active.thinkingLevel }),
@@ -1174,6 +1180,7 @@ export class MockAiStreamPlayer {
               metadata: {
                 ...existingMessage.metadata,
                 model: event.metadata.model,
+                ...finish,
                 systemMessageTokens: event.metadata.systemMessageTokens,
               },
             };

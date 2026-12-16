@@ -22349,6 +22349,7 @@ export class TaskService implements AgentTaskIntegration {
           return step !== "settle";
         },
         beforeCompletion: () => this.retireExitWakesNote(ctx.workspaceId),
+        beforeRecoveryPrompt: () => this.decideChildStreamNonreport(ctx),
       })
     ) {
       // Defers this stream end, not the later one a tool step's end may settle for from history:
@@ -22407,6 +22408,22 @@ export class TaskService implements AgentTaskIntegration {
     };
     this.decideNonreportBeforeContinuation(state);
     return this.settleInterruptedOrReportedChild(state);
+  }
+
+  /**
+   * Resolves the stream's decision `nonreport`: its attempt goes on. A delegated turn's prompt to
+   * finish needs it first, or the attempt fence refuses that prompt (see beforeRecoveryPrompt).
+   */
+  private decideChildStreamNonreport(ctx: ChildStreamEndContext): void {
+    this.streamEndLedger.resolveStreamEndDecision(
+      ctx.workspaceId,
+      this.streamEndLedger.findPendingStreamEndDecision(
+        ctx.workspaceId,
+        ctx.taskOrigin.ownedAttempt,
+        ctx.taskOrigin.unownedAttemptId
+      ),
+      "nonreport"
+    );
   }
 
   /** Resolves the stream's decision `nonreport` when the stream carried no terminal report. */
