@@ -1,7 +1,7 @@
 /**
  * When a prompt-cache refresh is worth sending. Pure: the keep-warm service feeds it one
  * prefix's cache entry, what will wake the workspace and the time (see
- * tests/oracles/promptCacheKeepWarm.oracle.ts for the laws it keeps).
+ * promptCacheKeepWarm.tear.test.ts for the laws it keeps).
  *
  * Anthropic counts an entry's lifetime from the start of the last request that read or wrote
  * it, and a read refreshes it at the read price. A refresh near expiry therefore buys one more
