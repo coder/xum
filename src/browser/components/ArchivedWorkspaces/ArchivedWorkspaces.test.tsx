@@ -989,7 +989,12 @@ describe("ArchivedWorkspaces", () => {
         Promise.resolve({
           "ws-storage": {
             status: "ok",
+            apparentBytes: 1300000,
             allocatedBytes: 1258291,
+            privateBytes: 500000,
+            sharedBytes: 758291,
+            reclaimableEstimateBytes: 500000,
+            sharedFileCount: 12,
             cloneDetection: "apfs",
           } satisfies WorkspaceStorageInfo,
         })
@@ -1013,11 +1018,45 @@ describe("ArchivedWorkspaces", () => {
       expect(getStorageStatusesMock).toHaveBeenCalledWith({ workspaceIds: [workspace.id] });
       const region = view.getByRole("region", { name: "Archived workspaces" });
       await waitFor(() => expect(region.textContent).toContain("1.2MB"));
-      expect(region.textContent).toContain("(APFS-shared)");
+      // The shared-storage detail lives in the tooltip, never as an unconditional suffix.
+      expect(region.textContent).not.toContain("(APFS-shared)");
+      fireEvent.mouseEnter(view.getByText("1.2MB"));
+      await waitFor(() => expect(region.textContent).toContain("Apparent"));
+      expect(region.textContent).toContain("reclaimable est.");
+      expect(region.textContent).toContain("shared with files outside this checkout");
+      expect(region.textContent).toContain(".xum/cleanup hook");
+    });
+
+    test("states an unmeasured checkout explicitly instead of an empty dash", async () => {
+      stubLiveApiWithStorage();
+      getStorageStatusesMock.mockImplementation(() =>
+        Promise.resolve({
+          "ws-storage": { status: "unsupported" } satisfies WorkspaceStorageInfo,
+        })
+      );
+      const workspace = createWorkspace({
+        id: "ws-storage",
+        name: "storage-ws",
+        transcriptOnly: false,
+      });
+
+      const view = render(
+        <ArchivedWorkspaces
+          projectPath={workspace.projectPath}
+          projectName={workspace.projectName}
+          workspaces={[workspace]}
+        />
+      );
+      fireEvent.click(view.getByLabelText("Expand archived workspaces"));
+      const region = view.getByRole("region", { name: "Archived workspaces" });
+      await waitFor(() => expect(region.textContent).toContain("—"));
+      fireEvent.mouseEnter(view.getByText("—"));
+      await waitFor(() => expect(region.textContent).toContain("cannot be measured"));
     });
 
     test("cleans generated outputs through the live API and refetches the measurement", async () => {
       stubLiveApiWithStorage();
+      confirmMock.mockResolvedValue(true);
       getStorageStatusesMock.mockImplementation(() =>
         Promise.resolve({
           "ws-clean": { status: "ok", allocatedBytes: 1048576 } satisfies WorkspaceStorageInfo,
@@ -1049,8 +1088,50 @@ describe("ArchivedWorkspaces", () => {
       await waitFor(() => expect(getStorageStatusesMock).toHaveBeenCalledTimes(2));
     });
 
+    test("runs the cleanup only after the confirm dialog, and cancelling never calls it", async () => {
+      stubLiveApiWithStorage();
+      const workspace = createWorkspace({
+        id: "ws-confirm",
+        name: "confirm-ws",
+        transcriptOnly: false,
+      });
+
+      const view = render(
+        <ArchivedWorkspaces
+          projectPath={workspace.projectPath}
+          projectName={workspace.projectName}
+          workspaces={[workspace]}
+        />
+      );
+      fireEvent.click(view.getByLabelText("Expand archived workspaces"));
+      fireEvent.click(
+        await waitFor(() =>
+          view.getByLabelText(`Clean generated outputs for workspace ${workspace.name}`)
+        )
+      );
+
+      // The dialog names the trust-relevant fact: the hook is project code.
+      await waitFor(() => expect(confirmMock).toHaveBeenCalledTimes(1));
+      const [dialogOptions] = confirmMock.mock.calls[0] as unknown as [
+        { title: string; description: string },
+      ];
+      expect(dialogOptions.title).toContain("cleanup hook");
+      expect(dialogOptions.description).toContain(".xum/cleanup");
+
+      // Cancelled: no hook ran, and the row is not marked cleaning.
+      expect(runCleanupMock).not.toHaveBeenCalled();
+
+      confirmMock.mockResolvedValue(true);
+      fireEvent.click(
+        view.getByLabelText(`Clean generated outputs for workspace ${workspace.name}`)
+      );
+      await waitFor(() =>
+        expect(runCleanupMock).toHaveBeenCalledWith({ workspaceId: workspace.id })
+      );
+    });
     test("reports when a cleanup finds no hooks to run", async () => {
       stubLiveApiWithStorage();
+      confirmMock.mockResolvedValue(true);
       runCleanupMock.mockResolvedValueOnce({ success: true, data: { ran: false } });
       const workspace = createWorkspace({
         id: "ws-skip",
@@ -1081,6 +1162,7 @@ describe("ArchivedWorkspaces", () => {
 
     test("shows an error when a cleanup fails", async () => {
       stubLiveApiWithStorage();
+      confirmMock.mockResolvedValue(true);
       runCleanupMock.mockResolvedValueOnce({ success: false, error: "gate refused" });
       const workspace = createWorkspace({
         id: "ws-fail",

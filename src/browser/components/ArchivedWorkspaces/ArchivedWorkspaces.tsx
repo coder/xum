@@ -6,6 +6,7 @@ import type {
   FrontendWorkspaceMetadata,
   WorkspaceRemovalDescendant,
 } from "@/common/types/workspace";
+import { isWorktreeRuntime } from "@/common/types/runtime";
 import { getErrorMessage } from "@/common/utils/errors";
 import { useAPI, useLiveAPI } from "@/browser/contexts/API";
 import { useConfirmDialog } from "@/browser/contexts/ConfirmDialogContext";
@@ -43,8 +44,8 @@ import {
 import { useOptimisticBatchLRU } from "@/browser/hooks/useOptimisticBatchLRU";
 import { sessionCostCache } from "@/browser/utils/sessionCostCache";
 import { workspaceStorageCache } from "@/browser/utils/workspaceStorageCache";
-import { formatBytes } from "@/common/utils/formatBytes";
 import type { WorkspaceStorageInfo } from "@/common/orpc/schemas/workspace";
+import { StorageBadge } from "./StorageBadge";
 import {
   expandHistorySelection,
   getCheckoutOwnerIds,
@@ -431,13 +432,23 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
     [liveApi]
   );
 
-  const { values: storageByWorkspace, refresh: refreshStorageStatuses } =
-    useOptimisticBatchLRU<WorkspaceStorageInfo>({
-      keys: workspaceIds,
-      cache: workspaceStorageCache,
-      skip: !liveApi || !isExpanded,
-      fetchBatch: fetchStorageStatuses,
-    });
+  // Only kept worktree checkouts are measured: transcript-only entries have no checkout, and
+  // non-worktree runtimes have nothing a cleanup hook could reclaim.
+  const storageWorkspaceIds = workspaces
+    .filter((workspace) => isWorktreeRuntime(workspace.runtimeConfig) && !workspace.transcriptOnly)
+    .map((workspace) => workspace.id);
+
+  const {
+    values: storageByWorkspace,
+    status: storageStatus,
+    refresh: refreshStorageStatuses,
+  } = useOptimisticBatchLRU<WorkspaceStorageInfo>({
+    keys: storageWorkspaceIds,
+    cache: workspaceStorageCache,
+    skip: !liveApi || !isExpanded,
+    fetchBatch: fetchStorageStatuses,
+  });
+  const storageStatusLoading = storageStatus === "idle" || storageStatus === "loading";
 
   const getRowCost = (workspaceId: string) =>
     getHistoryRowCost(workspaceId, foldedByRowId, costsByWorkspace);
@@ -777,6 +788,16 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
       return;
     }
 
+    // The hook executes the project's .xum/cleanup code inside the checkout, so the user
+    // confirms the run explicitly instead of one click removing files.
+    const confirmed = await confirmDialog({
+      title: "Run the cleanup hook?",
+      description:
+        "This runs the project's .xum/cleanup script in the kept checkout to remove the generated outputs it declares (such as node_modules). The script executes as project code, so only run it for projects you trust.",
+      confirmLabel: "Run cleanup",
+    });
+    if (!confirmed) return;
+
     setProcessingIds((prev) => new Set(prev).add(workspaceId));
     setCleaningIds((prev) => new Set(prev).add(workspaceId));
     try {
@@ -1109,14 +1130,6 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
                         const isDeletingWorktree = deleteWorktreeIds.has(workspace.id);
                         const isCleaning = cleaningIds.has(workspace.id);
                         const storage = storageByWorkspace[workspace.id];
-                        const storageLabel =
-                          storage?.status === "ok"
-                            ? storage.allocatedBytes != null
-                              ? `${formatBytes(storage.allocatedBytes)}${
-                                  storage.cloneDetection === "apfs" ? " (APFS-shared)" : ""
-                                }`
-                              : "—"
-                            : undefined;
 
                         return (
                           <div
@@ -1156,19 +1169,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
                                     })}
                                   </span>
                                 )}
-                                {storageLabel && (
-                                  <Tooltip>
-                                    <TooltipTrigger asChild>
-                                      <span className="text-muted counter-nums text-xs">
-                                        {storageLabel}
-                                      </span>
-                                    </TooltipTrigger>
-                                    <TooltipContent>
-                                      On-disk size of the kept checkout. Cleaning it removes
-                                      generated outputs and re-initializes them on restore.
-                                    </TooltipContent>
-                                  </Tooltip>
-                                )}
+                                <StorageBadge storage={storage} loading={storageStatusLoading} />
                                 <CostBadge
                                   cost={getRowCost(workspace.id)}
                                   loading={costsLoading}
