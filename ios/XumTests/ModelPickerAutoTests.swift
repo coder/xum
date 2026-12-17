@@ -63,16 +63,13 @@ struct ModelPickerAutoTests {
         #expect(thinkingWrites == [.xhigh], "max clamps onto the opus-4-6 ladder and the stored value follows")
     }
 
-    /// Issue #8502: the web closes its picker on a concrete model pick
-    /// (ModelSelector.tsx:340-343 handleSelectModel -> handleCancel -> setIsOpen(false)); Auto
-    /// already closed on iOS. The composer closes its popover through the same callback.
-    @Test func aModelPickClosesThePickerLikeTheWeb() {
+    @Test func aModelPickClosesThePopoverLikeTheWeb() {
         var model = "openai:gpt-6-luna"
         var closed = 0
         let picker = ModelPicker(modelId: Binding(get: { model }, set: { model = $0 }),
                                  thinking: .constant(.medium), catalog: catalog,
                                  defaultModel: "anthropic:claude-opus-5-5",
-                                 onPickModel: { closed += 1 })
+                                 dismissPicker: { closed += 1 })
         picker.pickModel("anthropic:claude-opus-5-5")
         #expect(model == "anthropic:claude-opus-5-5")
         #expect(closed == 1, "the concrete pick closes the popover, as the web's handleSelectModel does")

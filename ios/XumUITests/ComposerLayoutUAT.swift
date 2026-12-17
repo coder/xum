@@ -119,6 +119,34 @@ final class ComposerLayoutUAT: XCTestCase {
         try checkColumn("Portrait without sidebar")
     }
 
+    func testCompactModelSearchKeepsThinkingAvailableUntilOK() throws {
+        let app = demoChat()
+        try XCTSkipUnless(app.frame.width < 600, "Run on a phone or closed Duo")
+        let chip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Model: '")).firstMatch
+        app.textFields.firstMatch.tap()
+        chip.tap()
+        let search = app.textFields.matching(NSPredicate(format: "placeholderValue BEGINSWITH 'Search '")).firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertTrue(search.isHittable)
+        search.tap()
+        search.typeText("opus")
+        let opus = app.buttons["Opus 5.5"]
+        XCTAssertTrue(opus.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Haiku 5.5"].exists)
+        let thinking = app.sliders["Thinking"]
+        let ok = app.buttons["OK"]
+        XCTAssertTrue(thinking.isHittable)
+        XCTAssertTrue(ok.isHittable)
+        opus.tap()
+        XCTAssertTrue(opus.isSelected)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        thinking.adjust(toNormalizedSliderPosition: 1)
+        XCTAssertEqual(thinking.value as? String, "Max")
+        ok.tap()
+        XCTAssertTrue(ok.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(chip.label.contains("Opus 5.5, thinking Max"), chip.label)
+    }
+
     func testComposerReservesSeparateTouchTargets() {
         let app = demoChat()
         let attach = app.buttons["Attach"]

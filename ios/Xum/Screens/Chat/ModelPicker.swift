@@ -1,8 +1,5 @@
 import SwiftUI
 
-/// The composer's model popover (docs/02 §5.2), after the Coder app's picker: search, the server's
-/// models in its order with a checkmark on the current one, and Thinking pinned below. A concrete
-/// pick closes it, as the web's picker does (ModelSelector.tsx:340-343).
 struct ModelPicker: View {
     @Binding var modelId: String
     @Binding var thinking: ThinkingLevel
@@ -15,9 +12,8 @@ struct ModelPicker: View {
     /// Auto routing is active for the model dimension: the Auto row is marked selected.
     var autoActive: Bool = false
     var onPickAuto: (() -> Void)? = nil
-    /// Called after a concrete model pick: the composer closes its popover, as the web's
-    /// handleSelectModel does (ModelSelector.tsx:340-343 onChange + handleCancel).
-    var onPickModel: (() -> Void)? = nil
+    var isSheet = false
+    var dismissPicker: () -> Void = {}
 
     /// Nil hides the speed rows: this model's route cannot send a premium tier.
     var onPickSpeed: ((String) -> Void)? = nil
@@ -33,6 +29,8 @@ struct ModelPicker: View {
     /// A deliberate thinking tap marks the chat's thinking pick (issue #8502 item 4).
     var onPickThinking: ((ThinkingLevel) -> Void)? = nil
 
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @FocusState private var searchFocused: Bool
     @State private var query = ""
     @State private var showAll = false
     // The popover hugs its content up to the 480 pt cap: a fixed 480 pt once pushed the pinned
@@ -66,45 +64,66 @@ struct ModelPicker: View {
 
     /// A model row tap: the model pick rides the send (the chat's setter marks model intent), but
     /// the clamp is not a deliberate thinking pick (web's setWorkspaceModelWithOrigin,
-    /// modelChange.ts:86-101, marks only model intent) and the popover closes like the web's
-    /// handleSelectModel (ModelSelector.tsx:340-343).
+    /// modelChange.ts:86-101, marks only model intent).
     func pickModel(_ id: String) {
         modelId = id
         let clamped = ThinkingPolicy.clamp(thinking, for: id)
         if clamped != thinking { thinking = clamped }
-        onPickModel?()
+        finishPick()
+    }
+
+    private func finishPick() {
+        if isSheet { searchFocused = false } else { dismissPicker() }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            searchField
-                .padding(.init(top: 12, leading: 12, bottom: 8, trailing: 12))
-                .onHeightChange { searchHeight = $0 }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    list
-                        .onHeightChange { listHeight = $0 }
+        let short = isSheet && verticalSizeClass == .compact
+        let controlLimit: DynamicTypeSize = isSheet ? .xxxLarge : .accessibility5
+        let layout = short ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        layout {
+            VStack(spacing: 0) {
+                searchField
+                    .dynamicTypeSize(...controlLimit)
+                    .padding(.horizontal, isSheet ? XumMetrics.space16 : XumMetrics.space12)
+                    .padding(.top, isSheet && !short ? XumMetrics.space24 : XumMetrics.space12)
+                    .padding(.bottom, XumMetrics.space8)
+                    .onHeightChange { searchHeight = $0 }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        list.onHeightChange { listHeight = $0 }
+                    }
+                    .scrollDismissesKeyboard(.immediately)
+                    .onAppear { proxy.scrollTo(modelId, anchor: .center) }
                 }
-                .scrollDismissesKeyboard(.immediately)
-                .onAppear { proxy.scrollTo(modelId, anchor: .center) }
-            }
-            .overlay {
-                if rows.isEmpty {
-                    Text("No matching models").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+                .overlay {
+                    if rows.isEmpty {
+                        Text("No matching models").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+                    }
                 }
             }
             VStack(spacing: 0) {
-                ThinkingControl(modelId: modelId, thinking: $thinking, onPick: onPickThinking)
-                if let onPickPro {
-                    ProControl(active: proActive, onPick: onPickPro)
+                ThinkingControl(modelId: modelId, thinking: $thinking, onPick: onPickThinking, compact: short)
+                if !isSheet || !searchFocused {
+                    if let onPickPro {
+                        ProControl(active: proActive, onPick: onPickPro)
+                    }
+                    if let onPickSpeed {
+                        SpeedControl(ultrafast: ultrafast, shownTier: shownTier, onPick: onPickSpeed)
+                    }
                 }
-                if let onPickSpeed {
-                    SpeedControl(ultrafast: ultrafast, shownTier: shownTier, onPick: onPickSpeed)
+                if isSheet {
+                    Button(action: dismissPicker) { ActionLabel(title: "OK") }
+                        .buttonStyle(PrimaryActionButtonStyle())
+                        .controlSize(.large)
+                        .padding(.horizontal, XumMetrics.space16)
+                        .padding(.vertical, short ? XumMetrics.space4 : XumMetrics.space8)
                 }
             }
+            .dynamicTypeSize(...controlLimit)
+            .frame(maxHeight: short ? .infinity : nil, alignment: .bottom)
             .onHeightChange { controlsHeight = $0 }
         }
-        .frame(width: 340, height: fittedHeight)
+        .frame(width: isSheet ? nil : 340, height: isSheet ? nil : fittedHeight)
     }
 
     private var searchField: some View {
@@ -115,6 +134,7 @@ struct ModelPicker: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.search)
+                .focused($searchFocused)
             if !query.isEmpty {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(XumColor.contentSecondary)
@@ -163,6 +183,7 @@ struct ModelPicker: View {
     private func autoRow(active: Bool) -> some View {
         Button {
             onPickAuto?()
+            finishPick()
         } label: {
             HStack(spacing: 10) {
                 Text("Auto").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
@@ -189,7 +210,7 @@ struct ModelPicker: View {
             pickModel(id)
         } label: {
             HStack(spacing: 10) {
-                Text(ModelName.display(id)).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                Text(ModelName.display(id)).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(isSheet ? 2 : 1)
                 if showProvider {
                     Text(ModelCatalog.providerName(ModelName.provider(id)))
                         .textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
@@ -198,6 +219,7 @@ struct ModelPicker: View {
                 if id == defaultModel {
                     Text("Default")
                         .textStyle(.meta)
+                        .dynamicTypeSize(...(isSheet ? DynamicTypeSize.xxxLarge : .accessibility5))
                         .foregroundStyle(XumColor.contentPrimary)
                         .padding(.horizontal, 8)
                         .frame(height: 22)
@@ -231,6 +253,7 @@ struct ThinkingControl: View {
     /// (already allowed) level, so observers see the new value even though the binding write and
     /// the callback happen in one call.
     var onPick: ((ThinkingLevel) -> Void)? = nil
+    var compact = false
 
     private var allowed: [ThinkingLevel] { ThinkingPolicy.allowedLevels(for: modelId) }
     private var level: ThinkingLevel { ThinkingPolicy.clamp(thinking, for: modelId) }
@@ -273,13 +296,16 @@ struct ThinkingControl: View {
                 }
                 .pickerStyle(.segmented)
             }
-            Text(allowed.count > 1 ? level.explanation : "\(ModelName.display(modelId)) always thinks at \(level.shortLabel).")
-                .textStyle(.caption)
-                .foregroundStyle(XumColor.contentSecondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
+            if !compact || allowed.count == 1 {
+                Text(allowed.count > 1 ? level.explanation : "\(ModelName.display(modelId)) always thinks at \(level.shortLabel).")
+                    .textStyle(.caption)
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
         }
-        .padding(16)
+        .padding(.horizontal, XumMetrics.space16)
+        .padding(.vertical, compact ? XumMetrics.space4 : XumMetrics.space16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .top) { Divider() }
     }
@@ -287,7 +313,6 @@ struct ThinkingControl: View {
 
 /// The composer's speed rows (ThinkingSelector.tsx's Fast and Ultrafast): the chat's own pick
 /// with the provider's preference filled in, and tapping the shown tier again turns speed off.
-/// A pick keeps the popover open, like a model pick does for Thinking.
 struct SpeedControl: View {
     let ultrafast: Bool
     let shownTier: String?
