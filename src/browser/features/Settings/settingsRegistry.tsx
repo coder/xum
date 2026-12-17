@@ -815,6 +815,12 @@ export const SETTING_DEFINITIONS = {
     keywords: ["bind host", "port", "tailscale", "0.0.0.0", "web ui", "auth token", "network"],
     experiment: EXPERIMENT_IDS.CONFIGURABLE_BIND_URL,
   },
+  "pair-device": {
+    section: "server-access",
+    label: "Pair device",
+    description: "Scan a QR code with the Xum iOS app to sign in to this server.",
+    keywords: ["qr code", "pair", "ios", "iphone", "scan", "connect phone", "auth token"],
+  },
   "remote-server-url": {
     section: "remote-connection",
     label: "Remote server URL",

@@ -302,7 +302,11 @@ function formatTailscaleBindHostLabel(host: ApiServerStatus["tailscaleBindHosts"
   return `Tailscale ${host.interfaceName} (${host.address}, ${protocol})`;
 }
 
-export function ConfigurableBindUrlControls() {
+export function ConfigurableBindUrlControls(props: {
+  /** Notified whenever the server status this panel loads or applies changes (pairing panel). */
+  onStatusSync?: (next?: ApiServerStatus) => void;
+}) {
+  const { onStatusSync } = props;
   const enabled = useExperimentValue(EXPERIMENT_IDS.CONFIGURABLE_BIND_URL);
   const { api } = useAPI();
 
@@ -450,12 +454,22 @@ export function ConfigurableBindUrlControls() {
       });
       setStatus(next);
       syncFormFromStatus(next);
+      onStatusSync?.(next);
     } catch (e) {
       setError(getErrorMessage(e));
     } finally {
       setSaving(false);
     }
-  }, [api, hostMode, portMode, customHost, fixedPort, serveWebUi, syncFormFromStatus]);
+  }, [
+    api,
+    hostMode,
+    portMode,
+    customHost,
+    fixedPort,
+    serveWebUi,
+    syncFormFromStatus,
+    onStatusSync,
+  ]);
 
   if (!enabled) {
     return null;
@@ -596,9 +610,11 @@ export function ConfigurableBindUrlControls() {
               variant="outline"
               size="sm"
               onClick={() => {
-                loadStatus().catch((e) => {
-                  setError(getErrorMessage(e));
-                });
+                loadStatus()
+                  .then(() => onStatusSync?.())
+                  .catch((e) => {
+                    setError(getErrorMessage(e));
+                  });
               }}
               disabled={loading || saving}
             >
