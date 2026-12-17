@@ -62,11 +62,15 @@
  * without metadata, a missing or unreadable MCP result, a tool input that is no object), which a
  * direct build reads before turn 0; a request that no history row reaches sends the live MCP
  * Apps context as its last block and records it on no row ("a context no row reaches goes
- * last", decision 10). For every persisted row whose tool payload nests deeper than
+ * last", decision 10). With no context either, the request would send nothing: an empty send is
+ * refused before any provider request, by the NoProviderRowsError requireProviderRows throws
+ * and by no other error (Q18). For every persisted row whose tool payload nests deeper than
  * MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text
  * in place of that payload, and nothing else changes ("an over-deep payload becomes the
- * rejection text", L6); L1's domain excludes such rows, since no rebuild repeats what that build
- * sent for them. The bound counts the outermost container, so a payload exactly at it is no such
+ * rejection text", L6); so does every persisted row whose tool input is no object and whose
+ * result is no invalid-input error (an older build's or a hand edit's), whose input the rebuild
+ * sends as `{}`. L1's domain excludes such rows, since no rebuild repeats what that build sent
+ * for them. The bound counts the outermost container, so a payload exactly at it is no such
  * row, and a call's input, which travels only as an object, goes out as `{}` in the text's place.
  * A tool input the model streams past the bound gets the same treatment before the call runs:
  * toolInputDepthGuardMiddleware puts the rejection text in its place before the AI SDK parses it,
@@ -542,7 +546,15 @@ interface DeepCallHistory {
   nested: { input: DeepPayloadHistory | null; output: DeepPayloadHistory | null } | null;
   /** A key other than input and output that nests deep. */
   extra: DeepPayloadHistory | null;
+  /**
+   * An input the row holds that is no object (an older build's or a hand edit's), in place of
+   * `input`, beside a result that is the tool's own (no invalid-input error).
+   */
+  nonObject: NonObjectInput | null;
 }
+
+/** A stored tool input that is no object: the forms sanitizeToolInputs tells apart from one. */
+type NonObjectInput = "array" | "null";
 
 /**
  * What a view did to the MCP Apps context: nothing, an update to one of two map zooms (a view
@@ -770,6 +782,10 @@ const deepCallArb: Gen<DeepCallHistory> = gen.record({
   extra: gen.frequency([
     { weight: 5, gen: gen.constant(null) },
     { weight: 1, gen: deepPayloadArb },
+  ]),
+  nonObject: gen.frequency([
+    { weight: 4, gen: gen.constant(null) },
+    { weight: 1, gen: gen.constantFrom<NonObjectInput>("array", "null") },
   ]),
 });
 
@@ -1081,6 +1097,7 @@ interface PlanDeepCall {
   output: PlanPayload | null;
   nested: { input: PlanPayload | null; output: PlanPayload | null } | null;
   extra: PlanPayload | null;
+  nonObject: NonObjectInput | null;
 }
 
 /**
@@ -1116,6 +1133,7 @@ function resolveDeepRow(calls: readonly DeepCallHistory[], sequence: number): Pl
           ? null
           : { input: payload(call.nested.input), output: payload(call.nested.output) },
       extra: payload(call.extra),
+      nonObject: call.nonObject,
     })),
   };
 }
@@ -1134,6 +1152,8 @@ const DEEP_ROW = {
   /** The key other than input and output that a part may carry deep. */
   extraKey: "display",
   shallowInput: (id: string): Json => ({ script: `run ${id}` }),
+  /** The stored value of each input that is no object (DeepCallHistory.nonObject). */
+  nonObjectInput: { array: ["run"], null: null } satisfies Record<NonObjectInput, unknown>,
   shallowOutput: SHALLOW_OUTPUT,
   payload: (payload: PlanPayload): Json => {
     let chain: unknown = "leaf";
@@ -2815,12 +2835,16 @@ function deepRowEntries(plan: Plan): Entry[] {
       recorded: false,
     });
   const calls = row.calls.map((call): Entry => {
+    // An input that is no object, or one past the bound, goes out as {}: an input travels only as
+    // an object, the form sanitizeToolInputs gives it.
     const input =
-      call.input == null
-        ? DEEP_ROW.shallowInput(call.id)
-        : overBound(call.input)
-          ? {}
-          : DEEP_ROW.payload(call.input);
+      call.nonObject != null
+        ? {}
+        : call.input == null
+          ? DEEP_ROW.shallowInput(call.id)
+          : overBound(call.input)
+            ? {}
+            : DEEP_ROW.payload(call.input);
     return anthropic
       ? { role: "assistant", type: "tool_use", id: call.id, name: DEEP_ROW.toolName, input }
       : {
@@ -4009,10 +4033,36 @@ function unplacedContext(plan: Plan, seenValues: Seen): Verdict | undefined {
   return undefined;
 }
 
+/** The refusal requireProviderRows gives a build with no row to send (NoProviderRowsError). */
+const NO_PROVIDER_ROWS = "NoProviderRowsError: ";
+
+/**
+ * Over the build no row and no MCP Apps context reaches (L5, Q18): an empty send is refused
+ * before any provider request, by NoProviderRowsError and no other error. A request it returns
+ * would go out with no message.
+ */
+function refusedEmptySend(seenValues: Seen): Verdict | undefined {
+  const law = "no throw";
+  if (seenValues.has("leaving: rebuild"))
+    return violation(
+      "leaving: rebuild",
+      "the build over rows that all leave the request, with no MCP Apps context, built a request with no message",
+      law
+    );
+  const threw = seenValues.get("leaving: build threw");
+  if (typeof threw === "string" && threw.startsWith(NO_PROVIDER_ROWS)) return undefined;
+  return violation(
+    "leaving: build threw",
+    `the build over rows that all leave the request threw another error than the refusal: ${JSON.stringify(threw ?? null)}`,
+    law
+  );
+}
+
 /**
  * L5: building any turn's request does not throw, nor does the direct build over the rows no
  * writer writes, nor the one over rows that all leave the request (with its records written);
- * the direct build answers each call once, and the one no row reaches sends the live context last.
+ * the direct build answers each call once, and the one no row reaches sends the live context last,
+ * or with no context is refused (refusedEmptySend).
  */
 function checkNoThrow(plan: Plan, observations: readonly Observation[]): Verdict {
   const law = "no throw";
@@ -4031,7 +4081,10 @@ function checkNoThrow(plan: Plan, observations: readonly Observation[]): Verdict
     if (unanswered != null)
       return violation("direct: tool blocks", unanswered, "one result per call");
   }
-  if (plan.allRowsLeave) {
+  if (plan.allRowsLeave && plan.turns[0].appContext == null) {
+    const refused = refusedEmptySend(seenValues);
+    if (refused != null) return refused;
+  } else if (plan.allRowsLeave) {
     const threw = seenValues.get("leaving: build threw");
     if (threw != null)
       return violation(
@@ -4792,7 +4845,10 @@ async function appendDeepRow(session: Session, plan: Plan, row: PlanDeepRow): Pr
       toolCallId: call.id,
       toolName: DEEP_ROW.toolName,
       state: "output-available" as const,
-      input: value(call.input, DEEP_ROW.shallowInput(call.id)),
+      input:
+        call.nonObject != null
+          ? DEEP_ROW.nonObjectInput[call.nonObject]
+          : value(call.input, DEEP_ROW.shallowInput(call.id)),
       output: value(call.output, DEEP_ROW.shallowOutput),
       ...(call.nested == null
         ? {}
@@ -5585,6 +5641,7 @@ async function replayFailedWrite(
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
 const DECISION_Q = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
 const DECISION_R7 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10";
+const DECISION_Q18 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-16 (Q18 = A)";
 const DECISION_1512 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15";
 const L7_RULE =
   "For every chat whose native web searches ran on Anthropic Messages, the first request to another client sends each search as the client tool call and result Xum sent before #5887: the call's input, its results without `encrypted_content`, a failed search's error output, and an open one answered as interrupted.";
@@ -6196,6 +6253,10 @@ const STATES = {
     const deep = calls.filter((call) => deepPayloads(call).some(overBound)).length;
     return deep > 0 && deep < calls.length;
   },
+  "an older build's tool input that is an array": (plan: Plan) =>
+    deepCalls(plan).some((call) => call.nonObject === "array"),
+  "an older build's tool input that is null": (plan: Plan) =>
+    deepCalls(plan).some((call) => call.nonObject === "null"),
   "a deep key other than input and output": (plan: Plan) =>
     deepCalls(plan).some((call) => call.extra != null),
   "a streamed tool input over the bound": (plan: Plan) => calls(plan, "deep_input"),
@@ -6376,6 +6437,9 @@ const STATES = {
   // No history row reaches the request: placeRequestContext sends the live block alone.
   "direct: rows that all leave the request, with a live MCP Apps context": (plan: Plan) =>
     plan.allRowsLeave && plan.turns[0].appContext != null,
+  // No row and no context: the request would send nothing, so the build refuses it (Q18).
+  "direct: rows that all leave the request, with no MCP Apps context": (plan: Plan) =>
+    plan.allRowsLeave && plan.turns[0].appContext == null,
   // placeRequestContext reads the newest block each row recorded: this row's record keeps none.
   "direct: an MCP Apps context record of other shapes, with a live context": (plan: Plan) =>
     plan.corrupt.includes("an MCP Apps context record of other shapes") &&
@@ -6451,6 +6515,7 @@ const deepCall = (shape: Partial<DeepCallHistory> = {}): DeepCallHistory => ({
   output: null,
   nested: null,
   extra: null,
+  nonObject: null,
   ...shape,
 });
 /** Media from turn 0's tools, then a tool step whose next request gets a 413, then the retry. */
@@ -7937,10 +8002,47 @@ const CONSTRUCTED: readonly Construction[] = [
     build: (generated) => chat(generated, { deepRow: [deepCall({ extra: deep() })] }),
   },
   {
+    // The row's own results (no invalid-input error), so only sanitizeToolInputs makes each
+    // input an object: blankInvalidToolCallInputs blanks only the calls the SDK rejected.
+    name: "an older build's tool inputs that are no object, on Anthropic",
+    enters: [
+      "an older build's tool input that is an array",
+      "an older build's tool input that is null",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        deepRow: [deepCall({ nonObject: "array" }), deepCall({ nonObject: "null" })],
+      }),
+  },
+  {
+    name: "an older build's tool inputs that are no object, on OpenAI",
+    enters: [
+      "an older build's tool input that is an array",
+      "an older build's tool input that is null",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        deepRow: [deepCall({ nonObject: "array" }), deepCall({ nonObject: "null" })],
+      }),
+  },
+  {
     name: "a direct build over rows without metadata",
     enters: ["direct: a user row without metadata", "direct: an assistant row without metadata"],
     build: (generated) =>
       chat(generated, {
+        corrupt: ["a user row without metadata", "an assistant row without metadata"],
+      }),
+  },
+  {
+    // Only an Anthropic build searches the rows for a thinking-strip receipt (findLatestReceipt),
+    // so the assistant row without metadata reaches that search on Anthropic alone.
+    name: "a direct build over rows without metadata, on Anthropic",
+    enters: ["direct: a user row without metadata", "direct: an assistant row without metadata"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
         corrupt: ["a user row without metadata", "an assistant row without metadata"],
       }),
   },
@@ -8003,6 +8105,11 @@ const CONSTRUCTED: readonly Construction[] = [
     enters: ["direct: rows that all leave the request, with a live MCP Apps context"],
     build: (generated) =>
       chat(generated, { appContext: true, allRowsLeave: true, turns: [turn({ view: "zoom3" })] }),
+  },
+  {
+    name: "a resume build over rows that all leave the request, with no MCP Apps context",
+    enters: ["direct: rows that all leave the request, with no MCP Apps context"],
+    build: (generated) => chat(generated, { appContext: false, allRowsLeave: true }),
   },
   {
     name: "a direct build over an assistant row with nothing to send before every other row",
@@ -8566,8 +8673,8 @@ const LAW_REQUEST_PREFIX_NO_THROW = defineLaw({
   id: "request-prefix-no-throw",
   law: {
     statement: `For every history StreamManager can write (partial rows from Stop / provider error included), and every history holding rows no current writer writes (corrupt rows, rows without metadata), building the request does not throw; over those rows, each tool call of the request it builds has exactly one result, in the message right after the call's own (messagePipeline.tear.test.ts's "tool calls answered in place", held over Q2's rows). ${CONTEXT_ALONE_RULE}`,
-    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_Q}: (Q2) L5 covers corrupt rows and rows without metadata that no current writer writes; the oracle feeds such rows directly (Option A). ${DECISION_R7}: (decision 10, a new clause, Option A) "${CONTEXT_ALONE_RULE}" One result per call is messagePipeline.tear.test.ts's law "tool calls answered in place" (every tool_use is answered in the next message, for every history, well-formed or corrupt), held here over Q2's rows, which that test does not generate; L3 says the same of the generated rebuilds (each call has exactly one result right after its message). ${DECISIONS}`,
-    limits: `${SCOPE} No writer can put a row it does not write in chat.jsonl, so the driver feeds those rows, with turn 0's history after them, straight to the request build (a direct call): the history read's own filter is historyLoad.tear.test.ts's, and this law judges that the build returns and answers each call it sends once, not what else it sends for them, which no authority fixes. The rows are the ones CORRUPT_ROWS lists, each one isReadableHistoryMessage takes. Rows that all leave the request (LEAVING_ROWS: a /workflow display-only row and a budget-rejected row, which current writers write) are fed the same way, with turn 0's MCP Apps context, and the request's records are written after it as turnRequestBuilder writes them (recordRequestRows): no generated turn builds a request that no history row reaches. Over that build, the context clause reads the request's last block (its last message's last content part, whose text must be the live context's) and each rewrite of chat.jsonl its records make (none); a turn 0 without a live context gives it nothing to judge. ${NOT_GENERATED}`,
+    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_Q}: (Q2) L5 covers corrupt rows and rows without metadata that no current writer writes; the oracle feeds such rows directly (Option A). ${DECISION_R7}: (decision 10, a new clause, Option A) "${CONTEXT_ALONE_RULE}" One result per call is messagePipeline.tear.test.ts's law "tool calls answered in place" (every tool_use is answered in the next message, for every history, well-formed or corrupt), held here over Q2's rows, which that test does not generate; L3 says the same of the generated rebuilds (each call has exactly one result right after its message). ${DECISION_Q18}: the limit sentence "an empty send is refused before any provider request", reached by a resume over a chat whose every row is one the request never sends. ${DECISIONS}`,
+    limits: `${SCOPE} No writer can put a row it does not write in chat.jsonl, so the driver feeds those rows, with turn 0's history after them, straight to the request build (a direct call): the history read's own filter is historyLoad.tear.test.ts's, and this law judges that the build returns and answers each call it sends once, not what else it sends for them, which no authority fixes. The rows are the ones CORRUPT_ROWS lists, each one isReadableHistoryMessage takes. Rows that all leave the request (LEAVING_ROWS: a /workflow display-only row and a budget-rejected row, which current writers write) are fed the same way, with turn 0's MCP Apps context, and the request's records are written after it as turnRequestBuilder writes them (recordRequestRows): no generated turn builds a request that no history row reaches. Over that build, the context clause reads the request's last block (its last message's last content part, whose text must be the live context's) and each rewrite of chat.jsonl its records make (none); a turn 0 without a live context gives it nothing to judge. ${NOT_GENERATED} An empty send is refused before any provider request: the build over rows that all leave the request with no MCP Apps context throws NoProviderRowsError (requireProviderRows), which this law accepts there and nowhere else, and any other throw or a returned request fails it (${DECISION_Q18}).`,
   },
   resolve: resolveChat,
   model: (plan) => expectedOf(plan),
@@ -8579,8 +8686,8 @@ const LAW_REQUEST_PREFIX_DEEP_PAYLOAD_REJECTED = defineLaw({
   id: "request-prefix-deep-payload-rejected",
   law: {
     statement:
-      "For every persisted row whose tool payload nests deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text in place of that payload, and nothing else changes; for every tool input the model streams deeper than that bound, every request sends the call's input as `{}` and its result carries the rejection text.",
-    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION}: (D4) for every persisted row whose tool payload nests deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text in place of that payload, and nothing else changes; L1's domain excludes such rows (Option A). ${DECISION_Q}: (Q1) a tool input Xum rejected (nested too deep) goes out as \`{}\` in-turn and on rebuild, and the oracle checks the rejection text in the result (D4 extended to inputs, Option A). MAX_TOOL_PAYLOAD_JSON_DEPTH counts the outermost container (src/constants/json.ts). A streamed input beside an untitled web search result is judged first in the next turn's rebuild: ${DECISION_1512}.`,
+      "For every persisted row whose tool payload nests deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text in place of that payload, and nothing else changes; for every persisted row whose tool input is no object and whose result is no invalid-input error (written by an older build or a hand edit), the rebuild sends that input as `{}`, and nothing else changes; for every tool input the model streams deeper than that bound, every request sends the call's input as `{}` and its result carries the rejection text.",
+    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION}: (D4) for every persisted row whose tool payload nests deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text in place of that payload, and nothing else changes; L1's domain excludes such rows (Option A). ${DECISION_Q}: (Q1) a tool input Xum rejected (nested too deep) goes out as \`{}\` in-turn and on rebuild, and the oracle checks the rejection text in the result (D4 extended to inputs, Option A). MAX_TOOL_PAYLOAD_JSON_DEPTH counts the outermost container (src/constants/json.ts). A streamed input beside an untitled web search result is judged first in the next turn's rebuild: ${DECISION_1512}. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-16 (Q12): a persisted row whose tool input is no object and whose result is no invalid-input error (an older build's or a hand edit's) is in this law's domain, and every rebuild sends that input as \`{}\`.`,
     limits: `${SCOPE} L7's switched wake (a wake on OpenAI Responses after an Anthropic chat's final wake) is outside its domain: its model renders one client's requests, and L7 judges what that request sends of the chat's native web searches. A call's input travels only as an object (Anthropic's tool_use \`input\` is an object, https://docs.anthropic.com/en/api/messages; the OpenAI provider stringifies it into \`arguments\`), so the request carries a rejected input as \`{}\`, the form sanitizeToolInputs gives every input that is no object: the rejection text itself is seen in a result. A nested call's payload (code_execution's nestedCalls) and a key other than input and output never reach a request (convertToModelMessages reads a part's input and output), so this law sees only that they change nothing; the transcript's rejection of them is the UI's (ToolMessage.depthRejection.test.tsx). A payload at the bound goes out as any payload does: an input as written, an output in the provider sanitizer's form (providerOutputSanitization.ts). A streamed input past the bound is judged by its result's text, not its whole content: the rest is the AI SDK's invalid-input message, which L1-L3 hold to what the turn sent. Beside an untitled web search result, no request of its turn carries it: the request after its step fails to build (${DECISION_R7}, F2 in-turn), so the next turn's rebuild is the first request judged. Not generated: a deep payload in partial.json, a deep part of another tool than bash, a streamed input at the bound or of arrays, a deep output a tool returns today (StreamManager persists the depth-bounded form the turn sent, decision 7). ${EXCEPTIONS} ${NOT_GENERATED}`,
   },
   resolve: resolveChat,
