@@ -5,6 +5,7 @@ struct RuntimesSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var projects: JSONValue?
     @State private var scope = ""
+    @State private var cleanupProject: String?
     @State private var availability: JSONValue?
     @State private var availabilityLoading = false
     @State private var coderInfo: JSONValue?
@@ -65,6 +66,7 @@ struct RuntimesSettingsView: View {
                 CoderDefaultsSection(projectPath: projectPath)
             }
             archiveSection(s)
+            cleanupSection()
             Section {
                 SettingTextField(title: "Default project directory", detail: "Parent folder for new projects and cloned repositories",
                                  placeholder: "~/.xum/projects", value: defaultDir ?? "") { v in
@@ -173,6 +175,24 @@ struct RuntimesSettingsView: View {
         } header: { SettingsHeader("Archiving") } footer: { SettingsFooter("Applies to every project.") }
     }
 
+    @ViewBuilder private func cleanupSection() -> some View {
+        let choices = model.list?.creatableProjects ?? []
+        let selection = scope.isEmpty ? cleanupProject : scope
+        if let project = choices.first(where: { $0.path == selection }) ?? (scope.isEmpty ? choices.first : nil) {
+            Section {
+                if scope.isEmpty {
+                    Picker("Project", selection: Binding(get: { project.path }, set: { cleanupProject = $0 })) {
+                        ForEach(choices) { Text($0.name).tag($0.path) }
+                    }
+                    .pickerStyle(.menu).tint(XumColor.contentSecondary).surfaceListRow(minHeight: 50)
+                }
+                CleanupPolicyRows(projectPath: project.path, store: s).id(project.path)
+            } header: { SettingsHeader("Kept-checkout cleanup").settingsAnchor(.worktreeCleanup) } footer: {
+                SettingsFooter("Runs .xum/cleanup in archived worktrees. The script runs with your permissions. Only enable it for projects you trust.")
+            }
+        }
+    }
+
     private func reloadAll() async {
         async let p = try? s.perform(RuntimeCalls.listProjects)
         async let d = try? s.perform(RuntimeCalls.getDefaultProjectDir)
@@ -212,6 +232,68 @@ struct RuntimesSettingsView: View {
         if let held, pending[held.scope]?.token == held.token { pending[held.scope] = nil }
         // New Chat reads the app's shared project configs (the web's syncProjects).
         await model.list?.syncProjects()
+    }
+}
+
+private struct CleanupPolicyRows: View {
+    let projectPath: String
+    let store: ServerSettingsStore
+    @State private var mode: WorktreeCleanupMode?
+    @State private var hours: Int?
+    @State private var loadError: String?
+    @State private var saving = false
+
+    var body: some View {
+        Group {
+            if let mode {
+                SettingPicker(title: "Run cleanup", options: WorktreeCleanupMode.allCases.map { SettingOption(value: $0.rawValue, label: $0.label) },
+                              selection: mode.rawValue) { value in
+                    if let next = WorktreeCleanupMode(rawValue: value) { await save(next, hours) }
+                }
+                if mode == .idle {
+                    SettingTextField(title: "Idle hours", detail: "Leave empty to keep the idle trigger off.",
+                                     placeholder: "Off", value: hours.map(String.init) ?? "", keyboard: .numbersAndPunctuation) { text in
+                        let next = WorktreeCleanupMode.hours(text.trimmed)
+                        guard text.trimmed.isEmpty || next != nil else { store.saveError = WorktreeCleanupMode.hoursError; return }
+                        await save(mode, next)
+                    }
+                }
+            } else if let loadError {
+                SettingsFooter(loadError).foregroundStyle(XumColor.destructive)
+                Button("Try Again") { self.loadError = nil }
+            } else {
+                ProgressView().task { await load() }
+            }
+        }
+        .disabled(saving)
+    }
+
+    private func load() async {
+        do {
+            let result = try await store.perform(CompactionSettings.getIdleCleanup(projectPath))
+            guard let value = result["mode"]?.string, let mode = WorktreeCleanupMode(rawValue: value),
+                  let hours = result["hours"] else { throw APIError.decoding }
+            guard !Task.isCancelled else { return }
+            self.mode = mode
+            self.hours = WorktreeCleanupMode.hours(hours)
+        } catch {
+            if !Task.isCancelled { loadError = error.localizedDescription }
+        }
+    }
+
+    private func save(_ mode: WorktreeCleanupMode, _ hours: Int?) async {
+        guard !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            let call = try CompactionSettings.setIdleCleanup(projectPath, hours: hours, mode: mode)
+            if await store.send(call) {
+                self.mode = mode
+                self.hours = hours
+            }
+        } catch {
+            store.saveError = error.localizedDescription
+        }
     }
 }
 

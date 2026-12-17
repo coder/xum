@@ -82,10 +82,21 @@ struct DemoBreadthTests {
         guard case .archived = try await actions.archive("2e6fb04d93") else { Issue.record("not archived"); return }
         await demoWait { list.workspace("2e6fb04d93") == nil }
         #expect(list.workspace("2e6fb04d93") == nil)
-        #expect(Set(try await actions.listArchived().map(\.id)) == ["2e6fb04d93", "a91c0e55d7"])
+        let archived = try await actions.listArchived()
+        #expect(Set(archived.map(\.id)) == ["2e6fb04d93", "a91c0e55d7"])
+        let kept = try #require(archived.first { $0.canRunCleanup })
+        let storage = try await actions.storageStatuses(archived)
+        guard case let .measured(allocated?, _, owned?, shared?, _)? = storage[kept.id] else {
+            Issue.record("Kept checkout has no measured storage breakdown")
+            return
+        }
+        #expect(allocated == owned + shared)
+        #expect(try await actions.runCleanup(kept.id) == .skipped)
+        #expect(try await actions.storageStatuses(try await actions.listArchived()) == storage)
         try await actions.unarchive("a91c0e55d7")
         await demoWait { list.workspace("a91c0e55d7") != nil }
         #expect(list.workspace("a91c0e55d7")?.isArchived == false)
+        await #expect(throws: APIError.self) { try await actions.runCleanup(kept.id) }
         #expect(try await actions.listArchived().map(\.id) == ["2e6fb04d93"])
 
         let removed = try await actions.remove(fork.id)
@@ -278,6 +289,26 @@ struct DemoBreadthTests {
     }
 
     // MARK: - Settings
+
+    @Test func cleanupIsPerProjectAndRejectedWritesLeaveThePolicyIntact() async throws {
+        let client = demoClient()
+        func read(_ path: String) async throws -> JSONValue {
+            let request = CompactionSettings.getIdleCleanup(path)
+            return try await client.call(request.procedure, request.body)
+        }
+        #expect(try await read(project) == ["mode": "manual", "hours": .null])
+        let policy: JSONValue = ["projectPath": .string(project), "mode": "idle", "hours": 12]
+        try await client.call("projects/idleCleanup/set", policy)
+        #expect(try await read("/home/demo/src/tidepool-web") == ["mode": "manual", "hours": .null])
+        for hours: JSONValue in [0, .number(1.5), 721] {
+            #expect(await refused(client, "projects/idleCleanup/set", policy.setting("hours", hours)) != nil)
+        }
+        #expect(await refused(client, "projects/idleCleanup/set", policy.setting("mode", "auto")) != nil)
+        #expect(try await read(project) == ["mode": "idle", "hours": 12])
+        let setting = try CompactionSettings.setIdleCleanup(project, hours: 12, mode: .onArchive)
+        try await client.call(setting.procedure, setting.body)
+        #expect(try await read(project) == ["mode": "on-archive", "hours": 12])
+    }
 
     @Test func everySettingsWriteReadsBack() async throws {
         let demo = DemoServer(pace: .instant)

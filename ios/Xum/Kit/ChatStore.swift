@@ -1694,10 +1694,11 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
             _ = try await call(c.procedure, c.body)
             return hours.map { "Idle compaction set to \($0) hours" } ?? "Idle compaction disabled"
         }
-    }/// /idlecleanup: the project's idle cleanup hours (`projects.idleCleanup.set`).
+    }
+
     func setIdleCleanup(hours: Int?, projectPath: String, typed: String) async {
         await runCommand(typed: typed) {
-            let c = CompactionSettings.setIdleCleanup(projectPath, hours: hours)
+            let c = try CompactionSettings.setIdleCleanup(projectPath, hours: hours, mode: hours == nil ? .manual : .idle)
             _ = try await call(c.procedure, c.body)
             return hours.map { "Idle cleanup set to \($0) hours" } ?? "Idle cleanup disabled"
         }

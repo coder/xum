@@ -74,6 +74,23 @@ struct Workspace: Identifiable, Hashable, Sendable {
         return Workspace.ms(a) > Workspace.ms(u)
     }
 
+    var hasKeptWorktree: Bool { isArchived && Self.ownsWorktree(raw) }
+
+    nonisolated static func ownsWorktree(_ metadata: JSONValue) -> Bool {
+        guard metadata["kind"]?.string != "scratch", metadata["taskIsolation"]?.string != "none",
+              metadata["sideChatParentWorkspaceId"]?.string == nil, metadata["transcriptOnly"]?.bool != true,
+              metadata["isRemoving"]?.bool != true, metadata["isInitializing"]?.bool != true,
+              let runtime = metadata["runtimeConfig"] else { return false }
+        if let projects = metadata["projects"]?.array,
+           projects.count > 1 || projects.contains(where: { $0["projectPath"]?.string != metadata["projectPath"]?.string }) { return false }
+        // isWorktreeRuntime also accepts a legacy local runtime with any string srcBaseDir.
+        return runtime["type"]?.string == "worktree" || (runtime["type"]?.string == "local" && runtime["srcBaseDir"]?.string != nil)
+    }
+
+    var canRunCleanup: Bool {
+        hasKeptWorktree && raw["namedWorkspacePath"]?.string != nil
+    }
+
     /// src/common/utils/pin.ts isWorkspacePinnable: live root chats only.
     var isPinnable: Bool { parentWorkspaceId == nil && !isArchived }
     var isPinned: Bool { !(pinnedAt ?? "").isEmpty && isPinnable }

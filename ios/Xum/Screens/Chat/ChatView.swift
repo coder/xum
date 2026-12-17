@@ -1633,8 +1633,8 @@ struct ChatView: View {
                 store.report("No project selected")
             }
         case .idleCleanup(let hours)?:
-            if let projectPath = workspace?.projectPath {
-                Task { await store.setIdleCleanup(hours: hours, projectPath: projectPath, typed: typed) }
+            if let workspace, !workspace.isScratch, !workspace.projectPath.isEmpty {
+                Task { await store.setIdleCleanup(hours: hours, projectPath: workspace.projectPath, typed: typed) }
             } else {
                 store.report("No project selected")
             }

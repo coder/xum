@@ -76,7 +76,7 @@ enum SettingsRowAnchor: Hashable {
     case modelsFilter, addCustomModel, builtInModels, modelFallbacks, autoRoutingTiers
     case mcpToolSearch, mcpServers, mcpAddServer, pluginsInstalled
     case runtimeScope, defaultIsolation, projectIsolation, workspaceIsolation
-    case coderArchive, worktreeArchive, defaultProjectDir
+    case coderArchive, worktreeArchive, worktreeCleanup, defaultProjectDir
     case agentSandbox, resourceLimits, artifactsCdn, trustedProjects
     case serverSessions, lanBind
     case backupRepository, backupContents, backupAccess, backupPreview
@@ -622,6 +622,9 @@ private let settingDefinitions: [SettingDefinition] = [
     SettingDefinition(section: .runtimes, label: "Worktree archive behavior",
                       description: "Control whether archived xum-managed worktrees stay on disk, are deleted, or are snapshotted so they can be restored on unarchive.",
                       keywords: ["archiving", "snapshot", "checkout"], anchor: .worktreeArchive),
+    SettingDefinition(section: .runtimes, label: "Kept-checkout cleanup",
+                      description: "Choose when archived worktrees run a project's .xum/cleanup hook.",
+                      keywords: ["idle", "archiving", "generated outputs"], anchor: .worktreeCleanup),
     SettingDefinition(section: .runtimes, label: "Default project directory",
                       description: "Parent folder for new projects and cloned repositories",
                       keywords: ["clone", "folder", "path", "projects"], anchor: .defaultProjectDir),
