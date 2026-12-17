@@ -26,6 +26,7 @@ import { KILL_GROUP_GRACE_MS } from "@/node/runtime/backgroundCommands";
 import { Ok, Err, type Result } from "@/common/types/result";
 import assert from "@/common/utils/assert";
 import { getErrorMessage } from "@/common/utils/errors";
+import { isPlainObject } from "@/common/utils/isPlainObject";
 import { log } from "./log";
 import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import { BASH_MAX_LINE_BYTES, BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
@@ -133,12 +134,55 @@ export function parseSpawnRecordMeta(raw: string): SpawnRecordMeta | null {
   } catch {
     return null;
   }
+  return narrowSpawnRecordMeta(parsed);
+}
+
+function narrowSpawnRecordMeta(parsed: unknown): SpawnRecordMeta | null {
   if (typeof parsed !== "object" || parsed === null) return null;
   if (!("pid" in parsed) || !("status" in parsed)) return null;
   const { pid, status } = parsed;
   if (typeof pid !== "number" || !Number.isInteger(pid)) return null;
   if (typeof status !== "string") return null;
   return { pid, status, ...parseSpawnRecordStartTime(parsed), ...parseSpawnRecordIdentity(parsed) };
+}
+
+/**
+ * Older migrations could open meta.json twice with O_TRUNC before either write. The shorter
+ * exit record then left the tail of the initial running record. Recover only that exact byte
+ * overlap, and only for a liveness probe: never trust damaged metadata for pruning or killing.
+ */
+function overlappingMigration(raw: string, id: string): SpawnRecordMeta | null {
+  // JSON.stringify(..., null, 2) puts only the outer closing brace at column zero.
+  const end = raw.indexOf("\n}");
+  if (end < 0) return null;
+  const exited = raw.slice(0, end + 2);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(exited);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed) || parsed.id !== id || typeof parsed.script !== "string") return null;
+  const meta = narrowSpawnRecordMeta(parsed);
+  if (meta?.status !== "exited" || meta.pid <= 1 || !meta.identity || meta.startTime == null) {
+    return null;
+  }
+  const { pid, identity, startTime } = meta;
+  const { script, exitCode, exitTime } = parsed;
+  if (typeof exitCode !== "number" || typeof exitTime !== "number") return null;
+  const common = { id, pid, identity, script, startTime };
+  if (JSON.stringify({ ...common, status: "exited", exitCode, exitTime }, null, 2) !== exited) {
+    return null;
+  }
+
+  // A duplicate display name acquired a numeric suffix in the directory and id only.
+  const offset = Buffer.byteLength(exited);
+  for (const displayName of new Set([id, id.replace(/ \(\d+\)$/, "")])) {
+    const running = JSON.stringify({ ...common, status: "running", displayName }, null, 2);
+    const tail = Buffer.from(running).subarray(offset);
+    if (tail.length > 0 && tail.toString() === raw.slice(exited.length)) return meta;
+  }
+  return null;
 }
 
 /**
@@ -2888,7 +2932,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * @param outputDir Directory containing output files
    * @param displayName Optional human-readable name
    */
-  registerMigratedProcess(
+  async registerMigratedProcess(
     handle: BackgroundHandle,
     processId: string,
     workspaceId: string,
@@ -2901,7 +2945,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
      * workspaceTurnHandleId: BackgroundProcess.workspaceTurnHandleId.
      */
     options?: { exitWake?: boolean; delegatedWork?: boolean; workspaceTurnHandleId?: string }
-  ): void {
+  ): Promise<void> {
     // Process start time: stored in meta.json, shown and compared with wake origins (#7282).
     const startTime = nodeClock.nowMs();
 
@@ -2927,10 +2971,6 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       incompleteLineBuffer: "",
     };
 
-    // Store process in map
-    this.processes.set(processId, proc);
-
-    // Write meta.json
     const meta: BackgroundProcessMeta = {
       id: processId,
       pid: proc.pid,
@@ -2940,7 +2980,10 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       status: "running",
       displayName,
     };
-    void handle.writeMeta(JSON.stringify(meta, null, 2));
+    // Publish only after the initial write, as spawn() does. A status refresh can observe an
+    // immediate exit and otherwise overwrite just the start of the longer running record.
+    await handle.writeMeta(JSON.stringify(meta, null, 2));
+    this.processes.set(processId, proc);
 
     // A migrated handle reads host-local files and an in-memory exit code, so it polls at the
     // local cadence whatever the runtime. Its exec records the exit, a SIGKILL of the whole
@@ -3805,16 +3848,20 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     // Only an exit marker or process death proves settlement after a crash. The wrapper of a
     // record that exits with its group writes exit_code when the script ends, while what the
     // script started runs on.
-    if (
-      (await recordFileExists(recordPath, BG_EXIT_CODE_FILENAME)) &&
-      !(await recordFileExists(recordPath, BG_PROCESS_GROUP_FILENAME))
-    ) {
+    const hasExit = await recordFileExists(recordPath, BG_EXIT_CODE_FILENAME);
+    if (hasExit && !(await recordFileExists(recordPath, BG_PROCESS_GROUP_FILENAME))) {
       return undefined;
     }
     // Empty directories can also belong to a migration that crashes before its first write.
-    const meta = await fsPromises
+    const raw = await fsPromises
       .readFile(nodePath.join(recordPath, BG_META_FILENAME), "utf-8")
-      .then(parseSpawnRecordMeta, () => null);
+      .catch(() => "");
+    const meta = parseSpawnRecordMeta(raw);
+    if (meta == null && hasExit && pidsAreHostNamespace) {
+      const recovered = overlappingMigration(raw, nodePath.basename(recordPath));
+      // Even a complete exit record is not proof that a surviving child has stopped.
+      if (recovered != null) return this.inspectOrphanPid(recovered, recordPath);
+    }
     if (meta == null)
       return {
         state: "unknown",

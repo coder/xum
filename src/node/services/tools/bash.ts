@@ -2240,7 +2240,7 @@ ${scriptWithEnv}`;
                 // The wake names the host-local log for the model's bash to read, so only a
                 // command that runs on this host gets one (bash-only runs on local runtimes).
                 const exitWake = bashOnlyCall && execStream.localProcess != null;
-                config.backgroundProcessManager.registerMigratedProcess(
+                await config.backgroundProcessManager.registerMigratedProcess(
                   migrateResult.handle,
                   processId,
                   config.workspaceId,
