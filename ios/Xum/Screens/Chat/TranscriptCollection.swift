@@ -211,11 +211,13 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     }
 
     override func loadView() {
-        let layout = UICollectionViewCompositionalLayout { _, _ in
+        let layout = UICollectionViewCompositionalLayout { _, environment in
+            // The readable column (IPAD-02): centred at regular width, the list margin on narrow panes.
+            let inset = XumMetrics.readableInset(in: environment.container.effectiveContentSize.width)
             let size = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1), heightDimension: .estimated(120))
             let section = NSCollectionLayoutSection(group: .vertical(layoutSize: size, subitems: [NSCollectionLayoutItem(layoutSize: size)]))
             section.interGroupSpacing = 14
-            section.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16)
+            section.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: inset, bottom: 8, trailing: inset)
             return section
         }
         let collectionView = TranscriptCollectionView(frame: .zero, collectionViewLayout: layout)

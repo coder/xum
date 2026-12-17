@@ -17,11 +17,11 @@ private final class HostedTranscript {
     let laidOut = LaidOutHeights()
     private let window: UIWindow
 
-    init(texts: [String]) {
+    init(texts: [String], width: CGFloat = 466) {
         // SwiftUI updates hosted cells only in a window of a connected scene.
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first!
         window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: 466, height: 678)
+        window.frame = CGRect(x: 0, y: 0, width: width, height: 678)
         let laidOut = laidOut
         controller.content = { id in
             AnyView(AssistantTextView(text: texts[Int(id)!])
@@ -37,11 +37,25 @@ private final class HostedTranscript {
         (controller.view as? UICollectionView)?.layoutAttributesForItem(at: IndexPath(item: row, section: 0))?.frame.height
     }
 
+    func cellFrame(_ row: Int) -> CGRect? {
+        controller.view.layoutIfNeeded()
+        return (controller.view as? UICollectionView)?.layoutAttributesForItem(at: IndexPath(item: row, section: 0))?.frame
+    }
+
     func close() { window.isHidden = true }
 }
 
 @MainActor
 struct TranscriptCollectionTests {
+    @Test(arguments: [(1006.0, 143.0, 720.0), (466.0, 16.0, 434.0)])
+    func transcriptCellFollowsThePane(pane: CGFloat, leading: CGFloat, width: CGFloat) throws {
+        let host = HostedTranscript(texts: ["A message"], width: pane)
+        defer { host.close() }
+        let frame = try #require(host.cellFrame(0))
+        #expect(abs(frame.width - width) < 0.5)
+        #expect(abs(frame.minX - leading) < 0.5)
+    }
+
     /// Sized to its ideal height and then offered that height, this markdown laid out about 40 pt
     /// shorter: the band under a finished chat's last reply on the cover display.
     @Test func aRowFillsTheHeightItsCellIsSizedTo() async throws {

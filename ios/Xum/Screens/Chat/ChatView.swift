@@ -1,6 +1,17 @@
 import SwiftUI
 import UIKit
 
+extension View {
+    /// The chat's bottom area shares the transcript's readable column (IPAD-07): capped at
+    /// `XumMetrics.readableWidth` and centred on a wide pane, so the composer's outer edge meets
+    /// the text edge; then the same 12 pt inset as today, which is all a narrow pane sees.
+    func readableBottomColumn() -> some View {
+        frame(maxWidth: XumMetrics.readableWidth)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, XumMetrics.space12)
+    }
+}
+
 /// Chat for one workspace: message list, tool groups, plan and question cards, composer.
 struct ChatView: View {
     let workspaceId: String
@@ -1287,7 +1298,7 @@ struct ChatView: View {
         // A measurement of other docks says nothing about these: decide on the current height
         // until they show unfolded once.
         .onChange(of: presentDocks(store)) { expandedDocksHeight = nil }
-        .padding(.horizontal, 12)
+        .readableBottomColumn()
         .padding(.top, 4)
         .padding(.bottom, composerBottomPadding)
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { bottomStackTop = $0 }

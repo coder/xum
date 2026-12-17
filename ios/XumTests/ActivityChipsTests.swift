@@ -412,6 +412,23 @@ struct ActivityLineLayoutTests {
         #expect(size(pr, type: .accessibility5).width <= width)
     }
 
+    /// IPAD-06: on regular width the TODO chip hugs its text instead of stretching into the pane;
+    /// compact keeps the phone's stretch-and-truncate fit.
+    @Test func theTodoChipHugsItsTextOnRegularWidth() {
+        let done = (0..<3).map { TodoItem(content: "Step \($0)", status: "completed") }
+        func chipWidth(sizeClass: UserInterfaceSizeClass, todos: [TodoItem]) -> CGFloat {
+            let chip = TodoChipLabel(todos: todos, isPresented: false)
+                .environment(\.dynamicTypeSize, .large)
+                .environment(\.horizontalSizeClass, sizeClass)
+            return UIHostingController(rootView: chip)
+                .sizeThatFits(in: CGSize(width: XumMetrics.readableWidth, height: .infinity)).width
+        }
+        #expect(chipWidth(sizeClass: .regular, todos: done) < 160)
+        let long = TodoItem(content: String(repeating: "Review changes ", count: 30), status: "in_progress")
+        #expect(chipWidth(sizeClass: .regular, todos: [long]) == 320)
+        #expect(chipWidth(sizeClass: .compact, todos: done) == XumMetrics.readableWidth)
+    }
+
     @Test func theWatchersChipFollowsTheBashesAndShowsOnlyWithWatchers() {
         let tray = SubAgentTray(workspaces: [], parentId: "P", activity: [:])
         let on = ChatInstructions(content: "x", enabled: true)

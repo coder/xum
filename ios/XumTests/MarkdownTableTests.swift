@@ -1,5 +1,6 @@
-import Foundation
+import SwiftUI
 import Testing
+import UIKit
 @testable import Xum
 
 struct MarkdownTableTests {
@@ -68,5 +69,57 @@ struct MarkdownTableTests {
         #expect(tables("| PRs | Status |\n|---|:\n| #12 | open |") == [])
         #expect(tables(full).first?.rows == [["#12", "open"], ["#13", "mer"]])
         #expect(tables("| PRs | Status |\n|---|---|\n| #1").first?.rows == [["#1", ""]])
+    }
+}
+
+/// IPAD-09: on regular width a narrow table stretches across its column instead of hugging the
+/// left; a wider one still scrolls, and compact keeps the natural width.
+@MainActor
+struct MarkdownTableViewLayoutTests {
+    private let table = MarkdownTable(
+        alignments: [.leading, .leading], header: ["PRs", "Status"], rows: [["#12", "open"], ["#13", "merged"]])
+
+    private func hostedContentWidth(table: MarkdownTable, in width: CGFloat,
+                                    sizeClass: UserInterfaceSizeClass) async throws -> CGFloat {
+        let view = MarkdownTableView(table: table)
+            .environment(\.horizontalSizeClass, sizeClass)
+            .frame(width: width)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: width, height: 300)
+        let host = UIHostingController(rootView: view)
+        host.safeAreaRegions = []
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        await Task.yield()
+        host.view.layoutIfNeeded()
+        func scrollView(in view: UIView) -> UIScrollView? {
+            if let scrollView = view as? UIScrollView { return scrollView }
+            return view.subviews.lazy.compactMap(scrollView).first
+        }
+        return try #require(scrollView(in: host.view)).contentSize.width
+    }
+
+    @Test func aNarrowTableFillsARegularColumn() async throws {
+        let width = try await hostedContentWidth(table: table, in: XumMetrics.readableWidth, sizeClass: .regular)
+        #expect(width >= XumMetrics.readableWidth,
+                "the grid is \(width) pt wide in a \(XumMetrics.readableWidth) pt column")
+        #expect(width <= XumMetrics.readableWidth + 4, "the grid overshoots the column: \(width)")
+    }
+
+    @Test func aNarrowTableKeepsItsNaturalWidthOnCompact() async throws {
+        let width = try await hostedContentWidth(table: table, in: 466, sizeClass: .compact)
+        #expect(width < 466, "the grid is \(width) pt wide on compact, expected its natural width")
+    }
+
+    @Test func aWideTableStillScrolls() async throws {
+        let wide = MarkdownTable(
+            alignments: [.leading, .leading],
+            header: ["Name", "Meaning"],
+            rows: [["\(String(repeating: "verylongidentifier.", count: 40))x", String(repeating: "word ", count: 120)]])
+        let width = try await hostedContentWidth(table: wide, in: XumMetrics.readableWidth, sizeClass: .regular)
+        #expect(width > XumMetrics.readableWidth, "the grid is \(width) pt wide, expected a scrollable overflow")
     }
 }

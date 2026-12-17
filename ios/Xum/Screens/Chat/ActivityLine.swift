@@ -29,7 +29,6 @@ struct ActivityLine: View {
     let state: ActivityLineState
     @Binding var open: ActivityChipKind?
     let pr: PRBadgeEntry?
-    @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
         let chips = state.chips
@@ -72,19 +71,7 @@ struct ActivityLine: View {
     @ViewBuilder private func chipLabel(_ kind: ActivityChipKind) -> some View {
         switch kind {
         case .todo:
-            HStack(spacing: 6) {
-                TodoRing(todos: state.todos)
-                if sizeClass == .regular {
-                    Text("\(state.todos.filter { $0.status == "completed" }.count)/\(state.todos.count)").monospacedDigit()
-                        .foregroundStyle(XumColor.contentSecondary)
-                }
-                Text(TodoLine.current(state.todos)?.content ?? "TODO")
-                    .truncationMode(.tail)
-                    // Fitting counts a 104 pt reserve for the step text; it truncates into
-                    // whatever the line leaves (PLAIN_CHIP_RESERVE_PX).
-                    .frame(minWidth: 40, idealWidth: 104, maxWidth: .infinity, alignment: .leading)
-            }
-            .composerChip(isPresented: open == kind, floating: true)
+            TodoChipLabel(todos: state.todos, isPresented: open == kind)
         case .subAgents:
             HStack(spacing: 5) {
                 Image(systemName: state.tray.namesWorkflows ? "point.3.connected.trianglepath.dotted" : "person.2")
@@ -151,6 +138,33 @@ func tabTitle(_ kind: ActivityChipKind, state: ActivityLineState) -> String {
 /// The chips' live dot: something under the chip is still running.
 private struct LiveDot: View {
     var body: some View { StatusDot(color: XumColor.success, size: 6) }
+}
+
+struct TodoChipLabel: View {
+    let todos: [TodoItem]
+    let isPresented: Bool
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    var body: some View {
+        let regular = sizeClass == .regular
+        HStack(spacing: ComposerMetrics.spacing) {
+            TodoRing(todos: todos)
+            let step = Text(TodoLine.current(todos)?.content ?? "TODO").truncationMode(.tail)
+            if regular {
+                Text("\(todos.filter { $0.status == "completed" }.count)/\(todos.count)")
+                    .monospacedDigit()
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .layoutPriority(1)
+                step
+            } else {
+                // Compact overflow fitting reserves the step's ideal width before truncating it.
+                step.frame(minWidth: 40, idealWidth: 104, maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .composerChip(isPresented: isPresented, floating: true)
+        .frame(maxWidth: regular ? XumMetrics.todoChipWidth : nil, alignment: .leading)
+        .fixedSize(horizontal: regular, vertical: false)
+    }
 }
 
 /// The TODO chip's progress ring (TodoProgressRing).
