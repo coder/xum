@@ -1,5 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
-import crypto from "node:crypto";
+import { execFile, spawn } from "node:child_process";
 import * as fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -39,6 +38,53 @@ export async function measureWorkspaceStorage(
   workspacePath: string,
   signal?: AbortSignal
 ): Promise<WorkspaceStorageInfo> {
+  const key = path.resolve(workspacePath);
+  const inFlight = measurementsInFlight.get(key);
+  if (inFlight) {
+    return inFlight;
+  }
+  const promise = measureWithBackpressure(workspacePath, signal);
+  measurementsInFlight.set(key, promise);
+  void promise.finally(() => {
+    const current = measurementsInFlight.get(key);
+    if (current === promise) {
+      measurementsInFlight.delete(key);
+    }
+  });
+  return promise;
+}
+
+/**
+ * Concurrent measurements are capped so several archived rows refreshing at once cannot spin up
+ * many full-tree walks and probes on the same host.
+ */
+const MAX_CONCURRENT_MEASUREMENTS = 2;
+const measurementsInFlight = new Map<string, Promise<WorkspaceStorageInfo>>();
+let activeMeasurements = 0;
+const measurementWaiters: Array<() => void> = [];
+
+async function measureWithBackpressure(
+  workspacePath: string,
+  signal?: AbortSignal
+): Promise<WorkspaceStorageInfo> {
+  if (activeMeasurements >= MAX_CONCURRENT_MEASUREMENTS) {
+    await new Promise<void>((resolve) => {
+      measurementWaiters.push(resolve);
+    });
+  }
+  activeMeasurements += 1;
+  try {
+    return await measureUncached(workspacePath, signal);
+  } finally {
+    activeMeasurements -= 1;
+    measurementWaiters.shift()?.();
+  }
+}
+
+async function measureUncached(
+  workspacePath: string,
+  signal?: AbortSignal
+): Promise<WorkspaceStorageInfo> {
   try {
     if (signal?.aborted) {
       return { status: "unknown", error: "aborted" };
@@ -72,9 +118,9 @@ export async function measureWorkspaceStorage(
       };
     }
 
-    const fstype = detectFstype(workspacePath);
+    const fstype = await detectFstype(workspacePath);
     if (process.platform !== "darwin" || fstype !== "apfs") {
-      return finalizeWithoutProbe(groups, allocatedBytes, apparentBytes);
+      return finalizeWithoutProbe(allocatedBytes, apparentBytes);
     }
 
     const probeResults = await runPrivateSizeProbe(files, signal);
@@ -92,14 +138,27 @@ export async function measureWorkspaceStorage(
 
     let privateBytes = 0;
     let sharedGroups = 0;
+    let probeMisses = 0;
     for (const group of groups.values()) {
+      if (group.allocationBytes === 0) {
+        // Empty files occupy no blocks, so there is nothing to attribute as private or shared.
+        group.privateBytes = 0;
+        continue;
+      }
+      if (group.entryCount < group.nlink) {
+        // Links outside the measured set keep extents alive; deletion cannot be proven to reclaim.
+        group.privateBytes = 0;
+        sharedGroups += 1;
+        continue;
+      }
       const probe = group.probePath != null ? probeResults.get(group.probePath) : undefined;
       const privateSize = probe?.privateSize;
       if (privateSize == null) {
-        // Probe failed for this inode: its sharing is unknown, so its allocation counts as
+        // The probe missed this inode: its sharing is unknown, so its allocation counts as
         // shared rather than risking an overcounted reclaimable estimate.
         group.privateBytes = 0;
         sharedGroups += 1;
+        probeMisses += 1;
         continue;
       }
       group.privateBytes = Math.min(privateSize, group.allocationBytes);
@@ -118,6 +177,11 @@ export async function measureWorkspaceStorage(
       reclaimableEstimateBytes: privateBytes,
       sharedFileCount: sharedGroups,
       cloneDetection: "apfs",
+      ...(probeMisses > 0
+        ? {
+            error: `the APFS probe missed ${probeMisses} files; their storage is counted as shared`,
+          }
+        : {}),
     };
   } catch (error) {
     return {
@@ -218,32 +282,15 @@ async function collectInodeGroups(files: string[]): Promise<Map<string, InodeGro
 }
 
 /**
- * Non-APFS fallback: only hard-link sharing is detectable. An inode whose every directory entry
- * was seen inside the measured set dies completely with the set; anything else is shared.
+ * Non-APFS fallback: sharing (hard links, reflinks) is not attributable from the measured set
+ * alone, so only the honest totals are reported. No private/shared/reclaimable numbers are
+ * synthesized: claiming an entire checkout private would overstate reclaimable space.
  */
-function finalizeWithoutProbe(
-  groups: Map<string, InodeGroup>,
-  allocatedBytes: number,
-  apparentBytes: number
-): WorkspaceStorageInfo {
-  let privateBytes = 0;
-  let sharedGroups = 0;
-  for (const group of groups.values()) {
-    if (group.entryCount < group.nlink) {
-      sharedGroups += 1;
-      continue;
-    }
-    group.privateBytes = group.allocationBytes;
-    privateBytes += group.allocationBytes;
-  }
+function finalizeWithoutProbe(allocatedBytes: number, apparentBytes: number): WorkspaceStorageInfo {
   return {
     status: "ok",
     apparentBytes,
     allocatedBytes,
-    privateBytes,
-    sharedBytes: allocatedBytes - privateBytes,
-    reclaimableEstimateBytes: privateBytes,
-    sharedFileCount: sharedGroups,
     cloneDetection: "unsupported",
   };
 }
@@ -253,83 +300,93 @@ function finalizeWithoutProbe(
  * the filesystem mounted at the longest mount point that contains targetPath, or null when the
  * answer cannot be determined. Mount points escape spaces as \\040.
  */
-function detectFstype(targetPath: string): string | null {
-  let output: string;
-  try {
-    const result = spawnSync("mount", [], {
-      encoding: "utf8",
-      timeout: MOUNT_TIMEOUT_MS,
+function detectFstype(targetPath: string): Promise<string | null> {
+  const output = new Promise<string | null>((resolve) => {
+    execFile("mount", [], { encoding: "utf8", timeout: MOUNT_TIMEOUT_MS }, (error, stdout) => {
+      resolve(error === null ? stdout : null);
     });
-    if (result.status !== 0 || typeof result.stdout !== "string") {
+  });
+  return output.then((mountOutput) => {
+    if (mountOutput == null) {
       return null;
     }
-    output = result.stdout;
-  } catch {
-    return null;
-  }
-
-  const resolved = path.resolve(targetPath);
-  let best: { mountPoint: string; fstype: string } | null = null;
-  for (const line of output.split("\n")) {
-    const onIndex = line.indexOf(" on ");
-    const parenIndex = line.lastIndexOf(" (");
-    if (onIndex <= 0 || parenIndex < onIndex) {
-      continue;
+    const resolved = path.resolve(targetPath);
+    let best: { mountPoint: string; fstype: string } | null = null;
+    for (const line of mountOutput.split("\n")) {
+      const onIndex = line.indexOf(" on ");
+      const parenIndex = line.lastIndexOf(" (");
+      if (onIndex <= 0 || parenIndex < onIndex) {
+        continue;
+      }
+      const mountPoint = decodeMountEscapes(line.slice(onIndex + 4, parenIndex));
+      const fstype = line.slice(parenIndex + 2, line.indexOf(",", parenIndex) || line.length - 1);
+      const within =
+        mountPoint === resolved ||
+        resolved.startsWith(mountPoint.endsWith("/") ? mountPoint : mountPoint + "/");
+      if (!within) {
+        continue;
+      }
+      if (!best || mountPoint.length > best.mountPoint.length) {
+        best = { mountPoint, fstype };
+      }
     }
-    const mountPoint = decodeMountEscapes(line.slice(onIndex + 4, parenIndex));
-    const fstype = line.slice(parenIndex + 2, line.indexOf(",", parenIndex) || line.length - 1);
-    const within =
-      mountPoint === resolved ||
-      resolved.startsWith(mountPoint.endsWith("/") ? mountPoint : mountPoint + "/");
-    if (!within) {
-      continue;
-    }
-    if (!best || mountPoint.length > best.mountPoint.length) {
-      best = { mountPoint, fstype };
-    }
-  }
-  return best?.fstype ?? null;
+    return best?.fstype ?? null;
+  });
 }
 
 function decodeMountEscapes(text: string): string {
   return text.replaceAll("\\040", " ").replaceAll("\\134", "\\").replaceAll("\\011", "\t");
 }
 
-let probeBinaryPath: string | null | undefined;
+let probeBinaryPromise: Promise<string | null> | undefined;
 
-async function getProbeBinary(): Promise<string | null> {
-  if (probeBinaryPath !== undefined) {
-    return probeBinaryPath;
-  }
+function getProbeBinary(): Promise<string | null> {
+  probeBinaryPromise ??= compileProbeBinary();
+  return probeBinaryPromise;
+}
+
+/**
+ * Compiles the probe once per process into a private temp dir. Packaged builds ship no C source,
+ * so a missing source file resolves to null and the measurement honestly reports clone detection
+ * as unavailable instead of pretending.
+ */
+async function compileProbeBinary(): Promise<string | null> {
+  let tempDir: string | undefined;
   try {
     // __dirname (not import.meta.dir): tsconfig.main.json's module target rejects import.meta,
     // and bun provides __dirname in both CJS and ESM transpilation.
     const sourcePath = path.resolve(__dirname, "../../../scripts/apfs-probe.c");
-    const source = await fsp.readFile(sourcePath, "utf8");
-    const hash = crypto.createHash("sha256").update(source).digest("hex").slice(0, 24);
-    const binaryPath = path.join(os.tmpdir(), `xum-apfs-probe-${hash}`);
-    const binaryReady = await fsp
-      .access(binaryPath)
-      .then(() => true)
-      .catch(() => false);
-    if (!binaryReady) {
-      const compile = spawnSync("/usr/bin/cc", ["-O2", "-o", binaryPath, sourcePath], {
-        timeout: PROBE_COMPILE_TIMEOUT_MS,
+    // Reading the source proves it shipped; a packaged build without it reports unavailable.
+    await fsp.readFile(sourcePath, "utf8");
+    tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "xum-apfs-probe-"));
+    const binaryPath = path.join(tempDir, "probe");
+    const compiled = await new Promise<boolean>((resolve) => {
+      const child = spawn("/usr/bin/cc", ["-O2", "-o", binaryPath, sourcePath], {
+        stdio: "ignore",
       });
-      const compiled = await fsp
-        .access(binaryPath)
-        .then(() => true)
-        .catch(() => false);
-      if (compile.status !== 0 || !compiled) {
-        probeBinaryPath = null;
-        return probeBinaryPath;
-      }
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+      }, PROBE_COMPILE_TIMEOUT_MS);
+      child.on("error", () => {
+        clearTimeout(timer);
+        resolve(false);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        resolve(code === 0);
+      });
+    });
+    if (!compiled) {
+      await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      tempDir = undefined;
+      return null;
     }
-    probeBinaryPath = binaryPath;
-    return probeBinaryPath;
+    return binaryPath;
   } catch {
-    probeBinaryPath = null;
-    return probeBinaryPath;
+    if (tempDir !== undefined) {
+      await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+    return null;
   }
 }
 

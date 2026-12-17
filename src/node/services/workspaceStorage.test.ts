@@ -65,13 +65,16 @@ describe("measureWorkspaceStorage", () => {
     const result = await measureWorkspaceStorage(checkout);
     expect(result.status).toBe("ok");
     expect(result.allocatedBytes).toBe(allocationOf(checkout, "data.bin"));
-    // entryCount(2) < nlink(3): the sharing is real but unattributable without APFS data.
-    if (result.cloneDetection === "unsupported") {
-      expect(result.sharedBytes).toBe(0);
-      expect(result.privateBytes).toBe(result.allocatedBytes);
+    if (result.cloneDetection === "apfs") {
+      // entryCount(2) < nlink(3): the outside link keeps the extents alive, so the inode is
+      // counted as shared rather than reclaimable.
+      expect(result.privateBytes).toBe(0);
+      expect(result.sharedBytes).toBe(result.allocatedBytes);
+      expect(result.sharedFileCount).toBe(1);
     } else {
-      // On APFS the probe sees the file's private extent size, which the outside link keeps alive.
-      expect(result.privateBytes! <= result.allocatedBytes!).toBe(true);
+      // Without APFS data no sharing is attributable, so no private/shared numbers are claimed.
+      expect(result.privateBytes).toBeUndefined();
+      expect(result.sharedBytes).toBeUndefined();
     }
     await fs.rm(root, { recursive: true, force: true });
   });
@@ -97,6 +100,70 @@ describe("measureWorkspaceStorage", () => {
 });
 
 describe("measureWorkspaceStorage on macOS APFS", () => {
+  test("an APFS clone shares its extents: allocated once, mostly shared, small private tail", async () => {
+    if (process.platform !== "darwin") return;
+    const probeCheck = spawnSync("/usr/bin/cc", ["--version"]);
+    if (probeCheck.error || probeCheck.status !== 0) return;
+
+    const root = await createTempRoot("clone");
+    const checkout = path.join(root, "checkout");
+    await fs.mkdir(checkout, { recursive: true });
+    const original = path.join(root, "original.bin");
+    const payload = Buffer.alloc(16 * 1024 * 1024, 7);
+    await fs.writeFile(original, payload);
+    await fs.copyFile(original, path.join(checkout, "clone.bin"), fs.constants.COPYFILE_FICLONE);
+
+    const result = await measureWorkspaceStorage(checkout);
+    expect(result.status).toBe("ok");
+    expect(result.cloneDetection).toBe("apfs");
+    const originalAllocation = allocationOf(root, "original.bin");
+    expect(result.allocatedBytes).toBe(originalAllocation);
+    // The clone family's closure cannot be proven from the checkout alone, so the shared
+    // extents stay conservative: reclaimable is only the private tail, far below allocated.
+    expect(result.privateBytes).toBeLessThan(result.allocatedBytes!);
+    expect(result.reclaimableEstimateBytes).toBe(result.privateBytes);
+    await fs.rm(root, { recursive: true, force: true });
+  }, 30_000);
+
+  test("an empty clone contributes no allocation and is never counted shared", async () => {
+    if (process.platform !== "darwin") return;
+    const probeCheck = spawnSync("/usr/bin/cc", ["--version"]);
+    if (probeCheck.error || probeCheck.status !== 0) return;
+
+    const root = await createTempRoot("clone-empty");
+    const checkout = path.join(root, "checkout");
+    await fs.mkdir(checkout, { recursive: true });
+    const original = path.join(root, "original.bin");
+    await fs.writeFile(original, "z".repeat(4096));
+    await fs.copyFile(original, path.join(checkout, "empty.bin"), fs.constants.COPYFILE_FICLONE);
+    await fs.truncate(path.join(checkout, "empty.bin"), 0);
+
+    const result = await measureWorkspaceStorage(checkout);
+    expect(result.status).toBe("ok");
+    expect(result.cloneDetection).toBe("apfs");
+    expect(result.allocatedBytes).toBe(0);
+    expect(result.sharedFileCount).toBe(0);
+    expect(result.reclaimableEstimateBytes).toBe(0);
+    await fs.rm(root, { recursive: true, force: true });
+  }, 30_000);
+
+  test("outside the probe's reach no private or shared numbers are synthesized", async () => {
+    if (process.platform === "darwin") return;
+
+    const root = await createTempRoot("unsupported");
+    const checkout = path.join(root, "checkout");
+    await fs.mkdir(checkout, { recursive: true });
+    await fs.writeFile(path.join(checkout, "a.txt"), "aaaa");
+
+    const result = await measureWorkspaceStorage(checkout);
+    expect(result.status).toBe("ok");
+    expect(result.cloneDetection).toBe("unsupported");
+    expect(result.privateBytes).toBeUndefined();
+    expect(result.sharedBytes).toBeUndefined();
+    expect(result.reclaimableEstimateBytes).toBeUndefined();
+    await fs.rm(root, { recursive: true, force: true });
+  }, 30_000);
+
   test("probe-backed clone detection reports private and shared extents", async () => {
     if (process.platform !== "darwin") return;
     const probeCheck = spawnSync("/usr/bin/cc", ["--version"]);
