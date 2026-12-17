@@ -58,6 +58,28 @@ final class ComposerLayoutUAT: XCTestCase {
         }
     }
 
+    func testSidebarTargetsAndSearchReturnToTheWorkspaceList() throws {
+        let app = demoChat()
+        try XCTSkipUnless(min(app.frame.width, app.frame.height) >= 700, "Run on a wide window")
+        let show = app.buttons["Show sidebar"].firstMatch
+        if show.exists { show.tap() }
+        let tabs = ["Workspaces", "Inbox", "Settings"].map { app.buttons[$0].firstMatch }
+        for tab in tabs {
+            XCTAssertTrue(tab.waitForExistence(timeout: 5))
+            XCTAssertTrue(tab.isHittable)
+            XCTAssertGreaterThanOrEqual(tab.frame.height, 48)
+            XCTAssertGreaterThanOrEqual(tab.frame.width, 96)
+        }
+        let search = app.buttons["Search workspaces"].firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        app.buttons["Cancel"].firstMatch.tap()
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertFalse(field.exists)
+    }
+
     func testComposerReservesSeparateTouchTargets() {
         let app = demoChat()
         let attach = app.buttons["Attach"]

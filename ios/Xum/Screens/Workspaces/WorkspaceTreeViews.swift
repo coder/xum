@@ -41,15 +41,28 @@ struct TreeLines: View {
 struct DisclosureChevron: View {
     let expanded: Bool
     let action: () -> Void
+    /// Drawn inside the sidebar row's trailing column (IPAD-04): about 18 pt tall so the second
+    /// line never grows the row, keeping the 44 pt hit through the outset shape. The phone keeps
+    /// the full 24 x 44 slot after the trailing column.
+    var inline = false
 
     var body: some View {
-        Button { withAnimation(.easeInOut(duration: 0.2)) { action() } } label: {
-            Image(systemName: "chevron.right")
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) { action() }
+        } label: {
+            let glyph = Image(systemName: "chevron.right")
                 .font(.system(size: 13, weight: .semibold))
                 .rotationEffect(.degrees(expanded ? 90 : 0))
                 .foregroundStyle(XumColor.contentSecondary)
-                .frame(width: 24, height: XumMetrics.touchTarget)
-                .contentShape(Rectangle())
+            if inline {
+                glyph
+                    .frame(width: XumMetrics.space16, height: XumMetrics.sidebarChevronHeight)
+                    .contentShape(ComposerHitShape(outset: 0))
+            } else {
+                glyph
+                    .frame(width: 24, height: XumMetrics.touchTarget)
+                    .contentShape(Rectangle())
+            }
         }
         .buttonStyle(.borderless)
         .accessibilityLabel(expanded ? "Collapse" : "Expand")
