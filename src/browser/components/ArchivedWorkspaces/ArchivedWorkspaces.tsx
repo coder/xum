@@ -6,13 +6,11 @@ import type {
   FrontendWorkspaceMetadata,
   WorkspaceRemovalDescendant,
 } from "@/common/types/workspace";
-import { isWorktreeRuntime } from "@/common/types/runtime";
+import { isWorkspaceArchived } from "@/common/utils/archive";
+import { isMultiProject } from "@/common/utils/multiProject";
 import { getErrorMessage } from "@/common/utils/errors";
 import { useAPI, useLiveAPI, type APIClient } from "@/browser/contexts/API";
-import {
-  useConfirmDialog,
-  type ConfirmDialogOptions,
-} from "@/browser/contexts/ConfirmDialogContext";
+import { useConfirmDialog } from "@/browser/contexts/ConfirmDialogContext";
 import { confirmAndRemoveWorkspace } from "@/browser/utils/confirmAndRemoveWorkspace";
 import {
   useOptionalWorkspaceMetadata,
@@ -49,10 +47,9 @@ import {
   type OptimisticBatchStatus,
 } from "@/browser/hooks/useOptimisticBatchLRU";
 import { sessionCostCache } from "@/browser/utils/sessionCostCache";
-import { workspaceStorageCache } from "@/browser/utils/workspaceStorageCache";
-import type { WorkspaceStorageInfo } from "@/common/orpc/schemas/workspace";
-import { StorageBadge } from "./StorageBadge";
+import { StorageBadge, StorageControls, useCheckoutStorage } from "./StorageBadge";
 import {
+  canDeleteManagedWorktree,
   expandHistorySelection,
   getCheckoutOwnerIds,
   getHistoryRowCost,
@@ -192,12 +189,6 @@ function getSessionTotalCost(usage: SessionUsageFile | undefined): number | unde
   return getTotalCost(aggregated);
 }
 
-/** Anchor just right of the triggering element, for a popover error under it. */
-function popoverAnchor(anchorEl?: HTMLElement): { top: number; left: number } | undefined {
-  const rect = anchorEl?.getBoundingClientRect();
-  return rect ? { top: rect.top + window.scrollY, left: rect.right + 10 } : undefined;
-}
-
 /** Frontend-only search over the row title and name; an empty query keeps every row. */
 function filterRowsByQuery(
   rows: readonly FrontendWorkspaceMetadata[],
@@ -231,80 +222,151 @@ function batchLoading(status: OptimisticBatchStatus): boolean {
   return status === "idle" || status === "loading";
 }
 
-/** Ids of archived rows that own a kept worktree checkout worth measuring. */
-function keptCheckoutRowIds(workspaces: readonly FrontendWorkspaceMetadata[]): string[] {
-  return workspaces
-    .filter((workspace) => isWorktreeRuntime(workspace.runtimeConfig) && !workspace.transcriptOnly)
-    .map((workspace) => workspace.id);
+function isKeptCheckout(row: FrontendWorkspaceMetadata): boolean {
+  return (
+    canDeleteManagedWorktree(row) &&
+    row.kind !== "scratch" &&
+    isWorkspaceArchived(row.archivedAt, row.unarchivedAt) &&
+    !row.isRemoving &&
+    !row.isInitializing &&
+    !isMultiProject(row) &&
+    !row.projects?.some((project) => project.projectPath !== row.projectPath)
+  );
 }
 
-/** Add or remove one id from a Set-derived state without mutating the previous set. */
-function membershipOf(prev: Set<string>, id: string, member: boolean): Set<string> {
-  const next = new Set(prev);
-  if (member) next.add(id);
-  else next.delete(id);
-  return next;
+interface CleanupNotice {
+  id: string;
+  role: "alert" | "status";
+  message: string;
 }
 
-interface KeptWorktreeCleanupActionOptions {
-  liveApi: APIClient | null;
-  confirmDialog: (opts: ConfirmDialogOptions) => Promise<boolean>;
-  workspaceId: string;
-  anchorEl?: HTMLElement;
-  reportError: (
-    workspaceId: string,
-    message: string,
-    anchor?: { top: number; left: number }
-  ) => void;
-  onBusyChange: (busy: boolean) => void;
-  /** The cleanup ran hooks: drop the cached measurement so the row refetches it. */
-  onMeasured: () => void;
-  onChanged: () => void;
-}
-
-/**
- * Runs one kept checkout's .xum/cleanup hooks through the live API. The hook executes the
- * project's .xum/cleanup code inside the checkout, so the user confirms the run explicitly
- * instead of one click removing files; cancelling never calls it.
- */
-async function runKeptWorktreeCleanupAction(
-  options: KeptWorktreeCleanupActionOptions
-): Promise<void> {
-  const { liveApi, confirmDialog, workspaceId, anchorEl, reportError } = options;
-  const anchor = popoverAnchor(anchorEl);
-
-  if (!liveApi) {
-    reportError(workspaceId, "Not connected to server", anchor);
-    return;
-  }
-
-  const confirmed = await confirmDialog({
-    title: "Run the cleanup hook?",
-    description:
-      "This runs the project's .xum/cleanup script in the kept checkout to remove the generated outputs it declares (such as node_modules). The script executes as project code, so only run it for projects you trust.",
-    confirmLabel: "Run cleanup",
-  });
-  if (!confirmed) return;
-
-  options.onBusyChange(true);
+async function runCleanup(api: APIClient, id: string): Promise<CleanupNotice> {
   try {
-    const result = await liveApi.workspace.runCleanup({ workspaceId });
-    if (result.success) {
-      if (result.data.ran) {
-        options.onMeasured();
-      } else {
-        reportError(workspaceId, "No .xum/cleanup hooks ran for this workspace", anchor);
-      }
-      options.onChanged();
-      return;
+    const result = await api.workspace.runCleanup({ workspaceId: id });
+    if (!result.success) {
+      return { id, role: "alert", message: `Failed to clean workspace: ${result.error}` };
     }
-
-    reportError(workspaceId, result.error ?? "Failed to clean workspace", anchor);
+    if (!result.data.ran) {
+      return {
+        id,
+        role: "alert",
+        message:
+          "No .xum/cleanup hooks ran for this workspace. Check that the project is trusted and has an executable hook.",
+      };
+    }
+    return {
+      id,
+      role: "status",
+      message: "Cleanup finished. The checkout will initialize again on restore.",
+    };
   } catch (error) {
-    reportError(workspaceId, getErrorMessage(error), anchor);
-  } finally {
-    options.onBusyChange(false);
+    return { id, role: "alert", message: `Failed to clean workspace: ${getErrorMessage(error)}` };
   }
+}
+
+function useKeptCheckouts(
+  api: APIClient | null,
+  rows: FrontendWorkspaceMetadata[],
+  onChanged: ArchivedWorkspacesProps["onWorkspacesChanged"]
+) {
+  const kept = rows.filter(isKeptCheckout);
+  const { scan, measure, invalidate, canMeasure } = useCheckoutStorage(api, kept);
+  const [cleaningId, setCleaningId] = React.useState<string | null>(null);
+  const [notice, setNotice] = React.useState<CleanupNotice | null>(null);
+  const disabled = !canMeasure || cleaningId !== null;
+
+  async function clean(id: string) {
+    if (!api) return;
+    setCleaningId(id);
+    setNotice(null);
+    // Even a failed script may have removed files before exiting.
+    invalidate();
+    setNotice(await runCleanup(api, id));
+    setCleaningId(null);
+    onChanged?.();
+  }
+
+  return {
+    eligible: new Set(kept.map((row) => row.id)),
+    scan,
+    measure,
+    disabled,
+    cleaningId,
+    notice,
+    clean,
+  };
+}
+
+type KeptCheckouts = ReturnType<typeof useKeptCheckouts>;
+
+function CleanupButton(props: {
+  workspace: FrontendWorkspaceMetadata;
+  displayTitle: string;
+  processing: boolean;
+  checkouts: KeptCheckouts;
+}) {
+  const { confirm } = useConfirmDialog();
+  const { workspace, checkouts } = props;
+  if (!checkouts.eligible.has(workspace.id)) return null;
+  const cleaning = checkouts.cleaningId === workspace.id;
+
+  async function confirmCleanup(button: HTMLButtonElement) {
+    const confirmed = await confirm({
+      title: "Run the cleanup hook?",
+      description: `Run .xum/cleanup in ${workspace.name} to remove generated files. This executes project code with your permissions. Only run it for a project you trust.`,
+      confirmLabel: "Run cleanup",
+      confirmVariant: "destructive",
+    });
+    // While confirmation was open the row could have been restored, folded away or disabled.
+    if (!confirmed || !button.isConnected || button.disabled) return;
+    await checkouts.clean(workspace.id);
+  }
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          key={`${workspace.archivedAt ?? ""}:${workspace.namedWorkspacePath}`}
+          onClick={(event) => void confirmCleanup(event.currentTarget)}
+          disabled={props.processing || checkouts.disabled}
+          aria-busy={cleaning}
+          className="text-muted hover:text-foreground focus-visible:ring-accent rounded p-1.5 transition-colors hover:bg-white/10 focus-visible:ring-1 disabled:opacity-50"
+          aria-label={`Clean generated outputs for workspace ${props.displayTitle}`}
+        >
+          {cleaning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Eraser className="h-4 w-4" />}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent>Clean generated outputs</TooltipContent>
+    </Tooltip>
+  );
+}
+
+function CheckoutDetails(props: { workspaceId: string; checkouts: KeptCheckouts }) {
+  const { cleaningId, eligible, notice, scan } = props.checkouts;
+  if (cleaningId === props.workspaceId) {
+    return (
+      <p role="status" className="text-muted w-full text-xs">
+        Running cleanup…
+      </p>
+    );
+  }
+  if (!eligible.has(props.workspaceId)) return null;
+  return (
+    <>
+      {notice?.id === props.workspaceId && (
+        <p
+          role={notice.role}
+          className={cn(
+            "w-full text-xs wrap-anywhere",
+            notice.role === "alert" ? "text-error" : "text-muted"
+          )}
+        >
+          {notice.message}
+        </p>
+      )}
+      {scan?.status === "ready" && <StorageBadge storage={scan.results[props.workspaceId]} />}
+    </>
+  );
 }
 
 /** Cost badge component with size variants for different scopes.
@@ -478,7 +540,6 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
   const [searchQuery, setSearchQuery] = React.useState("");
   const [processingIds, setProcessingIds] = React.useState<Set<string>>(new Set());
   const [deleteWorktreeIds, setDeleteWorktreeIds] = React.useState<Set<string>>(new Set());
-  const [cleaningIds, setCleaningIds] = React.useState<Set<string>>(new Set());
   const [forceDeleteModal, setForceDeleteModal] = React.useState<{
     workspaceId: string;
     error: string;
@@ -486,7 +547,6 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
   } | null>(null);
   const deleteWorktreeError = usePopoverError();
   const unarchiveError = usePopoverError();
-  const cleanupError = usePopoverError();
   // What a forced removal left behind (e.g. a devcontainer that may still hold the plan, #5143),
   // after Shift-click or the Force Delete dialog. It stays until dismissed: the row is gone, so
   // the user could not reread it. Bulk delete shows it in its progress dialog instead: that modal
@@ -533,37 +593,18 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
   });
   const costsLoading = batchLoading(costsStatus);
 
-  // Storage measurements per archived row: what the kept checkout occupies on disk.
-  const fetchStorageStatuses = React.useCallback(
-    async (ids: string[]) => {
-      if (!liveApi) return {};
-      return liveApi.workspace.getStorageStatuses({ workspaceIds: ids });
-    },
-    [liveApi]
-  );
-
-  // Only kept worktree checkouts are measured: transcript-only entries have no checkout, and
-  // non-worktree runtimes have nothing a cleanup hook could reclaim.
-  const storageWorkspaceIds = keptCheckoutRowIds(workspaces);
-
-  const {
-    values: storageByWorkspace,
-    status: storageStatus,
-    refresh: refreshStorageStatuses,
-  } = useOptimisticBatchLRU<WorkspaceStorageInfo>({
-    keys: storageWorkspaceIds,
-    cache: workspaceStorageCache,
-    skip: !liveApi || !isExpanded,
-    fetchBatch: fetchStorageStatuses,
-  });
-  const storageStatusLoading = batchLoading(storageStatus);
-
   const getRowCost = (workspaceId: string) =>
     getHistoryRowCost(workspaceId, foldedByRowId, costsByWorkspace);
 
   // Filter workspaces by search query (frontend-only)
   const filteredWorkspaces = filterRowsByQuery(historyRows, searchQuery);
 
+  const checkouts = useKeptCheckouts(
+    loadError === undefined ? liveApi : null,
+    filteredWorkspaces,
+    onWorkspacesChanged
+  );
+  const { cleaningId } = checkouts;
   const groupedWorkspaces = groupByTimePeriod(filteredWorkspaces);
   const flatWorkspaces = flattenGrouped(groupedWorkspaces);
 
@@ -878,26 +919,6 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
     }
   };
 
-  // Runs the workspace's .xum/cleanup hooks (generated outputs such as node_modules) in its kept
-  // worktree. The backend re-initializes generated outputs on unarchive, so nothing else is needed.
-  const handleRunCleanup = (workspaceId: string, anchorEl?: HTMLElement) =>
-    runKeptWorktreeCleanupAction({
-      liveApi,
-      confirmDialog,
-      workspaceId,
-      anchorEl,
-      reportError: cleanupError.showError,
-      onBusyChange: (busy) => {
-        setProcessingIds((prev) => membershipOf(prev, workspaceId, busy));
-        setCleaningIds((prev) => membershipOf(prev, workspaceId, busy));
-      },
-      onMeasured: () => {
-        workspaceStorageCache.remove(workspaceId);
-        refreshStorageStatuses();
-      },
-      onChanged: () => onWorkspacesChanged?.(),
-    });
-
   const handleDelete = async (workspaceId: string, options?: { bypassForceConfirm?: boolean }) => {
     setProcessingIds((prev) => new Set(prev).add(workspaceId));
     try {
@@ -1007,11 +1028,6 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
         onDismiss={deleteWorktreeError.clearError}
       />
       <PopoverError
-        error={cleanupError.error}
-        prefix="Failed to clean workspace"
-        onDismiss={cleanupError.clearError}
-      />
-      <PopoverError
         error={removeWarning.error}
         prefix="Workspace deleted, but something was left behind"
         onDismiss={removeWarning.clearError}
@@ -1022,7 +1038,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
 
       <div className="border-border rounded-lg border">
         {/* Header with bulk actions */}
-        <div className="flex items-center gap-2 px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2 px-4 py-3">
           <button
             type="button"
             onClick={handleToggleExpanded}
@@ -1045,7 +1061,10 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
           {isExpanded && <CostBadge cost={totalCost} loading={costsLoading} size="lg" />}
           <span className="flex-1" />
           {isExpanded && hasSelection && (
-            <div className="flex items-center gap-2">
+            <fieldset
+              disabled={cleaningId !== null && bulkDeleteIds.includes(cleaningId)}
+              className="flex min-w-0 flex-wrap items-center gap-2 disabled:opacity-50"
+            >
               <span className="text-muted text-xs">{selectedIds.size} selected</span>
               {bulkDeleteConfirm ? (
                 <>
@@ -1115,7 +1134,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
                   </button>
                 </>
               )}
-            </div>
+            </fieldset>
           )}
         </div>
 
@@ -1143,7 +1162,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
                   aria-label="Select all"
                 />
                 {historyRows.length > 3 && (
-                  <div className="relative flex-1">
+                  <div className="relative min-w-0 flex-1">
                     <Search className="text-muted pointer-events-none absolute top-1/2 left-2 h-4 w-4 -translate-y-1/2" />
                     <input
                       type="text"
@@ -1155,6 +1174,15 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
                   </div>
                 )}
               </div>
+            )}
+
+            {checkouts.eligible.size > 0 && (
+              <StorageControls
+                scan={checkouts.scan}
+                offline={!liveApi}
+                disabled={checkouts.disabled}
+                measure={checkouts.measure}
+              />
             )}
 
             {/* Timeline grouped list */}
@@ -1179,7 +1207,9 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
                       {/* Workspaces in this period */}
                       {periodWorkspaces.map((workspace) => {
                         const isProcessing =
-                          processingIds.has(workspace.id) || workspace.isRemoving;
+                          processingIds.has(workspace.id) ||
+                          workspace.isRemoving === true ||
+                          cleaningId === workspace.id;
                         const isSelected = selectedIds.has(workspace.id);
                         const workspaceNameForTooltip =
                           workspace.title && workspace.title !== workspace.name
@@ -1191,14 +1221,12 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
                           workspaces
                         );
                         const isDeletingWorktree = deleteWorktreeIds.has(workspace.id);
-                        const isCleaning = cleaningIds.has(workspace.id);
-                        const storage = storageByWorkspace[workspace.id];
 
                         return (
                           <div
                             key={workspace.id}
                             className={cn(
-                              "border-border flex items-center gap-3 border-b px-4 py-2.5 last:border-b-0",
+                              "border-border flex flex-wrap items-center gap-x-3 gap-y-2 border-b px-4 py-2.5 last:border-b-0",
                               isProcessing && "opacity-50",
                               isSelected && "bg-white/5"
                             )}
@@ -1221,7 +1249,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
                               <div className="text-foreground truncate text-sm font-medium">
                                 {displayTitle}
                               </div>
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                                 {workspace.archivedAt && (
                                   <span className="text-muted text-xs">
                                     {new Date(workspace.archivedAt).toLocaleString(undefined, {
@@ -1232,7 +1260,6 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
                                     })}
                                   </span>
                                 )}
-                                <StorageBadge storage={storage} loading={storageStatusLoading} />
                                 <CostBadge
                                   cost={getRowCost(workspace.id)}
                                   loading={costsLoading}
@@ -1240,7 +1267,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
                                 />
                               </div>
                             </div>
-                            <div className="flex items-center gap-1">
+                            <div className="flex items-center justify-end gap-1 max-sm:w-full">
                               <Tooltip>
                                 <TooltipTrigger asChild>
                                   <button
@@ -1256,27 +1283,12 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
                                 </TooltipTrigger>
                                 <TooltipContent>Restore to sidebar</TooltipContent>
                               </Tooltip>
-                              {rowCheckoutIds.length > 0 && (
-                                <Tooltip>
-                                  <TooltipTrigger asChild>
-                                    <button
-                                      onClick={(event) =>
-                                        void handleRunCleanup(workspace.id, event.currentTarget)
-                                      }
-                                      disabled={isProcessing}
-                                      className="text-muted rounded p-1.5 transition-colors hover:bg-white/10 hover:text-teal-300 disabled:opacity-50"
-                                      aria-label={`Clean generated outputs for workspace ${displayTitle}`}
-                                    >
-                                      {isCleaning ? (
-                                        <Loader2 className="h-4 w-4 animate-spin" />
-                                      ) : (
-                                        <Eraser className="h-4 w-4" />
-                                      )}
-                                    </button>
-                                  </TooltipTrigger>
-                                  <TooltipContent>Clean generated outputs</TooltipContent>
-                                </Tooltip>
-                              )}
+                              <CleanupButton
+                                workspace={workspace}
+                                displayTitle={displayTitle}
+                                checkouts={checkouts}
+                                processing={isProcessing}
+                              />
                               {rowCheckoutIds.length > 0 && (
                                 <Tooltip>
                                   <TooltipTrigger asChild>
@@ -1322,6 +1334,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
                                 </TooltipContent>
                               </Tooltip>
                             </div>
+                            <CheckoutDetails workspaceId={workspace.id} checkouts={checkouts} />
                           </div>
                         );
                       })}

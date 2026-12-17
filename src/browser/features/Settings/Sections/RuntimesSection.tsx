@@ -895,8 +895,7 @@ export function RuntimesSection() {
           to sit in General. They apply to every project, whatever the scope above shows. */}
       <ArchiveBehaviorSettings />
       <DefaultProjectDirSetting />
-      {/* Per-project trigger policy for the cleanup of archived kept worktrees. */}
-      <div className={SETTINGS_CARD_CLASS}>
+      <div>
         <SettingsMark id="worktree-cleanup" />
         <WorktreeCleanupSettings />
       </div>

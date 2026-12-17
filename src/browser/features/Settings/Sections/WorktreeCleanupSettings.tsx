@@ -7,16 +7,18 @@ import {
   SelectValue,
 } from "@/browser/components/SelectPrimitive/SelectPrimitive";
 import { Input } from "@/browser/components/Input/Input";
-import { useLiveAPI } from "@/browser/contexts/API";
 import { useProjectContext } from "@/browser/contexts/ProjectContext";
 import { useIdleCleanupHours } from "@/browser/hooks/useIdleCleanupHours";
 import { getProjectDisplayName, getTopLevelProjectEntries } from "@/common/utils/subProjects";
-import type { WorktreeCleanupMode } from "@/common/config/worktreeCleanupMode";
+import {
+  MAX_IDLE_CLEANUP_HOURS,
+  isWorktreeCleanupMode,
+  type WorktreeCleanupMode,
+} from "@/common/config/worktreeCleanupMode";
 import { SETTING_SELECT_TRIGGER_CLASS, SettingsGroup } from "../Components/SettingsLayout";
 import { parseWholeNumberDraft } from "./wholeNumberDraft";
 
-const WORKTREE_CLEANUP_HOURS_MAX = 24 * 30;
-const INVALID_HOURS_MESSAGE = `Enter a whole number of hours up to ${WORKTREE_CLEANUP_HOURS_MAX}, or leave the field empty to keep the idle trigger off.`;
+const INVALID_HOURS_MESSAGE = `Enter a whole number of hours from 1 to ${MAX_IDLE_CLEANUP_HOURS}, or leave the field empty to keep the idle trigger off.`;
 
 const WORKTREE_CLEANUP_MODE_OPTIONS: Array<{
   value: WorktreeCleanupMode;
@@ -40,14 +42,16 @@ function CleanupHoursInput(props: {
   const [draft, setDraft] = useState<string | null>(null);
   const text = draft ?? formatHours(props.saved);
   const parsed = parseWholeNumberDraft(text, {
-    max: WORKTREE_CLEANUP_HOURS_MAX,
+    max: MAX_IDLE_CLEANUP_HOURS,
     empty: null,
     error: INVALID_HOURS_MESSAGE,
   });
 
+  const invalid = "error" in parsed || parsed.value === 0;
   const commit = () => {
+    if (invalid) return;
     setDraft(null);
-    if ("error" in parsed || parsed.value === props.saved) return;
+    if (parsed.value === props.saved) return;
     props.onCommit(parsed.value);
   };
 
@@ -61,6 +65,8 @@ function CleanupHoursInput(props: {
         value={text}
         disabled={props.disabled}
         aria-label="Idle hours before cleanup"
+        aria-invalid={invalid}
+        aria-describedby={invalid ? "worktree-cleanup-hours-error" : undefined}
         onChange={(event) => setDraft(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => {
@@ -69,9 +75,9 @@ function CleanupHoursInput(props: {
         className="border-border-medium bg-background-secondary h-9 w-20 text-right"
       />
       <span className="text-content-secondary w-12 text-sm">hours</span>
-      {"error" in parsed && (
-        <div role="alert" className="text-error w-full text-xs">
-          {parsed.error}
+      {invalid && (
+        <div role="alert" id="worktree-cleanup-hours-error" className="text-error w-full text-xs">
+          {INVALID_HOURS_MESSAGE}
         </div>
       )}
     </>
@@ -80,7 +86,6 @@ function CleanupHoursInput(props: {
 
 /** The per-project trigger policy of a kept archived worktree's `.xum/cleanup` hook. */
 export function WorktreeCleanupSettings() {
-  const offline = useLiveAPI() == null;
   const { userProjects } = useProjectContext();
   const projects = getTopLevelProjectEntries(userProjects).map(([path, config]) => ({
     path,
@@ -88,53 +93,67 @@ export function WorktreeCleanupSettings() {
   }));
   const [picked, setPicked] = useState<string | null>(null);
   const project = projects.find((candidate) => candidate.path === picked) ?? projects[0];
-  const { hours, mode, loaded, setPolicy } = useIdleCleanupHours({
-    projectPath: project?.path ?? null,
-  });
-  if (project === undefined) return null;
+  if (!project) return null;
 
-  const disabled = offline || !loaded;
+  return (
+    <ProjectCleanupPolicy
+      key={project.path}
+      projectPath={project.path}
+      projects={projects}
+      onPick={setPicked}
+    />
+  );
+}
+
+function ProjectCleanupPolicy(props: {
+  projectPath: string;
+  projects: Array<{ path: string; name: string }>;
+  onPick: (path: string) => void;
+}) {
+  const { hours, mode, disabled, saving, error, retry, setPolicy } = useIdleCleanupHours(
+    props.projectPath
+  );
   const description =
-    "Runs the project's .xum/cleanup hook on archived kept worktrees to remove its declared generated outputs. The hook executes project code, so only enable it for projects you trust.";
+    "Manual only by default. The .xum/cleanup hook runs project code in a kept checkout to remove generated files. Enable automatic cleanup only for projects you trust.";
 
   return (
     <SettingsGroup title="Kept-checkout cleanup" description={description}>
-      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-4 py-3">
-        <div className="min-w-48 flex-1">
+      <div className="flex flex-wrap items-end gap-3 px-4 py-3">
+        <div className="min-w-0 flex-auto space-y-1">
           <div className="text-content-primary text-sm">Project</div>
-          <div className="text-content-secondary mt-0.5 text-xs">
-            The policy applies to this project's archived kept worktrees.
-          </div>
-        </div>
-        <div className="flex max-w-full min-w-0 shrink-0 items-center gap-2">
           <Select
             aria-label="Kept-checkout cleanup project"
-            value={project.path}
-            onValueChange={setPicked}
-            disabled={disabled}
+            value={props.projectPath}
+            onValueChange={props.onPick}
+            disabled={saving}
           >
             <SelectTrigger
-              className={SETTING_SELECT_TRIGGER_CLASS}
+              className={`${SETTING_SELECT_TRIGGER_CLASS} max-w-full [&>span]:truncate`}
               aria-label="Kept-checkout cleanup project"
             >
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {projects.map((candidate) => (
+              {props.projects.map((candidate) => (
                 <SelectItem key={candidate.path} value={candidate.path}>
                   {candidate.name}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
+        </div>
+        <div className="min-w-0 space-y-1">
+          <div className="text-content-primary text-sm">Run cleanup</div>
           <Select
             aria-label="Kept-checkout cleanup trigger"
             value={mode}
-            onValueChange={(value) => setPolicy(hours, value as WorktreeCleanupMode)}
+            onValueChange={(value) => {
+              if (isWorktreeCleanupMode(value)) void setPolicy({ hours, mode: value });
+            }}
             disabled={disabled}
           >
             <SelectTrigger
-              className={SETTING_SELECT_TRIGGER_CLASS}
+              className={`${SETTING_SELECT_TRIGGER_CLASS} max-w-full`}
               aria-label="Kept-checkout cleanup trigger"
             >
               <SelectValue />
@@ -151,20 +170,33 @@ export function WorktreeCleanupSettings() {
       </div>
       {mode === "idle" && (
         <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t px-4 py-3">
-          <div className="min-w-48 flex-1">
-            <div className="text-content-primary text-sm">Idle hours before the sweep</div>
+          <div className="min-w-0 flex-auto">
+            <div className="text-content-primary text-sm">Idle hours before cleanup</div>
             <div className="text-content-secondary mt-0.5 text-xs">
-              Empty keeps the idle trigger off; the checkout then only cleans on archive or from the
-              archived-rows action.
+              Enter 1 to {MAX_IDLE_CLEANUP_HOURS} hours. Leave blank for manual cleanup only.
             </div>
           </div>
-          <div className="flex max-w-full min-w-0 shrink-0 items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <CleanupHoursInput
               saved={hours}
               disabled={disabled}
-              onCommit={(nextHours) => setPolicy(nextHours, mode)}
+              onCommit={(nextHours) => void setPolicy({ hours: nextHours, mode })}
             />
           </div>
+        </div>
+      )}
+      {error && (
+        <div role="alert" className="text-error px-4 pb-3 text-xs wrap-anywhere">
+          {error}
+          {retry && (
+            <button
+              type="button"
+              onClick={retry}
+              className="focus-visible:ring-accent ml-2 underline focus-visible:ring-1"
+            >
+              Retry
+            </button>
+          )}
         </div>
       )}
     </SettingsGroup>

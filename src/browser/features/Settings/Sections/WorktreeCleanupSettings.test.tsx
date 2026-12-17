@@ -143,11 +143,17 @@ describe("WorktreeCleanupSettings", () => {
       view.getByRole("textbox", { name: "Idle hours before cleanup" }) as HTMLInputElement;
     await waitFor(() => expect(hoursField().disabled).toBe(false));
 
-    typeInto(hoursField(), "12");
+    for (const invalid of ["0", "721", "1.5"]) {
+      typeInto(hoursField(), invalid);
+      expect(view.getByRole("alert")).toBeTruthy();
+      fireEvent.blur(hoursField());
+      expect(view.set).not.toHaveBeenCalled();
+    }
+    typeInto(hoursField(), "720");
     fireEvent.blur(hoursField());
     await waitFor(() => expect(view.set).toHaveBeenCalledTimes(1));
     expect(view.set.mock.calls.map(([input]) => input)).toEqual([
-      { projectPath: PHAROS, hours: 12, mode: "idle" },
+      { projectPath: PHAROS, hours: 720, mode: "idle" },
     ]);
   });
 
@@ -173,17 +179,32 @@ describe("WorktreeCleanupSettings", () => {
     ]);
   });
 
-  test("controls stay disabled while the saved policy has not answered", async () => {
-    const server = createServer({});
+  test("failed loads leave the trigger disabled but still allow choosing another project", async () => {
+    const server = createServer({ [LAB]: { hours: 1, mode: "idle" } });
     server.failNextLoad(new Error("offline"));
-    const view = render(
-      <APIProvider client={createTestApiClient(server.overrides())}>
-        <WorktreeCleanupSettings />
-      </APIProvider>
-    );
-    const modeSelect = () =>
-      view.getByRole("combobox", { name: "Kept-checkout cleanup trigger" }) as HTMLSelectElement;
-    await waitFor(() => expect(modeSelect().disabled).toBe(true));
-    expect(modeSelect().value).toBe("manual");
+    const view = renderSettings(server);
+    await waitFor(() => expect(view.getByRole("alert").textContent).toContain("offline"));
+    expect(view.modeSelect().disabled).toBe(true);
+    const project = view.getByRole("combobox", {
+      name: "Kept-checkout cleanup project",
+    }) as HTMLSelectElement;
+    expect(project.disabled).toBe(false);
+    fireEvent.change(project, { target: { value: LAB } });
+    await waitFor(() => expect(view.modeSelect().value).toBe("idle"));
+    expect(view.queryByRole("alert")).toBeNull();
+  });
+
+  test("prevents overlapping writes and reports a rejected save without enabling automatic cleanup", async () => {
+    const view = renderSettings(createServer({}));
+    await waitFor(() => expect(view.modeSelect().disabled).toBe(false));
+    expect(view.modeSelect().value).toBe("manual");
+    const save = Promise.withResolvers<{ success: true; data: undefined }>();
+    view.set.mockReturnValueOnce(save.promise);
+    fireEvent.change(view.modeSelect(), { target: { value: "on-archive" } });
+    expect(view.modeSelect().disabled).toBe(true);
+    save.reject(new Error("permission denied"));
+    await waitFor(() => expect(view.getByRole("alert").textContent).toContain("permission denied"));
+    expect(view.modeSelect().value).toBe("manual");
+    expect(view.modeSelect().disabled).toBe(false);
   });
 });

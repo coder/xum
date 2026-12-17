@@ -542,7 +542,7 @@ export const SETTING_DEFINITIONS = {
     section: "runtimes",
     label: "Kept-checkout cleanup",
     description:
-      "When a project's .xum/cleanup hook runs on archived kept worktrees: only from the archived-rows action, when archiving, or after idle hours.",
+      "Run .xum/cleanup on kept worktrees manually, when archiving, or after idle hours.",
     keywords: ["cleanup", "generated outputs", "hook", "idle", "archive"],
   },
 

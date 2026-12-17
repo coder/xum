@@ -1,122 +1,75 @@
-/**
- * Hook to manage the kept-worktree cleanup policy (hours + mode) per project.
- *
- * `hours` is null when the idle trigger is disabled; `mode` picks when the project's
- * `.xum/cleanup` hook runs automatically ("manual" = only the explicit action).
- * Persists to backend project config (where idleCleanupService reads it).
- */
+import { useEffect, useState } from "react";
+import { useLiveAPI, type APIClient } from "@/browser/contexts/API";
+import { DEFAULT_WORKTREE_CLEANUP_MODE } from "@/common/config/worktreeCleanupMode";
+import { getErrorMessage } from "@/common/utils/errors";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useAPI, type APIClient } from "@/browser/contexts/API";
-import {
-  DEFAULT_WORKTREE_CLEANUP_MODE,
-  type WorktreeCleanupMode,
-} from "@/common/config/worktreeCleanupMode";
+type Policy = Awaited<ReturnType<APIClient["projects"]["idleCleanup"]["get"]>>;
+type PolicyState =
+  | { status: "loading" }
+  | { status: "failed"; error: string }
+  | { status: "ready"; policy: Policy; error?: string }
+  | { status: "saving"; policy: Policy };
 
-interface UseIdleCleanupHoursParams {
-  /** Project path for backend persistence */
-  projectPath: string | null;
-}
-
-export interface WorktreeCleanupPolicy {
-  hours: number | null;
-  mode: WorktreeCleanupMode;
-}
-
-export interface UseIdleCleanupHoursResult extends WorktreeCleanupPolicy {
-  /** False until this project's saved policy answered (controls stay disabled then). */
-  loaded: boolean;
-  /** Update the cleanup policy (persists to backend) */
-  setPolicy: (hours: number | null, mode: WorktreeCleanupMode) => void;
-}
-
-const DEFAULT_POLICY: WorktreeCleanupPolicy = {
-  hours: null,
-  mode: DEFAULT_WORKTREE_CLEANUP_MODE,
-};
-
-// Guards for out-of-order async responses (e.g., rapid toggles or project switches) live in
-// refs shared with the persist helper, so a stale save can never clobber a newer value.
-interface PolicySaveGuards {
-  latestSaveRequestIdRef: { current: number };
-  currentProjectPathRef: { current: string | null };
-}
-
-function persistCleanupPolicy(
+async function savePolicy(
   api: APIClient,
   projectPath: string,
-  next: WorktreeCleanupPolicy,
-  previous: WorktreeCleanupPolicy,
-  setPolicyState: (policy: WorktreeCleanupPolicy) => void,
-  guards: PolicySaveGuards
-) {
-  const requestId = ++guards.latestSaveRequestIdRef.current;
-
-  // Optimistic update; reverted only if this is still the latest update for the current
-  // project when the write fails (including rejected IPC calls).
-  setPolicyState(next);
-
-  void api.projects.idleCleanup
-    .set({ projectPath, hours: next.hours, mode: next.mode })
-    .then((result) => {
-      if (!result.success) {
-        throw new Error(result.error ?? "Failed to set idle cleanup policy");
-      }
-    })
-    .catch(() => {
-      if (guards.latestSaveRequestIdRef.current !== requestId) return;
-      if (guards.currentProjectPathRef.current !== projectPath) return;
-      setPolicyState(previous);
-    });
+  policy: Policy,
+  previous: Policy
+): Promise<PolicyState> {
+  try {
+    const result = await api.projects.idleCleanup.set({ projectPath, ...policy });
+    if (result.success) return { status: "ready", policy };
+    return { status: "ready", policy: previous, error: result.error };
+  } catch (error) {
+    return { status: "ready", policy: previous, error: getErrorMessage(error) };
+  }
 }
 
-/**
- * Hook for the per-project kept-worktree cleanup policy.
- * - null hours means the idle trigger is disabled for that project
- * - Persists to backend so idleCleanupService and the archive path can read it
- *
- * @param params - Object containing project path
- * @returns Policy object with hours, mode, loaded and setter
- */
-export function useIdleCleanupHours(params: UseIdleCleanupHoursParams): UseIdleCleanupHoursResult {
-  const { projectPath } = params;
-  const { api } = useAPI();
-  const [policy, setPolicyState] = useState<WorktreeCleanupPolicy>(DEFAULT_POLICY);
-  const [loaded, setLoaded] = useState(false);
+function policyControls(state: PolicyState, online: boolean, retry: () => void) {
+  const policy =
+    "policy" in state ? state.policy : { mode: DEFAULT_WORKTREE_CLEANUP_MODE, hours: null };
+  return {
+    ...policy,
+    disabled: !online || state.status !== "ready",
+    saving: state.status === "saving",
+    error: !online ? "Connect to change cleanup settings." : "error" in state ? state.error : null,
+    retry: online && state.status === "failed" ? retry : null,
+  };
+}
 
-  const currentProjectPathRef = useRef<string | null>(projectPath);
-  currentProjectPathRef.current = projectPath;
-  const latestSaveRequestIdRef = useRef(0);
-  const guards: PolicySaveGuards = { latestSaveRequestIdRef, currentProjectPathRef };
+export function useIdleCleanupHours(projectPath: string) {
+  const api = useLiveAPI();
+  const [state, setState] = useState<PolicyState>({ status: "loading" });
+  const [attempt, setAttempt] = useState(0);
 
-  // Load the saved policy; the cancelled flag drops answers from a project already switched away.
   useEffect(() => {
-    if (!projectPath || !api) return;
+    if (!api) return;
     let cancelled = false;
-    setLoaded(false);
-    void api.projects.idleCleanup
-      .get({ projectPath })
-      .then((result) => {
-        if (cancelled) return;
-        setPolicyState({ hours: result.hours, mode: result.mode });
-        setLoaded(true);
-      })
-      .catch(() => {
-        // Ignore load errors; leaving state unchanged avoids clobbering newer
-        // values when switching projects quickly.
-      });
+    setState({ status: "loading" });
+    api.projects.idleCleanup.get({ projectPath }).then(
+      (policy) => {
+        if (!cancelled) setState({ status: "ready", policy });
+      },
+      (error: unknown) => {
+        if (!cancelled) setState({ status: "failed", error: getErrorMessage(error) });
+      }
+    );
     return () => {
       cancelled = true;
     };
-  }, [api, projectPath]);
+  }, [api, projectPath, attempt]);
 
-  const setPolicy = useCallback(
-    (hours: number | null, mode: WorktreeCleanupMode) => {
-      if (!projectPath || !api) return;
-      persistCleanupPolicy(api, projectPath, { hours, mode }, policy, setPolicyState, guards);
-    },
-    [api, projectPath, policy]
-  );
+  async function setPolicy(policy: Policy) {
+    if (!api || state.status !== "ready") return;
+    const saving = { status: "saving" as const, policy };
+    setState(saving);
+    const next = await savePolicy(api, projectPath, policy, state.policy);
+    // A reconnect may already have replaced this write with a fresh read.
+    setState((current) => (current === saving ? next : current));
+  }
 
-  return { hours: policy.hours, mode: policy.mode, loaded, setPolicy };
+  return {
+    ...policyControls(state, api !== null, () => setAttempt((n) => n + 1)),
+    setPolicy,
+  };
 }
