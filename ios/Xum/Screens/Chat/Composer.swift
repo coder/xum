@@ -4,7 +4,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// The chat composer (docs/02 §5): the field, then compact controls: agent menu, one model chip
-/// with the thinking level (its popover sets both), context ring, attach, Stop and Send.
+/// with the thinking level, context ring, attach, Stop and Send.
 struct Composer: View {
     @Binding var text: String
     var focused: FocusState<Bool>.Binding
@@ -52,11 +52,11 @@ struct Composer: View {
     var focusRequester: ComposerFocusRequester?
     /// The context ring opens the workspace's Stats.
     var onContext: (() -> Void)?
-    /// Nil hides the model popover's speed rows (this model's route has no Fast mode).
+    /// Nil hides the model picker's speed rows (this model's route has no Fast mode).
     var onPickSpeed: ((String) -> Void)? = nil
     var ultrafast = false
     var shownTier: String? = nil
-    /// Nil hides the model popover's Pro row (this model's route cannot send Pro).
+    /// Nil hides the model picker's Pro row (this model's route cannot send Pro).
     var onPickPro: (() -> Void)? = nil
     var proActive = false
     /// A deliberate thinking tap (picker slider or segments) marks the chat's thinking pick;
@@ -67,6 +67,8 @@ struct Composer: View {
     @State private var rowWidth: CGFloat?
     @ScaledMetric(relativeTo: .subheadline) private var chipSpace: CGFloat = 150
     @ScaledMetric(relativeTo: .body) private var roundButton = ComposerMetrics.roundButton
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var showModels = false
     @State private var showPhotos = false
     @State private var showFiles = false
@@ -231,11 +233,16 @@ struct Composer: View {
         .fixedSize()
     }
 
-    private var modelChip: some View {
+    private var usesModelSheet: Bool { horizontalSizeClass == .compact || verticalSizeClass == .compact }
+
+    @ViewBuilder private var modelChip: some View {
         let level = ThinkingPolicy.clamp(thinking, for: modelId)
         let label = autoRouting && autoActive ? "Auto" : ModelName.display(modelId)
         let speed = shownTier == "priority" ? "fast mode" : ultrafast && shownTier == "ultrafast" ? "ultrafast mode" : nil
-        return Button { showModels = true } label: {
+        let chip = Button {
+            if usesModelSheet { focused.wrappedValue = false }
+            showModels = true
+        } label: {
             HStack(spacing: 5) {
                 let bars = EffortBars(fraction: EffortBars.fraction(of: level))
                 ViewThatFits(in: .horizontal) {
@@ -270,18 +277,25 @@ struct Composer: View {
         .buttonStyle(.plain)
         .frame(minWidth: 64)
         .accessibilityLabel("Model: \(label), thinking \(level.label)\(proActive ? ", pro mode" : "")\(speed.map { ", \($0)" } ?? "")")
-        .popover(isPresented: $showModels, arrowEdge: .bottom) {
-            ModelPicker(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
-                        defaultModel: app.defaultModel, autoRouting: autoRouting, autoActive: autoActive,
-                        onPickAuto: {
-                            onPickAuto?()
-                            showModels = false
-                        },
-                        onPickModel: { showModels = false },
-                        onPickSpeed: onPickSpeed, ultrafast: ultrafast, shownTier: shownTier,
-                        onPickPro: onPickPro, proActive: proActive, onPickThinking: onPickThinking)
-                .presentationCompactAdaptation(.popover)
+        if usesModelSheet {
+            chip.sheet(isPresented: $showModels) {
+                modelPicker
+                    .presentationDragIndicator(.visible)
+                    .xumPresentationTheme()
+            }
+        } else {
+            chip.popover(isPresented: $showModels, arrowEdge: .bottom) {
+                modelPicker.presentationCompactAdaptation(.popover)
+            }
         }
+    }
+
+    private var modelPicker: some View {
+        ModelPicker(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
+                    defaultModel: app.defaultModel, autoRouting: autoRouting, autoActive: autoActive,
+                    onPickAuto: onPickAuto, isSheet: usesModelSheet, dismissPicker: { showModels = false },
+                    onPickSpeed: onPickSpeed, ultrafast: ultrafast, shownTier: shownTier,
+                    onPickPro: onPickPro, proActive: proActive, onPickThinking: onPickThinking)
     }
 
     private var contextRing: some View {
