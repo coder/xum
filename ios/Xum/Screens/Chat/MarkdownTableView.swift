@@ -29,11 +29,20 @@ struct MarkdownTableView: View {
     /// Cells as plain text (CSV and JSON artifacts), as the web's DataTable escapes them.
     var plainCells = false
 
-    private static let maxCellWidth: CGFloat = 280
+    private static let maxCellWidthCompact: CGFloat = 280
+
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    /// The width of the column the table sits in, measured on the outer frame, which always
+    /// fills it: a regular-width grid stretches to this instead of hugging the left (IPAD-09).
+    @State private var columnWidth: CGFloat = 0
+
+    private var maxCellWidth: CGFloat {
+        sizeClass == .regular ? XumMetrics.tableCellWidthRegular : Self.maxCellWidthCompact
+    }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            TableGrid(columns: table.header.count, spacing: 1) {
+            TableGrid(columns: table.header.count, spacing: 1, minWidth: sizeClass == .regular ? columnWidth : 0) {
                 row(table.header, tint: 0.05, header: true)
                 ForEach(table.rows.indices, id: \.self) { r in
                     row(table.rows[r], tint: r % 2 == 1 ? 0.02 : 0, header: false)
@@ -44,6 +53,7 @@ struct MarkdownTableView: View {
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
     }
 
     private func row(_ cells: [String], tint: Double, header: Bool) -> some View {
@@ -53,7 +63,7 @@ struct MarkdownTableView: View {
                     .fontWeight(header ? .semibold : nil)
                     .multilineTextAlignment(alignment.text)
                     .fixedSize(horizontal: false, vertical: true)
-                    .cappedWidth(Self.maxCellWidth)
+                    .cappedWidth(maxCellWidth)
                     .padding(.vertical, 6)
                     .padding(.horizontal, 12)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment.frame)
@@ -69,23 +79,32 @@ struct MarkdownTableView: View {
 private struct TableGrid: Layout {
     let columns: Int
     let spacing: CGFloat
+    /// The readable column's width: a narrower grid stretches to it, the extra width spread
+    /// across the columns; 0 keeps the natural width (compact does).
+    var minWidth: CGFloat = 0
 
     func makeCache(subviews: Subviews) -> MarkdownTableMetrics { metrics(subviews) }
     func updateCache(_ cache: inout MarkdownTableMetrics, subviews: Subviews) { cache = metrics(subviews) }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout MarkdownTableMetrics) -> CGSize {
-        cache.size(spacing: spacing)
+        var size = cache.size(spacing: spacing)
+        size.width = max(size.width, minWidth)
+        return size
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout MarkdownTableMetrics) {
+        // The natural widths stay the cells' wrap widths; the stretch adds an equal share of the
+        // spare column width to every column, so no column's content is measured narrower than
+        // it is placed (a wider proposal only wraps less).
+        let extra = max(0, bounds.width - cache.size(spacing: spacing).width) / CGFloat(max(cache.columnWidths.count, 1))
         var y = bounds.minY
         for (r, height) in cache.rowHeights.enumerated() {
             var x = bounds.minX
             for (c, width) in cache.columnWidths.enumerated() {
                 let i = r * columns + c
                 guard i < subviews.count else { return }
-                subviews[i].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: width, height: height))
-                x += width + spacing
+                subviews[i].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: width + extra, height: height))
+                x += width + extra + spacing
             }
             y += height + spacing
         }

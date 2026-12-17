@@ -16,13 +16,14 @@ struct ComposerLayoutTests {
                 .environment(AppModel.shared)
                 .environment(\.horizontalSizeClass, .regular)
                 .environment(\.dynamicTypeSize, .large)
-                .frame(width: 600)
+                .readableBottomColumn()
         }
     }
 
-    @Test func aWidePromptUsesTheSpaceAboveTheControls() throws {
-        let host = UIHostingController(rootView: Host(prompt: "One\nTwo\nThree"))
-        let size = host.sizeThatFits(in: CGSize(width: 600, height: CGFloat.infinity))
+    @Test(arguments: [(466.0, 442.0), (600.0, 576.0), (1006.0, 720.0)])
+    func aWidePromptUsesTheSpaceAboveTheControls(pane: CGFloat, column: CGFloat) throws {
+        let host = UIHostingController(rootView: Host(prompt: "One\nTwo\nThree").frame(width: pane))
+        let size = host.sizeThatFits(in: CGSize(width: pane, height: CGFloat.infinity))
         let scene = try #require(UIApplication.shared.connectedScenes.first as? UIWindowScene)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(origin: .zero, size: size)
@@ -37,7 +38,8 @@ struct ComposerLayoutTests {
         }
         let input = try #require(editor(in: host.view))
         let frame = input.convert(input.bounds, to: host.view)
-        #expect(frame.width > size.width * 0.9)
+        #expect(frame.width > column * 0.9 && frame.width <= column)
+        #expect(abs(frame.midX - pane / 2) <= 1)
         #expect(size.height - frame.maxY >= XumMetrics.touchTarget)
     }
 }

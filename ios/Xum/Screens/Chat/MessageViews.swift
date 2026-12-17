@@ -73,6 +73,14 @@ struct UserBubble: View {
     /// While compacting, loading or sending another edit.
     var editDisabled = false
 
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var rowWidth: CGFloat = 0
+
+    private var maxWidth: CGFloat {
+        guard sizeClass == .regular, rowWidth > 0 else { return 300 }
+        return XumMetrics.userBubbleWidth(in: rowWidth)
+    }
+
     var body: some View {
         Text(text)
             .textStyle(.body)
@@ -100,8 +108,9 @@ struct UserBubble: View {
                 }
             }
             .accessibilityValue(unconfirmed ? "Not confirmed" : sending ? "Sending" : "")
-            .frame(maxWidth: 300, alignment: .trailing)
+            .frame(maxWidth: maxWidth, alignment: .trailing)
             .frame(maxWidth: .infinity, alignment: .trailing)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowWidth = $0 }
     }
 }
 

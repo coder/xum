@@ -88,6 +88,20 @@ nonisolated enum XumMetrics {
     static let listMargin: CGFloat = 16
     static let onboardingMargin: CGFloat = 24
 
+    static let readableWidth: CGFloat = 720
+    static let todoChipWidth: CGFloat = 320
+    static let tableCellWidthRegular: CGFloat = 360
+    static let userBubbleMaximum: CGFloat = 520
+    static let userBubbleFraction: CGFloat = 0.75
+
+    static func readableInset(in width: CGFloat) -> CGFloat {
+        max(listMargin, (width - readableWidth) / 2)
+    }
+
+    static func userBubbleWidth(in width: CGFloat) -> CGFloat {
+        min(userBubbleMaximum, width * userBubbleFraction)
+    }
+
     static let cardRadius: CGFloat = 16
     static let tileRadius: CGFloat = 8
     static let tileSmallRadius: CGFloat = 6
