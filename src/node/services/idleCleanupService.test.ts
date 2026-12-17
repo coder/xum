@@ -39,6 +39,7 @@ describe("IdleCleanupService", () => {
               },
             ],
             idleCleanupHours: 24,
+            worktreeCleanupMode: "idle",
           },
         ],
       ]),
@@ -186,6 +187,7 @@ describe("IdleCleanupService", () => {
           },
         ],
         idleCleanupHours: 24,
+        worktreeCleanupMode: "idle",
       });
       let callCount = 0;
       spyOn(mockExtensionMetadata, "getSnapshot").mockImplementation(() => {
@@ -239,6 +241,31 @@ describe("IdleCleanupService", () => {
       expect(runCleanupMock).toHaveBeenCalledTimes(2);
     });
 
+    test("skips a project whose cleanup mode is not idle", async () => {
+      fixtureConfig.projects.get(testProjectPath)!.worktreeCleanupMode = "manual";
+
+      await service.checkAllWorkspaces();
+
+      expect(runCleanupMock).not.toHaveBeenCalled();
+      expect(fixtureWorkspace().workspaceIdleCleanupMarkedAt).toBeUndefined();
+    });
+
+    test("skips a project with no cleanup mode (legacy config reads as manual)", async () => {
+      delete fixtureConfig.projects.get(testProjectPath)!.worktreeCleanupMode;
+
+      await service.checkAllWorkspaces();
+
+      expect(runCleanupMock).not.toHaveBeenCalled();
+    });
+
+    test("skips an idle-mode project with no hours even though the mode opts in", async () => {
+      fixtureConfig.projects.get(testProjectPath)!.idleCleanupHours = null;
+
+      await service.checkAllWorkspaces();
+
+      expect(runCleanupMock).not.toHaveBeenCalled();
+    });
+
     test("restores the previous mark when the cleanup is refused, so the sweep can retry", async () => {
       runCleanupMock.mockImplementation(() =>
         Promise.resolve({ success: false, error: "structural mutation gate refused" })
@@ -255,9 +282,10 @@ describe("IdleCleanupService", () => {
     });
 
     test("keeps an earlier mark when a refused cleanup replaced it", async () => {
-      const previousMark = new Date(now - 10 * oneHourMs).toISOString();
+      // The earlier mark must PREDATE the idle stretch (recency), so the sweep actually reaches
+      // the refusal and replaces the mark with "now" before restoring it.
+      const previousMark = new Date(now - 40 * oneHourMs).toISOString();
       fixtureWorkspace().workspaceIdleCleanupMarkedAt = previousMark;
-      // recency predates the earlier mark so the first sweep is armed, then the run is refused.
       (mockExtensionMetadata.getSnapshot as ReturnType<typeof mock>).mockResolvedValue({
         recency: now - 30 * oneHourMs,
         streaming: false,
@@ -270,6 +298,7 @@ describe("IdleCleanupService", () => {
 
       await service.checkAllWorkspaces();
 
+      expect(runCleanupMock).toHaveBeenCalledTimes(1);
       expect(fixtureWorkspace().workspaceIdleCleanupMarkedAt).toBe(previousMark);
     });
   });

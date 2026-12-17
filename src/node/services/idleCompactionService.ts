@@ -390,6 +390,27 @@ export class IdleCompactionService {
 }
 
 /**
+ * Config-level eligibility of one workspace for the idle sweep: only archived kept worktrees are
+ * cleaned, since a live workspace's outputs are in use and cleanup-on-archive covers fresh ones.
+ */
+function workspaceEligibleForIdleCleanup(workspace: WorkspaceConfigEntry): boolean {
+  if (workspace.sideChatParentWorkspaceId != null) return false;
+  if (!isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)) return false;
+  if (workspace.kind === "scratch") return false;
+  if (workspace.taskIsolation === "none") return false;
+  return isWorktreeRuntime(workspace.runtimeConfig);
+}
+
+/** Whether this idle period already got its cleanup attempt (an unparsable mark never counts). */
+function idlePeriodAlreadyCleaned(workspace: WorkspaceConfigEntry, recency: number): boolean {
+  const markedAtRaw = workspace.workspaceIdleCleanupMarkedAt;
+  if (markedAtRaw == null) return false;
+  const markedAt = Date.parse(markedAtRaw);
+  return Number.isFinite(markedAt) && markedAt >= recency;
+}
+
+/**
+ * IdleCleanupService monitors ARCHIVED kept worktrees for idle time and runs their project's/**
  * IdleCleanupService monitors ARCHIVED kept worktrees for idle time and runs their project's
  * `.xum/cleanup` hook through WorkspaceService. Defaults off: a project enables it per-project
  * with idleCleanupHours. Cleanup only ever touches generated outputs the hook declares, so the
@@ -517,13 +538,7 @@ export class IdleCleanupService {
     thresholdMs: number,
     now: number
   ): Promise<void> {
-    if (workspace.sideChatParentWorkspaceId != null) return;
-    // Only archived kept worktrees are cleaned: a live workspace's outputs are in use, and
-    // cleanup-on-archive covers fresh archives.
-    if (!isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)) return;
-    if (workspace.kind === "scratch") return;
-    if (workspace.taskIsolation === "none") return;
-    if (!isWorktreeRuntime(workspace.runtimeConfig)) return;
+    if (!workspaceEligibleForIdleCleanup(workspace)) return;
 
     const snapshot = await this.extensionMetadata.getSnapshot(workspaceId);
     if (snapshot?.streaming) return;
@@ -532,14 +547,18 @@ export class IdleCleanupService {
 
     // Exactly-once per idle period: the last mark must predate the current idle stretch. A
     // later user interaction resets recency past the mark, re-arming the timer.
-    const markedAtRaw = workspace.workspaceIdleCleanupMarkedAt;
-    if (markedAtRaw != null) {
-      const markedAt = Date.parse(markedAtRaw);
-      if (Number.isFinite(markedAt) && markedAt >= recency) return;
-    }
+    if (idlePeriodAlreadyCleaned(workspace, recency)) return;
 
-    // Mark BEFORE the hooks can run, so a partial or crashed cleanup still counts as done for
-    // this idle period; the next user interaction re-arms it.
+    await this.runIdleCleanup(workspaceId, workspace, now);
+  }
+
+  /** Mark BEFORE the hooks can run, so a partial or crashed cleanup still counts as done for
+   * this idle period; the next user interaction re-arms it. */
+  private async runIdleCleanup(
+    workspaceId: string,
+    workspace: WorkspaceConfigEntry,
+    now: number
+  ): Promise<void> {
     const previousMark = workspace.workspaceIdleCleanupMarkedAt;
     await this.editIdleCleanupMark(workspaceId, new Date(now).toISOString());
     const result = await this.workspaceService.runKeptWorktreeCleanup(workspaceId);
