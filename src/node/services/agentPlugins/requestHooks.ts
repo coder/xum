@@ -44,7 +44,6 @@ export async function prepareWorkspaceRequestHooks(args: {
     : null;
   await agentPluginHookService.ensureWorkspaceHooksForRequest({
     workspaceId: args.metadata.id,
-    sessionDir: path.join(args.config.sessionsDir, args.metadata.id),
     journal: args.journal,
     xumHome: args.config.rootDir,
     projectRoot: pluginContext?.projectRoot,

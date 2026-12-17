@@ -12,7 +12,7 @@ function stored(result: { content: unknown[]; isError?: boolean }): unknown {
   return transformMCPResult(result);
 }
 
-/** The status the flat card shows, and the status a code_execution nested card shows. */
+/** The status the flat card shows, and the status a nested call's MCP view shows. */
 function statuses(output: unknown) {
   const [row] = buildDisplayedMessagesForMessage({
     message: createMuxMessage("m1", "assistant", "", undefined, [

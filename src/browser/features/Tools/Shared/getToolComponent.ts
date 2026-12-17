@@ -2,7 +2,7 @@
  * Unified tool component registry.
  *
  * Single source of truth for mapping tool names to their UI components.
- * Both ToolMessage.tsx and NestedToolRenderer.tsx use this to avoid duplication.
+ * ToolMessage.tsx uses it to pick each transcript row's card.
  */
 import type { ComponentType } from "react";
 import { z, type ZodSchema } from "zod";
@@ -43,7 +43,6 @@ import { BashBackgroundListToolCall } from "../BashBackgroundListToolCall";
 import { BashBackgroundTerminateToolCall } from "../BashBackgroundTerminateToolCall";
 import { BashOutputToolCall } from "../BashOutputToolCall";
 import { AgentReportToolCall } from "../AgentReportToolCall";
-import { CodeExecutionToolCall } from "../CodeExecutionToolCall";
 import {
   TaskToolCall,
   TaskAwaitToolCall,
@@ -108,7 +107,6 @@ const TOOL_REGISTRY: Record<string, AnyToolComponent> = {
   bash_background_list: BashBackgroundListToolCall,
   bash_background_terminate: BashBackgroundTerminateToolCall,
   bash_output: BashOutputToolCall,
-  code_execution: CodeExecutionToolCall,
   task: TaskToolCall,
   task_await: TaskAwaitToolCall,
   task_list: TaskListToolCall,

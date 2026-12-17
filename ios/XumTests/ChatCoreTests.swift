@@ -353,6 +353,19 @@ struct ChatStoreDeltaCoalescingTests {
         try await Task.sleep(for: ChatStore.deltaInterval * 4)
         #expect(s.messages.map(\.text) == ["fresh"])
     }
+
+    @Test func aRewindTakesBackOnlyThePartsInItsWindow() {
+        let s = store()
+        s.receive(["type": "tool-call-start", "messageId": "a1", "toolCallId": "t1", "toolName": "bash", "args": [:], "timestamp": 10])
+        s.receive(["type": "reasoning-delta", "messageId": "a1", "delta": "refused thought", "timestamp": 20])
+        s.receive(["type": "stream-delta", "messageId": "a1", "delta": "refused text", "timestamp": 30])
+        s.receive(["type": "stream-rewind", "messageId": "a1", "fromTimestamp": 20, "timestamp": 40])
+        s.receive(["type": "stream-delta", "messageId": "a1", "delta": "fallback text", "timestamp": 50])
+        // A reconnect can deliver the same rewind again, after the fallback's parts.
+        s.receive(["type": "stream-rewind", "messageId": "a1", "replay": true, "fromTimestamp": 20, "timestamp": 40])
+        #expect(s.messages.last?.parts.map(\.id) == ["t1", "a1-t1"])
+        #expect(s.messages.last?.text == "fallback text")
+    }
 }
 
 @MainActor

@@ -88,7 +88,11 @@ export const OnChatDowngradeReasonSchema = z.enum([
 
 const WindowSeedSchema = z.object({
   todos: z.array(
-    z.object({ content: z.string(), status: z.enum(["pending", "in_progress", "completed"]) })
+    z.object({
+      content: z.string(),
+      status: z.enum(["pending", "in_progress", "completed"]),
+      waitingOn: z.string().nullish(),
+    })
   ),
   assistedReview: z.array(
     z.object({
@@ -419,6 +423,24 @@ export const StreamAbortEventSchema = z.object({
     .meta({ description: "ACP prompt correlation id for matching terminal events" }),
 });
 
+/**
+ * Takes back the parts of a streaming message recorded from `fromTimestamp` up to this
+ * event's `timestamp`: a refused response's output, discarded before the turn retries on a
+ * fallback model. It names a window and not parts, so applying it twice, or to a message a
+ * reconnect replay already sent without those parts, changes nothing.
+ */
+export const StreamRewindEventSchema = z.object({
+  type: z.literal("stream-rewind"),
+  workspaceId: z.string(),
+  messageId: z.string(),
+  replay: z
+    .boolean()
+    .optional()
+    .meta({ description: "True when this event is emitted during stream replay" }),
+  fromTimestamp: z.number().meta({ description: "Timestamp of the first part taken back" }),
+  timestamp: z.number().meta({ description: "When the parts were taken back (Date.now())" }),
+});
+
 export const ToolCallStartEventSchema = z.object({
   type: z.literal("tool-call-start"),
   workspaceId: z.string(),
@@ -436,7 +458,6 @@ export const ToolCallStartEventSchema = z.object({
     description:
       "When the tool's execute() began running, if it already had by the time this event was built (replay); live streams deliver it via tool-call-execution-start instead",
   }),
-  parentToolCallId: z.string().optional().meta({ description: "Set for nested PTC calls" }),
 });
 
 /**
@@ -525,6 +546,28 @@ export const TaskCreatedEventSchema = z.object({
   timestamp: z.number().meta({ description: "When the task was created (Date.now())" }),
 });
 
+/** A task(kind: "workspace") call's place in its backend's line for a parallel slot. */
+export const ParallelSlotWaitSchema = z.object({
+  /** 1-based, oldest first, among the calls this Xum process holds: another process's are unknown. */
+  place: z.number().int().positive(),
+  /** Active turns and sub-agents when the call last tried to start. */
+  running: z.number().int().nonnegative(),
+  maxParallel: z.number().int().positive(),
+});
+
+/**
+ * UI-only state of a task(kind: "workspace") call that waits for a parallel slot
+ * (maxParallelAgentTasks). Sent when the wait starts and each time its place changes, then with
+ * `wait: null` once it stops waiting (it started, failed or was interrupted).
+ */
+export const ParallelSlotWaitEventSchema = z.object({
+  type: z.literal("parallel-slot-wait"),
+  workspaceId: z.string(),
+  toolCallId: z.string(),
+  wait: ParallelSlotWaitSchema.nullable(),
+  timestamp: z.number().meta({ description: "When the state changed (Date.now())" }),
+});
+
 /** What a blocking `xum tool` call started (bash-only experiment). */
 export const BridgeCallStartedWorkSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("tasks"), taskIds: z.array(z.string().min(1)).min(1) }),
@@ -592,7 +635,6 @@ export const ToolCallEndEventSchema = z.object({
     .optional()
     .meta({ description: "True when the provider executed the tool server-side" }),
   timestamp: z.number().meta({ description: "When tool call completed (Date.now())" }),
-  parentToolCallId: z.string().optional().meta({ description: "Set for nested PTC calls" }),
 });
 
 export const ReasoningDeltaEventSchema = z.object({
@@ -919,6 +961,7 @@ export const WorkspaceChatMessageSchema = z.discriminatedUnion("type", [
   StreamDeltaEventSchema,
   StreamEndEventSchema,
   StreamAbortEventSchema,
+  StreamRewindEventSchema,
   // Tool events
   ToolCallStartEventSchema,
   ToolCallExecutionStartEventSchema,
@@ -930,6 +973,7 @@ export const WorkspaceChatMessageSchema = z.discriminatedUnion("type", [
   LegacyAdvisorReasoningOutputEventSchema,
   LegacyAdvisorPhaseEventSchema,
   TaskCreatedEventSchema,
+  ParallelSlotWaitEventSchema,
   WorkflowRunAttachedEventSchema,
   BridgeCallEventSchema,
   // Reasoning events

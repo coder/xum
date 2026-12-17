@@ -434,7 +434,7 @@ describe("WorkspaceTurnManager", () => {
     const internal = taskService as unknown as {
       activeWorkspaceTurnHandleByWorkspaceId: Map<
         string,
-        { handleId: string; ownerWorkspaceId: string; accepted: boolean }
+        { handleId: string; ownerWorkspaceId: string; accepted: boolean; createdAt: string }
       >;
     };
     internal.activeWorkspaceTurnHandleByWorkspaceId.clear();
@@ -447,11 +447,13 @@ describe("WorkspaceTurnManager", () => {
     expect(snapshot?.terminalAttentionNotifiedAt).toBeUndefined();
     expect(await terminalAttentionStore.get(parentId, "workspace_turn:wst_handle")).toBeNull();
     // Revival registers as accepted: the revived turn was already admitted once, so peer
-    // admission and delegated correlation may treat it as live immediately.
+    // admission and delegated correlation may treat it as live immediately. It keeps the turn's
+    // creation time, which decides whose sub-agents continue it.
     expect(internal.activeWorkspaceTurnHandleByWorkspaceId.get("childworkspace")).toEqual({
       handleId: "wst_handle",
       ownerWorkspaceId: parentId,
       accepted: true,
+      createdAt: "2026-06-19T00:00:00.000Z",
     });
   });
 

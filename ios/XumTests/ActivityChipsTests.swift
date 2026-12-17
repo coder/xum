@@ -38,6 +38,20 @@ struct TodoLineTests {
 }
 
 struct SubAgentTrayTests {
+    @Test func aCreatedWorkspaceAndItsSubAgentsJoinTheCreatorsTray() {
+        let all = [
+            ws("C", parent: nil, ["creatorWorkspaceId": "P"]),
+            ws("CS", parent: "C", ["creatorWorkspaceId": "C", "taskStatus": "running"]),
+            ws("U", parent: nil),
+        ]
+        let tray = SubAgentTray(workspaces: all, parentId: "P", activity: ["C": activity(["streaming": true])])
+        #expect(tray.subAgents.map(\.workspace.id) == ["C", "CS"])
+        // It has no task status: its live turn reads as running, an idle one as inactive.
+        #expect(tray.status(all[0]) == .running)
+        let idle = SubAgentTray(workspaces: all, parentId: "P", activity: [:])
+        #expect(idle.status(all[0]) == .inactive)
+    }
+
     @Test func descendantsSplitIntoSubAgentsAndWorkflowRuns() {
         let all = [
             ws("A", parent: "P", ["taskStatus": "running"]),
@@ -374,12 +388,28 @@ struct ActivityLineLayoutTests {
     /// The stack's spacing is then the whole gap between the chips and the composer, the same
     /// gap the composer keeps above the keyboard (#8249).
     @Test func theLineIsAsTallAsItsChips() {
-        let state = ActivityLineState(todos: [TodoItem(content: "Run the drift report", status: "in_progress")],
-                                      tray: SubAgentTray(workspaces: [], parentId: "P", activity: [:]),
-                                      bashes: [proc("p1")], watchers: [watcher("ci")], instructions: nil)
-        let line = ActivityLine(state: state, open: .constant(nil)).environment(\.dynamicTypeSize, .large)
-        let size = UIHostingController(rootView: line).sizeThatFits(in: CGSize(width: 390, height: CGFloat.infinity))
-        #expect(size.height == ComposerMetrics.chipHeight)
+        let pr = PRBadgeEntry(url: "https://github.com/coder/xum/pull/123456", owner: "coder", repo: "xum",
+                              number: 123456, status: nil, loading: false, error: nil)
+        var state = ActivityLineState(todos: [], tray: SubAgentTray(workspaces: [], parentId: "P", activity: [:]),
+                                      bashes: [], watchers: [], instructions: nil)
+        let width: CGFloat = 351
+        func size(_ entry: PRBadgeEntry?, type: DynamicTypeSize = .large) -> CGSize {
+            let line = ActivityLine(state: state, open: .constant(nil), pr: entry)
+                .environment(\.dynamicTypeSize, type)
+                .environment(\.horizontalSizeClass, .compact)
+            return UIHostingController(rootView: line).sizeThatFits(in: CGSize(width: width, height: .infinity))
+        }
+        #expect(size(nil).height == 0)
+        #expect(size(pr).height == ComposerMetrics.chipHeight)
+        state.todos = [TodoItem(content: String(repeating: "A long step ", count: 20), status: "in_progress")]
+        state.tray = SubAgentTray(workspaces: [ws("A", parent: "P", ["taskStatus": "running"])], parentId: "P", activity: [:])
+        state.bashes = [proc("p1")]
+        state.watchers = [watcher("ci")]
+        state.instructions = ChatInstructions(content: "Keep it brief", enabled: true)
+        #expect(size(nil).height == ComposerMetrics.chipHeight)
+        #expect(size(pr).height == ComposerMetrics.chipHeight)
+        #expect(size(pr).width <= width)
+        #expect(size(pr, type: .accessibility5).width <= width)
     }
 
     @Test func theWatchersChipFollowsTheBashesAndShowsOnlyWithWatchers() {

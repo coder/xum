@@ -26,16 +26,16 @@ export const BACKGROUND_WORK_WAKE_OPENINGS = {
 } as const;
 
 /**
- * Appended to a reported child's own monitor wake when its parent runs bash-only. That parent
- * learns results from its `xum tool` calls, which have all returned, so the late turn's end
- * reaches it as nothing (WorkspaceTurnCreateArgs.silentLate) and only the child's choice to
- * report reaches it.
+ * Appended to a reported child's own monitor wake, or to the user's answer to its question, when
+ * its parent runs bash-only. That parent learns results from its `xum tool` calls, which have all
+ * returned, so the late turn's end reaches it as nothing (WorkspaceTurnCreateArgs.silentLate) and
+ * only the child's choice to report reaches it.
  */
 export function silentLateTurnNote(childBashOnly: boolean): string {
   return (
-    "You already sent your final report, and your parent does not see how this turn ends. If " +
-    "this wake changes your result or gives your parent something to act on, send that with " +
-    `${toolMention("agent_report", childBashOnly)} before you end your turn.`
+    "You already sent your final report, and your creator does not see how this turn ends. If " +
+    "this turn changes your result or gives your creator something to act on, send that to it with " +
+    `${toolMention("task_send_message", childBashOnly)} before you end your turn.`
   );
 }
 
@@ -43,16 +43,16 @@ export function silentLateTurnNote(childBashOnly: boolean): string {
  * Appended to the turns of a reactivated sub-agent whose report waits for its own background
  * processes: their wakes, and Xum's nudge and resume. The delegated turn settles with the report
  * the sub-agent wrote before them (TaskService's HeldReply), so the end of such a turn reaches
- * the parent only as what the sub-agent sends with agent_report, as for a silent late turn
+ * the parent only as what the sub-agent sends it with task_send_message, as for a silent late turn
  * (silentLateTurnNote). Unlike that turn's, its report has not gone out yet: an earlier message
  * whose answer needed the processes gets that answer only from this turn, so the note names that
  * case (live, a Haiku 5.5 sub-agent told only of changed results judged such an answer no news).
  * Only a bash-only call arms an exit wake, so the sub-agent runs bash-only.
  */
 export const HELD_REPORT_TURN_NOTE =
-  "Your parent gets the report you already wrote, not the final message of this turn. If this " +
-  "turn finishes something your parent asked for, changes your result or gives your parent " +
-  `something to act on, send that with ${toolMention("agent_report", true)} before you end your turn.`;
+  "Your creator gets the report you already wrote, not the final message of this turn. If this " +
+  "turn finishes something your creator asked for, changes your result or gives your creator " +
+  `something to act on, send that to it with ${toolMention("task_send_message", true)} before you end your turn.`;
 
 /**
  * The turn-end todo nudge. TodoListReminderSource only speaks inside tool results, from the 5th
@@ -63,14 +63,16 @@ export const HELD_REPORT_TURN_NOTE =
  * can still do. The nudged turn keeps the turn's tools, so it can continue normally.
  *
  * The "Do not start" sentence exists because a transcript audit (2026-10-25) found nudged turns
- * that started a step their own previous message said waits on a review or a merge.
+ * that started a step their own previous message said waits on a review or a merge. An item that
+ * stays open on purpose records why in waitingOn rather than in a sentence: needsTodoTurnEndNudge
+ * skips a list whose open items all give a wait reason, so the next turn end stays quiet.
  *
  * The prompt is constant on purpose: the todo text is model-written (a prompt injection can put
  * instructions there), so it must not come back as a user row. The model already sees its own
  * todo_write calls in context.
  */
 const todoTurnEndNudge = (bashOnly: boolean) => `<notification>
-You ended your turn, but your TODO list still has pending or in-progress items. First finish the open items that are still in scope and that you can do now. Do not start an item that you said waits on something. Then update the list with ${toolMention("todo_write", bashOnly)} so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and say why in one sentence.
+You ended your turn, but your TODO list still has pending or in-progress items that do not say what they wait on. First finish the open items that are still in scope and that you can do now. Do not start an item that waits on something. Then update the list with ${toolMention("todo_write", bashOnly)} so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and set its waitingOn to what it waits on.
 </notification>`;
 export const TODO_TURN_END_NUDGE = todoTurnEndNudge(false);
 /** The TODO nudge of a bash-only turn, which runs todo_write as a `xum tool` command. */
@@ -81,6 +83,12 @@ export const BASH_ONLY_TODO_TURN_END_NUDGE = todoTurnEndNudge(true);
  * so the transcript keeps rendering those rows as the compact "current" nudge row.
  */
 const EARLIER_TODO_TURN_END_NUDGES: readonly string[] = [
+  // #7503 (flat) and #8554 (bash-only)
+  ...["todo_write", "`xum tool todo_write`"].map(
+    (todoWrite) => `<notification>
+You ended your turn, but your TODO list still has pending or in-progress items. First finish the open items that are still in scope and that you can do now. Do not start an item that you said waits on something. Then update the list with ${todoWrite} so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and say why in one sentence.
+</notification>`
+  ),
   // #7027
   `<notification>
 You ended your turn, but your TODO list still has pending or in-progress items. First finish the open items that are still in scope and that you can do now. Then update the list with todo_write so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and say why in one sentence.

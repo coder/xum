@@ -12,7 +12,12 @@ import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager"
 /** Only its presence matters to the parking: a live registration holds the list. */
 const LIVE_REGISTRATION: NonNullable<
   ReturnType<WorkspaceTurnManager["getLiveWorkspaceTurnRegistration"]>
-> = { handleId: "handle", ownerWorkspaceId: "owner", accepted: true };
+> = {
+  handleId: "handle",
+  ownerWorkspaceId: "owner",
+  accepted: true,
+  createdAt: "2026-01-01T00:00:00.000Z",
+};
 
 const TARGET = "target";
 

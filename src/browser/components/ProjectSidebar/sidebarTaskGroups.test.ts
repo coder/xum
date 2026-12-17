@@ -148,10 +148,96 @@ describe("computeSidebarTaskGroups", () => {
     expect(broken.groupsByStorageKey.size).toBe(0);
   });
 
+  test("groups created best-of candidates under their creator", () => {
+    // task(kind: "workspace", n: 3) candidates are root rows: a creator and no parent.
+    const candidates = [0, 1, 2].map((index) => ({
+      ...createWorkspace(`candidate-${index}`, {
+        title: `Candidate ${index}`,
+        bestOf: { groupId: "created", index, total: 3 },
+      }),
+      creatorWorkspaceId: "parent",
+    }));
+    const rows = [parent, ...candidates.slice().reverse()];
+
+    const result = computeSidebarTaskGroups({ rows, allRows: rows });
+
+    const group = result.groupsByStorageKey.get("task:parent:created");
+    expect(group).toMatchObject({
+      kind: "bestOf",
+      parentWorkspaceId: "parent",
+      anchorId: "candidate-2",
+      title: "Candidate 0",
+      totalCount: 3,
+    });
+    expect(group?.displayMembers.map((member) => member.id)).toEqual([
+      "candidate-0",
+      "candidate-1",
+      "candidate-2",
+    ]);
+    expect(result.groupsByStorageKey.size).toBe(1);
+  });
+
+  test("counts no completions for created best-of candidates, whose turns the row cannot show", () => {
+    // A created candidate's turn status lives in its creator's handle records, not on its row,
+    // so the group cannot tell a finished candidate from a failed one: it claims no count.
+    const candidates = [0, 1, 2].map((index) => ({
+      ...createWorkspace(`candidate-${index}`, {
+        bestOf: { groupId: "created", index, total: 3 },
+      }),
+      creatorWorkspaceId: "parent",
+    }));
+    const subAgents = [0, 1].map((index) =>
+      createWorkspace(`child-${index}`, {
+        parentWorkspaceId: "parent",
+        taskStatus: "reported",
+        bestOf: { groupId: "spawned", index, total: 2 },
+      })
+    );
+    const rows = [parent, ...candidates, ...subAgents];
+
+    const result = computeSidebarTaskGroups({ rows, allRows: rows });
+
+    expect(result.groupsByStorageKey.get("task:parent:created")?.completedCount).toBeNull();
+    expect(result.groupsByStorageKey.get("task:parent:spawned")?.completedCount).toBe(2);
+  });
+
+  test("keys a sub-agent best-of group on its parent whether or not it names a creator", () => {
+    const legacy = createWorkspace("legacy", {
+      parentWorkspaceId: "parent",
+      taskStatus: "running",
+      bestOf: { groupId: "bg", index: 0, total: 2 },
+    });
+    const current = {
+      ...createWorkspace("current", {
+        parentWorkspaceId: "parent",
+        taskStatus: "running",
+        bestOf: { groupId: "bg", index: 1, total: 2 },
+      }),
+      creatorWorkspaceId: "parent",
+    };
+    const rows = [parent, legacy, current];
+
+    const result = computeSidebarTaskGroups({ rows, allRows: rows });
+
+    expect([...result.groupsByStorageKey.keys()]).toEqual(["task:parent:bg"]);
+    expect(result.memberGroupStorageKeyByWorkspaceId.get("legacy")).toBe("task:parent:bg");
+    expect(result.memberGroupStorageKeyByWorkspaceId.get("current")).toBe("task:parent:bg");
+  });
+
   test("excludes members that spawned their own sub-agents (leaf-only rule)", () => {
     const member = workflowChild("member", "wfr_alpha");
     const grandchild = createWorkspace("grandchild", { parentWorkspaceId: "member" });
     const rows = [parent, member, grandchild];
+
+    const result = computeSidebarTaskGroups({ rows, allRows: rows });
+
+    expect(result.groupsByStorageKey.size).toBe(0);
+  });
+
+  test("excludes members that created a workspace, which nests under them", () => {
+    const member = workflowChild("member", "wfr_alpha");
+    const target = { ...createWorkspace("target"), creatorWorkspaceId: "member" };
+    const rows = [parent, member, target];
 
     const result = computeSidebarTaskGroups({ rows, allRows: rows });
 

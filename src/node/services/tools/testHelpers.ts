@@ -12,7 +12,10 @@ import { Config } from "@/node/config";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import type { XumToolScope } from "@/common/types/toolScope";
 import type { Runtime } from "@/node/runtime/Runtime";
-import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
+import type {
+  WorkspaceTurnManager,
+  WorkspaceTurnWakeHold,
+} from "@/node/services/workspaceTurnManager";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 
 /**
@@ -42,9 +45,9 @@ export class TestTempDir implements Disposable {
   public readonly path: string;
 
   constructor(prefix = "test-tool") {
-    const id = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    this.path = path.join(os.tmpdir(), `${prefix}-${id}`);
-    fs.mkdirSync(this.path, { recursive: true });
+    // mkdtemp, never a name from Date.now() and Math.random(): seeded draws (the oracle gap
+    // check seeds Math.random per test) repeat the name, and a recursive mkdir would share it.
+    this.path = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
   }
 
   [Symbol.dispose](): void {
@@ -429,14 +432,29 @@ export function createIsolatedAgentSkillsRoots(root: string) {
   };
 }
 
+/** A wake hold that holds nothing, for doubles of WorkspaceTurnManager.holdWorkspaceTurnWakes. */
+export function noopWorkspaceTurnWakeHold(): WorkspaceTurnWakeHold {
+  return { add: () => undefined, [Symbol.dispose]: () => undefined };
+}
+
 /**
- * Typed partial WorkspaceTurnManager for tool tests. Only the methods a test passes exist;
- * calling any other method throws, so an unexpected workspace-turn call fails loudly.
+ * Typed partial WorkspaceTurnManager for tool tests. Only the methods a test passes exist, and a
+ * wake hold that holds nothing; calling any other method throws, so an unexpected workspace-turn
+ * call fails loudly.
  */
 export function createFakeWorkspaceTurnManager(
   methods: Partial<WorkspaceTurnManager> = {}
 ): WorkspaceTurnManager {
-  return methods as WorkspaceTurnManager;
+  // The task tool creates through createWorkspaceTurnWhenSlotFree; a fake that only stubs
+  // createWorkspaceTurn stands for a call that found a free slot.
+  const fake: Partial<WorkspaceTurnManager> = {
+    holdWorkspaceTurnWakes: noopWorkspaceTurnWakeHold,
+    ...(methods.createWorkspaceTurn != null
+      ? { createWorkspaceTurnWhenSlotFree: methods.createWorkspaceTurn }
+      : {}),
+    ...methods,
+  };
+  return fake as WorkspaceTurnManager;
 }
 
 /**

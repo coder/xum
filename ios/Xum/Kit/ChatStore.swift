@@ -62,6 +62,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var reasoningEndedAt: Date?
     /// When each text part began (its first delta), by part id.
     var textStartedAt: [String: Date] = [:]
+    /// The server time (ms) of each streamed part's first event, by part id (`stream-rewind`).
+    var partStampedAt: [String: Double] = [:]
     var compaction: CompactionKind?
     /// `file` parts (attachments, review images): shown by name, their data is not loaded.
     var files: [AttachedFile] = []
@@ -78,8 +80,6 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var special: SpecialMessage?
     /// A local row for this send, shown until the server's row for it arrives.
     var sendingId: String?
-    /// A refine summary row's staged proposal (`muxMetadata.stagedSetHash`), which /refine apply approves.
-    var refineStagedSetHash: String?
     /// What Edit puts back in the composer; nil for a row that cannot be edited.
     var editText: String?
     /// Review notes the message carries (`muxMetadata.reviews`), shown as cards, not as its text.
@@ -173,6 +173,7 @@ struct QueuedMessage: Equatable, Sendable {
 struct TodoItem: Hashable, Sendable {
     var content: String
     var status: String
+    var waitingOn: String? = nil
 }
 
 /// Open `ask_user_question` call: the question card replaces the composer.
@@ -404,7 +405,9 @@ final class ChatStore {
             for t in m.tools.reversed() where t.name == "todo_write" {
                 return (t.input["todos"]?.array ?? []).compactMap {
                     guard let c = $0["content"]?.string else { return nil }
-                    return TodoItem(content: c, status: $0["status"]?.string ?? "pending")
+                    let reason = $0["waitingOn"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return TodoItem(content: c, status: $0["status"]?.string ?? "pending",
+                                    waitingOn: reason?.isEmpty == false ? reason : nil)
                 }
             }
         }
@@ -762,6 +765,7 @@ final class ChatStore {
                     let id = "\(m.id)-t\(m.parts.count)"
                     m.parts.append(.text(id: id, delta))
                     m.textStartedAt[id] = date(ev["timestamp"]) ?? Date()
+                    m.partStampedAt[id] = ev["timestamp"]?.double
                 }
                 if m.reasoningStartedAt != nil, m.reasoningEndedAt == nil { m.reasoningEndedAt = Date() }
             }
@@ -774,11 +778,22 @@ final class ChatStore {
                 if case .reasoning(let pid, let t)? = m.parts.last {
                     m.parts[m.parts.count - 1] = .reasoning(id: pid, t + delta)
                 } else {
-                    m.parts.append(.reasoning(id: "\(m.id)-r\(m.parts.count)", delta))
+                    let id = "\(m.id)-r\(m.parts.count)"
+                    m.parts.append(.reasoning(id: id, delta))
+                    m.partStampedAt[id] = ev["timestamp"]?.double
                 }
             }
         case "reasoning-end":
             mutate(ev["messageId"]?.string) { m in m.reasoningEndedAt = m.reasoningEndedAt ?? Date() }
+        case "stream-rewind":
+            // A refused response's output, discarded before the turn retried on a fallback model:
+            // the parts first stamped from `fromTimestamp` up to this event's `timestamp`.
+            guard let from = ev["fromTimestamp"]?.double, let until = ev["timestamp"]?.double else { return }
+            mutate(ev["messageId"]?.string) { m in
+                let taken = Set(m.partStampedAt.filter { $0.value >= from && $0.value < until }.keys)
+                m.parts.removeAll { taken.contains($0.id) }
+                for id in taken { m.partStampedAt[id] = nil }
+            }
         case "tool-call-start":
             mutate(ev["messageId"]?.string) { m in
                 guard let tid = ev["toolCallId"]?.string else { return }
@@ -786,7 +801,10 @@ final class ChatStore {
                 // so the timer starts at execution (here on replay, else tool-call-execution-start).
                 let t = ToolCall(id: tid, name: ev["toolName"]?.string ?? "tool", input: ev["args"] ?? .null, output: nil,
                                  state: .running, startedAt: date(ev["executionStartedAt"]), endedAt: nil)
-                if let i = m.parts.firstIndex(where: { $0.id == tid }) { m.parts[i] = .tool(t) } else { m.parts.append(.tool(t)) }
+                if let i = m.parts.firstIndex(where: { $0.id == tid }) { m.parts[i] = .tool(t) } else {
+                    m.parts.append(.tool(t))
+                    m.partStampedAt[tid] = ev["timestamp"]?.double
+                }
             }
         case "tool-call-execution-start":
             mutate(ev["messageId"]?.string) { m in
@@ -823,6 +841,7 @@ final class ChatStore {
                     for case .tool(let t) in m.parts { live[t.id] = t }
                     let parsed = Self.parseTimedParts(parts, messageId: m.id)
                     m.textStartedAt = parsed.textStartedAt
+                    m.partStampedAt = [:]
                     m.parts = parsed.parts.map { p in
                         guard case .tool(var t) = p, let l = live[t.id], l.endedAt != nil else { return p }
                         t.startedAt = l.startedAt ?? t.startedAt
@@ -987,7 +1006,6 @@ final class ChatStore {
         m.answersQuestionIds = answered
         if role == .user { m.reviews = meta?["muxMetadata"]?["reviews"]?.array ?? [] }
         m.muxMetadata = meta?["muxMetadata"]
-        if muxType == "refine-summary", let hash = meta?["muxMetadata"]?["stagedSetHash"]?.string, !hash.isEmpty { m.refineStagedSetHash = hash }
         if !isCompactionRequest { m.special = SpecialMessage.classify(role: roleS, text: m.text, meta: meta) }
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
         if isCompactionRequest {
@@ -1719,37 +1737,6 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
             notice(applied == 0 ? "Memory consolidation: no changes needed" : "Memory consolidated: \(applied) change(s)")
         } catch {
             lastError = "Memory consolidation failed: \(error.localizedDescription)"
-        }
-    }
-
-    /// The staged proposal the chat shows: the newest refine summary row's hash
-    /// (findRenderedRefineProposalHash), so an approval names what the user saw.
-    var refineProposalHash: String? { rows.last { $0.refineStagedSetHash != nil }?.refineStagedSetHash }
-
-    /// /refine and /refine apply.
-    func refine(apply: Bool) async {
-        draft.setText("")
-        let hash = apply ? refineProposalHash : nil
-        if apply, hash == nil {
-            lastError = "Refine failed: no staged /refine proposal is visible in this chat; run /refine first"
-            return
-        }
-        do {
-            let r = try await call(hash != nil ? "refinements/apply" : "refinements/run",
-                                   hash.map { ["workspaceId": .string(workspaceId), "approvedProposalHash": .string($0)] } ?? ["workspaceId": .string(workspaceId)])
-            let data = r["data"]
-            let applied = (data?["applied"]?.array?.count ?? 0) + (data?["untrackedApplied"]?.int ?? 0)
-            let failed = data?["failed"]?.array?.count ?? 0
-            if data?["noOp"]?.bool == true {
-                notice(apply ? "Refine: nothing was applied" : "Refine: nothing worth distilling")
-            } else if apply {
-                let text = "Refine: \(applied) edit(s) applied\(failed > 0 ? ", \(failed) failed" : "") (see chat summary)"
-                if applied == 0, failed > 0 { lastError = text } else { notice(text) }
-            } else {
-                notice("Refine: \(data?["staged"]?.array?.count ?? 0) edit(s) staged. Approve with /refine apply")
-            }
-        } catch {
-            lastError = "Refine failed: \(error.localizedDescription)"
         }
     }
 

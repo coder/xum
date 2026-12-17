@@ -405,16 +405,6 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 </details>
 
 <details>
-<summary>code_execution (2)</summary>
-
-| Env var                       | JSON path      | Type   | Description                                                                                          |
-| ----------------------------- | -------------- | ------ | ---------------------------------------------------------------------------------------------------- |
-| `XUM_TOOL_INPUT_CODE`         | `code`         | string | JavaScript to run. xum.\* calls are synchronous (no await); mux.\* is an alias. 'return' the result. |
-| `XUM_TOOL_INPUT_TIMEOUT_SECS` | `timeout_secs` | number | Timeout in seconds (default 300, max 3600); raise it for sub-agents that may take 5-15+ minutes.     |
-
-</details>
-
-<details>
 <summary>complete_goal (2)</summary>
 
 | Env var                  | JSON path | Type   | Description                                          |
@@ -669,16 +659,6 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 </details>
 
 <details>
-<summary>refinement_rollback (2)</summary>
-
-| Env var                 | JSON path | Type   | Description                  |
-| ----------------------- | --------- | ------ | ---------------------------- |
-| `XUM_TOOL_INPUT_ID`     | `id`      | string | Refinement row (envelope) id |
-| `XUM_TOOL_INPUT_REASON` | `reason`  | string | Why, recorded in the journal |
-
-</details>
-
-<details>
 <summary>review_pane_update (4)</summary>
 
 | Env var                                | JSON path                | Type   | Description                                                                                                                       |
@@ -771,7 +751,7 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 | ---------------------------------------------- | ----------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `XUM_TOOL_INPUT_AGENT_ID`                      | `agentId`                     | string  | —                                                                                                                                                                                                                                                                                       |
 | `XUM_TOOL_INPUT_DESKTOP`                       | `desktop`                     | enum    | Child desktop: "shared" (yours) or "isolated"; default shared for agentId="desktop". One active shared child at a time; n &gt; 1 needs isolated. Human, shell and CDP input still reach a shared desktop.                                                                               |
-| `XUM_TOOL_INPUT_ISOLATION`                     | `isolation`                   | enum    | "fork" (default): an isolated copy from committed state. "none": this checkout (sees uncommitted changes, skips fork and init); only for read-only work or a child told not to edit shared files.                                                                                       |
+| `XUM_TOOL_INPUT_ISOLATION`                     | `isolation`                   | enum    | "fork" (default): an isolated copy from committed state. "none": this checkout (sees uncommitted changes, skips fork and init); only for read-only work or a child told not to edit shared files. With n, every candidate works in it and sees the others' edits.                       |
 | `XUM_TOOL_INPUT_KIND`                          | `kind`                        | enum    | Default "subagent".                                                                                                                                                                                                                                                                     |
 | `XUM_TOOL_INPUT_MODEL`                         | `model`                       | string  | Model override (alias, provider:model, or a skill's slug such as opus-xhigh; see models_list). Only when the user or an invoked skill asks; default inherits yours. Stays pinned when reawakened.                                                                                       |
 | `XUM_TOOL_INPUT_N`                             | `n`                           | number  | Best-of count; omit for a single task.                                                                                                                                                                                                                                                  |
@@ -835,25 +815,6 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 </details>
 
 <details>
-<summary>task_message_parent (1)</summary>
-
-| Env var                  | JSON path | Type   | Description                                 |
-| ------------------------ | --------- | ------ | ------------------------------------------- |
-| `XUM_TOOL_INPUT_MESSAGE` | `message` | string | Message to queue for your parent workspace. |
-
-</details>
-
-<details>
-<summary>task_message_sibling (2)</summary>
-
-| Env var                  | JSON path | Type   | Description                                                  |
-| ------------------------ | --------- | ------ | ------------------------------------------------------------ |
-| `XUM_TOOL_INPUT_MESSAGE` | `message` | string | Message to deliver to the sibling task.                      |
-| `XUM_TOOL_INPUT_TASK_ID` | `task_id` | string | Sibling task ID; it must share your direct parent workspace. |
-
-</details>
-
-<details>
 <summary>task_remove (3)</summary>
 
 | Env var                           | JSON path           | Type    | Description                                                                                                                                                                         |
@@ -877,11 +838,11 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 <details>
 <summary>task_send_message (3)</summary>
 
-| Env var                              | JSON path             | Type   | Description                                                                                                                                                    |
-| ------------------------------------ | --------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `XUM_TOOL_INPUT_MESSAGE`             | `message`             | string | Peer and upward sends are capped at 16384 characters.                                                                                                          |
-| `XUM_TOOL_INPUT_QUEUE_DISPATCH_MODE` | `queue_dispatch_mode` | enum   | If the target is busy: "tool-end" (default) after its next tool call, or "turn-end" after its turn. A peer's hold-until-turn-end setting overrides "tool-end". |
-| `XUM_TOOL_INPUT_TASK_ID`             | `task_id`             | string | Target workspace ID or sub-agent task ID.                                                                                                                      |
+| Env var                              | JSON path             | Type   | Description                                                                                                                                                        |
+| ------------------------------------ | --------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `XUM_TOOL_INPUT_MESSAGE`             | `message`             | string | At most 16384 characters.                                                                                                                                          |
+| `XUM_TOOL_INPUT_QUEUE_DISPATCH_MODE` | `queue_dispatch_mode` | enum   | If the target is busy: "tool-end" (default) after its next tool call, or "turn-end" after its turn. The target's hold-until-turn-end setting overrides "tool-end". |
+| `XUM_TOOL_INPUT_TASK_ID`             | `task_id`             | string | Target workspace ID or sub-agent task ID.                                                                                                                          |
 
 </details>
 
@@ -919,13 +880,14 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 </details>
 
 <details>
-<summary>todo_write (3)</summary>
+<summary>todo_write (4)</summary>
 
-| Env var                                | JSON path                | Type   | Description                 |
-| -------------------------------------- | ------------------------ | ------ | --------------------------- |
-| `XUM_TOOL_INPUT_TODOS_<INDEX>_CONTENT` | `todos[<INDEX>].content` | string | Task text                   |
-| `XUM_TOOL_INPUT_TODOS_<INDEX>_STATUS`  | `todos[<INDEX>].status`  | enum   | Task status                 |
-| `XUM_TOOL_INPUT_TODOS_COUNT`           | `todos.length`           | number | Number of elements in todos |
+| Env var                                   | JSON path                  | Type   | Description                                                                                                         |
+| ----------------------------------------- | -------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------- |
+| `XUM_TOOL_INPUT_TODOS_<INDEX>_CONTENT`    | `todos[<INDEX>].content`   | string | Task text                                                                                                           |
+| `XUM_TOOL_INPUT_TODOS_<INDEX>_STATUS`     | `todos[<INDEX>].status`    | enum   | Task status                                                                                                         |
+| `XUM_TOOL_INPUT_TODOS_<INDEX>_WAITING_ON` | `todos[<INDEX>].waitingOn` | string | What this open item waits on (the user, CI, a review, a merge queue, a background job); omit when nothing blocks it |
+| `XUM_TOOL_INPUT_TODOS_COUNT`              | `todos.length`             | number | Number of elements in todos                                                                                         |
 
 </details>
 

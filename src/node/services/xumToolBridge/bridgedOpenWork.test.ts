@@ -6,6 +6,7 @@
 import { describe, expect, test } from "bun:test";
 import { tool, type Tool } from "ai";
 import { z } from "zod";
+import { BridgedHolders } from "./bridgedHolders";
 import { BRIDGED_OPEN_WORK_MAX, BridgedOpenWork } from "./bridgedOpenWork";
 import { BashCallResultTake, type BridgeCall } from "./tokenRegistry";
 import { BRIDGE_OPS, BridgeRefusal } from "./xumToolBridgeService";
@@ -81,6 +82,9 @@ function setup() {
       signal,
       sideLog: null,
       openWork,
+      holders: new BridgedHolders(),
+      stopping: () => false,
+      notice: () => undefined,
     });
   };
   return {

@@ -10,6 +10,7 @@ import { BACKGROUND_WORK_WAKE_OPENINGS } from "@/common/utils/machineTurnPrompts
 import { createMuxMessage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
 import type { SendMessageError } from "@/common/types/errors";
+import { parseAgentMessageEnvelope } from "@/common/utils/agentMessageEnvelope";
 import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
 import type { HistoryService } from "@/node/services/historyService";
 import type { TaskService } from "@/node/services/taskService";
@@ -75,21 +76,14 @@ async function markRanBashOnly(historyService: HistoryService, workspaceId: stri
 
 type SendArgs = Parameters<WorkspaceHost["sendMessage"]>;
 
-/** A message the busy parent's queue holds, by its dedupe key. */
-interface QueuedSend {
-  key: string | undefined;
-  content: string;
-  stale: (() => boolean) | undefined;
-}
-
-async function setUp(options: { parentBashOnly: boolean; parentBusy?: boolean }) {
+async function setUp(options: { parentBashOnly: boolean }) {
   const config = await createTestConfig(rootDir);
   const projectPath = path.join(rootDir, "repo");
   await saveWorkspaces(
     config,
     projectPath,
     [
-      // Local, so agent_report's parent-checkout check passes without a git repository.
+      // Local, so checkout checks pass without a git repository.
       projectWorkspace(projectPath, "parent", PARENT, { runtimeConfig: { type: "local" } }),
       projectWorkspace(projectPath, "child", CHILD, {
         runtimeConfig: { type: "local" },
@@ -102,37 +96,17 @@ async function setUp(options: { parentBashOnly: boolean; parentBusy?: boolean })
     ],
     testTaskSettings()
   );
-  // A busy parent queues what it is sent: nothing is accepted until its turn ends. Its queue keeps
-  // one entry per dedupe key, as the session's queue does, and removal by prefix empties it.
-  const parentQueue: QueuedSend[] = [];
   const sendMessage = mock(async (...args: SendArgs) => {
-    const [workspaceId, content, , internal] = args;
-    if (options.parentBusy !== true || workspaceId !== PARENT) {
-      await internal?.onAccepted?.();
-    } else if (!parentQueue.some((queued) => queued.key === internal?.queueDedupeKey)) {
-      parentQueue.push({ key: internal?.queueDedupeKey, content, stale: internal?.admissionStale });
-    }
+    await args[3]?.onAccepted?.();
     return Ok(undefined);
   });
-  const removeQueuedMessagesByDedupeKeyPrefix = mock(
-    (workspaceId: string, prefix: string): Result<number> => {
-      if (workspaceId !== PARENT) return Ok(0);
-      const kept = parentQueue.filter((queued) => queued.key?.startsWith(prefix) !== true);
-      const removed = parentQueue.length - kept.length;
-      parentQueue.splice(0, parentQueue.length, ...kept);
-      return Ok(removed);
-    }
-  );
-  const { workspaceService, resumeStream } = createWorkspaceServiceMocks({
-    sendMessage,
-    removeQueuedMessagesByDedupeKeyPrefix,
-  });
+  const { workspaceService, resumeStream } = createWorkspaceServiceMocks({ sendMessage });
   const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
   if (options.parentBashOnly) {
     await markRanBashOnly(historyService, PARENT);
     await markRanBashOnly(historyService, CHILD);
   }
-  return { config, historyService, sendMessage, resumeStream, parentQueue, taskService };
+  return { config, historyService, sendMessage, resumeStream, taskService };
 }
 
 /** A child turn that ends with plain text reports that text (a continuation's turn included). */
@@ -198,13 +172,6 @@ async function childReportsInParentHistory(historyService: HistoryService) {
     const report = parseSubagentReportEnvelope(text);
     return report?.taskId === CHILD ? [report] : [];
   });
-}
-
-/** The child's late updates in the parent's queue, parsed. */
-function lateUpdatesIn(parentQueue: readonly QueuedSend[]) {
-  return parentQueue
-    .map((queued) => ({ queued, update: parseSubagentReportEnvelope(queued.content) }))
-    .filter(({ update }) => update?.taskId === CHILD && update.lateAfter != null);
 }
 
 function sendsTo(sendMessage: ReturnType<typeof mock<(...args: SendArgs) => unknown>>) {
@@ -299,7 +266,7 @@ function isWorkspaceTurnWake(args: SendArgs): boolean {
 }
 
 describe("TaskService delivery to a bash-only parent", () => {
-  test("a late turn that ends without agent_report does not reach a bash-only parent", async () => {
+  test("a late turn's end does not reach a bash-only parent", async () => {
     const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
       parentBashOnly: true,
     });
@@ -431,49 +398,6 @@ describe("TaskService delivery to a bash-only parent", () => {
     expect(late.prompt).toBe(MONITOR_WAKE);
   });
 
-  test("a late agent_report reaches a busy bash-only parent as one message that outlives the turn", async () => {
-    const { config, parentQueue, taskService } = await setUp({
-      parentBashOnly: true,
-      parentBusy: true,
-    });
-    await endChildTurn(taskService, "child-final", FINAL_REPORT);
-
-    const late = await wakeChildFromItsMonitor(config, taskService);
-    await taskService.reportAgentProgress(CHILD, "late-result-call", {
-      reportMarkdown: LATE_RESULT,
-    });
-    await endChildTurn(taskService, "child-late", "Sent the new result with agent_report.", late);
-
-    // The parent's queue still holds it once the late turn has ended: the turn's end neither
-    // removes it from the queue nor makes its admission refuse it.
-    const updates = lateUpdatesIn(parentQueue);
-    expect(updates).toHaveLength(1);
-    expect(updates[0]?.update).toMatchObject({ taskId: CHILD, reportMarkdown: LATE_RESULT });
-    expect(updates[0]?.queued.stale?.()).toBe(false);
-  });
-
-  // The parent hears a late turn only through these updates, so no settlement drops them: a child
-  // that keeps calling agent_report must not pile up parent turns. The newest replaces the rest.
-  test("a busy bash-only parent's queue holds only a late turn's newest update", async () => {
-    const { config, parentQueue, taskService } = await setUp({
-      parentBashOnly: true,
-      parentBusy: true,
-    });
-    await endChildTurn(taskService, "child-final", FINAL_REPORT);
-
-    const late = await wakeChildFromItsMonitor(config, taskService);
-    for (const n of [1, 2, 3]) {
-      await taskService.reportAgentProgress(CHILD, `late-call-${n}`, {
-        reportMarkdown: `Late result ${n}`,
-      });
-    }
-    await endChildTurn(taskService, "child-late", "Sent three updates.", late);
-
-    const updates = lateUpdatesIn(parentQueue);
-    expect(updates.map(({ update }) => update?.reportMarkdown)).toEqual(["Late result 3"]);
-    expect(updates[0]?.queued.stale?.()).toBe(false);
-  });
-
   test("a bash-only parent's guidance into the late turn gets the turn's reply", async () => {
     const { config, historyService, taskService } = await setUp({ parentBashOnly: true });
     await endChildTurn(taskService, "child-final", FINAL_REPORT);
@@ -586,8 +510,11 @@ describe("TaskService delivery to a bash-only parent", () => {
   });
 });
 
-/** `xum tool task_send_message` in a bash call of the parent's bash-only turn. */
-function bridgedSend(taskService: TaskService) {
+/**
+ * `xum tool task_send_message` in a bash call of the parent's bash-only turn. `holds` stands for
+ * the other open `xum tool` calls: the children whose output one of them holds.
+ */
+function bridgedSend(taskService: TaskService, holds: readonly string[] = []) {
   const tool = createTaskSendMessageTool({
     ...createTestToolConfig(rootDir, { workspaceId: PARENT }),
     bashVariant: "bashOnly",
@@ -604,10 +531,18 @@ function bridgedSend(taskService: TaskService) {
         context: bridgedCallContext({
           bashCall: { messageId: "assistant-parent", toolCallId: "bash-send" },
           started: () => Promise.resolve(),
+          isHeld: (taskId) => holds.includes(taskId),
+          answered: () => undefined,
         }),
       })
     );
   };
+}
+
+/** The agent message a send delivers: it rides the payload row before the turn's trigger. */
+function agentMessageIn(args: SendArgs | undefined): string | undefined {
+  const part = args?.[3]?.preTurnMessages?.[0]?.parts[0];
+  return part?.type === "text" ? parseAgentMessageEnvelope(part.text)?.message : undefined;
 }
 
 /** The call's result, or "pending" while it still waits. */
@@ -628,18 +563,57 @@ async function continuationOf(
 }
 
 describe("xum tool task_send_message from a bash-only parent", () => {
-  test("returns on delivery, and the child's answer arrives as one wake carrying its text", async () => {
+  // After a Xum restart no call holds the child: its answer would reach no file, so the parent
+  // re-attaches first with --wait.
+  test("without wait, a message to a child no call holds is refused and wakes nothing", async () => {
     const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
       parentBashOnly: true,
     });
     await endChildTurn(taskService, "child-final", FINAL_REPORT);
-    const sendsBefore = sendsTo(sendMessage).length;
+    const sendsBefore = sendMessage.mock.calls.length;
     const resumesBefore = resumeStream.mock.calls.length;
 
-    const sent = await settledAtOnce(
-      bridgedSend(taskService)({ task_id: CHILD, message: "Which build did you watch?" })
-    );
-    expect(sent).toEqual({ status: "reactivated", taskId: CHILD });
+    const sent = await bridgedSend(taskService)({
+      task_id: CHILD,
+      message: "Which build did you watch?",
+    });
+
+    expect(sent).toMatchObject({ status: "refused", taskId: CHILD });
+    expect(findWorkspaceInConfig(config, CHILD)?.taskExecutionId).toBeUndefined();
+    expect(sendMessage.mock.calls.length).toBe(sendsBefore);
+    expect(resumeStream.mock.calls.length).toBe(resumesBefore);
+    const reports = await childReportsInParentHistory(historyService);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT]);
+  });
+
+  test("without wait, a message to a running child a call holds is delivered to its turn", async () => {
+    const { sendMessage, taskService } = await setUp({ parentBashOnly: true });
+
+    const sent = await bridgedSend(taskService, [CHILD])({
+      task_id: CHILD,
+      message: "Also check build 43.",
+    });
+
+    expect(sent).toMatchObject({ status: "accepted", taskId: CHILD });
+    const toChild = sendMessage.mock.calls.filter(([workspaceId]) => workspaceId === CHILD);
+    expect(toChild).toHaveLength(1);
+    expect(agentMessageIn(toChild[0])).toBe("Also check build 43.");
+  });
+
+  test("with wait, a message to a child no call holds wakes it and the answer comes back on the call alone", async () => {
+    const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
+      parentBashOnly: true,
+    });
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const parentSendsBefore = sendsTo(sendMessage).length;
+    const resumesBefore = resumeStream.mock.calls.length;
+
+    const call = bridgedSend(taskService)({
+      task_id: CHILD,
+      message: "Which build did you watch?",
+      wait: true,
+    });
+    expect(await settledAtOnce(call)).toBe("pending");
     await endChildTurn(
       taskService,
       "child-answer",
@@ -647,13 +621,12 @@ describe("xum tool task_send_message from a bash-only parent", () => {
       await continuationOf(config, taskService)
     );
 
+    expect(await call).toMatchObject({ status: "reported", reportMarkdown: LATE_RESULT });
+    await flushTerminalAttentionDrains(taskService);
     const reports = await childReportsInParentHistory(historyService);
-    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT, LATE_RESULT]);
-    // It answers the parent's message, so it is not late.
-    expect(reports[1]).not.toHaveProperty("lateAfter");
-    // One wake: the idle parent resumes on the report row, and no prompt rides along.
-    expect(resumeStream.mock.calls.length - resumesBefore).toBe(1);
-    expect(sendsTo(sendMessage)).toHaveLength(sendsBefore);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT]);
+    expect(resumeStream.mock.calls.length).toBe(resumesBefore);
+    expect(sendsTo(sendMessage)).toHaveLength(parentSendsBefore);
   });
 
   test("with wait, a compaction on receipt neither ends the wait nor loses the message", async () => {

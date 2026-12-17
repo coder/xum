@@ -118,9 +118,8 @@ const TimelineRowPreview: React.FC<{
 };
 
 /**
- * Both persisted error shapes: top-level tools store `{ success: false, error }`, while a
- * failure inside a nested code_execution call is reconstructed as a bare `{ error }` with
- * no success flag.
+ * Both error shapes: the thrown `{ success: false, error }` and a bare `{ error }` with no
+ * success flag.
  */
 function extractErrorMessage(result: unknown): string | null {
   if (isToolErrorResult(result)) {

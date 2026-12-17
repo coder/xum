@@ -25,6 +25,7 @@ import {
   type UsageDeltaEvent,
   type StreamEndEvent,
   type StreamAbortEvent,
+  type StreamRewindEvent,
   type StreamAbortReasonSnapshot,
   type ToolCallExecutionStartEvent,
   type ToolCallStartEvent,
@@ -203,6 +204,7 @@ const TodoWriteInputSchema = z.object({
     z.object({
       content: z.string(),
       status: z.enum(["pending", "in_progress", "completed"]),
+      waitingOn: z.string().nullish(),
     })
   ),
 });
@@ -665,6 +667,16 @@ interface DerivedStateReplay {
   todosSet: boolean;
   /** Bridged calls that wait for their own time: they replay once a later row starts after them. */
   heldBridgedCalls: NestedToolCall[];
+}
+
+/** Whether a part was first stamped in [from, until): the window a stream-rewind takes back. */
+function isStampedWithin(part: MuxMessage["parts"][number], from: number, until: number): boolean {
+  return (
+    "timestamp" in part &&
+    part.timestamp != null &&
+    part.timestamp >= from &&
+    part.timestamp < until
+  );
 }
 
 export class StreamingMessageAggregator {
@@ -2435,6 +2447,31 @@ export class StreamingMessageAggregator {
     this.markMessageDirty(data.messageId);
   }
 
+  /**
+   * Takes back the parts stamped inside the event's window: a refused response's output,
+   * discarded before the turn retried on a fallback model.
+   */
+  handleStreamRewind(data: StreamRewindEvent): void {
+    const message = this.messages.get(data.messageId);
+    if (!message) return;
+
+    const takenBack = new Set(
+      message.parts.filter((part) => isStampedWithin(part, data.fromTimestamp, data.timestamp))
+    );
+
+    const context = this.activeStreams.get(data.messageId);
+    if (context) {
+      this.updateStreamClock(context, data.timestamp);
+      for (const part of takenBack) {
+        if (part.type === "dynamic-tool") context.pendingToolStarts.delete(part.toolCallId);
+      }
+    }
+    if (takenBack.size === 0) return;
+
+    message.parts = message.parts.filter((part) => !takenBack.has(part));
+    this.markMessageDirty(data.messageId);
+  }
+
   handleStreamEnd(data: StreamEndEvent): void {
     // A terminal event means any locally preserved "starting..." state is stale,
     // even if reconnect delivered stream-end without the earlier stream-start.
@@ -2644,38 +2681,6 @@ export class StreamingMessageAggregator {
   handleToolCallStart(data: ToolCallStartEvent): void {
     const message = this.messages.get(data.messageId);
     if (!message) return;
-
-    // If this is a nested call (from PTC code_execution), add to parent's nestedCalls
-    if (data.parentToolCallId) {
-      const parentPart = message.parts.find(
-        (part): part is DynamicToolPart =>
-          part.type === "dynamic-tool" && part.toolCallId === data.parentToolCallId
-      );
-      if (!parentPart) {
-        // execute() can emit nested events before the parent part streams in.
-        // Never fall through to creating a ghost top-level row: streamManager
-        // buffers the nested record and re-emits its events (start, workflow
-        // attachment, end) right after the parent part lands.
-        return;
-      }
-      // Initialize nestedCalls array if needed
-      parentPart.nestedCalls ??= [];
-      // Buffered-merge and reconnect replays re-deliver nested starts the
-      // renderer may already have; skip duplicates like the top-level path
-      // below does.
-      if (parentPart.nestedCalls.some((nc) => nc.toolCallId === data.toolCallId)) {
-        return;
-      }
-      parentPart.nestedCalls.push({
-        toolCallId: data.toolCallId,
-        toolName: data.toolName,
-        state: "input-available",
-        input: data.args,
-        timestamp: data.timestamp,
-      });
-      this.markMessageDirty(data.messageId);
-      return;
-    }
 
     // Check if this tool call already exists to prevent duplicates
     const existingToolPart = message.parts.find(
@@ -3073,36 +3078,6 @@ export class StreamingMessageAggregator {
 
     const message = this.messages.get(data.messageId);
     if (message) {
-      // If nested, update in parent's nestedCalls array
-      if (data.parentToolCallId) {
-        const parentIndex = message.parts.findIndex(
-          (part): part is DynamicToolPart =>
-            part.type === "dynamic-tool" && part.toolCallId === data.parentToolCallId
-        );
-        const parentPart = message.parts[parentIndex] as DynamicToolPart | undefined;
-        if (parentPart?.nestedCalls) {
-          const nestedIndex = parentPart.nestedCalls.findIndex(
-            (nc) => nc.toolCallId === data.toolCallId
-          );
-          if (nestedIndex !== -1) {
-            // Create new objects to trigger React re-render (immutable update pattern)
-            const updatedNestedCalls = parentPart.nestedCalls.map((nc, i) =>
-              i === nestedIndex
-                ? {
-                    ...nc,
-                    state: "output-available" as const,
-                    output: data.result,
-                    ...(data.mcpServer ? { mcpServer: data.mcpServer } : {}),
-                  }
-                : nc
-            );
-            message.parts[parentIndex] = { ...parentPart, nestedCalls: updatedNestedCalls };
-            this.markMessageDirty(data.messageId);
-            return;
-          }
-        }
-      }
-
       // Find the specific tool part by its ID and update it with the result.
       // We don't move it - it stays in its original temporal position.
       const toolPartIndex = message.parts.findIndex(

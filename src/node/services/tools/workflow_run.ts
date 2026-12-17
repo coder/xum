@@ -16,6 +16,7 @@ import {
   type WorkflowRunRecord,
 } from "@/common/types/workflow";
 import { getErrorMessage } from "@/common/utils/errors";
+import { capWorkflowResultForModel } from "@/common/utils/workflowRunMessages";
 import {
   emitWorkflowRunAttachedEvent,
   parseToolResult,
@@ -433,7 +434,7 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
         {
           status: result.status,
           runId: result.runId,
-          result: result.result,
+          result: capWorkflowResultForModel(result.runId, result.result),
           ...(run != null ? { run } : {}),
           ...(result.status === "completed" ? { note: COMPLETED_REPORT_REFETCH_NOTE } : {}),
         },

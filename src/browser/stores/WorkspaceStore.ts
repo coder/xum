@@ -91,6 +91,8 @@ import {
   type BashSandboxApprovalEvent,
   type BridgeCallEvent,
   type BridgeCallRecord,
+  type ParallelSlotWait,
+  type ParallelSlotWaitEvent,
   type TaskCreatedEvent,
 } from "@/common/types/stream";
 import { isBridgeCallId } from "@/common/utils/tools/bridgeCalls";
@@ -594,6 +596,8 @@ interface WorkspaceChatTransientState {
   /** Bash calls that wait for the user to let them run outside the sandbox, by toolCallId. */
   sandboxApprovals: Map<string, BashSandboxApprovalView>;
   liveTaskIds: Map<string, string[]>;
+  /** Task calls that wait for a parallel slot, by toolCallId: their latest place in line. */
+  parallelSlotWaits: Map<string, ParallelSlotWait>;
   liveWorkflowRuns: Map<string, WorkflowToolLiveRunState>;
   autoRetryStatus: AutoRetryStatus | null;
 }
@@ -817,6 +821,7 @@ function createInitialChatTransientState(): WorkspaceChatTransientState {
     liveBashOutput: new Map(),
     sandboxApprovals: new Map(),
     liveTaskIds: new Map(),
+    parallelSlotWaits: new Map(),
     liveWorkflowRuns: new Map(),
     autoRetryStatus: null,
   };
@@ -861,9 +866,11 @@ function clearStaleLiveToolState(
     transient.liveWorkflowRuns.clear();
     transient.liveTaskIds.clear();
   }
-  // Every replay re-sends the approvals still pending, buffered until after this reset, so a
-  // card answered while disconnected cannot linger.
+  // Every replay re-sends the approvals still pending and the task calls still waiting for a
+  // parallel slot, buffered until after this reset, so a card answered or a call that stopped
+  // waiting while disconnected cannot linger.
   transient.sandboxApprovals.clear();
+  transient.parallelSlotWaits.clear();
 }
 
 /**
@@ -1522,6 +1529,10 @@ export class WorkspaceStore {
       applyWorkspaceChatEventToAggregator(aggregator, data);
       this.states.bump(workspaceId);
     },
+    "stream-rewind": (workspaceId, aggregator, data) => {
+      applyWorkspaceChatEventToAggregator(aggregator, data);
+      this.states.bump(workspaceId);
+    },
     "tool-call-delta": (workspaceId, aggregator, data) => {
       this.applyStreamingDelta(workspaceId, aggregator, data as ToolCallDeltaEvent);
     },
@@ -1532,6 +1543,13 @@ export class WorkspaceStore {
     },
     "bash-sandbox-approval": (workspaceId, _aggregator, data) => {
       if (isBashSandboxApprovalEvent(data)) this.applySandboxApproval(workspaceId, data);
+    },
+    "parallel-slot-wait": (workspaceId, _aggregator, data) => {
+      const { toolCallId, wait } = data as ParallelSlotWaitEvent;
+      const waits = this.assertChatTransientState(workspaceId).parallelSlotWaits;
+      if (wait !== null) waits.set(toolCallId, wait);
+      else if (!waits.delete(toolCallId)) return;
+      this.states.bump(workspaceId);
     },
     "tool-call-end": (workspaceId, aggregator, data) => {
       const toolCallEnd = data as Extract<WorkspaceChatMessage, { type: "tool-call-end" }>;
@@ -1549,6 +1567,7 @@ export class WorkspaceStore {
 
       if (toolCallEnd.toolName === "task") {
         transient?.liveTaskIds.delete(toolCallEnd.toolCallId);
+        transient?.parallelSlotWaits.delete(toolCallEnd.toolCallId);
       }
       if (isWorkflowRunEmittingToolName(toolCallEnd.toolName)) {
         const result =
@@ -2863,9 +2882,9 @@ export class WorkspaceStore {
       if (msg.type !== "tool") continue;
 
       collectToolCallId(msg.toolName, msg.toolCallId);
-      // Kernel-nested calls (code_execution) render inside the parent card but
-      // key their live state by their own nested ids; without collecting them
-      // the sweep would prune a nested workflow/bash card's live state mid-run.
+      // A bash row's bridged calls key their live state (a bridged workflow_run's
+      // run) by their own call ids; without collecting them the sweep would prune
+      // that state mid-run.
       for (const nested of msg.nestedCalls ?? []) {
         collectToolCallId(nested.toolName, nested.toolCallId);
       }
@@ -2930,6 +2949,10 @@ export class WorkspaceStore {
       }
     }
     return latest?.toolCallId ?? null;
+  }
+
+  getTaskToolParallelSlotWait(workspaceId: string, toolCallId: string): ParallelSlotWait | null {
+    return this.chatTransientState.get(workspaceId)?.parallelSlotWaits.get(toolCallId) ?? null;
   }
 
   getTaskToolLiveTaskIds(workspaceId: string, toolCallId: string): string[] | null {
@@ -6341,6 +6364,19 @@ export function useTaskToolLiveTaskIds(
   );
 }
 
+/** The place in line of a task call that waits for a parallel slot; null when it does not wait. */
+export function useTaskToolParallelSlotWait(
+  workspaceId: string | undefined,
+  toolCallId: string | undefined
+): ParallelSlotWait | null {
+  const store = getStoreInstance();
+  return useSyncExternalStore(
+    (listener) => (workspaceId ? store.subscribeKey(workspaceId, listener) : () => undefined),
+    () =>
+      workspaceId && toolCallId ? store.getTaskToolParallelSlotWait(workspaceId, toolCallId) : null
+  );
+}
+
 /**
  * Hook to get the exact durable workflow run attached to a running workflow tool call.
  */
@@ -6401,53 +6437,6 @@ export function showAllMessages(workspaceId: string): void {
     aggregator.setShowAllMessages(true);
     store.bumpState(workspaceId);
   }
-}
-
-/**
- * Newest staged /refine proposal hash RENDERED in this window (r64).
- * /refine apply must bind approval to the proposal THIS user saw: with
- * XUM_ALLOW_MULTIPLE_INSTANCES=1 the shared chat transcript can contain a
- * newer proposal from another backend that this renderer never displayed,
- * so the backend cannot infer the displayed proposal from the transcript
- * alone. Scans newest-first for a refine-summary row carrying a
- * stagedSetHash, restricted to rows the transcript actually RENDERS (r68):
- * the DOM display cap can hide a proposal row from internal history (e.g. a
- * window opened after a foreign backend staged it, with enough later chat
- * to push it past the cap), and approving a hidden proposal would apply
- * memory/skill edits the user never saw. A hidden newer proposal also
- * cannot be applied via an older visible hash — the backend re-hashes the
- * staged set and refuses the mismatch — so filtering here fails safe.
- */
-export function getDisplayedRefineProposalHash(workspaceId: string): string | null {
-  const aggregator = getStoreInstance().getAggregator(workspaceId);
-  return aggregator ? findRenderedRefineProposalHash(aggregator) : null;
-}
-
-/** Pure scan behind getDisplayedRefineProposalHash, exported for tests. */
-export function findRenderedRefineProposalHash(
-  aggregator: StreamingMessageAggregator
-): string | null {
-  // The rendered row set: display-capped unless "Load all" disabled the cap.
-  const renderedHistoryIds = new Set<string>();
-  for (const displayed of aggregator.getDisplayedMessages()) {
-    if ("historyId" in displayed) {
-      renderedHistoryIds.add(displayed.historyId);
-    }
-  }
-  const messages = aggregator.getAllMessages();
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    const muxMetadata = message.metadata?.muxMetadata;
-    if (
-      muxMetadata?.type === "refine-summary" &&
-      typeof muxMetadata.stagedSetHash === "string" &&
-      muxMetadata.stagedSetHash.length > 0 &&
-      renderedHistoryIds.has(message.id)
-    ) {
-      return muxMetadata.stagedSetHash;
-    }
-  }
-  return null;
 }
 
 /**

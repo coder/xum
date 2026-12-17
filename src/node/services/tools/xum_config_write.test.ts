@@ -7,6 +7,7 @@ import * as jsonc from "jsonc-parser";
 
 const GLOBAL_WORKSPACE_ID = "workspace-global";
 import type { XumToolScope } from "@/common/types/toolScope";
+import type { XumConfigWriteToolArgs } from "@/common/types/tools";
 
 import { projectRegistrationLockFilePath } from "@/node/config/projectRegistrationLock";
 import { setAgentSandboxTargets } from "@/node/runtime/sandbox/agentSandboxTargets";
@@ -537,6 +538,97 @@ describe("mux_config_write", () => {
         expect(await fs.readFile(providersPath, "utf-8")).toBe(before);
       });
     });
+  });
+
+  // Delegated work (a sub-agent, a turn another agent sent, or any turn where a sub-agent's work
+  // runs) must not lift its own limits: drop its workspace's stamp or parent link, or schedule a
+  // heartbeat on its row. Like the agent sandbox, it writes no Xum config at all.
+  it("refuses every write from delegated work, and changes no file", async () => {
+    using xumHome = new TestTempDir("mux-config-write-delegated");
+    const row = (fields: Record<string, unknown>) => ({ path: "/tmp/src/project/ws", ...fields });
+    const stored = JSON.stringify({
+      projects: [
+        [
+          "/home/user/project",
+          {
+            workspaces: [
+              row({ id: "owner", name: "owner" }),
+              row({
+                id: "sub",
+                name: "sub",
+                parentWorkspaceId: "owner",
+                creatorWorkspaceId: "owner",
+              }),
+              row({
+                id: "made",
+                name: "made",
+                creatorWorkspaceId: "sub",
+                createdByDelegatedWork: true,
+              }),
+            ],
+          },
+        ],
+      ],
+    });
+    const configPath = path.join(xumHome.path, "config.json");
+    await fs.writeFile(configPath, stored);
+    const workspaceRow = (index: number, field: string) => [
+      "projects",
+      "0",
+      "1",
+      "workspaces",
+      String(index),
+      field,
+    ];
+    const tool = await createWriteTool(xumHome.path, "made");
+    const writes: XumConfigWriteToolArgs[] = [
+      {
+        file: "config",
+        operations: [{ op: "delete", path: workspaceRow(2, "createdByDelegatedWork") }],
+        confirm: true,
+      },
+      {
+        file: "config",
+        operations: [{ op: "delete", path: workspaceRow(1, "parentWorkspaceId") }],
+        confirm: true,
+      },
+      {
+        file: "config",
+        operations: [
+          {
+            op: "set",
+            path: workspaceRow(2, "heartbeat"),
+            value: { enabled: true, intervalMs: 1_800_000 },
+          },
+        ],
+        confirm: true,
+      },
+      {
+        file: "providers",
+        operations: [
+          { op: "set", path: ["anthropic", "baseUrl"], value: "http://example.invalid" },
+        ],
+        confirm: true,
+      },
+    ];
+    for (const args of writes) {
+      const config = createTestToolConfig(xumHome.path, {
+        workspaceId: "made",
+        xumScope: { type: "global", xumHome: xumHome.path },
+      });
+      const delegated = createXumConfigWriteTool({ ...config, delegatedWork: true });
+      const result = (await delegated.execute!(args, mockToolCallOptions)) as XumConfigWriteResult;
+      expect({ args, success: result.success }).toEqual({ args, success: false });
+    }
+    expect(await fs.readFile(configPath, "utf-8")).toBe(stored);
+    expect(await fs.stat(path.join(xumHome.path, "providers.jsonc")).catch(() => null)).toBeNull();
+    // The calibration: the same write from the user's own turn lands.
+    const own = (await tool.execute!(writes[0], mockToolCallOptions)) as XumConfigWriteResult;
+    expect(own.success).toBe(true);
+    const written = JSON.parse(await fs.readFile(configPath, "utf-8")) as {
+      projects: Array<[string, { workspaces: Array<Record<string, unknown>> }]>;
+    };
+    expect(written.projects[0][1].workspaces[2]).not.toHaveProperty("createdByDelegatedWork");
   });
 
   it("returns validation issues and does not write when schema validation fails", async () => {

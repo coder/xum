@@ -33,6 +33,7 @@ import type {
   StreamAbortReason,
   StreamDeltaEvent,
   StreamEndEvent,
+  StreamRewindEvent,
   StreamStartEvent,
   ToolCallDeltaEvent,
   ToolCallEndEvent,
@@ -59,6 +60,7 @@ export type TurnEngineEvent =
   | StreamDeltaEvent
   | StreamEndEvent
   | StreamAbortEvent
+  | StreamRewindEvent
   | ErrorEvent
   | UsageDeltaEvent
   | ToolCallStartEvent
@@ -193,9 +195,10 @@ export interface PreparedModelFallback {
 
 export interface ModelFallbackPrepareOptions {
   /**
-   * In-memory partial assistant turn to include when continuing after a
-   * mid-turn refusal. This must be cloned from the stream state before prepare()
-   * receives it so provider-message preparation cannot mutate live UI parts.
+   * The turn's tool calls that a mid-turn refusal kept, as one assistant
+   * message; absent when the refused response is discarded whole. This must be
+   * cloned from the stream state before prepare() receives it so
+   * provider-message preparation cannot mutate live UI parts.
    */
   continuation?: { assistantMessage: MuxMessage };
   /**
@@ -300,6 +303,11 @@ export interface StreamRequestConfig {
   streamCallSettings?: Omit<ResolvedCallSettingsOverrides, "maxOutputTokens">;
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   getQueuedInputStopCause?: () => QueuedInputStopCause | undefined;
+  /**
+   * Runs at each settled step before the queued-input stop check, so input that waits for the
+   * step boundary instead of cutting running tools can queue as the turn's successor.
+   */
+  queueSettledStepInput?: () => Promise<void>;
   /** Optional hook for callers that need chunk-level visibility during streaming. */
   onChunk?: StreamTextOnChunk;
   /** Optional hook for callers that need the live prepared step transcript. */
@@ -309,6 +317,8 @@ export interface StreamRequestConfig {
   /** Step 0's budget anchor: the previous turn's provider count (createTurnBudgetAnchor). */
   contextBudgetTurnAnchor?: TurnBudgetAnchor;
   toolPolicy?: ToolPolicy;
+  /** The launch policy the turn runs within, applied apart from toolPolicy (launchToolPolicy.ts). */
+  toolPolicyBound?: ToolPolicy | null;
   /**
    * Tool-search deferral state. Owned and mutated by
    * aiService/tool_catalog_search.execute; prepareStep reads it each step to

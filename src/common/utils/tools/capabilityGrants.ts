@@ -1,8 +1,6 @@
 /**
- * Tool-assembly enforcement of capability grants: the second of the two
- * enforcement points (the first is the sandbox bridge boundary in
- * src/node/services/ptc/toolBridge.ts). One vocabulary — CapabilityGrants —
- * drives both, replacing hard-coded posture sets with a filter.
+ * Tool-assembly enforcement of capability grants. One vocabulary —
+ * CapabilityGrants — replaces hard-coded posture sets with a filter.
  */
 
 import type { Tool } from "ai";

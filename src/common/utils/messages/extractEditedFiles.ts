@@ -13,9 +13,8 @@ interface FileEditToolOutput {
   success?: boolean;
   diff?: string;
   /**
-   * Kernel-retained records bound oversized diffs at a hunk boundary at
-   * capture (see boundRetainedEditDiff in ptc/types.ts) and flag the loss
-   * here; it propagates to FileEditDiff.truncated so consumers know the
+   * Kernel-retained records of older builds bound oversized diffs at a hunk
+   * boundary at capture and flag the loss here; it propagates to FileEditDiff.truncated so consumers know the
    * combined diff is incomplete.
    */
   diffTruncated?: boolean;

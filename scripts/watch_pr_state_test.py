@@ -229,7 +229,9 @@ class WatchPrStateTest(unittest.TestCase):
         result = self.watch(polls, *args, **env_extra)
         self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
         self.assertEqual(len(self.queries), len(polls), "one GraphQL query per poll")
-        self.assertTrue(all(seconds >= 60 for seconds in self.sleeps), self.sleeps)
+        # scripts/lib/poll_interval.sh: a 30 s floor plus up to MUX_PR_POLL_JITTER_SECS (10) of jitter.
+        jitter = int(env_extra.get("MUX_PR_POLL_JITTER_SECS", "10"))
+        self.assertTrue(all(30 <= seconds <= 30 + jitter for seconds in self.sleeps), self.sleeps)
         return result
 
     def test_queue_prints_first_poll_then_only_transitions_and_the_result(self):
@@ -250,7 +252,7 @@ class WatchPrStateTest(unittest.TestCase):
         self.assertEqual(self.result, "RESULT fail 101:merged 102:removed(failed_checks)")
         self.assertIn("pr102:", self.queries[2])
         self.assertNotIn("pr102:", self.queries[3], "a final PR is not read again")
-        self.assertEqual(self.sleeps, [60, 60, 60, 60])
+        self.assertEqual(len(self.sleeps), 4)
 
     def test_queue_all_merged_is_ok(self):
         self.assert_watch(0, [reply(queued(101, state="MERGED"), queued(102, state="MERGED"))], "101", "102", "--queue")
@@ -408,7 +410,9 @@ class WatchPrStateTest(unittest.TestCase):
         self.assertEqual(self.lines, ["#101 ready head 1111111"])
 
     def test_unstable_without_a_visual_cause_stays_pending(self):
-        self.assert_watch(3, [reply(checked(101, [check(), pixel("SUCCESS")], "UNSTABLE"))] * 2, "101", "--deadline-mins", "1")
+        self.assert_watch(
+            3, [reply(checked(101, [check(), pixel("SUCCESS")], "UNSTABLE"))] * 3, "101", "--deadline-mins", "1", MUX_PR_POLL_JITTER_SECS="0"
+        )
         self.assertEqual(self.lines, ["#101 pending head 1111111 checks passed, merge state UNSTABLE"])
 
     def test_conflicts_behind_drafts_closed_and_merged_are_final(self):
@@ -542,13 +546,19 @@ class WatchPrStateTest(unittest.TestCase):
         self.assertIn(own, result.stderr)
 
     def test_deadline_ends_the_watch_before_the_next_poll_would_pass_it(self):
-        self.assert_watch(3, [reply(queued(101, "QUEUED"))] * 4, "101", "--queue", "--deadline-mins", "3")
-        self.assertEqual(self.sleeps, [60, 60, 60])
+        self.assert_watch(3, [reply(queued(101, "QUEUED"))] * 7, "101", "--queue", "--deadline-mins", "3", MUX_PR_POLL_JITTER_SECS="0")
+        self.assertEqual(self.sleeps, [30] * 6)
         self.assertEqual(self.lines, ["#101 queued(queued) position 1"])
         self.assertEqual(self.result, "RESULT timeout 101:queued(queued)")
 
+    def test_pauses_between_polls_vary_within_the_floor_and_jitter(self):
+        # Watchers started together must drift apart: 11 pauses all equal has odds of 11**-10.
+        self.assert_watch(0, [reply(checked(101, None, "BLOCKED"))] * 11 + [reply(checked(101, [check()], "CLEAN"))], "101")
+        self.assertEqual(len(self.sleeps), 11)
+        self.assertGreater(len(set(self.sleeps)), 1, self.sleeps)
+
     def test_the_default_deadline_is_120_minutes(self):
-        self.assert_watch(3, [reply(queued(101, "QUEUED"))] * 3, "101", "--queue", WATCH_JUMP=str(120 * 60 - 120))
+        self.assert_watch(3, [reply(queued(101, "QUEUED"))] * 3, "101", "--queue", WATCH_JUMP=str(120 * 60 - 60), MUX_PR_POLL_JITTER_SECS="0")
         self.assertEqual(self.result, "RESULT timeout 101:queued(queued)")
 
     def test_an_unexpected_command_failure_still_ends_with_a_result(self):

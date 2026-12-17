@@ -54,7 +54,12 @@ describe("ask_user_question tool", () => {
     expect(
       await summaryOf({
         ...toolOptions("xumtool-1"),
-        context: bridgedCallContext({ started: () => Promise.resolve(), bashCall: BASH_CALL }),
+        context: bridgedCallContext({
+          started: () => Promise.resolve(),
+          isHeld: () => false,
+          answered: () => undefined,
+          bashCall: BASH_CALL,
+        }),
       })
     ).toContain("tool call xumtool-1");
     expect(await summaryOf(toolOptions("model-call"))).not.toContain("model-call");

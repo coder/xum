@@ -1,0 +1,6 @@
+{
+  // The oracle files alone, for the gap check's type check: `make test-oracles` passes it as
+  // --tsconfig, and scripts/oracles/affected.mjs narrows it to the oracle files of its check.
+  "extends": "./tsconfig.json",
+  "include": ["tests/oracles/**/*.oracle.ts"]
+}

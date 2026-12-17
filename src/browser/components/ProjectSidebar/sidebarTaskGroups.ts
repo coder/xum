@@ -1,5 +1,6 @@
 import { getTaskGroupMemberDepth } from "@/browser/components/sidebarItemLayout";
 import {
+  getCreatorWorkspaceId,
   isSidebarSubAgentRunning,
   isWorkspaceDelegatedActivityActive,
   type AgentRowRenderMeta,
@@ -68,7 +69,11 @@ export interface SidebarTaskGroupModel {
   allMembers: FrontendWorkspaceMetadata[];
   title: string;
   totalCount: number;
-  completedCount: number;
+  /**
+   * Members whose turn finished, or null when the rows cannot show it: a created best-of
+   * candidate's turn status lives in its creator's handle records, never on its row.
+   */
+  completedCount: number | null;
   runningCount: number;
   queuedCount: number;
   interruptedCount: number;
@@ -91,45 +96,54 @@ interface GroupDescriptor {
   storageKey: string;
 }
 
+/**
+ * Best-of candidates group under their creator: task(kind: "workspace", n)
+ * candidates are root rows with no parent, and a sub-agent's creator is its
+ * parent, so sub-agent groups keep their storage key.
+ */
+function getBestOfGroupDescriptor(
+  workspace: FrontendWorkspaceMetadata,
+  bestOfGroupId: string
+): GroupDescriptor | null {
+  const creatorWorkspaceId = getCreatorWorkspaceId(workspace);
+  if (!creatorWorkspaceId || (workspace.bestOf?.total ?? 1) < 2) {
+    return null;
+  }
+  return {
+    id: bestOfGroupId,
+    kind: "bestOf",
+    parentWorkspaceId: creatorWorkspaceId,
+    storageKey: `task:${creatorWorkspaceId}:${bestOfGroupId}`,
+  };
+}
+
 function getGroupDescriptor(
   workspace: FrontendWorkspaceMetadata,
   hasChildren: (workspaceId: string) => boolean
 ): GroupDescriptor | null {
-  const parentWorkspaceId = workspace.parentWorkspaceId;
-  if (!parentWorkspaceId) {
-    return null;
-  }
   // Leaf-only rule (D4): a member that spawned its own sub-agents falls out of
   // the group and renders as a normal subtree.
   if (hasChildren(workspace.id)) {
     return null;
   }
 
+  // bestOf grouping wins when both are present (D3).
   const bestOfGroupId = workspace.bestOf?.groupId;
   if (bestOfGroupId) {
-    if ((workspace.bestOf?.total ?? 1) < 2) {
-      return null;
-    }
-    return {
-      id: bestOfGroupId,
-      kind: "bestOf",
-      parentWorkspaceId,
-      storageKey: `task:${parentWorkspaceId}:${bestOfGroupId}`,
-    };
+    return getBestOfGroupDescriptor(workspace, bestOfGroupId);
   }
 
-  // bestOf grouping wins when both are present (D3).
+  const parentWorkspaceId = workspace.parentWorkspaceId;
   const workflowRunId = workspace.workflowTask?.runId;
-  if (workflowRunId) {
-    return {
-      id: workflowRunId,
-      kind: "workflow",
-      parentWorkspaceId,
-      storageKey: workflowGroupStorageKey(parentWorkspaceId, workflowRunId),
-    };
+  if (!parentWorkspaceId || !workflowRunId) {
+    return null;
   }
-
-  return null;
+  return {
+    id: workflowRunId,
+    kind: "workflow",
+    parentWorkspaceId,
+    storageKey: workflowGroupStorageKey(parentWorkspaceId, workflowRunId),
+  };
 }
 
 /**
@@ -198,6 +212,40 @@ function sortWorkflowMembers(members: FrontendWorkspaceMetadata[]): FrontendWork
  * gather non-contiguous members because steps spawn over time and interleave
  * with other rows (D5/D6).
  */
+/** A group's members by state. Live work wins over a retained report (a reawakened child). */
+function countTaskGroupMembers(
+  members: readonly FrontendWorkspaceMetadata[],
+  options: DelegatedActivityOptions
+): Pick<
+  SidebarTaskGroupModel,
+  "completedCount" | "runningCount" | "queuedCount" | "interruptedCount"
+> {
+  let completedCount = 0;
+  let runningCount = 0;
+  let queuedCount = 0;
+  let interruptedCount = 0;
+  for (const member of members) {
+    if (isWorkspaceDelegatedActivityActive(member, options)) {
+      runningCount += 1;
+    } else if (member.taskExecutionStatus === "queued" || member.taskStatus === "queued") {
+      queuedCount += 1;
+    } else if (hasCompletedAgentReport(member)) {
+      completedCount += 1;
+    } else if (member.taskStatus === "interrupted") {
+      interruptedCount += 1;
+    }
+  }
+  return {
+    // A created candidate (task(kind: "workspace"), no parent) never carries a report.
+    completedCount: members.some((member) => member.parentWorkspaceId == null)
+      ? null
+      : completedCount,
+    runningCount,
+    queuedCount,
+    interruptedCount,
+  };
+}
+
 export function computeSidebarTaskGroups(params: {
   /** Ordered rows the sidebar would render (visibility rules already applied). */
   rows: FrontendWorkspaceMetadata[];
@@ -207,17 +255,16 @@ export function computeSidebarTaskGroups(params: {
   hasActiveBashMonitor?: (workspaceId: string) => boolean;
   isWorkspaceLiveActive?: (workspaceId: string) => boolean;
 }): SidebarTaskGroupsResult {
-  const childrenByParentId = new Map<string, FrontendWorkspaceMetadata[]>();
+  // A member's created workspaces nest under it, sub-agents and task(kind: "workspace")
+  // targets alike, so either makes it a subtree.
+  const creatorIds = new Set<string>();
   for (const workspace of params.allRows) {
-    const parentId = workspace.parentWorkspaceId;
-    if (!parentId) {
-      continue;
+    const creatorId = getCreatorWorkspaceId(workspace);
+    if (creatorId != null) {
+      creatorIds.add(creatorId);
     }
-    const children = childrenByParentId.get(parentId) ?? [];
-    children.push(workspace);
-    childrenByParentId.set(parentId, children);
   }
-  const hasChildren = (workspaceId: string) => childrenByParentId.has(workspaceId);
+  const hasChildren = (workspaceId: string) => creatorIds.has(workspaceId);
 
   const descriptorsByStorageKey = new Map<string, GroupDescriptor>();
   const allMembersByStorageKey = new Map<string, FrontendWorkspaceMetadata[]>();
@@ -275,34 +322,13 @@ export function computeSidebarTaskGroups(params: {
       }
     }
 
-    let completedCount = 0;
-    let runningCount = 0;
-    let queuedCount = 0;
-    let interruptedCount = 0;
-    for (const member of allMembers) {
-      // A reawakened child retains its prior report while the private continuation runs. Live
-      // execution state must win over completed-report evidence so grouped rows stay active.
-      if (
-        isWorkspaceDelegatedActivityActive(member, {
-          isWorkspaceLiveActive: params.isWorkspaceLiveActive,
-          hasActiveBashMonitor: params.hasActiveBashMonitor,
-        })
-      ) {
-        runningCount += 1;
-        continue;
+    const { completedCount, runningCount, queuedCount, interruptedCount } = countTaskGroupMembers(
+      allMembers,
+      {
+        isWorkspaceLiveActive: params.isWorkspaceLiveActive,
+        hasActiveBashMonitor: params.hasActiveBashMonitor,
       }
-      if (member.taskExecutionStatus === "queued" || member.taskStatus === "queued") {
-        queuedCount += 1;
-        continue;
-      }
-      if (hasCompletedAgentReport(member)) {
-        completedCount += 1;
-        continue;
-      }
-      if (member.taskStatus === "interrupted") {
-        interruptedCount += 1;
-      }
-    }
+    );
     const hasActiveMember = runningCount > 0 || queuedCount > 0;
 
     let displayMembers: FrontendWorkspaceMetadata[];
@@ -353,11 +379,11 @@ export function computeSidebarTaskGroups(params: {
       allMembers,
       title,
       totalCount,
-      completedCount,
       runningCount,
       queuedCount,
       interruptedCount,
       hasActiveMember,
+      completedCount,
     });
     for (const member of allMembers) {
       memberGroupStorageKeyByWorkspaceId.set(member.id, storageKey);

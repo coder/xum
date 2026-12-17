@@ -64,12 +64,12 @@ export function processGroupGone(pgid: number): boolean {
 }
 
 /** Fields of a /proc/<pid>/stat line after the command name, which can hold spaces and parens. */
-function statFields(stat: string): string[] {
+export function statFields(stat: string): string[] {
   return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
 }
 
 /** How many /proc stat files one scan reads at once: each read holds a file descriptor. */
-const SCAN_READS_AT_ONCE = 32;
+export const SCAN_READS_AT_ONCE = 32;
 
 /** Whether group `pgid` holds `pid`, alive; undefined when the process is gone. */
 async function procGroupMember(pid: number, pgid: number): Promise<boolean | undefined> {

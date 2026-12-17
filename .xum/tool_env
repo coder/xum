@@ -144,18 +144,27 @@ if ! xum_use_nix_devshell_path; then
 	echo "warning: xum_use_nix_devshell_path failed unexpectedly; continuing with inherited PATH" >&2
 fi
 
+# The checkout this shell runs in. In an agent worktree XUM_PROJECT_PATH is the project's main
+# checkout, whose .tool-versions and node_modules can be months behind the worktree's own, so the
+# worktree's copies are the ones its commands must use. XUM_PROJECT_PATH serves outside a checkout.
+xum_checkout_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+
 # Restore vendored tools after nix devshell PATH rewriting replaces PATH entirely.
 # Prepend project-local bins first so vendored shims can be added last and remain highest priority.
-if [[ -n "${XUM_PROJECT_PATH:-}" && -d "${XUM_PROJECT_PATH}/node_modules/.bin" ]]; then
-	export PATH="${XUM_PROJECT_PATH}/node_modules/.bin:${PATH}"
-fi
+# A worktree without its own install uses the main checkout's bins.
+for xum_bin_root in "${xum_checkout_root}" "${XUM_PROJECT_PATH:-}"; do
+	if [[ -n "${xum_bin_root}" && -d "${xum_bin_root}/node_modules/.bin" ]]; then
+		export PATH="${xum_bin_root}/node_modules/.bin:${PATH}"
+		break
+	fi
+done
+unset xum_bin_root
 
 # Agent shells do not activate mise, so a host's default bun can differ from the .tool-versions
 # pin and fail tests in ways that look like regressions (agents kept hitting this). Put an
 # installed pinned bun first on PATH, or say which one is missing.
 xum_use_pinned_bun() {
-	local root="${XUM_PROJECT_PATH:-}"
-	[[ -n "${root}" && -f "${root}/.tool-versions" ]] || root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+	local root="${xum_checkout_root:-${XUM_PROJECT_PATH:-}}"
 	[[ -n "${root}" && -f "${root}/.tool-versions" ]] || return 0
 	local pin
 	pin="$(awk '$1 == "bun" { print $2 }' "${root}/.tool-versions")"
@@ -172,6 +181,7 @@ xum_use_pinned_bun() {
 	echo "warning: bun on PATH is not the pinned ${pin} (.tool-versions); run 'mise install bun@${pin}'" >&2
 }
 xum_use_pinned_bun
+unset xum_checkout_root
 
 if [[ -n "${XUM_VENDORED_BIN_DIR:-}" ]]; then
 	export PATH="${XUM_VENDORED_BIN_DIR}:${PATH}"

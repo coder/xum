@@ -1,13 +1,15 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fsPromises from "fs/promises";
 import path from "path";
 import type { SubagentGitPatchArtifact } from "@/common/utils/tools/toolDefinitions";
+import * as runtimeFactory from "@/node/runtime/runtimeFactory";
 import {
   getSubagentGitPatchArtifactsFilePath,
   getSubagentGitPatchMboxPath,
   readSubagentGitPatchArtifactsFile,
 } from "./subagentGitPatchArtifacts";
 import { projectWorkspace, saveWorkspaces } from "./taskService.testHarness";
+import { makeAgentTaskIntegrationFake } from "./taskWorkspaceSeam.testUtils";
 import {
   createWorkspaceServiceHarness,
   type WorkspaceServiceHarness,
@@ -108,6 +110,73 @@ describe("WorkspaceService remove rolls child patch artifacts into the parent", 
     ];
     expect(entry).toMatchObject({ childTaskId: "task-a", parentWorkspaceId: parentId });
     expect(entry?.projectArtifacts.map((project) => project.mboxPath)).toEqual([parentMbox]);
+  });
+
+  // A sub-agent's own workspace turns keep their targets' patches in its store. One still being
+  // generated when the sub-agent is removed must reach the parent settled: rolled up pending, its
+  // job would finish into the deleted session dir and leave the parent's copy pending for good.
+  test("rolls up a patch still generating into the store only once it settled", async () => {
+    await writeIndex(childDir, [
+      {
+        ...artifact("turn-target", childDir, 10, null),
+        status: "pending",
+        projectArtifacts: [
+          { projectPath: "/repo", projectName: "repo", storageKey, status: "pending" },
+        ],
+        readyProjectCount: 0,
+        totalCommitCount: 0,
+      },
+    ]);
+    harness.service.setAgentTaskIntegration(
+      makeAgentTaskIntegrationFake({
+        waitForPatchJobsOf: async (workspaceId: string) => {
+          if (workspaceId !== childId) return;
+          // The job settles: it writes its patch and its ready entry into the store.
+          await writeMbox(getSubagentGitPatchMboxPath(childDir, "turn-target", storageKey), "turn");
+          await writeIndex(childDir, [artifact("turn-target", childDir, 20)]);
+        },
+      })
+    );
+
+    await removeChild();
+
+    const entry = (await readSubagentGitPatchArtifactsFile(parentDir)).artifactsByChildTaskId[
+      "turn-target"
+    ];
+    expect(entry?.status).toBe("ready");
+    expect(
+      await fsPromises.readFile(
+        getSubagentGitPatchMboxPath(parentDir, "turn-target", storageKey),
+        "utf8"
+      )
+    ).toBe("turn");
+  });
+
+  // A workspace turn's target keeps no patch of its own, its owner's store does: removing the
+  // target while that patch is generating would delete the checkout the job reads.
+  test("waits for the patch jobs before it deletes the checkout", async () => {
+    const order: string[] = [];
+    const createRuntime = spyOn(runtimeFactory, "createRuntime").mockReturnValue({
+      deleteWorkspace: () => {
+        order.push("delete checkout");
+        return Promise.resolve({ success: true as const, deletedPath: "" });
+      },
+    } as unknown as ReturnType<typeof runtimeFactory.createRuntime>);
+    harness.service.setAgentTaskIntegration(
+      makeAgentTaskIntegrationFake({
+        waitForPatchJobsOf: (workspaceId: string) => {
+          if (workspaceId === childId) order.push("patch jobs settled");
+          return Promise.resolve();
+        },
+      })
+    );
+    try {
+      await removeChild();
+    } finally {
+      createRuntime.mockRestore();
+    }
+
+    expect(order).toEqual(["patch jobs settled", "delete checkout"]);
   });
 
   test("keeps a newer parent entry and replaces an older one", async () => {

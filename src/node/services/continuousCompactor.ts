@@ -19,7 +19,7 @@ import {
   type MuxMetadata,
 } from "@/common/types/message";
 import { selectRollingCut, type RollingCut } from "@/common/utils/compaction/rollingCut";
-import { estimateMuxMessageTokens } from "@/common/utils/messages/keepRecentTail";
+import { estimateMuxMessageTokens } from "@/common/utils/messages/messageTokenEstimate";
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
 import { stripModelProviderPrefixes } from "@/common/types/thinking";
 import {

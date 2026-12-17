@@ -1156,7 +1156,7 @@ describe("WorkspaceService registration-time plugin override sanitization", () =
     // entry survives on disk; the rollback must verify absence rather than
     // trust the resolved promise.
     const service = await makeService([{ id: "ws-stuck", path: "/tmp/proj" }]);
-    const removeSpy = spyOn(harness.config, "removeWorkspace").mockResolvedValue(undefined);
+    const removeSpy = spyOn(harness.config, "removeWorkspace").mockResolvedValue([]);
     const access = service as unknown as SanitizeAccess;
     expect(await access.rollbackUnsanitizedWorkspaceRegistration("ws-stuck")).toBe(false);
     removeSpy.mockRestore();

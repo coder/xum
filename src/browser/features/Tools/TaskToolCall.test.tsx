@@ -4,9 +4,7 @@ import { GlobalWindow } from "happy-dom";
 
 import { TooltipProvider } from "@/browser/components/Tooltip/Tooltip";
 
-import { createMuxMessage, type DisplayedMessage } from "@/common/types/message";
-import { buildDisplayedMessagesForMessage } from "@/browser/utils/messages/displayedMessageBuilder";
-import { NestedToolsContainer } from "./Shared/NestedToolsContainer";
+import type { DisplayedMessage } from "@/common/types/message";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import { computeTaskReportLinking } from "@/browser/utils/messages/taskReportLinking";
 import { pageToolText, type ToolTextPage } from "@/common/utils/tools/pageToolText";
@@ -14,6 +12,9 @@ import * as RealWorkspaceContextModule from "@/browser/contexts/WorkspaceContext
 import * as RealSubagentTranscriptDialogModule from "@/browser/features/Tools/SubagentTranscriptDialog";
 import * as RealElapsedTimeDisplayModule from "@/browser/features/Tools/Shared/ElapsedTimeDisplay";
 import * as RealProvidersConfigModule from "@/browser/hooks/useProvidersConfig";
+import * as RealWorkspaceStoreModule from "@/browser/stores/WorkspaceStore";
+import type { ParallelSlotWait } from "@/common/types/stream";
+import { formatParallelSlotWait } from "@/common/utils/tools/parallelSlotWait";
 import { createMappedAliasProvidersConfig, MAPPED_ALIAS_MODEL } from "@/browser/testUtils";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import { restoreModulesAfterSuite } from "../../../../tests/ui/moduleMocks";
@@ -23,7 +24,9 @@ let workspaceContextMock: {
   setSelectedWorkspace?: (selection: unknown) => void;
 } | null = null;
 let providersConfigMock: ProvidersConfigMap | null = null;
+let parallelSlotWaitMock: ParallelSlotWait | null = null;
 const realProvidersConfigModule = { ...RealProvidersConfigModule };
+const realWorkspaceStoreModule = { ...RealWorkspaceStoreModule };
 
 // Restore the real modules after this suite so the partial stubs cannot leak into later
 // suites that render the real components (e.g. AgentContext.test uses the real provider).
@@ -32,7 +35,13 @@ restoreModulesAfterSuite([
   ["@/browser/features/Tools/SubagentTranscriptDialog", { ...RealSubagentTranscriptDialogModule }],
   ["@/browser/features/Tools/Shared/ElapsedTimeDisplay", { ...RealElapsedTimeDisplayModule }],
   ["@/browser/hooks/useProvidersConfig", realProvidersConfigModule],
+  ["@/browser/stores/WorkspaceStore", { ...realWorkspaceStoreModule }],
 ]);
+// The waiting call's place comes from its workspace's live chat state.
+void mock.module("@/browser/stores/WorkspaceStore", () => ({
+  ...realWorkspaceStoreModule,
+  useTaskToolParallelSlotWait: () => parallelSlotWaitMock,
+}));
 void mock.module("@/browser/contexts/WorkspaceContext", () => ({
   useOptionalWorkspaceContext: () => workspaceContextMock,
   toWorkspaceSelection: (workspace: FrontendWorkspaceMetadata) => workspace,
@@ -145,6 +154,7 @@ describe("TaskToolCall", () => {
   afterEach(() => {
     workspaceContextMock = null;
     providersConfigMock = null;
+    parallelSlotWaitMock = null;
     cleanup();
     mock.restore();
     globalThis.window = originalWindow;
@@ -200,6 +210,28 @@ describe("TaskToolCall", () => {
 
     expect(setSelectedWorkspace).toHaveBeenCalledTimes(1);
     expect(setSelectedWorkspace.mock.calls[0][0]).toEqual(workspace);
+  });
+
+  test("shows a workspace task that waits for a parallel slot its place, until it stops waiting", () => {
+    const wait = { place: 2, running: 32, maxParallel: 32 };
+    const card = () => (
+      <TooltipProvider>
+        <TaskToolCall
+          workspaceId="workspace-1"
+          toolCallId="call-1"
+          args={workspaceTaskArgs}
+          status="executing"
+        />
+      </TooltipProvider>
+    );
+    parallelSlotWaitMock = wait;
+    const view = render(card());
+
+    expect(view.container.textContent).toContain(formatParallelSlotWait(wait));
+
+    parallelSlotWaitMock = null;
+    view.rerender(card());
+    expect(view.container.textContent).not.toContain(formatParallelSlotWait(wait));
   });
 
   test("prefers live workspace settings over the result snapshot", () => {
@@ -1515,68 +1547,6 @@ describe("TaskSendMessageToolCall", () => {
     );
     expect(view.getByRole("alert").textContent).toBe("Connection lost");
   });
-
-  test.each([
-    { ok: true, expectedStatus: "redacted" },
-    { ok: false, expectedStatus: "failed" },
-  ] as const)(
-    "renders compacted communication history without inventing delivery: $ok",
-    ({ ok, expectedStatus }) => {
-      const message = createMuxMessage("compacted", "assistant", "", undefined, [
-        {
-          type: "dynamic-tool",
-          toolCallId: "execution",
-          toolName: "code_execution",
-          input: { code: "// Send updates" },
-          state: "output-available",
-          output: {
-            success: true,
-            toolCalls: [
-              {
-                toolName: "task_send_message",
-                args: taskSendMessageArgs,
-                ok,
-                bytes: 64,
-                duration_ms: 1,
-              },
-              {
-                toolName: "agent_report",
-                args: { reportMarkdown: "Preserved findings" },
-                ok,
-                bytes: 32,
-                duration_ms: 1,
-              },
-            ],
-          },
-        },
-      ]);
-      const row = buildDisplayedMessagesForMessage({
-        message,
-        hasActiveStream: false,
-        isContextBoundaryMessage: () => false,
-      }).find((part) => part.type === "tool");
-      if (row?.type !== "tool" || !row.nestedCalls) throw new Error("Expected nested tool calls");
-      const view = render(
-        <TooltipProvider>
-          <NestedToolsContainer
-            calls={row.nestedCalls.map((call) => ({ ...call, input: call.input }))}
-          />
-        </TooltipProvider>
-      );
-      const statuses = view.getAllByRole("status");
-      expect(statuses).toHaveLength(2);
-      for (const status of statuses) {
-        expect(status.className).not.toContain("text-success-text");
-        expect(status.className.includes("text-danger")).toBe(expectedStatus === "failed");
-        expect(status.textContent).not.toContain("Result unavailable");
-      }
-      expect(view.getByText("Preserved findings")).toBeTruthy();
-      fireEvent.click(view.getByRole("button", { name: "Message to agent" }));
-      expect(view.getByRole("region", { name: "Message content" }).textContent).toBe(
-        taskSendMessageArgs.message
-      );
-    }
-  );
 
   test.each([null, undefined, { type: "json", value: null }].map((result) => ({ result })))(
     "does not claim delivery for a missing completed result: %j",

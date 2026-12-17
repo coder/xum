@@ -83,6 +83,7 @@ import {
 import { isWorkspaceRemovalTombstoned } from "@/node/services/workspaceRemoval";
 import { escapeXmlAttribute } from "@/node/services/artifactInteractions";
 import { log } from "@/node/services/log";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /** Per-request context required to resolve scope roots. */
 export interface MemoryScopeContext {
@@ -195,9 +196,9 @@ const CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f]/;
  * subtree (r21): the source exists and the exact destination doesn't, so the
  * existence checks alone accepted 'notes' -> 'notes/archive/notes' — the
  * filesystem rejects the move only AFTER store.rename mkdirs the destination
- * parent INSIDE the source (pollution), and a staged proposal consumed the
- * approved set at apply. Shared verbatim by validateMutation and the real
- * rename handler (round-19/20 zero-drift doctrine; both have store access).
+ * parent INSIDE the source (pollution). Shared verbatim by validateMutation
+ * and the real rename handler (round-19/20 zero-drift doctrine; both have
+ * store access).
  *
  * Two layers (r22): the lexical segment comparison ('notes-x' must not match
  * 'notes') is a cheap first check, but it trusts SPELLING — on a
@@ -239,7 +240,7 @@ async function assertRenameDestinationOutsideDirSource(args: {
   // whose real path is the source or sits underneath it. The inode identity
   // check stays as well: bind-mount style aliases can share dev+ino while
   // resolving to different real paths.
-  const sourceReal = await fsPromises.realpath(args.store.physicalPath(args.sourceRelPath));
+  const sourceReal = await realpathKeepingBackslash(args.store.physicalPath(args.sourceRelPath));
   const segments = args.destRelPath.split("/");
   for (let depth = 1; depth <= segments.length; depth++) {
     const ancestorRel = segments.slice(0, depth).join("/");
@@ -254,7 +255,7 @@ async function assertRenameDestinationOutsideDirSource(args: {
     if (ancestorStat.dev === sourceStat.dev && ancestorStat.ino === sourceStat.ino) {
       refuse();
     }
-    const ancestorReal = await fsPromises.realpath(ancestorPhysical);
+    const ancestorReal = await realpathKeepingBackslash(ancestorPhysical);
     if (ancestorReal === sourceReal || ancestorReal.startsWith(sourceReal + path.sep)) {
       refuse();
     }
@@ -793,7 +794,7 @@ class LocalMemoryStore implements MemoryStore {
   async assertContained(relPath: string): Promise<void> {
     let realRoot: string;
     try {
-      realRoot = await fsPromises.realpath(this.physicalRoot);
+      realRoot = await realpathKeepingBackslash(this.physicalRoot);
     } catch {
       // Missing root (read paths never create it): nothing exists under a
       // nonexistent root, so there is nothing to escape — lookups simply
@@ -805,7 +806,7 @@ class LocalMemoryStore implements MemoryStore {
     let candidate = this.abs(relPath);
     for (;;) {
       try {
-        const real = await fsPromises.realpath(candidate);
+        const real = await realpathKeepingBackslash(candidate);
         if (!isPathWithinRoot(realRoot, real, path)) {
           throw new MemoryCommandError(
             `Path escapes the memory root (symlinks are not allowed to point outside)`
@@ -2780,7 +2781,7 @@ export class MemoryService extends EventEmitter {
    * write; a mutation that already committed always journals (mutation → row
    * → ack) so rollback lineage stays intact. Two teardown signals:
    *
-   * - The caller's abort signal (r59): consolidation/refine passes receive no
+   * - The caller's abort signal (r59): consolidation passes receive no
    *   hard tool cancellation — an execution wedged in pre-commit I/O (e.g. a
    *   named pipe under a memory root) is detached by the caller's bounded
    *   drain, and once the I/O unblocks after workspace teardown it would
@@ -3208,7 +3209,6 @@ export class MemoryService extends EventEmitter {
     insertText: string,
     actor: MemoryActor,
     toolCallId?: string,
-    expectedFingerprint?: string,
     abortSignal?: AbortSignal,
     options?: MemoryWriteOptions
   ): Promise<MemoryCommandResult> {
@@ -3217,20 +3217,6 @@ export class MemoryService extends EventEmitter {
       const scope = this.requireFilePath(parsed, virtualPath);
       const store = await this.resolveStore(ctx, scope, parsed.relPath);
       return withTargetMutationLock(this.config.rootDir, this.storeLockKey(store), async () => {
-        // r58: staged refine inserts were approved against the target's
-        // staging-time contents — the numeric line position carries no
-        // content anchor, so a file edited between staging and apply would
-        // accept the insert at a now-different location and silently modify
-        // the wrong section. Verified INSIDE the mutation lock (mirrors
-        // deletePath's r55 guard).
-        if (expectedFingerprint !== undefined) {
-          const currentFingerprint = await fingerprintPhysicalSubtree(store, parsed.relPath);
-          if (currentFingerprint !== expectedFingerprint) {
-            throw new MemoryCommandError(
-              `${virtualPath} changed since this proposal was staged; run /refine again to restage`
-            );
-          }
-        }
         const content = await this.readTextFileForEdit(store, parsed.relPath, virtualPath);
         const inserted = computeInsertUpdate(content, insertLine, insertText);
         const updated = withCheckedSources(content, inserted.updated, options);
@@ -3266,10 +3252,10 @@ export class MemoryService extends EventEmitter {
    * path/arg/occurrence checks as the real command and simulates the
    * RESULTING file against the size cap (reading the current target for
    * state-dependent commands) without writing, journaling, or recording
-   * usage. Used by refine staging so a proposal the write path would reject
-   * can never be staged, rendered, and approved. Advisory by design: no
-   * mutation lock is taken (the state can change between staging and apply,
-   * where the real command re-validates authoritatively). `options` takes the
+   * usage. Used by consolidation dry runs so a preview never shows as
+   * accepted an edit the write path would reject. Advisory by design: no
+   * mutation lock is taken (the state can change before a real run, where
+   * the real command re-validates authoritatively). `options` takes the
    * write's own rails, so a dry run refuses what the guarded write would.
    */
   async validateMutation(
@@ -3381,31 +3367,11 @@ export class MemoryService extends EventEmitter {
     return result.success ? { ok: true } : { ok: false, error: result.error };
   }
 
-  /**
-   * Deterministic fingerprint of a mutation target's CURRENT physical state
-   * (r55 deletes, r58 inserts): sha256 over the sorted subtree listing
-   * (path + entry kind + per-file content hash). Unlike captureDeleteInverse
-   * this walk is lenient — symlinks, dotfiles, and binary files hash as
-   * opaque markers instead of failing — because the fingerprint only needs
-   * to DETECT change between /refine staging and apply, not represent the
-   * subtree losslessly. Staging computes it unlocked; deletePath/insert
-   * recompute it INSIDE the target mutation lock and refuse on mismatch
-   * (a delete has no command-level conflict semantics; an insert's numeric
-   * line position silently lands in the wrong place on edited contents).
-   */
-  async fingerprintMutationTarget(ctx: MemoryScopeContext, virtualPath: string): Promise<string> {
-    const parsed = parseMemoryPath(virtualPath);
-    const scope = this.requireFilePath(parsed, virtualPath);
-    const store = await this.resolveStore(ctx, scope, parsed.relPath);
-    return fingerprintPhysicalSubtree(store, parsed.relPath);
-  }
-
   async deletePath(
     ctx: MemoryScopeContext,
     virtualPath: string,
     actor: MemoryActor,
     toolCallId?: string,
-    expectedFingerprint?: string,
     abortSignal?: AbortSignal,
     options?: { rejectPinned?: boolean } & MemoryWriteOptions
   ): Promise<MemoryCommandResult> {
@@ -3420,19 +3386,6 @@ export class MemoryService extends EventEmitter {
         }
         if (options?.rejectPinned === true) {
           await this.assertNotPinnedForRemoval(ctx, scope, parsed.relPath, virtualPath);
-        }
-        // r55: staged refine deletes were approved against the target's
-        // staging-time state — a target edited between staging and apply
-        // must refuse rather than silently destroying the newer contents.
-        // Verified INSIDE the mutation lock so no writer can land between
-        // the check and the removal below.
-        if (expectedFingerprint !== undefined) {
-          const currentFingerprint = await fingerprintPhysicalSubtree(store, parsed.relPath);
-          if (currentFingerprint !== expectedFingerprint) {
-            throw new MemoryCommandError(
-              `${virtualPath} changed since this proposal was staged; run /refine again to restage`
-            );
-          }
         }
         // Prior contents must be captured before removal; the row itself is
         // written after the mutation succeeds and before it is acknowledged.
@@ -3833,42 +3786,8 @@ function sha256Hex(content: string): string {
 }
 
 /**
- * Deterministic, lenient hash of a physical subtree for delete-target change
- * detection (r55/r58, see MemoryService.fingerprintMutationTarget). Sorted walk;
- * each entry contributes its rel path + kind (+ content hash for regular
- * files); an absent target hashes as a distinct sentinel. Never throws on
- * unrepresentable entries — symlinks/sockets hash as opaque "other" markers.
- */
-async function fingerprintPhysicalSubtree(store: MemoryStore, relPath: string): Promise<string> {
-  const entries: string[] = [];
-  const visit = async (rel: string): Promise<void> => {
-    let stat;
-    try {
-      stat = await fsPromises.lstat(store.physicalPath(rel));
-    } catch {
-      entries.push(`${rel}\u0000absent`);
-      return;
-    }
-    if (stat.isFile()) {
-      const content = await fsPromises.readFile(store.physicalPath(rel));
-      entries.push(`${rel}\u0000file\u0000${createHash("sha256").update(content).digest("hex")}`);
-    } else if (stat.isDirectory()) {
-      entries.push(`${rel}\u0000dir`);
-      const names = (await fsPromises.readdir(store.physicalPath(rel))).sort();
-      for (const name of names) {
-        await visit(`${rel}/${name}`);
-      }
-    } else {
-      entries.push(`${rel}\u0000other`);
-    }
-  };
-  await visit(relPath);
-  return sha256Hex(entries.join("\n"));
-}
-
-/**
  * Pure update computations shared by the mutating commands and
- * validateMutation, so staging-time validation can never drift from what the
+ * validateMutation, so dry-run validation can never drift from what the
  * real write path enforces. Both throw MemoryCommandError with the exact
  * write-path messages.
  */

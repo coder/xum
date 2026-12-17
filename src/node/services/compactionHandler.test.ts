@@ -1169,6 +1169,118 @@ describe("CompactionHandler", () => {
       expect(appendedMsg.metadata?.compactionEpoch).toBe(1);
     });
 
+    // A row at 1e300 counts for nothing when history allocates the next sequence (1e300 + 1 is
+    // 1e300), so the boundary takes the one after the newest safe row and must still commit.
+    describe("with a persisted row at 1e300", () => {
+      const appendHugeRow = () =>
+        fsPromises.appendFile(
+          historyPath,
+          JSON.stringify({
+            ...createMuxMessage("assistant-huge", "assistant", "Huge", { historySequence: 1e300 }),
+            workspaceId,
+          }) + "\n"
+        );
+      const boundarySequences = async () =>
+        (await historyRows())
+          .filter((row) => row.metadata?.compactionBoundary === true)
+          .map((row) => row.metadata?.historySequence);
+
+      it("handleCompletion commits the boundary after the newest safe sequence", async () => {
+        await seedHistory(
+          createMuxMessage("user-1", "user", "Earlier", { historySequence: 4 }),
+          createMuxMessage("req-1", "user", "Please summarize", {
+            historySequence: 5,
+            muxMetadata: { type: "compaction-request", rawCommand: "/compact", parsed: {} },
+          })
+        );
+        await appendHugeRow();
+
+        expect(await handler.handleCompletion(createStreamEndEvent("Summary"))).toBe(true);
+        expect(await boundarySequences()).toEqual([6]);
+      });
+
+      it("appendHeartbeatContextResetBoundary commits the boundary after the newest safe sequence", async () => {
+        await seedHistory(createMuxMessage("user-1", "user", "Earlier", { historySequence: 4 }));
+        await appendHugeRow();
+
+        const result = await handler.appendHeartbeatContextResetBoundary({
+          boundaryText: "Heartbeat context reset boundary",
+          pendingFollowUp: { text: "heartbeat follow-up", model: "openai:gpt-4o", agentId: "exec" },
+        });
+
+        expect(result.success).toBe(true);
+        expect(await boundarySequences()).toEqual([5]);
+      });
+
+      it("the next compaction's epoch holds the rows after a boundary at 1e300", async () => {
+        const onCompactionComplete = mock((_metadata: CompactionCompletionMetadata) => undefined);
+        handler = new CompactionHandler({
+          workspaceId,
+          historyService,
+          sessionDir,
+          telemetryService,
+          emitter: mockEmitter,
+          onCompactionComplete,
+        });
+        await seedHistory(createMuxMessage("old-user", "user", "Previous epoch"));
+        await fsPromises.appendFile(
+          historyPath,
+          JSON.stringify({
+            ...createMuxMessage("old-summary", "assistant", "Previous summary", {
+              historySequence: 1e300,
+              compacted: "user",
+              compactionBoundary: true,
+              compactionEpoch: 1,
+            }),
+            workspaceId,
+          }) + "\n"
+        );
+        await seedHistory(
+          createMuxMessage("epoch-user", "user", "Current epoch"),
+          createCompactionRequest()
+        );
+
+        expect(await handler.handleCompletion(createStreamEndEvent("Summary"))).toBe(true);
+        const metadata = onCompactionComplete.mock.calls[0]?.[0];
+        assert(metadata !== undefined, "compaction must report its completion");
+        const epoch = await historyService.getMessagesForCompactionEpoch(workspaceId, metadata);
+        if (!epoch.success) throw new Error(epoch.error);
+        expect(epoch.data.messages.map((message) => message.id)).toEqual(["epoch-user"]);
+      });
+    });
+
+    it("an epoch read after its previous boundary was deleted holds only that epoch's rows", async () => {
+      const onCompactionComplete = mock((_metadata: CompactionCompletionMetadata) => undefined);
+      handler = new CompactionHandler({
+        workspaceId,
+        historyService,
+        sessionDir,
+        telemetryService,
+        emitter: mockEmitter,
+        onCompactionComplete,
+      });
+      await seedHistory(
+        createMuxMessage("old-user", "user", "Previous epoch"),
+        createCompactionRequest("req-1")
+      );
+      expect(await handler.handleCompletion(createStreamEndEvent("First summary"))).toBe(true);
+      await seedHistory(
+        createMuxMessage("epoch-user", "user", "Current epoch"),
+        createCompactionRequest("req-2")
+      );
+      expect(await handler.handleCompletion(createStreamEndEvent("Second summary"))).toBe(true);
+      const [previous, metadata] = onCompactionComplete.mock.calls.map(
+        ([completion]) => completion
+      );
+      assert(previous !== undefined && metadata !== undefined, "both compactions must complete");
+
+      const deleted = await historyService.deleteMessage(workspaceId, previous.summaryMessageId);
+      if (!deleted.success) throw new Error(deleted.error);
+      const epoch = await historyService.getMessagesForCompactionEpoch(workspaceId, metadata);
+      if (!epoch.success) throw new Error(epoch.error);
+      expect(epoch.data.messages.map((message) => message.id)).toEqual(["epoch-user"]);
+    });
+
     it("should derive next compaction epoch from legacy compacted summaries", async () => {
       const legacySummary = createMuxMessage("summary-legacy", "assistant", "Older summary", {
         historySequence: 2,
@@ -1844,64 +1956,33 @@ describe("CompactionHandler", () => {
     });
   });
 
-  describe("RLM keep-recent tail", () => {
-    const createStampedCompactionRequest = (id: string, startHistorySequence: number): MuxMessage =>
-      createMuxMessage(id, "user", "Please summarize the conversation", {
-        muxMetadata: {
-          type: "compaction-request",
-          rawCommand: "/compact",
-          parsed: {},
-          keepRecentTail: { startHistorySequence },
-        },
-      });
+  describe("continuous compaction tail copies", () => {
+    const buildCopies = (tail: MuxMessage[]): MuxMessage[] =>
+      handler.buildContinuousCompactionRows({
+        messages: tail,
+        text: "Summary",
+        model: "anthropic:claude-x",
+        tail,
+        systemMessageTokens: 0,
+        attachmentTokens: 0,
+      }).copies;
 
-    it("re-appends sanitized tail copies after the boundary for stamped requests", async () => {
-      const onCompactionComplete = mock((_metadata: CompactionCompletionMetadata) => undefined);
-      handler = new CompactionHandler({
-        workspaceId,
-        historyService,
-        sessionDir,
-        telemetryService,
-        emitter: mockEmitter,
-        onCompactionComplete,
-      });
-
+    it("gives each copy a fresh ID, the copy marker and no usage", () => {
       const tailAssistant = createMuxMessage("a1", "assistant", "tail answer", {
         model: "claude-x",
         usage: { inputTokens: 500, outputTokens: 100, totalTokens: 600 },
         contextUsage: { inputTokens: 500, outputTokens: 100, totalTokens: 600 },
       });
-      await seedHistory(
-        createMuxMessage("u0", "user", "old head question"),
-        createMuxMessage("a0", "assistant", "old head answer"),
-        createMuxMessage("u1", "user", "tail question"),
-        tailAssistant,
-        // seedHistory assigns sequences 0..4; the tail starts at u1 (seq 2).
-        createStampedCompactionRequest("compact-req", 2)
-      );
+      const copies = buildCopies([createMuxMessage("u1", "user", "tail question"), tailAssistant]);
 
-      const handled = await handler.handleCompletion(createStreamEndEvent("Summary"));
-      expect(handled).toBe(true);
-
-      const epochResult = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      if (!epochResult.success) throw new Error(epochResult.error);
-      const epoch = epochResult.data;
-
-      // [boundary summary, copy(u1), copy(a1)] — the tail rides after the boundary.
-      expect(epoch).toHaveLength(3);
-      expect(epoch[0].metadata?.compactionBoundary).toBe(true);
-      expect(epoch[1].role).toBe("user");
-      expect(epoch[2].role).toBe("assistant");
-      // History round-trips normalize parts (adds state markers), so compare content.
-      expect(epoch[1].parts).toMatchObject([{ type: "text", text: "tail question" }]);
-      expect(epoch[2].parts).toMatchObject([{ type: "text", text: "tail answer" }]);
-
-      for (const copy of epoch.slice(1)) {
-        // Fresh IDs + durable marker, UI-hidden synthetic.
+      expect(copies.map((copy) => copy.parts)).toMatchObject([
+        [{ type: "text", text: "tail question" }],
+        [{ type: "text", text: "tail answer" }],
+      ]);
+      for (const copy of copies) {
         expect(copy.id.startsWith("rlm-tail-")).toBe(true);
         expect(copy.metadata?.rlmPreservedTailCopy).toBe(true);
         expect(copy.metadata?.synthetic).toBe(true);
-        expect(copy.metadata?.uiVisible).toBeUndefined();
         // Usage/cost metadata must be stripped so rebuilds never double-count.
         expect(copy.metadata?.usage).toBeUndefined();
         expect(copy.metadata?.contextUsage).toBeUndefined();
@@ -1909,172 +1990,26 @@ describe("CompactionHandler", () => {
         expect(copy.metadata?.compactionBoundary).toBeUndefined();
       }
       // Informational metadata survives.
-      expect(epoch[2].metadata?.model).toBe("claude-x");
-
-      const metadata = onCompactionComplete.mock.calls[0]?.[0];
-      expect(metadata?.preservedTailMessageCount).toBe(2);
+      expect(copies[1].metadata?.model).toBe("claude-x");
     });
 
-    it("removes Anthropic replay data from tail copies and keeps other providers' reasoning", async () => {
-      // Preserved thinking: the tail's signed thinking is bound to the pre-summary
-      // prefix, so replaying it after the boundary would be rejected or dropped.
-      handler = new CompactionHandler({
-        workspaceId,
-        historyService,
-        sessionDir,
-        telemetryService,
-        emitter: mockEmitter,
-      });
-
-      const signed = (text: string) => ({
-        type: "reasoning" as const,
-        text,
-        providerOptions: { anthropic: { signature: `sig-${text}` } },
-      });
-      const anthropicAnswer = createMuxMessage("a1", "assistant", "", {
-        model: "anthropic:claude-x",
-        stepStartPartIndices: [0, 2],
-      });
-      anthropicAnswer.parts = [
-        signed("plan"),
-        {
-          type: "dynamic-tool",
-          toolCallId: "call-1",
-          toolName: "bash",
-          state: "output-available",
-          input: { script: "ls" },
-          output: { success: true },
-        },
-        signed("review"),
-        { type: "text", text: "tail answer" },
-      ];
-      const thinkingOnly = createMuxMessage("a2", "assistant", "", { partial: true });
-      thinkingOnly.parts = [signed("interrupted")];
-      const openaiAnswer = createMuxMessage("a3", "assistant", "openai answer", {
-        model: "openai:gpt-x",
-      });
-      openaiAnswer.parts.unshift({
-        type: "reasoning",
-        text: "openai thoughts",
-        providerOptions: { openai: { itemId: "rs_1", reasoningEncryptedContent: "enc" } },
-      });
-      await seedHistory(
-        createMuxMessage("u0", "user", "old head question"),
-        createMuxMessage("a0", "assistant", "old head answer"),
-        createMuxMessage("u1", "user", "tail question"),
-        anthropicAnswer,
-        thinkingOnly,
-        createMuxMessage("u2", "user", "follow-up"),
-        openaiAnswer,
-        createStampedCompactionRequest("compact-req", 2)
-      );
-
-      expect(await handler.handleCompletion(createStreamEndEvent("Summary"))).toBe(true);
-
-      const epochResult = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      if (!epochResult.success) throw new Error(epochResult.error);
-      const copies = epochResult.data.slice(1);
-      // Every tail row gets a copy with all its parts, so step indices still match.
-      expect(copies.map((copy) => copy.parts.length)).toEqual([1, 4, 1, 1, 2]);
-      expect(copies[1].metadata?.stepStartPartIndices).toEqual([0, 2]);
-      expect(copies[1].parts[2]).toEqual({ type: "reasoning", text: "review" });
-      expect(copies[2].parts).toEqual([{ type: "reasoning", text: "interrupted" }]);
-      expect(JSON.stringify(copies)).not.toContain("sig-");
-      expect(copies[4].parts[0]).toMatchObject({
-        type: "reasoning",
-        providerOptions: { openai: { itemId: "rs_1", reasoningEncryptedContent: "enc" } },
-      });
-      // The originals above the boundary keep their signatures.
-      const full = await historyService.getLastMessages(workspaceId, 20);
-      if (!full.success) throw new Error(full.error);
-      const original = full.data.find((row) => row.id === "a1");
-      expect(original?.parts[0]).toMatchObject({
-        providerOptions: { anthropic: { signature: "sig-plan" } },
-      });
-    });
-
-    it("never copies model-hidden plan-review record rows into the preserved tail", async () => {
-      // Record rows are UI state that no provider request ever contains; a copy behind the
-      // boundary would only duplicate hidden state (and the projection ignores copies anyway).
-      handler = new CompactionHandler({
-        workspaceId,
-        historyService,
-        sessionDir,
-        telemetryService,
-        emitter: mockEmitter,
-      });
-
-      const record = createMuxMessage("plan-review-1", "user", "<mux_plan_review>…", {
-        synthetic: true,
-        muxMetadata: { type: "plan-review", kind: "resolve", recordId: "rec", threadId: "thr" },
-      });
-      await seedHistory(
-        createMuxMessage("u0", "user", "old head question"),
-        createMuxMessage("a0", "assistant", "old head answer"),
-        createMuxMessage("u1", "user", "tail question"),
-        createMuxMessage("a1", "assistant", "tail answer"),
-        record,
-        // seedHistory assigns sequences 0..5; the tail starts at u1 (seq 2).
-        createStampedCompactionRequest("compact-req", 2)
-      );
-
-      expect(await handler.handleCompletion(createStreamEndEvent("Summary"))).toBe(true);
-
-      const epochResult = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      if (!epochResult.success) throw new Error(epochResult.error);
-      const copies = epochResult.data.filter((row) => row.metadata?.rlmPreservedTailCopy === true);
-      expect(copies.map((copy) => copy.role)).toEqual(["user", "assistant"]);
-      expect(copies.some((copy) => copy.metadata?.muxMetadata?.type === "plan-review")).toBe(false);
-    });
-
-    it("keeps a tail user row's prompt-hook context on its copy", async () => {
-      // Codex PRRT_kwDOPxxmWM6rPqxI: the copy is what later requests send, and the context
-      // renders from its metadata.
-      handler = new CompactionHandler({
-        workspaceId,
-        historyService,
-        sessionDir,
-        telemetryService,
-        emitter: mockEmitter,
-      });
+    it("keeps a tail user row's prompt-hook context on its copy", () => {
+      // The copy is what later requests send, and the context renders from its metadata.
       const pluginHookContext = [{ pluginId: "guard", text: "Ask for a repro first." }];
       const tailUser = createMuxMessage("u1", "user", "tail question", { pluginHookContext });
-      // chat.jsonl is untrusted: a corrupted extra entry is not copied (PRRT_kwDOPxxmWM6sTcvx).
+      // chat.jsonl is untrusted: a corrupted extra entry is not copied.
       Reflect.set(tailUser.metadata ?? {}, "pluginHookContext", [
         ...pluginHookContext,
         { pluginId: 1, text: "x" },
       ]);
-      await seedHistory(
-        createMuxMessage("u0", "user", "old head question"),
-        createMuxMessage("a0", "assistant", "old head answer"),
-        tailUser,
-        createMuxMessage("a1", "assistant", "tail answer"),
-        createStampedCompactionRequest("compact-req", 2)
-      );
-
-      expect(await handler.handleCompletion(createStreamEndEvent("Summary"))).toBe(true);
-
-      const epochResult = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      if (!epochResult.success) throw new Error(epochResult.error);
-      const userCopy = epochResult.data.find(
-        (row) => row.metadata?.rlmPreservedTailCopy === true && row.role === "user"
-      );
-      expect(userCopy?.metadata?.pluginHookContext).toEqual(pluginHookContext);
+      const [userCopy] = buildCopies([tailUser, createMuxMessage("a1", "assistant", "answer")]);
+      expect(userCopy.metadata?.pluginHookContext).toEqual(pluginHookContext);
     });
 
-    it("rewrites MCP snapshot invoking IDs to the copy IDs of LATER tail rows", async () => {
-      // MCP snapshot rows precede the user row they expand, so the invoking
-      // row's copy ID must be preassigned before any copy is built — a
-      // forward single-pass map would preserve the archived original ID and
-      // request-time orphan filtering would drop the snapshot.
-      handler = new CompactionHandler({
-        workspaceId,
-        historyService,
-        sessionDir,
-        telemetryService,
-        emitter: mockEmitter,
-      });
-
+    it("rewrites MCP snapshot invoking IDs to the copy IDs of later tail rows", () => {
+      // MCP snapshot rows precede the user row they expand, so the invoking row's copy ID must
+      // be preassigned before any copy is built: a forward single-pass map would keep the
+      // archived original ID and request-time orphan filtering would drop the snapshot.
       const snapshotRow = createMuxMessage("mcp-snap-1", "user", "prompt body", {
         synthetic: true,
         mcpPromptSnapshot: {
@@ -2084,123 +2019,17 @@ describe("CompactionHandler", () => {
           invokingMessageId: "u1",
         },
       });
-      await seedHistory(
-        createMuxMessage("u0", "user", "old head question"),
-        createMuxMessage("a0", "assistant", "old head answer"),
+      const [snapshotCopy, invokingCopy] = buildCopies([
         snapshotRow,
         createMuxMessage("u1", "user", "/mcp srv p"),
         createMuxMessage("a1", "assistant", "prompt answer"),
-        // Tail starts at the snapshot row (seq 2).
-        createStampedCompactionRequest("compact-req", 2)
-      );
-
-      const handled = await handler.handleCompletion(createStreamEndEvent("Summary"));
-      expect(handled).toBe(true);
-
-      const epochResult = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      if (!epochResult.success) throw new Error(epochResult.error);
-      const epoch = epochResult.data;
-
-      // [boundary, copy(snapshot), copy(u1), copy(a1)]
-      expect(epoch).toHaveLength(4);
-      const snapshotCopy = epoch[1];
-      const invokingCopy = epoch[2];
-      expect(snapshotCopy.metadata?.mcpPromptSnapshot).toBeDefined();
-      // The pairing must point at the invoking row's COPY, not the archived
-      // original — this is the forward-reference the preassignment fixes.
+      ]);
       expect(snapshotCopy.metadata?.mcpPromptSnapshot?.invokingMessageId).toBe(invokingCopy.id);
-      expect(invokingCopy.id.startsWith("rlm-tail-")).toBe(true);
-    });
-
-    it("keeps default whole-epoch behavior for unstamped requests (RLM off)", async () => {
-      const onCompactionComplete = mock((_metadata: CompactionCompletionMetadata) => undefined);
-      handler = new CompactionHandler({
-        workspaceId,
-        historyService,
-        sessionDir,
-        telemetryService,
-        emitter: mockEmitter,
-        onCompactionComplete,
-      });
-      await seedHistory(
-        createMuxMessage("u0", "user", "question"),
-        createMuxMessage("a0", "assistant", "answer"),
-        createCompactionRequest("compact-req")
-      );
-
-      const handled = await handler.handleCompletion(createStreamEndEvent("Summary"));
-      expect(handled).toBe(true);
-
-      const epochResult = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      if (!epochResult.success) throw new Error(epochResult.error);
-      // Only the boundary summary — no tail copies.
-      expect(epochResult.data).toHaveLength(1);
-      expect(epochResult.data[0].metadata?.compactionBoundary).toBe(true);
-
-      const metadata = onCompactionComplete.mock.calls[0]?.[0];
-      expect(metadata?.preservedTailMessageCount).toBe(0);
-    });
-
-    it("commits the boundary and tail all-or-nothing: a failed commit leaves no boundary", async () => {
-      // The boundary write seals the previous epoch and the summarizer already
-      // excluded the stamped tail rows — a boundary that became durable without
-      // its full tail would permanently drop the suffix from provider context.
-      // The commit is one atomic history operation: on failure NOTHING lands.
-      const onCompactionComplete = mock((_metadata: CompactionCompletionMetadata) => undefined);
-      handler = new CompactionHandler({
-        workspaceId,
-        historyService,
-        sessionDir,
-        telemetryService,
-        emitter: mockEmitter,
-        onCompactionComplete,
-      });
-      await seedHistory(
-        createMuxMessage("u0", "user", "old head question"),
-        createMuxMessage("a0", "assistant", "old head answer"),
-        createMuxMessage("u1", "user", "tail question"),
-        createMuxMessage("a1", "assistant", "tail answer"),
-        createStampedCompactionRequest("compact-req", 2)
-      );
-
-      failBoundaryCommit("injected commit failure");
-
-      await handler.handleCompletion(createStreamEndEvent("Summary"));
-
-      // No boundary and no partial tail copies: the original epoch is intact
-      // and the compaction never reported completion.
-      const epochResult = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      if (!epochResult.success) throw new Error(epochResult.error);
-      expect(epochResult.data.some((m) => m.metadata?.compactionBoundary === true)).toBe(false);
-      expect(epochResult.data.some((m) => m.metadata?.rlmPreservedTailCopy === true)).toBe(false);
-      expect(onCompactionComplete).not.toHaveBeenCalled();
-    });
-
-    it("never preserves older compaction-request rows inside the tail", async () => {
-      await seedHistory(
-        createMuxMessage("u0", "user", "head question"),
-        createMuxMessage("a0", "assistant", "head answer"),
-        // A failed prior compaction attempt left its request in the epoch.
-        createCompactionRequest("stale-compact-req"),
-        createMuxMessage("u1", "user", "tail question"),
-        createMuxMessage("a1", "assistant", "tail answer"),
-        // Tail starts at the stale request's sequence (2) — it must be skipped.
-        createStampedCompactionRequest("compact-req", 2)
-      );
-
-      const handled = await handler.handleCompletion(createStreamEndEvent("Summary"));
-      expect(handled).toBe(true);
-
-      const epochResult = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      if (!epochResult.success) throw new Error(epochResult.error);
-      const epoch = epochResult.data;
-      expect(epoch).toHaveLength(3);
-      expect(epoch[1].parts).toMatchObject([{ type: "text", text: "tail question" }]);
-      expect(epoch[2].parts).toMatchObject([{ type: "text", text: "tail answer" }]);
+      expect(invokingCopy.id).not.toBe("u1");
     });
   });
 
-  describe("RLM read-file tracking", () => {
+  describe("read-file tracking", () => {
     const createSuccessfulFileReadMessage = (id: string, filePath: string): MuxMessage => ({
       id,
       role: "assistant",

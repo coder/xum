@@ -1460,12 +1460,9 @@ describe("consolidation memory tool rails", () => {
   });
 
   it("dry-run rejects proposals the real write path would reject", async () => {
-    // Codex round 18: the dry-run staging path returned before
-    // executeMemoryCommand, skipping the real service's arg validation and
-    // the memory file cap — an oversized/invalid mutation staged
-    // successfully, was rendered into chat, and /refine apply later rejected
-    // it through the real handler, consuming the staged set as a no-op after
-    // the user approved.
+    // Codex round 18: the dry-run path returned before executeMemoryCommand,
+    // skipping the real service's arg validation and the memory file cap, so
+    // an oversized or invalid mutation showed as accepted.
     using fixture = await createFixture({ dryRun: true });
 
     // Over the real write cap: must fail staging with the real cap error.
@@ -1539,11 +1536,7 @@ describe("consolidation memory tool rails", () => {
   it("dry-run refuses an edit whose resulting file the guarded write would refuse", async () => {
     // Each half of the key passes the new-text check; only the resulting file holds the key, and
     // the preview must not show as accepted what apply mode refuses.
-    const staged: string[] = [];
-    using fixture = await createFixture({
-      dryRun: true,
-      guard: { rejectSecretLike: true, onStagedMutation: (_input, id) => staged.push(id) },
-    });
+    using fixture = await createFixture({ dryRun: true, guard: { rejectSecretLike: true } });
     await fsPromises.writeFile(
       path.join(fixture.globalMemoryDir, "halves.md"),
       "sk-\nABCDEFGHIJKLMNO\n"
@@ -1558,7 +1551,6 @@ describe("consolidation memory tool rails", () => {
 
     expect(joined.success).toBe(false);
     if (!joined.success) expect(joined.error).toContain("credential");
-    expect(staged).toEqual([]);
     expect(fixture.journal).toMatchObject([{ command: "str_replace", applied: false }]);
   });
 

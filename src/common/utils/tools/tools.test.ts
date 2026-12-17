@@ -24,6 +24,10 @@ import {
   type WorkspaceHeartbeatToolService,
 } from "./tools";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import {
+  inThreadJsonSchemaChecker,
+  type JsonSchemaChecker,
+} from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import { registerCodexPluginHooks } from "@/node/services/agentPlugins/codexHookRunner";
 import { eventSpine } from "@/node/services/events/eventSpine";
 import { splitBashOnlyTools } from "@/node/services/toolMode";
@@ -169,75 +173,78 @@ describe("getToolsForModel", () => {
     expect(createModel).not.toHaveBeenCalled();
   });
 
-  test("only includes agent_report when enableAgentReport=true", async () => {
+  test("includes agent_report only for a task with a structured-output schema", async () => {
     const runtime = new LocalRuntime(process.cwd());
     const initStateManager = createInitStateManager();
+    const base = {
+      sessionLocks: nodeSessionLocks,
+      cwd: process.cwd(),
+      runtime,
+      runtimeTempDir: "/tmp",
+      isSubagent: true,
+    };
 
-    const toolsWithoutReport = await getToolsForModel(
+    const subagentTools = await getToolsForModel("noop:model", base, "ws-1", initStateManager);
+    expect(subagentTools.agent_report).toBeUndefined();
+
+    const workflowStepTools = await getToolsForModel(
       "noop:model",
       {
-        sessionLocks: nodeSessionLocks,
-        cwd: process.cwd(),
-        runtime,
-        runtimeTempDir: "/tmp",
-        enableAgentReport: false,
+        ...base,
+        workflowAgentOutputSchema: {
+          type: "object",
+          properties: { answer: { type: "string" } },
+          required: ["answer"],
+        },
       },
       "ws-1",
       initStateManager
     );
-    expect(toolsWithoutReport.agent_report).toBeUndefined();
-
-    const toolsWithReport = await getToolsForModel(
-      "noop:model",
-      {
-        sessionLocks: nodeSessionLocks,
-        cwd: process.cwd(),
-        runtime,
-        runtimeTempDir: "/tmp",
-        enableAgentReport: true,
-      },
-      "ws-1",
-      initStateManager
-    );
-    expect(toolsWithReport.agent_report).toBeDefined();
+    expect(workflowStepTools.agent_report).toBeDefined();
   });
 
-  test("only includes family messaging tools when enableFamilyMessaging=true", async () => {
-    const runtime = new LocalRuntime(process.cwd());
-    const initStateManager = createInitStateManager();
-
-    // A plain sub-agent session (agent_report on, no RLM spawn stamp) must not see
-    // the family messaging tools.
-    const toolsWithout = await getToolsForModel(
+  // A workflow step's schema and its reports are model-written: getToolsForModel checks them with
+  // the configured checker (the process's schema-check worker when none is given).
+  test("checks agent_report's schema and reports with the configured checker", async () => {
+    const calls: string[] = [];
+    const recording: JsonSchemaChecker = {
+      checkSchema: (schema, options) => {
+        calls.push("schema");
+        return inThreadJsonSchemaChecker.checkSchema(schema, options);
+      },
+      checkValue: (schema, value) => {
+        calls.push("value");
+        return inThreadJsonSchemaChecker.checkValue(schema, value);
+      },
+      checkReport: (schema, value) => {
+        calls.push("report");
+        return inThreadJsonSchemaChecker.checkReport(schema, value);
+      },
+    };
+    const tools = await getToolsForModel(
       "noop:model",
       {
         sessionLocks: nodeSessionLocks,
         cwd: process.cwd(),
-        runtime,
+        runtime: new LocalRuntime(process.cwd()),
         runtimeTempDir: "/tmp",
-        enableAgentReport: true,
+        isSubagent: true,
+        workflowAgentOutputSchema: {
+          type: "object",
+          properties: { answer: { type: "string" } },
+          required: ["answer"],
+        },
+        jsonSchemaChecker: recording,
       },
       "ws-1",
-      initStateManager
+      createInitStateManager()
     );
-    expect(toolsWithout.task_message_parent).toBeUndefined();
-    expect(toolsWithout.task_message_sibling).toBeUndefined();
-
-    const toolsWith = await getToolsForModel(
-      "noop:model",
-      {
-        sessionLocks: nodeSessionLocks,
-        cwd: process.cwd(),
-        runtime,
-        runtimeTempDir: "/tmp",
-        enableAgentReport: true,
-        enableFamilyMessaging: true,
-      },
-      "ws-1",
-      initStateManager
+    const result: unknown = await tools.agent_report.execute!(
+      { answer: "yes" },
+      { toolCallId: "call-1", messages: [], context: undefined }
     );
-    expect(toolsWith.task_message_parent).toBeDefined();
-    expect(toolsWith.task_message_sibling).toBeDefined();
+    expect(result).toMatchObject({ success: true });
+    expect(calls).toEqual(["schema", "report"]);
   });
 
   test("includes heartbeat only for top-level workspaces with a heartbeat service", async () => {
@@ -288,7 +295,7 @@ describe("getToolsForModel", () => {
         runtime,
         runtimeTempDir: "/tmp",
         workspaceId: "child-ws",
-        enableAgentReport: true,
+        isSubagent: true,
         workspaceHeartbeatService: heartbeatService,
       },
       "child-ws",
@@ -431,7 +438,7 @@ describe("getToolsForModel", () => {
     expect(neither.session_history).toBeUndefined();
   });
 
-  test("withholds review_pane_* tools from sub-agents (enableAgentReport=true)", async () => {
+  test("withholds review_pane_* tools from sub-agents", async () => {
     const runtime = new LocalRuntime(process.cwd());
     const initStateManager = createInitStateManager();
 
@@ -443,7 +450,7 @@ describe("getToolsForModel", () => {
         cwd: process.cwd(),
         runtime,
         runtimeTempDir: "/tmp",
-        enableAgentReport: false,
+        isSubagent: false,
       },
       "ws-1",
       initStateManager
@@ -459,7 +466,7 @@ describe("getToolsForModel", () => {
         cwd: process.cwd(),
         runtime,
         runtimeTempDir: "/tmp",
-        enableAgentReport: true,
+        isSubagent: true,
       },
       "ws-1",
       initStateManager
@@ -1261,7 +1268,7 @@ describe("getToolsForModel", () => {
         await bashFor({
           bashVariant: "bashOnly",
           noInteractiveUser: true,
-          enableAgentReport: true,
+          isSubagent: true,
         }),
       ]) {
         expect(woken.description).toStartWith(BASH_ONLY_BASH_DESCRIPTION);

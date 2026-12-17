@@ -53,8 +53,6 @@ import { createTaskTool } from "@/node/services/tools/task";
 import { createTaskApplyGitPatchTool } from "@/node/services/tools/task_apply_git_patch";
 import { createTaskAwaitTool } from "@/node/services/tools/task_await";
 import { createTaskSendMessageTool } from "@/node/services/tools/task_send_message";
-import { createTaskMessageParentTool } from "@/node/services/tools/task_message_parent";
-import { createTaskMessageSiblingTool } from "@/node/services/tools/task_message_sibling";
 import { createTaskRetitleTool } from "@/node/services/tools/task_retitle";
 import { createTaskStopTool } from "@/node/services/tools/task_stop";
 import { createTaskRemoveTool } from "@/node/services/tools/task_remove";
@@ -75,7 +73,8 @@ import { createXumConfigReadTool } from "@/node/services/tools/xum_config_read";
 import { createXumConfigWriteTool } from "@/node/services/tools/xum_config_write";
 import { createWorkflowRunTool } from "@/node/services/tools/workflow_run";
 import { createWorkflowResumeTool } from "@/node/services/tools/workflow_resume";
-import { createAgentReportTool } from "@/node/services/tools/agent_report";
+import { createCheckedAgentReportTool } from "@/node/services/tools/agent_report";
+import type { JsonSchemaChecker } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import { wrapWithInitWait } from "@/node/services/tools/wrapWithInitWait";
 import type { HookTurn } from "@/node/services/events/eventSpine";
 import { deriveToolHookConfig, withHooks } from "@/node/services/tools/withHooks";
@@ -129,7 +128,6 @@ import {
   formatPathSkillsResultField,
   type PathSkillActivation,
 } from "@/node/services/agentSkills/pathSkillActivation";
-import { isPtcBridgedExecution } from "@/node/services/ptc/toolBridge";
 import type { GoalDefaults } from "@/constants/goals";
 import type { ProjectRef, WorkspaceMetadata } from "@/common/types/workspace";
 
@@ -362,25 +360,36 @@ export interface ToolConfiguration {
    * check these plus the live goal status at execution time (#5247).
    */
   goalToolContext?: GoalToolContext;
-  /** Optional JSON Schema subset required by a workflow-spawned task report. */
+  /**
+   * The JSON Schema subset of this workspace's structured result (resolveTaskOutputSchema: a
+   * workflow step's, or `xum run --output-schema`'s on its run's root; the name predates the
+   * second). Only a workspace with one gets agent_report, whose input schema it is.
+   */
   workflowAgentOutputSchema?: unknown;
-  /** Allow pre-upgrade workflow child tasks with schemas now rejected by strict validation. */
-  allowLegacyInvalidWorkflowAgentOutputSchema?: boolean;
-  /** Enable agent_report tool (only valid for child task workspaces) */
-  enableAgentReport?: boolean;
+  /**
+   * Checks agent_report's schema and each report: both are model-written for a workflow step.
+   * Absent: the process's schema-check worker (jsonSchemaChecker()).
+   */
+  jsonSchemaChecker?: JsonSchemaChecker;
+  /** A sub-agent (child task) workspace. */
+  isSubagent?: boolean;
+  /**
+   * This stream runs work another agent delegated: a sub-agent's, a turn sent with
+   * task(kind: "workspace"), the wake of a process such work spawned, or a send other than the
+   * user's own in a workspace a sub-agent's work created. Unlike isSubagent it holds per stream,
+   * so the user's own turns outside a sub-agent are never delegated work. Such work arms no
+   * durable watcher.
+   */
+  delegatedWork?: boolean;
+  /**
+   * The handle of the delegated workspace turn this stream runs (its workspace-turn correlation):
+   * the background processes it spawns are that turn's own (BackgroundProcess.workspaceTurnHandleId).
+   */
+  workspaceTurnHandleId?: string;
   /** A scratch chat (no repository). */
   scratchWorkspace?: boolean;
-  /**
-   * Enable RLM family messaging tools (task_message_parent / task_message_sibling).
-   * Only valid for child task workspaces whose task record was stamped with the rlm
-   * experiment at spawn.
-   */
-  enableFamilyMessaging?: boolean;
   /** Experiments inherited from parent (for subagent spawning) */
   experiments?: {
-    programmaticToolCalling?: boolean;
-    /** RLM mode: inherited to subagent spawns so children are stamped at spawn time. */
-    rlm?: boolean;
     tokenBudget?: boolean;
     /** Continuous compaction takes precedence over token-budget rollover (new_context). */
     continuousCompaction?: boolean;
@@ -550,18 +559,16 @@ function asSuccessfulToolResult(result: unknown): Record<string, unknown> | unde
 
 /**
  * Attach the persisted `path_skills` pointer to a successful direct file tool result
- * whose file matches a path-scoped skill. PTC-bridged calls are skipped: their results
- * go to the code_execution guest, not straight to the model.
+ * whose file matches a path-scoped skill.
  */
 function attachPathSkills(
   result: unknown,
   args: unknown,
-  options: unknown,
   activation: PathSkillActivation
 ): unknown {
   const record = asSuccessfulToolResult(result);
   const filePath = extractToolFilePath(args);
-  if (record === undefined || filePath === undefined || isPtcBridgedExecution(options)) {
+  if (record === undefined || filePath === undefined) {
     return result;
   }
   const matches = activation.takeMatches(filePath);
@@ -613,7 +620,7 @@ function wrapToolExecuteWithPathSkills(
         markReadSkillSurfaced(result, args, activation);
         return result;
       }
-      return attachPathSkills(result, args, options, activation);
+      return attachPathSkills(result, args, activation);
     } catch (error) {
       log.debug("[getToolsForModel] path skill activation failed", { error, toolName });
       return result;
@@ -719,8 +726,6 @@ function wrapBashForBashOnly(
   });
   return { ...tools, bash: modelBash };
 }
-
-export { deriveToolHookConfig } from "@/node/services/tools/withHooks";
 
 /**
  * Wrap tools with hook support.
@@ -1056,7 +1061,6 @@ async function anthropicWebTools(
   //
   // Known limitations when the native override is active:
   // - Cannot reach private/localhost URLs (Anthropic's servers can't see workspace network).
-  // - Not bridgeable in the PTC sandbox because provider-native tools have no execute().
   // - Tool hooks are skipped (no execute()), so it is used only where hooks cannot run.
   // - Only the first-party API runs it: proxies and Vertex/Bedrock reject the whole
   //   request on the unknown tool type, so those routes keep the client web_fetch.
@@ -1112,7 +1116,7 @@ function isSessionHistoryEnabled(config: ToolConfiguration): boolean {
 }
 
 /**
- * Continuous compaction and PTC+RLM take precedence over token-budget rollover
+ * Continuous compaction takes precedence over token-budget rollover
  * (AgentSession.isTokenBudgetActive), so new_context is not offered with them. A 100% threshold
  * also disables sealing, but that is a settings edit during the workspace's life: the tool stays
  * registered (stable tool block for prompt caching, #5249) and refuses at execution, so no stale
@@ -1120,19 +1124,14 @@ function isSessionHistoryEnabled(config: ToolConfiguration): boolean {
  */
 function isNewContextOffered(config: ToolConfiguration): boolean {
   const experiments = config.experiments;
-  return (
-    experiments?.tokenBudget === true &&
-    experiments.continuousCompaction !== true &&
-    !(experiments.programmaticToolCalling === true && experiments.rlm === true)
-  );
+  return experiments?.tokenBudget === true && experiments.continuousCompaction !== true;
 }
 
 function toolAllowlistOptions(
   config: ToolConfiguration
 ): NonNullable<Parameters<typeof getAvailableTools>[1]> {
   return {
-    enableAgentReport: config.enableAgentReport,
-    enableFamilyMessaging: config.enableFamilyMessaging,
+    enableAgentReport: config.workflowAgentOutputSchema != null,
     enableAnalyticsQuery: Boolean(config.analyticsService),
     enableDynamicWorkflows: Boolean(config.workflowService),
     enableSessionHistory: isSessionHistoryEnabled(config),
@@ -1144,10 +1143,9 @@ function toolAllowlistOptions(
     enableStatusUpdate: isStatusUpdateEnabled(config),
     enableToolSearch: Boolean(config.toolSearchRuntime),
     enableMcpPromptGet: Boolean(config.mcpPromptRuntime),
-    // Sub-agents (enableAgentReport is set iff the workspace has a parentWorkspaceId) do not get
-    // the parent's Review pane, which keeps the toolset in sync with the system prompt, and
-    // scratch chats have no repository to review.
-    enableReviewPane: !config.enableAgentReport && !config.scratchWorkspace,
+    // Sub-agents do not get the parent's Review pane, which keeps the toolset in sync with the
+    // system prompt, and scratch chats have no repository to review.
+    enableReviewPane: !config.isSubagent && !config.scratchWorkspace,
     // Scratch sub-agents share the chat's folder and never produce patches.
     enableGitPatches: !config.scratchWorkspace,
   };
@@ -1218,8 +1216,7 @@ export async function getToolsForModel(
   };
 
   // HeartbeatService intentionally skips child task workspaces.
-  const shouldExposeHeartbeatTool =
-    config.workspaceHeartbeatService != null && !config.enableAgentReport;
+  const shouldExposeHeartbeatTool = config.workspaceHeartbeatService != null && !config.isSubagent;
 
   // Non-runtime tools execute immediately (no init wait needed)
   // Note: Tool availability is controlled by agent tool policy (allowlist), not mode checks here.
@@ -1267,13 +1264,9 @@ export async function getToolsForModel(
           workflow_resume: createWorkflowResumeTool(config),
         }
       : {}),
-    ...(config.enableAgentReport ? { agent_report: createAgentReportTool(config) } : {}),
-    // RLM family messaging: children talk back to their parent and coordinate with
-    // same-parent siblings. Absent unless the child was spawned under the rlm experiment.
-    ...(config.enableFamilyMessaging
+    ...(config.workflowAgentOutputSchema != null
       ? {
-          task_message_parent: createTaskMessageParentTool(config),
-          task_message_sibling: createTaskMessageSiblingTool(config),
+          agent_report: await createCheckedAgentReportTool(config),
         }
       : {}),
     ...(shouldExposeHeartbeatTool ? { heartbeat: createHeartbeatTool(config) } : {}),

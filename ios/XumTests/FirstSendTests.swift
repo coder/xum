@@ -4,6 +4,38 @@ import Testing
 
 @MainActor
 struct FirstSendTests {
+    @Test func discoveryOnlyDelaysMessagesThatCouldInvokeSkills() {
+        let message = "Use $review"
+        #expect(FirstSend.SkillDiscovery.loading.action(for: message) == .wait)
+        #expect(FirstSend.SkillDiscovery.failed.action(for: message) == .retry)
+        #expect(FirstSend.SkillDiscovery.loaded([]).action(for: message) == .send)
+        for discovery in [FirstSend.SkillDiscovery.loading, .failed] {
+            #expect(discovery.action(for: "`$review` costs $10") == .send)
+        }
+    }
+
+    @Test func firstSendCarriesTheTypedSkillsAndUsesTheirDiscoveryScope() async {
+        let skills = [InvocableSkill(name: "review", description: "", scope: "project"),
+                      InvocableSkill(name: "tdd", description: "", scope: "global")]
+        let message = "Use $review then $tdd, not `$ignored`"
+        let options = FirstSend.options(["serviceTier": "priority"], message: message, skills: skills)
+        var sent: JSONValue?
+        let failure = await FirstSend.run({ _, body in
+            sent = body
+            return .null
+        }, workspaceId: "new", message: message, options: options)
+        #expect(failure == nil)
+        #expect(sent?["message"]?.string == message)
+        #expect(sent?["options"]?["serviceTier"]?.string == "priority")
+        #expect(sent?["options"]?["disableWorkspaceAgents"]?.bool == true)
+        #expect(sent?["options"]?["muxMetadata"] == ["type": "normal", "agentSkillRefs": [
+            ["skillName": "review", "scope": "project", "source": "inline"],
+            ["skillName": "tdd", "scope": "global", "source": "inline"],
+        ]])
+        #expect(FirstSend.options([:], message: "$tdd", skills: skills)["disableWorkspaceAgents"] == nil)
+        #expect(FirstSend.options([:], message: "`$review` costs $10", skills: skills).isEmpty)
+    }
+
     /// A first send whose connection dropped while the server ran the turn is not handed back.
     @Test func aCutConnectionAfterTheServerTookItIsNotReportedAsUnsent() async throws {
         var calls: [String] = []

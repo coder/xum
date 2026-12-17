@@ -293,16 +293,4 @@ describe("CLI tool formatters", () => {
     expect(plainEnd("web_fetch", { type: "json", value: "text" })).toBeNull();
     expect(plainEnd("web_fetch", { url: "https://example.com" })).toBeNull();
   });
-
-  it("previews code_execution results up to 10 lines", () => {
-    expect(plainEnd("code_execution", "done")).toBe("✓\n  done");
-    expect(plainEnd("code_execution", { answer: 42 })).toBe('✓\n  {\n    "answer": 42\n  }');
-    expect(plainEnd("code_execution", "   ")).toBe("✓");
-    expect(plainEnd("code_execution", null)).toBeNull();
-
-    const lines = Array.from({ length: 13 }, (_, i) => `row ${i + 1}`);
-    const shown = plainEnd("code_execution", lines.join("\n"))?.split("\n") ?? [];
-    expect(shown.slice(1, 11)).toEqual(lines.slice(0, 10).map((line) => `  ${line}`));
-    expect(shown.slice(11)).toEqual(["  ... 3 more lines"]);
-  });
 });

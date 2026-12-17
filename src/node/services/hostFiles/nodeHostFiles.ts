@@ -14,6 +14,7 @@ import * as nodeFsPromises from "node:fs/promises";
 import * as os from "node:os";
 import { getXumHome } from "@/common/constants/paths";
 import { HostFilesTag, HostPathsTag } from "@/node/services/di/tags";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 import writeFileAtomic, { sync as writeFileAtomicSync } from "@/node/utils/writeFileAtomic";
 import type { HostFiles, HostPaths } from "./hostFiles";
 
@@ -22,6 +23,7 @@ export const nodeHostFiles: HostFiles = {
   promises: nodeFsPromises,
   writeFileAtomic: (path, data, options) => writeFileAtomic(path, data, options),
   writeFileAtomicSync: (path, data, options) => writeFileAtomicSync(path, data, options),
+  realpathKeepingBackslash: (path) => realpathKeepingBackslash(path),
 };
 
 export const nodeHostPaths: HostPaths = {

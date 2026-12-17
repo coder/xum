@@ -7,6 +7,10 @@ import * as path from "path";
 import { expect, mock, spyOn } from "bun:test";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
+import {
+  TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS,
+  TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS,
+} from "@/constants/terminationTimeouts";
 import type { Config } from "@/node/config";
 import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import { type Workspace as WorkspaceConfigEntry } from "@/node/config";
@@ -136,6 +140,7 @@ export async function registerLiveWorkspaceTurnHandle(
     handleId,
     ownerWorkspaceId,
     accepted: source === "accepted",
+    createdAt: "2026-08-24T00:00:00.000Z",
   });
 }
 
@@ -573,4 +578,48 @@ export async function removeWorkspaceFromTestConfig(
 
   assert(removed, `Expected workspace ${workspaceId} to exist in test config`);
   await config.editConfig(() => cfg);
+}
+
+/** Real time a Stop's bound takes in withStopBoundsPassed: far longer than a stop that settles. */
+const STOP_BOUND_PASS_MS = 250;
+
+/**
+ * Runs `body` with a Stop's whole time passing at once: a timer of at least the per-stream stop
+ * bound and at most the aggregate one (TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS and its aggregate)
+ * fires after STOP_BOUND_PASS_MS and moves Date.now forward by the aggregate bound, so a deadline a
+ * Stop read from Date.now (the wait for its stop latches' release) has passed too. A stop that
+ * settles, file writes included, wins the race to its bound; only one that never settles loses.
+ */
+export async function withStopBoundsPassed<T>(
+  body: () => Promise<T>,
+  /** Runs as each bound passes, before what waited on it goes on. */
+  onBoundPassed?: () => void
+): Promise<T> {
+  const originalSetTimeout = globalThis.setTimeout;
+  const realNow = Date.now.bind(Date);
+  let passedMs = 0;
+  const now = spyOn(Date, "now").mockImplementation(() => realNow() + passedMs);
+  const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+    handler: () => void,
+    timeout?: number
+  ) => {
+    if (
+      timeout == null ||
+      timeout < TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS ||
+      timeout > TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS
+    ) {
+      return originalSetTimeout(handler, timeout);
+    }
+    return originalSetTimeout(() => {
+      passedMs += TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS;
+      onBoundPassed?.();
+      handler();
+    }, STOP_BOUND_PASS_MS);
+  }) as typeof setTimeout);
+  try {
+    return await body();
+  } finally {
+    timers.mockRestore();
+    now.mockRestore();
+  }
 }

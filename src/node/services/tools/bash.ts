@@ -1393,9 +1393,9 @@ const BASH_TOOL_INPUT_SCHEMAS: Record<BashVariant, FlexibleSchema<BashToolArgs>>
 type BashOnlyTurnEnd = "wake" | "report" | "none";
 
 function bashOnlyTurnEnd(
-  config: Pick<ToolConfiguration, "enableAgentReport" | "noInteractiveUser">
+  config: Pick<ToolConfiguration, "isSubagent" | "noInteractiveUser">
 ): BashOnlyTurnEnd {
-  if (config.enableAgentReport === true) return "report";
+  if (config.isSubagent === true) return "report";
   return config.noInteractiveUser === true ? "none" : "wake";
 }
 
@@ -1575,7 +1575,7 @@ function bashOnlyBackgroundFields(
 function backgroundResultHead(
   head: string,
   exitWake: boolean,
-  config: Pick<ToolConfiguration, "enableAgentReport" | "noInteractiveUser">
+  config: Pick<ToolConfiguration, "isSubagent" | "noInteractiveUser">
 ): string {
   const advice = exitWake ? BASH_ONLY_TURN_END_TEXT[bashOnlyTurnEnd(config)].waitAdvice : null;
   return advice != null ? `${head}\n${advice}` : head;
@@ -1774,6 +1774,8 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             isForeground: false, // Explicit background
             monitor: plan.config,
             exitWake: bashOnlyCall,
+            delegatedWork: config.delegatedWork === true,
+            workspaceTurnHandleId: config.workspaceTurnHandleId,
             timeoutSecs: plan.timeoutSecs,
             // What the script starts with `&` runs on in its group; the call's work ends with it.
             waitForProcessGroup: bashOnlyCall,
@@ -2245,7 +2247,11 @@ ${scriptWithEnv}`;
                   script,
                   migrateResult.outputDir,
                   safeDisplayName,
-                  { exitWake }
+                  {
+                    exitWake,
+                    delegatedWork: config.delegatedWork === true,
+                    workspaceTurnHandleId: config.workspaceTurnHandleId,
+                  }
                 );
                 // The processes map now holds the name; the reservation has done its job.
                 claimLock.releaseName();

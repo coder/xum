@@ -223,7 +223,6 @@ export function createStreamInfo(
     lastPartTimestamp: startTime,
     toolCompletionTimestamps: new Map(),
     pendingWorkflowRunAttachments: new Map(),
-    pendingNestedCalls: new Map(),
     pendingToolExecutionStarts: new Map(),
     model: modelString,
     metadataModel,
@@ -248,6 +247,7 @@ export function createStreamInfo(
     currentStepStartIndex: 0,
     stepStartIndices: [0],
     streamStepOrdinals: [],
+    rewinds: [],
     request,
     historySequence,
     parts: [], // Initialize empty parts array

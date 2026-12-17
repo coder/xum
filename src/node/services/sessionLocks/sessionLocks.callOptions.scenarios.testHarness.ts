@@ -8,28 +8,17 @@ import { mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { MockLanguageModelV3, simulateReadableStream } from "ai/test";
-import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
-import { EXPERIMENT_IDS, type ExperimentId } from "@/common/constants/experiments";
 import { SESSION_MEMORY_DIR_NAME } from "@/common/constants/memory";
 import { createMuxMessage } from "@/common/types/message";
-import { Err, Ok } from "@/common/types/result";
+import { Err } from "@/common/types/result";
 import { Config } from "@/node/config";
-import { MemoryMetaService } from "@/node/services/memoryMeta";
-import { MemoryService } from "@/node/services/memoryService";
-import { RefineService } from "@/node/services/refinement/refineService";
 import { ExtensionMetadataService } from "@/node/services/ExtensionMetadataService";
-import { acquireProcessFileLock } from "@/node/utils/concurrency/fileLock";
 import { workspaceFileLocks } from "@/node/utils/concurrency/workspaceFileLocks";
 import { DurableEventJournal } from "@/node/utils/journal/durableEventJournal";
 import { markRemotePlanMigratedForDeletion } from "@/node/utils/runtime/planLocation";
 import type { AgentSessionAIService } from "../agentSession";
 import { createAgentSessionHarness } from "../agentSession.testHarness";
 import { recordArtifactPublish } from "../artifactRecordStore";
-import {
-  awaitPendingBranchSummary,
-  startAbandonedBranchSummaryInBackground,
-} from "../branchSummary";
 import { InitStateManager } from "../initStateManager";
 import { nodeSessionLocks } from "./nodeSessionLocks";
 import { addPinnedPath } from "../pinnedArtifactFiles";
@@ -192,7 +181,7 @@ export async function oneRefusal(names: LockNames): Promise<void> {
   });
 }
 
-/** One removal (workspaceRemoval.test.ts): refine, target and history locks. */
+/** One removal (workspaceRemoval.test.ts): target and history locks. */
 export async function oneRemoval(names: LockNames): Promise<void> {
   await withTempDir("removal", async (dir) => {
     names.root(dir, "removal");
@@ -213,134 +202,6 @@ export async function oneRemoval(names: LockNames): Promise<void> {
       attemptId: "record-attempt",
     });
   });
-}
-
-function finishChunk(): LanguageModelV3StreamPart {
-  return {
-    type: "finish",
-    finishReason: { unified: "stop", raw: "stop" },
-    usage: {
-      inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
-      outputTokens: { total: 1, text: 1, reasoning: 0 },
-    },
-  };
-}
-
-/**
- * One refine pass and one apply (refineService.test.ts): the pass takes the
- * staging lock, and the apply takes the apply lock.
- */
-export async function oneRefineApply(names: LockNames): Promise<void> {
-  await withTempDir("refine", async (dir) => {
-    names.root(dir, "refine-checkout");
-    const workspaceId = "ws-record-refine";
-    names.id(workspaceId);
-    const workspacePath = path.join(dir, "checkout");
-    await fs.mkdir(workspacePath, { recursive: true });
-    // The shared HistoryService seam (AGENTS.md): its temp root is the Xum home here.
-    const { historyService, config, tempDir: muxHome, cleanup } = await createTestHistoryService();
-    names.root(muxHome, "refine");
-    // The seeding runs inside the try, so a failed append or config edit
-    // still removes the temp root of createTestHistoryService() (#7326 Finding 3).
-    try {
-      await fs.mkdir(path.join(muxHome, "memory"), { recursive: true });
-      await config.editConfig((cfg) => {
-        cfg.projects.set("/projects/demo", {
-          workspaces: [{ id: workspaceId, name: workspaceId, path: workspacePath }],
-        });
-        return cfg;
-      });
-      const metaService = new MemoryMetaService(muxHome);
-      const model = new MockLanguageModelV3({
-        doStream: () =>
-          Promise.resolve({
-            stream: simulateReadableStream({
-              chunks: [
-                { type: "text-start", id: "t1" },
-                { type: "text-delta", id: "t1", delta: "Nothing worth distilling." },
-                { type: "text-end", id: "t1" },
-                finishChunk(),
-              ] satisfies LanguageModelV3StreamPart[],
-            }),
-          }),
-      });
-      const enabled = new Set<ExperimentId>([
-        EXPERIMENT_IDS.RLM,
-        EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
-      ]);
-      const service = new RefineService(
-        config,
-        new MemoryService(config, metaService),
-        metaService,
-        historyService,
-        {
-          createModelWithPinnedMetadata: (modelString: string) =>
-            Promise.resolve(Ok({ model, metadataModel: modelString })),
-          getWorkspaceMetadata: () => Promise.resolve(Err("no metadata in this scenario")),
-        },
-        { isExperimentEnabled: (id) => enabled.has(id) },
-        { emitChatMessage: () => undefined }
-      );
-      for (const [index, text] of ["Run the tests.", "Lesson: run bun install first."].entries()) {
-        await historyService.appendToHistory(
-          workspaceId,
-          createMuxMessage(`user-${index}`, "user", text, { timestamp: 1_000 + index })
-        );
-      }
-      await service.run(workspaceId);
-      await service.apply(workspaceId, "no-proposal-rendered");
-    } finally {
-      await cleanup();
-    }
-  });
-}
-
-/**
- * One fork (branchSummary.test.ts): the writer takes the pending marker, and
- * a send of another backend waits on it while it exists.
- */
-export async function oneFork(
-  names: LockNames,
-  /** Resolves at the next lock call on lockPath after this call. */
-  nextLockCall: (lockPath: string) => Promise<void>
-): Promise<void> {
-  const { historyService, config, cleanup } = await createTestHistoryService();
-  names.root(config.rootDir, "fork");
-  try {
-    const workspaceId = "ws-record-fork";
-    names.id(workspaceId);
-    names.id("ws-record-fork-foreign");
-    const sessionDir = path.join(config.sessionsDir, workspaceId);
-    await fs.mkdir(sessionDir, { recursive: true });
-    await startAbandonedBranchSummaryInBackground({
-      historyService,
-      aiService: {
-        createModelWithPinnedOptions: () => Promise.reject(new Error("not reached: RLM is off")),
-        getWorkspaceMetadata: () => Promise.resolve(Err("no metadata in this scenario")),
-      },
-      workspaceId,
-      marker: { sessionDir, locks: historyService.locks },
-      abandonedMessages: [],
-      guardTailMessageId: "none",
-    });
-    await awaitPendingBranchSummary(workspaceId);
-    // The scenario holds the marker as the foreign writer, so the wait path runs.
-    const marker = await acquireProcessFileLock({
-      lockPath: path.join(sessionDir, "branch-summary.lock"),
-      timeoutMs: 1_000,
-      label: "scenario branch summary marker",
-    });
-    const waitCall = nextLockCall(path.join(sessionDir, "branch-summary.lock"));
-    const waiting = awaitPendingBranchSummary("ws-record-fork-foreign", {
-      sessionDir,
-      locks: historyService.locks,
-    });
-    await waitCall;
-    await marker[Symbol.asyncDispose]();
-    await waiting;
-  } finally {
-    await cleanup();
-  }
 }
 
 /**
@@ -457,11 +318,8 @@ export async function oneInitAndPlan(names: LockNames): Promise<void> {
   });
 }
 
-/**
- * One full clear (workspaceService.planReviewFeedback.test.ts): it holds the
- * refine serialization lock across the truncation.
- */
-export async function oneWorkspaceRefine(names: LockNames): Promise<void> {
+/** One full clear (workspaceService.planReviewFeedback.test.ts). */
+export async function oneFullClear(names: LockNames): Promise<void> {
   const harness = await createWorkspaceServiceHarness({
     aiService: createMockAIService({ isStreaming: mock(() => false) }),
   });

@@ -143,9 +143,6 @@ COPY --from=builder /app/dist/*.br /app/dist/*.gz ./dist/
 COPY --from=builder /app/dist/*.json /app/dist/*.ico /app/dist/*.png /app/dist/*.txt ./dist/
 COPY --from=builder /app/dist/*.woff /app/dist/*.woff2 /app/dist/*.ttf ./dist/
 
-# Copy TypeScript lib files used by the bundled PTC validator at server startup.
-COPY --from=builder /app/dist/typescript-lib ./dist/typescript-lib
-
 # Copy runtime bundles last (most volatile layer during backend iteration).
 COPY --from=builder /app/dist/runtime ./dist/runtime
 # The static workspace view row-tree worker of `xum server` (rowTreeClient.ts).

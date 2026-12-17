@@ -1,12 +1,17 @@
 import XCTest
 
 final class ComposerLayoutUAT: XCTestCase {
-    private func demoChat() -> XCUIApplication {
+    private func demoApp() -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
         let demo = app.buttons["Try the demo"]
         if demo.waitForExistence(timeout: 3) { demo.tap() }
+        return app
+    }
+
+    private func demoChat() -> XCUIApplication {
+        let app = demoApp()
         let attach = app.buttons["Attach"]
         if !attach.waitForExistence(timeout: 3) {
             let chat = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Add rate limiting to the public API'")).firstMatch
@@ -15,6 +20,28 @@ final class ComposerLayoutUAT: XCTestCase {
         }
         XCTAssertTrue(attach.waitForExistence(timeout: 10))
         return app
+    }
+
+    func testNewChatCompletesAnInlineSkillBeforeTheFirstSend() {
+        let app = demoApp()
+        let newChat = app.buttons["New chat"].firstMatch
+        XCTAssertTrue(newChat.waitForExistence(timeout: 10))
+        newChat.tap()
+        let editor = app.textViews.firstMatch
+        let field = editor.waitForExistence(timeout: 5) ? editor : app.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("Use $")
+        let skill = app.buttons["$deep-research"]
+        XCTAssertTrue(skill.waitForExistence(timeout: 5))
+        let other = app.buttons["$background-monitors"]
+        XCTAssertTrue(other.exists)
+        field.typeText("deep")
+        XCTAssertTrue(other.waitForNonExistence(timeout: 5))
+        skill.tap()
+        XCTAssertTrue(skill.waitForNonExistence(timeout: 5))
+        field.typeText("on this project")
+        XCTAssertEqual(field.value as? String, "Use $deep-research on this project")
     }
 
     func testComposerReservesSeparateTouchTargets() {

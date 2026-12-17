@@ -492,6 +492,27 @@ describe("vscode webview workspace selection", () => {
     expect(view.container.textContent).toContain("Webview plan");
   });
 
+  test("a refusal fallback's rewind that arrives while the history loads takes back the refused output", async () => {
+    const bridge = new TestBridge();
+    const view = render(<App bridge={bridge} />);
+    const stream = { workspaceId: WORKSPACE.id, messageId: "m1" };
+    await selectWorkspace(bridge, [
+      {
+        type: "stream-start",
+        ...stream,
+        historySequence: 1,
+        model: "anthropic:claude-opus-5-5",
+        startTime: 1_000,
+      },
+      { type: "stream-delta", ...stream, delta: "refused text", tokens: 1, timestamp: 1_100 },
+      { type: "stream-rewind", ...stream, fromTimestamp: 1_100, timestamp: 1_200 },
+      { type: "stream-delta", ...stream, delta: "fallback answer", tokens: 1, timestamp: 1_300 },
+    ]);
+
+    expect(view.container.textContent).toContain("fallback answer");
+    expect(view.container.textContent).not.toContain("refused text");
+  });
+
   test("a running bash card shows live output from bash-output events (#4750)", async () => {
     const bridge = new TestBridge();
     const view = render(<App bridge={bridge} />);
@@ -2759,6 +2780,27 @@ describe("vscode webview sub-agent tasks strip (#5109)", () => {
     const archived = child({ taskStatus: "reported", archivedAt: "2026-10-04T00:00:00.000Z" });
     await bridge.emit({ type: "workspaces", workspaces: [parent, archived] });
     expect(strip(view)).toBeNull();
+  });
+
+  test("lists a workspace the selection created, and a row selects it", async () => {
+    const bridge = new TestBridge();
+    const view = render(<App bridge={bridge} />);
+    await selectWorkspace(bridge, [], parent);
+
+    // A task(kind: "workspace") target: the host sends its creator, and it has no parent.
+    const target: UiWorkspace = {
+      ...WORKSPACE,
+      id: "ws-target",
+      workspaceName: "Docs pass",
+      task: { creatorWorkspaceId: parent.id },
+    };
+    await bridge.emit({ type: "workspaces", workspaces: [parent, target] });
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: /sub-agent/ }));
+      await Promise.resolve();
+    });
+    fireEvent.click(view.getByRole("button", { name: /Docs pass/ }));
+    expect(bridge.sent.at(-1)).toEqual({ type: "selectWorkspace", workspaceId: "ws-target" });
   });
 
   test("a workflow run between workers still shows as running", async () => {

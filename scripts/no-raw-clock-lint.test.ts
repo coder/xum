@@ -235,7 +235,6 @@ const RAW_CLOCK_CEILING: Record<string, number> = {
   "src/node/services/streamManager.ts": 18,
   "src/node/services/tools/bash.ts": 3,
   "src/node/services/tools/bash_background_list.ts": 1,
-  "src/node/services/tools/code_execution.ts": 3,
   "src/node/services/tools/skills_catalog_read.ts": 1,
   // Its AbortSignal.timeout() was there when the ratchet landed, but the rule counted it only
   // from #7282 on.

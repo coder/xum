@@ -14,7 +14,7 @@ Use the existing context-usage slider to choose the per-model **handoff target**
 Stages are skipped, never pulled earlier. When the usable limit precedes the handoff target, or a prompt would leave the request without headroom, that stage is omitted and nothing is claimed; very small context windows may receive no prompts at all. The chat-input bar counts down to the handoff target and, past it, states that rollover is forced at the usable limit.
 
 - Manual `/compact` and idle compaction still summarize normally.
-- Continuous compaction and effective RLM take precedence over rollover.
+- Continuous compaction takes precedence over rollover.
 - Setting the usage threshold to **100%** disables automatic rollover, the handoff request, and the final prompt; the `new_context` tool is not offered. Hard request-size checks still apply, including after settled tool steps: the turn can pause without queuing a rollover or discarding completed tool results.
 - `session_history` must be allowed by the agent's inherited tool policy and any caller restrictions. Built-in Exec, Plan, and Explore already allow it. Narrow custom agents can add `session_history` or a matching wildcard to `tools.add`. If access is omitted or disabled, rollover pauses before sealing existing context instead of falling back to a lossy summary. The agent's own `new_context` request also needs the `memory` tool, so an agent without `memory` gets no `new_context` and relies on the forced rollover.
 

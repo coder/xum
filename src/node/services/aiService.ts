@@ -1,3 +1,11 @@
+import type { MuxMessage } from "@/common/types/message";
+import {
+  configLaunchRecordStore,
+  launchBoundFor,
+  readTurnLaunch,
+  recordTurnLaunch,
+  type LaunchRecordStore,
+} from "@/node/services/launchToolPolicy";
 import { createAssistantMessageId } from "@/node/services/utils/messageIds";
 import type { TurnBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import { workspaceSecrets } from "@/node/services/utils/multiProjectSecrets";
@@ -75,6 +83,7 @@ import { log } from "./log";
 import { nodeClock } from "@/node/utils/hostClock";
 import { resolveAgentForStream } from "./agentResolution";
 import { formatSendMessageError } from "./utils/sendMessageError";
+import { NOTHING_TO_SEND_MESSAGE, NoProviderRowsError } from "./messagePipeline";
 import {
   StreamManager,
   type TurnCompletion,
@@ -101,7 +110,8 @@ import { WorkspaceMcpOverridesService } from "./workspaceMcpOverridesService";
 
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import { getErrorMessage } from "@/common/utils/errors";
-import { validateJsonSchemaSubsetSchema } from "@/common/utils/jsonSchemaSubset";
+import { jsonSchemaChecker } from "@/node/services/jsonSchemaCheck/boundedJsonSchemaCheck";
+import { subsetRejectsSchema } from "@/node/services/jsonSchemaCheck/jsonSchemaCheckTasks";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import { MockAiStreamPlayer } from "./mock/mockAiStreamPlayer";
@@ -172,6 +182,14 @@ function attachedSnapshotBytes(requestBytes: number | undefined, response: unkno
     : requestBytes + RESPONSE_FIELD_JSON_BYTES + responseBytes;
 }
 
+/** A build that found no row to send names that cause; any other throw stays unknown. */
+function buildFailure(error: unknown, context: string): SendMessageError {
+  if (error instanceof NoProviderRowsError) {
+    return { type: "nothing_to_send", message: NOTHING_TO_SEND_MESSAGE };
+  }
+  return { type: "unknown", raw: `${context}: ${getErrorMessage(error)}` };
+}
+
 export class AIService extends EventEmitter {
   private readonly streamManager: StreamManager;
   private readonly turnRequestBuilder: TurnRequestBuilder;
@@ -191,6 +209,8 @@ export class AIService extends EventEmitter {
   private readonly experimentsService?: ExperimentsService;
   /** Builds every runtime of this service and of its sessions (AgentSessionAIService). */
   readonly runtimeFactory: RuntimeFactory;
+  /** Where launches are kept: hostServices.launchRecords, else the workspace's config entry. */
+  readonly launchRecords: LaunchRecordStore;
 
   /**
    * Tracks queued DevTools run metadata by assistant message id so stream-end/abort
@@ -240,6 +260,7 @@ export class AIService extends EventEmitter {
     // workspaceService.sessionListeners.test.ts instead.
     this.setMaxListeners(0);
     this.runtimeFactory = hostServices.runtimeFactory ?? nodeRuntimeFactory;
+    this.launchRecords = hostServices.launchRecords ?? configLaunchRecordStore(config);
     this.workspaceMcpOverridesService =
       workspaceMcpOverridesService ?? new WorkspaceMcpOverridesService(config);
     this.providersConfigStore = providersConfigStore ?? new ProvidersConfigStore(config.rootDir);
@@ -268,6 +289,7 @@ export class AIService extends EventEmitter {
     );
     this.turnRequestBuilder = new TurnRequestBuilder({
       config: this.config,
+      launchRecords: this.launchRecords,
       providersConfigStore: this.providersConfigStore,
       secretsStore: this.secretsStore,
       historyService: this.historyService,
@@ -510,10 +532,8 @@ export class AIService extends EventEmitter {
     if (workflowTask?.outputSchema === undefined) {
       return false;
     }
-    if (
-      validateJsonSchemaSubsetSchema(workflowTask.outputSchema, { requireObjectSchema: true })
-        .success
-    ) {
+    // A workflow step's schema is model-written: checked in the schema-check worker.
+    if (!(await subsetRejectsSchema(jsonSchemaChecker(), workflowTask.outputSchema))) {
       return false;
     }
     if (metadata.parentWorkspaceId == null) {
@@ -985,7 +1005,7 @@ export class AIService extends EventEmitter {
         disableWorkspaceAgents: options.disableWorkspaceAgents ?? false,
         automaticGoalTurn: true,
         callerToolPolicy: undefined,
-        cfg: this.config.loadConfigOrDefault(),
+        ...this.sendResolutionConfig(workspaceId, undefined),
         emitError: () => undefined,
       });
       return resolution.success ? null : formatSendMessageError(resolution.error).message;
@@ -1130,6 +1150,47 @@ export class AIService extends EventEmitter {
     return resolveXumToolScope(this.config, metadata, workspacePath, projectCheckoutRoot);
   }
 
+  /**
+   * The config and launch bound for resolving the agent of the send whose user row is `turnRow`
+   * (undefined: a send that wrote no row, which launches nothing). The launch rule is the request
+   * builder's (readTurnLaunch), so a check before the turn (the token budget's) bounds it the same.
+   */
+  sendResolutionConfig(
+    workspaceId: string,
+    turnRow: MuxMessage | undefined
+  ): {
+    cfg: ReturnType<Config["loadConfigOrDefault"]>;
+    launchBound: ReturnType<typeof launchBoundFor>;
+  } {
+    const cfg = this.config.loadConfigOrDefault();
+    const rows = turnRow === undefined ? [] : [turnRow];
+    const launch = readTurnLaunch(this.launchRecords, rows, turnRow?.id, cfg, workspaceId);
+    return {
+      cfg,
+      launchBound: launchBoundFor(this.launchRecords, cfg, workspaceId, launch.launchesTurn),
+    };
+  }
+
+  /**
+   * Records the launch of a send whose request never started: a refusal at final assembly comes
+   * before the builder's start() records it. The token budget's recovery copy keeps the source
+   * row's launchId, which then names the stored record, so the copy runs within this launch, as
+   * a stream-phase copy does. A row that is no launch, or that the record names, writes nothing;
+   * a compaction turn records nothing, as in the builder.
+   */
+  async recordSendLaunch(
+    workspaceId: string,
+    turnRow: MuxMessage,
+    resolved: Parameters<typeof recordTurnLaunch>[3]
+  ): Promise<void> {
+    const cfg = this.config.loadConfigOrDefault();
+    const launch = readTurnLaunch(this.launchRecords, [turnRow], turnRow.id, cfg, workspaceId);
+    const compaction =
+      resolved.agentId === "compact" ||
+      turnRow.metadata?.muxMetadata?.type === "compaction-request";
+    await recordTurnLaunch(this.launchRecords, workspaceId, launch, resolved, { compaction });
+  }
+
   /** Build a candidate without publishing stream ownership or touching accepted history. */
   async prepareStreamMessage(
     opts: StreamMessageOptions
@@ -1171,7 +1232,7 @@ export class AIService extends EventEmitter {
         [Symbol.asyncDispose]: () => result.request[Symbol.asyncDispose](),
       });
     } catch (error) {
-      return Err({ type: "unknown", raw: "Failed to prepare request: " + getErrorMessage(error) });
+      return Err(buildFailure(error, "Failed to prepare request"));
     }
   }
 
@@ -1313,7 +1374,7 @@ export class AIService extends EventEmitter {
       const errorMessage = getErrorMessage(error);
       startupState.logSlowStreamStartup?.({ outcome: "error", errorMessage });
       log.error("Stream message error:", error);
-      return Err({ type: "unknown", raw: "Failed to stream message: " + errorMessage });
+      return Err(buildFailure(error, "Failed to stream message"));
     } finally {
       combinedAbortSignal.removeEventListener("abort", forwardCancellation);
       pendingStart.finish();

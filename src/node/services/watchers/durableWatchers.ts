@@ -1,3 +1,4 @@
+import { delegatedWorkField } from "@/node/config/delegatedWork";
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import type { WatcherListItem } from "@/common/orpc/schemas/api";
 import type { MuxMessageMetadata } from "@/common/types/message";
@@ -516,6 +517,7 @@ export class DurableWatchers {
     const lines = [endedText(durable), ...endedNextStep(record, this.run(record) != null)];
     const muxMetadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }> = {
       type: "bash-monitor-wake",
+      ...delegatedWorkField(record.delegatedWork),
       records: [
         {
           processId: record.processId,

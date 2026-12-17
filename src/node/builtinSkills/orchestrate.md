@@ -48,8 +48,7 @@ If an accepted plan exists in this workspace:
 - **`explore`** — narrowly-scoped read-only questions (confirm an assumption, locate a symbol/callsite, find relevant tests). Avoid "scan the repo" prompts. Use multiple `explore` tasks (potentially in parallel) to shape a richer brief for `exec` when a subtask is non-trivial.
 - **`exec`** — implementation work, simple or complex. For straightforward subtasks (single-file edits, localized wiring), a short brief is enough. For higher-complexity subtasks that touch multiple files or have an unclear approach, invest in the brief: include the goal, constraints, acceptance criteria, and any `explore` findings up front.
 - **`desktop`** — GUI-heavy desktop automation requiring repeated screenshot → act → verify loops.
-
-Note: `plan` is intentionally not runnable as a sub-agent. Use top-level plan mode if you need a reviewed plan before orchestration begins.
+- **`plan`** — a plan before implementation starts. Its report is the proposed plan: hand it to an `exec` task.
 
 ## Task brief template (Orchestrate → Exec)
 
@@ -69,8 +68,8 @@ Note: `plan` is intentionally not runnable as a sub-agent. Use top-level plan mo
   - Verification: <commands to run>
 - Constraints:
   - Do not expand scope.
-  - Prefer `explore` tasks for repo investigation (paths/symbols/tests/patterns) to preserve your context window for implementation. Trust Explore reports as authoritative; do not re-verify unless ambiguous/contradictory. If starting points + acceptance are already clear, skip initial explore and only explore when blocked.
-  - Create one or more git commits before the final assistant response; use `agent_report` earlier only for meaningful incremental updates.
+  - Prefer `explore` tasks for repo investigation (paths/symbols/tests/patterns) to preserve your context window for implementation. Explore reports are claims: re-check one when your next step depends on it, and trust an Explore child more as its earlier reports hold up. If starting points + acceptance are already clear, skip initial explore and only explore when blocked.
+  - Create one or more git commits before the final assistant response; send meaningful interim updates to your creator with `task_send_message`.
 
 For higher-complexity `exec` briefs, prioritize goal + constraints + acceptance criteria over file-by-file diff instructions.
 

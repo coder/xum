@@ -145,6 +145,9 @@ ESBUILD_ANALYTICS_WORKER_FLAGS := --bundle --platform=node --target=node22 --for
 # createRequire, so the bundle has no native dependency. jsonc-parser takes the server bundle's
 # ESM alias: its UMD build requires ./impl/* at run time, which a bundle does not ship.
 ESBUILD_HISTORY_INDEX_WORKER_FLAGS := --bundle --platform=node --target=node22 --format=cjs --outfile=dist/runtime/historyIndexWorker.js --external:electron --alias:jsonc-parser=jsonc-parser/lib/esm/main.js --minify
+# The schema-check worker runs the host's JSON Schema checks (Ajv) off the event loop; it has no
+# native dependency.
+ESBUILD_JSON_SCHEMA_CHECK_WORKER_FLAGS := --bundle --platform=node --target=node22 --format=cjs --outfile=dist/runtime/jsonSchemaCheckWorker.js --minify
 
 # Include formatting rules
 include fmt.mk
@@ -152,7 +155,7 @@ include fmt.mk
 .PHONY: all build dev start clean help
 .PHONY: build-renderer version build-icons build-static build-docker-runtime verify-docker-runtime-artifacts
 .PHONY: lint lint-eslint lint-full lint-fix check-oxlint-config check-no-css-zoom typecheck static-check static-check-full
-.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts test-oracles check-oracles
+.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts test-oracles test-oracles-affected check-oracles
 .PHONY: formal-check
 .PHONY: test-bugbash-repros test-bugbash-known-failures bugbash-sandbox-key bugbash-sandbox-image bugbash-sandbox-publish bug-bash-sandbox-recover bug-bash-sandbox-check test-bugbash-repros-sandbox
 .PHONY: test test-unit test-unit-ci update-test-unit-timings test-host-proof test-integration test-watch test-coverage test-e2e test-e2e-perf perf-tape-replay smoke-test
@@ -167,6 +170,14 @@ include fmt.mk
 
 # Use the package binary instead of its internal path so native-preview can change wrappers safely.
 TSGO := bun run tsgo
+# typecheck keeps tsgo's incremental state (per-file hashes, signatures and diagnostics) under
+# node_modules/.cache, so a rerun after a small edit rechecks only what the edit can affect
+# (~2 s instead of ~18 s per warm run). A fresh checkout (CI) has no state and checks everything.
+# The state stores each file's diagnostics, so errors in unchanged files are still reported.
+# TSGO_INCREMENTAL=0 checks everything from scratch.
+TSGO_INCREMENTAL ?= 1
+TSGO_BUILDINFO_DIR := node_modules/.cache/tsgo
+tsgo_incremental = $(if $(filter 1,$(TSGO_INCREMENTAL)),--incremental --tsBuildInfoFile $(TSGO_BUILDINFO_DIR)/$(1).tsbuildinfo)
 
 # Node.js version check
 REQUIRED_NODE_VERSION := 20
@@ -404,9 +415,6 @@ test-stories: electron-binary ## Story tests, Electron stories and agent-tagged 
 	@# Last: make stops at the first failed job, so a failed Electron job skips no other job.
 	@$(STORIES_LAUNCH) -- $(STORIES_ELECTRON_RUN) --output .e2e/stories-electron-$$(date -u +%Y%m%dT%H%M%SZ)-$$$$ $(STORIES_ARGS)
 
-rlm-eval: ## Run the RLM lever eval against a running dev-server sandbox (see scripts/rlm-eval/run.ts header)
-	@bun run scripts/rlm-eval/run.ts $(RLM_EVAL_ARGS)
-
 start: node_modules/.installed build-main build-preload build-static ## Build and start Electron app
 	@NODE_ENV=development XUM_PROFILE_REACT=$(XUM_PROFILE_REACT) bunx electron --remote-debugging-port=9222 .
 
@@ -501,25 +509,8 @@ build-static: ## Copy static assets to dist
 	@cp static/splash.html dist/splash.html
 	@# Not public/service-worker.js: build-renderer's Vite copy is stamped with the build (#6867).
 	@find public -mindepth 1 -maxdepth 1 ! -name service-worker.js -exec cp -r {} dist/ \;
-	@# Copy TypeScript lib files for PTC runtime type validation (es5 through es2023).
-	@# electron-builder ignores .d.ts files by default and this cannot be overridden:
-	@# https://github.com/electron-userland/electron-builder/issues/5064
-	@# Workaround: rename to .d.ts.txt extension to bypass the filter.
-	@mkdir -p dist/typescript-lib
-	@for f in node_modules/typescript/lib/lib.es5.d.ts \
-	          node_modules/typescript/lib/lib.es2015*.d.ts \
-	          node_modules/typescript/lib/lib.es2016*.d.ts \
-	          node_modules/typescript/lib/lib.es2017*.d.ts \
-	          node_modules/typescript/lib/lib.es2018*.d.ts \
-	          node_modules/typescript/lib/lib.es2019*.d.ts \
-	          node_modules/typescript/lib/lib.es2020*.d.ts \
-	          node_modules/typescript/lib/lib.es2021*.d.ts \
-	          node_modules/typescript/lib/lib.es2022*.d.ts \
-	          node_modules/typescript/lib/lib.es2023*.d.ts; do \
-		cp "$$f" "dist/typescript-lib/$$(basename $$f).txt"; \
-	done
 
-build-docker-runtime: build-main build-renderer build-static dist/runtime/server-bundle.js dist/runtime/tokenizer.worker.js dist/runtime/mcpIconDecode.js dist/runtime/analyticsWorker.js dist/runtime/historyIndexWorker.js dist/static/.copied ## Build Docker runtime artifacts
+build-docker-runtime: build-main build-renderer build-static dist/runtime/server-bundle.js dist/runtime/tokenizer.worker.js dist/runtime/mcpIconDecode.js dist/runtime/analyticsWorker.js dist/runtime/historyIndexWorker.js dist/runtime/jsonSchemaCheckWorker.js dist/runtime/emscripten-module.wasm dist/static/.copied ## Build Docker runtime artifacts
 
 verify-docker-runtime-artifacts: build-docker-runtime ## Verify required Docker runtime artifacts exist
 	@$(SERVICE_WORKER_STAMP_CHECK)
@@ -532,9 +523,10 @@ verify-docker-runtime-artifacts: build-docker-runtime ## Verify required Docker 
 	@test -f dist/runtime/mcpIconDecode.js
 	@test -f dist/runtime/analyticsWorker.js
 	@test -f dist/runtime/historyIndexWorker.js
+	@test -f dist/runtime/jsonSchemaCheckWorker.js
+	@test -f dist/runtime/emscripten-module.wasm
 	@test -f dist/workers/staticRowTree.worker.js
 	@test -f dist/static/splash.html
-	@test -f dist/typescript-lib/lib.es2023.d.ts.txt
 
 # Bundle server runtime for Docker image to reduce runtime dependencies/image size.
 # Depend on build-main explicitly because dist/cli/server.js is emitted as a side effect.
@@ -577,6 +569,19 @@ dist/runtime/historyIndexWorker.js: build-main
 	@test -f dist/node/services/historyIndex/historyIndexWorker.js
 	@mkdir -p dist/runtime
 	@$(ESBUILD_BIN) dist/node/services/historyIndex/historyIndexWorker.js $(ESBUILD_HISTORY_INDEX_WORKER_FLAGS)
+
+# BoundedJsonSchemaChecker starts its worker beside the running server bundle too.
+dist/runtime/jsonSchemaCheckWorker.js: build-main
+	@echo "Bundling schema-check worker for Docker..."
+	@test -f dist/node/services/jsonSchemaCheck/jsonSchemaCheckWorker.js
+	@mkdir -p dist/runtime
+	@$(ESBUILD_BIN) dist/node/services/jsonSchemaCheck/jsonSchemaCheckWorker.js $(ESBUILD_JSON_SCHEMA_CHECK_WORKER_FLAGS)
+
+# QuickJS (workflows, plugin hooks): server-bundle.js inlines the emscripten glue of
+# @jitl/quickjs-wasmfile-release-asyncify, and the glue reads its wasm from the bundle's directory.
+dist/runtime/emscripten-module.wasm: node_modules/.installed
+	@mkdir -p dist/runtime
+	@cp node_modules/@jitl/quickjs-wasmfile-release-asyncify/dist/emscripten-module.wasm $@
 
 .PHONY: test-mcp-icon-electron
 test-mcp-icon-electron: dist/runtime/mcpIconDecode.js ## Verify emitted and bundled icon workers with Electron's executable
@@ -622,7 +627,7 @@ build/icon.png: docs/img/logo-white.svg scripts/generate-icons.ts
 # (.oxlintrc.json, kept in step by check-oxlint-config); static-check-full also runs type-aware
 # ESLint on all files, so CI still catches what oxlint cannot check, including type-aware
 # findings that a change surfaces in files it did not touch.
-STATIC_CHECKS := typecheck fmt-check check-startup-imports check-react-compiler check-code-docs-links check-test-routing check-test-seam-comments check-oxlint-config check-no-css-zoom lint-shellcheck lint-hadolint
+STATIC_CHECKS := typecheck fmt-check check-startup-imports check-react-compiler check-code-docs-links check-test-routing check-test-seam-comments check-oxlint-config check-no-css-zoom check-oracle-sources lint-shellcheck lint-hadolint
 
 static-check: lint $(STATIC_CHECKS) ## Run fast local static checks
 
@@ -703,19 +708,40 @@ test-mutate-scripts: tree-sitter-grammars ## Test the mutation runner and mutate
 # Oracle tests (@tanstack/oracles, tests/oracles/*.oracle.ts): the gap check runs every oracle,
 # then mutates the source the oracles own and lists each change no law notices. It is also the
 # way agents run the oracles (see "Oracle tests" in AGENTS.md). Add a new oracle's owned source
-# to ORACLE_SOURCES (comma-separated). Exit 0 means the check completed, whatever its gaps, and
+# to ORACLE_SOURCES (comma-separated): the gap check mutates only these files, and
+# check-oracle-sources (static-check) fails on an owns entry outside them. Exit 0 means the check completed, whatever its gaps, and
 # even when an oracle fails (it reports the run as provisional), so CI runs check-oracles instead.
-ORACLE_SOURCES := src/node/services/memorySecretRedaction.ts,src/browser/utils/messages/modelMessageTransform.ts,src/node/services/messagePipeline.ts,src/common/utils/agentMessageEnvelope.ts,src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts,src/node/services/agentPeerMessageBroker.ts,src/browser/utils/messages/displayedMessageBuilder.ts,src/common/utils/planReview/planReviewEnvelope.ts,src/node/services/turnEngine/streamErrors.ts,src/common/utils/errors/classify429Capacity.ts,src/node/services/utils/sendMessageError.ts,src/common/utils/messages/retryEligibility.ts,src/node/services/retryManager.ts,src/common/utils/messages/retryState.ts,src/node/services/tools/file_edit_replace_shared.ts,src/node/services/tools/eol.ts,src/node/services/tools/file_edit_insert.ts,src/node/services/tools/editableText.ts,src/common/utils/tools/toolDefinitions.ts,src/common/utils/ai/cacheStrategy.ts,src/node/services/providerModelFactory.ts,src/common/utils/atMentions.ts,src/node/services/fileAtMentions.ts,src/node/services/tools/fileCommon.ts,src/node/runtime/LocalBaseRuntime.ts,src/node/runtime/RemoteRuntime.ts,src/node/runtime/SSHRuntime.ts,src/node/runtime/DockerRuntime.ts,src/node/runtime/tildeExpansion.ts,src/node/utils/paths.main.ts,src/common/compat/legacyMux.ts,src/node/services/artifactStore.ts,src/browser/features/RightSidebar/ArtifactsTab/artifactDownload.ts,src/common/utils/ai/providerOptions.ts,src/common/types/thinking.ts,src/common/utils/thinking/policy.ts,src/node/services/messageQueue.ts,src/node/services/historyService.ts,src/node/services/historyScanner.ts,src/node/services/historyAppendProvenance.ts,src/common/utils/messages/compactionBoundary.ts,src/common/utils/applyMergePatch.ts,src/common/utils/isPlainObject.ts,src/common/utils/stableStringify.ts,src/node/config/userPreferencesPatch.ts,src/browser/stores/AppConfigStore.ts,src/node/services/tools/bash.ts,src/node/services/backgroundProcessManager.ts,src/node/services/tools/bashTaskReport.ts,src/node/services/promptCacheKeepWarm/policy.ts,src/node/services/promptCacheKeepWarm/promptCacheKeepWarm.ts,src/node/utils/concurrency/keyedTurnQueue.ts,src/node/utils/concurrency/mutexMap.ts,src/node/utils/concurrency/asyncMutex.ts,src/node/utils/concurrency/asyncSemaphore.ts,src/node/utils/concurrency/withTimeout.ts,src/common/utils/providerOutputSanitization.ts,src/common/utils/tools/schemaSanitizer.ts,src/common/utils/tools/workflowReportPayload.ts,src/common/utils/jsonSchemaSubset.ts,src/node/services/mcpServerManager.ts,src/node/services/mcpClient.ts,src/node/services/turnContextAssembler.ts,src/node/services/turnEngine/StepPreparation.ts,src/node/services/mcpModelOutput.ts,src/node/utils/messages/reasoningProviderOptions.ts,src/node/utils/messages/anthropicThinkingReplay.ts,src/node/utils/messages/insertStepStartPartsForSdk.ts,src/node/services/turnEngine/StepApply.ts,src/common/utils/tools/toolPayloadDepth.ts,src/node/services/turnEngine/partFold.ts,src/browser/utils/messages/applyToolOutputRedaction.ts,src/node/utils/messages/answerInterruptedToolCalls.ts,src/browser/utils/messages/sanitizeToolInput.ts,src/node/services/toolInputDepthGuardMiddleware.ts,src/browser/components/SkillIndicator/skillPopoverSections.ts,src/common/utils/tools/bridgeCalls.ts,src/node/services/tools/bashResultCalls.ts,src/node/services/tools/session_history.ts,src/browser/utils/messages/openAskUserQuestions.ts,src/browser/utils/messages/StreamingMessageAggregator.ts,src/node/services/xumToolBridge/bridgeCallLive.ts
+ORACLE_SOURCES := src/node/services/memorySecretRedaction.ts,src/browser/utils/messages/modelMessageTransform.ts,src/node/services/messagePipeline.ts,src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts,src/node/services/tools/file_edit_replace_shared.ts,src/node/services/tools/eol.ts,src/node/services/tools/file_edit_insert.ts,src/node/services/tools/editableText.ts,src/common/utils/tools/toolDefinitions.ts,src/node/runtime/SSHRuntime.ts,src/node/services/historyService.ts,src/node/services/historyScanner.ts,src/node/services/historyAppendProvenance.ts,src/node/services/historyContextResetFence.ts,src/node/services/sessionFiles/ownedWrites.ts,src/common/utils/messages/compactionBoundary.ts,src/common/utils/providerOutputSanitization.ts,src/node/services/turnContextAssembler.ts,src/node/services/turnEngine/StepPreparation.ts,src/node/services/mcpModelOutput.ts,src/node/utils/messages/reasoningProviderOptions.ts,src/node/utils/messages/anthropicThinkingReplay.ts,src/node/utils/messages/anthropicServerToolReplay.ts,src/node/utils/messages/insertStepStartPartsForSdk.ts,src/node/utils/messages/extractToolMediaAsUserMessagesFromModelMessages.ts,src/node/services/turnEngine/StepApply.ts,src/common/utils/tools/toolPayloadDepth.ts,src/node/services/turnEngine/partFold.ts,src/browser/utils/messages/applyToolOutputRedaction.ts,src/node/utils/messages/answerInterruptedToolCalls.ts,src/browser/utils/messages/sanitizeToolInput.ts,src/node/services/toolInputDepthGuardMiddleware.ts
 # --seed 1 comes before ORACLE_GAPS_ARGS, so a --diff-base or --only run draws the histories a
-# full run does; oracle-gaps keeps an option's last value, so a caller's own --seed wins.
+# full run does; oracle-gaps keeps the last --seed, so a caller's own wins. tsconfig.oracles.json
+# type-checks the oracle files and only the src/ they import, at about half the memory of
+# tsconfig.json.
 test-oracles: node_modules/.installed src/version.ts ## Run the oracles and their gap check [ORACLE_GAPS_ARGS="--diff-base <rev>" or "--only <id>"]
 	@node_modules/.bin/oracle-gaps --package . --config vitest.oracle.config.mts \
-		--source $(ORACLE_SOURCES) --seed 1 $(ORACLE_GAPS_ARGS)
+		--tsconfig tsconfig.oracles.json --source $(ORACLE_SOURCES) --seed 1 $(ORACLE_GAPS_ARGS)
+
+# The gap check a change needs, from the diff since ORACLE_BASE (scripts/oracles/affected.mjs):
+# one check of every mutant of each oracle whose file or test-side input changed and the mutants
+# on changed lines of owned sources, with only the oracles that own them and 4 workers, then the
+# laws of oracles that read a changed file. A change that moves every run (the oracle config,
+# tsconfig, the gap check's recipe or packages) stops with the reason instead of starting the
+# full check, which takes hours. ORACLES=<name,...> adds oracles by name;
+# ORACLE_AFFECTED_ARGS=--dry-run prints the plan without running it.
+ORACLE_BASE ?= $(shell git merge-base origin/main HEAD)
+test-oracles-affected: node_modules/.installed src/version.ts ## Run the gap checks the diff since ORACLE_BASE needs [ORACLES=<name,...>, ORACLE_AFFECTED_ARGS=--dry-run]
+	@node scripts/oracles/affected.mjs --base "$(ORACLE_BASE)" --sources $(ORACLE_SOURCES) \
+		$(if $(ORACLES),--oracles $(ORACLES)) $(ORACLE_AFFECTED_ARGS) -- $(ORACLE_GAPS_ARGS)
 
 # CI's law check (Test / Oracles): fails when any oracle's law fails on the unchanged code.
 # It judges no gaps, so it is no substitute for test-oracles when you change an oracle.
 check-oracles: node_modules/.installed src/version.ts ## Fail when an oracle law fails (CI; agents use test-oracles)
 	@node_modules/.bin/vitest run --config vitest.oracle.config.mts
+
+# <1 s: oracle-gaps reads the owns lists (its owners.mjs), so a path elsewhere is no entry. The
+# checker's tests run first so a broken guard cannot pass vacuously.
+check-oracle-sources: node_modules/.installed ## Fail when an oracle owns a file that ORACLE_SOURCES leaves out, which no gap check mutates
+	@bun test ./scripts/oracles/check-sources.test.ts
+	@node scripts/oracles/check-sources.mjs --sources $(ORACLE_SOURCES)
 
 formal-check: ## Model-check that a Stop ends the auto-retry loop (TLA+/TLC, Java 11+; see .xum/skills/formal-stop-retry)
 	@./.xum/skills/formal-stop-retry/check.sh
@@ -797,10 +823,11 @@ typecheck: node_modules/.installed vscode/node_modules/.installed src/version.ts
 		"$(TSGO) --noEmit -p tsconfig.tooling.json"
 else
 typecheck: node_modules/.installed vscode/node_modules/.installed src/version.ts $(BUILTIN_AGENTS_GENERATED) $(BUILTIN_SKILLS_GENERATED) $(BUILTIN_WORKFLOWS_GENERATED) $(WORKFLOW_RUNTIME_SOURCES_GENERATED) $(LAYOUT_AUDIT_SCRIPT_GENERATED)
+	@mkdir -p $(TSGO_BUILDINFO_DIR)
 	@bun x concurrently -g \
-		"$(TSGO) --noEmit" \
-		"$(TSGO) --noEmit -p tsconfig.main.json" \
-		"$(TSGO) --noEmit -p tsconfig.tooling.json"
+		"$(TSGO) --noEmit $(call tsgo_incremental,root)" \
+		"$(TSGO) --noEmit -p tsconfig.main.json $(call tsgo_incremental,main)" \
+		"$(TSGO) --noEmit -p tsconfig.tooling.json $(call tsgo_incremental,tooling)"
 endif
 
 # tsconfig.tooling.json type-checks vscode/src (which needs the extension's own devDependencies,

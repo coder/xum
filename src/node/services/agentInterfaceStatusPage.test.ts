@@ -109,26 +109,6 @@ describe("needsStatusPageTurnEndNudge", () => {
     toolCall({ success: true }),
     { type: "text", text: "Done." },
   ];
-  const nestedTools: CompletedMessagePart[] = [
-    {
-      type: "dynamic-tool",
-      toolCallId: "code-1",
-      toolName: "code_execution",
-      input: { code: "" },
-      state: "output-available",
-      // The code failed after its nested call succeeded: the nested call alone counts.
-      output: { success: false, error: "TypeError" },
-      nestedCalls: [
-        {
-          toolCallId: "bash-1",
-          toolName: "bash",
-          input: { script: "make test" },
-          state: "output-available",
-          output: { success: true },
-        },
-      ],
-    },
-  ];
   const failedTools: CompletedMessagePart[] = [toolCall({ success: false, error: "exit 2" })];
   const screenshot = { type: "image", data: "aGVsbG8=", mimeType: "image/png" };
   const textOnly: CompletedMessagePart[] = [{ type: "text", text: "Hello." }];
@@ -153,12 +133,6 @@ describe("needsStatusPageTurnEndNudge", () => {
       name: "a turn that ran tools left the page unchanged",
       agentPage: true,
       parts: ranTools,
-      nudge: true,
-    },
-    {
-      name: "a nested tool call left the page unchanged",
-      agentPage: true,
-      parts: nestedTools,
       nudge: true,
     },
     {

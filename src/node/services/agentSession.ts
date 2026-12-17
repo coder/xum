@@ -1,3 +1,4 @@
+import { launchesTurnFields, launchesTurnOf, launchIdFields } from "@/common/utils/launchesTurn";
 import type { CompactionHistoryDeletion } from "./compactionCancellation";
 import type { BridgedCallsByBashCall, TurnBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import { getSendProviderOptions } from "@/common/utils/ai/chatServiceTier";
@@ -42,7 +43,10 @@ import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessage
 import { isNonNegativeInteger } from "@/common/utils/numbers";
 import { randomUUID } from "crypto";
 import { discardDerivedContextState } from "./contextDiscard";
-import { getValidAgentPeerTriggerMeta } from "@/common/utils/agentMessageEnvelope";
+import {
+  getValidAgentPeerTriggerMeta,
+  type AgentMessageRelationship,
+} from "@/common/utils/agentMessageEnvelope";
 import type { TurnStreamHandle } from "./streamManager";
 import type { StreamManager } from "./streamManager";
 import * as path from "path";
@@ -73,7 +77,8 @@ import {
   type StreamErrorRecoveryOutcome,
 } from "./turnCoordinator";
 export type { StreamErrorRecoveryOutcome } from "./turnCoordinator";
-import type { StreamMessageOptions } from "@/node/services/turnRequestBuilder";
+import type { StreamMessageOptions, StreamTurnOrigin } from "@/node/services/turnRequestBuilder";
+import { processWakeAnswer, streamContinuationMuxMetadata } from "@/node/config/delegatedWork";
 import type { HistoryService } from "@/node/services/historyService";
 import type {
   QueueCutReceipt,
@@ -120,7 +125,7 @@ import type {
 } from "@/common/orpc/types";
 import { WORKSPACE_DEFAULTS } from "@/constants/workspaceDefaults";
 import { COMPACTION_RETRY_INPUT_BUDGET_SCALE } from "@/constants/continuousCompaction";
-import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
+import { coerceTodoItems, readTodosForSessionDir } from "@/node/services/todos/todoStorage";
 import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
 import {
   mergeTurnStopContinuation,
@@ -227,7 +232,6 @@ import {
   type WorkspaceTurnTaskCorrelation,
 } from "@/common/types/message";
 import { toValidGoalId } from "@/common/types/goal";
-import { extractReadFilePaths, mergeReadFilePaths } from "@/common/utils/messages/extractReadFiles";
 import type { RuntimeFactory } from "@/node/services/runtimeFactory/runtimeFactoryService";
 import {
   carriedPlanReviewFeedback,
@@ -253,6 +257,7 @@ import {
   copyStreamLifecycleSnapshot,
   type BridgeCallEvent,
   type CompletedMessagePart,
+  type ParallelSlotWaitEvent,
   type RuntimeStatusEvent,
   type StreamAbortReason,
   type StreamEndEvent,
@@ -282,7 +287,6 @@ import {
 } from "./retryUserMessage";
 import {
   inheritOpenWorkspaceTurnMetadata,
-  computeKeepRecentTailStamp,
   isCompactionRequestMetadata,
   type CompactionRequestMetadata,
 } from "./contextManagement/compactionRequests";
@@ -300,7 +304,6 @@ import type { BackgroundProcessManager } from "./backgroundProcessManager";
 
 import { AttachmentService } from "./attachmentService";
 import { generateArtifactsIndexAttachment } from "./artifactPublishOperations";
-import type { TodoItem } from "@/common/types/tools";
 import type {
   LoadedSkillSnapshot,
   PostCompactionAttachment,
@@ -370,13 +373,6 @@ import {
   enabledExperimentSet,
   type ExperimentId,
 } from "@/common/constants/experiments";
-import {
-  awaitPendingBranchSummary,
-  clearPendingBranchSummary,
-  isRlmModeEnabled,
-  runInlineAbandonedBranchSummary,
-  type BranchSummaryAiService,
-} from "@/node/services/branchSummary";
 import { isRuntimeReadFailure, type Runtime } from "@/node/runtime/Runtime";
 import type { XumToolScope } from "@/common/types/toolScope";
 import { execBuffered } from "@/node/utils/runtime/helpers";
@@ -468,6 +464,33 @@ function resolveStreamMuxMetadata(
   return retry?.type === "bash-monitor-wake"
     ? inheritOpenWorkspaceTurnMetadata(messages)
     : undefined;
+}
+
+/**
+ * StreamTurnOrigin of a stream: a process wake or a continuation of one (the send's own
+ * metadata, or the user row it replays) with the answer it carries (processWakeAnswer), or the
+ * user's own message, one that is neither synthetic nor agent-initiated. Any other send has none.
+ */
+function resolveTurnOrigin(
+  options: MuxMessageMetadata | undefined,
+  lastUserMessage: MuxMessage | undefined,
+  agentInitiated: boolean | undefined
+): StreamTurnOrigin | undefined {
+  const wake = processWakeAnswer(options ?? lastUserMessage?.metadata?.muxMetadata);
+  if (wake != null) return { kind: "process-wake", ...wake };
+  return isUserOwnSend(lastUserMessage, agentInitiated) ? { kind: "user" } : undefined;
+}
+
+/** A send the user typed: neither synthetic (a row Xum wrote) nor agent-initiated. */
+function isUserOwnSend(
+  lastUserMessage: MuxMessage | undefined,
+  agentInitiated: boolean | undefined
+): boolean {
+  return (
+    agentInitiated !== true &&
+    lastUserMessage != null &&
+    lastUserMessage.metadata?.synthetic !== true
+  );
 }
 
 function manualSendPreservesGoalActivation(
@@ -698,6 +721,24 @@ function compactionFollowUpText(muxMetadata: CompactionRequestMetadata): string 
  * hooks a second time as a system send, and its row gets the admission context. Built here from
  * the hook outcome, never from client input (stripClientPluginSendHookFields drops a client's).
  */
+/**
+ * A compaction request with its follow-up's launchesTurn set to `launches`, never taken from the
+ * metadata it arrived with. Other metadata passes through.
+ */
+function withCompactionFollowUpLaunch<T extends MuxMessageMetadata | undefined>(
+  metadata: T,
+  launches: boolean
+): T {
+  if (metadata?.type !== "compaction-request") return metadata;
+  const followUp = metadata.parsed.followUpContent;
+  if (followUp == null || (followUp.launchesTurn === true) === launches) return metadata;
+  const { launchesTurn: _dropped, ...rest } = followUp;
+  return {
+    ...metadata,
+    parsed: { ...metadata.parsed, followUpContent: { ...rest, ...launchesTurnFields(launches) } },
+  };
+}
+
 function withHookedCompactionFollowUp(
   muxMetadata: Extract<MuxMessageMetadata, { type: "compaction-request" }>,
   context: PluginHookContextEntry[] | undefined
@@ -758,6 +799,8 @@ interface StopContinuationProvenance {
   autoModelRouting?: AutoModelRoutingRecord;
   /** The stream was a delegated workspace turn: WorkspaceTurnManager owns its end. */
   delegatedWorkspaceTurn: boolean;
+  /** Who sent the stream's turn: a process wake's continuation runs as the wake did. */
+  turnOrigin?: StreamTurnOrigin;
   /**
    * A client outside this session owns the turn's end: an ACP prompt (its `prompt()` resolves on
    * this stream-end) or a caller with `callerOwnsTurnEnd` (`xum run`, which stops waiting and can
@@ -1063,7 +1106,10 @@ export interface AgentSessionStreamManager {
 }
 
 /** Keeps AgentSession coupled only to the AI operations and events it consumes. */
-export interface AgentSessionAIService extends BranchSummaryAiService {
+export interface AgentSessionAIService {
+  getWorkspaceMetadata: AIService["getWorkspaceMetadata"];
+  sendResolutionConfig: AIService["sendResolutionConfig"];
+  recordSendLaunch: AIService["recordSendLaunch"];
   /** Builds the session's runtimes. Test doubles of AIService pass one too (nodeRuntimeFactory). */
   readonly runtimeFactory: RuntimeFactory;
   createModelWithPinnedOptions: AIService["createModelWithPinnedOptions"];
@@ -1185,6 +1231,11 @@ interface AgentSessionOptions {
   /** Await durable response bookkeeping before compaction, queued input, or idle. */
   onBeforeTurnCompletion?: () => Promise<void>;
   /**
+   * Queues input that waits for a settled step of the streaming turn (WorkspaceService: an owed
+   * bash-monitor wake), so the queued-input stop continues the turn with it.
+   */
+  onSettledStep?: () => Promise<void>;
+  /**
    * Stop-cascade admission barrier and generation for this workspace (TaskService via
    * WorkspaceService). Consulted at every turn admission and by the provider-start fence; an
    * accepted turn captures the epoch at admission and must not start once it moved.
@@ -1254,6 +1305,12 @@ interface SendMessageInternalOptions {
   goalId?: string;
   /** Automatic sub-agent turn provenance persisted on the user row (see TaskTurnKind). */
   taskTurnKind?: TaskTurnKind;
+  /**
+   * This send launches its turn (a user's send, a task's start or a delegated turn's start): its
+   * user row carries `launchesTurn`, so its agent's tools become the workspace's launch tool
+   * policy (launchToolPolicy.ts). Unset on every other send, which runs within that policy.
+   */
+  launchesTurn?: boolean;
   startStreamInBackground?: boolean;
   onAccepted?: () => Promise<void> | void;
   onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;
@@ -1289,7 +1346,7 @@ interface SendMessageInternalOptions {
   onTurnAdmissionCommitted?: () => void;
   /**
    * Synthetic assistant rows persisted immediately before this turn's user
-   * row (family-message payloads). Persisting them inside turn admission —
+   * row (agent message payloads). Persisting them inside turn admission —
    * instead of a direct history append from the sender — keeps them out of
    * another turn's PREPARING window, where they could land between that
    * turn's user row and its assistant response (consecutive assistant
@@ -1533,6 +1590,16 @@ function cliWorkspaceIdentity(
   return { projectPath: workspacePath, workspaceName: workspacePath };
 }
 
+/**
+ * Senders in the recipient's own task tree (its creator, a sub-agent of it, a sibling): their
+ * messages need no user consent, so a startup retry may replay one.
+ */
+const SAME_TREE_RELATIONSHIPS: ReadonlySet<AgentMessageRelationship> = new Set([
+  "sibling",
+  "descendant",
+  "ancestor",
+]);
+
 export class AgentSession {
   private readonly replayPublication = new AsyncLocalStorage<{
     listener: (event: AgentSessionReplayEvent) => void;
@@ -1586,6 +1653,7 @@ export class AgentSession {
   private observedTurn: { id: symbol; idle: boolean } | undefined;
   private readonly planSnapshotCaptureTimeoutMs: number;
   private readonly onBeforeTurnCompletion?: AgentSessionOptions["onBeforeTurnCompletion"];
+  private readonly onSettledStep?: AgentSessionOptions["onSettledStep"];
   // No listener cap: chat-event gets one listener from WorkspaceService, one per open onChat
   // subscription (each client showing this workspace) and one per waitForIdleAndNoQueuedMessages
   // caller (each sub-agent report deferred while this owner has queued or retrying work). Their
@@ -1706,6 +1774,8 @@ export class AgentSession {
   // Track known siblings and reserve soft interruption for that native-only boundary.
   private queuedProviderToolEndAbortInFlight = false;
   private readonly activeToolCallIds = new Set<string>();
+  /** Task calls that wait for a parallel slot, by toolCallId: the latest place each was told. */
+  private readonly parallelSlotWaits = new Map<string, ParallelSlotWaitEvent>();
   /**
    * Plan bytes each successful propose_plan read and validated, by tool call (see
    * ToolConfiguration.recordProposedPlan); consumed by that proposal's snapshot capture.
@@ -2020,6 +2090,8 @@ export class AgentSession {
     /** Automatic sub-agent turn provenance, so retries and follow-ups keep it. */
     taskTurnKind?: TaskTurnKind;
     workspaceTurnMetadata?: Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
+    /** Who sent this stream's turn; its continuations run as it did (streamContinuationMuxMetadata). */
+    turnOrigin?: StreamTurnOrigin;
     /** The Stop epoch at this turn's admission: a Stop since then fences its turn.stop continuation. */
     admissionStopEpoch: number;
     /** autoRetryStops when this turn's stream started: a Stop since then arms no retry for it. */
@@ -2036,10 +2108,10 @@ export class AgentSession {
   };
 
   /**
-   * RLM keep-recent floor: summary ID of the just-completed compaction whose
-   * preserved-tail copies were appended after the boundary. With copies, the
+   * Summary ID of the just-completed compaction whose preserved-tail copies
+   * (continuous compaction) were appended after the boundary. With copies, the
    * summary is no longer the last history row, so the stream-end follow-up
-   * dispatch must target it by ID; null for default (RLM-off) compactions so
+   * dispatch must target it by ID; null for compactions without copies so
    * their "last message is the summary" staleness guard stays byte-identical.
    */
   private get pendingCompactionFollowUpSummaryId(): string | null {
@@ -2075,6 +2147,7 @@ export class AgentSession {
       onTurnSettled,
       onTurnSuperseded,
       onBeforeTurnCompletion,
+      onSettledStep,
       planSnapshotCaptureTimeoutMs,
     } = options;
 
@@ -2117,6 +2190,7 @@ export class AgentSession {
     this.onTurnSettled = onTurnSettled;
     this.onTurnSuperseded = onTurnSuperseded;
     this.onBeforeTurnCompletion = onBeforeTurnCompletion;
+    this.onSettledStep = onSettledStep;
     this.planSnapshotCaptureTimeoutMs =
       planSnapshotCaptureTimeoutMs ?? PLAN_REVIEW_SNAPSHOT_CAPTURE_TIMEOUT_MS;
     assert(
@@ -3707,8 +3781,7 @@ export class AgentSession {
     );
     if (
       isPeerTrigger &&
-      peerMetadata?.relationship !== "sibling" &&
-      peerMetadata?.relationship !== "descendant"
+      (peerMetadata == null || !SAME_TREE_RELATIONSHIPS.has(peerMetadata.relationship))
     ) {
       this.emitRetryEvent({
         type: "auto-retry-abandoned",
@@ -3959,6 +4032,22 @@ export class AgentSession {
    */
   private replayPendingSandboxApprovals(listener: (event: AgentSessionReplayEvent) => void): void {
     for (const event of sandboxApprovalManager.pendingEvents(this.workspaceId)) {
+      listener({ workspaceId: this.workspaceId, message: event });
+    }
+  }
+
+  /** Keeps a waiting task call's latest place for replayParallelSlotWaits, until it stops waiting. */
+  private keepParallelSlotWait(event: ParallelSlotWaitEvent): void {
+    if (event.wait !== null) this.parallelSlotWaits.set(event.toolCallId, event);
+    else this.parallelSlotWaits.delete(event.toolCallId);
+  }
+
+  /**
+   * Task calls still waiting for a parallel slot: their places changed while no subscription
+   * listened (another workspace was open, or a reload), so the card would show a stale place.
+   */
+  private replayParallelSlotWaits(listener: (event: AgentSessionReplayEvent) => void): void {
+    for (const event of this.parallelSlotWaits.values()) {
       listener({ workspaceId: this.workspaceId, message: event });
     }
   }
@@ -4570,6 +4659,7 @@ export class AgentSession {
       }
 
       this.replayPendingSandboxApprovals(listener);
+      this.replayParallelSlotWaits(listener);
 
       // Rehydrate auto-retry state on reconnect/reload so RetryBarrier keeps showing "Stop"
       // while a backend timer is armed, or the stop reason after auto-retry gave up.
@@ -4626,10 +4716,15 @@ export class AgentSession {
      * container is named after them). Without it, the workspace is a host directory.
      */
     runtimeIdentity?: CliWorkspaceIdentity | null;
+    /**
+     * `xum run --output-schema`: the run's workspace owes this structured result, so it gets
+     * agent_report the way a workflow step does, and its sub-agents do not.
+     */
+    taskOutputSchema?: Record<string, unknown>;
   }): Promise<void> {
     this.assertNotDisposed("ensureMetadata");
     assert(args, "ensureMetadata requires arguments");
-    const { workspacePath, projectName, runtimeConfig, runtimeIdentity } = args;
+    const { workspacePath, projectName, runtimeConfig, runtimeIdentity, taskOutputSchema } = args;
 
     assert(typeof workspacePath === "string", "workspacePath must be a string");
     const trimmedWorkspacePath = workspacePath.trim();
@@ -4669,6 +4764,8 @@ export class AgentSession {
       projectPath: derivedProjectPath,
       namedWorkspacePath: normalizedWorkspacePath,
       runtimeConfig: runtimeConfig ?? DEFAULT_RUNTIME_CONFIG,
+      // Undefined without --output-schema: the config entry then has no such field.
+      taskOutputSchema,
     };
 
     // Write metadata directly to config.json (single source of truth)
@@ -5562,35 +5659,6 @@ export class AgentSession {
             })
           : undefined;
 
-    // A fork starts its abandoned-branch summary in the background so the fork
-    // itself returns fast; the first send must then await that pending row so
-    // it keeps its position BEFORE this turn's user message and request build
-    // (the "summary lands before the next request" contract). Bounded by the
-    // generation deadline; resolves immediately when nothing is pending.
-    const pendingBranchSummary = await awaitPendingBranchSummary(
-      this.workspaceId,
-      // Session dir enables the cross-process pending-marker wait (r48): a
-      // fork registered in another backend has no entry in this process.
-      {
-        sessionDir: path.join(this.config.sessionsDir, this.workspaceId),
-        locks: this.historyService.locks,
-      }
-    );
-    // Workspace removal disposes the session and cancels the summary writer
-    // while this send is parked on the await above; every append between here
-    // and the late pre-stream disposed check would recreate the session
-    // directory removal is about to delete. Bail exactly like that check
-    // (nothing durable has been persisted for this turn yet, so a plain Ok is
-    // safe — no monitor wake can be past its point of no return here).
-    if (this.coordinator.disposed) {
-      return Ok(undefined);
-    }
-    if (pendingBranchSummary) {
-      // The renderer loaded history before the background row landed; surface
-      // it without requiring a reload.
-      this.emitChatEvent({ ...pendingBranchSummary, type: "message" });
-    }
-
     // The shared completion owns the edit reservation: a reentrant PREPARING observer
     // may retire admission back to idle, but queued work must still wait for failure cleanup.
     if (editMessageId) {
@@ -5780,28 +5848,6 @@ export class AgentSession {
       if (truncateResult.success) {
         editTailTruncated = true;
         editTailDelete.sequences = historySequencesOf(truncateResult.data.removedMessages);
-        // RLM mode: summarize the truncated tail into a durable labeled row
-        // BEFORE the edited user message is appended and this turn's request is
-        // built (log purity by construction). Best-effort with a hard deadline —
-        // never blocks or fails the edit beyond that bound. Registered (r57
-        // P1): workspace removal racing this await must find a cancellation
-        // handle in clearPendingBranchSummary, or the writer's late append
-        // could recreate the just-deleted session directory.
-        const branchSummaryMessage = await runInlineAbandonedBranchSummary({
-          historyService: this.historyService,
-          aiService: this.aiService,
-          workspaceId: this.workspaceId,
-          abandonedMessages: truncateResult.data.removedMessages,
-          isExperimentEnabled: (experimentId) => this.windowExperimentSet().has(experimentId),
-          // Side-channel spend must reach session usage / the cost UI.
-          ...(this.sessionUsageService ? { sessionUsageService: this.sessionUsageService } : {}),
-        });
-        if (branchSummaryMessage) {
-          // The renderer just truncated its visible chat; surface the durable
-          // summary row without requiring a history reload.
-          this.flushEditTailDelete(editTailDelete);
-          this.emitChatEvent({ ...branchSummaryMessage, type: "message" });
-        }
       }
     }
 
@@ -5871,30 +5917,29 @@ export class AgentSession {
     }
     let modelForStream = optionsForStream.model;
 
-    // RLM keep-recent floor: stamp compaction requests (manual /compact,
-    // mid-stream forced, idle) with the durable tail-start sequence before the
-    // row is persisted. No-op when RLM is off.
-    const stampedMuxMetadata =
-      isCompactionRequest && typedMuxMetadata?.type === "compaction-request"
-        ? await this.withKeepRecentTailStamp(
-            classifyUserTurn
-              ? await this.withAutoRoutedFollowUp(
-                  typedMuxMetadata,
-                  optionsForStream,
-                  routingDimensions,
-                  cancelSignal,
-                  attempt
-                )
-              : typedMuxMetadata
+    const routedMuxMetadata =
+      isCompactionRequest && typedMuxMetadata?.type === "compaction-request" && classifyUserTurn
+        ? await this.withAutoRoutedFollowUp(
+            typedMuxMetadata,
+            optionsForStream,
+            routingDimensions,
+            cancelSignal,
+            attempt
           )
         : typedMuxMetadata;
     // A manual /compact whose follow-up the hooks checked: that run's context belongs to the
     // follow-up (the message the model acts on), so it travels there instead of onto this
     // summarization request. Context from texts batched behind the request stays on this row.
-    const persistedMuxMetadata =
-      pluginSend.followUpHook != null && stampedMuxMetadata?.type === "compaction-request"
-        ? withHookedCompactionFollowUp(stampedMuxMetadata, pluginSend.followUpHook.context)
-        : stampedMuxMetadata;
+    const hookedMuxMetadata =
+      pluginSend.followUpHook != null && routedMuxMetadata?.type === "compaction-request"
+        ? withHookedCompactionFollowUp(routedMuxMetadata, pluginSend.followUpHook.context)
+        : routedMuxMetadata;
+    // A /compact follow-up launches its turn exactly when this send does; a flag that arrived in
+    // the metadata is dropped.
+    const persistedMuxMetadata = withCompactionFollowUpLaunch(
+      hookedMuxMetadata,
+      launchesTurnOf(internal)
+    );
 
     const userMessage = createMuxMessage(
       messageId,
@@ -5923,6 +5968,7 @@ export class AgentSession {
         // cannot reactivate its successor during chat-tail reconciliation.
         ...(goalKind != null && internal?.goalId != null ? { goalId: internal.goalId } : {}),
         ...(taskTurnKind != null ? { taskTurnKind } : {}),
+        ...launchIdFields(launchesTurnOf(internal), messageId),
         // Persist the queue-entry authoring time so goal-safety reconciliation
         // can re-derive the pre-goal/post-goal distinction after a restart.
         ...(internal?.enqueuedAtMs != null ? { enqueuedAtMs: internal.enqueuedAtMs } : {}),
@@ -6017,7 +6063,7 @@ export class AgentSession {
       contextBudgetPrefix[0]?.metadata?.muxMetadata?.type === "context-window-rollover";
     // Pre-turn rows cannot ride the on-send compaction follow-up (its durable
     // metadata carries only text + send options), and compacting a payload row
-    // away would dangle the trigger's message-ID reference. Family sends are
+    // away would dangle the trigger's message-ID reference. Agent messages are
     // small and bounded, so skip on-send compaction for them; mid-stream
     // forcing still protects the context limit.
     const hasPreTurnMessages = (internal?.preTurnMessages?.length ?? 0) > 0;
@@ -6050,6 +6096,7 @@ export class AgentSession {
         goalKind,
         goalId: internal?.goalId,
         taskTurnKind,
+        launchesTurn: launchesTurnOf(internal),
         muxMetadata: typedMuxMetadata,
         // Pre-gate decision: the follow-up re-gates against the post-compaction context.
         autoModelRouting: routedOptions.autoModelRoutingRecord,
@@ -6128,7 +6175,7 @@ export class AgentSession {
 
     // r41: reject before persisting the turn's rows when a context-discarding
     // mutation is in flight or completed after this send entered — otherwise
-    // rows composed against the discarded context (snapshots, family
+    // rows composed against the discarded context (snapshots, agent message
     // payloads, the user row) land in the fresh transcript even though the
     // PREPARING gate below refuses the turn. Still pre-acceptance here, so a
     // plain Err keeps cancellation/rollback contracts clean. Mutations also
@@ -6238,8 +6285,8 @@ export class AgentSession {
     // exit. They still join the rollback set for in-process failures.
     // hasPreTurnMessages implies autoCompactionMessage === null (exempted above).
     for (const preTurnMessage of internal?.preTurnMessages ?? []) {
-      // Family payloads are the only producer today: synthetic assistant rows
-      // only, so a future caller cannot smuggle user-role content past the
+      // Agent message payloads are the only producer today: synthetic assistant
+      // rows only, so a future caller cannot smuggle user-role content past the
       // provenance rules or non-synthetic rows past queue/restore projections.
       assert(
         preTurnMessage.role === "assistant" && preTurnMessage.metadata?.synthetic === true,
@@ -6314,7 +6361,7 @@ export class AgentSession {
           if (isAdmissionStale() || this.coordinator.admissionBlocked || this.coordinator.closing) {
             return Err(createUnknownSendMessageError(CONTEXT_MUTATION_SEND_BLOCKED_MESSAGE));
           }
-          // Invalidate disposable/kernel state before publication. Pending carryover must
+          // Invalidate disposable state before publication. Pending carryover must
           // wait for the writer's generation fence or it still qualifies as current.
           await this.applyContextResetSideEffects({ deferCarryoverDiscard: true });
         }
@@ -6418,11 +6465,8 @@ export class AgentSession {
     }
 
     if (contextRollover) {
-      // Branch summaries must remain discoverable if the append/rollback failed. Only
-      // discard their registration once the new window has crossed the rollback horizon.
       this.contextController.clearBudgetState();
       (internal?.onContextWindowRollover ?? this.onContextWindowRollover)?.();
-      await clearPendingBranchSummary(this.workspaceId);
     } else if (tokenBudgetActive) {
       this.contextController.onSendAccepted(userMessage, contextBudgetPrefix);
     }
@@ -7062,13 +7106,10 @@ export class AgentSession {
     await this.discardWindowState();
     if (!options?.deferCarryoverDiscard) await this.discardContextResetCarryover();
     try {
-      await discardDerivedContextState(
-        this.workspaceId,
-        path.join(this.config.sessionsDir, this.workspaceId)
-      );
+      await discardDerivedContextState(path.join(this.config.sessionsDir, this.workspaceId));
     } catch (error) {
       throw new Error(
-        `The sandbox kernel state could not be durably invalidated (${getErrorMessage(error)}). The sandbox stays unavailable and cleared variables may reappear after a restart.`,
+        `The saved bash outputs could not be deleted (${getErrorMessage(error)}). Later commands may still read output from the cleared context.`,
         { cause: error }
       );
     }
@@ -7402,7 +7443,6 @@ export class AgentSession {
       this.acceptedFileSnapshotBaseline = copiedFileBaseline;
       this.contextController.clearBudgetState();
       this.onContextWindowRollover?.();
-      await clearPendingBranchSummary(this.workspaceId);
       if (!this.coordinator.isCurrentTurn(turn) || !this.coordinator.isCurrentOperation(operation))
         return Ok(undefined);
       for (const row of rows) this.emitChatEvent({ ...row, type: "message" });
@@ -7451,6 +7491,7 @@ export class AgentSession {
     if (signal?.aborted) cancelAdmission();
     else signal?.addEventListener("abort", cancelAdmission, { once: true });
     const optionsMuxMetadata = options?.muxMetadata as MuxMessageMetadata | undefined;
+    const lastUserMessage = findLastRetryUserMessage(messages);
     let prepared: Result<PreparedStreamMessage, SendMessageError>;
     try {
       prepared = await this.aiService.prepareStreamMessage({
@@ -7484,9 +7525,12 @@ export class AgentSession {
           extractAcpDelegatedTools(optionsMuxMetadata),
         muxMetadata: resolveStreamMuxMetadata(
           optionsMuxMetadata,
-          findLastRetryUserMessage(messages)?.metadata?.muxMetadata,
+          lastUserMessage?.metadata?.muxMetadata,
           messages
         ),
+        // The prepared request builds its tools now, so it needs the origin streamWithHistory
+        // resolves for the same turn: a process wake's window runs as the wake did.
+        turnOrigin: resolveTurnOrigin(optionsMuxMetadata, lastUserMessage, agentInitiated),
         recordFileState: this.fileChangeTracker.record.bind(this.fileChangeTracker),
         recordProposedPlan: this.recordProposedPlan,
         postCompactionAttachments: null,
@@ -7500,6 +7544,7 @@ export class AgentSession {
         strictAgentResolution: options?.strictAgentResolution,
         hasQueuedMessages: this.hasQueuedMessages.bind(this),
         getQueuedInputStopCause: this.getQueuedInputStopCause.bind(this),
+        queueSettledStepInput: this.queueSettledStepInput.bind(this),
         contextBudgetRolloverAvailable:
           this.contextController.isTokenBudgetActive(options, (id) => experiments.has(id)) &&
           this.contextController.autoCompactionThreshold(modelString) < 1,
@@ -7828,28 +7873,6 @@ export class AgentSession {
     };
   }
 
-  /** True when RLM-mode history behaviors (keep-recent compaction floor) apply. */
-  private isRlmCompactionEnabled(): boolean {
-    return isRlmModeEnabled((experimentId) => this.windowExperimentSet().has(experimentId));
-  }
-
-  /**
-   * Compute the durable keep-recent stamp for a compaction request (RLM mode).
-   *
-   * The stamp records the historySequence where the preserved tail starts so
-   * live request assembly, compaction completion, and replay all derive the
-   * exact same tail from durable rows. Returns undefined when RLM is off,
-   * when history cannot be read (self-healing: compaction proceeds without a
-   * tail), or when the tail clamps away entirely.
-   */
-  private computeKeepRecentTailStamp(): Promise<{ startHistorySequence: number } | undefined> {
-    return computeKeepRecentTailStamp(
-      this.historyService,
-      this.workspaceId,
-      this.isRlmCompactionEnabled()
-    );
-  }
-
   /**
    * A user-built compaction request (`/compact` plus a follow-up, or compact-and-retry after
    * a context overflow) is never routed itself, but the follow-up it carries is the user's
@@ -7896,14 +7919,6 @@ export class AgentSession {
         },
       },
     };
-  }
-
-  /** Stamp a compaction-request metadata payload with the keep-recent tail (no-op when RLM is off). */
-  private async withKeepRecentTailStamp(
-    metadata: Extract<MuxMessageMetadata, { type: "compaction-request" }>
-  ): Promise<MuxMessageMetadata> {
-    const stamp = await this.computeKeepRecentTailStamp();
-    return stamp === undefined ? metadata : { ...metadata, keepRecentTail: stamp };
   }
 
   // Request construction stays session-owned: it resolves live workspace compact settings
@@ -9274,7 +9289,7 @@ export class AgentSession {
       const postCompactionAttachments =
         disablePostCompactionAttachments === true || preparedRequest != null || leaseRefusal != null
           ? null
-          : await this.getPostCompactionAttachmentsIfNeeded(this.isRlmCompactionEnabled());
+          : await this.getPostCompactionAttachmentsIfNeeded();
       if (isStreamStartAborted()) {
         return Ok(undefined);
       }
@@ -9321,11 +9336,14 @@ export class AgentSession {
         lastUserMessage?.metadata?.muxMetadata,
         requestMessages
       );
+      const turnOrigin = resolveTurnOrigin(optionsMuxMetadata, lastUserMessage, agentInitiated);
       // Mid-stream compaction runs after the original send options have already been resolved against
-      // history (notably bash-monitor wakes). Persist the actual correlation used by this stream so the
-      // post-compaction continuation remains the same delegated workspace turn.
+      // history (notably bash-monitor wakes). Persist the actual correlation and turn origin used by
+      // this stream so the post-compaction continuation remains the same delegated workspace turn,
+      // and a process wake's continuation runs as the wake did.
       if (this.activeStreamContext != null) {
         this.activeStreamContext.workspaceTurnMetadata = streamMuxMetadata;
+        this.activeStreamContext.turnOrigin = turnOrigin;
       }
       const acpPromptId =
         normalizeAcpPromptId(options?.acpPromptId) ?? extractAcpPromptId(optionsMuxMetadata);
@@ -9404,6 +9422,7 @@ export class AgentSession {
         delegatedToolNames,
         autoModelRouting: options?.autoModelRoutingRecord,
         muxMetadata: streamMuxMetadata,
+        turnOrigin,
         recordFileState,
         recordProposedPlan: this.recordProposedPlan,
         postCompactionAttachments,
@@ -9424,6 +9443,7 @@ export class AgentSession {
         strictAgentResolution: options?.strictAgentResolution,
         hasQueuedMessages: this.hasQueuedMessages.bind(this),
         getQueuedInputStopCause: this.getQueuedInputStopCause.bind(this),
+        queueSettledStepInput: this.queueSettledStepInput.bind(this),
         contextBudgetRolloverAvailable:
           this.contextController.isTokenBudgetActive(options) &&
           this.contextController.autoCompactionThreshold(modelString) < 1,
@@ -10776,11 +10796,13 @@ export class AgentSession {
       if (handled) {
         // Dispatch follow-up AFTER reset so it can set its own stream state. Child lifecycle
         // settlement defers only when this durable continuation was actually accepted.
-        // RLM keep-recent floor: when tail copies were appended the summary is
-        // not the last row, so target it by ID (stashed in onCompactionComplete).
-        const rlmSummaryId = this.pendingCompactionFollowUpSummaryId;
+        // When tail copies were appended the summary is not the last row, so
+        // target it by ID (stashed in onCompactionComplete).
+        const tailCopySummaryId = this.pendingCompactionFollowUpSummaryId;
         this.coordinator.recordCompactionSummary(null);
-        continuedAfterCompaction = await this.dispatchPendingFollowUp(rlmSummaryId ?? undefined);
+        continuedAfterCompaction = await this.dispatchPendingFollowUp(
+          tailCopySummaryId ?? undefined
+        );
         if (
           !this.coordinator.isCurrentTurn(turn) ||
           !this.coordinator.isCurrentOperation(operation)
@@ -11220,6 +11242,7 @@ export class AgentSession {
       streamModel: context.modelString,
       autoModelRouting: context.autoModelRouting,
       delegatedWorkspaceTurn: context.workspaceTurnMetadata != null,
+      turnOrigin: context.turnOrigin,
       externallyOwnedTurn: this.isExternallyOwnedTurn(payload, context.options),
       admissionStopEpoch: context.admissionStopEpoch ?? this.getStopEpoch(),
       startedByUserMessage: this.turnStartedByUserMessage,
@@ -11250,8 +11273,12 @@ export class AgentSession {
     options: SendMessageOptions,
     provenance: StopContinuationProvenance
   ): SendMessageOptions & { autoModelRoutingRecord?: AutoModelRoutingRecord } {
+    // A delegated workspace turn queues no continuation (runTurnStopHooks), so only the turn
+    // origin can apply here.
+    const muxMetadata = streamContinuationMuxMetadata({ turnOrigin: provenance.turnOrigin });
     return {
       ...pickStartupRetrySendOptions(options),
+      ...(muxMetadata != null ? { muxMetadata } : {}),
       ...(options.additionalSystemContext !== undefined
         ? { additionalSystemContext: options.additionalSystemContext }
         : {}),
@@ -11339,6 +11366,9 @@ export class AgentSession {
       this.markActiveStreamHadAnyOutput();
       this.emitChatEvent(payload);
     });
+    forward("stream-rewind", (payload) => {
+      this.emitChatEvent(payload);
+    });
     forward("tool-call-start", (payload) => {
       this.markActiveStreamHadAnyOutput();
       this.emitChatEvent(payload);
@@ -11357,6 +11387,10 @@ export class AgentSession {
       this.emitChatEvent(payload);
     });
     forward("task-created", (payload) => {
+      this.emitChatEvent(payload);
+    });
+    forward("parallel-slot-wait", (payload) => {
+      this.keepParallelSlotWait(payload as ParallelSlotWaitEvent);
       this.emitChatEvent(payload);
     });
     forward("workflow-run-attached", (payload) => {
@@ -11609,8 +11643,8 @@ export class AgentSession {
    * During that window the session looks idle (turnPhase IDLE, no stream,
    * the original send's preflight already settled), but interruptForCompaction
    * will imminently call sendMessage directly — bypassing WorkspaceService
-   * entry accounting — so context-discarding mutations and refine publication
-   * must treat it as turn work and refuse.
+   * entry accounting — so context-discarding mutations must treat it as turn
+   * work and refuse.
    */
   hasActiveOrPendingTurnWork(): boolean {
     return this.isBusy() || this.midStreamCompactionPending;
@@ -11663,8 +11697,8 @@ export class AgentSession {
    * Block new turn admission while a context-discarding history mutation
    * (reset, full clear, destructive replace) runs (r40). Unlike
    * edit reservations this does NOT claim busy-ness — the holder requires an
-   * idle session — it refuses turn starts during the mutation's awaits
-   * (refine drain + cross-process lock, up to seconds) that would otherwise
+   * idle session — it refuses turn starts during the mutation's awaits (up
+   * to seconds) that would otherwise
    * snapshot the about-to-be-discarded transcript and stream across the
    * mutation, repopulating the cleared context with derived output.
    *
@@ -11760,6 +11794,8 @@ export class AgentSession {
       workspaceTurnContinuation?: boolean;
       /** Automatic sub-agent turn provenance carried to the dispatched send. */
       taskTurnKind?: TaskTurnKind;
+      /** The send launches its turn (SendMessageInternalOptions.launchesTurn). */
+      launchesTurn?: boolean;
       /** Goal-loop provenance carried to the dispatched send (seals the entry). */
       goalKind?: GoalSyntheticMessageKind;
       goalId?: string;
@@ -11918,6 +11954,31 @@ export class AgentSession {
     this.emitQueuedMessageChanged();
     this.notifyQueuedMessageCleared(callbacks, cancelReason);
     return true;
+  }
+
+  /**
+   * A settled step of the streaming turn, before the queued-input stop check: input that waits
+   * for the step boundary may queue now as this turn's successor. Only into a queue with nothing
+   * to dispatch, so it neither waits behind other input nor holds input behind it. Never rejects:
+   * input that did not queue waits for idle.
+   */
+  private async queueSettledStepInput(): Promise<void> {
+    if (
+      this.onSettledStep == null ||
+      this.coordinator.phase !== "streaming" ||
+      this.queueDispatchBlocked() ||
+      this.hasQueuedMessages()
+    ) {
+      return;
+    }
+    try {
+      await this.onSettledStep();
+    } catch (error: unknown) {
+      log.debug("Settled-step input failed to queue", {
+        workspaceId: this.workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
   }
 
   getQueuedInputStopCause(): QueuedInputStopCause | undefined {
@@ -12884,10 +12945,7 @@ export class AgentSession {
     if (!this.workspaceGoalService) {
       return;
     }
-    const action = silentContinuationGoalAction(
-      payload,
-      hasNoInteractiveUser(false, callerToolPolicy)
-    );
+    const action = silentContinuationGoalAction(payload, hasNoInteractiveUser(callerToolPolicy));
     if (action === "none") {
       return;
     }
@@ -13070,7 +13128,7 @@ export class AgentSession {
         return false;
       }
       // Same staleness rule as the startup-recovery branch below: background
-      // writers (family-message and refine-summary rows) can append between
+      // writers (such as agent peer messages) can append between
       // the compaction boundary committing and this stream-end dispatch. Any
       // non-copy row after the targeted summary means the follow-up would
       // continue after unrelated content — do not fire. Model-hidden records
@@ -13137,7 +13195,7 @@ export class AgentSession {
         summaryMessage = newestVisible;
       }
 
-      // RLM keep-recent floor: preserved-tail copies sit after the boundary,
+      // Preserved-tail copies (continuous compaction) sit after the boundary,
       // so "compaction just completed" means the epoch is exactly
       // [summary, ...tail copies]. Any non-copy row after the summary means
       // something else happened and the follow-up must not fire (same
@@ -13494,6 +13552,8 @@ export class AgentSession {
       // reconciliation (Codex P2 PRRT_kwDOPxxmWM6cIv2E).
       goalId: persistedGoalId,
       taskTurnKind: persistedTaskTurnKind,
+      // The follow-up of a send that launched its turn is the rest of that launch.
+      ...launchesTurnFields(followUp.launchesTurn),
       goalContinuation: persistedGoalKind === GOAL_CONTINUATION_KIND,
       // Codex P1 (PRRT_kwDOPxxmWM6cPuMw): re-derived admission guard for the
       // redispatched goal turn (see buildGoalRedispatchAdmission above).
@@ -13858,9 +13918,7 @@ export class AgentSession {
    *
    * @returns Attachments to inject, or null if none needed
    */
-  private async getPostCompactionAttachmentsIfNeeded(
-    includeReadFiles: boolean
-  ): Promise<PostCompactionAttachment[] | null> {
+  private async getPostCompactionAttachmentsIfNeeded(): Promise<PostCompactionAttachment[] | null> {
     // Check if compaction just occurred (immediate injection with cached post-compaction state)
     const pendingState = await this.contextController.compaction.peekPendingState();
     if (pendingState !== null) {
@@ -13876,9 +13934,9 @@ export class AgentSession {
       return this.buildAttachmentsFromContext({
         diffs: pendingState.diffs,
         loadedSkills: pendingState.loadedSkills,
-        // Read tracking is internal bookkeeping in both modes but only ever
-        // model-visible in RLM mode, keeping RLM-off prompts byte-identical.
-        readFilePaths: includeReadFiles ? pendingState.readFiles : [],
+        // Read tracking feeds continuous compaction's attachments; full compaction never
+        // surfaces it.
+        readFilePaths: [],
         // Compaction just completed, so every already-completed report predates the boundary.
         // Wall clock: TaskService and WorkflowService stamp report completion with Date.now() (#7282).
         reportsCompletedBeforeMs: nodeClock.nowMs(),
@@ -13893,7 +13951,7 @@ export class AgentSession {
       const warm = await this.contextController.compaction.peekCarryoverState();
       this.pendingPostCompactionStateToAcknowledge = warm;
       this.turnsSinceLastAttachment = 0;
-      return this.generatePostCompactionAttachments(includeReadFiles, warm);
+      return this.generatePostCompactionAttachments(warm);
     }
 
     return null;
@@ -13903,7 +13961,6 @@ export class AgentSession {
    * Generate post-compaction attachments by extracting diffs and loaded skills from message history.
    */
   private async generatePostCompactionAttachments(
-    includeReadFiles: boolean,
     warm: Awaited<ReturnType<CompactionHandler["peekCarryoverState"]>>
   ): Promise<PostCompactionAttachment[]> {
     // getHistoryFromLatestBoundary already returns only the active compaction epoch,
@@ -13921,11 +13978,6 @@ export class AgentSession {
         await this.historyService.readBridgedCalls(this.workspaceId)
       ),
     ]);
-    // Mirror loadedSkills: cumulative pre-boundary reads carried in memory,
-    // merged with reads from the current epoch (newest-first, capped).
-    const readFilePaths = includeReadFiles
-      ? mergeReadFilePaths(warm?.readFiles ?? [], extractReadFilePaths(historyResult.data))
-      : [];
 
     // Reports completed before the latest boundary had their tool results summarized away;
     // anything newer is still visible in the active epoch and would be redundant.
@@ -13936,7 +13988,7 @@ export class AgentSession {
     return this.buildAttachmentsFromContext({
       diffs: fileDiffs,
       loadedSkills,
-      readFilePaths,
+      readFilePaths: [],
       // Wall clock, like the boundary timestamp: report times come from Date.now() (#7282).
       reportsCompletedBeforeMs: boundaryTimestampMs ?? nodeClock.nowMs(),
     });
@@ -13950,7 +14002,7 @@ export class AgentSession {
   private async buildAttachmentsFromContext(context: {
     diffs: FileEditDiff[];
     loadedSkills: LoadedSkillSnapshot[];
-    /** RLM read tracking (already gated by the caller); empty means "do not surface". */
+    /** Read tracking (continuous compaction only); empty means "do not surface". */
     readFilePaths: string[];
     /** Cutoff for the completed-reports index: reports completed before this were summarized away. */
     reportsCompletedBeforeMs: number;
@@ -14511,27 +14563,6 @@ export class AgentSession {
     }
   }
 
-  private coerceTodoItems(value: unknown): TodoItem[] {
-    if (!Array.isArray(value)) {
-      return [];
-    }
-
-    const result: TodoItem[] = [];
-    for (const item of value) {
-      if (!item || typeof item !== "object") continue;
-
-      const content = (item as { content?: unknown }).content;
-      const status = (item as { status?: unknown }).status;
-
-      if (typeof content !== "string") continue;
-      if (status !== "pending" && status !== "in_progress" && status !== "completed") continue;
-
-      result.push({ content, status });
-    }
-
-    return result;
-  }
-
   private async loadTodoListAttachment(
     excludedItems: Set<string>
   ): Promise<PostCompactionAttachment | null> {
@@ -14544,7 +14575,7 @@ export class AgentSession {
     try {
       const data = await this.historyService.files.promises.readFile(todoPath, "utf-8");
       const parsed: unknown = JSON.parse(data);
-      const todos = this.coerceTodoItems(parsed);
+      const todos = coerceTodoItems(parsed);
       if (todos.length === 0) {
         return null;
       }

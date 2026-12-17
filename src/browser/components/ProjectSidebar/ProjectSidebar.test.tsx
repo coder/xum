@@ -2339,6 +2339,37 @@ describe("ProjectSidebar multi-project completed-subagent toggles", () => {
     expect(queuedRow.dataset.sharedBelow).toBe("true");
   });
 
+  test("nests an idle created workspace under its creator while an idle sub-agent hides", () => {
+    const creator = createWorkspace("creator", { title: "Creator" });
+    // A task(kind: "workspace") target: it names its creator, has no parent and is idle.
+    const target = {
+      ...createWorkspace("target", { title: "Docs pass" }),
+      creatorWorkspaceId: "creator",
+    };
+    const finished = createWorkspace("finished", {
+      parentWorkspaceId: "creator",
+      taskStatus: "reported",
+      title: "Explorer",
+    });
+
+    const view = render(
+      <ProjectSidebar
+        collapsed={false}
+        onToggleCollapsed={() => undefined}
+        sortedWorkspacesByProject={
+          new Map([["/projects/demo-project", [creator, target, finished]]])
+        }
+        workspaceRecency={{}}
+      />
+    );
+
+    const targetRow = view.getByTestId(agentItemTestId("target"));
+    expect(targetRow.dataset.rowKind).toBe("subagent");
+    expect(targetRow.dataset.visibleParent).toBe("creator");
+    expect(targetRow.dataset.depth).toBe("1");
+    expect(view.queryByTestId(agentItemTestId("finished"))).toBeNull();
+  });
+
   test("keeps promoted workflow groups in the visible ancestor connector run", () => {
     window.localStorage.setItem(EXPANDED_PROJECTS_KEY, JSON.stringify(["/projects/demo-project"]));
     projectContextValue = createProjectContextValue({

@@ -72,7 +72,6 @@ import type { ProjectService } from "@/node/services/projectService";
 import type { ProviderService } from "@/node/services/providerService";
 import type { QuickJSRuntimeFactory } from "@/node/services/ptc/quickjsRuntime";
 import type { PTYService } from "@/node/services/ptyService";
-import type { RefineService } from "@/node/services/refinement/refineService";
 import type { ServerAuthService } from "@/node/services/serverAuthService";
 import type { ServerService } from "@/node/services/serverService";
 import type { SessionFiles } from "@/node/services/sessionFiles/sessionFiles";
@@ -370,7 +369,7 @@ export class ContextManagement extends Context.Service<
   ContextManagementService
 >()("xum/ContextManagement") {}
 
-// Clock-driven workers and the timeline/refine pair they record into.
+// Clock-driven workers and the timeline they record into.
 export class IdleCompaction extends Context.Service<IdleCompaction, IdleCompactionService>()(
   "xum/IdleCompaction"
 ) {}
@@ -379,7 +378,6 @@ export class IdleCleanup extends Context.Service<IdleCleanup, IdleCleanupService
 ) {}
 export class Heartbeat extends Context.Service<Heartbeat, HeartbeatService>()("xum/Heartbeat") {}
 export class Timeline extends Context.Service<Timeline, TimelineService>()("xum/Timeline") {}
-export class Refine extends Context.Service<Refine, RefineService>()("xum/Refine") {}
 export class AgentStatus extends Context.Service<AgentStatus, AgentStatusService>()(
   "xum/AgentStatus"
 ) {}
@@ -506,7 +504,6 @@ export type WorkerTags =
   | IdleCleanup
   | Heartbeat
   | Timeline
-  | Refine
   | AgentStatus
   | BashAiProxy;
 export type DesktopTags =

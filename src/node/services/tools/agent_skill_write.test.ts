@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -18,13 +19,11 @@ import {
   seedForeignTargetLock,
 } from "@/node/services/refinement/refinementTestHelpers";
 import { targetMutationLockFilePath } from "@/node/services/refinement/targetMutationLocks";
+import { DockerRuntime } from "@/node/runtime/DockerRuntime";
+import type { SpawnResult } from "@/node/runtime/RemoteRuntime";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import { createAgentSkillReadTool } from "./agent_skill_read";
-import {
-  createAgentSkillWriteTool,
-  createStagedAgentSkillWriteTool,
-  hashSkillWriteTargetContent,
-} from "./agent_skill_write";
+import { createAgentSkillWriteTool } from "./agent_skill_write";
 import { SKILL_FILENAME } from "./skillFileUtils";
 import {
   createTestToolConfig,
@@ -39,6 +38,23 @@ import {
   writeProjectSkill,
   writeSkill,
 } from "./testHelpers";
+
+/** A Docker workspace whose container shell is a local bash, so the real file commands run here. */
+class LocalShellDockerRuntime extends DockerRuntime {
+  constructor(private readonly workspace: string) {
+    super({ image: "test", containerName: "test" });
+  }
+
+  protected override getBasePath(): string {
+    return this.workspace;
+  }
+
+  protected override spawnRemoteProcess(fullCommand: string): Promise<SpawnResult> {
+    return Promise.resolve({
+      process: spawn("bash", ["-c", fullCommand], { stdio: ["pipe", "pipe", "pipe"] }),
+    });
+  }
+}
 
 async function createWriteTool(
   xumHome: string,
@@ -867,6 +883,45 @@ printf '%s\\n' "$tmp"
       const stored = await fs.readFile(canonicalSkillPath, "utf-8");
       expect(stored).toBe(content);
     });
+
+    it.skipIf(process.platform === "win32")(
+      "fails when filePath names an existing folder on a Docker workspace, and leaves it as it was",
+      async () => {
+        using tempDir = new TestTempDir("test-agent-skill-write-folder-target");
+        const skillName = "folder-target-skill";
+        const skillDir = path.join(tempDir.path, ".xum", "skills", skillName);
+        await fs.mkdir(path.join(skillDir, "references"), { recursive: true });
+        await fs.writeFile(path.join(skillDir, SKILL_FILENAME), skillMarkdown(skillName));
+
+        const config = {
+          ...createTestToolConfig(tempDir.path, {
+            workspaceId: "regular-workspace",
+            runtime: new LocalShellDockerRuntime(tempDir.path),
+            xumScope: {
+              type: "project",
+              xumHome: tempDir.path,
+              projectRoot: tempDir.path,
+              projectStorageAuthority: "runtime",
+            },
+          }),
+          cwd: tempDir.path,
+        };
+        const result = (await createAgentSkillWriteTool(config).execute!(
+          { name: skillName, filePath: "references", content: "notes\n" },
+          mockToolCallOptions
+        )) as AgentSkillWriteToolResult;
+
+        expect({
+          success: result.success,
+          references: await fs.readdir(path.join(skillDir, "references")),
+          skillDir: (await fs.readdir(skillDir)).sort(),
+        }).toEqual({
+          success: false,
+          references: [],
+          skillDir: [SKILL_FILENAME, "references"],
+        });
+      }
+    );
   });
 
   it("updates SKILL.md and returns ui_only diff payload", async () => {
@@ -1342,57 +1397,6 @@ describe("refinement journal", () => {
   function sessionDirOf(muxHome: string): string {
     return path.join(muxHome, "sessions", GLOBAL_WORKSPACE_ID);
   }
-
-  it("refuses a staged write whose target changed after staging, in-lock (r50)", async () => {
-    using tempDir = new TestTempDir("test-agent-skill-write-staged-guard");
-
-    // The refine apply loop's own pre-check is UNLOCKED: a concurrent writer
-    // can land between that check and this tool's mutation lock. The tool
-    // itself must therefore re-verify the staged fingerprint under the lock,
-    // immediately before the full-file overwrite.
-    const workspaceSessionDir = await createWorkspaceSessionDir(tempDir.path, GLOBAL_WORKSPACE_ID);
-    const config = createTestToolConfig(tempDir.path, {
-      workspaceId: GLOBAL_WORKSPACE_ID,
-      sessionsDir: workspaceSessionDir,
-    });
-    const skillFile = path.join(tempDir.path, "skills", "demo-skill", SKILL_FILENAME);
-    const original = skillMarkdown("demo-skill", { body: "Original body" });
-    await fs.mkdir(path.dirname(skillFile), { recursive: true });
-    await fs.writeFile(skillFile, original, "utf-8");
-
-    // Proposal staged against `original`; target then edited by someone else.
-    const staleTool = createStagedAgentSkillWriteTool(
-      config,
-      new Map([[mockToolCallOptions.toolCallId, hashSkillWriteTargetContent(original)]])
-    );
-    const newer = skillMarkdown("demo-skill", { body: "Newer manual edit that must survive" });
-    await fs.writeFile(skillFile, newer, "utf-8");
-
-    const refused = (await staleTool.execute!(
-      { name: "demo-skill", content: skillMarkdown("demo-skill", { body: "Stale proposal" }) },
-      mockToolCallOptions
-    )) as AgentSkillWriteToolResult;
-
-    expect(refused.success).toBe(false);
-    if (!refused.success) {
-      expect(refused.error).toContain("restage");
-    }
-    // The newer content survives and no refinement row was journaled.
-    expect(await fs.readFile(skillFile, "utf-8")).toBe(newer);
-    expect(await readRefinementEvents(sessionDirOf(tempDir.path))).toHaveLength(0);
-
-    // A fingerprint matching the current content writes normally.
-    const freshTool = createStagedAgentSkillWriteTool(
-      config,
-      new Map([[mockToolCallOptions.toolCallId, hashSkillWriteTargetContent(newer)]])
-    );
-    const applied = (await freshTool.execute!(
-      { name: "demo-skill", content: skillMarkdown("demo-skill", { body: "Applied" }) },
-      mockToolCallOptions
-    )) as AgentSkillWriteToolResult;
-    expect(applied.success).toBe(true);
-    expect(await fs.readFile(skillFile, "utf-8")).toContain("Applied");
-  });
 
   it("journals a new-file write with a delete inverse that round-trips", async () => {
     using tempDir = new TestTempDir("test-agent-skill-write-refinement-create");

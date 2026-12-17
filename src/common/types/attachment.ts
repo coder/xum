@@ -4,6 +4,7 @@
  */
 
 import type { AgentSkillScope } from "@/common/types/agentSkill";
+import type { TodoItem } from "@/common/types/tools";
 
 export interface PlanFileReferenceAttachment {
   type: "plan_file_reference";
@@ -19,10 +20,7 @@ export interface EditedFileReference {
 
 export interface TodoListAttachment {
   type: "todo_list";
-  todos: Array<{
-    content: string;
-    status: "pending" | "in_progress" | "completed";
-  }>;
+  todos: TodoItem[];
 }
 
 export interface EditedFilesReferenceAttachment {
@@ -74,7 +72,7 @@ export interface CompletedReportsIndexAttachment {
 
 /**
  * Compact list of file paths the agent already read in summarized epochs
- * (RLM mode only). Paths only — contents can be re-read on demand — so the
+ * (continuous compaction). Paths only — contents can be re-read on demand — so the
  * model knows what it has already seen without re-reading everything.
  */
 export interface ReadFilesReferenceAttachment {

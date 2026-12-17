@@ -58,6 +58,7 @@ const NON_RETRYABLE_STREAM_ERRORS = [
   "reasoning_rejected", // In-stream repair failed or was unsafe; repeating the same input cannot recover
   "session_tape_replay", // The tape cannot be served; a retry is refused again
   "plugin_blocked", // The plugin refuses the same message again
+  "nothing_to_send", // No row reaches the model; the same history refuses again
   // The provider typed the rejection or said not to retry: the same request fails the same way.
   // Untyped gateway 4xx stay `api` (Decision by Thomas Kosiewski, 2026-12-06).
   "request_rejected",
@@ -83,6 +84,14 @@ export function getConsecutiveAutoRetryLimit(type: string): number | undefined {
 }
 
 const NON_RETRYABLE_STREAM_ERROR_SET = new Set<string>(NON_RETRYABLE_STREAM_ERRORS);
+/** Stream errors after which no resume can help (computeHasInterruptedStream). */
+const TERMINAL_STREAM_ERRORS = new Set<StreamErrorType | undefined>([
+  "runtime_not_ready",
+  "context_budget_blocked",
+  "session_tape_replay",
+  "plugin_blocked",
+  "nothing_to_send",
+]);
 const PROVIDER_CONFIG_FIXABLE_ERROR_SET = new Set<string>([
   ...PROVIDER_CONFIG_FIXABLE_STREAM_ERRORS,
   ...PROVIDER_CONFIG_FIXABLE_SEND_ERRORS,
@@ -107,6 +116,7 @@ const NON_RETRYABLE_SEND_ERROR_SET = new Set<string>([
   "plan_review_feedback_edit_blocked", // Feedback rows never become editable
   "session_tape_replay", // Replay mode refuses every turn until the process restarts
   "plugin_blocked", // The plugin refuses the same message again; never auto-retried
+  "nothing_to_send", // No row reaches the model until the user sends one or clears the chat
 ]);
 
 /**
@@ -289,13 +299,7 @@ function computeHasInterruptedStream(
   // These terminal failures require a new request or workspace, not replaying the same turn.
   // plugin_blocked: a blocked queued send saved no row (its draft returns to the composer), so a
   // resume would replay the previous accepted turn instead of the blocked message.
-  if (
-    lastMessage.type === "stream-error" &&
-    (lastMessage.errorType === "runtime_not_ready" ||
-      lastMessage.errorType === "context_budget_blocked" ||
-      lastMessage.errorType === "session_tape_replay" ||
-      lastMessage.errorType === "plugin_blocked")
-  ) {
+  if (lastMessage.type === "stream-error" && TERMINAL_STREAM_ERRORS.has(lastMessage.errorType)) {
     return false;
   }
 

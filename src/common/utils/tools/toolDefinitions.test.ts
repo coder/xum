@@ -131,15 +131,31 @@ describe("TOOL_DEFINITIONS", () => {
     }
   });
 
-  it("rejects workspace task fanout until workspace handles support it", () => {
+  it("accepts a best-of of new workspaces, and refuses one that would share a workspace or branch", () => {
+    const fanout = {
+      kind: "workspace",
+      prompt: "Summarize this repository",
+      title: "Repository summary",
+      n: 2,
+    };
+    expect(TaskToolArgsSchema.safeParse(fanout).success).toBe(true);
     expect(
       TaskToolArgsSchema.safeParse({
-        kind: "workspace",
-        prompt: "Summarize this repository",
-        title: "Repository summary",
-        n: 2,
+        ...fanout,
+        workspace: { mode: "existing", workspaceId: "created-workspace" },
       }).success
     ).toBe(false);
+    expect(
+      TaskToolArgsSchema.safeParse({ ...fanout, workspace: { branchName: "one-branch" } }).success
+    ).toBe(false);
+    // A disposable candidate's cleanup would remove its row, the only record of its group, while
+    // its siblings still run.
+    expect(
+      TaskToolArgsSchema.safeParse({ ...fanout, workspace: { disposable: true } }).success
+    ).toBe(false);
+    expect(
+      TaskToolArgsSchema.safeParse({ ...fanout, n: 1, workspace: { disposable: true } }).success
+    ).toBe(true);
   });
 
   it("validates task workspace lifecycle targets and optional nulls", () => {
@@ -869,11 +885,10 @@ describe("TOOL_DEFINITIONS", () => {
     expect(enabledTools).toContain("review_pane_update");
     expect(enabledTools).toContain("review_pane_get");
 
-    // Sub-agents pass enableReviewPane: false so they can't pin code to the
-    // user-facing parent Review pane.
-    const subAgentTools = getAvailableTools("openai:gpt-4o", { enableReviewPane: false });
-    expect(subAgentTools).not.toContain("review_pane_update");
-    expect(subAgentTools).not.toContain("review_pane_get");
+    // Scratch chats pass enableReviewPane: false: they have no repository to review.
+    const scratchTools = getAvailableTools("openai:gpt-4o", { enableReviewPane: false });
+    expect(scratchTools).not.toContain("review_pane_update");
+    expect(scratchTools).not.toContain("review_pane_get");
   });
 
   it("only includes mcp_prompt_get when enableMcpPromptGet is set", () => {

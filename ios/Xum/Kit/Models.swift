@@ -24,6 +24,9 @@ struct Workspace: Identifiable, Hashable, Sendable {
     var runtime: RuntimeKind
     var isScratch: Bool
     var parentWorkspaceId: String?
+    /// The workspace that created this one: a sub-agent's parent, or the owner of a
+    /// task(kind: "workspace") target. An older server never sends it.
+    var creatorWorkspaceId: String?
     /// Ephemeral side chat of another workspace: private to its owning flow, never listed.
     var isSideChat = false
     var createdAt: Date?
@@ -52,12 +55,17 @@ struct Workspace: Identifiable, Hashable, Sendable {
         isScratch = json["kind"]?.string == "scratch"
         parentWorkspaceId = json["parentWorkspaceId"]?.string ?? json["sideChatParentWorkspaceId"]?.string
         isSideChat = json["sideChatParentWorkspaceId"]?.string != nil
+        creatorWorkspaceId = json["creatorWorkspaceId"]?.string
         createdAt = json["createdAt"]?.string.flatMap { ISO8601DateFormatter.xum.date(from: $0) }
         pinnedAt = json["pinnedAt"]?.string
         archivedAt = json["archivedAt"]?.string
         unarchivedAt = json["unarchivedAt"]?.string
         raw = json
     }
+
+    /// The row the list nests this one under. A sub-agent from an older server has no creator,
+    /// so it falls back to its parent.
+    var treeParentId: String? { creatorWorkspaceId ?? parentWorkspaceId }
 
     /// src/common/utils/archive.ts isWorkspaceArchived: archived unless unarchived later.
     var isArchived: Bool {

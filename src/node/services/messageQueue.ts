@@ -1,6 +1,7 @@
 import type { CompactionReplacementCapture } from "./compactionCancellation";
 import { Err, type Result } from "@/common/types/result";
 import { randomUUID } from "node:crypto";
+import { launchesTurnFields, launchesTurnOf } from "@/common/utils/launchesTurn";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
 import assert from "@/common/utils/assert";
 import type { FilePart, SendMessageOptions, WorkspaceChatMessage } from "@/common/orpc/types";
@@ -195,6 +196,8 @@ interface QueuedMessageInternalOptions {
   taskTurnKind?: TaskTurnKind;
   synthetic?: boolean;
   agentInitiated?: boolean;
+  /** The send launches its turn (launchToolPolicy.ts); an entry launches only if every add does. */
+  launchesTurn?: boolean;
   /**
    * When the sender authored this message (request entry), before any send
    * preflight awaits (pricing gate, settings persistence). Goal safety
@@ -224,7 +227,7 @@ interface QueuedMessageInternalOptions {
   cancelSignal?: AbortSignal;
   /**
    * Synthetic rows persisted by AgentSession.sendMessage immediately before the
-   * turn's user row (family-message payloads). Deferring them with the trigger
+   * turn's user row (agent message payloads). Deferring them with the trigger
    * keeps them out of another turn's PREPARING window, where a direct history
    * append could land between that turn's user row and its assistant response.
    */
@@ -376,6 +379,7 @@ interface QueueEntry {
   addCount: number;
   syntheticCount: number;
   agentInitiatedCount: number;
+  launchesTurnCount: number;
   // Per-add origins and Stop probes: dequeueNext folds each add's into the dispatched send's.
   acceptanceOrigins: Array<
     { origin: TurnAcceptanceOrigin } & Pick<
@@ -419,6 +423,16 @@ function isEntryDispatchable(entry: QueueEntry): boolean {
 }
 
 /**
+ * Where a queue takes entry ids and the time of an add that carries no authoredAtMs. Production
+ * takes the defaults; a test passes fixed sources so that ids and enqueuedAtMs, and with them a
+ * replayed sequence, are deterministic.
+ */
+export interface MessageQueueDeps {
+  newEntryId?: () => string;
+  now?: () => number;
+}
+
+/**
  * FIFO queue of messages sent during active streaming.
  *
  * The queue holds ordered entries that dispatch one at a time (see dequeueNext):
@@ -443,6 +457,13 @@ function isEntryDispatchable(entry: QueueEntry): boolean {
  */
 export class MessageQueue {
   private entries: QueueEntry[] = [];
+  private readonly newEntryId: () => string;
+  private readonly now: () => number;
+
+  constructor(deps: MessageQueueDeps = {}) {
+    this.newEntryId = deps.newEntryId ?? (() => randomUUID());
+    this.now = deps.now ?? (() => Date.now());
+  }
 
   /** Carry queued work across only its own durably committed context reset. */
   advanceCompactionAdmission(
@@ -486,16 +507,10 @@ export class MessageQueue {
   countAgentPeerMessageEntries(): number {
     // The dedupe-key prefix also matches triggers whose muxMetadata was replaced by a
     // workspace-turn correlation (upward sends into a delegated turn keep the peer count).
-    // Family-message entries (task_message_parent/sibling) are recognized by their payload row:
-    // their triggers carry neither marker, and they share the same queue cap.
     return this.entries.filter(
       (entry) =>
         isAgentPeerMessageMetadata(entry.muxMetadata) ||
-        entry.dedupeKey?.startsWith(AGENT_PEER_MESSAGE_DEDUPE_PREFIX) === true ||
-        (entry.preTurnMessages?.some(
-          (row) => row.metadata?.muxMetadata?.type === "family-message"
-        ) ??
-          false)
+        entry.dedupeKey?.startsWith(AGENT_PEER_MESSAGE_DEDUPE_PREFIX) === true
     ).length;
   }
 
@@ -828,7 +843,7 @@ export class MessageQueue {
       isPlanReviewMetadata(options?.muxMetadata) ||
       hasSnapshotRefs(options?.muxMetadata) ||
       // Pre-turn rows must stay 1:1 with their triggering text: batching two
-      // family sends would join their triggers while both payload rows pile
+      // agent messages would join their triggers while both payload rows pile
       // onto one entry, and the payloads would then persist adjacently.
       (internal?.preTurnMessages?.length ?? 0) > 0 ||
       // A staleness probe gates exactly one dispatch; batching would let one
@@ -864,7 +879,7 @@ export class MessageQueue {
       }
     } else {
       entry = {
-        entryId: randomUUID(),
+        entryId: this.newEntryId(),
         messages: [],
         authoredMessages: [],
         fileParts: [],
@@ -892,6 +907,7 @@ export class MessageQueue {
         addCount: 0,
         syntheticCount: 0,
         agentInitiatedCount: 0,
+        launchesTurnCount: 0,
         acceptanceOrigins: [],
         // 0, not Date.now(): every add (including the entry-creating one)
         // folds its authoring time in below via max(); seeding with the
@@ -942,13 +958,14 @@ export class MessageQueue {
     // the entry — a plain overwrite would let an older pre-goal message mask
     // a later post-goal stop/correction, satisfying the pre-goal guard and
     // granting the agent another autonomous turn despite the intervention.
-    entry.lastAddedAtMs = Math.max(entry.lastAddedAtMs, internal?.authoredAtMs ?? Date.now());
+    entry.lastAddedAtMs = Math.max(entry.lastAddedAtMs, internal?.authoredAtMs ?? this.now());
     if (internal?.synthetic === true) {
       entry.syntheticCount += 1;
     }
     if (internal?.agentInitiated === true) {
       entry.agentInitiatedCount += 1;
     }
+    entry.launchesTurnCount += Number(launchesTurnOf(internal));
 
     // Reorder only after muxMetadata/callbacks are populated: correlation revalidation must see
     // the promoted entry's own workspace-turn metadata, or skipped same-turn continuations would
@@ -1437,6 +1454,8 @@ export class MessageQueue {
       ...(automaticAcceptance ? { acceptanceOrigin: "automatic" as const } : {}),
       ...(allAddsAreSynthetic ? { synthetic: true } : {}),
       ...(allAddsAreAgentInitiated ? { agentInitiated: true } : {}),
+      // A batch that mixes a launch with other input runs within the last launch's tools.
+      ...launchesTurnFields(entry.launchesTurnCount === entry.addCount),
       ...(entry.goalKind != null ? { goalKind: entry.goalKind, goalId: entry.goalId } : {}),
       ...(entry.taskTurnKind != null ? { taskTurnKind: entry.taskTurnKind } : {}),
       ...(entry.onCanceled != null ? { onCanceled: entry.onCanceled } : {}),

@@ -29,7 +29,7 @@ import { sliceMessagesForProviderFromLatestContextBoundary } from "@/common/util
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import { buildCompactionMessageText } from "@/common/utils/compaction/compactionPrompt";
 import { getEffectiveContextLimit } from "@/common/utils/compaction/contextLimit";
-import { estimateMuxMessageTokens } from "@/common/utils/messages/keepRecentTail";
+import { estimateMuxMessageTokens } from "@/common/utils/messages/messageTokenEstimate";
 import { SUMMARIZER_INPUT_FRACTION } from "@/constants/continuousCompaction";
 import type { Config } from "@/node/config";
 import { resolveWorkspaceRootPath } from "@/node/runtime/runtimeHelpers";
@@ -42,7 +42,7 @@ import {
 import { resolveChainAgentCacheTtl } from "./agentDefinitions/resolveNodeAgentAiSettings";
 import type { ContinuousCompactionContext } from "./continuousCompactor";
 import { looksLikeRawJsonObject } from "./compactionHandler";
-import { prepareMessagesForProvider } from "./messagePipeline";
+import { prepareMessagesForProvider, requireProviderRows } from "./messagePipeline";
 import { runLanguageModelCleanup } from "./languageModelCleanup";
 import type { SessionUsageService } from "./sessionUsageService";
 
@@ -97,7 +97,6 @@ export async function summarizeContinuousCompaction(args: {
   const sessionDir = path.join(args.config.sessionsDir, args.workspaceId);
   await agentPluginHookService.ensureWorkspaceHooksForRequest({
     workspaceId: args.workspaceId,
-    sessionDir,
     journal: sharedDurableEventJournal(sessionDir),
     xumHome: args.config.rootDir,
     projectRoot: pluginContext?.projectRoot,
@@ -117,6 +116,7 @@ export async function summarizeContinuousCompaction(args: {
     disableWorkspaceAgents: options.disableWorkspaceAgents ?? false,
     callerToolPolicy: [{ regex_match: ".*", action: "disable" }],
     cfg,
+    launchBound: args.aiService.sendResolutionConfig(args.workspaceId, undefined).launchBound,
     emitError: () => undefined,
     sandboxEnv,
   });
@@ -192,7 +192,10 @@ export async function summarizeContinuousCompaction(args: {
       options.reasoningMode
     );
     const messages = await prepareMessagesForProvider({
-      messagesWithSentinel: addInterruptedSentinel(prepared.providerRequestMessages),
+      messagesWithSentinel: requireProviderRows(
+        addInterruptedSentinel(prepared.providerRequestMessages),
+        "summarizeContinuousCompaction"
+      ),
       replayReceiptMessages: args.receiptRows,
       effectiveAgentId: "compact",
       toolNamesForSentinel: [],

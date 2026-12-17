@@ -124,7 +124,6 @@ extension DemoServer {
              "turnCap": g["turnCap"] ?? .null, "completionSummary": g["completionSummary"] ?? .null, "startedAtMs": g["createdAtMs"] ?? 0]
         } ?? .null
         let activity = (state.activity[id] ?? ["streaming": false]).setting("goal", snapshot)
-        state.activity[id] = activity
-        publish(.activity, ["type": "activity", "workspaceId": .string(id), "activity": activity])
+        storeActivity(id, activity)
     }
 }

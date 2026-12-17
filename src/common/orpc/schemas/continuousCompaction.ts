@@ -37,7 +37,11 @@ export const PostCompactionAttachmentSchema: z.ZodType<PostCompactionAttachment>
     z.object({
       type: z.literal("todo_list"),
       todos: z.array(
-        z.object({ content: z.string(), status: z.enum(["pending", "in_progress", "completed"]) })
+        z.object({
+          content: z.string(),
+          status: z.enum(["pending", "in_progress", "completed"]),
+          waitingOn: z.string().nullish(),
+        })
       ),
     }),
     z.object({

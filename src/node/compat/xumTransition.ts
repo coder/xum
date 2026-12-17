@@ -15,6 +15,7 @@ import {
 } from "@/common/compat/legacyMux";
 import { getElectronAppIdentity } from "@/common/compat/electronAppIdentity";
 import { XUM_HOME_DIR_NAME } from "@/common/constants/product";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 export type XumTransitionStatus = "canonical" | "migrated" | "legacy-fallback" | "conflict";
 
@@ -83,7 +84,7 @@ async function directoryHasEntries(path: string): Promise<boolean> {
 
 async function pathsResolveToSameEntry(left: string, right: string): Promise<boolean> {
   try {
-    return (await fs.realpath(left)) === (await fs.realpath(right));
+    return (await realpathKeepingBackslash(left)) === (await realpathKeepingBackslash(right));
   } catch {
     return false;
   }

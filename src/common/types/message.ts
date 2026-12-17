@@ -225,6 +225,11 @@ export interface CompactionFollowUpRequest extends CompactionFollowUpInput, Pres
    * the re-dispatched follow-up is still classified (and set_goal-gated) as that task turn.
    */
   taskTurnKind?: TaskTurnKind;
+  /**
+   * The send this follow-up came from launched its turn (MuxMessageMetadata.launchesTurn), so the
+   * redispatched follow-up does too. Written only by the backend from that send's own flag.
+   */
+  launchesTurn?: boolean;
   /** Internal dispatch guardrails for crash-safe follow-up recovery. */
   dispatchOptions?: CompactionFollowUpDispatchOptions;
   /**
@@ -640,6 +645,13 @@ interface MuxMessageMetadataBase {
   mcpPromptRefs?: MCPPromptReference[];
   /** Internal budget control turn; retains delegation metadata without a human prompt bubble. */
   contextBudgetContinuation?: true;
+  /**
+   * Set by the backend only, on a continuation of a background process's wake (a mid-stream
+   * compaction's follow-up, a context-budget Continue, a turn.stop continuation): the wake's
+   * delegatedWork answer, absent when its records predate it, so the continuation runs as the
+   * wake did (streamContinuationMuxMetadata). Not a wake itself: no delivery scan reads it.
+   */
+  processWakeContinuation?: { delegatedWork?: boolean; workspaceTurnHandleId?: string };
   /** Display-only insertion point within an assistant message that was streaming. */
   transcriptAnchor?: TranscriptAnchor;
 }
@@ -727,15 +739,6 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
          * - auto-compaction: threshold-triggered compaction (on-send / mid-stream)
          */
         source?: "idle-compaction" | "auto-compaction";
-        /**
-         * RLM keep-recent floor (rlm-mode experiment): history rows at or after
-         * this historySequence are excluded from the summarization request and
-         * preserved verbatim (re-appended after the boundary) instead of being
-         * summarized. Stamped at request-persist time so live assembly,
-         * compaction completion, and replay all derive the same tail from
-         * durable rows. Absent when RLM is off — behavior is then unchanged.
-         */
-        keepRecentTail?: { startHistorySequence: number };
         /** Transient status to display in sidebar during this operation */
         displayStatus?: DisplayStatus;
       }
@@ -779,6 +782,18 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
         /** One entry per wake record in the prompt, in prompt order. */
         records: BashMonitorWakeDisplayRecord[];
         /**
+         * Whether the streams that spawned the woken processes ran delegated work, so the wake
+         * runs as they did (batchedDelegatedWork). Absent when a record predates the flag: the
+         * wake then runs as the workspace's row says (isDelegatedWorkspace).
+         */
+        delegatedWork?: boolean;
+        /**
+         * The delegated turn whose streams spawned the woken processes, when they all name the
+         * same one (batchedWorkspaceTurnHandle): the wake turn's processes are that turn's own.
+         * Absent for any other wake (the user's processes, a restart, an older build's row).
+         */
+        workspaceTurnHandleId?: string;
+        /**
          * Present when the wake reactivates an inactive sub-agent (reported or interrupted,
          * no live continuation): the fresh parent-owned continuation the woken turn runs
          * under. The row keeps its wake type, which the wake reconciler reads as proof of
@@ -799,32 +814,10 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
         goalId?: string;
       }
     | {
-        // Durable, provider-visible summary of an abandoned history branch
-        // (rlm-mode experiment): appended after a fork-from-message or an
-        // edit-resend truncation so the new branch retains context from the
-        // discarded tail. The labeled summary stays in the message text for
-        // the model; this marker identifies the row for UI/tests.
-        type: "branch-summary";
-      }
-    | {
-        // Durable summary of a completed /refine pass (rlm-mode experiment):
-        // lists each applied self-modification with its refinement journal id
-        // so users can audit and roll edits back (r6). The labeled summary
-        // stays in the message text; this marker identifies the row for
-        // UI/tests.
-        type: "refine-summary";
-        /**
-         * Staged-mode proposals only: sha256 over the canonical staged-edit
-         * set rendered in this row. /refine apply verifies refine-staged.json
-         * still hashes to this value, binding approval to the displayed bytes.
-         */
-        stagedSetHash?: string;
-      }
-    | {
-        // Child-controlled family-message payload (task_message_parent),
-        // stored as an ASSISTANT-role synthetic row so prompt-injected child
-        // output never gains user-priority trust; a separate fixed-content
-        // user trigger row (no child bytes) wakes the parent turn.
+        // Payload row of the removed task_message_parent/task_message_sibling
+        // tools; old histories still hold it. Another agent's bytes, stored as
+        // an ASSISTANT-role synthetic row so prompt-injected output never gains
+        // user-priority trust.
         type: "family-message";
       }
     | {
@@ -1329,6 +1322,14 @@ export interface MuxMetadata {
    */
   taskTurnKind?: TaskTurnKind;
   /**
+   * Set when the send that wrote this row launched its turn (a user's send, a task's start or a
+   * delegated turn's start): the row's own id. Its agent's tools are recorded as the workspace's
+   * launch tool policy, which every other send runs within (launchToolPolicy.ts). A copy of the
+   * row under a new id (a token budget recovery or rollover) keeps this id, so it is the same
+   * launch, never a new one.
+   */
+  launchId?: string;
+  /**
    * Context that message.send prompt hooks (Codex UserPromptSubmit `additionalContext`) added
    * for this user row. Request building renders it into this message's content
    * (renderPluginHookContextForProvider), never into the system prompt, so the cached prefix
@@ -1351,8 +1352,8 @@ export interface MuxMetadata {
   acpPromptId?: string;
 
   /**
-   * RLM keep-recent floor: marks a sanitized copy of a pre-compaction message
-   * re-appended after its compaction boundary so the model keeps the recent
+   * Marks a sanitized copy of a pre-compaction message re-appended after its
+   * compaction boundary (continuous compaction) so the model keeps the recent
    * tail verbatim. Copies are synthetic (UI-hidden — the originals remain
    * visible above the boundary) and carry no usage/cost metadata so session
    * usage rebuilds never double-count them.
@@ -1651,9 +1652,9 @@ export type DisplayedMessage =
       workflowRun?: MuxToolPart["workflowRun"];
       /** Host-authored MCP identity frozen for this call (display only, never relabeled). */
       mcpServer?: MuxToolPart["mcpServer"];
-      // Nested tool calls for code_execution (from PTC streaming or reconstructed from result)
-      // input is optional to mirror NestedToolCallSchema: zero-arg kernel calls
-      // persist without an input key.
+      // Nested tool calls of a code_execution part, as builds that had programmatic tool calling
+      // saved them. input is optional to mirror NestedToolCallSchema: zero-arg kernel calls
+      // were persisted without an input key.
       nestedCalls?: Array<{
         toolCallId: string;
         toolName: string;

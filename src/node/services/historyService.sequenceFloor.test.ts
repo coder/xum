@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "fs/promises";
+import * as net from "net";
 import * as path from "path";
 import { HISTORY_SEQUENCE_FLOOR_FILE_NAME } from "@/common/constants/paths";
 import { createMuxMessage } from "@/common/types/message";
 import { HistoryService } from "./historyService";
+import type { SessionFiles } from "./sessionFiles/sessionFiles";
 import { createTestHistoryService } from "./testHistoryService";
 
 // historySequence values are never reused in a workspace: memory citations
@@ -169,6 +171,48 @@ describe("historySequence floor", () => {
     expect(await nextSequence(service)).toBe(4);
   });
 
+  // The counter a removal leaves follows the same decision: a kept row at 1e300 counts for
+  // nothing, so the next append takes the sequence after the newest safe one. The history oracle
+  // removes only chat.jsonl's newest row; this covers each removal that keeps rows.
+  test.each([
+    ["a delete", "chat", (service: HistoryService) => service.deleteMessage(ws, "m3")],
+    ["a batch delete", "chat", (service: HistoryService) => service.deleteMessages(ws, ["m3"])],
+    [
+      "an edit truncation",
+      "chat",
+      (service: HistoryService) => service.truncateAfterMessage(ws, "m3"),
+    ],
+    [
+      "an edit truncation in the archive",
+      "archive",
+      (service: HistoryService) => service.truncateAfterMessage(ws, "m3"),
+    ],
+    ["a partial truncation", "chat", (service: HistoryService) => service.truncateHistory(ws, 0.5)],
+  ] as const)(
+    "%s that keeps a row at 1e300 leaves the next sequence safe",
+    async (_, file, remove) => {
+      await seed();
+      const sessionDir = path.join(store.config.sessionsDir, ws);
+      const huge = createMuxMessage("huge", "user", "huge", { historySequence: 1e300 });
+      await fs.appendFile(
+        path.join(sessionDir, "chat.jsonl"),
+        JSON.stringify({ ...huge, workspaceId: ws }) + "\n"
+      );
+      const m3 = createMuxMessage("m3", "user", "m3");
+      expect((await store.historyService.appendToHistory(ws, m3)).success).toBe(true);
+      expect(m3.metadata?.historySequence).toBe(3);
+      if (file === "archive")
+        await fs.rename(
+          path.join(sessionDir, "chat.jsonl"),
+          path.join(sessionDir, "chat-archive.jsonl")
+        );
+      expect((await remove(store.historyService)).success).toBe(true);
+      const kept = await store.historyService.getHistoryFromLatestBoundary(ws);
+      expect(kept.success && kept.data.map((message) => message.id)).toContain("huge");
+      expect(await nextSequence(store.historyService)).toBe(4);
+    }
+  );
+
   test.each([
     ["2^53", 2 ** 53],
     ["1e300", 1e300],
@@ -188,6 +232,39 @@ describe("historySequence floor", () => {
     expect(await nextSequence(restart())).toBe(3);
   });
 
+  // macOS fails the open of a socket with EOPNOTSUPP, not Linux's ENXIO (the open(2) man page),
+  // so a socket at the floor path there must read as no floor too.
+  test("an open of the floor that fails with EOPNOTSUPP does not break allocation", async () => {
+    await seed();
+    const files: typeof store.files = {
+      ...store.files,
+      promises: {
+        ...store.files.promises,
+        open: ((target, ...rest) =>
+          String(target) === floorPath()
+            ? Promise.reject(
+                Object.assign(new Error("EOPNOTSUPP: operation not supported on socket, open"), {
+                  code: "EOPNOTSUPP",
+                })
+              )
+            : store.files.promises.open(target, ...rest)) as typeof store.files.promises.open,
+      },
+    };
+    expect(await nextSequence(new HistoryService(store.config, files))).toBe(3);
+  });
+
+  // No open reads a Unix socket (ENXIO), and a socket holds no floor, so it reads as none.
+  test("a socket in place of the floor file does not break allocation", async () => {
+    await seed();
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(floorPath(), resolve));
+    try {
+      expect(await nextSequence(restart())).toBe(3);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
   // readHistorySequenceFloor opens the floor with O_NOFOLLOW, so a floor written through a link
   // would reserve nothing, and the write would change a file outside the session.
   test("a removal replaces a link at the floor path instead of writing through it", async () => {
@@ -199,6 +276,30 @@ describe("historySequence floor", () => {
     expect(await fs.readFile(target, "utf8")).toBe("keep");
     expect((await fs.lstat(floorPath())).isSymbolicLink()).toBe(false);
     expect(await nextSequence(restart())).toBe(3);
+  });
+
+  // Only a missing floor path is no floor. A link whose lstat fails must not look absent: the
+  // removal would write through it, the floor would read as none, and it would return Ok.
+  test("a removal whose lstat of a link at the floor path fails returns Err and never writes through it", async () => {
+    await seed();
+    const target = path.join(store.config.sessionsDir, "elsewhere.json");
+    await fs.writeFile(target, "keep");
+    await fs.symlink(target, floorPath());
+    const lstat = store.files.promises.lstat.bind(store.files.promises);
+    const files: SessionFiles = {
+      ...store.files,
+      promises: {
+        ...store.files.promises,
+        lstat: (async (file: string, ...rest: unknown[]) => {
+          if (path.basename(String(file)) === HISTORY_SEQUENCE_FLOOR_FILE_NAME)
+            throw Object.assign(new Error("EIO: injected"), { code: "EIO" });
+          return (lstat as (...args: unknown[]) => Promise<unknown>)(file, ...rest);
+        }) as SessionFiles["promises"]["lstat"],
+      },
+    };
+    const removed = await new HistoryService(store.config, files).truncateHistory(ws, 1.0);
+    expect(removed.success).toBe(false);
+    expect(await fs.readFile(target, "utf8")).toBe("keep");
   });
 
   test("a removal replaces an empty directory at the floor path", async () => {

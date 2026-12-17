@@ -450,7 +450,12 @@ extension DemoServer {
             draft.pendingSends = []
             if !draft.isEmpty { _ = state.store(id, draft) }
         }
-        if let activity = state.activity[sourceId] { state.activity[id] = activity.setting("streaming", false) }
+        if let activity = state.activity[sourceId] {
+            // A fork copies history, not the source workspace's running jobs.
+            state.activity[id] = activity.setting("streaming", false)
+                .setting("activeWorkflowRunIds", orRemoving: nil)
+                .setting("activeBashMonitorCount", orRemoving: nil)
+        }
         return add(metadata, history: history, reply: ["projectPath": metadata["projectPath"] ?? .null])
     }
 
@@ -498,6 +503,7 @@ extension DemoServer {
         state.lastScripts[id] = nil
         state.systemContext[id] = nil
         state.watchers[id] = nil
+        state.branchCheckout[id] = nil
         if state.drafts[id] != nil { _ = state.store(id, DemoDraft()) }
         publish(.metadata, ["workspaceId": .string(id), "metadata": .null])
         return .success()
@@ -650,12 +656,19 @@ extension DemoServer {
 
     // MARK: - Branches (the picker's git calls, answered from fixtures)
 
-    /// The branch picker's `git` calls, answered from a workspace's `branches` fixture so nothing
-    /// executes: the repo probe, the current branch, the local list, the remotes, one remote's
-    /// refs, and an argv checkout that a later refresh sees (the checkout updates the state, and a
-    /// branch outside the fixture is refused like git refuses an unknown pathspec).
+    private func demoBranches(_ id: String) -> JSONValue? {
+        guard let workspace = state.workspace(id), workspace["kind"]?.string != "scratch",
+              let name = workspace["name"]?.string else { return nil }
+        if let branches = state.fixtures.changes[id]?["branches"] { return branches }
+        let local: [JSONValue] = name == "main" ? ["main"] : [.string(name), "main"]
+        return ["current": .string(name), "local": .array(local), "remotes": ["origin"],
+                "remoteBranches": ["origin": ["origin/main"]]]
+    }
+
     private func branchBash(_ id: String, _ script: String, _ command: String?, _ args: [String]) -> Reply? {
-        let fixture = state.fixtures.changes[id]?["branches"]
+        // Side chats share the parent's checkout, not a copy of its initial branch.
+        let checkoutId = state.workspace(id)?["sideChatParentWorkspaceId"]?.string ?? id
+        let fixture = demoBranches(checkoutId)
         func ran(_ output: String) -> Reply {
             .success(["success": true, "wall_duration_ms": 12, "output": .string(output), "exitCode": 0])
         }
@@ -664,7 +677,7 @@ extension DemoServer {
             .success(["success": false, "output": .string(output), "exitCode": 1, "wall_duration_ms": 3])
         }
         func list(_ key: String) -> [String] { fixture?[key]?.array?.compactMap(\.string) ?? [] }
-        let current = state.branchCheckout[id] ?? fixture?["current"]?.string ?? ""
+        let current = state.branchCheckout[checkoutId] ?? fixture?["current"]?.string ?? ""
         if script.contains("rev-parse --is-inside-work-tree") {
             return fixture == nil ? failed("fatal: not a git repository (or any of the parent directories): .git") : ran("true\n")
         }
@@ -690,7 +703,7 @@ extension DemoServer {
             guard known.contains(target) else {
                 return failed("error: pathspec '\(target)' did not match any file(s) known to git")
             }
-            state.branchCheckout[id] = target
+            state.branchCheckout[checkoutId] = target
             return ran("Switched to branch '\(target)'")
         }
         return nil

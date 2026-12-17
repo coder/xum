@@ -302,6 +302,19 @@ export function isSshSharedProjectDirRuntime(
 }
 
 /**
+ * The config of a workspace that runs on another workspace's Coder workspace without owning it,
+ * marked as CoderSSHRuntime.forkWorkspace marks a fork: every ownership check reads
+ * existingWorkspace, so archiving or removing this workspace never stops, starts or deletes
+ * that Coder workspace. Any other config is returned unchanged.
+ */
+export function withoutCoderWorkspaceOwnership(config: RuntimeConfig): RuntimeConfig {
+  if (!isSSHRuntime(config) || config.coder == null || config.coder.existingWorkspace === true) {
+    return config;
+  }
+  return { ...config, coder: { ...config.coder, existingWorkspace: true } };
+}
+
+/**
  * Type guard to check if a runtime config is Docker
  */
 export function isDockerRuntime(

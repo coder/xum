@@ -604,23 +604,8 @@ export function createConsolidationMemoryTool(args: {
   dryRun: boolean;
   /** Run-scoped journal; the tool appends every mutating command to it. */
   journal: MemoryConsolidationOp[];
-  /** Injectable budget (refine shares one across memory + skill tools). */
+  /** Injectable budget (the organizer sets its edit limit; a harvest epoch shares one across chunks). */
   budget?: MutationBudget;
-  /**
-   * Invoked for every mutation ACCEPTED in dry-run mode (guard + budget
-   * passed, nothing applied). The refine staging flow uses this to capture
-   * the full command input for a later explicit apply; the plain dream
-   * dry-run ignores it.
-   */
-  onStagedMutation?: (input: MemoryCommandInput, toolCallId: string) => void;
-  /**
-   * Refine apply only (r55 deletes, r58 inserts): staging-time target
-   * fingerprints keyed by toolCallId, re-verified by MemoryService INSIDE
-   * its target mutation lock immediately before the write — a delete has no
-   * command-level conflict semantics, and an insert's numeric line position
-   * silently lands in the wrong place on contents edited after staging.
-   */
-  expectedTargetFingerprints?: ReadonlyMap<string, string>;
   /**
    * Caller-teardown guard (r59): tool executions receive no hard
    * cancellation, so a run wedged in filesystem I/O is eventually detached
@@ -680,8 +665,8 @@ export function createConsolidationMemoryTool(args: {
   const memoryTool = tool({
     description: `${args.description ?? "Manage the persistent memory directory you are consolidating."} ${TOOL_DEFINITIONS.memory.description}`,
     inputSchema: TOOL_DEFINITIONS.memory.schema,
-    // toolCallId is threaded into the r2 refinement journal rows so callers
-    // (refine, r11) can correlate this run's edits to their journaled ids.
+    // toolCallId is threaded into the r2 refinement journal rows so each row
+    // names the call that made the edit.
     execute: async (input, { toolCallId }): Promise<MemoryToolResult> => {
       // r59: a cancelled pass must not start new work — the in-service
       // pre-commit recheck (below) is what stops executions that were
@@ -723,12 +708,10 @@ export function createConsolidationMemoryTool(args: {
       }
 
       if (dryRun) {
-        // Validate BEFORE staging: the real write path enforces
+        // Validate BEFORE recording: the real write path enforces
         // command-specific required args (executeMemoryCommand) and the
-        // memory file cap (MemoryService) — skipping them here let an
-        // invalid/oversized proposal be staged, rendered in full into chat,
-        // and only rejected by the real handler at /refine apply AFTER the
-        // user approved, consuming the staged set as a silent no-op.
+        // memory file cap (MemoryService), so a dry run that skipped them
+        // would show as accepted an edit the real run refuses.
         const invalid = await validateMutationForStaging(
           memoryService,
           ctx,
@@ -747,14 +730,12 @@ export function createConsolidationMemoryTool(args: {
           return { success: false, error: invalid };
         }
         journal.push({ ...persistedTarget(rails, target), applied: false, note: "dry-run" });
-        args.onStagedMutation?.(input, toolCallId);
         return { success: true, output: `[dry-run] recorded ${target.command} ${target.path}` };
       }
 
       const { result, note } = await runWithSourcesNote(rails, target, () =>
         executeMemoryCommand(memoryService, ctx, input, () => null, toolCallId, {
           ...writeRails(rails, input),
-          expectedTargetFingerprint: args.expectedTargetFingerprints?.get(toolCallId),
           abortSignal: args.abortSignal,
           rejectPinned: true,
         })

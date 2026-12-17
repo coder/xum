@@ -1787,7 +1787,7 @@ describe("AgentSession startup auto-retry recovery", () => {
   });
 
   test.each(
-    (["unrelated", "sibling"] as const).flatMap((relationship) =>
+    (["unrelated", "sibling", "ancestor"] as const).flatMap((relationship) =>
       [false, true].flatMap((correlated) =>
         [false, true].map((partial) => ({ relationship, correlated, partial }))
       )
@@ -1852,8 +1852,9 @@ describe("AgentSession startup auto-retry recovery", () => {
       const stream = spyOn(aiService, "streamMessage");
       try {
         await session.runStartupRecovery();
+        // Same-tree messages (a sibling's, or the creator's to its sub-agent) are retried.
         expect(events.some((event) => event.type === "auto-retry-scheduled")).toBe(
-          relationship === "sibling"
+          relationship !== "unrelated"
         );
         if (relationship === "unrelated") {
           expect(events.some((event) => event.type === "auto-retry-abandoned")).toBe(true);

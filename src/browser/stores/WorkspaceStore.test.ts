@@ -37,7 +37,6 @@ import {
   type MuxMessage,
 } from "@/common/types/message";
 import { buildHistoryEditPrecondition } from "@/common/utils/history/editTruncation";
-import { StreamingMessageAggregator } from "@/browser/utils/messages/StreamingMessageAggregator";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
 import type { StreamStartEvent, ToolCallStartEvent } from "@/common/types/stream";
@@ -64,7 +63,6 @@ import { computeProvidersConfigFingerprint } from "@/common/utils/providers/conf
 import {
   areActivityGoalsEqual,
   findLastContextUsage,
-  findRenderedRefineProposalHash,
   mergeTimelineEvents,
   resolveSidebarAgentStatus,
   sumSessionCostUsage,
@@ -5098,6 +5096,43 @@ describe("WorkspaceStore", () => {
       );
     });
 
+    it("takes back a refused response's output when the rewind arrives while the history loads", async () => {
+      const workspaceId = "rewind-during-replay";
+      const stream = { workspaceId, messageId: "stream-message" };
+      const send = openChat(workspaceId);
+      createAndAddWorkspace(store, workspaceId);
+
+      await send({
+        type: "stream-start",
+        ...stream,
+        historySequence: 1,
+        model: TEST_MODEL,
+        startTime: 1,
+      });
+      await send({
+        type: "stream-delta",
+        ...stream,
+        delta: "refused text",
+        tokens: 1,
+        timestamp: 2,
+      });
+      await send({ type: "stream-rewind", ...stream, fromTimestamp: 2, timestamp: 3 });
+      await send({
+        type: "stream-delta",
+        ...stream,
+        delta: "fallback answer",
+        tokens: 1,
+        timestamp: 4,
+      });
+      await send(caughtUpEvent());
+
+      const shown = store
+        .getAggregator(workspaceId)!
+        .getDisplayedMessages()
+        .flatMap((message) => (message.type === "assistant" ? [message.content] : []));
+      expect(shown).toEqual(["fallback answer"]);
+    });
+
     it("keeps split tool and text rows distinct on fine-grained updates", async () => {
       const workspaceId = "split-streaming-rows";
       const messageId = "stream-message";
@@ -8929,15 +8964,14 @@ describe("WorkspaceStore", () => {
           parts: [
             runningToolPart("call-bash-kept", "bash"),
             {
-              ...runningToolPart("call-code", "code_execution"),
-              // Kernel-nested calls key their live state by their own ids.
+              ...runningToolPart("call-bash-bridging", "bash"),
+              // A bash row's bridged calls key their live state by their own ids.
               nestedCalls: [
                 {
                   toolCallId: "call-nested-workflow",
                   toolName: "workflow_run",
                   state: "input-available",
                 },
-                { toolCallId: "call-nested-bash", toolName: "bash", state: "input-available" },
               ],
             },
           ],
@@ -8954,7 +8988,6 @@ describe("WorkspaceStore", () => {
           metadata: { historySequence: 2, timestamp: 2 },
         },
         bashOutputEvent(workspaceId, "call-bash-kept", "kept output"),
-        bashOutputEvent(workspaceId, "call-nested-bash", "nested output"),
         bashOutputEvent(workspaceId, "call-bash-deleted", "deleted output"),
         workflowRunAttachedEvent(workspaceId, "call-nested-workflow", run.id, 3, run),
         workflowRunAttachedEvent(workspaceId, "call-workflow-deleted", run.id, 4, run)
@@ -8967,11 +9000,99 @@ describe("WorkspaceStore", () => {
       expect(store.getBashToolLiveOutput(workspaceId, "call-bash-deleted")).toBeNull();
       expect(store.getWorkflowToolLiveRun(workspaceId, "call-workflow-deleted")).toBeNull();
       expect(store.getBashToolLiveOutput(workspaceId, "call-bash-kept")).not.toBeNull();
-      expect(store.getBashToolLiveOutput(workspaceId, "call-nested-bash")).not.toBeNull();
       expect(store.getWorkflowToolLiveRun(workspaceId, "call-nested-workflow")).toEqual({
         runId: run.id,
         run,
       });
+    });
+  });
+
+  describe("parallel-slot-wait events", () => {
+    const slotWaitEvent = (
+      workspaceId: string,
+      toolCallId: string,
+      place: number | null,
+      timestamp: number
+    ): WorkspaceChatMessage => ({
+      type: "parallel-slot-wait",
+      workspaceId,
+      toolCallId,
+      wait: place === null ? null : { place, running: 8, maxParallel: 8 },
+      timestamp,
+    });
+
+    it("shows a waiting task call's latest place until it stops waiting or ends", async () => {
+      const workspaceId = "slot-wait-workspace-1";
+
+      mockChatScript([
+        caughtUpEvent(),
+        Promise.resolve(),
+        slotWaitEvent(workspaceId, "call-moving", 2, 1),
+        slotWaitEvent(workspaceId, "call-moving", 1, 2),
+        slotWaitEvent(workspaceId, "call-started", 3, 3),
+        slotWaitEvent(workspaceId, "call-started", null, 4),
+        slotWaitEvent(workspaceId, "call-ended", 4, 5),
+        toolCallEndEvent(workspaceId, "call-ended", "task", { status: "running", taskId: "t" }),
+      ]);
+
+      createAndAddWorkspace(store, workspaceId);
+      await tick(10);
+
+      expect(store.getTaskToolParallelSlotWait(workspaceId, "call-moving")).toEqual({
+        place: 1,
+        running: 8,
+        maxParallel: 8,
+      });
+      expect(store.getTaskToolParallelSlotWait(workspaceId, "call-started")).toBeNull();
+      expect(store.getTaskToolParallelSlotWait(workspaceId, "call-ended")).toBeNull();
+    });
+
+    // Every replay re-sends the calls still waiting before caught-up, so a reconnect shows their
+    // current place; a call that stopped waiting while disconnected sends nothing.
+    const waitAfterReconnect = async (workspaceId: string, replayed: WorkspaceChatMessage[]) => {
+      const firstSubscription = createReleaseGate();
+      const subscriptions = mockChatReconnectScript((attempt, signal) =>
+        attempt === 1
+          ? [
+              createHistoryMessageEvent("history-1", 1),
+              fullCaughtUpEvent(),
+              Promise.resolve(),
+              streamStartEvent(workspaceId, "msg-slot", {
+                historySequence: 2,
+                startTime: 1_000,
+                model: "claude-3-5-sonnet-20241022",
+              }),
+              slotWaitEvent(workspaceId, "call-wait", 3, 1_001),
+              firstSubscription.wait,
+            ]
+          : [
+              createHistoryMessageEvent("history-1", 1),
+              ...replayed,
+              fullCaughtUpEvent(1, "history-1", { messageId: "msg-slot", lastTimestamp: 1_001 }),
+              Promise.resolve(),
+              () => waitForAbortSignal(signal),
+            ]
+      );
+      createAndAddWorkspace(store, workspaceId);
+      expect(
+        await waitUntil(() => store.getTaskToolParallelSlotWait(workspaceId, "call-wait") !== null)
+      ).toBe(true);
+      firstSubscription.release();
+      expect(await waitUntil(() => subscriptions() === 2)).toBe(true);
+      await tick(10);
+      return store.getTaskToolParallelSlotWait(workspaceId, "call-wait");
+    };
+
+    it("shows the place a replay re-sends", async () => {
+      const workspaceId = "slot-wait-workspace-2";
+      const wait = await waitAfterReconnect(workspaceId, [
+        slotWaitEvent(workspaceId, "call-wait", 1, 1_002),
+      ]);
+      expect(wait?.place).toBe(1);
+    });
+
+    it("drops a wait that a replay no longer re-sends", async () => {
+      expect(await waitAfterReconnect("slot-wait-workspace-3", [])).toBeNull();
     });
   });
 
@@ -10022,43 +10143,6 @@ describe("areActivityGoalsEqual", () => {
     expect(
       areActivityGoalsEqual(goal, { ...goal, startedAtMs: 2, completionSummary: "done" })
     ).toBe(true);
-  });
-});
-
-describe("findRenderedRefineProposalHash", () => {
-  const HASH = "a".repeat(64);
-  const CREATED_AT = "2024-01-01T00:00:00.000Z";
-  const proposalRow = () =>
-    createMuxMessage("refine-1", "assistant", "Staged 2 edits", {
-      timestamp: 1,
-      historySequence: 1,
-      muxMetadata: { type: "refine-summary", stagedSetHash: HASH },
-    });
-  const assistantFiller = (count: number, startSeq: number) =>
-    Array.from({ length: count }, (_, i) =>
-      createMuxMessage(`filler-${i}`, "assistant", `row ${i}`, {
-        timestamp: startSeq + i,
-        historySequence: startSeq + i,
-      })
-    );
-
-  it("returns the newest rendered proposal hash", () => {
-    const aggregator = new StreamingMessageAggregator(CREATED_AT);
-    aggregator.loadHistoricalMessages([proposalRow(), ...assistantFiller(3, 2)], false);
-    expect(findRenderedRefineProposalHash(aggregator)).toBe(HASH);
-  });
-
-  it("ignores a proposal row hidden by the display cap until Load all reveals it (r68)", () => {
-    // A staged proposal (e.g. from a foreign backend) buried behind enough
-    // later chat falls out of the rendered window: approving it would apply
-    // edits this user never saw, so the scan must not surface its hash from
-    // internal history.
-    const aggregator = new StreamingMessageAggregator(CREATED_AT);
-    aggregator.loadHistoricalMessages([proposalRow(), ...assistantFiller(200, 2)], false);
-    expect(findRenderedRefineProposalHash(aggregator)).toBeNull();
-    // "Load all" disables the cap: the proposal is now actually rendered.
-    aggregator.setShowAllMessages(true);
-    expect(findRenderedRefineProposalHash(aggregator)).toBe(HASH);
   });
 });
 

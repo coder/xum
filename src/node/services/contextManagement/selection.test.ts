@@ -5,8 +5,6 @@ import { resolveContextStrategy, type ContextStrategySelection } from "./selecti
 interface Flags {
   continuousCompaction?: boolean;
   tokenBudget?: boolean;
-  rlm?: boolean;
-  programmaticToolCalling?: boolean;
   memory?: boolean;
 }
 
@@ -34,31 +32,6 @@ const cases: Array<{
     expected: { configured: "continuous", tokenBudgetSuppressedBy: "continuous" },
   },
   {
-    name: "RLM without its PTC parent",
-    flags: { tokenBudget: true, rlm: true },
-    expected: { configured: "token-budget" },
-  },
-  {
-    name: "PTC without RLM",
-    flags: { tokenBudget: true, programmaticToolCalling: true },
-    expected: { configured: "token-budget" },
-  },
-  {
-    name: "RLM suppresses saved budget selection",
-    flags: { tokenBudget: true, rlm: true, programmaticToolCalling: true },
-    expected: { configured: "token-budget", tokenBudgetSuppressedBy: "rlm" },
-  },
-  {
-    name: "Continuous takes precedence over RLM",
-    flags: {
-      tokenBudget: true,
-      continuousCompaction: true,
-      rlm: true,
-      programmaticToolCalling: true,
-    },
-    expected: { configured: "continuous", tokenBudgetSuppressedBy: "continuous" },
-  },
-  {
     name: "manual or idle compact suppresses budget",
     flags: { tokenBudget: true },
     compact: true,
@@ -71,14 +44,8 @@ const cases: Array<{
     expected: { configured: "continuous", tokenBudgetSuppressedBy: "continuous" },
   },
   {
-    name: "RLM suppression still wins on compact requests",
-    flags: { tokenBudget: true, rlm: true, programmaticToolCalling: true },
-    compact: true,
-    expected: { configured: "token-budget", tokenBudgetSuppressedBy: "rlm" },
-  },
-  {
     name: "no suppression when budget is not configured",
-    flags: { rlm: true, programmaticToolCalling: true },
+    flags: {},
     compact: true,
     expected: { configured: "summarize" },
   },
@@ -88,8 +55,6 @@ function backendFlags(flags: Flags): (id: ExperimentId) => boolean {
   const values: Partial<Record<ExperimentId, boolean>> = {
     [EXPERIMENT_IDS.CONTINUOUS_COMPACTION]: flags.continuousCompaction,
     [EXPERIMENT_IDS.TOKEN_BUDGET]: flags.tokenBudget,
-    [EXPERIMENT_IDS.RLM]: flags.rlm,
-    [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: flags.programmaticToolCalling,
     [EXPERIMENT_IDS.MEMORY]: flags.memory,
   };
   return (id) => values[id] === true;

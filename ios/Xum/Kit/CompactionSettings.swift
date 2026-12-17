@@ -41,11 +41,10 @@ enum CompactionSettings {
     }
 
     /// useAutoCompactionSettings: rollover needs token budget and memory, and yields to
-    /// continuous compaction and to RLM under programmatic tool calling.
+    /// continuous compaction.
     static func rolloverEnabled(_ experiments: JSONValue?) -> Bool {
         func on(_ id: String) -> Bool { experiments?[id]?.bool == true }
         return on(Experiment.tokenBudget) && on(Experiment.memory) && !on(Experiment.continuousCompaction)
-            && !(on(Experiment.programmaticToolCalling) && on(Experiment.rlm))
     }
 
     /// getContextBudgetFinalPoint (src/common/utils/compaction/contextBudget.ts) over the reserves

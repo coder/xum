@@ -100,29 +100,29 @@ If a lower-precedence agent has the same ID, `not-reviewed`, `ambiguous-file` an
 
 `tools` (allowlist) and `disallowedTools` (denylist) take Claude Code tool names, as a comma-separated string or a list. In `tools`, only the core tools grant Xum tools, and only the Xum tools that do the same job and no more, with one exception for [read-only search lists](#read-only-search-lists). A name in `disallowedTools` removes every Xum tool that can do its job, so it can remove more:
 
-| Claude Code name                                                                                                         | Grants (in `tools`)                                 | Removes (in `disallowedTools`)                                                                                                           |
-| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `Read`                                                                                                                   | `file_read`, `attach_file`                          | the same                                                                                                                                 |
-| `Edit`, `MultiEdit`                                                                                                      | `file_edit_replace_*` (changes existing files only) | `file_edit_*`, `image_*`, `task_apply_git_patch`                                                                                         |
-| `Write`                                                                                                                  | `file_edit_*`                                       | `file_edit_*`, `image_*`, `task_apply_git_patch`                                                                                         |
-| `Bash`                                                                                                                   | `bash`, `bash_output`, `bash_background_*`          | the same                                                                                                                                 |
-| `WebFetch`                                                                                                               | `web_fetch`                                         | `web_fetch`, `url_context`                                                                                                               |
-| `TodoWrite`                                                                                                              | `todo_write`, `todo_read`                           | the same                                                                                                                                 |
-| `Agent` (or its old name `Task`)                                                                                         | `task`, `task_await`                                | `task`, `task_*`, `workflow_run`, `workflow_resume`                                                                                      |
-| `NotebookEdit`                                                                                                           | nothing                                             | `file_edit_*`, `image_*`, `task_apply_git_patch`                                                                                         |
-| `WebSearch`                                                                                                              | nothing                                             | `web_search`, `google_search`, `x_search`                                                                                                |
-| `TaskCreate`, `TaskUpdate` / `TaskGet`, `TaskList`                                                                       | nothing                                             | `todo_write` / `todo_read`                                                                                                               |
-| `TaskStop`, `SendMessage`, `ListAgents`, `TaskOutput`                                                                    | nothing                                             | `task_stop` and `bash_background_terminate`, the `task_send_message`/`task_message_*` tools, `task_list`, `task_await` and `bash_output` |
-| `Skill`, `ToolSearch`, `Artifact`, `PushNotification`                                                                    | nothing                                             | `agent_skill_read*`/`agent_skill_list`, `tool_catalog_search`, `artifact*`, `notify`                                                     |
-| `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `Workflow`, `ScheduleWakeup`, `CronCreate`, `CronDelete`, `CronList` | nothing                                             | `ask_user_question`, `propose_plan`, `workflow_run`/`workflow_resume`, `heartbeat`                                                       |
-| `Grep`, `Glob`, `LS`                                                                                                     | the bash tools (search lists only)                  | nothing                                                                                                                                  |
-| `LSP`, `PowerShell`, `Monitor`, `EnterWorktree`, and other Claude Code tools without a Xum tool                          | nothing                                             | nothing                                                                                                                                  |
+| Claude Code name                                                                                                         | Grants (in `tools`)                                 | Removes (in `disallowedTools`)                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `Read`                                                                                                                   | `file_read`, `attach_file`                          | the same                                                                                                      |
+| `Edit`, `MultiEdit`                                                                                                      | `file_edit_replace_*` (changes existing files only) | `file_edit_*`, `image_*`, `task_apply_git_patch`                                                              |
+| `Write`                                                                                                                  | `file_edit_*`                                       | `file_edit_*`, `image_*`, `task_apply_git_patch`                                                              |
+| `Bash`                                                                                                                   | `bash`, `bash_output`, `bash_background_*`          | the same                                                                                                      |
+| `WebFetch`                                                                                                               | `web_fetch`                                         | `web_fetch`, `url_context`                                                                                    |
+| `TodoWrite`                                                                                                              | `todo_write`, `todo_read`                           | the same                                                                                                      |
+| `Agent` (or its old name `Task`)                                                                                         | `task`, `task_await`                                | `task`, `task_*`, `workflow_run`, `workflow_resume`                                                           |
+| `NotebookEdit`                                                                                                           | nothing                                             | `file_edit_*`, `image_*`, `task_apply_git_patch`                                                              |
+| `WebSearch`                                                                                                              | nothing                                             | `web_search`, `google_search`, `x_search`                                                                     |
+| `TaskCreate`, `TaskUpdate` / `TaskGet`, `TaskList`                                                                       | nothing                                             | `todo_write` / `todo_read`                                                                                    |
+| `TaskStop`, `SendMessage`, `ListAgents`, `TaskOutput`                                                                    | nothing                                             | `task_stop` and `bash_background_terminate`, `task_send_message`, `task_list`, `task_await` and `bash_output` |
+| `Skill`, `ToolSearch`, `Artifact`, `PushNotification`                                                                    | nothing                                             | `agent_skill_read*`/`agent_skill_list`, `tool_catalog_search`, `artifact*`, `notify`                          |
+| `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `Workflow`, `ScheduleWakeup`, `CronCreate`, `CronDelete`, `CronList` | nothing                                             | `ask_user_question`, `propose_plan`, `workflow_run`/`workflow_resume`, `heartbeat`                            |
+| `Grep`, `Glob`, `LS`                                                                                                     | the bash tools (search lists only)                  | nothing                                                                                                       |
+| `LSP`, `PowerShell`, `Monitor`, `EnterWorktree`, and other Claude Code tools without a Xum tool                          | nothing                                             | nothing                                                                                                       |
 
 A name outside the core tools grants nothing, because its Xum tools do more than the Claude Code tool. For example, `todo_write` replaces the whole checklist, so `TaskCreate` cannot grant it. `task_send_message` and `task_list` reach workspaces outside the agent tree. `heartbeat` also deletes schedules. Claude Code never gives a sub-agent `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `Workflow` or `ScheduleWakeup`. The provider-native search tools are not granted, because an MCP tool can have the same name. To search files, list `Bash`, or write a [read-only search list](#read-only-search-lists).
 
 The rules follow Claude Code:
 
-- With `tools`, the agent gets only the granted Xum tools (within its base, Exec or Explore), and no MCP tools. Xum always keeps `agent_report`, because every sub-agent reports through it.
+- With `tools`, the agent gets only the granted Xum tools (within its base, Exec or Explore), and no MCP tools. A task with a structured-output schema (a workflow step's, or the run's `xum run --output-schema`) always keeps `agent_report`, because it submits that output through it.
 - With `disallowedTools`, the agent gets every tool of its base except the removed ones. If both are set, a tool in both lists is removed.
 - The lists restrict this agent only. If it keeps `Agent` (the task tools), it can spawn sub-agents, which get their own tools, as in Claude Code. To restrict the whole tree, also deny `Agent`, or leave it out of `tools`.
 - If no `tools` entry grants a Xum tool, Xum skips the agent with a warning. Claude Code also refuses to launch such an agent.
@@ -190,7 +190,8 @@ prompt:
 
 # Subagent behavior (consulted only when spawned via the task tool).
 # skip_init_hook only skips the .xum/init hook; runtime provisioning
-# (SSH sync, Docker setup) still runs.
+# (SSH sync, Docker setup) still runs. It also applies to the new workspace
+# that task({ kind: "workspace", agentId: ... }) creates for this agent.
 subagent:
   runnable: false # Required for task({ agentId: ... }) to spawn this.
   skip_init_hook: false
@@ -258,20 +259,19 @@ Later rules win, so a child's `remove` can drop something the base enabled, and 
 - It enables the tool **and forces the model to emit a call** to it this turn.
 - The value must be a literal tool name. Regex metacharacters cause the entry to be dropped silently.
 - Only one tool can be required per turn. Multiple entries collapse to the last one; child layers fully override the base layer.
-- The required tool must be one the agent is otherwise allowed to call — subagent hard-denies still apply.
+- The required tool must be one the agent is otherwise allowed to call — runtime restrictions still apply.
 
 ### Runtime restrictions
 
 These rules are applied last and cannot be overridden by frontmatter:
 
-| Condition                           | Effect                                                                           |
-| ----------------------------------- | -------------------------------------------------------------------------------- |
-| Subagent workspace                  | `ask_user_question` is disabled.                                                 |
-| Subagent + plan-like chain          | `propose_plan` is required, `agent_report` is disabled.                          |
-| Subagent + non-plan chain           | `agent_report` is available for incremental updates, `propose_plan` is disabled. |
-| Task depth ≥ Max Task Nesting Depth | `task` and `task_.*` are disabled.                                               |
-| Plan agent calling `task`           | Only `agentId: "explore"` may be spawned.                                        |
-| Plan agent editing files            | `file_edit_*` is restricted to the plan file path.                               |
+| Condition                           | Effect                                                                                   |
+| ----------------------------------- | ---------------------------------------------------------------------------------------- |
+| Subagent + plan-like chain          | `propose_plan` is required, `agent_report` is disabled.                                  |
+| Subagent + non-plan chain           | `propose_plan` is disabled. A task with a structured-output schema keeps `agent_report`. |
+| Task depth ≥ Max Task Nesting Depth | `task` and `task_.*` are disabled, except `task_send_message`.                           |
+| Plan agent calling `task`           | Only `agentId: "explore"` may be spawned.                                                |
+| Plan agent editing files            | `file_edit_*` is restricted to the plan file path.                                       |
 
 A chain is "plan-like" when the resolved tool policy enables `propose_plan`.
 
@@ -285,6 +285,18 @@ Two limits in **Settings → Behavior → Tasks** apply to every sub-agent task:
 | Max Task Nesting Depth   | 5       | 1–5   | A task at this depth cannot spawn children (see the table above).         |
 
 Depth counts from the workspace you chat in. That workspace has depth 0, its sub-agent has depth 1, and so on. With the default of 5, tasks can nest 5 levels below your workspace. Orchestration that nests a coordinator, workers, and their verifiers needs 4 levels, so the default leaves one level spare. A parent that waits in the foreground for its child does not count against the parallel limit.
+
+A workspace that a `task` call with `kind: "workspace"` creates belongs to its creator's tree, like a sub-agent:
+
+- **Depth:** it sits one level below its creator, so creating a workspace does not start the depth again at 0. A creator at the limit cannot create one.
+- **Costs:** its cost, and the cost of the workspaces it creates, appear in its creator's Costs tab. When you remove it, its usage moves into its creator's ledger.
+- **Archive:** archiving the creator archives it too, deepest first. The archive refuses while it is streaming or running a delegated turn. Archived Workspaces shows it inside its creator's row, and deleting that row deletes it first.
+- **Messages:** it and its creator message each other as descendant and ancestor, and it and its creator's sub-agents as siblings, without the unrelated-messaging opt-in. `task_list` with `scope: "tree"` lists it in its creator's tree with that relationship. A best-of candidate workspace, and a workspace that a best-of candidate or a workflow task creates, is isolated like that task's sub-agents: it can message only the workspaces below it, and only the workspaces above it can message it. It stays isolated after that task is removed.
+- **Stop:** stopping the creator stops it too, as it stops the creator's sub-agents. Every turn the creator sent there ends as stopped, so a restart does not resume it, and the sub-agents below stop. A turn that finishes during the Stop does not start a new turn of the creator. Its result appears in the creator's chat, and the creator reads it with your next message.
+- **Removal:** removing the creator does not remove it. It moves up to the creator's own creator, or to the top level when there is none.
+- **Init hook:** its new checkout runs the project's `.xum/init` hook, as a sub-agent's does, unless the `agentId` it runs sets `subagent.skip_init_hook: true`. A workspace that shares its creator's checkout (`isolation: "none"`) runs no hook.
+- **Best of N:** with `n`, the call creates that many new workspaces as one group of candidates. Their creator hears from the group once, after every candidate has finished: a foreground call returns every result together, and a background group wakes its creator once. Candidates over Max Parallel Agent Tasks start as slots free, and the group still reports once. Best of N needs new workspaces, so it cannot target an existing workspace or give every candidate the same `branchName`.
+- **Desktop:** `desktop` applies to a new workspace only. `"shared"` lends the creator's desktop to the turn that creates the workspace, and the loan ends with that turn: later turns there, a follow-up's or your own, use the workspace's own desktop. `"isolated"` gives the workspace its own desktop from the start. A shared desktop serves one turn at a time, so best of N needs `"isolated"`. Desktop tools need the Portable Desktop experiment.
 
 Each running task has its own workspace, model stream, and MCP servers. A higher parallel limit uses more memory and processes, and it sends more requests at the same time to your model provider, which can hit its rate limits. To cap the CPU and memory that agent commands use together, see [Agent Resource Limits](/config/agent-resource-limits).
 
@@ -334,7 +346,7 @@ task({
 });
 ```
 
-For the normal `task` tool, the agent must have `subagent.runnable: true`. Workflow-owned agent steps may also use agents with `subagent.workflow_runnable: true`, such as the built-in Plan agent. Subagents see the body **plus** `subagent.append_prompt`. Non-plan subagents complete with their final assistant message and may call `agent_report` multiple times for incremental parent wake-ups; plan-like chains still complete via `propose_plan`.
+For the normal `task` tool, the agent must have `subagent.runnable: true`. Workflow-owned agent steps may also use agents with `subagent.workflow_runnable: true`. Subagents see the body **plus** `subagent.append_prompt`. Non-plan subagents complete with their final assistant message and send interim updates to their creator with `task_send_message`. Plan-like subagents, such as the built-in Plan agent, complete with `propose_plan`: the proposed plan is their report.
 
 ### Run-context AI defaults
 
@@ -351,7 +363,7 @@ Delegated overrides inherit per field from the base fields; base fields inherit 
 
 Subagents resolve their settings when spawned and again whenever an agent reawakens them (for example with `task_send_message` after the subagent reported), so a Settings change applies from the next reawakened turn. A subagent keeps its model until its current work ends.
 
-- **Pins:** values passed to `task` (`model`, `thinking`, `speed`), and choices you pick in the subagent's chat and then send, stay pinned until a plan subagent hands off to Exec. `speed` is `standard` or `fast`; Ultrafast is set only by you, in Settings or the subagent's chat. A `model` slug ending in `-fast` (such as `claude-opus-5-5-xhigh-fast`) asks for Fast mode too, and an explicit `speed` wins over it.
+- **Pins:** values passed to `task` (`model`, `thinking`, `speed`), and choices you pick in the subagent's chat and then send, stay pinned. `speed` is `standard` or `fast`; Ultrafast is set only by you, in Settings or the subagent's chat. A `model` slug ending in `-fast` (such as `claude-opus-5-5-xhigh-fast`) asks for Fast mode too, and an explicit `speed` wins over it.
 - **Precedence for unpinned fields:** **Delegated** overrides outrank both the parent chat's Exec selection and the base defaults; an Exec subagent prefers the parent chat's Exec selection over the base Exec default. A field that no setting configures keeps its current value.
 - **Definition defaults are best effort at reawakening:** if the agent definition can't be read, the other settings still apply.
 
@@ -439,10 +451,10 @@ subagent:
       Do not spawn `explore` tasks or write a "mini-plan" unless you are concretely blocked by a missing fact (e.g., a file path that doesn't exist, an unknown symbol name, or an error that contradicts the brief).
     - When you do need repo context you don't have, prefer 1–3 narrow `explore` tasks (possibly in parallel) over broad manual file-reading.
     - If the task brief is missing critical information (scope, acceptance, or starting points) and you cannot infer it safely after a quick `explore`, do not guess.
-      Call `agent_report` with 1–3 concrete questions/unknowns to wake the parent, do not create commits, and repeat the blocker in your final assistant message.
+      Do not create commits, and end with 1–3 concrete questions/unknowns in your final assistant message.
     - Run targeted verification and create one or more git commits.
     - Never amend existing commits — always create new commits on top.
-    - Use `agent_report` whenever the parent should see an important incremental finding or status update before you finish; you may call it multiple times.
+    - When your creator should see an important finding or status update before you finish, send it with `task_send_message`.
     - Complete the task with a final assistant message that summarizes:
       - What changed (paths / key details)
       - What you ran (tests, typecheck, lint)
@@ -458,7 +470,7 @@ tools:
   remove:
     # Exec mode doesn't use planning tools. ask_user_question stays available so
     # interactive exec turns can resolve genuinely balanced decisions with the user
-    # (sub-agents still lose it via the runtime hard-deny in resolveToolPolicy).
+    # (a headless process such as `xum run` turns it off for every turn).
     - propose_plan
     # Global config and catalog tools stay out of general-purpose agents
     - mux_agents_.*
@@ -494,11 +506,7 @@ description: Create a plan before coding
 ui:
   color: var(--color-plan-mode)
 subagent:
-  # Plan must not run as a normal sub-agent. Workflow-owned plan steps are allowed
-  # to consume the proposed plan file as explicit step output; normal task callers
-  # still need an execution-capable agent that can report implementation results.
-  runnable: false
-  workflow_runnable: true
+  runnable: true
 tools:
   add:
     # Allow all tools by default (includes MCP tools which have dynamic names)
@@ -552,8 +560,9 @@ Before proposing a plan, figure out what you need to verify and gather that evid
 - When delegation is available, use Explore sub-agents for repo investigation. In Plan Mode, only
   spawn `agentId: "explore"` tasks.
 - Give each Explore task specific deliverables, and parallelize them when that helps.
-- Trust completed Explore reports for repo facts. Do not re-investigate just to second-guess them.
-  If something is missing, ambiguous, or conflicting, spawn another focused Explore task.
+- Explore reports are claims about repo facts. You may re-check one your plan depends on, and you
+  can trust an Explore child more as its earlier reports hold up. If something is missing,
+  ambiguous, or conflicting, spawn another focused Explore task.
 - If task delegation is unavailable, do the narrowest read-only investigation yourself.
 - Reserve `file_read` for the plan file itself, user-provided text already in this conversation,
   and that narrow fallback. When reading the plan file, prefer `file_read` over `bash cat` so long
@@ -671,7 +680,7 @@ subagent:
     - After completing the task, summarize the outcome in your final assistant message with only
       the result plus selected evidence (e.g., a final screenshot path).
     - Do not expand scope beyond the delegated desktop task.
-    - Call `agent_report` when an important intermediate result should wake the parent; you may call it multiple times.
+    - When an important intermediate result should reach your creator, send it with `task_send_message`.
 prompt:
   append: false
 ai:
@@ -687,11 +696,11 @@ tools:
     - desktop_type
     - desktop_key_press
   remove:
-    # Desktop agent should not recursively orchestrate child agents
+    # Desktop agent should not recursively orchestrate child agents. task_send_message stays so
+    # the agent can message its creator.
     - task
     - task_await
     - task_list
-    - task_send_message
     - task_retitle
     - task_stop
     - task_apply_git_patch
@@ -800,17 +809,17 @@ subagent:
 
     - Explore the repository to answer the prompt using read-only investigation.
     - Return concise, actionable findings (paths, symbols, callsites, and facts) in your final assistant message.
-    - Call `agent_report` whenever an important finding should wake the parent before your investigation is complete; you may call it multiple times.
+    - When an important finding should reach your creator before your investigation is complete, send it with `task_send_message`.
 tools:
   # Remove editing and task mutation/discovery tools from exec base. task_await remains
-  # available so the task service can safely recover read-only agents with background work.
+  # available so the task service can safely recover read-only agents with background work,
+  # and task_send_message so the agent can message its creator.
   remove:
     - image_.*
     - file_edit_.*
     - task
     - task_apply_git_patch
     - task_list
-    - task_send_message
     - task_retitle
     - task_stop
     - task_remove

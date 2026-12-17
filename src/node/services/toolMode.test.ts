@@ -24,7 +24,6 @@ const bashOnlyTurn: ToolModeInput = {
   planLike: false,
   desktop: false,
   bashAllowed: true,
-  ptcEnabled: false,
 };
 
 const local = (description: string): Tool =>
@@ -34,8 +33,6 @@ describe("resolveToolMode", () => {
   it("runs bash-only when every condition holds, on local and worktree runtimes", () => {
     expect(resolveToolMode(bashOnlyTurn)).toBe("bashOnly");
     expect(resolveToolMode({ ...bashOnlyTurn, runtimeType: "local" })).toBe("bashOnly");
-    // Bash-only and PTC are exclusive: bash-only wins.
-    expect(resolveToolMode({ ...bashOnlyTurn, ptcEnabled: true })).toBe("bashOnly");
   });
 
   it("falls back to the mode the turn has with the experiment off when a condition fails", () => {
@@ -54,12 +51,11 @@ describe("resolveToolMode", () => {
     ];
     for (const miss of misses) {
       expect(resolveToolMode({ ...bashOnlyTurn, ...miss })).toBe("flat");
-      expect(resolveToolMode({ ...bashOnlyTurn, ...miss, ptcEnabled: true })).toBe("ptc");
     }
   });
 
   it("gives side chats flat tools and XUM_DISABLE_AGENT_TOOLS no tools, whatever else holds", () => {
-    expect(resolveToolMode({ ...bashOnlyTurn, sideChat: true, ptcEnabled: true })).toBe("flat");
+    expect(resolveToolMode({ ...bashOnlyTurn, sideChat: true })).toBe("flat");
     expect(resolveToolMode({ ...bashOnlyTurn, agentToolsDisabled: true, sideChat: true })).toBe(
       "none"
     );
@@ -128,10 +124,9 @@ describe("resolveTurnToolMode", () => {
       agentId: "reviewer",
       planLike: false,
       desktop: false,
-      isSubagentWorkspace: false,
+      delegatedWork: false,
       effectiveToolPolicy: undefined,
       callerToolPolicy: undefined,
-      ptcEnabled: false,
       ...overrides,
     });
 
@@ -162,7 +157,7 @@ describe("resolveTurnToolMode", () => {
   });
 
   it("lets a plan-like child run flat, and refuses it in a root chat", () => {
-    const child = turn({ planLike: true, isSubagentWorkspace: true });
+    const child = turn({ planLike: true, delegatedWork: true });
     expect(child.toolMode).toBe("flat");
     expect(child.refusal).toBeNull();
     expect(turn({ planLike: true }).refusal).toContain("no plan mode");
@@ -170,7 +165,7 @@ describe("resolveTurnToolMode", () => {
 
   // Each desktop action stays its own step the user can stop, as with computer.
   it("lets a desktop child run flat, and refuses it in a root chat", () => {
-    const child = turn({ agentId: "desktop", desktop: true, isSubagentWorkspace: true });
+    const child = turn({ agentId: "desktop", desktop: true, delegatedWork: true });
     expect(child.toolMode).toBe("flat");
     expect(child.refusal).toBeNull();
     expect(turn({ agentId: "desktop", desktop: true }).refusal).toContain("desktop agent");

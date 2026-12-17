@@ -616,6 +616,31 @@ describe("chat view live workspace list and dock activity (#5109)", () => {
     await until(() => state.activityLists === 3, "a new pump for the new selection");
   });
 
+  test("a workspace the selection created joins the dock: its creator is sent and its activity pumped", async () => {
+    const harness = await setup();
+    const posted = harness.posted as Posted[];
+    const activityKeys = () =>
+      posted
+        .filter((message) => message.type === "workspaceActivity")
+        .map((message) => Object.keys(message.activity ?? {}));
+    harness.send({ type: "selectWorkspace", workspaceId: WORKSPACE.id });
+    await until(() => activityKeys().length === 1, "the first activity post");
+
+    // A task(kind: "workspace") target names its creator and has no parent.
+    const target = { ...WORKSPACE, id: "ws-target", name: "target", creatorWorkspaceId: WORKSPACE.id };
+    harness.server.state.metadata.push({ workspaceId: target.id, metadata: target });
+    notify();
+    await until(() => activityKeys().length === 2, "the pump to restart for the created workspace");
+    expect(activityKeys()[1]).toEqual(["ws-1", "ws-target"]);
+
+    const listed = lists(posted)
+      .at(-1)
+      ?.workspaces?.find((workspace) => workspace.id === target.id) as
+      | { task?: { creatorWorkspaceId?: string } }
+      | undefined;
+    expect(listed?.task?.creatorWorkspaceId).toBe(WORKSPACE.id);
+  });
+
   test("a replaced activity pump's late snapshot posts nothing", async () => {
     const harness = await setup();
     const { state } = harness.server;

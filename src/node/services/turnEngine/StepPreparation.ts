@@ -554,7 +554,8 @@ export interface StepPreparationDeps {
   /** StreamManager's stop conditions (step limit, settled-step budget, required tool). */
   readonly createStopWhenCondition: (
     request: StreamRequestConfig,
-    stepTracker: StepMessageTracker | undefined
+    stepTracker: StepMessageTracker | undefined,
+    abortSignal: AbortSignal
   ) => Array<ReturnType<typeof stepCountIs>>;
 }
 
@@ -804,7 +805,7 @@ export class StepPreparation {
       onChunk: request.onChunk,
       tools: agentToolsDisabled ? undefined : request.tools,
       experimental_transform: summarizeInvalidToolInputErrors(),
-      stopWhen: this.deps.createStopWhenCondition(request, stepTracker),
+      stopWhen: this.deps.createStopWhenCondition(request, stepTracker, abortController.signal),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-assignment
       providerOptions: request.providerOptions as any, // Pass provider-specific options (thinking/reasoning config)
       headers: request.headers, // Per-request HTTP headers (e.g., anthropic-beta for 1M context)

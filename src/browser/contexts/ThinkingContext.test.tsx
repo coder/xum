@@ -51,8 +51,8 @@ const originalCustomEvent = globalThis.CustomEvent;
 (global as any).console = console;
 /* eslint-enable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-member-access */
 
-// Unit shards run many files in one Bun process: a leaked about:blank window makes
-// json-schema-ref-parser (PTC type generation) in later files parse paths as browser URLs.
+// Unit shards run many files in one Bun process: restore the globals so later files do not
+// inherit this file's about:blank window.
 afterAll(() => {
   globalThis.window = originalWindow;
   globalThis.document = originalDocument;

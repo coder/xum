@@ -16,7 +16,7 @@ import {
 } from "@/common/types/message";
 import { FORCE_COMPACTION_BUFFER_PERCENT } from "@/common/constants/ui";
 import { EAGER_LEAD_PERCENT } from "@/constants/continuousCompaction";
-import { estimateMuxMessageTokens } from "@/common/utils/messages/keepRecentTail";
+import { estimateMuxMessageTokens } from "@/common/utils/messages/messageTokenEstimate";
 import {
   buildPlanReviewMetadata,
   formatPlanReviewEnvelope,

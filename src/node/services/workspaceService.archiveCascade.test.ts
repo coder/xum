@@ -200,24 +200,32 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     }
   });
 
-  test("a parentWorkspaceId cycle gets the single-workspace archive's answer instead of a thrown error", async () => {
-    await setArchiveBehavior("keep");
-    await a.config.editConfig((config) => {
-      const row = [...config.projects.values()][0].workspaces.find((w) => w.id === rootId)!;
-      row.parentWorkspaceId = grandchildId;
-      return config;
-    });
+  // Damaged config: root, child and grandchild name each other in a parentWorkspaceId cycle. The
+  // creator tree reads a creator cycle as top level, so the archive falls back to the workspace
+  // alone. None of them is the root's descendant: the walk down stops before the root's own
+  // parents, so a cycle whose members all finished neither hangs the backend (main walked it
+  // forever) nor refuses for an active descendant that is the root itself (a row without a status).
+  test.each([undefined, "reported" as const])(
+    "a parentWorkspaceId cycle gets the single-workspace archive's answer (root status: %p)",
+    async (rootStatus) => {
+      await setArchiveBehavior("keep");
+      await a.config.editConfig((config) => {
+        const row = [...config.projects.values()][0].workspaces.find((w) => w.id === rootId)!;
+        row.parentWorkspaceId = grandchildId;
+        row.taskStatus = rootStatus;
+        return config;
+      });
 
-    // Listing the tree throws on the cycle; the archive falls back to the workspace alone,
-    // whose own descendant check refuses this malformed tree with a normal Result.
-    const result = await a.workspaceService.archive(rootId);
+      expect(await a.workspaceService.preflightArchive(rootId)).toMatchObject({ success: true });
+      const result = await a.workspaceService.archive(rootId);
 
-    expect(result.success).toBe(false);
-    expect(result.success ? "" : result.error).toContain("active descendant sub-agents");
-    for (const id of allIds) {
-      expect(findWorkspaceInConfig(a.config, id)?.archivedAt).toBeUndefined();
+      expect(result).toEqual({ success: true, data: { kind: "archived" } });
+      expect(findWorkspaceInConfig(b.config, rootId)?.archivedAt).toBeDefined();
+      for (const id of [childId, grandchildId]) {
+        expect(findWorkspaceInConfig(b.config, id)?.archivedAt).toBeUndefined();
+      }
     }
-  });
+  );
 
   // #4930: the model-facing archive (task_workspace_lifecycle) cascades like the user's archive,
   // keeping its lossy-removal contract: it refuses with the at-risk paths, never with an ack.
@@ -366,4 +374,100 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
       expect(await exists(checkouts.get(id)!)).toBe(false);
     }
   });
+});
+
+describe("archiving a creator cascades over the workspaces its tasks created", () => {
+  const creatorId = "creator-archive";
+  const createdId = "created-archive";
+  const createdChildId = "created-child-archive";
+  const otherId = "other-archive";
+  let cleanupFixture: () => Promise<void>;
+  let backend: Backend;
+  const checkoutsById = new Map<string, string>();
+
+  beforeEach(async () => {
+    const fixture = await createTestHistoryService();
+    cleanupFixture = fixture.cleanup;
+    const projectPath = await createTestProject(fixture.tempDir, "repo");
+    const srcBaseDir = path.join(fixture.tempDir, "src");
+    const row = (id: string, extra: Partial<WorkspaceConfigEntry> = {}): WorkspaceConfigEntry => {
+      const checkout = path.join(srcBaseDir, "repo", id);
+      execFileSync("git", ["worktree", "add", "-q", "-b", id, checkout], { cwd: projectPath });
+      checkoutsById.set(id, checkout);
+      return {
+        id,
+        name: id,
+        path: checkout,
+        runtimeConfig: { type: "worktree", srcBaseDir },
+        ...extra,
+      };
+    };
+    await saveWorkspaces(
+      fixture.config,
+      projectPath,
+      [
+        row(creatorId),
+        // A task(kind: "workspace") target names its creator without a parent.
+        row(createdId, { creatorWorkspaceId: creatorId }),
+        row(createdChildId, {
+          parentWorkspaceId: createdId,
+          creatorWorkspaceId: createdId,
+          agentType: "explore",
+          agentId: "explore",
+          taskStatus: "reported",
+          taskModelString: "openai:gpt-5.2",
+        }),
+        row(otherId),
+      ],
+      testTaskSettings()
+    );
+    backend = createBackend(fixture.config, fixture.historyService);
+  });
+
+  afterEach(async () => {
+    checkoutsById.clear();
+    mock.restore();
+    await cleanupFixture();
+  });
+
+  test("a keep-mode archive archives the created workspace and its sub-agent, nothing else", async () => {
+    await backend.config.editConfig((config) => ({ ...config, worktreeArchiveBehavior: "keep" }));
+
+    const result = await backend.workspaceService.archive(creatorId);
+
+    expect(result).toEqual({ success: true, data: { kind: "archived" } });
+    for (const id of [creatorId, createdId, createdChildId]) {
+      expect(findWorkspaceInConfig(backend.config, id)?.archivedAt).toBeDefined();
+      expect(await exists(checkoutsById.get(id)!)).toBe(true);
+    }
+    expect(findWorkspaceInConfig(backend.config, otherId)?.archivedAt).toBeUndefined();
+    // Only a removal moves a creator link; an archive keeps it, so unarchiving restores the tree.
+    expect(findWorkspaceInConfig(backend.config, createdId)?.creatorWorkspaceId).toBe(creatorId);
+    expect(findWorkspaceInConfig(backend.config, createdChildId)?.creatorWorkspaceId).toBe(
+      createdId
+    );
+  });
+
+  // A created workspace has no task state: its delegated turn's mirrored execution status is what
+  // keeps it active, and an active descendant refuses the whole cascade.
+  test.each(["queued", "starting", "running"] as const)(
+    "an archive refuses while a created workspace's delegated turn is %s, archiving nothing",
+    async (taskExecutionStatus) => {
+      await backend.config.editConfig((config) => {
+        for (const project of config.projects.values()) {
+          for (const row of project.workspaces) {
+            if (row.id === createdId) row.taskExecutionStatus = taskExecutionStatus;
+          }
+        }
+        return { ...config, worktreeArchiveBehavior: "keep" };
+      });
+
+      const result = await backend.workspaceService.archive(creatorId);
+
+      expect(result.success ? "" : result.error).toContain("active descendant sub-agents");
+      for (const id of [creatorId, createdId, createdChildId]) {
+        expect(findWorkspaceInConfig(backend.config, id)?.archivedAt).toBeUndefined();
+      }
+    }
+  );
 });

@@ -50,8 +50,8 @@ export function buildBashCollapsedSummary(
     return { kind: "command", command };
   }
 
-  // typeof guard: kernel-mode nested reloads reconstruct partial results
-  // without wall_duration_ms; skip the label instead of rendering "for —".
+  // typeof guard: a saved result can lack wall_duration_ms; skip the label
+  // instead of rendering "for —".
   const durationLabel =
     typeof options.result?.wall_duration_ms === "number" && !options.isBackground
       ? formatDuration(options.result.wall_duration_ms, "decimal")

@@ -57,7 +57,7 @@ import { resolveAgentAiSettings } from "@/common/utils/ai/resolveAgentAiSettings
 import {
   deriveSideChannelModelCandidates,
   trackPendingUsageWrite,
-} from "@/node/services/branchSummary";
+} from "@/node/services/sideChannel";
 import { USAGE_WRITE_DRAIN_WINDOW_MS } from "@/constants/streamDrain";
 import { isWorkspaceRemovalTombstoned } from "@/node/services/workspaceRemoval";
 import { isWorkspaceArchived } from "@/common/utils/archive";
@@ -169,7 +169,7 @@ export function resolveHeadlessAgentSettings(
   // — a workspace whose current model is a per-agent private/gateway route
   // could fall through a stale legacy model (or the built-in default) and
   // ship transcript-derived content off-route. Same candidate derivation as
-  // branch summaries: selected agent's model, other per-agent models, then
+  // other side-channel calls: selected agent's model, other per-agent models, then
   // the legacy model as a compatibility fallback.
   // Interactive headless tools pin the already-resolved parent route, including
   // global agent defaults. Other buckets may be stale or belong to another provider.
@@ -1321,7 +1321,7 @@ export class MemoryConsolidationService extends EventEmitter {
    * for this workspace and await them BOUNDED. The stream abort settles a
    * run promptly, but one wedged in pre-stream awaits or tool filesystem
    * I/O must not hang removal — after the window, residual runs are handed
-   * to the shared usage-write registry (clearPendingBranchSummary drains it
+   * to the shared usage-write registry (drainPendingUsageWrites drains it
    * right after this in the removal flow) for one more bounded chance, and
    * anything that outlives even that cannot commit durable memory: its
    * combined signal is aborted, so MemoryService refuses pre-commit inside

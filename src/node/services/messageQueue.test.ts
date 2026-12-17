@@ -109,6 +109,20 @@ describe("MessageQueue", () => {
       expect(queue.isEmpty()).toBe(true);
     });
 
+    // A queued user send still launches its turn; a batch that also holds input that launches
+    // nothing runs within the last launch's tools.
+    it("launches a turn only when every batched add launches", () => {
+      queue.add("first", undefined, { launchesTurn: true });
+      queue.add("second", undefined, { launchesTurn: true });
+      expect(queue.dequeueNext().internal?.launchesTurn).toBe(true);
+
+      queue.add("launch", undefined, { launchesTurn: true });
+      queue.add("plain", undefined);
+      const mixed = queue.dequeueNext();
+      expect(mixed.message).toBe("launch\nplain");
+      expect(mixed.internal?.launchesTurn).toBeUndefined();
+    });
+
     it("a keyed manual add never lends its manual origin to automatic work", () => {
       const automatic = { acceptanceOrigin: "automatic" as const };
       queue.addOnce("automatic", undefined, "auto:1", automatic);
@@ -275,12 +289,29 @@ describe("MessageQueue", () => {
       expect(enqueuedAtMs).toBe(newerAuthoredAtMs);
     });
 
-    it("falls back to enqueue-time sampling when authoring time is absent", () => {
-      const before = Date.now();
-      queue.add("plain add");
+    it("falls back to the queue's clock when authoring time is absent", () => {
+      let clock = 1_000;
+      const clocked = new MessageQueue({ now: () => clock });
+      clocked.add("plain add");
+      clock = 2_000;
+      // Batches into the same entry: the newer enqueue time wins, as with authoredAtMs.
+      clocked.add("second plain add");
 
-      const { enqueuedAtMs } = queue.dequeueNext();
-      expect(enqueuedAtMs).toBeGreaterThanOrEqual(before);
+      const { enqueuedAtMs } = clocked.dequeueNext();
+      expect(enqueuedAtMs).toBe(2_000);
+    });
+  });
+
+  describe("entry ids", () => {
+    it("takes each new entry's id from the queue's id source", () => {
+      let next = 0;
+      const ids = new MessageQueue({ newEntryId: () => `entry-${++next}` });
+      ids.add("user text");
+      // A synthetic send never batches with a user entry, so it opens a second entry.
+      ids.add("background text", undefined, { synthetic: true });
+
+      expect(ids.dequeueNext().entryId).toBe("entry-1");
+      expect(ids.dequeueNext().entryId).toBe("entry-2");
     });
   });
 
@@ -399,32 +430,6 @@ describe("MessageQueue", () => {
         "agent-msg:task-sibling:uuid-1",
         { synthetic: true, agentInitiated: true }
       );
-      queue.add("User follow-up");
-
-      expect(queue.countAgentPeerMessageEntries()).toBe(1);
-      queue.dequeueNext();
-      expect(queue.countAgentPeerMessageEntries()).toBe(0);
-    });
-
-    it("counts family-message entries by their payload row", () => {
-      // task_message_parent/sibling triggers carry no peer metadata or agent-msg: key, but they
-      // share the peer queue cap, so their family-message payload row must be counted.
-      queue.add("Family message notification", undefined, {
-        synthetic: true,
-        agentInitiated: true,
-        preTurnMessages: [
-          createMuxMessage("family-payload", "assistant", "untrusted payload", {
-            synthetic: true,
-            muxMetadata: { type: "family-message" },
-          }),
-        ],
-      });
-      queue.add("Other synthetic wake", undefined, {
-        synthetic: true,
-        preTurnMessages: [
-          createMuxMessage("other-payload", "assistant", "plain payload", { synthetic: true }),
-        ],
-      });
       queue.add("User follow-up");
 
       expect(queue.countAgentPeerMessageEntries()).toBe(1);

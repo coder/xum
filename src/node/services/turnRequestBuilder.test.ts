@@ -35,6 +35,7 @@ import type { HostClock } from "@/node/utils/hostClock";
 import type { EffectRunner } from "./di/effectRunner";
 import { Ok } from "@/common/types/result";
 import { nodeRuntimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
+import { configLaunchRecordStore } from "./launchToolPolicy";
 
 type TurnRequestBuilderDependencies = ConstructorParameters<typeof TurnRequestBuilder>[0];
 
@@ -54,6 +55,7 @@ async function createPreparationHarness(
   );
   const builder = new TurnRequestBuilder({
     config,
+    launchRecords: configLaunchRecordStore(config),
     providersConfigStore,
     secretsStore: new SecretsStore(config.rootDir),
     historyService,
@@ -214,33 +216,6 @@ describe("TurnRequestBuilder message preparation", () => {
     expect(prepared.providerRequestMessages.map((message) => message.id)).toEqual([
       "workflow-result",
       "next",
-    ]);
-  });
-
-  it.each([
-    { keepRecentTail: true, expected: ["head", "compact"] },
-    { keepRecentTail: false, expected: ["head", "tail", "compact"] },
-  ])("prepares compaction requests with keepRecentTail=$keepRecentTail", (testCase) => {
-    const request = createMuxMessage("compact", "user", "/compact", {
-      historySequence: 3,
-      muxMetadata: {
-        type: "compaction-request",
-        rawCommand: "/compact",
-        parsed: {},
-        ...(testCase.keepRecentTail ? { keepRecentTail: { startHistorySequence: 2 } } : {}),
-      },
-    });
-    const prepared = prepareProviderRequestMessages(
-      [
-        createMuxMessage("head", "user", "old", { historySequence: 1 }),
-        createMuxMessage("tail", "user", "recent", { historySequence: 2 }),
-        request,
-      ],
-      "openai",
-      "off"
-    );
-    expect(prepared.providerRequestMessages.map((message) => message.id)).toEqual([
-      ...testCase.expected,
     ]);
   });
 });

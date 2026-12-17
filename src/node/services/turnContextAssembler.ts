@@ -34,7 +34,6 @@ import {
 } from "@/browser/utils/messages/modelMessageTransform";
 import type { Instructions, ModelMessage, Tool } from "ai";
 import { sliceMessagesForProviderFromLatestContextBoundary } from "@/common/utils/messages/compactionBoundary";
-import { excludeKeepRecentTailForCompactionRequest } from "@/common/utils/messages/keepRecentTail";
 import type { CountCompactionRowTokens } from "@/common/utils/messages/compactionRowSizing";
 import { trimCompactionInput } from "@/common/utils/messages/trimCompactionInput";
 import { createCompactionRowCounter, projectCompactionInput } from "./compactionInputSizing";
@@ -117,6 +116,7 @@ import {
   convertMessagesForProvider,
   reportProviderMessages,
   requestAgentTransition,
+  requireProviderRows,
   type PrepareMessagesOptions,
 } from "./messagePipeline";
 import { planSystemSections, sendSystemSections } from "./turnSystemSections";
@@ -170,8 +170,7 @@ export function selectActiveContextMessages(messages: MuxMessage[]): MuxMessage[
   const boundarySlicedMessages = sliceMessagesForProviderFromLatestContextBoundary(
     placeRowsAfterTheTurnThatMissedThem(messages)
   );
-  // RLM keep-recent floor: a stamped compaction request summarizes only the older head.
-  return excludeKeepRecentTailForCompactionRequest(boundarySlicedMessages.filter(keepContextRow));
+  return boundarySlicedMessages.filter(keepContextRow);
 }
 
 export function prepareProviderRequestMessages(
@@ -760,7 +759,10 @@ export async function buildRequestMessages(
   const pipeline: PrepareMessagesOptions = {
     ...options,
     ...wire,
-    messagesWithSentinel: [...historyWithSentinel, ...sectionRows],
+    messagesWithSentinel: requireProviderRows(
+      [...historyWithSentinel, ...sectionRows],
+      "buildRequestMessages"
+    ),
     replayReceiptMessages,
     agentTransitionRowId: userRow ?? newestRowId,
     agentTransitionBefore: userRow !== undefined,
@@ -1121,6 +1123,10 @@ export interface BuildStreamSystemContextOptions {
   toolMode?: PromptToolMode;
   /** Bash-only: the common tools the bridge serves, whose commands the prompt shows. */
   commonXumTools?: readonly CommonXumTool[];
+  /** A sub-agent that can call task_send_message: its prompt names its creator. */
+  creatorReachable?: boolean;
+  /** The turn can call agent_report: its prompt says to submit the structured result with it. */
+  structuredResultRequired?: boolean;
 }
 
 /** Result of system context assembly. */
@@ -1374,7 +1380,7 @@ const EXEC_TASK_TOOLS_BULLET =
 function bashOnlySubagentPrompt(prompt: string): string {
   return prompt
     .replace(EXEC_TASK_TOOLS_BULLET, "- You can delegate to sub-agents.")
-    .replaceAll("`agent_report`", promptToolName("bashOnly", "agent_report"));
+    .replaceAll("`task_send_message`", promptToolName("bashOnly", "task_send_message"));
 }
 
 /**
@@ -1632,6 +1638,8 @@ export async function buildStreamSystemContext(
       memory,
       toolMode,
       commonXumTools: opts.commonXumTools,
+      creatorReachable: opts.creatorReachable,
+      structuredResultRequired: opts.structuredResultRequired,
     }
   );
   const systemMessage = built.systemMessage;

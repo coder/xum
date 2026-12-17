@@ -15,6 +15,7 @@ import type {
   StreamLifecycleSnapshotSchema,
   StreamDeltaEventSchema,
   StreamEndEventSchema,
+  StreamRewindEventSchema,
   StreamStartEventSchema,
   ToolCallDeltaEventSchema,
   ToolCallEndEventSchema,
@@ -23,6 +24,8 @@ import type {
   BashOutputEventSchema,
   BashSandboxApprovalEventSchema,
   TaskCreatedEventSchema,
+  ParallelSlotWaitEventSchema,
+  ParallelSlotWaitSchema,
   WorkflowRunAttachedEventSchema,
   BridgeCallEventSchema,
   BridgeCallRecordSchema,
@@ -60,12 +63,15 @@ export interface StreamAbortReasonSnapshot {
   at: number;
 }
 export type StreamAbortEvent = z.infer<typeof StreamAbortEventSchema>;
+export type StreamRewindEvent = z.infer<typeof StreamRewindEventSchema>;
 
 export type ErrorEvent = z.infer<typeof ErrorEventSchema>;
 
 export type BashOutputEvent = z.infer<typeof BashOutputEventSchema>;
 export type BashSandboxApprovalEvent = z.infer<typeof BashSandboxApprovalEventSchema>;
 export type TaskCreatedEvent = z.infer<typeof TaskCreatedEventSchema>;
+export type ParallelSlotWait = z.infer<typeof ParallelSlotWaitSchema>;
+export type ParallelSlotWaitEvent = z.infer<typeof ParallelSlotWaitEventSchema>;
 export type WorkflowRunAttachedEvent = z.infer<typeof WorkflowRunAttachedEventSchema>;
 export type BridgeCallEvent = z.infer<typeof BridgeCallEventSchema>;
 export type BridgeCallRecord = z.infer<typeof BridgeCallRecordSchema>;

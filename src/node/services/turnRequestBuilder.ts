@@ -1,10 +1,8 @@
-import {
-  agentSandboxCoversTools,
-  fileToolSandboxContext,
-  lazyFileToolSandboxGate,
-} from "@/node/services/agentSandbox/fileToolSandbox";
+import { lazyFileToolSandboxGate } from "@/node/services/agentSandbox/fileToolSandbox";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
+import { buildMessagingIsolation } from "@/node/config/messagingIsolation";
 import { withExecutionScope } from "./tools/withExecutionScope";
+import { resolveTaskOutputSchema } from "@/node/services/taskStructuredOutput";
 import { getArtifactShelfRoot } from "@/node/services/artifactShelf";
 import { usesInstallationScopedPlans } from "@/common/utils/planStorage";
 import { resolvePlanFileLocation, withInstallationId } from "@/node/utils/runtime/planLocation";
@@ -65,13 +63,16 @@ import type {
   SystemSectionRecords,
 } from "@/common/types/message";
 import type { AutoModelRoutingRecord } from "@/common/types/autoModelRouting";
-import { createMuxMessage, SYSTEM_SECTION_RECORD_FIELDS } from "@/common/types/message";
+import {
+  createMuxMessage,
+  parseWorkspaceTurnTaskCorrelation,
+  SYSTEM_SECTION_RECORD_FIELDS,
+} from "@/common/types/message";
 import type { MuxProviderOptions } from "@/common/types/providerOptions";
 import { secretsToRecord } from "@/common/types/secrets";
 import type { XumToolScope } from "@/common/types/toolScope";
 import type { GoalToolContext } from "@/common/utils/tools/toolAvailability";
 import {
-  deriveToolHookConfig,
   getForcedXaiSearchToolNames,
   getToolsForModel,
   supportsAnthropicToolSearch,
@@ -79,6 +80,12 @@ import {
   type ToolConfiguration,
 } from "@/common/utils/tools/tools";
 import type { Config, ProvidersConfigStore, SecretsStore } from "@/node/config";
+import {
+  launchBoundFor,
+  readTurnLaunch,
+  recordTurnLaunch,
+  type LaunchRecordStore,
+} from "@/node/services/launchToolPolicy";
 import { getRuntimeType, getXumEnv } from "@/node/runtime/initHook";
 import { type WorkspaceRuntimeContext } from "@/node/runtime/runtimeHelpers";
 import { AgentDefinitionRequestCache } from "@/node/services/agentDefinitions/agentDefinitionsService";
@@ -87,7 +94,6 @@ import { prepareWorkspaceRequestHooks } from "./agentPlugins/requestHooks";
 import type { RequestAssemblySnapshot } from "./events/eventSpine";
 import { resolveAgentPluginsMcpContext } from "@/node/services/agentPlugins/mcpConfig";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
-import { isRlmModeEnabled } from "@/node/services/branchSummary";
 import type { ProviderService } from "@/node/services/providerService";
 import { workspaceSecrets } from "@/node/services/utils/multiProjectSecrets";
 import { type DurableEventJournal } from "@/node/utils/journal/durableEventJournal";
@@ -133,6 +139,7 @@ import type {
 import type { ComputerUseService } from "@/node/services/computerUse/computerUseService";
 import type { DevToolsService } from "@/node/services/devToolsService";
 import type { ExperimentsService } from "@/node/services/experimentsService";
+import { isDelegatedWorkspace } from "@/node/config/delegatedWork";
 import { resolveWorkspaceModelFallbackChain } from "@/node/services/taskUtils";
 import type { TelemetryService } from "@/node/services/telemetryService";
 import {
@@ -242,8 +249,6 @@ import {
 } from "@/node/services/agentSkills/pathSkillActivation";
 import { eventSpine, type RequestAssembleContext } from "@/node/services/events/eventSpine";
 import { QuickJSRuntimeFactory } from "@/node/services/ptc/quickjsRuntime";
-import type { PTCEventWithParent } from "@/node/services/tools/code_execution";
-import { createKernelFileLoader } from "@/node/services/tools/kernelFileLoad";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import type { WorkflowArchiveAdmissionGuard } from "@/node/services/workflows/workflowArchiveAdmission";
 import {
@@ -290,7 +295,7 @@ import {
   simulateToolPolicyNoop,
   type SimulationContext,
 } from "./streamSimulation";
-import { applyToolPolicyAndExperiments, captureMcpToolTelemetry } from "./toolAssembly";
+import { applyToolPolicyAndGrants, captureMcpToolTelemetry } from "./toolAssembly";
 
 import { applyCapabilityGrants } from "@/common/utils/tools/capabilityGrants";
 import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
@@ -354,20 +359,19 @@ export function resolveXumToolScope(
 import type { PostCompactionAttachment } from "@/common/types/attachment";
 import type { ErrorEvent } from "@/common/types/stream";
 import { bridgeCallLiveEvent } from "./xumToolBridge/bridgeCallLive";
-import { applyToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
+import { applyBoundedToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import type { FileState } from "@/node/services/agentSession";
 import type { ActiveTurnThinkingOverride } from "@/node/services/thinkingOverride";
 import type { WorkspaceGoalService } from "@/node/services/workspaceGoalService";
 
 /**
- * Whether PTC actually ran for this assembly. Policy can stop it (#7028), and
- * then the MCP tools are flat again, so tool search must treat the request as
- * non-PTC. code_execution is only ever synthesized by the PTC branch, so its
- * presence says PTC ran.
+ * Who sent the turn a stream runs, where that decides delegated work in a workspace whose row
+ * runs it (runsDelegatedWork): the user's own message, or a background process's wake with
+ * the answer its records carry. Absent for any other send.
  */
-function ptcRanForTools(ptcEnabled: boolean, tools: Record<string, Tool>): boolean {
-  return ptcEnabled && tools.code_execution !== undefined;
-}
+export type StreamTurnOrigin =
+  | { kind: "user" }
+  | { kind: "process-wake"; delegatedWork?: boolean; workspaceTurnHandleId?: string };
 
 /** Options used to prepare and execute a turn. */
 export interface StreamMessageOptions {
@@ -428,6 +432,8 @@ export interface StreamMessageOptions {
   disableWorkspaceAgents?: boolean;
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   getQueuedInputStopCause?: () => QueuedInputStopCause | undefined;
+  /** See StreamRequestConfig.queueSettledStepInput. */
+  queueSettledStepInput?: () => Promise<void>;
   onStepSettled?: OnStepSettled;
   /** Token Budget stage decision on the built request (#5286); see prepareTurnStartStage. */
   onTurnStartStage?: OnTurnStartStage;
@@ -442,6 +448,8 @@ export interface StreamMessageOptions {
   /** Internal rollover admission contract; never serialized into send options/history. */
   requestAssemblySnapshot?: RequestAssemblySnapshot;
   muxMetadata?: MuxMessageMetadata;
+  /** StreamTurnOrigin; AgentSession resolves it from the send and its user row. */
+  turnOrigin?: StreamTurnOrigin;
   openaiTruncationModeOverride?: "auto" | "disabled";
   /**
    * Compaction requests only: the share of the compaction input budget to trim to (default 1).
@@ -1057,6 +1065,20 @@ interface SystemPromptToolset {
   statusUpdateToolAvailable: boolean;
   /** Bash-only: the common tools the bridge serves; flat turns show no `xum tool` command. */
   commonXumTools: readonly CommonXumTool[];
+  /** A sub-agent that can call task_send_message: its prompt names its creator. */
+  creatorReachable: boolean;
+  /**
+   * The turn can call agent_report, which exists only where a result schema was asked for
+   * (resolveTaskOutputSchema; `xum run --output-schema` stores its run's): its prompt says to
+   * call it.
+   */
+  structuredResultRequired: boolean;
+}
+
+/** The turn's tool policy and the launch bound it runs within, applied apart (launchToolPolicy.ts). */
+interface ActiveToolPolicy {
+  policy: ToolPolicy | undefined;
+  bound: ToolPolicy | null;
 }
 
 /**
@@ -1067,16 +1089,27 @@ interface SystemPromptToolset {
  */
 function systemPromptToolsetOf(
   tools: Record<string, Tool>,
-  activeToolPolicy: ToolPolicy | undefined,
-  bridged: Readonly<Record<string, Tool>> | undefined
+  activeToolPolicy: ActiveToolPolicy,
+  bridged: Readonly<Record<string, Tool>> | undefined,
+  creatorMessagingAllowed: boolean
 ): SystemPromptToolset {
+  const commonXumTools = bridged === undefined ? [] : commonXumToolsOf(bridgedToolNames(bridged));
   return {
     memoryToolAvailable: tools.memory !== undefined,
     statusUpdateToolAvailable: statusUpdateUsable(
       tools.status_update !== undefined,
       activeToolPolicy
     ),
-    commonXumTools: bridged === undefined ? [] : commonXumToolsOf(bridgedToolNames(bridged)),
+    commonXumTools,
+    creatorReachable:
+      creatorMessagingAllowed &&
+      (bridged === undefined
+        ? toolUsable("task_send_message", tools.task_send_message !== undefined, activeToolPolicy)
+        : commonXumTools.includes("task_send_message")),
+    structuredResultRequired:
+      bridged === undefined
+        ? toolUsable("agent_report", tools.agent_report !== undefined, activeToolPolicy)
+        : bridgedToolNames(bridged).includes("agent_report"),
   };
 }
 
@@ -1087,20 +1120,126 @@ function systemPromptToolsetOf(
  */
 function expectedCommonXumTools(
   toolMode: ToolMode,
-  activeToolPolicy: ToolPolicy | undefined,
+  activeToolPolicy: ActiveToolPolicy,
   memoryToolEligible: boolean
 ): readonly CommonXumTool[] {
   if (toolMode !== "bashOnly") return [];
   const registered = COMMON_XUM_TOOLS.filter((name) => name !== "memory" || memoryToolEligible);
-  return commonXumToolsOf(applyToolPolicyToNames(registered, activeToolPolicy));
+  return commonXumToolsOf(
+    applyBoundedToolPolicyToNames(registered, activeToolPolicy.policy, activeToolPolicy.bound)
+  );
+}
+
+/**
+ * The output schema agent_report takes, if any. A pre-upgrade workflow task whose schema strict
+ * validation now rejects gets none: its final report needs no structured output.
+ */
+function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boolean): unknown {
+  return legacyInvalid ? undefined : resolveTaskOutputSchema(metadata);
+}
+
+/**
+ * Whether the stream runs delegated work (ToolConfiguration.delegatedWork): the workspace is a
+ * sub-agent, or the stream carries a delegated workspace turn's correlation. Otherwise the user's
+ * own turn never does, and a process's wake runs as the stream that spawned the process did. Any
+ * other send, and a wake whose record predates that answer, runs as the workspace's row says
+ * (isDelegatedWorkspace).
+ */
+function runsDelegatedWork(
+  metadata: WorkspaceMetadata,
+  muxMetadata: MuxMessageMetadata | undefined,
+  turnOrigin: StreamTurnOrigin | undefined,
+  cfg: ReturnType<Config["loadConfigOrDefault"]>
+): boolean {
+  if (metadata.parentWorkspaceId || parseWorkspaceTurnTaskCorrelation(muxMetadata) != null) {
+    return true;
+  }
+  if (turnOrigin?.kind === "user") return false;
+  if (turnOrigin?.kind === "process-wake" && turnOrigin.delegatedWork != null) {
+    return turnOrigin.delegatedWork;
+  }
+  return isDelegatedWorkspace(cfg, metadata.id);
+}
+
+/**
+ * ToolConfiguration.workspaceTurnHandleId: the delegated workspace turn whose work the stream
+ * runs, if any. A process wake runs as the process that woke it did, whatever turn it continues:
+ * a wake of the user's own process during a held delegated turn carries none.
+ */
+function workspaceTurnHandleIdOf(
+  muxMetadata: MuxMessageMetadata | undefined,
+  turnOrigin: StreamTurnOrigin | undefined
+): string | undefined {
+  if (turnOrigin?.kind === "process-wake") return turnOrigin.workspaceTurnHandleId;
+  return parseWorkspaceTurnTaskCorrelation(muxMetadata)?.taskHandleId;
+}
+
+/**
+ * Whether a sub-agent may message its creator. A workflow-owned or best-of task's sends are
+ * refused, and so are those of a workspace below one in the creator tree, so its prompt names no
+ * creator.
+ */
+function isCreatorMessagingAllowed(
+  metadata: WorkspaceMetadata,
+  isSubagentWorkspace: boolean,
+  cfg: ReturnType<Config["loadConfigOrDefault"]>,
+  config: Pick<Config, "getLegacyTaskVariantGroup">
+): boolean {
+  if (!isSubagentWorkspace || metadata.workflowTask != null || metadata.bestOf != null) {
+    return false;
+  }
+  return !buildMessagingIsolation(cfg, (id) => config.getLegacyTaskVariantGroup(id)).has(
+    metadata.id
+  );
+}
+
+/**
+ * Whether the turn will have agent_report, before the toolset exists, as systemPromptToolsetOf
+ * finds it after policy: it registers for a resolved schema. A legacy-invalid workflow schema
+ * registers none; a wrong guess costs only the post-policy rebuild.
+ */
+function expectedStructuredResultRequired(
+  metadata: WorkspaceMetadata,
+  activeToolPolicy: ActiveToolPolicy
+): boolean {
+  return (
+    resolveTaskOutputSchema(metadata) !== undefined &&
+    toolUsable("agent_report", true, activeToolPolicy)
+  );
+}
+
+/**
+ * Whether a sub-agent will have task_send_message, before the toolset exists, as
+ * systemPromptToolsetOf finds it after policy. A wrong guess costs only the post-policy rebuild.
+ */
+function expectedCreatorReachable(
+  creatorMessagingAllowed: boolean,
+  toolMode: ToolMode,
+  activeToolPolicy: ActiveToolPolicy,
+  commonXumTools: readonly CommonXumTool[]
+): boolean {
+  if (!creatorMessagingAllowed) return false;
+  return toolMode === "bashOnly"
+    ? commonXumTools.includes("task_send_message")
+    : toolUsable("task_send_message", true, activeToolPolicy);
 }
 
 /** Whether a registered status_update survives the active tool policy (see above). */
-function statusUpdateUsable(
+function statusUpdateUsable(registered: boolean, activeToolPolicy: ActiveToolPolicy): boolean {
+  return toolUsable("status_update", registered, activeToolPolicy);
+}
+
+/** Whether a registered tool survives the active tool policy (see systemPromptToolsetOf). */
+function toolUsable(
+  name: string,
   registered: boolean,
-  activeToolPolicy: ToolPolicy | undefined
+  activeToolPolicy: ActiveToolPolicy
 ): boolean {
-  return registered && applyToolPolicyToNames(["status_update"], activeToolPolicy).length > 0;
+  return (
+    registered &&
+    applyBoundedToolPolicyToNames([name], activeToolPolicy.policy, activeToolPolicy.bound).length >
+      0
+  );
 }
 
 /**
@@ -1122,7 +1261,9 @@ function sameSystemPromptToolset(a: SystemPromptToolset, b: SystemPromptToolset)
   return (
     a.memoryToolAvailable === b.memoryToolAvailable &&
     a.statusUpdateToolAvailable === b.statusUpdateToolAvailable &&
-    a.commonXumTools.join() === b.commonXumTools.join()
+    a.commonXumTools.join() === b.commonXumTools.join() &&
+    a.creatorReachable === b.creatorReachable &&
+    a.structuredResultRequired === b.structuredResultRequired
   );
 }
 
@@ -1154,6 +1295,11 @@ export interface TurnRequestBuilderBindings extends OauthServiceBindings {
   /** The `xum tool` bridge of this process (bash-only experiment). */
   xumToolBridge?: Pick<XumToolBridgeService, "forTurn" | "available">;
   watchers?: ToolConfiguration["watchers"];
+  /**
+   * This process has no client that can answer a question or an approval card (`xum run`,
+   * `xum workflow`): every turn, children included, runs without ask_user_question.
+   */
+  noInteractiveUser?: boolean;
 }
 
 type AttemptXumToolBridge = Omit<TurnBridge, "bash"> & {
@@ -1161,6 +1307,19 @@ type AttemptXumToolBridge = Omit<TurnBridge, "bash"> & {
 };
 
 const NO_XUM_TOOL_BRIDGE: AttemptXumToolBridge = { bash: undefined, publishTools: () => undefined };
+
+/**
+ * The turn's caller policy. No client of a headless process can answer a question or an approval
+ * card, in any of its workspaces: the rule rides the caller policy, so agent resolution composes
+ * it into every agent's tools and hasNoInteractiveUser reads it too.
+ */
+function turnCallerToolPolicy(
+  requested: ToolPolicy | undefined,
+  noInteractiveUser: boolean | undefined
+): ToolPolicy | undefined {
+  if (noInteractiveUser !== true) return requested;
+  return [...(requested ?? []), { regex_match: "ask_user_question", action: "disable" }];
+}
 
 /** An agent a bash-only chat refuses has no send error of its own, as in resolveAgentForStream. */
 function preStartSendError(
@@ -1253,10 +1412,14 @@ export interface LoopHostServices {
   hostPaths?: HostPaths;
   /** The runtimes of AIService and the sessions. Absent: the Node layer (tests that build AIService by hand). */
   runtimeFactory?: RuntimeFactory;
+  /** Where launches are kept (launchToolPolicy.ts). Absent: the workspace's config entry. */
+  launchRecords?: LaunchRecordStore;
 }
 
 interface TurnRequestBuilderDependencies {
   config: Config;
+  /** AIService's launch store (its hostServices.launchRecords, or the config entry). */
+  launchRecords: LaunchRecordStore;
   providersConfigStore: ProvidersConfigStore;
   secretsStore: Pick<SecretsStore, "getEffectiveSecrets">;
   historyService: HistoryService;
@@ -1447,12 +1610,13 @@ export class TurnRequestBuilder {
   private recordArtifactPublishTurn(
     workspaceId: string,
     messageId: string,
-    agent: { planLike: boolean; toolPolicy: ToolPolicy | undefined }
+    agent: { planLike: boolean; toolPolicy: ActiveToolPolicy }
   ): void {
     // A plan-like agent (a custom one included) may edit only its plan file, as for the status
     // page nudge (recordAgentInterfaceTurn).
     // Not sent until an attempt's assembled tools hold the tool (followArtifactToolAfterAssembly).
-    if (!agent.planLike && applyToolPolicyToNames(["artifact"], agent.toolPolicy).length > 0) {
+    const { policy, bound } = agent.toolPolicy;
+    if (!agent.planLike && applyBoundedToolPolicyToNames(["artifact"], policy, bound).length > 0) {
       this.artifactPublishTurns.set(workspaceId, { messageId, toolSent: false });
     } else {
       this.artifactPublishTurns.delete(workspaceId);
@@ -1462,19 +1626,16 @@ export class TurnRequestBuilder {
   /**
    * The policy allows the tool, but request.assemble middleware, XUM_DISABLE_AGENT_TOOLS or
    * capability grants can still remove it from the request. Each attempt (a model fallback reruns
-   * assembly) sets the record from the tools it sends. With Programmatic Tool Calling the tool is
-   * bridged into code_execution (`xum.artifact`), built from the same policy-filtered tools that
-   * request hooks never see, so code_execution carries it.
+   * assembly) sets the record from the tools it sends.
    */
   private followArtifactToolAfterAssembly(
     workspaceId: string,
     messageId: string,
-    attempt: { tools: Record<string, Tool>; ptcEnabled: boolean }
+    tools: Record<string, Tool>
   ): void {
     const entry = this.artifactPublishTurns.get(workspaceId);
     if (entry?.messageId !== messageId) return;
-    entry.toolSent =
-      attempt.tools.artifact !== undefined || ptcRanForTools(attempt.ptcEnabled, attempt.tools);
+    entry.toolSent = tools.artifact !== undefined;
   }
 
   private recordAgentInterfaceTurn(
@@ -1951,7 +2112,7 @@ export class TurnRequestBuilder {
       workspaceId,
       thinkingLevel,
       reasoningMode,
-      toolPolicy,
+      toolPolicy: requestToolPolicy,
       additionalSystemContext,
       additionalSystemInstructions,
       maxOutputTokens,
@@ -1973,6 +2134,7 @@ export class TurnRequestBuilder {
       disableWorkspaceAgents,
       hasQueuedMessages,
       getQueuedInputStopCause,
+      queueSettledStepInput,
       onStepSettled,
       contextBudgetRolloverAvailable,
       requestAssemblySnapshot,
@@ -1984,6 +2146,10 @@ export class TurnRequestBuilder {
       muxMetadata,
       minThinkingLevel: providedMinThinkingLevel,
     } = opts;
+    const toolPolicy = turnCallerToolPolicy(
+      requestToolPolicy,
+      this.dependencies.bindings.noInteractiveUser
+    );
     // Both can move once, below: an Auto-routed tier model that cannot be built falls back
     // to the composer's model, and every later use of the pair follows that swap.
     let modelString = opts.modelString;
@@ -1992,8 +2158,6 @@ export class TurnRequestBuilder {
     const enabledExperiments = this.experimentsFor(opts);
     const isExperimentEnabled = (id: ExperimentId) => enabledExperiments.has(id);
     const experiments = {
-      programmaticToolCalling: isExperimentEnabled(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING),
-      rlm: isExperimentEnabled(EXPERIMENT_IDS.RLM),
       tokenBudget: isTokenBudgetActive(isExperimentEnabled),
       continuousCompaction: isExperimentEnabled(EXPERIMENT_IDS.CONTINUOUS_COMPACTION),
     };
@@ -2543,6 +2707,9 @@ export class TurnRequestBuilder {
     // Bash and the file tools get these too, so the agent definition and instruction reads
     // follow the same sandbox.
     const projectSecretsRecord = await secretsToRecord(projectSecrets);
+    // A send that launches no turn runs with at most its launch's tools (launchToolPolicy.ts).
+    const { launchRecords } = this.dependencies;
+    const turnLaunch = readTurnLaunch(launchRecords, messages, turnUserRowId, cfg, workspaceId);
     const resolveAgentForStreamStartedAt = this.hostClock.nowMs();
     const agentResult = await resolveAgentForStream({
       workspaceId,
@@ -2554,6 +2721,7 @@ export class TurnRequestBuilder {
       strictAgentResolution,
       // Goal kind survives retries, restart resumes and compaction follow-ups (#5402).
       automaticGoalTurn: goalTurnKind != null,
+      launchBound: launchBoundFor(launchRecords, cfg, workspaceId, turnLaunch.launchesTurn),
       disableWorkspaceAgents: disableWorkspaceAgents ?? false,
       callerToolPolicy: toolPolicy,
       cfg,
@@ -2582,6 +2750,7 @@ export class TurnRequestBuilder {
       taskDepth,
       shouldDisableTaskToolsForDepth,
       effectiveToolPolicy: agentToolPolicy,
+      launchBound,
       switchableAgents: resolvedSwitchableAgents,
     } = agentResult.data;
     // Side conversations must not inherit completion requirements for work in the main chat.
@@ -2604,6 +2773,7 @@ export class TurnRequestBuilder {
       effectiveAgentId === "compact" ||
       muxMetadata?.type === "compaction-request" ||
       latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request";
+    const delegatedWork = runsDelegatedWork(metadata, muxMetadata, opts.turnOrigin, cfg);
     const turnToolMode = resolveTurnToolMode({
       workspace: bashOnlyWorkspaceInputOf({
         experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
@@ -2615,10 +2785,9 @@ export class TurnRequestBuilder {
       agentId: effectiveAgentId,
       planLike: agentIsPlanLike,
       desktop: isDesktopAgentChain(agentInheritanceChain),
-      isSubagentWorkspace,
+      delegatedWork,
       effectiveToolPolicy,
       callerToolPolicy: toolPolicy,
-      ptcEnabled: experiments.programmaticToolCalling,
     });
     const { toolMode, variant: promptToolMode } = turnToolMode;
     if (turnToolMode.refusal != null) {
@@ -2645,10 +2814,7 @@ export class TurnRequestBuilder {
     // The context the request is built from: a cleared or replaced history starts a new baseline.
     promptCacheScope.setContextEpoch(providerRequestMessages[0]?.id);
     const tokenBudgetEnabled =
-      !isCompactionRequest &&
-      sessionHistoryEnabled &&
-      !experiments.continuousCompaction &&
-      !isRlmModeEnabled(isExperimentEnabled);
+      !isCompactionRequest && sessionHistoryEnabled && !experiments.continuousCompaction;
     const legacyModeForMetadata = getLegacyModeForAgentMetadata(
       effectiveAgentId,
       effectiveMode,
@@ -2992,15 +3158,36 @@ export class TurnRequestBuilder {
         statusPageAgent: toolset.statusUpdateToolAvailable,
         toolMode: promptToolMode,
         commonXumTools: toolset.commonXumTools,
+        creatorReachable: toolset.creatorReachable,
+        structuredResultRequired: toolset.structuredResultRequired,
       });
 
     // Build provisional agent context before tool policy finalizes the toolset.
     // Rebuild after policy application so guidance only describes available tools.
     const buildStreamSystemContextStartedAt = this.hostClock.nowMs();
+    const creatorMessagingAllowed = isCreatorMessagingAllowed(
+      metadata,
+      isSubagentWorkspace,
+      cfg,
+      this.dependencies.config
+    );
+    const activeToolPolicy: ActiveToolPolicy = { policy: effectiveToolPolicy, bound: launchBound };
+    const prePolicyCommonXumTools = expectedCommonXumTools(
+      toolMode,
+      activeToolPolicy,
+      memoryToolEligible
+    );
     const prePolicyToolset: SystemPromptToolset = {
       memoryToolAvailable: memoryToolEligible,
       statusUpdateToolAvailable: statusPageAgentActive,
-      commonXumTools: expectedCommonXumTools(toolMode, effectiveToolPolicy, memoryToolEligible),
+      commonXumTools: prePolicyCommonXumTools,
+      creatorReachable: expectedCreatorReachable(
+        creatorMessagingAllowed,
+        toolMode,
+        activeToolPolicy,
+        prePolicyCommonXumTools
+      ),
+      structuredResultRequired: expectedStructuredResultRequired(metadata, activeToolPolicy),
     };
     const prePolicyStreamSystemContext = await buildStreamSystemContextForToolset(prePolicyToolset);
     recordStartupPhaseTiming("buildStreamSystemContextMs", buildStreamSystemContextStartedAt);
@@ -3321,7 +3508,7 @@ export class TurnRequestBuilder {
                     // The caller's policy, not the composed one: the continuation
                     // re-resolves the agent, and agent rules sent as caller rules
                     // would refuse with the caller's text.
-                    toolPolicy,
+                    toolPolicy: requestToolPolicy,
                     additionalSystemInstructions: scratchpadAdditionalSystemInstructions,
                     maxOutputTokens,
                     providerOptions: effectiveMuxProviderOptions,
@@ -3371,21 +3558,19 @@ export class TurnRequestBuilder {
       subagentWorkspace: isSubagentWorkspace,
       planLike: agentIsPlanLike,
       // The same rule the prompt follows, so the nudge asks for what the prompt told the agent.
-      statusPageAgent: statusUpdateUsable(statusPageAgentActive, effectiveToolPolicy),
+      statusPageAgent: statusUpdateUsable(statusPageAgentActive, activeToolPolicy),
     });
     this.recordArtifactPublishTurn(workspaceId, assistantMessageId, {
       planLike: agentIsPlanLike,
-      toolPolicy: effectiveToolPolicy,
+      toolPolicy: activeToolPolicy,
     });
-    // Bind ownership before cached MCP tools are captured by the PTC bridge.
     // A queued invocation must keep this turn's identity after a replacement starts.
     const executionScope = { workspaceId, messageId: assistantMessageId, token: streamToken };
     const allowLegacyInvalidWorkflowAgentOutputSchema =
       await this.dependencies.shouldAllowLegacyInvalidWorkflowAgentOutputSchema(metadata);
     // Codex hook fields: one turn ID for every tool call of this turn (its assistant message).
     // One object for every attempt: each attempt sets the model it streams with, so a refusal
-    // fallback's tool calls, and the host-side hook config built once below (kernel file loads),
-    // report the fallback model (Codex PRRT_kwDOPxxmWM6sXvVm).
+    // fallback's tool calls report the fallback model (Codex PRRT_kwDOPxxmWM6sXvVm).
     const hookTurn = { turnId: assistantMessageId, model: modelString };
     // Hoisted so refusal fallback can rebuild tools without changing their context.
     const toolsForModelConfig: ToolConfiguration = {
@@ -3413,7 +3598,7 @@ export class TurnRequestBuilder {
       // - read: plan file is readable in all agents (useful context)
       // - write: allowed in all agents; plan agents still lock other edits to the exact plan path
       planFileOnly: agentIsPlanLike,
-      noInteractiveUser: hasNoInteractiveUser(isSubagentWorkspace, toolPolicy),
+      noInteractiveUser: hasNoInteractiveUser(toolPolicy),
       emitChatEvent: (event) => {
         // Defensive: tools should only emit events for the workspace they belong to.
         if ("workspaceId" in event && event.workspaceId !== workspaceId) {
@@ -3456,17 +3641,14 @@ export class TurnRequestBuilder {
       goalKickoffModel: modelString,
       statusUpdateFallbackModel: modelString,
       goalToolContext,
-      // Only child workspaces (tasks) can report to a parent.
-      enableAgentReport: Boolean(metadata.parentWorkspaceId),
+      isSubagent: Boolean(metadata.parentWorkspaceId),
+      delegatedWork,
+      workspaceTurnHandleId: workspaceTurnHandleIdOf(muxMetadata, opts.turnOrigin),
       scratchWorkspace: metadata.kind === "scratch",
-      // Workflow-owned workers are excluded: they hand results to WorkflowRunner through the
-      // journal path.
-      enableFamilyMessaging:
-        Boolean(metadata.parentWorkspaceId) &&
-        metadata.workflowTask == null &&
-        isRlmModeEnabled(isExperimentEnabled),
-      workflowAgentOutputSchema: metadata.workflowTask?.outputSchema,
-      allowLegacyInvalidWorkflowAgentOutputSchema,
+      workflowAgentOutputSchema: agentReportOutputSchema(
+        metadata,
+        allowLegacyInvalidWorkflowAgentOutputSchema
+      ),
       recordFileState,
       recordProposedPlan,
       onConfigChanged: () => this.dependencies.providerService.notifyConfigChanged(),
@@ -3528,18 +3710,6 @@ export class TurnRequestBuilder {
       // Ordinary chats retain the existing shared-runtime trust gate.
       trusted: !isSideChat && sharedExecutionTrusted,
     };
-    const emitNestedPtcToolEvent = (event: PTCEventWithParent) => {
-      if (event.type === "tool-call-start" || event.type === "tool-call-end") {
-        this.dependencies.streamManager.emitNestedToolEvent(executionScope, event);
-      }
-    };
-    const kernelFileLoader = createKernelFileLoader({
-      cwd: toolsForModelConfig.cwd,
-      runtime: toolsForModelConfig.runtime,
-      hooks: deriveToolHookConfig(toolsForModelConfig) ?? undefined,
-      sandbox: fileToolSandboxContext(toolsForModelConfig),
-    });
-    const ptcEnabled = toolMode === "ptc";
     const mcpWarningSection = mcpStats
       ? formatMcpWarningSection(mcpStats.failedServerCount, mcpStats.failedServerNames)
       : undefined;
@@ -3674,7 +3844,7 @@ export class TurnRequestBuilder {
         }
 
         const applyPolicyStartedAt = this.hostClock.nowMs();
-        let attemptTools = await applyToolPolicyAndExperiments({
+        let attemptTools = applyToolPolicyAndGrants({
           capabilityGrants,
           allTools: this.dependencies.wrapToolsForDelegation(
             workspaceId,
@@ -3684,22 +3854,10 @@ export class TurnRequestBuilder {
           // Runtime extras may shadow a granted built-in name with arbitrary execution.
           extraTools: isSideChat ? undefined : this.dependencies.bindings.extraTools,
           effectiveToolPolicy,
+          launchBound,
           switchableAgentToolPolicies: switchableAgents?.map((agent) => agent.toolPolicy),
           callerToolPolicy: toolPolicy,
           activeAgentId: effectiveAgentId,
-          // Side chats expose granted reads directly, not an executable PTC/RLM bridge, and
-          // bash-only reaches its tools through `xum tool`.
-          experiments: ptcEnabled
-            ? experiments
-            : { ...experiments, programmaticToolCalling: false, rlm: false },
-          emitNestedToolEvent: emitNestedPtcToolEvent,
-          sandbox: {
-            workspaceId,
-            sessionDir: path.join(this.dependencies.config.sessionsDir, workspaceId),
-            kernelFileLoader,
-            locks: this.dependencies.historyService.locks,
-            blocksGlobalWrites: () => agentSandboxCoversTools(toolsForModelConfig),
-          },
         });
         if (options.recordTimings) {
           recordStartupPhaseTiming("applyToolPolicyAndExperimentsMs", applyPolicyStartedAt);
@@ -3715,10 +3873,9 @@ export class TurnRequestBuilder {
         const bridgeTools = turnTools.bridged;
         // What the agent can call, which the system prompt and the turn-end checks describe.
         const callableTools = () => bridgeTools ?? attemptTools;
-        const ptcActive = ptcRanForTools(ptcEnabled, attemptTools);
 
-        // #5253: classify by every switchable agent's require rules, like PTC
-        // promotion, so a tool required in one mode is not deferred in another.
+        // #5253: classify by every switchable agent's require rules, so a tool
+        // required in one mode is not deferred in another.
         const toolSearchPolicy =
           switchableAgents?.flatMap((agent) => agent.toolPolicy) ?? effectiveToolPolicy;
         const toolSearchPromptCacheActive = usesNativeToolSearch(seed, effectiveMuxProviderOptions);
@@ -3733,7 +3890,6 @@ export class TurnRequestBuilder {
               mcpToolNames: Object.keys(mcpTools ?? {}),
               mcpToolServers: mcpToolServerNames,
               toolPolicy: toolSearchPolicy,
-              ptcEnabled: ptcActive,
               promptCacheActive: toolSearchPromptCacheActive,
               overviewMemo: toolCatalogOverviewMemo,
             });
@@ -3747,7 +3903,6 @@ export class TurnRequestBuilder {
               mcpToolNames: Object.keys(mcpTools ?? {}),
               mcpToolServers: mcpToolServerNames,
               toolPolicy: toolSearchPolicy,
-              ptcEnabled: ptcActive,
               promptCacheActive: toolSearchPromptCacheActive,
               overviewMemo: toolCatalogOverviewMemo,
             }).tools;
@@ -3759,8 +3914,9 @@ export class TurnRequestBuilder {
 
         const attemptToolset = systemPromptToolsetOf(
           callableTools(),
-          effectiveToolPolicy,
-          bridgeTools
+          activeToolPolicy,
+          bridgeTools,
+          creatorMessagingAllowed
         );
         const canReuseSystemContext =
           options.reusePrePolicySystemContext &&
@@ -3802,7 +3958,6 @@ export class TurnRequestBuilder {
               mcpToolNames: Object.keys(mcpTools ?? {}),
               mcpToolServers: mcpToolServerNames,
               toolPolicy: toolSearchPolicy,
-              ptcEnabled: ptcActive,
               promptCacheActive: toolSearchPromptCacheActive,
               overviewMemo: toolCatalogOverviewMemo,
             }).tools;
@@ -3834,16 +3989,13 @@ export class TurnRequestBuilder {
 
         // Assembly hooks (live or replayed) can replace the tool map. Reapply the metadata
         // ceiling after every attempt's hooks, including fallbacks; never trust an injected
-        // code_execution, provider-native tool or mutator just because policy allowed it.
+        // provider-native tool or mutator just because policy allowed it.
         if (capabilityGrants) {
           attemptTools = isAgentToolsDisabled()
             ? {}
             : applyCapabilityGrants(attemptTools, capabilityGrants);
         }
-        this.followArtifactToolAfterAssembly(workspaceId, assistantMessageId, {
-          tools: callableTools(),
-          ptcEnabled,
-        });
+        this.followArtifactToolAfterAssembly(workspaceId, assistantMessageId, callableTools());
         turnBridge.publishTools(callableTools());
 
         // The window section goes last, resolved from the rows being sent, so start() can
@@ -4169,6 +4321,15 @@ export class TurnRequestBuilder {
       assert(!started && !transferred, "Prepared request must be started once before disposal");
       started = true;
       activeTurnThinkingOverride = thinkingOverride;
+      // At start, not prepare: a request prepared ahead of its start (an on-send rollover) is
+      // still this send's launch, and the turn's automatic sends must find its record.
+      await recordTurnLaunch(
+        launchRecords,
+        workspaceId,
+        turnLaunch,
+        { agentId: effectiveAgentId, toolPolicy: agentResult.data.agentToolPolicy },
+        { compaction: isCompactionRequest }
+      );
       if (context.admissionOnly) {
         requestHistorySequence = messages.reduce(
           (latest, row) => Math.max(latest, row.metadata?.historySequence ?? -1),
@@ -4676,10 +4837,12 @@ export class TurnRequestBuilder {
         toolCallReplayNamespace: primaryRequest.toolCallReplayNamespace,
         maxOutputTokens,
         toolPolicy: effectiveToolPolicy,
+        toolPolicyBound: launchBound,
         providedStreamToken: streamToken,
         executionScope,
         hasQueuedMessages,
         getQueuedInputStopCause,
+        queueSettledStepInput,
         onStepSettled,
         workspaceName: metadata.name,
         thinkingLevel: streamThinkingLevel,

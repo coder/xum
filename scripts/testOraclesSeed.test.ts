@@ -1,6 +1,6 @@
 // `make test-oracles` runs the gap check on a fixed seed whatever ORACLE_GAPS_ARGS adds, so a
 // scoped (--diff-base) or --only run draws the same histories as a full run. oracle-gaps keeps
-// the last value of a repeated option, so a caller's own --seed still wins.
+// the last --seed, so a caller's own still wins.
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import path from "node:path";

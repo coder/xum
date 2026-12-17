@@ -3,6 +3,7 @@ import assert from "node:assert";
 import { createHash, randomBytes } from "node:crypto";
 
 import { formatRelativeTime } from "xum/browser/utils/ui/dateTime";
+import { getCreatorWorkspaceId } from "xum/browser/utils/ui/workspaceFiltering";
 import { singleChatEvent } from "xum/common/orpc/singleChatEvent";
 import {
   enrichAndSort,
@@ -125,6 +126,7 @@ function toUiWorkspace(workspace: WorkspaceWithContext): UiWorkspace {
 
   const sshHost = workspace.runtimeConfig.type === "ssh" ? workspace.runtimeConfig.host : undefined;
   const workspaceName = workspace.title ?? workspace.name;
+  const creatorId = getCreatorWorkspaceId(workspace);
 
   return {
     id: workspace.id,
@@ -145,10 +147,11 @@ function toUiWorkspace(workspace: WorkspaceWithContext): UiWorkspace {
       aiSettingsByAgent: workspace.aiSettingsByAgent,
     },
     task:
-      workspace.parentWorkspaceId == null
+      creatorId == null
         ? undefined
         : {
             title: workspace.title,
+            creatorWorkspaceId: creatorId,
             taskStatus: workspace.taskStatus,
             taskExecutionStatus: workspace.taskExecutionStatus,
             workflowTask: workspace.workflowTask,
@@ -158,14 +161,15 @@ function toUiWorkspace(workspace: WorkspaceWithContext): UiWorkspace {
   };
 }
 
-/** The workspace and its descendants, parents before children; one pass over the list. */
+/** The workspace and what it created, transitively, creators before children; one pass over the list. */
 function selfAndDescendantIds(workspaces: readonly WorkspaceWithContext[], rootId: string): string[] {
   const children = new Map<string, string[]>();
-  for (const { id, parentWorkspaceId } of workspaces) {
-    if (parentWorkspaceId == null) continue;
-    const siblings = children.get(parentWorkspaceId);
-    if (siblings) siblings.push(id);
-    else children.set(parentWorkspaceId, [id]);
+  for (const workspace of workspaces) {
+    const creatorId = getCreatorWorkspaceId(workspace);
+    if (creatorId == null) continue;
+    const siblings = children.get(creatorId);
+    if (siblings) siblings.push(workspace.id);
+    else children.set(creatorId, [workspace.id]);
   }
   const ids = new Set([rootId]);
   for (const id of ids) for (const child of children.get(id) ?? []) ids.add(child);
@@ -1831,8 +1835,10 @@ class XumChatViewProvider implements vscode.WebviewViewProvider, vscode.Disposab
         }
         // From the map, which holds those refreshed copies.
         const others = [...this.workspacesById.values()].filter((w) => w.id !== workspaceId);
-        // Only a new parent link (creation or removal of a task included) changes the activity set.
-        const membershipChanged = previous?.parentWorkspaceId !== next?.parentWorkspaceId;
+        // Only a new creator link (creation or removal of a created workspace included) changes the
+        // activity set.
+        const membershipChanged =
+          getCreatorWorkspaceId(previous ?? {}) !== getCreatorWorkspaceId(next ?? {});
         await this.relist(next ? [...others, next] : others, membershipChanged);
       },
       onError: (error) => {

@@ -7,8 +7,12 @@ import * as devcontainerCli from "./devcontainerCli";
 import { DevcontainerRuntime } from "./DevcontainerRuntime";
 import type { ToolExecutionOptions } from "ai";
 import type { ExecOptions, ExecStream } from "./Runtime";
-import { MISSING_CWD_COMMANDS, MULTI_LINE_COMMAND_CASES } from "./testRemoteRuntime";
-import { execBuffered } from "@/node/utils/runtime/helpers";
+import {
+  MISSING_CWD_COMMANDS,
+  MULTI_LINE_COMMAND_CASES,
+  writeMvWrapper,
+} from "./testRemoteRuntime";
+import { execBuffered, writeFileString } from "@/node/utils/runtime/helpers";
 import { createFileEditInsertTool } from "@/node/services/tools/file_edit_insert";
 import { createFileReadTool } from "@/node/services/tools/file_read";
 import { createTestToolConfig } from "@/node/services/tools/testHelpers";
@@ -319,6 +323,88 @@ describe("DevcontainerRuntime.exec pathEnv", () => {
         { XUM_TEST_INSIDE: `${hostWorkspace}/nested/file` }
       );
       expect(unknown).toContain(`XUM_TEST_INSIDE=${hostWorkspace}/nested/file`);
+    }
+  );
+});
+
+describe("DevcontainerRuntime.writeFile in the container", () => {
+  // A fake `devcontainer` CLI on PATH that runs `exec`'s command here, with its --remote-env
+  // values exported, so the write command for a path outside the mounted workspace really runs.
+  let binDir: string;
+  let originalPath: string | undefined;
+
+  beforeEach(async () => {
+    binDir = await fs.mkdtemp(path.join(os.tmpdir(), "fake-devcontainer-exec-"));
+    await fs.writeFile(
+      path.join(binDir, "devcontainer"),
+      [
+        "#!/bin/sh",
+        "shift",
+        'while [ "$#" -gt 0 ]; do',
+        '  case "$1" in',
+        '    --remote-env) export "$2"; shift 2 ;;',
+        "    --) shift; break ;;",
+        "    *) shift 2 ;;",
+        "  esac",
+        "done",
+        'exec "$@"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 }
+    );
+    originalPath = process.env.PATH;
+    process.env.PATH = `${binDir}${path.delimiter}${originalPath ?? ""}`;
+  });
+
+  afterEach(async () => {
+    process.env.PATH = originalPath;
+    await fs.rm(binDir, { recursive: true, force: true });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "fails on an existing folder outside the mounted workspace, and leaves it as it was",
+    async () => {
+      // binDir stands in for the mounted workspace; the folder lies outside it, in the container.
+      const container = await fs.mkdtemp(path.join(os.tmpdir(), "devcontainer-unmounted-"));
+      try {
+        await fs.mkdir(path.join(container, "folder"));
+        const runtime = createRuntime({ currentWorkspacePath: binDir });
+        const failed = await writeFileString(runtime, path.join(container, "folder"), "text").then(
+          () => false,
+          () => true
+        );
+        expect({
+          failed,
+          container: await fs.readdir(container),
+          folder: await fs.readdir(path.join(container, "folder")),
+        }).toEqual({ failed: true, container: ["folder"], folder: [] });
+      } finally {
+        await fs.rm(container, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "fails on a folder made outside the mounted workspace after the folder check, and leaves it as it was",
+    async () => {
+      const container = await fs.mkdtemp(path.join(os.tmpdir(), "devcontainer-unmounted-"));
+      try {
+        const folder = path.join(container, "folder");
+        // A concurrent mkdir that lands after the command checked the path and before it moves.
+        await writeMvWrapper(binDir, [`mkdir -p '${folder}'`]);
+        const runtime = createRuntime({ currentWorkspacePath: binDir });
+        const failed = await writeFileString(runtime, folder, "text").then(
+          () => false,
+          () => true
+        );
+        expect({
+          failed,
+          container: await fs.readdir(container),
+          folder: await fs.readdir(folder),
+        }).toEqual({ failed: true, container: ["folder"], folder: [] });
+      } finally {
+        await fs.rm(container, { recursive: true, force: true });
+      }
     }
   );
 });

@@ -6,7 +6,7 @@ import Testing
 struct ExperimentSettingsTests {
     @Test func subExperimentsNestUnderTheirParentAndHiddenOnesStayOut() {
         let top = ExperimentSettings.topLevel.map(\.id)
-        #expect(!top.contains("memory-consolidation") && !top.contains("rlm-mode"))
+        #expect(!top.contains("memory-consolidation"))
         #expect(top.allSatisfy { id in ExperimentSettings.all.first { $0.id == id }?.showInSettings == true })
         #expect(ExperimentSettings.children(of: "memory", enabled: { _ in false }).map(\.id) == ["memory-consolidation"])
     }

@@ -207,13 +207,6 @@ interface ToolCatalogInputs {
    */
   mcpToolServers?: Readonly<Record<string, string>>;
   /**
-   * Whether PTC (programmatic tool calling) is enabled, i.e. the record's
-   * `code_execution` entry is the PTC tool rather than a same-named MCP tool.
-   * Presence-sniffing the record is not enough: an MCP server/tool pair can
-   * normalize to `code_execution` without PTC being active.
-   */
-  ptcEnabled?: boolean;
-  /**
    * Whether the attempt's model gets Anthropic prompt-cache breakpoints
    * (`supportsAnthropicCache`). Such providers read `tools` as the first part
    * of the cached prefix, so each activation's larger tool list would rewrite
@@ -265,8 +258,8 @@ function deferralCandidates(
  *
  * Deferred = deferralCandidates, except that natively MCP tools defer only
  * when their definitions total `NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS`
- * (#5405). Intersection semantics absorb policy-disable and PTC-exclusive
- * removals: absent tools never enter the catalog. Tools that an agent switch or
+ * (#5405). Intersection semantics absorb policy-disable removals: absent
+ * tools never enter the catalog. Tools that an agent switch or
  * a caller policy refuses stay in the record as refusal stubs (toolAssembly),
  * so they do enter it.
  */
@@ -573,14 +566,9 @@ function overviewForCatalog(
  *   built-in search tool in the merged record, so deferring would leave MCP
  *   tools unreachable with no working search tool ⇒ safe fallback: no state,
  *   tools unchanged — the colliding entry behaves as a normal MCP tool.
- * - PTC enabled (`ptcEnabled`, non-exclusive programmatic tool calling): its
- *   `code_execution` bridge already embeds/exposes MCP tools, bypassing
- *   activeTools ⇒ drop `tool_catalog_search`, no state. MCP tools stay advertised as
- *   without deferral. (Exclusive mode removes MCP tools from the record, so
- *   the empty-catalog branch deactivates it anyway.)
  * - `tool_catalog_search` absent (policy-disabled) ⇒ safe fallback: no state, tools
  *   unchanged: MCP tools stay advertised exactly as with tool search off.
- * - Nothing deferred (all MCP tools policy-disabled / PTC-removed) ⇒ drop
+ * - Nothing deferred (all MCP tools policy-disabled) ⇒ drop
  *   `tool_catalog_search` from the record (a search tool with an empty catalog is
  *   noise) and return no state.
  * - Anthropic prompt caching with MCP definitions smaller than
@@ -620,17 +608,6 @@ function prepareToolSearchRecord(inputs: ToolCatalogInputs): {
   }
   if (!(TOOL_SEARCH_TOOL_NAME in inputs.tools)) {
     return { tools: inputs.tools };
-  }
-  // PTC's code_execution embeds ToolBridge TypeScript definitions for every
-  // bridged MCP tool in its description and exposes them as callable `mux.*`
-  // functions, so activeTools scoping could neither reduce context nor gate
-  // access. Deferral would be ineffective and silently bypassable ⇒ drop
-  // tool_catalog_search and run without deferral when PTC is enabled.
-  // Gated on the actual PTC flag, not record presence: a `code_execution`
-  // record entry may be a same-named MCP tool (classified as normal deferred).
-  if (inputs.ptcEnabled === true) {
-    const { [TOOL_SEARCH_TOOL_NAME]: _removed, ...rest } = inputs.tools;
-    return { tools: rest };
   }
   const classification = buildToolCatalog(inputs);
   if (classification.deferredToolNames.size === 0) {

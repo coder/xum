@@ -35,14 +35,15 @@ if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
-# Polling every 30s reduces GitHub API churn while still giving timely readiness updates.
-POLL_INTERVAL_SECS=30
 RC_PASSED=0
 RC_FAILED=1
 RC_PENDING=10
 RC_SKIPPED=20
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=./lib/poll_interval.sh
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/poll_interval.sh"
 WAIT_CODEX_SCRIPT="$SCRIPT_DIR/wait_pr_codex.sh"
 WAIT_CODER_AGENTS_REVIEW_SCRIPT="$SCRIPT_DIR/wait_pr_coder_agents_review.sh"
 WAIT_CHECKS_SCRIPT="$SCRIPT_DIR/wait_pr_checks.sh"
@@ -268,7 +269,8 @@ while true; do
         "$RC_PENDING")
           CODER_AGENTS_STATUS=$(status_from_optional_rc "$CODER_AGENTS_FINAL_RC") || exit 1
           echo -ne "\r⏳ Gate status: Codex=${CODEX_STATUS} | Coder Agents=${CODER_AGENTS_STATUS} | Checks=${CHECKS_STATUS}    "
-          sleep "$POLL_INTERVAL_SECS"
+          pr_poll_pause
+          sleep "$PR_POLL_PAUSE_SECS"
           continue
           ;;
         "$RC_SKIPPED")
@@ -344,5 +346,7 @@ while true; do
     exit 1
   fi
 
-  sleep "$POLL_INTERVAL_SECS"
+  pr_poll_pause
+
+  sleep "$PR_POLL_PAUSE_SECS"
 done

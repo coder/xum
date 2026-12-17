@@ -2141,6 +2141,36 @@ describe("MemoryConsolidationService", () => {
     expect(dreamStreams).toBe(2);
   });
 
+  it("harvests the epoch after a boundary persisted at sequence 1e300", async () => {
+    using fixture = await createFixture();
+    await fixture.historyService.appendToHistory(
+      "ws-dream",
+      createMuxMessage("old-pref", "user", "Remember that I prefer tabs.")
+    );
+    await fsPromises.appendFile(
+      path.join(fixture.config.sessionsDir, "ws-dream", "chat.jsonl"),
+      JSON.stringify({
+        ...createMuxMessage("summary-1", "assistant", "The user prefers tabs.", {
+          historySequence: 1e300,
+          compacted: "user",
+          compactionBoundary: true,
+          compactionEpoch: 1,
+        }),
+        workspaceId: "ws-dream",
+      }) + "\n"
+    );
+    // The lower bound a compaction reports after that boundary: its sequence, 1e300.
+    const metadata = await seedCompactionEpoch(fixture, "ws-dream", 2, 1e300);
+
+    expect((await fixture.service.maybeHarvestThenSweep(metadata)).success).toBe(true);
+    const harvests = fixture.modelPrompts.filter((prompt) =>
+      prompt.includes("just-compacted transcript epoch")
+    );
+    expect(harvests).toHaveLength(1);
+    expect(harvests[0]).toContain("I prefer concise tests");
+    expect(harvests[0]).not.toContain("I prefer tabs");
+  });
+
   it("routes project-specific archive final-pass promotions to project memory when available", async () => {
     using fixture = await createFixture();
 

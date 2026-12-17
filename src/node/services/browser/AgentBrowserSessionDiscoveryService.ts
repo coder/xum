@@ -7,6 +7,7 @@ import { log } from "@/node/services/log";
 import { DisposableProcess } from "@/node/utils/disposableExec";
 import { isPathInsideDir } from "@/node/utils/pathUtils";
 import { getAgentBrowserSocketDir } from "./agentBrowserSocketPaths";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 const CLI_TIMEOUT_MS = 30_000;
 const PROCESS_CWD_TIMEOUT_MS = 5_000;
@@ -222,7 +223,7 @@ interface AgentBrowserSessionDiscoveryServiceOptions {
   getSessionStreamStatusFn?: (sessionName: string) => Promise<StreamStatusResult | null>;
   enableSessionStreamingFn?: (sessionName: string) => Promise<{ port: number } | null>;
   readFileFn?: typeof fsPromises.readFile;
-  realpathFn?: typeof fsPromises.realpath;
+  realpathFn?: typeof realpathKeepingBackslash;
   resolveProcessCwdFn?: (pid: number) => Promise<string | null>;
   env?: NodeJS.ProcessEnv;
 }
@@ -477,7 +478,7 @@ async function resolveProcessCwd(pid: number): Promise<string | null> {
 
   try {
     if (process.platform === "linux") {
-      return await fsPromises.realpath(`/proc/${pid}/cwd`);
+      return await realpathKeepingBackslash(`/proc/${pid}/cwd`);
     }
 
     if (process.platform === "darwin") {
@@ -526,7 +527,7 @@ export class AgentBrowserSessionDiscoveryService {
     sessionName: string
   ) => Promise<{ port: number } | null>;
   private readonly readFileFn: typeof fsPromises.readFile;
-  private readonly realpathFn: typeof fsPromises.realpath;
+  private readonly realpathFn: typeof realpathKeepingBackslash;
   private readonly resolveProcessCwdFn: (pid: number) => Promise<string | null>;
   private readonly env: NodeJS.ProcessEnv;
 
@@ -546,7 +547,7 @@ export class AgentBrowserSessionDiscoveryService {
       options.enableSessionStreamingFn ??
       ((sessionName) => enableSessionStreaming(this.env, sessionName));
     this.readFileFn = options.readFileFn ?? fsPromises.readFile;
-    this.realpathFn = options.realpathFn ?? fsPromises.realpath;
+    this.realpathFn = options.realpathFn ?? realpathKeepingBackslash;
     this.resolveProcessCwdFn = options.resolveProcessCwdFn ?? resolveProcessCwd;
   }
 

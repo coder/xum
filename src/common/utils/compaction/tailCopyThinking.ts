@@ -37,8 +37,8 @@ function withoutGeminiThoughtSignatures(part: MuxPart): MuxPart {
 }
 
 /**
- * Remove prefix-bound replay data from a keep-tail copy (regular RLM and continuous
- * compaction, whose static copies also build the continuous prefix swap). Anthropic
+ * Remove prefix-bound replay data from a continuous compaction's tail copy (its static
+ * copies also build the continuous prefix swap). Anthropic
  * preserved thinking and Gemini thought signatures are bound to the prefix they were
  * produced after (system, tools and every earlier message). The summary replaced the
  * rows that preceded the tail, so that prefix no longer exists: Anthropic would reject

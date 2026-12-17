@@ -3469,7 +3469,9 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
     const sizeAtResult = fileSize(logPath);
     await waitUntil(() => fileSize(logPath) > sizeAtResult);
     expect(fs.readFileSync(logPath, "utf8")).toContain("tick");
-    expect(registerMigrated.mock.calls.map((call) => call[6])).toEqual([{ exitWake: true }]);
+    expect(registerMigrated.mock.calls.map((call) => call[6])).toEqual([
+      { exitWake: true, delegatedWork: false },
+    ]);
   }, 15000);
 
   it("a moved call's log holds each line once", async () => {
@@ -3503,7 +3505,9 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
     expect(result).not.toHaveProperty("pid");
     expect(result).not.toHaveProperty("log_path");
     expect(result.output).not.toContain(BASH_ONLY_WAIT_ADVICE);
-    expect(registerMigrated.mock.calls.map((call) => call[6])).toEqual([{ exitWake: false }]);
+    expect(registerMigrated.mock.calls.map((call) => call[6])).toEqual([
+      { exitWake: false, delegatedWork: false },
+    ]);
   }, 15000);
 
   it("starts a call with async_after_ms 0 in the background, with its pid and log path", async () => {
@@ -3794,7 +3798,7 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
     it("tells a sub-agent that its report waits for the process", async () => {
       await using env = setup("test-bash-only-wait-advice-subagent");
       env.config.noInteractiveUser = true;
-      env.config.enableAgentReport = true;
+      env.config.isSubagent = true;
 
       const result = expectBackground(await env.run(bashOnlyView("sleep 30", asyncAfterMs)));
 
@@ -3909,7 +3913,9 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       expect(result).not.toHaveProperty("log_path");
     }
     expect(spawn.mock.calls.map(([, , , options]) => options.exitWake)).toEqual([false]);
-    expect(registerMigrated.mock.calls.map((call) => call[6])).toEqual([{ exitWake: false }]);
+    expect(registerMigrated.mock.calls.map((call) => call[6])).toEqual([
+      { exitWake: false, delegatedWork: false },
+    ]);
   }, 15000);
 
   describe("output", () => {

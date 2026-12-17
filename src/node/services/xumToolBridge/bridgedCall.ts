@@ -17,8 +17,25 @@ import type { StartedWork } from "./bridgeCallLog";
 export interface BridgedCall {
   /** Records the child tasks or the workflow run the call started, before it waits on them. */
   readonly started: (work: StartedWork) => Promise<void>;
+  /**
+   * Whether an open bridged call (this one or another) holds the sub-agent's output: it prints
+   * what the child answers (bridgedHolders.ts).
+   */
+  readonly isHeld: (taskId: string) => boolean;
+  /** The call has this child's answer: it no longer holds the child, though it may still run. */
+  readonly answered: (taskId: string) => void;
+  /**
+   * A waiting send's message reached the child it recorded with `started`: a report before this
+   * answered an earlier message (lostHolders.ts). Absent outside the bridge's side log.
+   */
+  readonly delivered?: () => Promise<void>;
   /** The bash call that runs this call: the transcript row its timeline entries link to. */
   readonly bashCall: BridgedBashCall;
+  /**
+   * Prints a line on the CLI's stderr while the call still runs, such as its place in line for a
+   * parallel slot. The call has no card of its own, so this is what the bash card shows.
+   */
+  readonly notice?: (text: string) => void;
 }
 
 const BRIDGED_CALL_CONTEXT_KEY = "xumBridgedCall";
@@ -34,7 +51,12 @@ export function bridgedCallContext(call: BridgedCall): Record<string, unknown> {
 }
 
 function isBridgedCall(value: unknown): value is BridgedCall {
-  return isPlainObject(value) && typeof value.started === "function";
+  return (
+    isPlainObject(value) &&
+    typeof value.started === "function" &&
+    typeof value.isHeld === "function" &&
+    typeof value.answered === "function"
+  );
 }
 
 /** The bridged call the tool options carry; undefined for a call the model made. */
@@ -76,7 +98,13 @@ export async function consumeBridgedTurnWake(
     WorkspaceTurnManager,
     "getWorkspaceTurnRecord" | "markWorkspaceTurnTerminalAttentionConsumed"
   >,
-  turn: { ownerWorkspaceId: string; consumingWorkspaceId: string; handleId: string },
+  turn: {
+    ownerWorkspaceId: string;
+    consumingWorkspaceId: string;
+    handleId: string;
+    /** The call prints every candidate of the turn's best-of group. */
+    returnedWholeGroup?: boolean;
+  },
   settled: Promise<unknown>
 ): Promise<void> {
   await raceWithAbortAndTimeout(

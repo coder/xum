@@ -1,5 +1,6 @@
 import { Err, Ok } from "@/common/types/result";
 import type { AgentTaskIntegration, WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
+import { NO_JOB_ACTIVITY } from "@/node/utils/processGroupActivity";
 
 export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): WorkspaceHost {
   return {
@@ -14,7 +15,6 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     resumeStream: () => Promise.resolve(Ok({ started: true })),
     clearQueue: () => Ok(undefined),
     abandonAutoRetry: () => undefined,
-    replaceHistory: () => Promise.resolve(Ok(undefined)),
     waitForIdleAndNoQueuedMessages: () => Promise.resolve(),
     refuseUnavailableGoalTurnAgent: () => Promise.resolve(null),
     // No session behind the fake, so no compaction decision (WorkspaceService without a session).
@@ -47,6 +47,8 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     disposeQueueCut: () => false,
     onQueuedMessageChanged: () => () => undefined,
     getActiveTurnGeneration: () => undefined,
+    getContextMutationEpoch: () => 0,
+    isContextMutating: () => false,
     onWorkspaceTurnSettled: () => () => undefined,
     onWorkspaceTurnSuperseded: () => () => undefined,
     archive: () => Promise.resolve(Ok({ kind: "archived" })),
@@ -67,6 +69,9 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     waitForIdle: () => Promise.resolve(),
     hasRunningBackgroundBashProcesses: () => Promise.resolve(false),
     listRunningExitWakeProcesses: () => [],
+    // No signal of activity: every check of a report hold finds its jobs quiet.
+    readProcessActivity: (_workspaceId, processes) =>
+      Promise.resolve(processes.map(() => NO_JOB_ACTIVITY)),
     retireExitWakes: () => [],
     hasUntrackableExternalAppOpen: () => Promise.resolve(false),
     // Keep-style behavior makes archive eligibility independent of untracked files.
@@ -75,6 +80,8 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     removeWhileTaskTreeLocked: () => Promise.resolve(Ok(undefined)),
     create: () => Promise.resolve(Err("workspaceHost.create not mocked")),
     createScratch: () => Promise.resolve(Err("workspaceHost.createScratch not mocked")),
+    createSharedCheckout: () =>
+      Promise.resolve(Err("workspaceHost.createSharedCheckout not mocked")),
     // Task-create tests exercise launch flow, not plugin-override sanitization.
     sanitizeMaterializedTaskWorkspace: () => Promise.resolve(undefined),
     discardExtensionMetadataEntry: () => Promise.resolve(),
@@ -102,6 +109,7 @@ export function makeAgentTaskIntegrationFake(
       operation(),
     hasDescendantAgentTasks: () => false,
     listWorkspaceRemovalDescendants: () => [],
+    listArchiveCascadeDescendants: () => [],
     removeAcknowledgedDescendantsWhileTaskTreeLocked: () => Promise.resolve(Ok(undefined)),
     hasActiveDescendantAgentTasksForWorkspace: () => false,
     hasActiveTopLevelWorkflowRunsForWorkspace: () => Promise.resolve(false),
@@ -109,22 +117,27 @@ export function makeAgentTaskIntegrationFake(
     getAgentTaskStatus: () => undefined,
     resetAutoResumeCount: () => undefined,
     noteWorkspaceRemoved: () => undefined,
+    waitForPatchJobsOf: () => Promise.resolve(),
     acknowledgeAgentReports: () => Promise.resolve(new Set<string>()),
     backgroundForegroundWaitsForWorkspace: () => 0,
     markInterruptedTaskRunning: () => Promise.resolve(false),
     admitTaskWorkspaceTurn: () => ({ kind: "not-a-task" as const }),
     restoreInterruptedTaskAfterResumeFailure: () => Promise.resolve(),
     markParentWorkspaceInterrupted: () => undefined,
+    persistHardStop: () => Promise.resolve(),
+    liftHardStop: () => Promise.resolve(),
     latchHardInterruptCascade: () => undefined,
     terminateAllDescendantAgentTasks: () => Promise.resolve([]),
     noteWorkspaceUnarchived: () => Promise.resolve(),
     noteExitWakeEndedWithoutWake: () => undefined,
     heldWorkspaceTurnCorrelation: () => undefined,
     settleOwedChildGoalPause: () => Promise.resolve(),
+    stopAgentTaskForArchiveWhileTaskTreeLocked: () => Promise.resolve(),
     isWorkspaceStopInProgress: () => false,
     isWorkspaceTurnStopped: () => Promise.resolve(false),
     getWorkspaceStopEpoch: () => 0,
     reactivateInactiveAgentTaskFromBashMonitorWake: () => Promise.resolve(null),
+    reactivateReportedAgentTaskForQuestionAnswer: () => Promise.resolve(null),
     // Derived from the (possibly overridden) boolean rescue, so suites that script only
     // markInterruptedTaskRunning keep driving the outcome WorkspaceService consumes.
     reawakenInterruptedTask: async (workspaceId) =>

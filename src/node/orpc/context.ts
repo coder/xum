@@ -39,7 +39,6 @@ import type { SessionTapeFolderService } from "@/node/services/sessionTapes/sess
 import type { MemoryService } from "@/node/services/memoryService";
 import type { MemoryConsolidationService } from "@/node/services/memoryConsolidationService";
 import type { MemoryMetaService } from "@/node/services/memoryMeta";
-import type { RefineService } from "@/node/services/refinement/refineService";
 import type { WorkspaceMcpOverridesService } from "@/node/services/workspaceMcpOverridesService";
 import type { MCPServerManager } from "@/node/services/mcpServerManager";
 import type { AgentPluginInstallService } from "@/node/services/agentPlugins/installService";
@@ -121,7 +120,6 @@ export interface ORPCContext extends WithEffectContext<OrpcEffectServices> {
   memoryService: MemoryService;
   memoryMetaService: MemoryMetaService;
   memoryConsolidationService: MemoryConsolidationService;
-  refineService: RefineService;
   sessionUsageService: SessionUsageService;
   evaluationService: EvaluationService;
   instructionsService: InstructionsService;

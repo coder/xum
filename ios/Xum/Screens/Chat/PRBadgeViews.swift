@@ -22,12 +22,12 @@ struct PRBadgeView: View {
                     .font(.system(size: 10))
                     .opacity(0.5)
             }
-            .padding(.horizontal, 8)
-            .frame(height: 28)
-            .contentShape(Rectangle())
+            .foregroundStyle(PRBadgeViews.color(look.color))
+            .composerChip(floating: true)
         }
-        .foregroundStyle(PRBadgeViews.color(look.color))
-        .accessibilityLabel(look.description)
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: "PR #\(entry.number)"))
+        .accessibilityValue(look.description)
     }
 }
 

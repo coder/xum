@@ -28,17 +28,29 @@ struct ActivityLineState {
 struct ActivityLine: View {
     let state: ActivityLineState
     @Binding var open: ActivityChipKind?
+    let pr: PRBadgeEntry?
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
         let chips = state.chips
-        if !chips.isEmpty {
-            ViewThatFits(in: .horizontal) {
-                ForEach(Array(ActivityOverflow.candidates(chips).enumerated()), id: \.offset) { _, c in
-                    line(c.shown, hidden: c.hidden)
+        if !chips.isEmpty || pr != nil {
+            HStack(spacing: ComposerMetrics.spacing) {
+                if chips.isEmpty {
+                    Spacer(minLength: 0)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        ForEach(Array(ActivityOverflow.candidates(chips).enumerated()), id: \.offset) { _, c in
+                            line(c.shown, hidden: c.hidden)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let pr {
+                    PRBadgeView(entry: pr).fixedSize()
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            // At accessibility sizes even TODO, +N and the PR can exceed a phone's width.
+            .dynamicTypeSize(...(pr == nil ? DynamicTypeSize.accessibility5 : .xxxLarge))
         }
     }
 
@@ -248,10 +260,15 @@ private struct TodoRows: View {
         ForEach(Array(todos.enumerated()), id: \.offset) { _, todo in
             HStack(alignment: .top, spacing: 10) {
                 icon(todo.status).frame(width: 16, height: 18)
-                Text(todo.content)
-                    .textStyle(.callout)
-                    .strikethrough(todo.status == "completed")
-                    .foregroundStyle(todo.status == "completed" ? XumColor.contentSecondary : XumColor.contentPrimary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(todo.content)
+                        .textStyle(.callout)
+                        .strikethrough(todo.status == "completed")
+                        .foregroundStyle(todo.status == "completed" ? XumColor.contentSecondary : XumColor.contentPrimary)
+                    if let reason = todo.waitingOn, todo.status != "completed" {
+                        Text("Waiting on \(reason)").textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
+                    }
+                }
             }
             .padding(.vertical, 6)
             .padding(.horizontal, 4)

@@ -311,6 +311,32 @@ describe("agentDefinitionsService", () => {
       meta: { sideChatParentWorkspaceId: "main" },
       marked: false,
     },
+    // The picker serves the user's own turns, which are not delegated work where a sub-agent's
+    // work runs (runsDelegatedWork): they run bash-only there as in any root chat.
+    {
+      chat: "a workspace a sub-agent's work created",
+      experiment: true,
+      meta: { creatorWorkspaceId: "sub" },
+      creator: "sub-agent" as const,
+      marked: true,
+    },
+    {
+      chat: "a workspace a root chat created",
+      experiment: true,
+      meta: { creatorWorkspaceId: "owner" },
+      creator: "root" as const,
+      marked: true,
+    },
+    // Removing the sub-agent moved the workspace up to the owner; the row's stamp changes nothing
+    // for the user's own turns.
+    {
+      chat: "a stamped workspace whose sub-agent was removed",
+      experiment: true,
+      meta: { creatorWorkspaceId: "owner" },
+      creator: "root" as const,
+      stamped: true,
+      marked: true,
+    },
   ])("the agent list of $chat marks bash-only refusals: $marked", async (scenario) => {
     using project = new DisposableTempDir("agent-list-bash-only");
     using home = new DisposableTempDir("agent-list-bash-only-home");
@@ -328,6 +354,26 @@ describe("agentDefinitionsService", () => {
       runtimeConfig: { type: "local" as const },
       ...scenario.meta,
     };
+    if (scenario.creator != null) {
+      const row = (id: string, fields: object = {}) => ({
+        id,
+        name: id,
+        path: project.path,
+        ...fields,
+      });
+      const workspaces = [
+        row("owner"),
+        row("sub", { parentWorkspaceId: "owner", creatorWorkspaceId: "owner" }),
+        row(metadata.id, {
+          ...scenario.meta,
+          ...(scenario.stamped === true ? { createdByDelegatedWork: true } : {}),
+        }),
+      ];
+      await fs.writeFile(
+        path.join(home.path, "config.json"),
+        JSON.stringify({ projects: [[project.path, { workspaces }]] })
+      );
+    }
     const context: AgentDefinitionsContext = {
       config: new Config(home.path),
       aiService: {
@@ -1077,8 +1123,7 @@ Custom planning instructions.
       "custom-plan",
       { runtimeFactory }
     );
-    expect(customPlanFrontmatter.subagent?.runnable).toBe(false);
-    expect(customPlanFrontmatter.subagent?.workflow_runnable).toBe(true);
+    expect(customPlanFrontmatter.subagent?.runnable).toBe(true);
     expect(customPlanFrontmatter.tools?.require).toEqual(["propose_plan"]);
   });
 
@@ -1816,7 +1861,7 @@ base: a
         "memory",
         "github_create_issue",
       ];
-      // agent_report stays: every non-plan sub-agent reports through it.
+      // agent_report stays: a workflow step with an output schema submits it through it.
       expect(await toolsOf("reviewer")).toEqual([
         "agent_report",
         "bash",

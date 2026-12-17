@@ -98,10 +98,7 @@ import {
   createInvalidCompactModelToast,
 } from "@/browser/features/ChatInput/ChatInputToasts";
 import { trackCommandUsed } from "@/common/telemetry";
-import {
-  addEphemeralMessage,
-  getDisplayedRefineProposalHash,
-} from "@/browser/stores/WorkspaceStore";
+import { addEphemeralMessage } from "@/browser/stores/WorkspaceStore";
 import { setGoalForIntendedGoal } from "@/browser/utils/goals/setGoalForIntendedGoal";
 import { loadGoalDefaults, resolveGoalSetIntent } from "@/browser/utils/goals/resolveGoalSetIntent";
 import {
@@ -961,76 +958,6 @@ export async function processSlashCommand(
                 id: Date.now().toString(),
                 type: "error",
                 message: "Memory consolidation failed: " + String(error),
-              }),
-            ];
-          }
-        });
-      }
-      case "refine": {
-        if (!env.workspaceId) throw new Error("Workspace ID required");
-        if (!client) return notConnected();
-        const workspaceId = env.workspaceId;
-        const apply = parsed.apply === true;
-        const displayedProposalHash = apply ? getDisplayedRefineProposalHash(workspaceId) : null;
-        if (apply && displayedProposalHash === null) {
-          return complete("consume", [
-            { type: "clear-input" },
-            showToast({
-              id: Date.now().toString(),
-              type: "error",
-              message:
-                "Refine failed: no staged /refine proposal is visible in this chat; run /refine first",
-            }),
-          ]);
-        }
-        return complete("consume", [{ type: "clear-input" }], async () => {
-          try {
-            const result =
-              apply && displayedProposalHash !== null
-                ? await client.refinements.apply({
-                    workspaceId,
-                    approvedProposalHash: displayedProposalHash,
-                  })
-                : await client.refinements.run({ workspaceId });
-            const appliedCount = result.success
-              ? result.data.applied.length + (result.data.untrackedApplied ?? 0)
-              : 0;
-            const failedCount = result.success ? (result.data.failed?.length ?? 0) : 0;
-            const allFailed =
-              result.success && apply && !result.data.noOp && appliedCount === 0 && failedCount > 0;
-            return [
-              showToast(
-                result.success
-                  ? {
-                      id: Date.now().toString(),
-                      type: allFailed ? "error" : "success",
-                      message: result.data.noOp
-                        ? apply
-                          ? "Refine: nothing was applied"
-                          : "Refine: nothing worth distilling"
-                        : apply
-                          ? "Refine: " +
-                            appliedCount +
-                            " edit(s) applied" +
-                            (failedCount > 0 ? ", " + failedCount + " failed" : "") +
-                            " (see chat summary)"
-                          : "Refine: " +
-                            (result.data.staged?.length ?? 0) +
-                            " edit(s) staged — approve with /refine apply",
-                    }
-                  : {
-                      id: Date.now().toString(),
-                      type: "error",
-                      message: "Refine failed: " + result.error,
-                    }
-              ),
-            ];
-          } catch (error) {
-            return [
-              showToast({
-                id: Date.now().toString(),
-                type: "error",
-                message: "Refine failed: " + String(error),
               }),
             ];
           }

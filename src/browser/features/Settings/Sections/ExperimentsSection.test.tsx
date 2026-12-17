@@ -168,11 +168,7 @@ describe("PortableDesktopExperimentWarning", () => {
       const view = render(<ExperimentsSection />, { wrapper: ApiWrapper });
       expect(view.queryByLabelText("Toggle Continuous Compaction")).toBeNull();
       expect(view.queryByLabelText("Toggle Token-budget context windows")).toBeNull();
-      for (const name of [
-        "Programmatic Tool Calling",
-        "Agent Memory",
-        "Multi-project workspaces",
-      ]) {
+      for (const name of ["Agent Memory", "Multi-project workspaces"]) {
         expect(view.getByRole("switch", { name: `Toggle ${name}` })).toBeTruthy();
       }
       expect(experimentValues).toEqual({
@@ -269,25 +265,6 @@ describe("PortableDesktopExperimentWarning", () => {
     );
     fireEvent.click(view.getByRole("button", { name: "Configure in Server access" }));
     expect(openSetting).toHaveBeenCalledWith("lan-bind");
-  });
-
-  test("shows RLM Mode nested under Programmatic Tool Calling only when PTC is enabled", () => {
-    experimentEnabled = false;
-    experimentValues = {
-      [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: false,
-    };
-
-    const view = render(<ExperimentsSection />, { wrapper: ApiWrapper });
-
-    // Hidden from the flat list and no nested panel while the parent is off.
-    expect(view.queryByLabelText("Toggle RLM Mode")).toBeNull();
-
-    experimentValues = {
-      [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: true,
-    };
-    view.rerender(<ExperimentsSection />);
-
-    expect(view.getByLabelText("Toggle RLM Mode")).toBeTruthy();
   });
 
   test("shows Agent interface view nested under Artifacts only when Artifacts is enabled", () => {

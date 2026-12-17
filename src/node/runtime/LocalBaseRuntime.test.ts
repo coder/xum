@@ -689,3 +689,77 @@ describe("LocalBaseRuntime.writeFile when the write fails", () => {
     }
   });
 });
+
+// A backslash is an ordinary name character on POSIX; Windows reads it as a separator.
+describe.skipIf(process.platform === "win32")("LocalBaseRuntime.writeFile through symlinks", () => {
+  async function withRoot(run: (root: string) => Promise<void>): Promise<void> {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "local-write-link-")));
+    try {
+      await run(root);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }
+
+  it("writes the file a backslash names, not the one its slash spelling names", async () => {
+    await withRoot(async (root) => {
+      await fs.mkdir(path.join(root, "a"));
+      await fs.writeFile(path.join(root, "a", "b.txt"), "other");
+      await fs.writeFile(path.join(root, "a\\b.txt"), "old");
+
+      await writeFileString(new LocalRuntime(root), path.join(root, "a\\b.txt"), "new");
+
+      expect({
+        named: await fs.readFile(path.join(root, "a\\b.txt"), "utf8"),
+        slashSpelling: await fs.readFile(path.join(root, "a", "b.txt"), "utf8"),
+      }).toEqual({ named: "new", slashSpelling: "other" });
+    });
+  });
+
+  it("writes the end of a link chain through backslash names and keeps the links and mode", async () => {
+    await withRoot(async (root) => {
+      await fs.mkdir(path.join(root, "a"));
+      await fs.writeFile(path.join(root, "a", "b.txt"), "other");
+      await fs.writeFile(path.join(root, "a\\b.txt"), "old");
+      // Set after creation: a mode given to writeFile is masked by the umask.
+      await fs.chmod(path.join(root, "a\\b.txt"), 0o750);
+      await fs.symlink("a\\b.txt", path.join(root, "l\\2"));
+      await fs.symlink(path.join(root, "l\\2"), path.join(root, "l\\1"));
+
+      await writeFileString(new LocalRuntime(root), path.join(root, "l\\1"), "new");
+
+      expect({
+        links: [
+          await fs.readlink(path.join(root, "l\\1")),
+          await fs.readlink(path.join(root, "l\\2")),
+        ],
+        target: await fs.readFile(path.join(root, "a\\b.txt"), "utf8"),
+        mode: (await fs.stat(path.join(root, "a\\b.txt"))).mode & 0o777,
+        slashSpelling: await fs.readFile(path.join(root, "a", "b.txt"), "utf8"),
+      }).toEqual({
+        links: [path.join(root, "l\\2"), "a\\b.txt"],
+        target: "new",
+        mode: 0o750,
+        slashSpelling: "other",
+      });
+    });
+  });
+
+  it("resolves a link's .. after the symlinked folder it sits in, as the kernel does", async () => {
+    await withRoot(async (root) => {
+      // root/via -> real/sub, and real/sub/up -> ../target.txt, which is real/target.txt.
+      await fs.mkdir(path.join(root, "real", "sub"), { recursive: true });
+      await fs.writeFile(path.join(root, "real", "target.txt"), "old");
+      await fs.symlink(path.join(root, "real", "sub"), path.join(root, "via"));
+      await fs.symlink("../target.txt", path.join(root, "real", "sub", "up"));
+
+      await writeFileString(new LocalRuntime(root), path.join(root, "via", "up"), "new");
+
+      expect({
+        up: (await fs.lstat(path.join(root, "real", "sub", "up"))).isSymbolicLink(),
+        target: await fs.readFile(path.join(root, "real", "target.txt"), "utf8"),
+        entries: (await fs.readdir(root)).sort(),
+      }).toEqual({ up: true, target: "new", entries: ["real", "via"] });
+    });
+  });
+});

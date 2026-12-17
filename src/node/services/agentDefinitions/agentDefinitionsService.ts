@@ -1702,6 +1702,8 @@ function bashOnlyPickerRefusal(
   runtime: Runtime,
   metadata: WorkspaceMetadata | undefined
 ): (agentId: AgentId, aiChain: AiChainHop[]) => { bashOnlyRefusal?: string } {
+  // The picker serves the user's own turns, which never run delegated work outside a sub-agent
+  // (runsDelegatedWork), so a workspace a sub-agent's work created refuses them as any root chat.
   const bashOnlyRootChat =
     metadata != null &&
     metadata.parentWorkspaceId == null &&

@@ -975,6 +975,40 @@ describe("task_list tool", () => {
     }
   );
 
+  // A workspace that task(kind: "workspace") created is in its creator's tree (#8700) and has no
+  // task status: it lists as a plain "workspace" row with its tree relationship and depth.
+  it("tree scope lists the workspaces the tree's tasks created as workspace rows", async () => {
+    using tempDir = new TestTempDir("test-task-list-created-workspaces");
+    const listTaskTreeAgents = mock(() => ({
+      rootWorkspaceId: "creator",
+      rootRelationship: "ancestor" as const,
+      tasks: [],
+      createdWorkspaces: [
+        { workspaceId: "caller", title: "Me", relationship: "self" as const, depth: 1 },
+        { workspaceId: "made", relationship: "sibling" as const, depth: 1 },
+      ],
+    }));
+    const tool = createTaskListTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "caller" }),
+      taskService: { listTaskTreeAgents } as unknown as TaskService,
+    });
+
+    const rows = [
+      { taskId: "caller", status: "workspace", title: "Me", relationship: "self", depth: 1 },
+      { taskId: "made", status: "workspace", relationship: "sibling", depth: 1 },
+    ];
+    const parsed = (await tool.execute!({ scope: "tree" }, mockToolCallOptions)) as {
+      tasks: unknown[];
+    };
+    expect(parsed.tasks).toEqual([
+      { taskId: "creator", status: "workspace", relationship: "ancestor", depth: 0 },
+      ...rows,
+    ]);
+    expect(
+      await tool.execute!({ scope: "tree", statuses: ["running"] }, mockToolCallOptions)
+    ).toMatchObject({ tasks: [] });
+  });
+
   it("tree scope includes the root row by default and filters inactive rows", async () => {
     using tempDir = new TestTempDir("test-task-list-tree-default");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "task-self" });

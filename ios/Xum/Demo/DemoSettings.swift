@@ -115,9 +115,8 @@ extension DemoServer {
             })
             return .ok(state.limits)
 
-        // The server's answer while the Artifacts experiment is off.
-        case "artifacts/list", "artifacts/read": return .error(status: 400, code: "BAD_REQUEST", message: "Artifacts are disabled")
         default:
+            if procedure.hasPrefix("artifacts/") { return artifacts(procedure, body) }
             if procedure.hasPrefix("memory/") { return memory(procedure, body) }
             if procedure.hasPrefix("config/") || procedure == "experiments/set" { return configWrite(procedure, body) }
             return nil

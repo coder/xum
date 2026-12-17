@@ -214,13 +214,12 @@ describe("WorkspaceLifecycleToolCall", () => {
     expect(view.queryByText("ws-1")).toBeNull();
   });
 
-  test("surfaces a nested { error } failure (no success flag) instead of the fallback", () => {
+  test("surfaces a bare { error } failure (no success flag) instead of the fallback", () => {
     const view = renderWithProviders(
       <WorkspaceLifecycleToolCall
         args={{ action: "archive", targets: [{ workspaceId: "ws-nested" }] }}
         status="failed"
         defaultExpanded
-        // code_execution/PTC reconstructs nested failures as { error } with no success flag.
         result={{ error: "child workspace is not owned by this orchestrator" }}
       />
     );

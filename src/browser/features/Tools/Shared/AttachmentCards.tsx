@@ -1,7 +1,6 @@
 /**
- * Shared cards for attachment-carrying tool results. Used by the attach_file
- * tool card and by code_execution's attachment carrier (nested attach_file
- * bytes ride the carrier, so the outer card owns their previews/downloads).
+ * Shared cards for attachment-carrying tool results, used by the attach_file
+ * tool card (and through it by bash cards for their bridged attach_file calls).
  */
 import type React from "react";
 import { Download, FileText } from "lucide-react";

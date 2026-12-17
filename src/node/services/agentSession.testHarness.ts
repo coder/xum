@@ -175,6 +175,9 @@ export function createAgentSessionAIServiceFake(
   const getClosingSignal = options.getClosingSignal;
   const aiService: AgentSessionAIServiceFake & EventEmitter = Object.assign(aiEmitter, {
     runtimeFactory: nodeRuntimeFactory,
+    // No stored launch: the fake's automatic resolutions run without a launch bound.
+    sendResolutionConfig: () => ({ cfg: { projects: new Map() }, launchBound: null }),
+    recordSendLaunch: () => Promise.resolve(),
     // Real implementations report failures as Err results, never rejections.
     createModelWithPinnedOptions: mock(() =>
       Promise.resolve(
@@ -240,6 +243,7 @@ export interface AgentSessionHarnessOptions extends Pick<
   | "onTurnSettled"
   | "onTurnSuperseded"
   | "onBeforeTurnCompletion"
+  | "onSettledStep"
   | "planSnapshotCaptureTimeoutMs"
   | "onPostCompactionStateChange"
   | "sessionUsageService"
@@ -371,6 +375,7 @@ export async function createAgentSessionHarness(
     onTurnSettled: options.onTurnSettled,
     onTurnSuperseded: options.onTurnSuperseded,
     onBeforeTurnCompletion: options.onBeforeTurnCompletion,
+    onSettledStep: options.onSettledStep,
     planSnapshotCaptureTimeoutMs: options.planSnapshotCaptureTimeoutMs,
     onPostCompactionStateChange: options.onPostCompactionStateChange,
     sessionUsageService: options.sessionUsageService,

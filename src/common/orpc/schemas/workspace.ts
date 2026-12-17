@@ -129,6 +129,13 @@ export const WorkflowTaskMetadataSchema = z.object({
   }),
 });
 
+// Shared by persisted config entries and workspace metadata, like WorkflowTaskMetadataSchema.
+// Loose (unknown) for the same self-healing reason: resolveTaskOutputSchema checks it at use.
+export const TaskOutputSchemaFieldSchema = z.unknown().optional().meta({
+  description:
+    "JSON Schema subset of the structured result this workspace owes: the run's `xum run --output-schema`, on the run's root workspace only (a sub-agent's is ignored). agent_report submits it and the final report carries it. A workflow step's schema lives in workflowTask.outputSchema instead. Builds before this field ignore it.",
+});
+
 /**
  * Shared description for the recipient-consent field on persisted config and published metadata.
  * The value is an opaque revocation GENERATION, not a bearer credential: the sender never supplies
@@ -162,6 +169,10 @@ export function getValidUnrelatedWorkspaceConsent(value: unknown): string | unde
  */
 export const MESSAGING_TAG_DESCRIPTION =
   "Messaging tag (without the leading @) linking this root chat to other root chats that share the same tag so their agents can message each other. No agent tool can set or clear it; it changes only through the local workspace.setMessagingTag API, which acts with the user's authority. Absent means untagged, and removing it revokes the link.";
+
+/** Shared description for the creator link on persisted config and published metadata. */
+export const CREATOR_WORKSPACE_ID_DESCRIPTION =
+  "The workspace that created this one (a sub-agent's parent, or the owner of a task(kind: workspace) target). Written by the backend when the workspace is created, and moved to that creator's own creator when the creator is removed (when it has none, the link stays and reads as top level); the public create API cannot set it. Legacy rows get it from their recorded creator at load. Absent means no creator was recorded. Nesting, task depth, the archive cascade, cost rollup and messaging read the tree it forms; a creator that no longer exists reads as top level.";
 
 const MESSAGING_TAG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
@@ -285,6 +296,9 @@ export const WorkspaceMetadataSchema = z.object({
     description:
       "If set, this workspace is a child workspace spawned from the parent workspaceId (enables nesting in UI and backend orchestration).",
   }),
+  creatorWorkspaceId: z.string().optional().meta({
+    description: CREATOR_WORKSPACE_ID_DESCRIPTION,
+  }),
   sideChatParentWorkspaceId: z.string().optional().meta({
     description:
       "If set, this workspace is an ephemeral /side chat forked from the given workspace: it shares that workspace's checkout, is hidden from the sidebar, and is discarded when the user leaves it.",
@@ -307,6 +321,7 @@ export const WorkspaceMetadataSchema = z.object({
   workflowTask: WorkflowTaskMetadataSchema.optional().meta({
     description: "Workflow run/step metadata for workflow-spawned child tasks.",
   }),
+  taskOutputSchema: TaskOutputSchemaFieldSchema,
   bestOf: BestOfGroupSchema.optional().meta({
     description: "Grouping metadata for child tasks spawned from the same parent tool call.",
   }),
@@ -323,12 +338,14 @@ export const WorkspaceMetadataSchema = z.object({
         id: z.string().min(1),
         message: z.string().min(1),
         queueDispatchMode: z.enum(["tool-end", "turn-end"]),
+        /** The sender of an agent message; a restart rebuilds its envelope from it. */
+        fromWorkspaceId: z.string().min(1).optional(),
       })
     )
     .optional()
     .meta({
       description:
-        "Parent guidance queued for replacement task turns but not yet accepted into chat history.",
+        "Agent messages from a sub-agent's creator queued for replacement task turns but not yet accepted into chat history.",
     }),
   taskLaunchError: z.string().optional().meta({
     description: "Startup failure recorded before an agent task could begin streaming.",

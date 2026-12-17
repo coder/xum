@@ -200,10 +200,9 @@ function extractRows(result: unknown): TaskWorkspaceLifecycleTargetResult[] {
 /**
  * Top-level failure message, if the result represents a failed call rather than a
  * `{ results: [...] }` payload. Covers both the standard thrown shape
- * (`{ success: false, error }`) and the nested code_execution/PTC shape (`{ error }` with no
- * `success` flag, reconstructed by displayedMessageBuilder) — the latter reaches this card
- * now that nested calls route here instead of GenericToolCall. A valid results payload has no
- * top-level `error`, so successful batches (even with per-row errors) are unaffected.
+ * (`{ success: false, error }`) and a bare `{ error }` with no `success` flag. A valid results
+ * payload has no top-level `error`, so successful batches (even with per-row errors) are
+ * unaffected.
  */
 function extractErrorText(result: unknown): string | null {
   if (result == null || typeof result !== "object") return null;

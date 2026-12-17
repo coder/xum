@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import type { AgentLikeForPolicy } from "./resolveToolPolicy";
 import { resolveToolPolicyForAgent } from "./resolveToolPolicy";
+import { applyToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
 
 // Test helper: agents array is ordered child → base (as returned by resolveAgentInheritanceChain)
 describe("resolveToolPolicyForAgent", () => {
@@ -89,19 +90,21 @@ describe("resolveToolPolicyForAgent", () => {
     expect(policy).toEqual([{ regex_match: ".*", action: "disable" }]);
   });
 
-  test("subagents skip require filters for hard-denied ask_user_question", () => {
-    const agents: AgentLikeForPolicy[] = [{ tools: { require: ["ask_user_question"] } }];
+  // A created workspace asks its user like any other workspace: the caller's policy, not being a
+  // sub-agent, turns the question off where no user can answer it.
+  test.each([
+    { kind: "exec-like", agents: [{ tools: { add: [".*"], remove: ["propose_plan"] } }] },
+    { kind: "plan-like", agents: [{ tools: { add: [".*"] } }] },
+  ])("a sub-agent ($kind) keeps the ask_user_question its agent enables", ({ agents }) => {
     const policy = resolveToolPolicyForAgent({
       agents,
       isSubagent: true,
       disableTaskToolsForDepth: false,
     });
 
-    expect(policy).toEqual([
-      { regex_match: ".*", action: "disable" },
-      { regex_match: "ask_user_question", action: "disable" },
-      { regex_match: "propose_plan", action: "disable" },
-      { regex_match: "agent_report", action: "enable" },
+    expect(applyToolPolicyToNames(["ask_user_question", "file_read"], policy)).toEqual([
+      "ask_user_question",
+      "file_read",
     ]);
   });
 
@@ -117,7 +120,6 @@ describe("resolveToolPolicyForAgent", () => {
       { regex_match: ".*", action: "disable" },
       { regex_match: "task", action: "enable" },
       { regex_match: "file_read", action: "enable" },
-      { regex_match: "ask_user_question", action: "disable" },
       { regex_match: "propose_plan", action: "disable" },
       { regex_match: "agent_report", action: "enable" },
     ]);
@@ -133,7 +135,6 @@ describe("resolveToolPolicyForAgent", () => {
 
     expect(policy).toEqual([
       { regex_match: ".*", action: "disable" },
-      { regex_match: "ask_user_question", action: "disable" },
       { regex_match: "propose_plan", action: "disable" },
       { regex_match: "agent_report", action: "enable" },
     ]);
@@ -154,46 +155,40 @@ describe("resolveToolPolicyForAgent", () => {
       { regex_match: "propose_plan", action: "enable" },
       { regex_match: "file_read", action: "enable" },
       { regex_match: "agent_report", action: "enable" },
-      { regex_match: "ask_user_question", action: "disable" },
       { regex_match: "propose_plan", action: "require" },
       { regex_match: "agent_report", action: "disable" },
     ]);
   });
 
-  test("depth limit hard-denies task tools", () => {
-    const agents: AgentLikeForPolicy[] = [{ tools: { add: ["task", "file_read"] } }];
-    const policy = resolveToolPolicyForAgent({
-      agents,
-      isSubagent: false,
-      disableTaskToolsForDepth: true,
-    });
+  // The depth limit caps delegation; messaging stays, so a capped sub-agent can still send its
+  // creator interim status.
+  test.each([false, true])(
+    "depth limit denies the task tools but task_send_message (sub-agent %s)",
+    (isSubagent) => {
+      const policy = resolveToolPolicyForAgent({
+        agents: [{ tools: { add: [".*"] } }],
+        isSubagent,
+        disableTaskToolsForDepth: true,
+      });
 
-    expect(policy).toEqual([
-      { regex_match: ".*", action: "disable" },
-      { regex_match: "task", action: "enable" },
-      { regex_match: "file_read", action: "enable" },
-      { regex_match: "task", action: "disable" },
-      { regex_match: "task_.*", action: "disable" },
-    ]);
-  });
+      expect(
+        applyToolPolicyToNames(
+          ["task", "task_await", "task_list", "task_stop", "task_send_message", "file_read"],
+          policy
+        )
+      ).toEqual(["task_send_message", "file_read"]);
+    }
+  );
 
-  test("depth limit hard-denies task tools for subagents", () => {
-    const agents: AgentLikeForPolicy[] = [{ tools: { add: ["task", "file_read"] } }];
+  test("depth limit keeps an agent's own removal of task_send_message", () => {
     const policy = resolveToolPolicyForAgent({
-      agents,
+      agents: [{ tools: { add: [".*"], remove: ["task_send_message"] } }],
       isSubagent: true,
       disableTaskToolsForDepth: true,
     });
 
-    expect(policy).toEqual([
-      { regex_match: ".*", action: "disable" },
-      { regex_match: "task", action: "enable" },
-      { regex_match: "file_read", action: "enable" },
-      { regex_match: "task", action: "disable" },
-      { regex_match: "task_.*", action: "disable" },
-      { regex_match: "ask_user_question", action: "disable" },
-      { regex_match: "propose_plan", action: "disable" },
-      { regex_match: "agent_report", action: "enable" },
+    expect(applyToolPolicyToNames(["task_send_message", "file_read"], policy)).toEqual([
+      "file_read",
     ]);
   });
 
@@ -307,29 +302,5 @@ describe("resolveToolPolicyForAgent", () => {
       { regex_match: "file_read", action: "enable" },
       { regex_match: "bash", action: "enable" },
     ]);
-  });
-
-  test("subagent hard-deny check anchors alternation patterns as a group", () => {
-    // `ask_user_question` should not be mistaken for matching `ask_user|other` (only exact match).
-    const policy = resolveToolPolicyForAgent({
-      agents: [{ tools: { add: ["ask_user|other_tool"] } }],
-      isSubagent: true,
-      disableTaskToolsForDepth: false,
-    });
-    expect(policy).toEqual([
-      { regex_match: ".*", action: "disable" },
-      { regex_match: "ask_user|other_tool", action: "enable" },
-      { regex_match: "ask_user_question", action: "disable" },
-      { regex_match: "propose_plan", action: "disable" },
-      { regex_match: "agent_report", action: "enable" },
-    ]);
-
-    // Meanwhile an alternation that actually matches ask_user_question must drop a require on it.
-    const requiredPolicy = resolveToolPolicyForAgent({
-      agents: [{ tools: { require: ["ask_user_question"] } }],
-      isSubagent: true,
-      disableTaskToolsForDepth: false,
-    });
-    expect(requiredPolicy.some((r) => r.action === "require")).toBe(false);
   });
 });

@@ -82,8 +82,8 @@ function isToolRow(message: DisplayedMessage): message is AskUserQuestionToolMes
 /**
  * The bridged calls a bash row made, as tool rows right after it; the question selectors keep the
  * ask_user_question ones (isAskUserQuestionRow), as they do of the transcript's own rows. Only a
- * bash row's nested calls hold a question: other rows have no nested calls, and code_execution
- * cannot call the tool (it is ptcExcluded).
+ * bash row's nested calls hold a question: the only other rows with nested calls are old
+ * code_execution rows, which could never call ask_user_question.
  */
 function bridgedQuestionRows(message: DisplayedMessage): AskUserQuestionToolMessage[] {
   const tool = message as Extract<DisplayedMessage, { type: "tool" }>;

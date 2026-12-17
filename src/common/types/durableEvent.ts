@@ -113,8 +113,9 @@ export const RefinementDataSchema = z.object({
 
 /**
  * Offloaded result handle: a large tool result stored instead of returned.
- * The row is the durable source of the model-visible text (handle + preview +
- * size), so "model-visible ⟺ logged" holds for offloads.
+ * Retired: only builds with the removed code_execution sandbox wrote it. Old
+ * rows stay valid so their journals read without warnings, and blob
+ * reclamation releases their blobs (reclaimRetiredKindBlobs).
  */
 export const ResultHandleDataSchema = z.object({
   handle: z.string(),
@@ -139,20 +140,15 @@ export const HookContextDataSchema = z
     message: "hook-context requires exactly one of text or blobHash",
   });
 
-/** Sandbox persistent-mount `vars` snapshot (JSON text stored in blob store). */
+/**
+ * Sandbox persistent-mount `vars` snapshot (JSON text stored in blob store).
+ * Retired like result-handle (see ResultHandleDataSchema).
+ */
 export const SandboxVarsSnapshotDataSchema = z.object({
   scopeKey: z.string(),
   blobHash: BlobRefSchema,
   size: z.number().int().nonnegative(),
-  /**
-   * Marks a context-reset tombstone (r52): an empty snapshot superseding all
-   * prior ones. The count of reset-marked rows per scope is its "reset
-   * generation" — persistent mounts capture it at creation and re-verify it
-   * before every lease and persist, so a mount still alive in ANOTHER
-   * backend (XUM_ALLOW_MULTIPLE_INSTANCES=1) cannot expose or re-persist
-   * vars the user discarded. Absent on ordinary snapshots and on pre-r52
-   * rows (both count as generation contributions of zero).
-   */
+  /** Marked a context-reset tombstone: an empty snapshot superseding all prior ones. */
   reset: z.boolean().optional(),
 });
 

@@ -35,6 +35,8 @@ describe("StreamManager - stopWhen configuration", () => {
     stopWhen: StopWhenCondition[];
     /** Lets the held stream finish and returns its stream-end metadata. */
     finish: (finishReason?: string) => Promise<StreamEndMetadataForTests>;
+    /** Stops the stream instead of finishing it; resolves once the turn has ended. */
+    stop: () => Promise<void>;
   }
 
   let stopWhenTurnCounter = 0;
@@ -100,7 +102,13 @@ describe("StreamManager - stopWhen configuration", () => {
     if (!Array.isArray(stopWhen))
       throw new Error("Expected startStream to pass stopWhen conditions");
     // The SDK types conditions over full StepResults; these tests feed the fields they read.
-    return { stopWhen: stopWhen as StopWhenCondition[], finish };
+    const stop = async () => {
+      openTurns.splice(openTurns.indexOf(finish), 1);
+      const stopped = streamManager.stopStream(workspaceId, { abortReason: "system" });
+      release.resolve();
+      await Promise.all([stopped, completion]);
+    };
+    return { stopWhen: stopWhen as StopWhenCondition[], finish, stop };
   }
 
   async function requiredToolConditionForTests(toolPolicy: ToolPolicy): Promise<StopWhenCondition> {
@@ -195,6 +203,37 @@ describe("StreamManager - stopWhen configuration", () => {
       expect(history.data.at(-1)?.metadata?.stopCause).toEqual(cause);
     }
   );
+
+  test("a settled step queues waiting input before the queued-input check", async () => {
+    let queued = false;
+    const turn = await startStopWhenTurnForTests({
+      queueSettledStepInput: () => {
+        queued = true;
+        return Promise.resolve();
+      },
+      getQueuedInputStopCause: () =>
+        queued ? { kind: "queued-input", entryId: "settled-step-input" } : undefined,
+    });
+    expect(await turn.stopWhen[1]({ steps: [] })).toBe(true);
+    expect((await turn.finish("tool-calls")).stopCause).toEqual({
+      kind: "queued-input",
+      entryId: "settled-step-input",
+    });
+  });
+
+  // Whoever stops the stream can hold what the waiting input needs (a history lock), and the
+  // stream ends only once its stop conditions return.
+  test("a settled step stops waiting for input to queue once the stream is stopped", async () => {
+    const turn = await startStopWhenTurnForTests({
+      queueSettledStepInput: () => new Promise<void>(() => undefined),
+      getQueuedInputStopCause: () => undefined,
+      hasQueuedMessages: () => false,
+    });
+    const decision = turn.stopWhen[1]({ steps: [] });
+    const stopped = turn.stop();
+    expect(await decision).toBe(false);
+    await stopped;
+  });
 
   test("records required-tool completion instead of a queued replacement", async () => {
     const turn = await startStopWhenTurnForTests({

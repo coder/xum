@@ -713,6 +713,111 @@ describe("#4928: sub-agent creation under a parent another backend is archiving"
     expect(findWorkspaceInConfig(a.config, rootId)?.pendingArchive).toBeUndefined();
   });
 
+  // A workspace that task(kind: "workspace") creates is in its creator's archive cascade (#8700),
+  // so its registration is fenced like a sub-agent's creation: B registers one for root after A's
+  // last check, and either B's write sees A's marker or A's cascade sees B's row.
+  function liveCreatedOf(config: Config, creatorId: string): WorkspaceConfigEntry[] {
+    return [...config.loadConfigOrDefault().projects.values()].flatMap((project) =>
+      project.workspaces.filter(
+        (row) =>
+          row.creatorWorkspaceId === creatorId &&
+          row.parentWorkspaceId == null &&
+          !(
+            row.archivedAt != null &&
+            (row.unarchivedAt == null || row.unarchivedAt < row.archivedAt)
+          )
+      )
+    );
+  }
+
+  const registerCreated = (kind: "scratch" | "project", ownerWorkspaceId = rootId) => {
+    const delegatedCreation = { handleId: `wst_made_${kind}`, ownerWorkspaceId };
+    if (kind === "scratch") {
+      return b.workspaceService.createScratch("made", undefined, {
+        defaultUnrelatedConsent: "none",
+        delegatedCreation,
+      });
+    }
+    const projectPath = findWorkspaceInConfig(b.config, ownerWorkspaceId)?.path ?? "";
+    return b.workspaceService.create(
+      path.dirname(projectPath),
+      "made-project",
+      undefined,
+      "made",
+      { type: "local" },
+      undefined,
+      undefined,
+      undefined,
+      { defaultUnrelatedConsent: "none", delegatedCreation }
+    );
+  };
+
+  test.each(["scratch", "project"] as const)(
+    "no unarchived %s workspace that the creator made remains once its cascade archive committed",
+    async (kind) => {
+      const paused = pauseArchiveAfterRecheck(rootId);
+      const archiving = a.workspaceService.archive(rootId);
+      await paused.reached;
+      // B's registration reaches its write after A's last descendant check, before A's commit.
+      const registered = await registerCreated(kind);
+      paused.release();
+      expect((await archiving).success).toBe(true);
+      expect(findWorkspaceInConfig(a.config, rootId)?.archivedAt).toBeDefined();
+      // Target assertion: the cascade left no live created workspace under the archived creator.
+      expect(liveCreatedOf(a.config, rootId)).toEqual([]);
+      expect(registered.success ? "registered" : registered.error).toContain("being archived");
+    }
+  );
+
+  test.each(["scratch", "project"] as const)(
+    "control: a %s registration after the creator's archive committed is refused",
+    async (kind) => {
+      expect((await a.workspaceService.archive(rootId)).success).toBe(true);
+      const registered = await registerCreated(kind);
+      expect(registered.success ? "registered" : registered.error).toContain("archived");
+      expect(liveCreatedOf(b.config, rootId)).toEqual([]);
+    }
+  );
+
+  // A shared workspace (task(kind: "workspace"), isolation "none") is a third registration with a
+  // creator: B shares the checkout of a workspace that root created, while A's cascade archive of
+  // root has listed the tree and paused at that workspace. Root's marker is the only one: the
+  // workspace B shares from has none and is not archived yet.
+  test("no unarchived shared workspace remains under a creator that a cascade archive committed", async () => {
+    const madeId = "made-by-root";
+    await a.config.editConfig((config) => {
+      const project = [...config.projects.values()].find((candidate) =>
+        candidate.workspaces.some((row) => row.id === rootId)
+      );
+      const rootRow = project?.workspaces.find((row) => row.id === rootId);
+      project?.workspaces.push({
+        path: `${rootRow?.path ?? ""}-made`,
+        id: madeId,
+        name: "made",
+        createdAt: "2026-12-15T00:00:00.000Z",
+        runtimeConfig: { type: "local" },
+        creatorWorkspaceId: rootId,
+      });
+      return config;
+    });
+    const paused = pauseArchiveAfterRecheck(madeId);
+    const archiving = a.workspaceService.archive(rootId);
+    await paused.reached;
+    const shared = await b.workspaceService.createSharedCheckout(madeId, {
+      title: "shared",
+      tags: {},
+      trunkBranch: "main",
+      defaultUnrelatedConsent: "none",
+      delegatedCreation: { handleId: "wst_made_shared", ownerWorkspaceId: madeId },
+    });
+    paused.release();
+    expect((await archiving).success).toBe(true);
+    expect(findWorkspaceInConfig(a.config, madeId)?.archivedAt).toBeDefined();
+    // Target assertion: the cascade left no live shared workspace under the archived creator.
+    expect(liveCreatedOf(a.config, madeId)).toEqual([]);
+    expect(shared.success ? "registered" : shared.error).toContain("being archived");
+  });
+
   test("control: archiving a workspace that was never registered refuses as not found", async () => {
     const archived = await a.workspaceService.archive("never-registered");
     expect(archived.success ? "archived" : archived.error).toContain("Workspace not found");
@@ -830,6 +935,38 @@ describe("#4928: sub-agent creation under a parent another backend is archiving"
   // (a reported sub-agent spawns only during one) and that turn creates a child under it. The new
   // (queued) child makes the parent's check refuse, so without the fence the cascade stopped with
   // the sub-agent archived and its child live.
+  test("no unarchived workspace remains under a created workspace the cascade archived", async () => {
+    // "made" is a workspace root created with task(kind: "workspace"): no parent, so only the
+    // creator chain leads from it to root's archive marker.
+    const madeId = "made-cascade";
+    await a.config.editConfig((config) => {
+      const project = [...config.projects.values()].find((entry) =>
+        entry.workspaces.some((row) => row.id === rootId)
+      );
+      const rootRow = project?.workspaces.find((row) => row.id === rootId);
+      if (project == null || rootRow == null) throw new Error("root row missing");
+      project.workspaces.push({
+        id: madeId,
+        name: madeId,
+        path: `${rootRow.path}-made`,
+        runtimeConfig: { type: "local" },
+        creatorWorkspaceId: rootId,
+      });
+      return config;
+    });
+    const paused = pauseArchiveAfterRecheck(madeId);
+    const archiving = a.workspaceService.archive(rootId);
+    await paused.reached;
+    // B registers under "made" after A's last check of it, before A archives it.
+    const registered = await registerCreated("scratch", madeId);
+    paused.release();
+    expect((await archiving).success).toBe(true);
+    expect(findWorkspaceInConfig(a.config, madeId)?.archivedAt).toBeDefined();
+    expect(liveCreatedOf(a.config, madeId)).toEqual([]);
+    // root's marker fences the registration through made's creator link.
+    expect(registered.success ? "registered" : registered.error).toContain("being archived");
+  });
+
   test("no unarchived sub-agent remains under a sub-agent the cascade archived", async () => {
     const paused = pauseArchiveAfterRecheck(kidId);
     const archiving = a.workspaceService.archive(rootId);

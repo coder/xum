@@ -86,31 +86,6 @@ async function seedHistory(env: TestEnvironment, workspaceId: string) {
         // Ref the host no longer knows (restart/eviction): identity stays, icon is generic.
         mcpServer: snapshot(REF_GONE),
       },
-      {
-        type: "dynamic-tool",
-        toolCallId: "code",
-        toolName: "code_execution",
-        state: "output-available",
-        input: { code: "await mux.tool('notion_ai_search', { query: 'q' });" },
-        output: { success: true, result: 1, toolCalls: [], consoleOutput: [], duration_ms: 1 },
-        nestedCalls: [
-          {
-            toolCallId: "nested-search",
-            toolName: NOTION_SEARCH,
-            input: { query: "q" },
-            output: text,
-            state: "output-available",
-            mcpServer: snapshot(REF_A),
-          },
-          {
-            toolCallId: "nested-bash",
-            toolName: "bash",
-            input: { script: "ls" },
-            output: { output: "" },
-            state: "output-available",
-          },
-        ],
-      },
     ]),
     createMuxMessage("a2", "assistant", "Done."),
   ]) {
@@ -187,29 +162,8 @@ describeIntegration("MCP tool call identity in chat", () => {
       expect(pagesBadge.querySelector("img")).toBeNull();
       expect(pagesBadge.querySelector("svg")).not.toBeNull();
 
-      // Nested PTC row carries its own snapshot through the same renderer.
-      const nested = toolCard(root, NOTION_SEARCH, 1);
-      const nestedBadge = within(nested.header).getByRole("button", { name: INFO_BUTTON });
-      await waitFor(() => {
-        if (nestedBadge.querySelector("img")?.getAttribute("src") !== PNG_A)
-          throw new Error("Nested icon not resolved");
-      });
-      // The built-in row is located by its script, not by the tool name: bash args
-      // without timeout_secs validate now, so this row renders the real bash card
-      // (labelled with the command) instead of the generic fallback that printed
-      // the raw tool name. Script text is not as unique as a tool name, so require
-      // exactly one match or the negative assertion could bind to another row.
-      const bashRows = within(root).getAllByText("ls", { exact: true });
-      if (bashRows.length !== 1) {
-        throw new Error(`Expected one bash row for script "ls", found ${bashRows.length}`);
-      }
-      expect(
-        within(toolCard(root, "ls").header).queryByRole("button", {
-          name: /Server information/,
-        })
-      ).toBeNull();
-      // Every distinct ref on screen travels in ONE bulk lookup; rows sharing a
-      // ref (top-level + nested A) coalesce, and the singular lookup is unused.
+      // Every distinct ref on screen travels in ONE bulk lookup, and the singular lookup is
+      // unused.
       expect(getIcons).toHaveBeenCalledTimes(1);
       expect([...getIcons.mock.calls[0][0]].sort()).toEqual([REF_A, REF_B, REF_GONE].sort());
       expect(getIcon).not.toHaveBeenCalled();

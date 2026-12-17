@@ -215,13 +215,7 @@ function madeSuccessfulToolCall(
 ): boolean {
   const succeeded = (call: { toolName: string; state: string; output?: unknown }) =>
     isWanted(call) && isSuccessfulToolCall(call);
-  return parts.some(
-    (part) =>
-      part.type === "dynamic-tool" &&
-      (succeeded(part) ||
-        // Programmatic tool calling runs tools inside code_execution.
-        part.nestedCalls?.some(succeeded) === true)
-  );
+  return parts.some((part) => part.type === "dynamic-tool" && succeeded(part));
 }
 
 function sentStatusUpdate(parts: readonly CompletedMessagePart[]): boolean {

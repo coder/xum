@@ -5,13 +5,16 @@ import {
   salvageAgentSandbox,
 } from "@/common/config/schemas/agentSandbox";
 import { WorkspaceMCPOverridesSchema } from "@/common/orpc/schemas/mcp";
+import { ToolPolicySchema } from "@/common/orpc/schemas/stream";
 import {
   AGENT_MESSAGE_DISPATCH_MODE_DESCRIPTION,
   AgentMessageDispatchModeSchema,
   BestOfGroupSchema,
+  CREATOR_WORKSPACE_ID_DESCRIPTION,
   MESSAGING_TAG_DESCRIPTION,
   ProjectRefSchema,
   UNRELATED_WORKSPACE_CONSENT_DESCRIPTION,
+  TaskOutputSchemaFieldSchema,
   WorkflowTaskMetadataSchema,
   WorkspaceGoalDefaultsOverrideSchema,
   WorkspaceHeartbeatSettingsSchema,
@@ -100,6 +103,13 @@ export const DelegatedCreationMarkSchema = z.object({
   interruptedAt: z.string().min(1).optional(),
 });
 
+/**
+ * Why task_send_message isolates a workspace: it or one of its creators is a workflow task
+ * ("workflow") or a best-of candidate ("best-of"). See buildMessagingIsolation.
+ */
+export const MessagingIsolationSchema = z.enum(["workflow", "best-of"]);
+export type MessagingIsolation = z.infer<typeof MessagingIsolationSchema>;
+
 export const WorkspaceConfigSchema = z.object({
   path: z.string().meta({
     description: "Absolute path to workspace directory - REQUIRED for backward compatibility",
@@ -178,9 +188,24 @@ export const WorkspaceConfigSchema = z.object({
     description:
       "If set, this workspace is a child workspace spawned from the parent workspaceId (enables nesting in UI and backend orchestration).",
   }),
+  creatorWorkspaceId: z.string().optional().meta({
+    description: CREATOR_WORKSPACE_ID_DESCRIPTION,
+  }),
   sideChatParentWorkspaceId: z.string().optional().meta({
     description:
       'If set, this workspace is an ephemeral /side chat forked from the given workspace: its `path` points at that workspace\'s checkout (with taskIsolation "none"), and it is discarded when the user leaves it or the backend restarts.',
+  }),
+  createdByDelegatedWork: z.literal(true).optional().meta({
+    description:
+      "Monotone: this workspace was created by another agent's delegated work, a sub-agent's or a workspace below one in the creator tree, so a send in it that the user did not type and that carries no delegated-work answer of its own (a goal continuation, a peer message, a heartbeat turn, a wake whose process record predates that answer) runs as delegated work and may not arm a durable watcher or set a heartbeat. The user's own turns there may, as in any workspace; every delegated turn, and the wake of each process it spawned, may not wherever it runs. Written in the same config write that registers a delegated target whose owner runs delegated work, and by workspace removal on the workspaces such a removed workspace created, which removal moves up to a creator that may run none. Never cleared.",
+  }),
+  hardStoppedAt: z.string().optional().meta({
+    description:
+      "When the user last hard-Stopped this workspace (ISO time). Until a row the user typed lands in its history after this time, delegated work's results owed to it (a delegated turn's, a workflow run's) join its history quietly instead of starting a turn, after a restart too: startup reads it back into the stopped state that memory held. Written by a hard Stop, and deleted when that Stop or this write fails; a user send writes nothing, its row ends the stop. Older builds keep the key and ignore it.",
+  }),
+  inheritedMessagingIsolation: MessagingIsolationSchema.optional().meta({
+    description:
+      'Messaging isolation this workspace kept when the isolated task that created it, or one of that task\'s creators, was removed: a workflow task ("workflow") or a best-of candidate ("best-of"). Removal moves the workspace up to its creator\'s own creator, which carries no workflowTask or bestOf, so the isolation is written here in the same config write. task_send_message then refuses its peer messages as before. Set only by workspace removal.',
   }),
   memoryOwnerWorkspaceId: z.string().optional().meta({
     description:
@@ -204,6 +229,7 @@ export const WorkspaceConfigSchema = z.object({
   workflowTask: WorkflowTaskMetadataSchema.optional().meta({
     description: "Workflow run/step metadata for workflow-spawned child tasks.",
   }),
+  taskOutputSchema: TaskOutputSchemaFieldSchema,
   bestOf: BestOfGroupSchema.optional().meta({
     description: "Grouping metadata for child tasks spawned from the same parent tool call.",
   }),
@@ -220,12 +246,14 @@ export const WorkspaceConfigSchema = z.object({
         id: z.string().min(1),
         message: z.string().min(1),
         queueDispatchMode: z.enum(["tool-end", "turn-end"]),
+        /** The sender of an agent message; a restart rebuilds its envelope from it. */
+        fromWorkspaceId: z.string().min(1).optional(),
       })
     )
     .optional()
     .meta({
       description:
-        "Parent guidance queued for replacement task turns but not yet accepted into chat history. Persisted for restart recovery and stale-report suppression.",
+        "Agent messages from a sub-agent's creator queued for replacement task turns but not yet accepted into chat history. Persisted for restart recovery and stale-report suppression.",
     }),
   taskLaunchError: z.string().optional().meta({
     description: "Startup failure recorded before an agent task could begin streaming.",
@@ -249,6 +277,17 @@ export const WorkspaceConfigSchema = z.object({
   reportedAt: z.string().optional().meta({
     description: "ISO 8601 timestamp for when an agent task reported completion (optional).",
   }),
+  launchToolPolicy: z
+    .object({
+      agentId: z.string(),
+      toolPolicy: ToolPolicySchema,
+      turnUserRowId: z.string().optional(),
+    })
+    .optional()
+    .meta({
+      description:
+        "The agent tool policy of this workspace's last launched turn (a user's send, a task's start or a delegated turn's start) and that turn's user row. Every other send of the workspace (goal continuations, completion and finish prompts, retries) runs with at most these tools, so an edit to the agent definition cannot add tools to them.",
+    }),
   taskModelString: z.string().optional().meta({
     description: "Model string used to run this agent task (used for restart-safe resumptions).",
   }),
@@ -301,9 +340,10 @@ export const WorkspaceConfigSchema = z.object({
     .optional()
     .meta({
       description:
-        'Workspace isolation for an agent task. "none" means the task shares its parent workspace\'s ' +
-        "checkout (no fork): its `path` points at the parent's checkout, init is skipped, and removal " +
-        'must not delete that shared directory. Absent/"fork" is the isolated default.',
+        'Workspace isolation for an agent task or a task(kind: "workspace") target. "none" means it ' +
+        "shares its parent's (or, without a parent, its creator's) checkout (no fork): its `path` " +
+        "points at that checkout, init is skipped, and removal must not delete that shared directory. " +
+        'Absent/"fork" is the isolated default.',
     }),
   taskSticky: z
     .boolean()
