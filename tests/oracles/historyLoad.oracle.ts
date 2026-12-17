@@ -4,8 +4,8 @@
  * they owe, an append comes back from every read as one new line, every new row gets a sequence no
  * row held, rotation moves each sealed row into the archive once, and no call waits on a lock its
  * caller holds or leaves a file handle open. It owns those reads, `appendToHistory`, sequence
- * allocation, `appendToHistoryIfTailMatches`, the removals that move it (`deleteMessage`,
- * `deleteMessages`, `truncateAfterMessage`, `truncateHistory`) and sealed-history rotation in
+ * allocation, the removals that move it (`deleteMessage`, `deleteMessages`,
+ * `truncateAfterMessage`, `truncateHistory`) and sealed-history rotation in
  * `src/node/services/historyService.ts`, the provider scanner in `historyScanner.ts`,
  * `lineAppendBytes`' torn-tail newline and `appendChat`'s file mode in
  * `historyAppendProvenance.ts`, and the two boundary predicates in `compactionBoundary.ts`. Out of
@@ -101,10 +101,10 @@
  * law's archive may also end in a row without one); the sequences law adds this build's removals
  * (deleteMessages and truncateAfterMessage of chat.jsonl's newest row, truncateHistory at 1.0); the
  * live-counter law adds an older build that removes chat.jsonl's newest row and this build's
- * deleteMessages; the fail-closed law fails one call of a read or an append (a plain row, a
- * boundary or appendToHistoryIfTailMatches on the newest row) with EIO, at a SessionFiles member or
- * a method of a handle it opened but its close, or right after one of a provider or window read's
- * handle reads renames a new chat.jsonl into place or appends a row to it.
+ * deleteMessages; the fail-closed law fails one call of a read or an append (a plain row or a
+ * boundary) with EIO, at a SessionFiles member or a method of a handle it opened but its close, or
+ * right after one of a provider or window read's handle reads renames a new chat.jsonl into place
+ * or appends a row to it.
  * Constructed histories put the rotated BOM boundary, every non-message JSON value, sequences at
  * 2^53 - 2, 2^53 and 1e300 in a row, the floor file and the input, a floor that leaves just the
  * room the appends need, one at Number.MAX_SAFE_INTEGER and one of exactly 2^53, each removal of
@@ -6098,8 +6098,8 @@ oracleProperty({
 const DECISION_FAIL_CLOSED =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-15 (P5, Option A and its swap limit): a read or append whose file system call fails returns Err or the result it returns when no call fails, and closes every handle it opened; a provider or window read whose chat.jsonl or archive is replaced or resized while it runs returns Err; a swap during a load's rotation, before the provider read opens its files, is a limit.";
 
-/** The calls the law faults: every read, and the appends (a plain row, a boundary, a tail-match append). */
-const FAULT_CALLS = [...READS, "append", "boundary append", "tail-match append"] as const;
+/** The calls the law faults: every read, and the appends (a plain row, a boundary). */
+const FAULT_CALLS = [...READS, "append", "boundary append"] as const;
 type FaultCall = (typeof FAULT_CALLS)[number];
 /** The reads that verify their files stay put (the only calls a swap applies to). */
 const SWAPPED_READS: readonly FaultCall[] = ["provider", "window", "tight window"];
@@ -6292,20 +6292,15 @@ async function runFaultCall(
   const message = form.build("new").message as unknown as Parameters<
     HistoryService["appendToHistory"]
   >[1];
-  if (plan.call === "tail-match append") {
-    const tail = await newestId(root);
-    return attempt(
-      root,
-      checkpoint,
-      () => service.appendToHistoryIfTailMatches(WS, message, tail),
-      (data) => data
-    );
-  }
+  // An append's result includes the sequence it assigned to its row: appendToHistory writes it
+  // into message.metadata.historySequence, which callers read after the call. This reading of the
+  // approved text's "the result it returns" (#8749) lets the law see an append that reads a failed
+  // stat of chat.jsonl as no rows, which returns Ok with a sequence that a row already holds.
   return attempt(
     root,
     checkpoint,
     () => service.appendToHistory(WS, message),
-    () => null
+    () => message.metadata?.historySequence ?? null
   );
 }
 
@@ -6353,12 +6348,7 @@ function faultStates(plan: FaultPlan, trace: readonly Observation[]): string[] {
   if (!record?.landed || !outcome) return ["fault never reached"];
   if (plan.mode !== "fail")
     return [`a ${plan.call === "provider" ? "provider" : "window"} read's file swapped`];
-  const kind =
-    plan.call === "tail-match append"
-      ? "tail-match append"
-      : isAppendCall(plan.call)
-        ? "append"
-        : "read";
+  const kind = isAppendCall(plan.call) ? "append" : "read";
   return [`a failed ${kind} returned ${"ok" in outcome ? "its result" : "Err"}`];
 }
 
@@ -6367,11 +6357,10 @@ const FAULT_STATES = [
   "a failed read returned its result",
   "a failed append returned Err",
   "a failed append returned its result",
-  "a failed tail-match append returned Err",
   "a provider read's file swapped",
   "a window read's file swapped",
 ];
-const FAULT_MEASURED = ["fault never reached", "a failed tail-match append returned its result"];
+const FAULT_MEASURED = ["fault never reached"];
 
 function checkFault(plan: FaultPlan, observations: readonly Observation[]): Verdict {
   const record = observed(observations, "fault") as FaultRecord | undefined;
@@ -6466,11 +6455,6 @@ oracleProperty({
     measured: FAULT_MEASURED,
     constructed: [
       {
-        name: "a tail-match append whose stat of chat.jsonl fails",
-        enters: ["a failed tail-match append returned Err"],
-        build: (generated: FaultHistory) => faultAt(generated, "tail-match append", "fail", 20),
-      },
-      {
         name: "a provider read whose rotation at load fails",
         enters: ["a failed read returned its result"],
         build: (generated: FaultHistory) => ({
@@ -6487,6 +6471,11 @@ oracleProperty({
         name: "an append whose chat.jsonl write fails",
         enters: ["a failed append returned Err"],
         build: (generated: FaultHistory) => faultAt(generated, "append", "fail", 24),
+      },
+      {
+        name: "an append whose stat of chat.jsonl fails in its sequence scan",
+        enters: ["a failed append returned Err"],
+        build: (generated: FaultHistory) => faultAt(generated, "append", "fail", 15),
       },
       {
         name: "an append whose floor read fails under a full floor",
@@ -6526,6 +6515,14 @@ oracleProperty({
         name: "chat.jsonl resized during a window read",
         enters: ["a window read's file swapped"],
         build: (generated: FaultHistory) => faultAt(generated, "window", "resize", 1),
+      },
+      {
+        // The 5th call is iterateFullHistory's snapshot open of chat.jsonl (openHistorySnapshot):
+        // only a missing file may be skipped there, or the read returns no rows as Ok. Last in the
+        // list, so no seeded draw moves.
+        name: "a full read whose open of chat.jsonl fails",
+        enters: ["a failed read returned Err"],
+        build: (generated: FaultHistory) => faultAt(generated, "full", "fail", 5),
       },
     ],
   },
