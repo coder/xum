@@ -413,13 +413,16 @@ function keyValueSpans(text: string, pattern: RegExp, across?: Span[]): Span[] {
     glueEnd = Math.max(glueEnd, end);
     spans.push({ at, removed: end - at });
     const found = inner.flatMap((value) => keysInsideQuotedValue(text, pattern, value));
-    spans.push(...found);
+    // Loops, not `push(...found)`: a quoted value can hold more keys than a call takes arguments.
+    for (const span of found) spans.push(span);
     if (across !== undefined) {
       OWN_QUOTE_BEHIND_A_CLOSE.lastIndex = at;
       if (!OWN_QUOTE_BEHIND_A_CLOSE.test(text)) across.push({ at, removed: end - at });
       const read = inner.flatMap((value) => keysInsideQuotedValue(text, pattern, value, true));
-      across.push(...read);
-      found.push(...read);
+      for (const span of read) {
+        across.push(span);
+        found.push(span);
+      }
     }
     innerEnd = furthestEnd(found, innerEnd);
   }
