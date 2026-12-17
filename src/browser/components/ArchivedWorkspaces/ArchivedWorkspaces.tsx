@@ -189,6 +189,40 @@ function getSessionTotalCost(usage: SessionUsageFile | undefined): number | unde
   return getTotalCost(aggregated);
 }
 
+/** Anchor just right of the triggering element, for a popover error under it. */
+function popoverAnchor(anchorEl?: HTMLElement): { top: number; left: number } | undefined {
+  const rect = anchorEl?.getBoundingClientRect();
+  return rect ? { top: rect.top + window.scrollY, left: rect.right + 10 } : undefined;
+}
+
+/** Frontend-only search over the row title and name; an empty query keeps every row. */
+function filterRowsByQuery(
+  rows: readonly FrontendWorkspaceMetadata[],
+  query: string
+): FrontendWorkspaceMetadata[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [...rows];
+  const needle = trimmed.toLowerCase();
+  return [...rows].filter((row) => {
+    const title = (row.title ?? row.name).toLowerCase();
+    return title.includes(needle) || row.name.toLowerCase().includes(needle);
+  });
+}
+
+/** Per-row session costs, in one batch call: cached cost or undefined when the usage is unknown. */
+async function fetchSessionCosts(
+  api: APIClient | null | undefined,
+  ids: string[]
+): Promise<Record<string, number | undefined>> {
+  if (!api) return {};
+  const usageData = await api.workspace.getSessionUsageBatch({ workspaceIds: ids });
+  const costs: Record<string, number | undefined> = {};
+  for (const id of ids) {
+    costs[id] = getSessionTotalCost(usageData[id]);
+  }
+  return costs;
+}
+
 /** Add or remove one id from a Set-derived state without mutating the previous set. */
 function membershipOf(prev: Set<string>, id: string, member: boolean): Set<string> {
   const next = new Set(prev);
@@ -222,8 +256,7 @@ async function runKeptWorktreeCleanupAction(
   options: KeptWorktreeCleanupActionOptions
 ): Promise<void> {
   const { liveApi, confirmDialog, workspaceId, anchorEl, reportError } = options;
-  const rect = anchorEl?.getBoundingClientRect();
-  const anchor = rect ? { top: rect.top + window.scrollY, left: rect.right + 10 } : undefined;
+  const anchor = popoverAnchor(anchorEl);
 
   if (!liveApi) {
     reportError(workspaceId, "Not connected to server", anchor);
@@ -473,18 +506,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
 
   // Memoize fetchBatch so the hook doesn't refetch on every local state change.
   const fetchWorkspaceCosts = React.useCallback(
-    async (ids: string[]) => {
-      if (!api) return {};
-
-      const usageData = await api.workspace.getSessionUsageBatch({ workspaceIds: ids });
-
-      // Compute costs from usage data and return as record
-      const costs: Record<string, number | undefined> = {};
-      for (const id of ids) {
-        costs[id] = getSessionTotalCost(usageData[id]);
-      }
-      return costs;
-    },
+    (ids: string[]) => fetchSessionCosts(api, ids),
     [api]
   );
 
@@ -527,14 +549,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
     getHistoryRowCost(workspaceId, foldedByRowId, costsByWorkspace);
 
   // Filter workspaces by search query (frontend-only)
-  const filteredWorkspaces = searchQuery.trim()
-    ? historyRows.filter((ws) => {
-        const query = searchQuery.toLowerCase();
-        const title = (ws.title ?? ws.name).toLowerCase();
-        const name = ws.name.toLowerCase();
-        return title.includes(query) || name.includes(query);
-      })
-    : historyRows;
+  const filteredWorkspaces = filterRowsByQuery(historyRows, searchQuery);
 
   const groupedWorkspaces = groupByTimePeriod(filteredWorkspaces);
   const flatWorkspaces = flattenGrouped(groupedWorkspaces);
