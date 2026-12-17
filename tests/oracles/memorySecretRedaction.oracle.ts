@@ -3700,6 +3700,22 @@ oracleProperty({
           cap: 17,
         }),
       },
+      // An auth scheme inside a key's quoted value is a key name that opens no pair of its own.
+      {
+        name: "a bearer value inside a key's quoted value above a key pair that the cap cuts",
+        enters: ["secret crossing the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          ...generated,
+          head: ["token=", '"', "Bearer ", '"'].map((piece) => PIECES.indexOf(piece)),
+          credential: {
+            shape: shapeNamed("password pair"),
+            body: "bcdfghjklmnpqrstvwxyz012",
+            lead: 0,
+          },
+          tail: [],
+          lineBreak: "\n",
+        }),
+      },
     ],
   },
   resolve: resolveCap,
