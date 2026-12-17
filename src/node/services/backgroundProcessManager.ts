@@ -146,41 +146,54 @@ function narrowSpawnRecordMeta(parsed: unknown): SpawnRecordMeta | null {
   return { pid, status, ...parseSpawnRecordStartTime(parsed), ...parseSpawnRecordIdentity(parsed) };
 }
 
+/** Extra fields needed to reconstruct the two historical writes, not just to probe a PID. */
+function parseMigrationExit(raw: string, id: string) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  const { script, exitCode, exitTime } = parsed;
+  if (parsed.id !== id || typeof script !== "string") return null;
+  if (typeof exitCode !== "number" || typeof exitTime !== "number") return null;
+  return { script, exitCode, exitTime, meta: narrowSpawnRecordMeta(parsed) };
+}
+
+/** Only the exact output of the old exit writer can identify a damaged record's process. */
+function migrationProcess(exited: string, id: string) {
+  const record = parseMigrationExit(exited, id);
+  if (record == null) return null;
+  const { meta, script, exitCode, exitTime } = record;
+  if (meta?.status !== "exited" || meta.pid <= 1 || !meta.identity || meta.startTime == null) {
+    return null;
+  }
+  const { pid, identity, startTime } = meta;
+  const common = { id, pid, identity, script, startTime };
+  const expected = JSON.stringify({ ...common, status: "exited", exitCode, exitTime }, null, 2);
+  return expected === exited ? common : null;
+}
+
 /**
  * Older migrations could open meta.json twice with O_TRUNC before either write. The shorter
  * exit record then left the tail of the initial running record. Recover only that exact byte
  * overlap, and only for a liveness probe: never trust damaged metadata for pruning or killing.
  */
-function overlappingMigration(raw: string, id: string): SpawnRecordMeta | null {
+function overlappingMigration(raw: string, id: string): HolderEvidence | null {
   // JSON.stringify(..., null, 2) puts only the outer closing brace at column zero.
   const end = raw.indexOf("\n}");
   if (end < 0) return null;
   const exited = raw.slice(0, end + 2);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(exited);
-  } catch {
-    return null;
-  }
-  if (!isPlainObject(parsed) || parsed.id !== id || typeof parsed.script !== "string") return null;
-  const meta = narrowSpawnRecordMeta(parsed);
-  if (meta?.status !== "exited" || meta.pid <= 1 || !meta.identity || meta.startTime == null) {
-    return null;
-  }
-  const { pid, identity, startTime } = meta;
-  const { script, exitCode, exitTime } = parsed;
-  if (typeof exitCode !== "number" || typeof exitTime !== "number") return null;
-  const common = { id, pid, identity, script, startTime };
-  if (JSON.stringify({ ...common, status: "exited", exitCode, exitTime }, null, 2) !== exited) {
-    return null;
-  }
+  const common = migrationProcess(exited, id);
+  if (!common) return null;
 
   // A duplicate display name acquired a numeric suffix in the directory and id only.
   const offset = Buffer.byteLength(exited);
   for (const displayName of new Set([id, id.replace(/ \(\d+\)$/, "")])) {
     const running = JSON.stringify({ ...common, status: "running", displayName }, null, 2);
     const tail = Buffer.from(running).subarray(offset);
-    if (tail.length > 0 && tail.toString() === raw.slice(exited.length)) return meta;
+    if (tail.length > 0 && tail.toString() === raw.slice(exited.length)) return common;
   }
   return null;
 }
@@ -3857,16 +3870,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       .readFile(nodePath.join(recordPath, BG_META_FILENAME), "utf-8")
       .catch(() => "");
     const meta = parseSpawnRecordMeta(raw);
-    if (meta == null && hasExit && pidsAreHostNamespace) {
-      const recovered = overlappingMigration(raw, nodePath.basename(recordPath));
-      // Even a complete exit record is not proof that a surviving child has stopped.
-      if (recovered != null) return this.inspectOrphanPid(recovered, recordPath);
+    if (meta == null) {
+      return this.inspectDamagedRecord(recordPath, raw, hasExit && pidsAreHostNamespace);
     }
-    if (meta == null)
-      return {
-        state: "unknown",
-        reason: "Process metadata or exit information is missing or unreadable.",
-      };
     if (["exited", "killed", "failed"].includes(meta.status)) return undefined;
     if (meta.status !== "running")
       return { state: "unknown", reason: "The process status is invalid." };
@@ -3915,11 +3921,26 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     return (await recordStillNamesItsProcess(orphan)) ? orphan : "unknown";
   }
 
+  private async inspectDamagedRecord(
+    recordPath: string,
+    raw: string,
+    hasHostGroupExit: boolean
+  ): Promise<Pick<WorkspaceBackgroundProcessBlocker, "state" | "reason"> | undefined> {
+    if (hasHostGroupExit) {
+      const recovered = overlappingMigration(raw, nodePath.basename(recordPath));
+      // Even a complete exit record is not proof that a surviving child has stopped.
+      if (recovered != null) return this.inspectOrphanPid(recovered, recordPath);
+    }
+    return {
+      state: "unknown",
+      reason: "Process metadata or exit information is missing or unreadable.",
+    };
+  }
+
   private async inspectOrphanPid(
-    meta: SpawnRecordMeta,
+    holder: HolderEvidence,
     recordPath: string
   ): Promise<Pick<WorkspaceBackgroundProcessBlocker, "state" | "reason"> | undefined> {
-    const holder = { pid: meta.pid, identity: meta.identity };
     // Orphan records have no live owner token here, even when a restarted backend reuses their PID.
     const verdict = judgeHolder(holder, false);
     // Only the group shows whether a record that exits with it runs: its leader can exit first,
@@ -3927,14 +3948,14 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     if (verdict.dead || verdict.running === true) {
       if (await recordFileExists(recordPath, BG_PROCESS_GROUP_FILENAME)) {
         return (await groupRuns(holder, verdict.dead))
-          ? { state: "running", reason: `Process group ${meta.pid} still has a running process.` }
+          ? { state: "running", reason: `Process group ${holder.pid} still has a running process.` }
           : undefined;
       }
     }
     if (verdict.dead) return undefined;
     return {
       state: verdict.running ? "running" : "unknown",
-      reason: `Operating-system process ${meta.pid}: ${verdict.why}.`,
+      reason: `Operating-system process ${holder.pid}: ${verdict.why}.`,
     };
   }
 
