@@ -27,43 +27,43 @@ interface ProjectLifecycleHookOptions {
   metadata?: WorkspaceMetadata & Partial<Pick<FrontendWorkspaceMetadata, "namedWorkspacePath">>;
   config: Config;
   secretsStore: Pick<SecretsStore, "getEffectiveSecrets">;
-  /**
-   * Check hook existence only: each candidate still probes `[ -f X ] && [ -x X ]`, but instead of
-   * executing the hook it prints a marker the result reports. Lets a caller record durable state
-   * (the need-to-re-init marker) BEFORE a cleanup hook can partially succeed.
-   */
-  probeOnly?: boolean;
 }
 
 /** The projects whose checkout holds an executable hook for this invocation. */
 export interface ProjectLifecycleHookResult {
   ranProjects: string[];
+  /**
+   * Projects whose hook ran and exited non-zero, or whose execution threw. Cleanup callers refuse
+   * to report success while this is non-empty; archive and delete log it only.
+   */
+  failedProjects: string[];
 }
 
 /** Run project cleanup before the lifecycle operation removes its checkout or stops its runtime. */
 export async function runProjectLifecycleHook(
   options: ProjectLifecycleHookOptions
 ): Promise<ProjectLifecycleHookResult> {
-  if (projectAutomationDisabled()) return { ranProjects: [] };
+  if (projectAutomationDisabled()) return { ranProjects: [], failedProjects: [] };
 
   try {
     const metadata =
       options.metadata ?? (await options.config.getWorkspaceMetadataById(options.workspaceId));
     if (!metadata || metadata.kind === "scratch" || metadata.taskIsolation === "none")
-      return { ranProjects: [] };
+      return { ranProjects: [], failedProjects: [] };
     if (
       options.hook === "archive" &&
       isWorkspaceArchived(metadata.archivedAt, metadata.unarchivedAt)
     ) {
-      return { ranProjects: [] };
+      return { ranProjects: [], failedProjects: [] };
     }
     const config = options.config.loadConfigOrDefault();
     if (!isWorkspaceTrustedForSharedExecution(metadata, config.projects)) {
-      return { ranProjects: [] };
+      return { ranProjects: [], failedProjects: [] };
     }
 
     const workspacePath = metadata.namedWorkspacePath ?? options.workspacePath;
     const ranProjects: string[] = [];
+    const failedProjects: string[] = [];
     for (const project of getProjects(metadata)) {
       try {
         const runtime = createRuntime(metadata.runtimeConfig, {
@@ -101,8 +101,7 @@ export async function runProjectLifecycleHook(
           candidates
             .map((candidate, index) => {
               const hookPath = shellQuote(candidate);
-              const execTarget = options.probeOnly ? "true" : `exec ${hookPath}`;
-              return `${index === 0 ? "if" : "elif"} [ -f ${hookPath} ] && [ -x ${hookPath} ]; then echo ${XUM_LIFECYCLE_HOOK_RAN_MARKER}; ${execTarget}`;
+              return `${index === 0 ? "if" : "elif"} [ -f ${hookPath} ] && [ -x ${hookPath} ]; then echo ${XUM_LIFECYCLE_HOOK_RAN_MARKER}; exec ${hookPath}`;
             })
             .join("; ") + "; fi";
         const result = await execBuffered(runtime, command, {
@@ -125,7 +124,13 @@ export async function runProjectLifecycleHook(
           forcePTY: true,
           maxOutputBytes: WORKSPACE_LIFECYCLE_HOOK_MAX_OUTPUT_BYTES,
         });
-        if (result.exitCode !== 0) {
+        const ran = result.stdout.includes(XUM_LIFECYCLE_HOOK_RAN_MARKER);
+        if (ran) {
+          ranProjects.push(project.projectPath);
+        }
+        if (ran && result.exitCode !== 0) {
+          // A missing hook exits 0 without the marker; only a hook that ran can fail the pass.
+          failedProjects.push(project.projectPath);
           log.warn("Project lifecycle hook failed", {
             workspaceId: metadata.id,
             projectPath: project.projectPath,
@@ -134,11 +139,9 @@ export async function runProjectLifecycleHook(
             stderr: result.stderr,
           });
         }
-        if (result.stdout.includes(XUM_LIFECYCLE_HOOK_RAN_MARKER)) {
-          ranProjects.push(project.projectPath);
-        }
       } catch (error) {
         // Cleanup remains available when a hook fails or its checkout no longer exists.
+        failedProjects.push(project.projectPath);
         log.warn("Project lifecycle hook could not run", {
           workspaceId: metadata.id,
           projectPath: project.projectPath,
@@ -147,13 +150,13 @@ export async function runProjectLifecycleHook(
         });
       }
     }
-    return { ranProjects };
+    return { ranProjects, failedProjects };
   } catch (error) {
     log.warn("Project lifecycle hook setup failed", {
       workspaceId: options.workspaceId,
       hook: options.hook,
       error: getErrorMessage(error),
     });
-    return { ranProjects: [] };
+    return { ranProjects: [], failedProjects: [] };
   }
 }

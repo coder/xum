@@ -520,6 +520,7 @@ import { runProjectLifecycleHook } from "@/node/services/projectLifecycleHooks";
 import {
   decideKeptWorktreeCleanup,
   KeptWorktreeCleanupRunner,
+  verifyCleanupCheckoutOwnership,
 } from "@/node/services/keptWorktreeCleanup";
 import {
   measureWorkspaceStorage,
@@ -13702,8 +13703,9 @@ export class WorkspaceService
         return Err(decision.reason);
       }
 
-      const ran = await this.runCleanupForEligibleWorkspace(workspaceMetadata);
-      return Ok(ran ? { ran: true } : { ran: false, skipped: true });
+      const outcome = await this.runCleanupForEligibleWorkspace(workspaceMetadata);
+      if (!outcome.success) return Err(outcome.error);
+      return outcome.data.ran ? Ok({ ran: true }) : Ok({ ran: false, skipped: true });
     } catch (error) {
       const message = getErrorMessage(error);
       return Err(`Failed to clean workspace: ${message}`);
@@ -13718,9 +13720,12 @@ export class WorkspaceService
   }
 
   /**
-   * Run `.xum/cleanup` hooks for an archived kept worktree whose archive already holds the
-   * structural mutation gate (called from the afterArchive hook path). Best-effort: archive stays
-   * successful, and a failed hook leaves the pending-reinit marker so the next unarchive re-inits.
+   * Run `.xum/cleanup` hooks for an archived kept worktree whose archive already released the
+   * structural mutation gate (called from the afterArchive hook path). This pass acquires its own
+   * gate: the archive path releases the gate BEFORE afterArchive hooks run, so cleanup serializes
+   * against concurrent structural mutations like any other pass. Best-effort: archive stays
+   * successful, a refused gate or a failed hook is logged, and the pending-reinit marker (set
+   * before the hooks ran) makes the next unarchive re-init.
    */
   async cleanupForArchivedWorkspace(
     workspaceId: string,
@@ -13729,7 +13734,33 @@ export class WorkspaceService
     const decision = decideKeptWorktreeCleanup(metadata);
     if (!decision.eligible) return;
     try {
-      await this.runCleanupForEligibleWorkspace({ ...metadata });
+      const gate = await this.acquireStructuralMutationGate(workspaceId, {
+        ignoreKinds: new Set(),
+        backgroundProcesses: "refuse",
+      });
+      if (!gate.success) {
+        log.warn("Skipping kept-worktree cleanup after archive: gate unavailable", {
+          workspaceId,
+          reason: gate.error,
+        });
+        return;
+      }
+      try {
+        const outcome = await this.runCleanupForEligibleWorkspace({ ...metadata });
+        if (!outcome.success) {
+          log.warn("Kept-worktree cleanup after archive failed", {
+            workspaceId,
+            error: outcome.error,
+          });
+        }
+      } finally {
+        await gate.data().catch((error: unknown) => {
+          log.warn("Failed to release the mutation gate after archive cleanup", {
+            workspaceId,
+            error: getErrorMessage(error),
+          });
+        });
+      }
     } catch (error) {
       log.warn("Kept-worktree cleanup after archive failed", {
         workspaceId,
@@ -13739,23 +13770,32 @@ export class WorkspaceService
   }
 
   /**
-   * Shared cleanup pass: prove a hook exists, durably mark the workspace pending-reinit, then run
-   * the hooks. Returns whether any hook ran; a workspace with no cleanup hook is skipped cleanly
-   * (and never marked).
+   * Shared cleanup pass: verify the checkout is the managed worktree, prove a hook exists, durably
+   * mark the workspace pending-reinit, then run the hooks. A workspace with no cleanup hook is
+   * skipped cleanly (and never marked); a refused checkout or a failed hook is an Err and the
+   * marker stays so the next unarchive re-inits.
    */
-  private async runCleanupForEligibleWorkspace(metadata: WorkspaceMetadata): Promise<boolean> {
+  private async runCleanupForEligibleWorkspace(
+    metadata: WorkspaceMetadata
+  ): Promise<Result<{ ran: boolean }>> {
+    const ownership = await verifyCleanupCheckoutOwnership(metadata);
+    if (!ownership.success) return Err(ownership.error);
+
     const runner = new KeptWorktreeCleanupRunner(this.config, this.secretsStore);
     const probe = await runner.probe(metadata);
     if (probe.ranProjects.length === 0) {
       log.debug("Skipping kept-worktree cleanup: no project has a .xum/cleanup hook", {
         workspaceId: metadata.id,
       });
-      return false;
+      return Ok({ ran: false });
     }
     // BEFORE the hooks can partially succeed: a crash mid-cleanup must still re-init on reuse.
     await this.setWorkspaceCleanupStatus(metadata.id, "pending-reinit");
-    await runner.run(metadata);
-    return true;
+    const result = await runner.run(metadata);
+    if (result.failedProjects.length > 0) {
+      return Err(`Cleanup hook failed for: ${result.failedProjects.join(", ")}`);
+    }
+    return Ok({ ran: true });
   }
 
   /** Persist the workspace's cleanup marker under the serialized editConfig queue. */
@@ -13780,18 +13820,12 @@ export class WorkspaceService
     await this.emitCurrentWorkspaceMetadata(workspaceId);
   }
 
-  async hasPendingKeptInitMarker(workspaceId: string): Promise<boolean> {
-    const metadata = await this.config.getWorkspaceMetadataById(workspaceId, {
-      probeCheckouts: false,
-    });
-    return metadata?.cleanupStatus === "pending-reinit";
-  }
-
   /**
    * Re-run normal initialization once for a kept archived workspace whose cleanup may have
    * removed generated outputs (cleanupStatus "pending-reinit"). Called from the afterUnarchive
-   * hook path; skips workspaces that never need it. The marker is cleared before init starts so
-   * a failed init surfaces with a retry instead of looping.
+   * hook path; skips workspaces that never need it. The marker is cleared only after init settles
+   * successfully: a failed or vanished init keeps it so the next unarchive retries instead of
+   * leaving a workspace that looks ready with its generated outputs gone.
    */
   async reinitKeptWorkspaceAfterUnarchive(
     workspaceId: string,
@@ -13810,8 +13844,40 @@ export class WorkspaceService
       return Ok(undefined);
     }
 
-    await this.setWorkspaceCleanupStatus(workspaceId, undefined);
-    return await this.startKeptWorkspaceInit(workspaceId, live);
+    const started = this.startKeptWorkspaceInit(workspaceId, live);
+    this.clearCleanupMarkerAfterVerifiedInit(workspaceId);
+    return started;
+  }
+
+  /**
+   * Clears the pending-reinit marker once THIS re-init reports success through the init-end
+   * event, which fires only after endInit's final status write landed. A failed init keeps the
+   * marker, so the next unarchive retries instead of presenting a workspace whose generated
+   * outputs were removed by cleanup.
+   */
+  private clearCleanupMarkerAfterVerifiedInit(workspaceId: string): void {
+    const onInitEnd = (event: unknown): void => {
+      if (!isWorkspaceEvent(event) || event.workspaceId !== workspaceId) {
+        return;
+      }
+      this.initStateManager.off("init-end", onInitEnd);
+      if ("exitCode" in event && event.exitCode === 0) {
+        void this.setWorkspaceCleanupStatus(workspaceId, undefined);
+      }
+    };
+    this.initStateManager.on("init-end", onInitEnd);
+    // If the init vanished without reaching endInit (the workspace was removed mid-init), drop
+    // the listener once its settlement promise is gone so it cannot leak past the re-init.
+    void this.retainInitSettlementDrained(workspaceId).then(() => {
+      const status = this.initStateManager.getInitState(workspaceId)?.status;
+      if (status !== "running") {
+        this.initStateManager.off("init-end", onInitEnd);
+      }
+    });
+  }
+
+  private retainInitSettlementDrained(workspaceId: string): Promise<unknown> {
+    return this.initSettlementPromises.get(workspaceId) ?? Promise.resolve();
   }
 
   /**
@@ -13875,19 +13941,37 @@ export class WorkspaceService
     return Ok(undefined);
   }
 
+  /**
+   * Measures checkout disk usage for the requested workspaces. Only managed worktree checkouts are
+   * measured: other runtimes (remote, devcontainer) have no local tree to walk and report
+   * "unsupported". Side chats that share a checkout are deduped by resolved path so one walk
+   * serves every id that maps to it.
+   */
   async getStorageStatuses(
     workspaceIds: readonly string[]
   ): Promise<Record<string, WorkspaceStorageInfo>> {
     const statuses: Record<string, WorkspaceStorageInfo> = {};
     const allMetadata = await this.config.getAllWorkspaceMetadata({ probeCheckouts: false });
+    const byId = new Map(allMetadata.map((metadata) => [metadata.id, metadata]));
+    const measurements = new Map<string, Promise<WorkspaceStorageInfo>>();
     await Promise.all(
       workspaceIds.map(async (workspaceId) => {
-        const metadata = allMetadata.find((candidate) => candidate.id === workspaceId);
+        const metadata = byId.get(workspaceId);
         if (!metadata || typeof metadata.namedWorkspacePath !== "string") {
           statuses[workspaceId] = { status: "missing" };
           return;
         }
-        statuses[workspaceId] = await measureWorkspaceStorage(metadata.namedWorkspacePath);
+        if (!isWorktreeRuntime(metadata.runtimeConfig)) {
+          statuses[workspaceId] = { status: "unsupported" };
+          return;
+        }
+        const checkoutPath = path.resolve(metadata.namedWorkspacePath);
+        let measurement = measurements.get(checkoutPath);
+        if (!measurement) {
+          measurement = measureWorkspaceStorage(checkoutPath);
+          measurements.set(checkoutPath, measurement);
+        }
+        statuses[workspaceId] = await measurement;
       })
     );
     return statuses;

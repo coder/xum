@@ -436,7 +436,7 @@ export const WorkspaceConfigSchema = z.object({
     description:
       "Durable restore metadata captured before archive-time worktree deletion. Present only while an archived snapshot is awaiting restore.",
   }),
-  cleanupStatus: z.enum(["clean", "pending-reinit"]).optional().meta({
+  cleanupStatus: z.enum(["pending-reinit"]).optional().meta({
     description:
       'Kept-worktree cleanup marker. "pending-reinit" means a cleanup pass may have removed cached/generated outputs and the workspace must run a normal initialization once before dependent work.',
   }),

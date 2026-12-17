@@ -406,7 +406,7 @@ export const WorkspaceMetadataSchema = z.object({
     description:
       "ISO 8601 timestamp when workspace was last unarchived. Used for recency calculation to bump restored workspaces to top.",
   }),
-  cleanupStatus: z.enum(["clean", "pending-reinit"]).optional().meta({
+  cleanupStatus: z.enum(["pending-reinit"]).optional().meta({
     description:
       'Kept-worktree cleanup marker. "pending-reinit" means a cleanup pass may have removed cached/generated outputs and the workspace must run a normal initialization once before dependent work.',
   }),
