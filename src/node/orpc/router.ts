@@ -1718,14 +1718,14 @@ export const router = (authToken?: string) => {
         get: t
           .input(schemas.projects.idleCleanup.get.input)
           .output(schemas.projects.idleCleanup.get.output)
-          .handler(({ context, input }) => ({
-            hours: context.projectService.getIdleCleanupHours(input.projectPath),
-          })),
+          .handler(({ context, input }) =>
+            context.projectService.getIdleCleanupPolicy(input.projectPath)
+          ),
         set: t
           .input(schemas.projects.idleCleanup.set.input)
           .output(schemas.projects.idleCleanup.set.output)
           .handler(({ context, input }) =>
-            context.projectService.setIdleCleanupHours(input.projectPath, input.hours)
+            context.projectService.setIdleCleanupPolicy(input.projectPath, input.hours, input.mode)
           ),
       },
       subProjects: {

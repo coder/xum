@@ -67,6 +67,7 @@ import type {
 
 import { ArchiveBehaviorSettings } from "./ArchiveBehaviorSettings";
 import { DefaultProjectDirSetting } from "./DefaultProjectDirSetting";
+import { WorktreeCleanupSettings } from "./WorktreeCleanupSettings";
 import {
   SETTINGS_CARD_CLASS,
   SETTINGS_GROUP_CARD_CLASS,
@@ -894,6 +895,11 @@ export function RuntimesSection() {
           to sit in General. They apply to every project, whatever the scope above shows. */}
       <ArchiveBehaviorSettings />
       <DefaultProjectDirSetting />
+      {/* Per-project trigger policy for the cleanup of archived kept worktrees. */}
+      <div className={SETTINGS_CARD_CLASS}>
+        <SettingsMark id="worktree-cleanup" />
+        <WorktreeCleanupSettings />
+      </div>
     </div>
   );
 }

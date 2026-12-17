@@ -26,6 +26,7 @@ import {
 import { OpenAIReasoningModeSchema, ThinkingLevelSchema } from "@/common/types/thinking";
 import { BackgroundWorkAttentionPolicySchema } from "@/common/types/backgroundWorkAttention";
 import { z } from "zod";
+import { WORKTREE_CLEANUP_MODES } from "@/common/config/worktreeCleanupMode";
 import { ServiceTierSchema } from "../config/schemas/providersConfig";
 
 import { RuntimeEnablementIdSchema } from "./ids";
@@ -489,6 +490,10 @@ export const ProjectConfigSchema = z.object({
   idleCleanupHours: z.number().min(1).nullable().optional().meta({
     description:
       "Hours of inactivity before running the project's .xum/cleanup hook on archived kept worktrees. null/undefined = disabled.",
+  }),
+  worktreeCleanupMode: z.enum(WORKTREE_CLEANUP_MODES).nullable().optional().meta({
+    description:
+      'When the project\'s .xum/cleanup hook runs on archived kept worktrees. null/undefined = "manual" (only the explicit action).',
   }),
   runtimeEnablement: RuntimeEnablementOverridesSchema.optional().meta({
     description: "Runtime enablement overrides (store `false` only to keep config.json minimal)",

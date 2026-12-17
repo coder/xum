@@ -522,6 +522,7 @@ import {
   KeptWorktreeCleanupRunner,
   verifyCleanupCheckoutOwnership,
 } from "@/node/services/keptWorktreeCleanup";
+import { resolveWorktreeCleanupMode } from "@/common/config/worktreeCleanupMode";
 import {
   measureWorkspaceStorage,
   type WorkspaceStorageInfo,
@@ -13721,6 +13722,7 @@ export class WorkspaceService
   ): Promise<void> {
     const decision = decideKeptWorktreeCleanup(metadata);
     if (!decision.eligible) return;
+    if (!this.archiveCleanupEnabled(metadata.projectPath)) return;
     try {
       const gate = await this.acquireStructuralMutationGate(workspaceId, {
         ignoreKinds: new Set(),
@@ -13757,7 +13759,23 @@ export class WorkspaceService
     }
   }
 
-  /** Loads the workspace for a manual cleanup and refuses anything but an eligible archived kept worktree. */
+  /**
+   * Whether this project's policy runs the cleanup automatically when archiving: only the
+   * explicit "on-archive" mode does. The default "manual" keeps the checkout as archived,
+   * and "idle" leaves the checkout to the idle sweep instead.
+   */
+  private archiveCleanupEnabled(projectPath: string): boolean {
+    try {
+      const project = this.config.loadConfigOrDefault().projects.get(projectPath);
+      return resolveWorktreeCleanupMode(project?.worktreeCleanupMode) === "on-archive";
+    } catch (error) {
+      log.warn("Failed to read the kept-worktree cleanup policy; not cleaning after archive", {
+        projectPath,
+        error: getErrorMessage(error),
+      });
+      return false;
+    }
+  } /** Loads the workspace for a manual cleanup and refuses anything but an eligible archived kept worktree. */
   private async archivedCleanupTarget(workspaceId: string): Promise<Result<WorkspaceMetadata>> {
     const allMetadata = await this.config.getAllWorkspaceMetadata();
     const workspaceMetadata = allMetadata.find((metadata) => metadata.id === workspaceId);

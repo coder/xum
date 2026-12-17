@@ -3,7 +3,8 @@ import assert from "@/common/utils/assert";
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import { isWorktreeRuntime } from "@/common/types/runtime";
 import { findWorkspaceEntry } from "./taskUtils";
-import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
+import type { Config, ProjectConfig, Workspace as WorkspaceConfigEntry } from "@/node/config";
+import { resolveWorktreeCleanupMode } from "@/common/config/worktreeCleanupMode";
 import { defaultEffectRunner, type EffectRunner } from "./di/effectRunner";
 import type { HistoryService } from "./historyService";
 import type { ExtensionMetadataService } from "./ExtensionMetadataService";
@@ -474,24 +475,39 @@ export class IdleCleanupService {
     try {
       const projectsConfig = this.config.loadConfigOrDefault();
       const now = Date.now();
-
-      for (const [, projectConfig] of projectsConfig.projects) {
-        const idleHours = projectConfig.idleCleanupHours;
-        if (idleHours == null || idleHours < 1) continue;
-        const thresholdMs = idleHours * HOURS_TO_MS;
-
-        for (const workspace of projectConfig.workspaces) {
-          const workspaceId = workspace.id ?? workspace.name;
-          if (!workspaceId) continue;
-          try {
-            await this.checkWorkspace(workspaceId, workspace, thresholdMs, now);
-          } catch (error) {
-            log.error("Idle cleanup check failed", { workspaceId, error });
-          }
+      for (const [projectPath, projectConfig] of projectsConfig.projects) {
+        try {
+          await this.checkProject(projectConfig, now);
+        } catch (error) {
+          log.error("Idle cleanup project check failed", {
+            projectPath,
+            error,
+          });
         }
       }
     } finally {
       this.isChecking = false;
+    }
+  }
+
+  /**
+   * Sweep one project's workspaces. The idle trigger requires the project's explicit opt-in:
+   * cleanup mode "idle" (the default "manual" never sweeps) and hours >= 1.
+   */
+  private async checkProject(projectConfig: ProjectConfig, now: number): Promise<void> {
+    if (resolveWorktreeCleanupMode(projectConfig.worktreeCleanupMode) !== "idle") return;
+    const idleHours = projectConfig.idleCleanupHours;
+    if (idleHours == null || idleHours < 1) return;
+
+    const thresholdMs = idleHours * HOURS_TO_MS;
+    for (const workspace of projectConfig.workspaces) {
+      const workspaceId = workspace.id ?? workspace.name;
+      if (!workspaceId) continue;
+      try {
+        await this.checkWorkspace(workspaceId, workspace, thresholdMs, now);
+      } catch (error) {
+        log.error("Idle cleanup check failed", { workspaceId, error });
+      }
     }
   }
 
