@@ -84,6 +84,41 @@ final class ComposerLayoutUAT: XCTestCase {
         XCTAssertFalse(field.exists)
     }
 
+    func testReadableChatAcrossWideWindowRotations() throws {
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        defer { device.orientation = original }
+        device.orientation = .landscapeLeft
+        let app = demoChat()
+        try XCTSkipUnless(app.frame.width >= 1160, "Run in a full-size tablet window")
+        let hide = app.buttons["Hide sidebar"].firstMatch
+        if !hide.exists { app.buttons["Show sidebar"].firstMatch.tap() }
+        XCTAssertTrue(hide.waitForExistence(timeout: 5))
+
+        func checkColumn(_ name: String) throws {
+            let send = app.buttons["Send"].firstMatch
+            XCTAssertTrue(send.waitForExistence(timeout: 5))
+            let chat = try XCTUnwrap(app.collectionViews.allElementsBoundByIndex.first {
+                $0.frame.contains(CGPoint(x: send.frame.midX, y: app.frame.midY))
+            })
+            let cell = chat.cells.firstMatch
+            XCTAssertTrue(cell.waitForExistence(timeout: 5))
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = name
+            shot.lifetime = .keepAlways
+            add(shot)
+            XCTAssertEqual(cell.frame.width, 720, accuracy: 1)
+            XCTAssertEqual(cell.frame.midX, chat.frame.midX, accuracy: 1)
+            XCTAssertLessThanOrEqual(send.frame.maxX, cell.frame.maxX + 1)
+        }
+
+        try checkColumn("Landscape with sidebar")
+        device.orientation = .portrait
+        if hide.exists { hide.tap() }
+        XCTAssertTrue(app.buttons["Show sidebar"].firstMatch.waitForExistence(timeout: 5))
+        try checkColumn("Portrait without sidebar")
+    }
+
     func testComposerReservesSeparateTouchTargets() {
         let app = demoChat()
         let attach = app.buttons["Attach"]
