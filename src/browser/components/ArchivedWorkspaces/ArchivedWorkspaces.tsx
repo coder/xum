@@ -8,8 +8,11 @@ import type {
 } from "@/common/types/workspace";
 import { isWorktreeRuntime } from "@/common/types/runtime";
 import { getErrorMessage } from "@/common/utils/errors";
-import { useAPI, useLiveAPI } from "@/browser/contexts/API";
-import { useConfirmDialog } from "@/browser/contexts/ConfirmDialogContext";
+import { useAPI, useLiveAPI, type APIClient } from "@/browser/contexts/API";
+import {
+  useConfirmDialog,
+  type ConfirmDialogOptions,
+} from "@/browser/contexts/ConfirmDialogContext";
 import { confirmAndRemoveWorkspace } from "@/browser/utils/confirmAndRemoveWorkspace";
 import {
   useOptionalWorkspaceMetadata,
@@ -184,6 +187,76 @@ function getSessionTotalCost(usage: SessionUsageFile | undefined): number | unde
   if (!usage) return undefined;
   const aggregated = sumUsageHistory(Object.values(usage.byModel));
   return getTotalCost(aggregated);
+}
+
+/** Add or remove one id from a Set-derived state without mutating the previous set. */
+function membershipOf(prev: Set<string>, id: string, member: boolean): Set<string> {
+  const next = new Set(prev);
+  if (member) next.add(id);
+  else next.delete(id);
+  return next;
+}
+
+interface KeptWorktreeCleanupActionOptions {
+  liveApi: APIClient | null;
+  confirmDialog: (opts: ConfirmDialogOptions) => Promise<boolean>;
+  workspaceId: string;
+  anchorEl?: HTMLElement;
+  reportError: (
+    workspaceId: string,
+    message: string,
+    anchor?: { top: number; left: number }
+  ) => void;
+  onBusyChange: (busy: boolean) => void;
+  /** The cleanup ran hooks: drop the cached measurement so the row refetches it. */
+  onMeasured: () => void;
+  onChanged: () => void;
+}
+
+/**
+ * Runs one kept checkout's .xum/cleanup hooks through the live API. The hook executes the
+ * project's .xum/cleanup code inside the checkout, so the user confirms the run explicitly
+ * instead of one click removing files; cancelling never calls it.
+ */
+async function runKeptWorktreeCleanupAction(
+  options: KeptWorktreeCleanupActionOptions
+): Promise<void> {
+  const { liveApi, confirmDialog, workspaceId, anchorEl, reportError } = options;
+  const rect = anchorEl?.getBoundingClientRect();
+  const anchor = rect ? { top: rect.top + window.scrollY, left: rect.right + 10 } : undefined;
+
+  if (!liveApi) {
+    reportError(workspaceId, "Not connected to server", anchor);
+    return;
+  }
+
+  const confirmed = await confirmDialog({
+    title: "Run the cleanup hook?",
+    description:
+      "This runs the project's .xum/cleanup script in the kept checkout to remove the generated outputs it declares (such as node_modules). The script executes as project code, so only run it for projects you trust.",
+    confirmLabel: "Run cleanup",
+  });
+  if (!confirmed) return;
+
+  options.onBusyChange(true);
+  try {
+    const result = await liveApi.workspace.runCleanup({ workspaceId });
+    if (result.success) {
+      if (result.data.ran) {
+        options.onMeasured();
+      } else {
+        reportError(workspaceId, "No .xum/cleanup hooks ran for this workspace", anchor);
+      }
+      options.onChanged();
+      return;
+    }
+
+    reportError(workspaceId, result.error ?? "Failed to clean workspace", anchor);
+  } catch (error) {
+    reportError(workspaceId, getErrorMessage(error), anchor);
+  } finally {
+    options.onBusyChange(false);
+  }
 }
 
 /** Cost badge component with size variants for different scopes.
@@ -779,61 +852,23 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
 
   // Runs the workspace's .xum/cleanup hooks (generated outputs such as node_modules) in its kept
   // worktree. The backend re-initializes generated outputs on unarchive, so nothing else is needed.
-  const handleRunCleanup = async (workspaceId: string, anchorEl?: HTMLElement) => {
-    const rect = anchorEl?.getBoundingClientRect();
-    const anchor = rect ? { top: rect.top + window.scrollY, left: rect.right + 10 } : undefined;
-
-    if (!liveApi) {
-      cleanupError.showError(workspaceId, "Not connected to server", anchor);
-      return;
-    }
-
-    // The hook executes the project's .xum/cleanup code inside the checkout, so the user
-    // confirms the run explicitly instead of one click removing files.
-    const confirmed = await confirmDialog({
-      title: "Run the cleanup hook?",
-      description:
-        "This runs the project's .xum/cleanup script in the kept checkout to remove the generated outputs it declares (such as node_modules). The script executes as project code, so only run it for projects you trust.",
-      confirmLabel: "Run cleanup",
+  const handleRunCleanup = (workspaceId: string, anchorEl?: HTMLElement) =>
+    runKeptWorktreeCleanupAction({
+      liveApi,
+      confirmDialog,
+      workspaceId,
+      anchorEl,
+      reportError: cleanupError.showError,
+      onBusyChange: (busy) => {
+        setProcessingIds((prev) => membershipOf(prev, workspaceId, busy));
+        setCleaningIds((prev) => membershipOf(prev, workspaceId, busy));
+      },
+      onMeasured: () => {
+        workspaceStorageCache.remove(workspaceId);
+        refreshStorageStatuses();
+      },
+      onChanged: () => onWorkspacesChanged?.(),
     });
-    if (!confirmed) return;
-
-    setProcessingIds((prev) => new Set(prev).add(workspaceId));
-    setCleaningIds((prev) => new Set(prev).add(workspaceId));
-    try {
-      const result = await liveApi.workspace.runCleanup({ workspaceId });
-      if (result.success) {
-        if (result.data.ran) {
-          // Drop the cached measurement and refetch, so the row shows the freed space.
-          workspaceStorageCache.remove(workspaceId);
-          refreshStorageStatuses();
-        } else {
-          cleanupError.showError(
-            workspaceId,
-            "No .xum/cleanup hooks ran for this workspace",
-            anchor
-          );
-        }
-        onWorkspacesChanged?.();
-        return;
-      }
-
-      cleanupError.showError(workspaceId, result.error ?? "Failed to clean workspace", anchor);
-    } catch (error) {
-      cleanupError.showError(workspaceId, getErrorMessage(error), anchor);
-    } finally {
-      setCleaningIds((prev) => {
-        const next = new Set(prev);
-        next.delete(workspaceId);
-        return next;
-      });
-      setProcessingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(workspaceId);
-        return next;
-      });
-    }
-  };
 
   const handleDelete = async (workspaceId: string, options?: { bypassForceConfirm?: boolean }) => {
     setProcessingIds((prev) => new Set(prev).add(workspaceId));
