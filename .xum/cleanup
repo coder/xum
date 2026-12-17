@@ -40,13 +40,21 @@ has_symlink_component() {
 		if [[ -L "$accumulated" ]]; then
 			return 0
 		fi
-	done < <(printf '%s' "$target" | tr '/' '\n')
+	done < <(printf '%s\n' "$target" | tr '/' '\n')
 	return 1
 }
 
 removed=0
+failed=0
 for target in "${targets[@]}"; do
 	if [[ ! -e "$target" ]]; then
+		continue
+	fi
+
+	# Refuse anything that is not a real directory: a file, a symlink, or a
+	# symlink's target reached through one must never be rm -rf'd.
+	if [[ -L "$target" || ! -d "$target" ]]; then
+		echo "xum-cleanup: skipping $target: not a real directory" >&2
 		continue
 	fi
 
@@ -59,17 +67,35 @@ for target in "${targets[@]}"; do
 	# tracked files anywhere under it (an ignored directory can still hold a
 	# force-added tracked file).
 	if ! git check-ignore -q -- "$target"; then
+		check_status=$?
+		# git's own failure (2+) is not "not ignored": refuse rather than guess,
+		# and count the pass as failed so the caller can re-run it.
+		if [[ "$check_status" -ge 2 ]]; then
+			echo "xum-cleanup: git check-ignore failed for $target (exit $check_status)" >&2
+			failed=$((failed + 1))
+			continue
+		fi
 		echo "xum-cleanup: skipping $target: not git-ignored and not on the allow-list's safe path" >&2
 		continue
 	fi
-	if [[ -n "$(git ls-files -- "$target" | head -n 1)" ]]; then
+	if ! ls_files="$(git ls-files -- "$target" 2>/dev/null)"; then
+		echo "xum-cleanup: git ls-files failed for $target" >&2
+		failed=$((failed + 1))
+		continue
+	fi
+	if [[ -n "$(printf '%s' "$ls_files" | head -n 1)" ]]; then
 		echo "xum-cleanup: skipping $target: contains tracked files" >&2
 		continue
 	fi
 
 	echo "xum-cleanup: removing $target"
-	rm -rf -- "$target"
+	if ! rm -rf -- "$target"; then
+		echo "xum-cleanup: failed to remove $target" >&2
+		failed=$((failed + 1))
+		continue
+	fi
 	removed=$((removed + 1))
 done
 
 echo "xum-cleanup: done (removed $removed target(s))"
+exit "$failed"

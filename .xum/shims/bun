@@ -46,6 +46,13 @@ root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
 [[ -n "$root" ]] || root="$PWD"
 provision_script="$shim_dir/provision-deps.sh"
 
+# No arguments (or only global flags such as --version/--help/-e) reach the real
+# bun untouched: they never read node_modules, so they must not pay an install,
+# and `bun --version` in particular runs in every shell's tool_env pin check.
+if (( $# == 0 )) || [[ "${1:-}" == -* ]]; then
+  exec "$real_bun" "$@"
+fi
+
 # Dependency-mutating commands must always reach the real bun untouched, but
 # under the shared install lock: racing a concurrent first-use provisioning
 # corrupts both installs (EEXIST link failures).

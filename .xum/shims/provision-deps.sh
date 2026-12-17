@@ -51,6 +51,21 @@ lock_acquired_at() {
   fi
 }
 
+# Only the pid recorded in the lock may release it: another process releasing
+# unconditionally could drop the lock out from under a live installer, whose
+# next write would then run outside any serialization.
+lock_owner_matches() {
+  [[ -f "$lock_dir/owner" ]] || return 1
+  [[ "$(cat "$lock_dir/owner" 2>/dev/null)" == "$$" ]]
+}
+
+lock_holder_alive() {
+  local owner
+  owner="$(cat "$lock_dir/owner" 2>/dev/null || true)"
+  [[ -n "$owner" ]] || return 0
+  kill -0 "$owner" 2>/dev/null
+}
+
 lock_is_stale() {
   local now acquired
   now="$(date +%s)"
@@ -59,6 +74,7 @@ lock_is_stale() {
 }
 
 release_lock() {
+  lock_owner_matches || return 0
   rm -rf "$lock_dir"
 }
 
@@ -68,6 +84,10 @@ acquire_lock() {
   local waited=0
   mkdir -p "$root/node_modules" 2>/dev/null || true
   while ! mkdir "$lock_dir" 2>/dev/null; do
+    if ! lock_holder_alive && rm -rf "$lock_dir"; then
+      echo "dependency install lock: taking over a lock whose holder exited" >&2
+      continue
+    fi
     if lock_is_stale; then
       echo "dependency install lock: taking over a stale lock" >&2
       rm -rf "$lock_dir"
@@ -79,10 +99,15 @@ acquire_lock() {
     sleep 1
     waited=$((waited + 1))
   done
+  echo "$$" > "$lock_dir/owner"
   date +%s > "$lock_dir/acquired-at"
 }
 
 provision() {
+  if [[ ! -f "$package_json" ]]; then
+    # Not a dependency-bearing project: no sentinel to maintain, no install.
+    return 0
+  fi
   while true; do
     if ! needs_install; then
       return 0

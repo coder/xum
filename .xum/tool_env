@@ -181,7 +181,9 @@ xum_use_pinned_bun() {
 	echo "warning: bun on PATH is not the pinned ${pin} (.tool-versions); run 'mise install bun@${pin}'" >&2
 }
 xum_use_pinned_bun
-unset xum_checkout_root
+if [[ -n "${xum_checkout_root:-}" ]]; then
+	unset xum_checkout_root
+fi
 
 if [[ -n "${XUM_VENDORED_BIN_DIR:-}" ]]; then
 	export PATH="${XUM_VENDORED_BIN_DIR}:${PATH}"
@@ -190,11 +192,14 @@ elif [[ -d "${HOME}/.xum/bin" ]]; then
 fi
 
 # Lazy dependency provisioning: a direct `bun` call in a tool shell goes through
-# the repo's shim, which installs via the node_modules/.installed sentinel on
-# first use. After the pinned-bun setup, so the shim resolves the pinned bun.
-if [[ -n "${XUM_PROJECT_PATH:-}" && -d "${XUM_PROJECT_PATH}/.xum/shims" ]]; then
-	export PATH="${XUM_PROJECT_PATH}/.xum/shims:${PATH}"
-fi
+# the checkout's own shim (then the project's), which installs via the
+# node_modules/.installed sentinel on first use. Checked out first, after the
+# pinned-bun setup, so the shim resolves the pinned bun.
+for xum_shim_root in "${xum_checkout_root:-}" "${XUM_PROJECT_PATH:-}"; do
+	if [[ -n "$xum_shim_root" && -d "$xum_shim_root/.xum/shims" ]]; then
+		export PATH="$xum_shim_root/.xum/shims:$PATH"
+	fi
+done
 
 run_and_report() {
 	local step_name="${1:-}"

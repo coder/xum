@@ -968,8 +968,6 @@ export const PERSISTED_KEY_REGISTRY: readonly PersistedKeyRegistration[] = [
   // { data: branchName, cachedAt } per workspace.
   globalPrefix(BRANCH_CACHE_ENTRY_PREFIX, "cache", 512, BRANCH_CACHE_MAX_ENTRIES),
   globalKey(BRANCH_CACHE_INDEX_KEY, "cache", 4096),
-  globalPrefix(BRANCH_CACHE_ENTRY_PREFIX, "cache", 512, BRANCH_CACHE_MAX_ENTRIES),
-  globalKey(BRANCH_CACHE_INDEX_KEY, "cache", 4096),
   // { data: WorkspaceStorageInfo, cachedAt } per workspace.
   globalPrefix(
     WORKSPACE_STORAGE_CACHE_ENTRY_PREFIX,
