@@ -18,6 +18,7 @@ if [[ "${XUM_DEPS_PROVISIONING:-}" == 1 || "${XUM_DISABLE_PROJECT_AUTOMATION:-}"
   exec "$real_bun" "$@"
 fi
 case "${1:-}" in
+  -e | --eval | --eval=* | -p | --print | --print=*) ;;
   '' | -* | help | pm | info | outdated | audit | completions | upgrade | init | create) exec "$real_bun" "$@" ;;
 esac
 for arg in "$@"; do

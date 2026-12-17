@@ -120,6 +120,8 @@ test("first use cannot write dependencies through a checkout symlink or from a d
 test("failed provisioning blocks the command, and an edit without tool_env can retry it", async () => {
   const failed = await shell("source .xum/tool_env; touch fail-install; bun test");
   expect(failed.exitCode).toBe(42);
+  const expression = await shell(`source .xum/tool_env; bun -e 'require("zod")'`);
+  expect(expression.exitCode).toBe(42);
   const edit = await shell(`
     test ! -e node_modules/.installed
     rm fail-install
