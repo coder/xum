@@ -42,7 +42,7 @@ import {
 import { resolveChainAgentCacheTtl } from "./agentDefinitions/resolveNodeAgentAiSettings";
 import type { ContinuousCompactionContext } from "./continuousCompactor";
 import { looksLikeRawJsonObject } from "./compactionHandler";
-import { prepareMessagesForProvider } from "./messagePipeline";
+import { prepareMessagesForProvider, requireProviderRows } from "./messagePipeline";
 import { runLanguageModelCleanup } from "./languageModelCleanup";
 import type { SessionUsageService } from "./sessionUsageService";
 
@@ -116,6 +116,7 @@ export async function summarizeContinuousCompaction(args: {
     disableWorkspaceAgents: options.disableWorkspaceAgents ?? false,
     callerToolPolicy: [{ regex_match: ".*", action: "disable" }],
     cfg,
+    launchBound: args.aiService.sendResolutionConfig(args.workspaceId, undefined).launchBound,
     emitError: () => undefined,
     sandboxEnv,
   });
@@ -191,7 +192,10 @@ export async function summarizeContinuousCompaction(args: {
       options.reasoningMode
     );
     const messages = await prepareMessagesForProvider({
-      messagesWithSentinel: addInterruptedSentinel(prepared.providerRequestMessages),
+      messagesWithSentinel: requireProviderRows(
+        addInterruptedSentinel(prepared.providerRequestMessages),
+        "summarizeContinuousCompaction"
+      ),
       replayReceiptMessages: args.receiptRows,
       effectiveAgentId: "compact",
       toolNamesForSentinel: [],

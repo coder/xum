@@ -56,6 +56,9 @@ export const TOOL_KINDS = [
   "agent_lookalike",
   "image_like",
   "deep_input",
+  "array_input",
+  "null_input",
+  "string_input",
   "web_search",
   "web_search_error",
   "web_search_deferred",
@@ -206,7 +209,15 @@ export interface DeepCallHistory {
   nested: { input: DeepPayloadHistory | null; output: DeepPayloadHistory | null } | null;
   /** A key other than input and output that nests deep. */
   extra: DeepPayloadHistory | null;
+  /**
+   * An input the row holds that is no object (an older build's or a hand edit's), in place of
+   * `input`, beside a result that is the tool's own (no invalid-input error).
+   */
+  nonObject: NonObjectInput | null;
 }
+
+/** A stored tool input that is no object: the forms sanitizeToolInputs tells apart from one. */
+export type NonObjectInput = "array" | "null";
 
 /**
  * What a view did to the MCP Apps context: nothing, an update to one of two map zooms (a view
@@ -435,6 +446,10 @@ const deepCallArb: fc.Arbitrary<DeepCallHistory> = fc.record({
     { weight: 5, arbitrary: fc.constant(null) },
     { weight: 1, arbitrary: deepPayloadArb }
   ),
+  nonObject: fc.oneof(
+    { weight: 4, arbitrary: fc.constant(null) },
+    { weight: 1, arbitrary: fc.constantFrom<NonObjectInput>("array", "null") }
+  ),
 });
 
 export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
@@ -532,13 +547,27 @@ export const THROWN_KINDS: Partial<Record<ToolKind, ToolKind>> = {
 export const THROWN_ERRORS: Partial<Record<ToolKind, string>> = { fails: "boom" };
 
 /**
- * The kinds whose streamed input Xum rejects before the AI SDK parses it, and the tool each
- * calls: `deep_input` streams an input that nests one container past MAX_TOOL_PAYLOAD_JSON_DEPTH
- * (toolInputDepthGuardMiddleware), so the call never runs and its result is the SDK's
- * invalid-input error.
+ * The kinds whose streamed input is rejected, so the call never runs and its result is the SDK's
+ * invalid-input error, and the tool each calls. `deep_input` streams an input that nests one
+ * container past MAX_TOOL_PAYLOAD_JSON_DEPTH, which Xum rejects before the AI SDK parses it
+ * (toolInputDepthGuardMiddleware). The others stream JSON that is not an object (NON_OBJECT_INPUTS),
+ * which the tool's object schema rejects; the invalid call keeps the parsed value as its input.
  */
 export const REJECTED_INPUT_KINDS: Partial<Record<ToolKind, ToolKind>> = {
   deep_input: "bash",
+  array_input: "bash",
+  null_input: "bash",
+  string_input: "bash",
+};
+
+/**
+ * The input each non-object kind streams: each form that is not a plain object (an array, null
+ * and a primitive), since an object is the only form a request carries (sentInput).
+ */
+export const NON_OBJECT_INPUTS: Partial<Record<ToolKind, unknown>> = {
+  array_input: ["run"],
+  null_input: null,
+  string_input: "run",
 };
 
 /** One provider step: the blocks it streams, in order. */
@@ -731,6 +760,7 @@ export interface PlanDeepCall {
   output: PlanPayload | null;
   nested: { input: PlanPayload | null; output: PlanPayload | null } | null;
   extra: PlanPayload | null;
+  nonObject: NonObjectInput | null;
 }
 
 /**
@@ -766,6 +796,7 @@ function resolveDeepRow(calls: readonly DeepCallHistory[], sequence: number): Pl
           ? null
           : { input: payload(call.nested.input), output: payload(call.nested.output) },
       extra: payload(call.extra),
+      nonObject: call.nonObject,
     })),
   };
 }
@@ -783,6 +814,8 @@ export const DEEP_ROW = {
   /** The key other than input and output that a part may carry deep. */
   extraKey: "display",
   shallowInput: (id: string): Json => ({ script: `run ${id}` }),
+  /** The stored value of each input that is no object (DeepCallHistory.nonObject). */
+  nonObjectInput: { array: ["run"], null: null } satisfies Record<NonObjectInput, unknown>,
   shallowOutput: { success: true, output: "hi" } as Json,
   payload: (payload: PlanPayload): Json => {
     let chain: unknown = "leaf";
@@ -1269,8 +1302,9 @@ export const STREAMED = {
   messageItem: (key: string, suffix: "a" | "b") => `msg_${key}_${suffix}`,
   textAfter: "After the calls.",
   /** Polls of one task share their input: only identical inputs form a run of no-progress polls. */
-  input: (call: PlanCall): Record<string, unknown> => {
+  input: (call: PlanCall): unknown => {
     if (call.kind === "task_await") return { task_ids: ["t1"] };
+    if (call.kind in NON_OBJECT_INPUTS) return NON_OBJECT_INPUTS[call.kind];
     if (REJECTED_INPUT_KINDS[call.kind] != null) {
       return DEEP_ROW.payload({
         depth: PAYLOAD_DEPTH_BOUND + 1,
@@ -1614,7 +1648,7 @@ export function stepResults(wire: Wire, step: PlanStep): ResultOwed[] {
  * the OpenAI provider stringifies it into `arguments`) and its rejection text rides in the result
  * (decision Q1).
  */
-export function sentInput(call: PlanCall): Record<string, unknown> {
+export function sentInput(call: PlanCall): unknown {
   return REJECTED_INPUT_KINDS[call.kind] == null ? STREAMED.input(call) : {};
 }
 
@@ -2473,12 +2507,16 @@ function deepRowEntries(plan: Plan): Entry[] {
       recorded: false,
     });
   const calls = row.calls.map((call): Entry => {
+    // An input that is no object, or one past the bound, goes out as {}: an input travels only as
+    // an object, the form sanitizeToolInputs gives it.
     const input =
-      call.input == null
-        ? DEEP_ROW.shallowInput(call.id)
-        : overBound(call.input)
-          ? {}
-          : DEEP_ROW.payload(call.input);
+      call.nonObject != null
+        ? {}
+        : call.input == null
+          ? DEEP_ROW.shallowInput(call.id)
+          : overBound(call.input)
+            ? {}
+            : DEEP_ROW.payload(call.input);
     return anthropic
       ? { role: "assistant", type: "tool_use", id: call.id, name: DEEP_ROW.toolName, input }
       : {
@@ -3268,16 +3306,19 @@ export function checkReload(plan: Plan, observations: readonly Observation[]): V
 }
 
 /**
- * Each call whose streamed input Xum rejected, with the turn and step that made it (null: no
- * request of its turn follows the step: a Stop came during it, or the request after it fails to
- * build, PlanEnd `rejected`).
+ * Each call whose streamed input Xum rejected for its depth, with the turn and step that made it
+ * (null: no request of its turn follows the step: a Stop came during it, or the request after it
+ * fails to build, PlanEnd `rejected`). A non-object input (NON_OBJECT_INPUTS) is the tool schema's
+ * rejection, whose result is the SDK's invalid-input error without the depth rejection text.
  */
 function rejectedInputCalls(plan: Plan): { turn: number; step: number | null; call: PlanCall }[] {
   return plan.turns.flatMap((turn) => {
     const followed = turn.end.kind === "rejected" ? turn.steps.length - 1 : turn.steps.length;
     return [...turn.steps, ...(turn.partial ? [turn.partial] : [])].flatMap((step, k) =>
       step.calls
-        .filter((call) => REJECTED_INPUT_KINDS[call.kind] != null)
+        .filter(
+          (call) => REJECTED_INPUT_KINDS[call.kind] != null && !(call.kind in NON_OBJECT_INPUTS)
+        )
         .map((call) => ({ turn: turn.index, step: k < followed ? k : null, call }))
     );
   });
@@ -3662,10 +3703,36 @@ function unplacedContext(plan: Plan, seenValues: Seen): Verdict | undefined {
   return undefined;
 }
 
+/** The refusal requireProviderRows gives a build with no row to send (NoProviderRowsError). */
+const NO_PROVIDER_ROWS = "NoProviderRowsError: ";
+
+/**
+ * Over the build no row and no MCP Apps context reaches (L5, Q18): an empty send is refused
+ * before any provider request, by NoProviderRowsError and no other error. A request it returns
+ * would go out with no message.
+ */
+function refusedEmptySend(seenValues: Seen): Verdict | undefined {
+  const law = "no throw";
+  if (seenValues.has("leaving: rebuild"))
+    return violation(
+      "leaving: rebuild",
+      "the build over rows that all leave the request, with no MCP Apps context, built a request with no message",
+      law
+    );
+  const threw = seenValues.get("leaving: build threw");
+  if (typeof threw === "string" && threw.startsWith(NO_PROVIDER_ROWS)) return undefined;
+  return violation(
+    "leaving: build threw",
+    `the build over rows that all leave the request threw another error than the refusal: ${JSON.stringify(threw ?? null)}`,
+    law
+  );
+}
+
 /**
  * L5: building any turn's request does not throw, nor does the direct build over the rows no
  * writer writes, nor the one over rows that all leave the request (with its records written);
- * the direct build answers each call once, and the one no row reaches sends the live context last.
+ * the direct build answers each call once, and the one no row reaches sends the live context last,
+ * or with no context is refused (refusedEmptySend).
  */
 export function checkNoThrow(plan: Plan, observations: readonly Observation[]): Verdict {
   const law = "no throw";
@@ -3684,7 +3751,10 @@ export function checkNoThrow(plan: Plan, observations: readonly Observation[]): 
     if (unanswered != null)
       return violation("direct: tool blocks", unanswered, "one result per call");
   }
-  if (plan.allRowsLeave) {
+  if (plan.allRowsLeave && plan.turns[0].appContext == null) {
+    const refused = refusedEmptySend(seenValues);
+    if (refused != null) return refused;
+  } else if (plan.allRowsLeave) {
     const threw = seenValues.get("leaving: build threw");
     if (threw != null)
       return violation(

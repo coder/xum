@@ -31,6 +31,7 @@ import { log } from "@/node/services/log";
 import { getErrorMessage } from "@/common/utils/errors";
 import { rememberLogKey } from "@/node/utils/logDedupe";
 import { resolveCoderSSHHost } from "@/constants/coder";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 const MCP_OVERRIDE_FILENAMES = ["mcp.local.jsonc", "mcp.local.json"] as const;
 /**
@@ -343,7 +344,7 @@ export async function readHostOverrideDocumentNoFollow(
     if (!opened.isFile()) refuse("not a regular file");
     const relative = path.relative(workspacePath, filePath).replaceAll("\\", "/");
     if (relative.startsWith("..") || path.isAbsolute(relative)) refuse("outside the checkout");
-    const root = await fsPromises.realpath(workspacePath);
+    const root = await realpathKeepingBackslash(workspacePath);
     let current = root;
     for (const segment of relative.split("/")) {
       current = path.join(current, segment);
@@ -495,7 +496,7 @@ async function withDeadline<T>(
 async function boundedRealpath(target: string): Promise<string | undefined> {
   try {
     return await withDeadline(
-      fsPromises.realpath(target),
+      realpathKeepingBackslash(target),
       REALPATH_TIMEOUT_MS,
       "realpath timed out"
     );
@@ -1173,8 +1174,8 @@ async function assertPruneTargetNotSymlinked(
       `Workspace MCP overrides file is a symbolic link, refusing to modify it: ${filePath}`
     );
   }
-  const resolvedFile = await fsPromises.realpath(filePath);
-  const resolvedRoot = await fsPromises.realpath(workspacePath);
+  const resolvedFile = await realpathKeepingBackslash(filePath);
+  const resolvedRoot = await realpathKeepingBackslash(workspacePath);
   if (!resolvedFile.startsWith(resolvedRoot + path.sep)) {
     throw new Error(
       `Workspace MCP overrides file resolves outside the workspace, refusing to modify it: ${filePath}`
@@ -1201,8 +1202,8 @@ async function assertHostOverrideWriteContained(
       `Workspace MCP overrides directory is a symbolic link, refusing to write into it: ${dir}`
     );
   }
-  const resolvedDir = await fsPromises.realpath(dir);
-  const resolvedRoot = await fsPromises.realpath(workspacePath);
+  const resolvedDir = await realpathKeepingBackslash(dir);
+  const resolvedRoot = await realpathKeepingBackslash(workspacePath);
   if (resolvedDir !== resolvedRoot && !resolvedDir.startsWith(resolvedRoot + path.sep)) {
     throw new Error(
       `Workspace MCP overrides directory resolves outside the workspace, refusing to write into it: ${dir}`
@@ -4080,7 +4081,7 @@ export class WorkspaceMcpOverridesService {
       const keys = [digest([identity, spelled])];
       try {
         const real = await withDeadline(
-          fsPromises.realpath(spelled),
+          realpathKeepingBackslash(spelled),
           REALPATH_TIMEOUT_MS,
           "realpath timed out"
         );

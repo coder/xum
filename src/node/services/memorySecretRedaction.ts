@@ -1082,8 +1082,16 @@ function endBeforeBlanks(text: string, start: number, end: number): number {
   return trimmed;
 }
 
+/**
+ * A key's value that the key pass reads, and where the key pattern's match ends (`bare`): the
+ * value's end without the segments glued to it (`keyValueEnd`).
+ */
+interface KeyValue extends Span {
+  bare: number;
+}
+
 /** The last key value that starts at or before a position (`Span.at`), if any. */
-type KeyAt = (at: number) => Span | undefined;
+type KeyAt = (at: number) => KeyValue | undefined;
 
 /**
  * Where a cookie header's value that ends at `end` ends once read through key values (`keyAt`). A
@@ -1095,8 +1103,12 @@ type KeyAt = (at: number) => Span | undefined;
  * leaves the text behind it a word of its own (`curl -H "Cookie: a"password="\nbar"'<value>' -o
  * out.txt` loses ` -o out.txt`): which quotes a shell pairs depends on every quote before, which
  * escaping and quoted prefixes make guesswork, and a guess that keeps a word keeps a credential,
- * so the reader fails toward redacting. Behind a key's value that crosses a raw line break in an
- * escaped string's frame, `lines` says how the value goes on, and hears that one did.
+ * so the reader fails toward redacting. For the same reason the value also reads on from the end
+ * of the key's value without its glued segments, and ends at the later of the two ends: the
+ * segments can end the key's value before a quote that a shell pairs as an opening one
+ * (`curl -H "Cookie: 'd''token: " "g"," <value>`, #8756). Behind a key's value that crosses a raw
+ * line break in an escaped string's frame, `lines` says how the value goes on, and hears that one
+ * did.
  */
 function readThroughKeys(
   text: string,
@@ -1115,7 +1127,9 @@ function readThroughKeys(
       lines.crossed = true;
       if (lines.raw) lineFrame = null;
     }
-    at = shellValueEnd(text, readToFrameEnd(text, keyEnd, lineFrame), lineFrame);
+    const readOn = (from: number) =>
+      shellValueEnd(text, readToFrameEnd(text, from, lineFrame), lineFrame);
+    at = Math.max(readOn(keyEnd), readOn(key.bare));
   }
 }
 
@@ -1164,7 +1178,7 @@ const KEY_VALUE_AT = new RegExp(SECRET_KEY_VALUE_PATTERN.source, "iy");
  * each character of the value is searched once, and each key is matched once, at its name.
  */
 function keysFrom(text: string, from: number): KeyAt {
-  let last: Span | undefined;
+  let last: KeyValue | undefined;
   let glueEnd = 0;
   let pos = from;
   return (at) => {
@@ -1180,8 +1194,8 @@ function keysFrom(text: string, from: number): KeyAt {
       const valueAt = match.index + match[1].length;
       // A key inside the segments glued to an earlier key's quoted value reaches their end too.
       glueEnd = Math.max(glueEnd, keyValueEnd(text, match, glueEnd));
-      last = { at: valueAt, removed: glueEnd - valueAt };
       pos = match.index + match[0].length;
+      last = { at: valueAt, removed: glueEnd - valueAt, bare: pos };
     }
     // A key read before the last ends before the last one's name, so before `at`, or with the
     // segments glued to its value, where the last one ends too.

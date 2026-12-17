@@ -85,6 +85,18 @@ test("one turn with one tool call runs on test layers only", async () => {
   // The turn goes on after the tool result: a second model call gives the answer.
   expect(model.doStreamCalls).toHaveLength(2);
   expect(await loop.lastAssistantText()).toBe("done");
+  // The turn launched: it recorded its agent's policy through the loop's store, not config.json,
+  // and the builder read the store for it.
+  expect(loop.launchRecords.reads()).toBeGreaterThan(0);
+  expect([...loop.launchRecords.records.keys()]).toHaveLength(1);
+  const [launched] = [...loop.launchRecords.records.values()];
+  expect(launched?.agentId).toBe("exec");
+  expect(
+    loop.launchRecords.read(
+      { projects: new Map() },
+      [...loop.launchRecords.records.keys()][0] ?? ""
+    )
+  ).toBe(launched);
   // The one exec of the turn: the cleanup of the stream's temp dir.
   expect(host.runtime.execs).toHaveLength(1);
   expect(host.runtime.execs[0]).toStartWith("rm -rf '");

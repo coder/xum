@@ -1,3 +1,4 @@
+import { launchesTurnOf } from "@/common/utils/launchesTurn";
 import { humanId } from "human-id";
 import { assertParentAdmitsChild } from "@/node/services/creatorAdmission";
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
@@ -169,7 +170,7 @@ import {
   validateWorkspaceBranchName,
   validateWorkspaceName,
 } from "@/common/utils/validation/workspaceValidation";
-import { ensurePrivateDir, isErrnoWithCode } from "@/node/utils/fs";
+import { ensurePrivateDir, isErrnoWithCode, realpathKeepingBackslash } from "@/node/utils/fs";
 import {
   CHAT_FILE_NAME,
   CHAT_ARCHIVE_FILE_NAME,
@@ -468,6 +469,7 @@ import type {
   MonitorStoppedPayload,
   OutputShownPayload,
   RunningExitWakeProcess,
+  ExitWakeScope,
 } from "@/node/services/backgroundProcessManager";
 import {
   BashMonitorRegistryStore,
@@ -3934,7 +3936,7 @@ export class WorkspaceService
       let timer: NodeJS.Timeout | undefined;
       try {
         return await Promise.race([
-          fsPromises.realpath(stripped),
+          realpathKeepingBackslash(stripped),
           new Promise<never>((_resolve, reject) => {
             timer = setTimeout(
               () => reject(new Error("realpath timed out")),
@@ -11820,8 +11822,11 @@ export class WorkspaceService
     return await this.externalEditors.hasExternalEditorOpen(workspaceId);
   }
 
-  listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[] {
-    return this.backgroundProcessManager.listRunningExitWakeProcesses(workspaceId);
+  listRunningExitWakeProcesses(
+    workspaceId: string,
+    scope?: ExitWakeScope
+  ): RunningExitWakeProcess[] {
+    return this.backgroundProcessManager.listRunningExitWakeProcesses(workspaceId, scope);
   }
 
   /**
@@ -11842,8 +11847,13 @@ export class WorkspaceService
     );
   }
 
-  retireExitWakes(workspaceId: string): RetiredExitWake[] {
-    return this.bashMonitorWakeReconciler.retireExitWakes(workspaceId);
+  retireExitWakes(workspaceId: string, scope?: ExitWakeScope): RetiredExitWake[] {
+    return this.bashMonitorWakeReconciler.retireExitWakes(
+      workspaceId,
+      scope != null
+        ? this.backgroundProcessManager.listExitWakeScopeProcessIds(workspaceId, scope)
+        : undefined
+    );
   }
 
   /**
@@ -15707,7 +15717,8 @@ export class WorkspaceService
         muxMetadata: prepared.data.muxMetadata,
       },
       // Never queue feedback (see above): requireIdle refuses instead of queueing when busy.
-      { requireIdle: true, planReviewFeedback: true }
+      // The user's own send, so it launches its turn with the agent they chose.
+      { requireIdle: true, planReviewFeedback: true, launchesTurn: true }
     );
     if (!sent.success) {
       return Err({
@@ -16904,6 +16915,7 @@ export class WorkspaceService
             goalKind: internal?.goalKind,
             goalId: internal?.goalId,
             taskTurnKind: internal?.taskTurnKind,
+            launchesTurn: launchesTurnOf(internal),
             cancelState: internal?.cancelState,
             cancelSignal: internal?.cancelSignal,
             withdrawAcceptedOnCancel: internal?.withdrawAcceptedOnCancel,
@@ -17133,6 +17145,7 @@ export class WorkspaceService
             // A turn-end task prompt (required report) queues behind the live turn; its
             // provenance must reach the dispatched send.
             taskTurnKind: internal?.taskTurnKind,
+            launchesTurn: launchesTurnOf(internal),
             dedupeKey: internal?.queueDedupeKey,
             promoteAheadOfHiddenTurnEnd: internal?.promoteAheadOfHiddenTurnEnd,
             cancelState: internal?.cancelState,
@@ -17316,6 +17329,7 @@ export class WorkspaceService
         goalKind: internal?.goalKind,
         goalId: internal?.goalId,
         taskTurnKind: internal?.taskTurnKind,
+        launchesTurn: launchesTurnOf(internal),
         goalContinuation: internal?.goalContinuation,
         startStreamInBackground: internal?.startStreamInBackground,
         cancelState: internal?.cancelState,
@@ -17830,6 +17844,24 @@ export class WorkspaceService
     return userStop;
   }
 
+  /**
+   * The hard Stop's mark: synchronous in memory, then the row write it returns. Persisted after
+   * the mark, against the persist-first default: a result that lands during the row write already
+   * reads the creator stopped and joins its history quietly, so the order fails closed.
+   * interruptStream returns only once the write settled, and a restart reads the stop back from
+   * the row (Workspace.hardStoppedAt).
+   */
+  private markHardStop(workspaceId: string): Promise<void> | undefined {
+    this.agentTaskIntegration?.markParentWorkspaceInterrupted(workspaceId);
+    return this.agentTaskIntegration?.persistHardStop(workspaceId);
+  }
+
+  /** A hard Stop that did not take: clears the mark, and the row write it returns lifts it. */
+  private undoHardStop(workspaceId: string): Promise<void> | undefined {
+    this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
+    return this.agentTaskIntegration?.liftHardStop(workspaceId);
+  }
+
   async interruptStream(
     workspaceId: string,
     options?: {
@@ -17841,6 +17873,7 @@ export class WorkspaceService
     }
   ): Promise<Result<void>> {
     let releaseHardStopLatch: (() => void) | undefined;
+    let hardStopStamp: Promise<void> | undefined;
     let finalizeCompactionStop:
       | ((cleanupSucceeded: boolean | Promise<boolean>) => Promise<Result<void>>)
       | undefined;
@@ -17849,7 +17882,7 @@ export class WorkspaceService
       if (!options?.soft) {
         // Mark before attempting the session interrupt to close races where a child
         // could report between stop initiation and descendant cascade termination.
-        this.agentTaskIntegration?.markParentWorkspaceInterrupted(workspaceId);
+        hardStopStamp = this.markHardStop(workspaceId);
         // Latch synchronously at the request boundary, BEFORE the session-interrupt await
         // below: the suppression mark above is level-triggered (a user resume clears it), so
         // a peer send from a still-running descendant entering during that await — or during
@@ -17970,13 +18003,16 @@ export class WorkspaceService
           try {
             const interruptedTaskIds = await (retiring
               ? this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId, {
+                  quietStoppedOwners: true,
                   retireBashMonitorAttention: (taskId) => {
                     descendantRetirements.push(
                       this.retireStoppedDescendantBashMonitorAttention(taskId)
                     );
                   },
                 })
-              : this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId));
+              : this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId, {
+                  quietStoppedOwners: true,
+                }));
             if (interruptedTaskIds && interruptedTaskIds.length > 0) {
               log.debug("Cascade-interrupted descendant tasks on interrupt", {
                 workspaceId,
@@ -18055,7 +18091,7 @@ export class WorkspaceService
         }
         // Interrupt failed, so clear hard-interrupt suppression we set above.
         if (!options?.soft) {
-          this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
+          hardStopStamp = this.undoHardStop(workspaceId);
         }
         log.error("Failed to stop stream:", stopResult.error);
         return Err(stopResult.error);
@@ -18081,7 +18117,7 @@ export class WorkspaceService
     } catch (error) {
       if (!options?.soft) {
         // Keep suppression state consistent if interrupt setup/stop throws.
-        this.agentTaskIntegration?.resetAutoResumeCount(workspaceId);
+        hardStopStamp = this.undoHardStop(workspaceId);
       }
       const errorMessage = getErrorMessage(error);
       log.error("Unexpected error in interruptStream handler:", error);
@@ -18090,6 +18126,7 @@ export class WorkspaceService
       // Every early return/throw abandons V2 qualification while still joining the exact Stop.
       await finalizeCompactionStop?.(false);
       releaseHardStopLatch?.();
+      await hardStopStamp;
     }
   }
 
@@ -18305,6 +18342,9 @@ export class WorkspaceService
       const result = await this.sendMessage(workspaceId, claim.send.message, claim.send.options, {
         ...(identities != null && identities.length > 0 ? { sendIdentities: identities } : {}),
         resendsHeldInput: true,
+        // The user re-sends it as a new manual send with the agent it names: a launch
+        // (launchToolPolicy.ts), so the automatic sends after it run within that agent's tools.
+        launchesTurn: true,
       });
       if (result.success) session.removeHeldInput(heldInputId);
       return result;

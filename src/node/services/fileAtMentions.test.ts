@@ -119,6 +119,22 @@ describe("materializeFileAtMentions", () => {
     });
   });
 
+  // Under Bun, fs.realpath reads `a\\b` as `a/b`: the check judged the decoy while the read
+  // followed the link out of the workspace.
+  it.skipIf(process.platform === "win32")(
+    "injects nothing for an `a\\b` link out of the workspace beside an `a/b` decoy",
+    async () => {
+      await inWorkspace(async ({ ws, outside }) => {
+        await fsPromises.writeFile(path.join(outside, "secret.txt"), "SECRET");
+        await fsPromises.mkdir(path.join(ws, "a"));
+        await fsPromises.writeFile(path.join(ws, "a", "b"), "DECOY");
+        await fsPromises.symlink(path.join(outside, "secret.txt"), path.join(ws, "a\\b"));
+        const result = await materialize("see @a\\b", ws);
+        expect(result).toEqual([]);
+      });
+    }
+  );
+
   it("injects one file once, however it is spelled", async () => {
     await inWorkspace(async ({ ws }) => {
       await fsPromises.mkdir(path.join(ws, "src"));

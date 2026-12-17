@@ -83,6 +83,7 @@ import {
 import { isWorkspaceRemovalTombstoned } from "@/node/services/workspaceRemoval";
 import { escapeXmlAttribute } from "@/node/services/artifactInteractions";
 import { log } from "@/node/services/log";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /** Per-request context required to resolve scope roots. */
 export interface MemoryScopeContext {
@@ -239,7 +240,7 @@ async function assertRenameDestinationOutsideDirSource(args: {
   // whose real path is the source or sits underneath it. The inode identity
   // check stays as well: bind-mount style aliases can share dev+ino while
   // resolving to different real paths.
-  const sourceReal = await fsPromises.realpath(args.store.physicalPath(args.sourceRelPath));
+  const sourceReal = await realpathKeepingBackslash(args.store.physicalPath(args.sourceRelPath));
   const segments = args.destRelPath.split("/");
   for (let depth = 1; depth <= segments.length; depth++) {
     const ancestorRel = segments.slice(0, depth).join("/");
@@ -254,7 +255,7 @@ async function assertRenameDestinationOutsideDirSource(args: {
     if (ancestorStat.dev === sourceStat.dev && ancestorStat.ino === sourceStat.ino) {
       refuse();
     }
-    const ancestorReal = await fsPromises.realpath(ancestorPhysical);
+    const ancestorReal = await realpathKeepingBackslash(ancestorPhysical);
     if (ancestorReal === sourceReal || ancestorReal.startsWith(sourceReal + path.sep)) {
       refuse();
     }
@@ -793,7 +794,7 @@ class LocalMemoryStore implements MemoryStore {
   async assertContained(relPath: string): Promise<void> {
     let realRoot: string;
     try {
-      realRoot = await fsPromises.realpath(this.physicalRoot);
+      realRoot = await realpathKeepingBackslash(this.physicalRoot);
     } catch {
       // Missing root (read paths never create it): nothing exists under a
       // nonexistent root, so there is nothing to escape — lookups simply
@@ -805,7 +806,7 @@ class LocalMemoryStore implements MemoryStore {
     let candidate = this.abs(relPath);
     for (;;) {
       try {
-        const real = await fsPromises.realpath(candidate);
+        const real = await realpathKeepingBackslash(candidate);
         if (!isPathWithinRoot(realRoot, real, path)) {
           throw new MemoryCommandError(
             `Path escapes the memory root (symlinks are not allowed to point outside)`

@@ -35,6 +35,11 @@ export interface ApplyToolPolicyAndGrantsOptions {
   /** Composed tool policy (agent → caller → system workspace). */
   effectiveToolPolicy: ToolPolicy | undefined;
   /**
+   * The launch policy this send runs within, applied apart from `effectiveToolPolicy`: a tool is
+   * active only where both enable it (launchToolPolicy.ts).
+   */
+  launchBound?: ToolPolicy | null;
+  /**
    * #5253: when set, advertise the union of these policies (every agent the
    * workspace can switch to) and refuse, at execution time, calls that
    * `effectiveToolPolicy` denies. See AgentResolutionResult.
@@ -114,12 +119,12 @@ function canRefuseAtExecution(name: string, tool: Tool): boolean {
  */
 function applySwitchableAgentPolicies(
   tools: Record<string, Tool>,
-  activePolicy: ToolPolicy | undefined,
+  activePolicy: { policy: ToolPolicy | undefined; bound: ToolPolicy | null | undefined },
   switchablePolicies: ToolPolicy[],
   activeAgentId: string,
   callerToolPolicy: ToolPolicy | undefined
 ): Record<string, Tool> {
-  const active = applyToolPolicy(tools, activePolicy);
+  const active = applyToolPolicy(tools, activePolicy.policy, activePolicy.bound);
   const result: Record<string, Tool> = {};
   for (const policy of switchablePolicies) {
     for (const [name, tool] of Object.entries(applyToolPolicy(tools, policy))) {
@@ -177,11 +182,11 @@ export function applyToolPolicyAndGrants(
     opts.switchableAgentToolPolicies === undefined ||
     policyLeavesNoTools(allToolsWithExtra, opts.callerToolPolicy)
   ) {
-    return applyToolPolicy(grantFilteredTools, effectiveToolPolicy);
+    return applyToolPolicy(grantFilteredTools, effectiveToolPolicy, opts.launchBound);
   }
   return applySwitchableAgentPolicies(
     grantFilteredTools,
-    effectiveToolPolicy,
+    { policy: effectiveToolPolicy, bound: opts.launchBound },
     opts.switchableAgentToolPolicies,
     opts.activeAgentId ?? "the current",
     opts.callerToolPolicy

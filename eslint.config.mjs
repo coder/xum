@@ -214,7 +214,16 @@ const HOST_MODULES = [
   "timers",
   "timers/promises",
   "@/node/utils/writeFileAtomic",
-  { module: "@/node/utils/fs", names: ["ensurePrivateDir", "ensurePrivateDirSync"] },
+  {
+    module: "@/node/utils/fs",
+    names: [
+      "ensurePrivateDir",
+      "ensurePrivateDirSync",
+      // HostFiles and SessionFiles carry realpathKeepingBackslash for agent-loop files.
+      "realpathKeepingBackslash",
+      "realpathKeepingBackslashSync",
+    ],
+  },
   // Concrete runtimes. The Runtime interface (runtime/Runtime.ts) stays allowed.
   ...[
     "CoderSSHRuntime",
@@ -663,6 +672,16 @@ export default defineConfig([
     ],
     rules: {
       "local/require-html-sink-audit": "error",
+    },
+  },
+  {
+    // Under Bun, fs.realpath turns a backslash in the path into a slash on POSIX, so a
+    // containment check or a write could judge another file (local/no-raw-realpath). Only the
+    // helper's own file calls it; tests may.
+    files: ["src/**/*.{ts,tsx}"],
+    ignores: ["**/*.test.ts", "**/*.test.tsx", "**/*.testHarness.ts", "src/node/utils/fs.ts"],
+    rules: {
+      "local/no-raw-realpath": "error",
     },
   },
   {

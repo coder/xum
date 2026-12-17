@@ -4,7 +4,7 @@
  * predict (a tool running inside its turn, a live child task, an armed monitor, a heartbeat),
  * resend its last Anthropic request with `max_tokens: 0` shortly before the cache entry expires,
  * so the wake reads the prefix instead of writing it again. Its laws live in
- * tests/oracles/promptCacheKeepWarm.oracle.ts; the decisions are in ./policy.ts.
+ * ./promptCacheKeepWarm.tear.test.ts; the decisions are in ./policy.ts.
  *
  * The capture sits inside the Anthropic cache wrapper, on the inner fetch: it sees the final
  * body as sent, and a refresh goes through the same inner fetch (the Coder route sets fresh

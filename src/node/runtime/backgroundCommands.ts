@@ -202,13 +202,22 @@ export function buildSpawnCommand(options: SpawnCommandOptions): string {
   );
 }
 
+/** How long a stop waits for a process group to exit on SIGTERM before it sends SIGKILL. */
+export const KILL_GROUP_GRACE_MS = 2_000;
+/** The grace counted in the 0.1 s polls of buildKillGroupCommand. */
+const KILL_GRACE_TENTHS = KILL_GROUP_GRACE_MS / 100;
+
 /**
  * Build the command that kills a process group and prints the exit code a stop publishes.
  *
  * Uses negative PID to kill entire process group.
  * Relies on set -m ensuring PID === PGID (process is its own group leader).
- * Sends SIGTERM, waits 2 seconds, then SIGKILL if still running, and prints EXIT_CODE_SIGKILL
- * after a force kill, else EXIT_CODE_SIGTERM. buildPublishExitCodeCommand writes that code: the
+ * Sends SIGTERM, gives the group up to KILL_GROUP_GRACE_MS to exit, then SIGKILL if still running,
+ * and prints EXIT_CODE_SIGKILL after a force kill, else EXIT_CODE_SIGTERM. The grace ends as soon
+ * as the group is gone, so a stop of a process that exits on SIGTERM returns at once instead of
+ * after the whole grace (task_stop, workspace cleanup). A `sleep` without fractional seconds
+ * (strict POSIX, some BusyBox builds) fails at once, so that host waits in whole seconds and keeps
+ * the full grace. buildPublishExitCodeCommand writes that code: the
  * kill runs outside the macOS agent sandbox (a sandboxed kill cannot signal another sandbox),
  * and the write must not, because a sandboxed command can put a link in place of its record.
  *
@@ -222,10 +231,15 @@ export function buildSpawnCommand(options: SpawnCommandOptions): string {
  */
 export function buildKillGroupCommand(pid: number): string {
   const negPid = -pid; // Negative PID targets process group (PID === PGID due to set -m)
-  // After sleep 2, either the process exited (SIGTERM code) or we escalate to SIGKILL.
+  // The grace counts tenths of a second: 0.1 s per poll, or 1 s where sleep takes whole seconds
+  // only. After it, either the group exited (SIGTERM code) or we escalate to SIGKILL.
   return (
     `kill -15 ${negPid} 2>/dev/null || true; ` +
-    `sleep 2; ` +
+    `xum_grace=0; ` +
+    `while [ "$xum_grace" -lt ${KILL_GRACE_TENTHS} ] && kill -0 ${negPid} 2>/dev/null; do ` +
+    `if sleep 0.1 2>/dev/null; then xum_grace=$((xum_grace + 1)); ` +
+    `else sleep 1; xum_grace=$((xum_grace + 10)); fi; ` +
+    `done; ` +
     `if kill -0 ${negPid} 2>/dev/null; then ` +
     `kill -9 ${negPid} 2>/dev/null || true; ` +
     `echo ${EXIT_CODE_SIGKILL}; ` +

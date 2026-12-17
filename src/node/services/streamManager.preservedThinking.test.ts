@@ -6,7 +6,7 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Ok } from "@/common/types/result";
-import { prepareMessagesForProvider } from "./messagePipeline";
+import { prepareMessagesForProvider, requireProviderRows } from "./messagePipeline";
 import { assemblePromptPayload } from "./turnContextAssembler";
 import recordedWebSearchTurn from "./__fixtures__/anthropicNativeWebSearchTurn.json";
 import { createStreamManagerForTests, fakeStreamText } from "./streamManager.testHarness";
@@ -267,7 +267,7 @@ describe("StreamManager - Anthropic preserved thinking replay", () => {
       createMuxMessage("user-2", "user", "next", { timestamp: 3 }),
     ];
     const rebuilt = await prepareMessagesForProvider({
-      messagesWithSentinel: nextTurn,
+      messagesWithSentinel: requireProviderRows(nextTurn, "test"),
       effectiveAgentId: "exec",
       toolNamesForSentinel: [],
       providerForMessages: "anthropic",

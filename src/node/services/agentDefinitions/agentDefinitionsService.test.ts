@@ -311,13 +311,14 @@ describe("agentDefinitionsService", () => {
       meta: { sideChatParentWorkspaceId: "main" },
       marked: false,
     },
-    // The user's turns where a sub-agent's work runs are delegated work, and run flat.
+    // The picker serves the user's own turns, which are not delegated work where a sub-agent's
+    // work runs (runsDelegatedWork): they run bash-only there as in any root chat.
     {
       chat: "a workspace a sub-agent's work created",
       experiment: true,
       meta: { creatorWorkspaceId: "sub" },
       creator: "sub-agent" as const,
-      marked: false,
+      marked: true,
     },
     {
       chat: "a workspace a root chat created",
@@ -326,14 +327,15 @@ describe("agentDefinitionsService", () => {
       creator: "root" as const,
       marked: true,
     },
-    // Removing the sub-agent moved the workspace up to the owner; its row's stamp still says so.
+    // Removing the sub-agent moved the workspace up to the owner; the row's stamp changes nothing
+    // for the user's own turns.
     {
       chat: "a stamped workspace whose sub-agent was removed",
       experiment: true,
       meta: { creatorWorkspaceId: "owner" },
       creator: "root" as const,
       stamped: true,
-      marked: false,
+      marked: true,
     },
   ])("the agent list of $chat marks bash-only refusals: $marked", async (scenario) => {
     using project = new DisposableTempDir("agent-list-bash-only");

@@ -1,5 +1,8 @@
+import type { MuxMessageMetadata } from "@/common/types/message";
 import type { Workspace } from "@/common/types/project";
 import { buildCreatorTree, creatorClaimOf } from "@/common/utils/creatorTree";
+import { isPlainObject } from "@/common/utils/isPlainObject";
+import type { StreamTurnOrigin } from "@/node/services/turnRequestBuilder";
 
 interface DelegatedWorkConfig {
   projects: ReadonlyMap<string, { workspaces: Workspace[] }>;
@@ -90,4 +93,103 @@ export function normalizeDelegatedWorkStamp(workspace: Workspace): Workspace {
     return rest;
   }
   return { ...workspace, createdByDelegatedWork: true };
+}
+
+/**
+ * The persisted answer to whether the stream that spawned a background process ran delegated
+ * work (a registry row, a wake row), read one way: absent stays absent (an older build wrote
+ * it, so the reader falls back to the workspace's row), false stays false, and any other value
+ * (corruption, a hand edit) reads true. A damaged flag can only refuse, never allow.
+ */
+export function readDelegatedWorkFlag(value: unknown): boolean | undefined {
+  if (value === undefined) return undefined;
+  return value !== false;
+}
+
+/** The `delegatedWork` key of a record or wake: none when the answer is unknown. */
+export function delegatedWorkField(value: boolean | undefined): { delegatedWork?: boolean } {
+  return value === undefined ? {} : { delegatedWork: value };
+}
+
+/** The `workspaceTurnHandleId` key of a process, signal or wake: none without a handle. */
+export function workspaceTurnHandleField(handleId: string | undefined): {
+  workspaceTurnHandleId?: string;
+} {
+  return handleId != null ? { workspaceTurnHandleId: handleId } : {};
+}
+
+/**
+ * The delegated turn a wake runs for (BackgroundProcess.workspaceTurnHandleId): the handle of
+ * the processes that woke it when they all name the same one, else none. A wake row's or a
+ * continuation's value is read one way: anything but a non-empty string (a row an older build
+ * wrote, a restarted process, corruption) is none, so its turn's jobs join no hold.
+ */
+export function batchedWorkspaceTurnHandle(
+  handleIds: ReadonlyArray<string | undefined>
+): string | undefined {
+  const [first] = handleIds;
+  return handleIds.every((handleId) => handleId === first)
+    ? readWorkspaceTurnHandle(first)
+    : undefined;
+}
+
+function readWorkspaceTurnHandle(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * The answer of one wake that batches several processes: delegated when any of them was spawned
+ * by delegated work, not delegated only when every one says so, and unknown otherwise (a record
+ * from an older build), which falls back to the workspace's row.
+ */
+export function batchedDelegatedWork(
+  flags: ReadonlyArray<boolean | undefined>
+): boolean | undefined {
+  if (flags.some((flag) => flag === true)) return true;
+  return flags.length > 0 && flags.every((flag) => flag === false) ? false : undefined;
+}
+
+/**
+ * The muxMetadata of a continuation built from a running stream (a mid-stream compaction's
+ * follow-up, a context-budget Continue, a turn.stop continuation): the stream's delegated-turn
+ * correlation, and when the stream ran a process's wake, that wake's answer, so the
+ * continuation runs as the wake did. The wake's own marker is not copied: a row of that type
+ * is a delivered wake to every reader of the transcript.
+ */
+export function streamContinuationMuxMetadata(stream: {
+  workspaceTurnMetadata?: Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
+  turnOrigin?: StreamTurnOrigin;
+}): MuxMessageMetadata | undefined {
+  if (stream.turnOrigin?.kind !== "process-wake") return stream.workspaceTurnMetadata;
+  return {
+    ...(stream.workspaceTurnMetadata ?? { type: "normal" }),
+    processWakeContinuation: {
+      ...delegatedWorkField(stream.turnOrigin.delegatedWork),
+      ...workspaceTurnHandleField(stream.turnOrigin.workspaceTurnHandleId),
+    },
+  };
+}
+
+/**
+ * The process wake a send's muxMetadata carries, as its delegatedWork answer: the wake's own
+ * marker, or a continuation of one (processWakeContinuation). The answer is read one way
+ * (readDelegatedWorkFlag), and a malformed continuation field reads as delegated work.
+ * Undefined when the send is no wake.
+ */
+export function processWakeAnswer(
+  muxMetadata: MuxMessageMetadata | undefined
+): { delegatedWork?: boolean; workspaceTurnHandleId?: string } | undefined {
+  if (muxMetadata?.type === "bash-monitor-wake") {
+    return {
+      ...delegatedWorkField(readDelegatedWorkFlag(muxMetadata.delegatedWork)),
+      ...workspaceTurnHandleField(readWorkspaceTurnHandle(muxMetadata.workspaceTurnHandleId)),
+    };
+  }
+  const continuation: unknown = muxMetadata?.processWakeContinuation;
+  if (continuation == null) return undefined;
+  if (!isPlainObject(continuation)) return delegatedWorkField(readDelegatedWorkFlag(true));
+  return {
+    ...delegatedWorkField(readDelegatedWorkFlag(continuation.delegatedWork)),
+    ...workspaceTurnHandleField(readWorkspaceTurnHandle(continuation.workspaceTurnHandleId)),
+  };
 }

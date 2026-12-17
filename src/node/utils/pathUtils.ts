@@ -3,6 +3,7 @@ import * as path from "path";
 import { execFileAsync } from "./disposableExec";
 import { PlatformPaths } from "./paths.main";
 import { isRootPathString } from "@/common/utils/pathRoot";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 /**
  * Result of path validation
@@ -77,7 +78,7 @@ export function isFilesystemRoot(inputPath: string): boolean {
  */
 export async function resolvesToFilesystemRoot(inputPath: string): Promise<boolean> {
   if (isFilesystemRoot(inputPath)) return true;
-  const realPath = await fs.realpath(inputPath).catch(() => null);
+  const realPath = await realpathKeepingBackslash(inputPath).catch(() => null);
   return realPath != null && isFilesystemRoot(realPath);
 }
 

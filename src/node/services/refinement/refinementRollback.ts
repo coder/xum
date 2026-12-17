@@ -63,6 +63,7 @@ import {
   isPathAtOrUnder,
   realpathOfNearest,
 } from "@/node/runtime/sandbox/sandboxPaths";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
 
 export type RefinementEvent = Extract<DurableEvent, { kind: "refinement" }>;
 
@@ -437,14 +438,14 @@ async function assertRootComponentsNotSymlinked(rootAbs: string): Promise<void> 
 async function assertNoSymlinkEscape(rootAbs: string, targetAbs: string): Promise<void> {
   let realRoot: string;
   try {
-    realRoot = await fsPromises.realpath(rootAbs);
+    realRoot = await realpathKeepingBackslash(rootAbs);
   } catch {
     return;
   }
   let candidate = targetAbs;
   for (;;) {
     try {
-      const real = await fsPromises.realpath(candidate);
+      const real = await realpathKeepingBackslash(candidate);
       const rel = path.relative(realRoot, real);
       if (rel !== "" && (rel.startsWith("..") || path.isAbsolute(rel))) {
         throw new RollbackError(

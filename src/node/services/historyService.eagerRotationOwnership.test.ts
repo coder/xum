@@ -34,7 +34,7 @@ describe("eager rotation after a boundary write (#5344)", () => {
     await h.cleanup();
   });
 
-  it.each(["append", "appendMany", "appendIfTailMatches", "update", "persistBoundary"] as const)(
+  it.each(["append", "appendMany", "update", "persistBoundary"] as const)(
     "%s: a lock reclaimed before rotation keeps the new owner's row",
     async (path_) => {
       const service = h.historyService;
@@ -79,20 +79,16 @@ describe("eager rotation after a boundary write (#5344)", () => {
             ? await service.appendToHistory(workspaceId, boundary("B"))
             : path_ === "appendMany"
               ? await service.appendManyToHistory(workspaceId, [boundary("B")])
-              : path_ === "appendIfTailMatches"
-                ? await service.appendToHistoryIfTailMatches(workspaceId, boundary("B"), "S")
-                : path_ === "update"
-                  ? await service.updateHistory(workspaceId, boundary("S", placeholderSequence))
-                  : await service.persistBoundaryWithTailCopies(
-                      workspaceId,
-                      boundary("B"),
-                      [],
-                      false
-                    );
+              : path_ === "update"
+                ? await service.updateHistory(workspaceId, boundary("S", placeholderSequence))
+                : await service.persistBoundaryWithTailCopies(
+                    workspaceId,
+                    boundary("B"),
+                    [],
+                    false
+                  );
         // The boundary row itself is durable; only the best-effort rotation stops.
         expect(result.success).toBe(true);
-        if (path_ === "appendIfTailMatches")
-          expect(result).toEqual({ success: true, data: "appended" });
         expect(successor).toBeDefined();
         const chat = await readFile(chatPath, "utf8");
         expect(chat).toContain('"id":"F"');

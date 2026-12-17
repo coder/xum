@@ -26,6 +26,7 @@ import { promisify } from "util";
 import { threadId } from "worker_threads";
 import { getErrorMessage } from "@/common/utils/errors";
 import { log } from "@/node/services/log";
+import { realpathKeepingBackslash, realpathKeepingBackslashSync } from "@/node/utils/fs";
 
 /**
  * The CommonJS fs members that writeFileAtomic calls. Another implementation (the in-memory
@@ -314,8 +315,12 @@ async function writeFileAtomicUnserialized(
   options: ResolvedOptions
 ): Promise<void> {
   const files = options.fs ?? fs;
-  // Follow symlinks so the rename replaces the link's target rather than the link.
-  const target = await promisify(files.realpath)(filename).catch(() => filename);
+  // Follow symlinks so the rename replaces the link's target rather than the link. The host fs
+  // resolves with realpathKeepingBackslash, since Bun's fs.realpath reads `a\b` as `a/b`; a given
+  // fs (the in-memory session files) with its own realpath.
+  const target = await (
+    options.fs ? promisify(options.fs.realpath)(filename) : realpathKeepingBackslash(filename)
+  ).catch(() => filename);
   fillOptionsFromStats(options, await promisify(files.stat)(target).catch(() => undefined));
   const buffer = toBuffer(data, options.encoding);
   const tempFile = tempPathFor(target);
@@ -447,7 +452,10 @@ export function sync(
   const files = resolved.fs ?? fs;
   let target = filename;
   try {
-    target = files.realpathSync(filename);
+    // As in the async write: the host fs resolves with the backslash-keeping twin.
+    target = resolved.fs
+      ? resolved.fs.realpathSync(filename)
+      : realpathKeepingBackslashSync(filename);
   } catch {
     // A destination that does not exist yet has no link to follow.
   }

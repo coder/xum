@@ -9,7 +9,7 @@ import { SESSION_HISTORY_MAX_LINE_BYTES } from "@/common/constants/contextBudget
 import { Ok } from "@/common/types/result";
 import { createAgentSessionHarness } from "./agentSession.testHarness";
 import { CompactionHandler } from "./compactionHandler";
-import { prepareMessagesForProvider } from "./messagePipeline";
+import { prepareMessagesForProvider, requireProviderRows } from "./messagePipeline";
 import { createTestHistoryService } from "./testHistoryService";
 
 describe("continuous compaction provider replay", () => {
@@ -184,10 +184,13 @@ describe("continuous compaction provider replay", () => {
 
     const toAnthropic = (rows: MuxMessage[]) =>
       prepareMessagesForProvider({
-        messagesWithSentinel: rows.map((row, index) => ({
-          ...row,
-          metadata: { ...row.metadata, historySequence: index },
-        })),
+        messagesWithSentinel: requireProviderRows(
+          rows.map((row, index) => ({
+            ...row,
+            metadata: { ...row.metadata, historySequence: index },
+          })),
+          "test"
+        ),
         effectiveAgentId: "exec",
         toolNamesForSentinel: [],
         providerForMessages: "anthropic",
@@ -258,10 +261,13 @@ describe("continuous compaction provider replay", () => {
     const toGemini = async (rows: MuxMessage[]) =>
       JSON.stringify(
         await prepareMessagesForProvider({
-          messagesWithSentinel: rows.map((row, index) => ({
-            ...row,
-            metadata: { ...row.metadata, historySequence: index },
-          })),
+          messagesWithSentinel: requireProviderRows(
+            rows.map((row, index) => ({
+              ...row,
+              metadata: { ...row.metadata, historySequence: index },
+            })),
+            "test"
+          ),
           effectiveAgentId: "exec",
           toolNamesForSentinel: [],
           providerForMessages: "google",
@@ -367,7 +373,10 @@ describe("continuous compaction provider replay", () => {
       expect(after.data[2].metadata?.usage).toBeUndefined();
       expect(after.data[2].metadata?.contextUsage).toBeUndefined();
       const wire = await prepareMessagesForProvider({
-        messagesWithSentinel: sliceMessagesForProviderFromLatestContextBoundary(after.data),
+        messagesWithSentinel: requireProviderRows(
+          sliceMessagesForProviderFromLatestContextBoundary(after.data),
+          "test"
+        ),
         effectiveAgentId: "exec",
         toolNamesForSentinel: [],
         providerForMessages: provider,
