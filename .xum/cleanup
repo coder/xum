@@ -1,101 +1,37 @@
 #!/usr/bin/env bash
-# Conservative cleanup of disposable generated outputs in this worktree, for
-# kept worktrees whose storage is dominated by node_modules. Deletes only
-# allow-listed, untracked, symlink-free directories inside a linked worktree;
-# every other condition is a refusal. Never runs any git state-changing
-# operation (no clean/stash/reset/prune/branch) and never touches $XUM_SCRATCH_DIR.
 set -euo pipefail
 
-root="$(git rev-parse --show-toplevel 2>/dev/null)" || {
-	echo "xum-cleanup: not inside a git repository" >&2
-	exit 1
-}
-cd "$root"
-
-# Kept worktrees are linked checkouts (.git is a file pointing at the main
-# repo's worktree metadata). Refusing plain repositories keeps the main
-# checkout's environment out of scope.
-if [[ ! -f ".git" ]]; then
-	echo "xum-cleanup: refusing: $root is not a linked git worktree" >&2
-	exit 1
+root="$(git rev-parse --show-toplevel)"
+cd -P "$root"
+if [[ ! -f .git || -L .git || "$PWD" == "${XUM_SCRATCH_DIR:-}" ||
+  ! "${BASH_SOURCE[0]}" -ef .xum/cleanup ]]; then
+  echo "xum-cleanup: refusing to clean outside this linked worktree" >&2
+  exit 1
+fi
+git_dir="$(git rev-parse --absolute-git-dir)"
+common_dir="$(git rev-parse --path-format=absolute --git-common-dir)"
+if [[ "${git_dir%/*}" != "$common_dir/worktrees" || ! -f "$git_dir/gitdir" ]]; then
+  echo "xum-cleanup: not a linked worktree" >&2
+  exit 1
 fi
 
-if [[ -n "${XUM_SCRATCH_DIR:-}" && "$root" == "${XUM_SCRATCH_DIR}" ]]; then
-	echo "xum-cleanup: refusing: refusing to run inside \$XUM_SCRATCH_DIR" >&2
-	exit 1
-fi
+# Pin the parent as cwd so replacing vscode with a link between the checks and
+# removal cannot redirect rm. Only ignored directories with no tracked files qualify.
+clean_modules() (
+  local parent="$1" status tracked
+  if [[ -L "$parent" || ! -d "$parent" ]]; then return 0; fi
+  cd -P "$parent"
+  if [[ "$PWD" != "$root${parent#\.}" || -L node_modules || ! -d node_modules ]]; then return 0; fi
+  git check-ignore -q -- node_modules || {
+    status=$?
+    if [[ "$status" == 1 ]]; then return 0; fi
+    return "$status"
+  }
+  tracked="$(git ls-files -- node_modules)"
+  if [[ -n "$tracked" ]]; then return 0; fi
+  echo "xum-cleanup: removing $parent/node_modules"
+  rm -rf -- node_modules
+)
 
-targets=("node_modules")
-if [[ -d "vscode" ]]; then
-	targets+=("vscode/node_modules")
-fi
-
-# Every path component from the repo root down to the target must be a real
-# directory, so the rm below can never follow a symlink out of the worktree.
-has_symlink_component() {
-	local target="$1" accumulated="" component
-	while IFS= read -r component; do
-		[[ -n "$component" ]] || continue
-		accumulated="${accumulated:+$accumulated/}$component"
-		if [[ -L "$accumulated" ]]; then
-			return 0
-		fi
-	done < <(printf '%s\n' "$target" | tr '/' '\n')
-	return 1
-}
-
-removed=0
-failed=0
-for target in "${targets[@]}"; do
-	if [[ ! -e "$target" ]]; then
-		continue
-	fi
-
-	# Refuse anything that is not a real directory: a file, a symlink, or a
-	# symlink's target reached through one must never be rm -rf'd.
-	if [[ -L "$target" || ! -d "$target" ]]; then
-		echo "xum-cleanup: skipping $target: not a real directory" >&2
-		continue
-	fi
-
-	if has_symlink_component "$target"; then
-		echo "xum-cleanup: skipping $target: path contains a symlink component" >&2
-		continue
-	fi
-
-	# Untracked only: ignored paths pass directly, anything else must have no
-	# tracked files anywhere under it (an ignored directory can still hold a
-	# force-added tracked file).
-	if ! git check-ignore -q -- "$target"; then
-		check_status=$?
-		# git's own failure (2+) is not "not ignored": refuse rather than guess,
-		# and count the pass as failed so the caller can re-run it.
-		if [[ "$check_status" -ge 2 ]]; then
-			echo "xum-cleanup: git check-ignore failed for $target (exit $check_status)" >&2
-			failed=$((failed + 1))
-			continue
-		fi
-		echo "xum-cleanup: skipping $target: not git-ignored and not on the allow-list's safe path" >&2
-		continue
-	fi
-	if ! ls_files="$(git ls-files -- "$target" 2>/dev/null)"; then
-		echo "xum-cleanup: git ls-files failed for $target" >&2
-		failed=$((failed + 1))
-		continue
-	fi
-	if [[ -n "$(printf '%s' "$ls_files" | head -n 1)" ]]; then
-		echo "xum-cleanup: skipping $target: contains tracked files" >&2
-		continue
-	fi
-
-	echo "xum-cleanup: removing $target"
-	if ! rm -rf -- "$target"; then
-		echo "xum-cleanup: failed to remove $target" >&2
-		failed=$((failed + 1))
-		continue
-	fi
-	removed=$((removed + 1))
-done
-
-echo "xum-cleanup: done (removed $removed target(s))"
-exit "$failed"
+clean_modules .
+clean_modules ./vscode

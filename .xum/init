@@ -5,10 +5,6 @@ if command -v direnv >/dev/null 2>&1; then
   direnv allow
 fi
 
-# Dependencies no longer install here: they provision lazily on first use, so
-# opening a workspace stays fast and offline-safe. The Makefile's
-# node_modules/.installed sentinel covers `make` targets, and .xum/shims/bun
-# (first on PATH in tool shells via .xum/tool_env) covers direct `bun` calls.
 # src/version.ts is git-ignored and every test that reaches @/version needs it; agents in fresh
 # worktrees kept stopping to generate it by hand.
 make src/version.ts >/dev/null 2>&1 || echo "warning: could not generate src/version.ts" >&2

@@ -212,12 +212,7 @@ all: build
 # Sentinel file to track when dependencies are installed
 # Depends on package.json and bun.lock - rebuilds if either changes
 node_modules/.installed: package.json bun.lock
-	@echo "Dependencies out of date or missing, provisioning with bun install --frozen-lockfile..."
-	@# Keep local validation from silently rewriting bun.lock when a different Bun version is installed.
-	@# Route through the shared provisioner so this install takes the same
-	@# node_modules/.install.lock as the bun shim's first-use provisioning:
-	@# parallel make targets and bun calls install once instead of racing.
-	@$(CURDIR)/.xum/shims/provision-deps.sh provision $(CURDIR)
+	@.xum/shims/provision-deps.sh provision
 
 # Legacy target for backwards compatibility
 ensure-deps: node_modules/.installed

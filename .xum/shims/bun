@@ -1,72 +1,37 @@
 #!/usr/bin/env bash
-# Lazy dependency provisioning shim. .xum/tool_env puts this directory first on
-# PATH in tool shells, so a direct `bun` call provisions dependencies on first
-# use (same node_modules/.installed sentinel the Makefile guards on) instead of
-# failing against a missing node_modules. Every other invocation, and every
-# provisioning opt-out, execs the real bun unchanged; installs and other
-# dependency-mutating commands share the provisioner's install lock.
 set -euo pipefail
 
-shim_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-# First `bun` on PATH outside this shim directory. tool_env prepends this shim
-# after the pinned-bun setup, so skipping shim_dir yields the pinned bun.
-find_real_bun() {
-  local dir old_ifs
-  old_ifs="$IFS"
-  IFS=:
-  for dir in $PATH; do
-    IFS="$old_ifs"
-    [[ -n "$dir" ]] || dir=.
-    [[ "$dir" == "$shim_dir" ]] && continue
-    if [[ -x "$dir/bun" && ! -d "$dir/bun" ]]; then
-      printf '%s\n' "$dir/bun"
-      return 0
-    fi
-  done
-  IFS="$old_ifs"
-  return 1
-}
-
-real_bun="$(find_real_bun)" || {
+shim_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# Shells and subprocesses can inherit more than one checkout's shims.
+real_bun=""
+while IFS= read -r candidate; do
+  [[ "$candidate" == */.xum/shims/bun || "$candidate" -ef "$0" ]] && continue
+  real_bun="$candidate"
+  break
+done < <(type -ap bun)
+if [[ -z "$real_bun" ]]; then
   echo "xum bun shim: no real bun found on PATH" >&2
   exit 127
-}
-
-# Xum internals and automation opt out of provisioning entirely.
-if [[ "${XUM_DEPS_PROVISIONING:-}" == "1" ]]; then
-  exec "$real_bun" "$@"
-fi
-# bun install runs repo-controlled postinstall scripts, so honor the same
-# project-automation kill switch that gates .xum hooks and tool_env.
-if [[ "${XUM_DISABLE_PROJECT_AUTOMATION:-}" == "1" ]]; then
-  exec "$real_bun" "$@"
-fi
-root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-[[ -n "$root" ]] || root="$PWD"
-provision_script="$shim_dir/provision-deps.sh"
-
-# No arguments (or only global flags such as --version/--help/-e) reach the real
-# bun untouched: they never read node_modules, so they must not pay an install,
-# and `bun --version` in particular runs in every shell's tool_env pin check.
-if (( $# == 0 )) || [[ "${1:-}" == -* ]]; then
-  exec "$real_bun" "$@"
 fi
 
-# Dependency-mutating commands must always reach the real bun untouched, but
-# under the shared install lock: racing a concurrent first-use provisioning
-# corrupts both installs (EEXIST link failures).
+if [[ "${XUM_DEPS_PROVISIONING:-}" == 1 || "${XUM_DISABLE_PROJECT_AUTOMATION:-}" == 1 ]]; then
+  exec "$real_bun" "$@"
+fi
+case "${1:-}" in
+  '' | -* | help | pm | info | outdated | audit | completions | upgrade | init | create) exec "$real_bun" "$@" ;;
+esac
 for arg in "$@"; do
   case "$arg" in
-    install | add | remove | update | publish)
-      status=0
-      "$provision_script" lock-exec "$root" "$real_bun" "$@" || status=$?
-      exit "$status"
-      ;;
+    --help | -h | --cwd | --cwd=* | --global | -g) exec "$real_bun" "$@" ;;
   esac
 done
-
-# First use: provision through the shared lock, then run the command.
-"$provision_script" provision "$root" || exit "$?"
-
+root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [[ -z "$root" || ! "$root/.xum/shims" -ef "$shim_dir" ]]; then
+  exec "$real_bun" "$@"
+fi
+case "$1" in
+  install | i | add | remove | rm | update | link | unlink | patch | publish)
+    exec "$shim_dir/provision-deps.sh" lock-exec "$real_bun" "$@" ;;
+esac
+"$shim_dir/provision-deps.sh" provision
 exec "$real_bun" "$@"
