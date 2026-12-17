@@ -74,7 +74,6 @@ struct TranscriptCollection: UIViewControllerRepresentable {
     /// sees only the bars' and the home indicator's part of it.
     let topSafeArea: CGFloat
     let bottomSafeArea: CGFloat
-    let onScrolledChange: (Bool) -> Void
     /// Any tap in the transcript, alongside what the tapped row does with it.
     let onTap: () -> Void
     var onJumpToEndChange: (Bool) -> Void = { _ in }
@@ -90,7 +89,6 @@ struct TranscriptCollection: UIViewControllerRepresentable {
     func updateUIViewController(_ viewController: TranscriptViewController, context: Context) {
         controller.viewController = viewController
         viewController.content = content
-        viewController.onScrolledChange = onScrolledChange
         viewController.onTap = onTap
         viewController.onJumpToEndChange = onJumpToEndChange
         viewController.onUserDrag = onUserDrag
@@ -152,7 +150,6 @@ nonisolated enum DragKeyboardDismiss {
 
 final class TranscriptViewController: UIViewController, UICollectionViewDelegate, TranscriptViewport {
     var content: (String) -> AnyView = { _ in AnyView(EmptyView()) }
-    var onScrolledChange: (Bool) -> Void = { _ in }
     var onTap: () -> Void = {}
     var onJumpToEndChange: (Bool) -> Void = { _ in }
     var onUserDrag: () -> Void = {}
@@ -199,7 +196,6 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     /// include the change while the offset does not.
     private var awaitsCorrection = false
     private var isApplying = false
-    private var isScrolled = false
     private var offersJumpToEnd = false
     private var endSlack: CGFloat = 0
     private var slackRelease: DispatchWorkItem?
@@ -633,10 +629,6 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             offersJumpToEnd = offers
             onJumpToEndChange(offers)
         }
-        let scrolled = collectionView.contentOffset.y + collectionView.adjustedContentInset.top > 1
-        guard scrolled != isScrolled else { return }
-        isScrolled = scrolled
-        onScrolledChange(scrolled)
     }
 
     // MARK: TranscriptViewport
