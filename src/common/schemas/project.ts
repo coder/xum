@@ -16,6 +16,7 @@ import {
   UNRELATED_WORKSPACE_CONSENT_DESCRIPTION,
   TaskOutputSchemaFieldSchema,
   WorkflowTaskMetadataSchema,
+  WorkspaceCleanupStatusSchema,
   WorkspaceGoalDefaultsOverrideSchema,
   WorkspaceHeartbeatSettingsSchema,
 } from "@/common/orpc/schemas/workspace";
@@ -440,10 +441,7 @@ export const WorkspaceConfigSchema = z.object({
     description:
       "Durable restore metadata captured before archive-time worktree deletion. Present only while an archived snapshot is awaiting restore.",
   }),
-  cleanupStatus: z.enum(["pending-reinit"]).optional().meta({
-    description:
-      'Kept-worktree cleanup marker. "pending-reinit" means a cleanup pass may have removed cached/generated outputs and the workspace must run a normal initialization once before dependent work.',
-  }),
+  cleanupStatus: WorkspaceCleanupStatusSchema,
   workspaceIdleCleanupMarkedAt: z.string().optional().meta({
     description:
       "ISO 8601 timestamp of the last idle-cleanup run for this archived kept worktree. Bounds the idle scheduler to one cleanup per idle period (restart-safe).",

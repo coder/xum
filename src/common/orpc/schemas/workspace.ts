@@ -1,3 +1,4 @@
+import { PENDING_REINIT } from "@/constants/workspaceHooks";
 import { z } from "zod";
 import { ThinkingLevelSchema } from "../../types/thinking";
 import { RuntimeConfigSchema } from "./runtime";
@@ -10,6 +11,11 @@ import {
   HEARTBEAT_TRIGGER_VALUES,
   HEARTBEAT_WHEN_BUSY_VALUES,
 } from "@/constants/heartbeat";
+
+export const WorkspaceCleanupStatusSchema = z.enum([PENDING_REINIT]).optional().meta({
+  description:
+    "A cleanup pass may have removed cached/generated outputs and the workspace must run a normal initialization once before dependent work.",
+});
 
 export const ProjectRefSchema = z.object({
   projectPath: z.string().meta({ description: "Absolute path to the project's main git repo" }),
@@ -406,10 +412,7 @@ export const WorkspaceMetadataSchema = z.object({
     description:
       "ISO 8601 timestamp when workspace was last unarchived. Used for recency calculation to bump restored workspaces to top.",
   }),
-  cleanupStatus: z.enum(["pending-reinit"]).optional().meta({
-    description:
-      'Kept-worktree cleanup marker. "pending-reinit" means a cleanup pass may have removed cached/generated outputs and the workspace must run a normal initialization once before dependent work.',
-  }),
+  cleanupStatus: WorkspaceCleanupStatusSchema,
   pinnedAt: z.string().optional().meta({
     description:
       "ISO 8601 pin ordering key (not a reliable 'when pinned' record: reorderPinned re-deals existing values). Pinned workspaces sort to the top of their project in pinnedAt order (ascending). Cleared on archive.",

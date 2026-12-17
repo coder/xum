@@ -525,6 +525,7 @@ import {
   KeptWorktreeCleanupRunner,
   verifyCleanupCheckoutOwnership,
 } from "@/node/services/keptWorktreeCleanup";
+import { PENDING_REINIT } from "@/constants/workspaceHooks";
 import { projectAutomationDisabled } from "@/node/utils/projectAutomation";
 import {
   idleCleanupDue,
@@ -13341,7 +13342,7 @@ export class WorkspaceService
   private async acquireUnarchiveGuard(workspaceId: string): Promise<Result<() => Promise<void>>> {
     const needsCheckoutMutation = () => {
       const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
-      return entry?.worktreeArchiveSnapshot != null || entry?.cleanupStatus === "pending-reinit";
+      return entry?.worktreeArchiveSnapshot != null || entry?.cleanupStatus === PENDING_REINIT;
     };
 
     // #4871: an untouched keep-mode unarchive restores no checkout, so the other backend's ordinary
@@ -13413,7 +13414,7 @@ export class WorkspaceService
         project.workspaces.find((w) => w.id === workspaceId) ??
         project.workspaces.find((w) => w.path === workspacePath);
       if (!entry || !isWorkspaceArchived(entry.archivedAt, entry.unarchivedAt)) return config;
-      if (entry.cleanupStatus === "pending-reinit") {
+      if (entry.cleanupStatus === PENDING_REINIT) {
         if (entry.path !== initializedPath || entry.id !== workspaceId) {
           throw new Error("The checkout changed during unarchive; retry unarchiving");
         }
@@ -13456,7 +13457,7 @@ export class WorkspaceService
       // across failures and crashes until init succeeds and we clear the marker atomically.
       const guarded = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
       let initializedPath: string | undefined;
-      if (guarded?.cleanupStatus === "pending-reinit") {
+      if (guarded?.cleanupStatus === PENDING_REINIT) {
         const initialized = await this.reinitKeptWorkspace(workspaceId);
         if (!initialized.success) {
           return Err(
@@ -13759,7 +13760,7 @@ export class WorkspaceService
   ): boolean {
     if (projectAutomationDisabled() || !project.trusted) return false;
     if (trigger === "manual") return true;
-    if (entry.cleanupStatus === "pending-reinit") return false;
+    if (entry.cleanupStatus === PENDING_REINIT) return false;
     if (resolveWorktreeCleanupMode(project.worktreeCleanupMode) !== trigger) return false;
     return trigger !== "idle" || idleCleanupDue(project.idleCleanupHours, lastUse, Date.now());
   }
@@ -13799,7 +13800,7 @@ export class WorkspaceService
       if (!this.cleanupAllowed(project, entry, trigger, snapshot?.recency)) {
         throw new Error("Project policy or a pending initialization prevents cleanup");
       }
-      entry.cleanupStatus = "pending-reinit";
+      entry.cleanupStatus = PENDING_REINIT;
       return config;
     });
   }

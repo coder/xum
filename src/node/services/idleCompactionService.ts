@@ -4,6 +4,7 @@ import { isWorkspaceArchived } from "@/common/utils/archive";
 import { isWorktreeRuntime } from "@/common/types/runtime";
 import { findWorkspaceEntry } from "./taskUtils";
 import type { Config, ProjectConfig, Workspace as WorkspaceConfigEntry } from "@/node/config";
+import { PENDING_REINIT } from "@/constants/workspaceHooks";
 import { projectAutomationDisabled } from "@/node/utils/projectAutomation";
 import { idleCleanupDue, resolveWorktreeCleanupMode } from "@/common/config/worktreeCleanupMode";
 import { defaultEffectRunner, type EffectRunner } from "./di/effectRunner";
@@ -396,7 +397,7 @@ export class IdleCompactionService {
  * cleaned, since a live workspace's outputs are in use and cleanup-on-archive covers fresh ones.
  */
 function workspaceEligibleForIdleCleanup(workspace: WorkspaceConfigEntry): boolean {
-  if (workspace.cleanupStatus === "pending-reinit") return false;
+  if (workspace.cleanupStatus === PENDING_REINIT) return false;
   if (workspace.sideChatParentWorkspaceId != null) return false;
   if (!isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)) return false;
   if (workspace.kind === "scratch") return false;
