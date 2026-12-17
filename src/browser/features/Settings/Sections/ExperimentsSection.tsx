@@ -303,28 +303,23 @@ function formatTailscaleBindHostLabel(host: ApiServerStatus["tailscaleBindHosts"
 }
 
 export function ConfigurableBindUrlControls(props: {
-  /** Notified with the server status this panel loads or applies (pairing panel). */
-  onStatusSync?: (next: ApiServerStatus) => void;
+  status: ApiServerStatus;
+  refresh: () => void;
+  onApplied: (status: ApiServerStatus) => void;
 }) {
-  const { onStatusSync } = props;
-  const enabled = useExperimentValue(EXPERIMENT_IDS.CONFIGURABLE_BIND_URL);
-  const { api } = useAPI();
-
-  const [status, setStatus] = useState<ApiServerStatus | null>(null);
+  const { status, onApplied } = props;
+  const api = useLiveAPI();
   const [hostMode, setHostMode] = useState<BindHostMode>("localhost");
   const [customHost, setCustomHost] = useState<string>("");
   const [serveWebUi, setServeWebUi] = useState(false);
   const [portMode, setPortMode] = useState<PortMode>("random");
   const [fixedPort, setFixedPort] = useState<string>("");
 
-  const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const requestIdRef = useRef(0);
-
-  const syncFormFromStatus = useCallback((next: ApiServerStatus) => {
-    const configuredHost = next.configuredBindHost;
+  useEffect(() => {
+    const configuredHost = status.configuredBindHost;
 
     if (!configuredHost || configuredHost === "127.0.0.1" || configuredHost === "localhost") {
       setHostMode("localhost");
@@ -333,7 +328,9 @@ export function ConfigurableBindUrlControls(props: {
       setHostMode("all");
       setCustomHost("");
     } else {
-      const tailscaleHost = next.tailscaleBindHosts.find((host) => host.address === configuredHost);
+      const tailscaleHost = status.tailscaleBindHosts.find(
+        (host) => host.address === configuredHost
+      );
       if (tailscaleHost) {
         setHostMode(getTailscaleBindHostMode(tailscaleHost.address));
         setCustomHost("");
@@ -343,8 +340,8 @@ export function ConfigurableBindUrlControls(props: {
       }
     }
 
-    setServeWebUi(next.configuredServeWebUi);
-    const configuredPort = next.configuredPort;
+    setServeWebUi(status.configuredServeWebUi);
+    const configuredPort = status.configuredPort;
     if (!configuredPort) {
       setPortMode("random");
       setFixedPort("");
@@ -352,52 +349,7 @@ export function ConfigurableBindUrlControls(props: {
       setPortMode("fixed");
       setFixedPort(String(configuredPort));
     }
-  }, []);
-
-  // Returns the status it read, so Refresh can hand it to the pairing panel without a second call.
-  const loadStatus = useCallback(async (): Promise<ApiServerStatus | undefined> => {
-    if (!api) {
-      return undefined;
-    }
-
-    const requestId = requestIdRef.current + 1;
-    requestIdRef.current = requestId;
-
-    setLoading(true);
-    setError(null);
-
-    try {
-      const next = await api.server.getApiServerStatus();
-      if (requestIdRef.current !== requestId) {
-        return undefined;
-      }
-
-      setStatus(next);
-      syncFormFromStatus(next);
-      return next;
-    } catch (e) {
-      if (requestIdRef.current !== requestId) {
-        return undefined;
-      }
-
-      setError(getErrorMessage(e));
-      return undefined;
-    } finally {
-      if (requestIdRef.current === requestId) {
-        setLoading(false);
-      }
-    }
-  }, [api, syncFormFromStatus]);
-
-  useEffect(() => {
-    if (!enabled) {
-      return;
-    }
-
-    loadStatus().catch(() => {
-      // loadStatus handles error state
-    });
-  }, [enabled, loadStatus]);
+  }, [status]);
 
   const handleApply = useCallback(async () => {
     if (!api) {
@@ -455,28 +407,13 @@ export function ConfigurableBindUrlControls(props: {
         port,
         serveWebUi: serveWebUi ? true : null,
       });
-      setStatus(next);
-      syncFormFromStatus(next);
-      onStatusSync?.(next);
+      onApplied(next);
     } catch (e) {
       setError(getErrorMessage(e));
     } finally {
       setSaving(false);
     }
-  }, [
-    api,
-    hostMode,
-    portMode,
-    customHost,
-    fixedPort,
-    serveWebUi,
-    syncFormFromStatus,
-    onStatusSync,
-  ]);
-
-  if (!enabled) {
-    return null;
-  }
+  }, [api, hostMode, portMode, customHost, fixedPort, serveWebUi, onApplied]);
 
   if (!api) {
     return (
@@ -530,7 +467,7 @@ export function ConfigurableBindUrlControls(props: {
                 ))
               ) : (
                 <SelectItem value="tailscale-unavailable" disabled>
-                  {loading ? "Loading Tailscale devices…" : "Tailscale device not detected"}
+                  Tailscale device not detected
                 </SelectItem>
               )}
               <SelectItem value="custom">Custom…</SelectItem>
@@ -602,23 +539,10 @@ export function ConfigurableBindUrlControls(props: {
 
         <div className="flex items-center justify-between">
           <div className="text-muted text-xs">
-            {loading
-              ? "Loading server status…"
-              : status?.running
-                ? "Server is running"
-                : "Server is not running"}
+            {status.running ? "Server is running" : "Server is not running"}
           </div>
           <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                loadStatus().then((next) => {
-                  if (next) onStatusSync?.(next);
-                });
-              }}
-              disabled={loading || saving}
-            >
+            <Button variant="outline" size="sm" onClick={props.refresh} disabled={saving}>
               Refresh
             </Button>
             <Button
@@ -629,7 +553,7 @@ export function ConfigurableBindUrlControls(props: {
                   setError(getErrorMessage(e));
                 });
               }}
-              disabled={loading || saving}
+              disabled={saving}
             >
               {saving ? "Applying…" : "Apply"}
             </Button>

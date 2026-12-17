@@ -1,23 +1,15 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { encode } from "uqr";
-import { Eye, EyeOff } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { renderSVG } from "uqr";
 import {
   SETTINGS_GROUP_HEADING_CLASS,
   SettingsAnchor,
   SettingsMark,
 } from "../Components/SettingsLayout";
 import { ConfigurableBindUrlControls } from "./ExperimentsSection";
-import {
-  buildConnectionLink,
-  defaultPairingBaseUrl,
-  isLoopbackBaseUrl,
-  maskConnectionLink,
-  pairingBaseUrls,
-} from "./pairDeviceQr";
+import { buildConnectionLink, pairingBaseUrls } from "./pairDeviceQr";
 import { useExperimentValue } from "@/browser/hooks/useExperiments";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import { Button } from "@/browser/components/Button/Button";
-import { CopyButton } from "@/browser/components/CopyButton/CopyButton";
 import {
   Select,
   SelectContent,
@@ -96,9 +88,6 @@ export function ServerAccessSection() {
   // Offline, the kept sessions stay on screen, but every action is disabled: it could not reach
   // the server, and a click must not look like it did something.
   const offline = useLiveAPI() == null;
-  // The pairing panel shares one status load with the LAN / VPN panel: its Apply restarts the
-  // server (which mints a new token) and its Refresh answers after a bind change.
-  const pair = useApiServerStatus(api);
   const [sessions, setSessions] = useState<ServerAuthSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -249,316 +238,169 @@ export function ServerAccessSection() {
         </p>
       ) : null}
 
-      <LanAccessGroup onStatusSync={pair.apply} />
-
-      <PairDeviceGroup pair={pair} offline={offline} />
+      {offline ? null : <ConnectionSettings />}
     </div>
   );
 }
 
-/**
- * The pairing QR code, rendered locally from the link (the token never leaves the machine):
- * dark modules on a light quiet zone, as QR scanners expect, regardless of the app theme.
- */
-function PairingQrCode(props: { text: string; sizePx: number }) {
-  if (!props.text) return null;
-  const qr = encode(props.text, { ecc: "M", border: 2 });
-  return (
-    <svg
-      width={props.sizePx}
-      height={props.sizePx}
-      viewBox={`0 0 ${qr.size} ${qr.size}`}
-      role="img"
-      aria-label="Pairing QR code"
-      shapeRendering="crispEdges"
-    >
-      <rect width={qr.size} height={qr.size} fill="#ffffff" />
-      {qr.data.flatMap((row, y) =>
-        row.map((dark, x) =>
-          dark ? <rect key={`${x}-${y}`} x={x} y={y} width={1} height={1} fill="#000000" /> : null
-        )
-      )}
-    </svg>
+function ConnectionSettings() {
+  const api = useLiveAPI();
+  const lanEnabled = useExperimentValue(EXPERIMENT_IDS.CONFIGURABLE_BIND_URL);
+  const [snapshot, setSnapshot] = useState<{ api: APIClient; status: ApiServerStatus } | null>(
+    null
   );
-}
-
-function StatusNotice(props: { children: ReactNode; error?: boolean }) {
-  return (
-    <div
-      className={`bg-background-secondary px-4 py-3 text-xs ${
-        props.error ? "text-destructive" : "text-muted"
-      }`}
-    >
-      {props.children}
-    </div>
-  );
-}
-
-/**
- * Loads the server status the pairing panel shows. Offline (no api) it settles with no status:
- * the QR could not be trusted anyway, since the server may have restarted with a new token.
- * `apply` keeps it in step with the LAN / VPN access panel without a second read: its Apply
- * restarts the server (which mints a new token) and its Refresh re-reads it, and either pushes
- * the status it already has.
- */
-function useApiServerStatus(api: APIClient | null): {
-  status: ApiServerStatus | null;
-  loading: boolean;
-  error: string | null;
-  apply: (next: ApiServerStatus) => void;
-  /** The address the QR encodes; kept across reloads, reset to the default when it disappears. */
-  selectedUrl: string | null;
-  selectUrl: (url: string) => void;
-} {
-  const [status, setStatus] = useState<ApiServerStatus | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [selectedUrl, setSelectedUrl] = useState<string | null>(null);
-
-  const applyStatus = useCallback((next: ApiServerStatus) => {
-    setStatus(next);
-    setSelectedUrl((prev) => {
-      const urls = pairingBaseUrls(next);
-      return prev != null && urls.includes(prev) ? prev : defaultPairingBaseUrl(urls);
-    });
-  }, []);
+  const [failed, setFailed] = useState(false);
+  const [revision, setRevision] = useState(0);
 
   useEffect(() => {
-    if (!api) {
-      setLoading(false);
-      return;
-    }
-
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-
+    if (!api) return;
+    let stale = false;
+    setFailed(false);
     api.server
       .getApiServerStatus()
-      .then((next) => {
-        if (cancelled) return;
-        applyStatus(next);
+      .then((status) => {
+        if (!stale) setSnapshot({ api, status });
       })
-      .catch((statusError) => {
-        if (cancelled) return;
-        setError(getErrorMessage(statusError));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+      .catch(() => {
+        if (!stale) setFailed(true);
       });
-
     return () => {
-      cancelled = true;
+      stale = true;
     };
-  }, [api, applyStatus]);
+  }, [api, revision]);
 
-  const apply = useCallback(
-    (next: ApiServerStatus) => {
-      setError(null);
-      setLoading(false);
-      applyStatus(next);
-    },
-    [applyStatus]
-  );
-
-  return { status, loading, error, apply, selectedUrl, selectUrl: setSelectedUrl };
-}
-
-function PairDeviceControls(props: {
-  pair: ReturnType<typeof useApiServerStatus>;
-  offline: boolean;
-}) {
-  const { status, loading, error, selectedUrl, selectUrl } = props.pair;
-  const [revealed, setRevealed] = useState(false);
-
-  // The state notices mirror how LAN / VPN access reports the server status.
-  if (error != null) {
-    return <StatusNotice error>{error}</StatusNotice>;
-  }
-
-  if (props.offline) {
-    return <StatusNotice>Connect to xum to pair a device.</StatusNotice>;
-  }
-
-  if (status == null || loading) {
-    return <StatusNotice>Loading server status…</StatusNotice>;
-  }
-
-  if (!status.running) {
-    return <StatusNotice>Server is not running.</StatusNotice>;
-  }
-
-  const urls = pairingBaseUrls(status);
-  if (urls.length === 0) {
-    return <StatusNotice>No server URL available.</StatusNotice>;
-  }
-
+  const refresh = () => {
+    setSnapshot(null);
+    setRevision(revision + 1);
+  };
+  if (!api) return null;
+  const status = snapshot?.api === api ? snapshot.status : null;
   return (
-    <PairDeviceForm
-      status={status}
-      urls={urls}
-      loopbackOnly={urls.every((url) => isLoopbackBaseUrl(url))}
-      selectedUrl={selectedUrl}
-      onSelectUrl={selectUrl}
-      revealed={revealed}
-      onToggleRevealed={() => setRevealed((prev) => !prev)}
-    />
-  );
-}
-
-function PairDeviceForm(props: {
-  status: ApiServerStatus;
-  urls: string[];
-  loopbackOnly: boolean;
-  selectedUrl: string | null;
-  onSelectUrl: (url: string) => void;
-  revealed: boolean;
-  onToggleRevealed: () => void;
-}) {
-  const tokenMissing = props.status.token == null;
-  const link =
-    props.status.token != null && props.selectedUrl != null
-      ? buildConnectionLink(props.selectedUrl, props.status.token)
-      : null;
-
-  return (
-    <div className="bg-background-secondary space-y-4 px-4 py-3">
-      {props.loopbackOnly ? (
-        <div className="text-warning text-xs">
-          This server only listens on localhost, so a phone cannot reach it. To pair a device,
-          expose the server on your LAN or VPN: enable “Expose API server on LAN/VPN” in Settings →
-          Experiments and pick a network bind host under LAN / VPN access.
-        </div>
-      ) : null}
-
-      {tokenMissing ? (
-        <div className="text-muted text-xs">
-          This server runs without an auth token, and the Xum app needs one to connect. Restart the
-          server with token auth enabled to pair a device.
-        </div>
-      ) : (
-        <>
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="text-foreground text-sm">Server address</div>
-              <div className="text-muted text-xs">
-                The address the QR encodes; pick one the phone can reach
-              </div>
+    <>
+      {lanEnabled && status && (
+        <section className="space-y-2 pt-4">
+          <div className="px-1">
+            <h3 className={SETTINGS_GROUP_HEADING_CLASS}>LAN / VPN access</h3>
+            <div className="text-content-secondary mt-1 text-xs">
+              Bind host, port and web UI for the API server (experimental).
             </div>
-            {props.selectedUrl != null ? (
-              <Select value={props.selectedUrl} onValueChange={props.onSelectUrl}>
-                <SelectTrigger className="border-border-medium bg-background-secondary hover:bg-hover h-9 w-64 cursor-pointer rounded-md border px-3 text-sm transition-colors">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {props.urls.map((url) => (
-                    <SelectItem key={url} value={url}>
-                      {addressLabel(url)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            ) : null}
           </div>
-
-          {link ? (
-            <PairingLinkRow
-              link={link}
-              revealed={props.revealed}
-              onToggleRevealed={props.onToggleRevealed}
+          <SettingsAnchor
+            id="lan-bind"
+            className="border-border-light overflow-hidden rounded-lg border"
+          >
+            <ConfigurableBindUrlControls
+              status={status}
+              refresh={refresh}
+              onApplied={(next) => setSnapshot({ api, status: next })}
             />
-          ) : null}
-        </>
+          </SettingsAnchor>
+        </section>
       )}
-    </div>
-  );
-}
-
-function PairingLinkRow(props: { link: string; revealed: boolean; onToggleRevealed: () => void }) {
-  return (
-    <div className="flex flex-wrap items-start gap-3">
-      {props.revealed ? (
-        <div className="rounded-md bg-white p-2">
-          <PairingQrCode text={props.link} sizePx={160} />
-        </div>
-      ) : (
-        <div className="bg-background-tertiary text-muted flex h-[176px] w-[176px] items-center justify-center rounded-md p-2 text-xs">
-          Hidden until revealed
-        </div>
-      )}
-      <div className="min-w-0 flex-1 space-y-1">
-        <div className="text-muted text-xs">Connection link</div>
-        <div className="font-mono text-xs break-all">
-          {props.revealed ? props.link : maskConnectionLink(props.link)}
-        </div>
-        <div className="text-muted text-xs">
-          Anyone who scans this code gets full access to the server.
-        </div>
-      </div>
-      <div className="flex items-center gap-1">
-        <button
-          type="button"
-          onClick={props.onToggleRevealed}
-          className="text-muted hover:text-foreground flex cursor-pointer items-center justify-center rounded-sm border-none bg-transparent px-1 py-0.5 transition-all duration-200"
-          aria-label={props.revealed ? "Hide pairing code" : "Show pairing code"}
-        >
-          {props.revealed ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-        </button>
-        <CopyButton text={props.link} />
-      </div>
-    </div>
-  );
-}
-
-function addressLabel(url: string): string {
-  try {
-    return new URL(url).host || url;
-  } catch {
-    return url;
-  }
-}
-
-/** Server access → Pair device: a QR code the Xum iOS app scans to connect to this server. */
-export function PairDeviceGroup(props: {
-  pair: ReturnType<typeof useApiServerStatus>;
-  offline: boolean;
-}) {
-  return (
-    <section className="space-y-2 pt-4">
-      <div className="px-1">
+      <section className="space-y-2 pt-4">
         <h3 className={SETTINGS_GROUP_HEADING_CLASS}>Pair device</h3>
-        <div className="text-content-secondary mt-1 text-xs">
-          Scan with the Xum iOS app to sign in to this server. The code carries the server address
-          and its auth token.
-        </div>
-      </div>
-      <SettingsAnchor
-        id="pair-device"
-        className="border-border-light overflow-hidden rounded-lg border"
-      >
-        <PairDeviceControls pair={props.pair} offline={props.offline} />
-      </SettingsAnchor>
-    </section>
+        <SettingsAnchor
+          id="pair-device"
+          className="border-border-light overflow-hidden rounded-lg border"
+        >
+          <div className="bg-background-secondary text-muted space-y-3 px-4 py-3 text-xs">
+            {failed ? (
+              <Button size="sm" variant="outline" onClick={refresh}>
+                Retry loading server status
+              </Button>
+            ) : status ? (
+              <PairDeviceForm status={status} />
+            ) : (
+              "Loading server status…"
+            )}
+          </div>
+        </SettingsAnchor>
+      </section>
+    </>
   );
 }
-/** Server access → LAN / VPN access: shown while "Expose API server on LAN/VPN" is on. */
-export function LanAccessGroup(props: { onStatusSync: (next: ApiServerStatus) => void }) {
-  const enabled = useExperimentValue(EXPERIMENT_IDS.CONFIGURABLE_BIND_URL);
-  if (!enabled) return null;
+
+function PairDeviceForm(props: { status: ApiServerStatus }) {
+  const { status } = props;
+  const urls = pairingBaseUrls(status);
+  const [choice, setChoice] = useState<string>();
+  const selected = choice && urls.includes(choice) ? choice : urls[0];
+  if (!status.running) return <>Server is not running.</>;
+  if (!status.token)
+    return (
+      <>
+        This server runs without an auth token. Restart it with token authentication to pair a
+        device.
+      </>
+    );
+  if (!selected)
+    return (
+      <>
+        This server only listens on localhost or has no network address. Enable “Expose API server
+        on LAN/VPN” in Settings → Experiments, then choose a trusted network under LAN / VPN access.
+      </>
+    );
   return (
-    <section className="space-y-2 pt-4">
-      <div className="px-1">
-        <h3 className={SETTINGS_GROUP_HEADING_CLASS}>LAN / VPN access</h3>
-        <div className="text-content-secondary mt-1 text-xs">
-          Bind host, port and web UI for the API server (experimental).
-        </div>
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-foreground text-sm">Server address</div>
+        <Select value={selected} onValueChange={setChoice}>
+          <SelectTrigger
+            aria-label="Pairing address"
+            className="border-border-medium bg-background-secondary hover:bg-hover h-9 w-64 max-w-full cursor-pointer rounded-md border px-3 text-sm"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {urls.map((url) => (
+              <SelectItem key={url} value={url}>
+                {url}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </div>
-      <SettingsAnchor
-        id="lan-bind"
-        className="border-border-light overflow-hidden rounded-lg border"
-      >
-        <ConfigurableBindUrlControls onStatusSync={props.onStatusSync} />
-      </SettingsAnchor>
-    </section>
+      <p>
+        In the Xum iOS app, choose Scan QR Code. Anyone who scans this code gets full access to the
+        server. Only pair on a trusted network.
+      </p>
+      <PairingCode key={selected} address={selected} token={status.token} />
+    </>
+  );
+}
+
+function PairingCode(props: { address: string; token: string }) {
+  const [shown, setShown] = useState<{ token: string; image: string | null }>();
+  const visible = shown?.token === props.token;
+  function toggle() {
+    if (visible) {
+      setShown(undefined);
+      return;
+    }
+    try {
+      const svg = renderSVG(buildConnectionLink(props.address, props.token), {
+        ecc: "M",
+        border: 4,
+      });
+      setShown({ token: props.token, image: `data:image/svg+xml,${encodeURIComponent(svg)}` });
+    } catch {
+      setShown({ token: props.token, image: null });
+    }
+  }
+  return (
+    <>
+      <Button size="sm" variant="outline" onClick={toggle} aria-expanded={visible}>
+        {visible ? "Hide pairing code" : "Show pairing code"}
+      </Button>
+      {visible &&
+        (shown.image ? (
+          <img src={shown.image} className="size-52 max-w-full" alt="Pairing QR code" />
+        ) : (
+          <p role="alert">
+            The connection link is too long for a QR code. Enter the server address and token
+            manually.
+          </p>
+        ))}
+    </>
   );
 }

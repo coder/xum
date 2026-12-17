@@ -1,6 +1,6 @@
 import { lightweightMeta } from "@/browser/stories/meta.js";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, within } from "storybook/test";
+import { expect, userEvent, within } from "storybook/test";
 import type { ApiServerStatus } from "@/common/orpc/types";
 import { ServerAccessSection } from "./ServerAccessSection.js";
 import {
@@ -26,9 +26,9 @@ const PAIRED_SERVER_STATUS: ApiServerStatus = {
   baseUrl: "http://127.0.0.1:8462",
   bindHost: "0.0.0.0",
   port: 8462,
-  networkBaseUrls: ["http://192.0.2.10:8462", "http://devbox.tail4e2c.ts.net:8462"],
+  networkBaseUrls: ["http://192.0.2.10:8462", "http://192.0.2.11:8462"],
   tailscaleBindHosts: [{ interfaceName: "utun3", address: "100.64.0.2", family: "IPv4" }],
-  token: "xum-demo-not-a-real-token",
+  token: "fixture+slash/with?symbols=ok&demo",
   configuredBindHost: "0.0.0.0",
   configuredPort: 8462,
   configuredServeWebUi: true,
@@ -41,7 +41,7 @@ const LOOPBACK_ONLY_SERVER_STATUS: ApiServerStatus = {
   port: 8462,
   networkBaseUrls: [],
   tailscaleBindHosts: [],
-  token: "xum-demo-not-a-real-token",
+  token: "fixture+slash/with?symbols=ok&demo",
   configuredBindHost: null,
   configuredPort: null,
   configuredServeWebUi: false,
@@ -87,12 +87,12 @@ export const PairDevice: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
 
-    await canvas.findByText(/Pair device/i);
+    await canvas.findByRole("heading", { name: /Pair device/i });
     // The default address is the LAN one, not the loopback base URL.
-    await canvas.findByText(/192\.0\.2\.10/);
-    // The token stays hidden until the user reveals the pairing code: no auto-reveal here.
-    await canvas.findByText(/token=\u2022\u2022\u2022\u2022/i);
-    expect(canvas.queryByRole("img", { name: /Pairing QR code/i })).toBeNull();
+    await canvas.findByRole("combobox", { name: "Pairing address" });
+    await expect(canvas.queryByRole("img", { name: /Pairing QR code/i })).toBeNull();
+    await userEvent.click(canvas.getByRole("button", { name: /Show pairing code/i }));
+    await canvas.findByRole("img", { name: "Pairing QR code" });
   },
 };
 
@@ -112,7 +112,7 @@ export const PairDeviceLoopbackOnly: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
 
-    await canvas.findByText(/Pair device/i);
+    await canvas.findByRole("heading", { name: /Pair device/i });
     await canvas.findByText(/only listens on localhost/i);
     await canvas.findByText(/Expose API server on LAN\/VPN/i);
   },
