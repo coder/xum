@@ -6517,11 +6517,12 @@ oracleProperty({
         build: (generated: FaultHistory) => faultAt(generated, "window", "resize", 1),
       },
       {
-        // The 31st call is the provider read's snapshot open of chat.jsonl (openHistorySnapshot):
-        // only a missing file may be skipped there. Last in the list, so no seeded draw moves.
-        name: "a provider read whose open of chat.jsonl fails",
+        // The 5th call is iterateFullHistory's snapshot open of chat.jsonl (openHistorySnapshot):
+        // only a missing file may be skipped there, or the read returns no rows as Ok. Last in the
+        // list, so no seeded draw moves.
+        name: "a full read whose open of chat.jsonl fails",
         enters: ["a failed read returned Err"],
-        build: (generated: FaultHistory) => faultAt(generated, "provider", "fail", 31),
+        build: (generated: FaultHistory) => faultAt(generated, "full", "fail", 5),
       },
     ],
   },
