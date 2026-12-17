@@ -44,7 +44,10 @@ import {
   getTotalCost,
   formatCostWithDollar,
 } from "@/common/utils/tokens/usageAggregator";
-import { useOptimisticBatchLRU } from "@/browser/hooks/useOptimisticBatchLRU";
+import {
+  useOptimisticBatchLRU,
+  type OptimisticBatchStatus,
+} from "@/browser/hooks/useOptimisticBatchLRU";
 import { sessionCostCache } from "@/browser/utils/sessionCostCache";
 import { workspaceStorageCache } from "@/browser/utils/workspaceStorageCache";
 import type { WorkspaceStorageInfo } from "@/common/orpc/schemas/workspace";
@@ -221,6 +224,11 @@ async function fetchSessionCosts(
     costs[id] = getSessionTotalCost(usageData[id]);
   }
   return costs;
+}
+
+/** Whether an optimistic batch has no fresh answer yet (nothing fetched or fetch in flight). */
+function batchLoading(status: OptimisticBatchStatus): boolean {
+  return status === "idle" || status === "loading";
 }
 
 /** Ids of archived rows that own a kept worktree checkout worth measuring. */
@@ -523,7 +531,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
     skip: !api || !isExpanded,
     fetchBatch: fetchWorkspaceCosts,
   });
-  const costsLoading = costsStatus === "idle" || costsStatus === "loading";
+  const costsLoading = batchLoading(costsStatus);
 
   // Storage measurements per archived row: what the kept checkout occupies on disk.
   const fetchStorageStatuses = React.useCallback(
@@ -548,7 +556,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
     skip: !liveApi || !isExpanded,
     fetchBatch: fetchStorageStatuses,
   });
-  const storageStatusLoading = storageStatus === "idle" || storageStatus === "loading";
+  const storageStatusLoading = batchLoading(storageStatus);
 
   const getRowCost = (workspaceId: string) =>
     getHistoryRowCost(workspaceId, foldedByRowId, costsByWorkspace);
