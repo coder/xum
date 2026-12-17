@@ -238,14 +238,13 @@ export function ServerAccessSection() {
         </p>
       ) : null}
 
-      {offline ? null : <ConnectionSettings />}
+      <ConnectionSettings />
     </div>
   );
 }
 
-function ConnectionSettings() {
+function useServerStatus() {
   const api = useLiveAPI();
-  const lanEnabled = useExperimentValue(EXPERIMENT_IDS.CONFIGURABLE_BIND_URL);
   const [snapshot, setSnapshot] = useState<{ api: APIClient; status: ApiServerStatus } | null>(
     null
   );
@@ -253,7 +252,10 @@ function ConnectionSettings() {
   const [revision, setRevision] = useState(0);
 
   useEffect(() => {
-    if (!api) return;
+    if (!api) {
+      setSnapshot(null);
+      return;
+    }
     let stale = false;
     setFailed(false);
     api.server
@@ -273,8 +275,21 @@ function ConnectionSettings() {
     setSnapshot(null);
     setRevision(revision + 1);
   };
+  return {
+    api,
+    status: snapshot?.api === api ? snapshot.status : null,
+    failed,
+    refresh,
+    onApplied: (status: ApiServerStatus) => {
+      if (api) setSnapshot({ api, status });
+    },
+  };
+}
+
+function ConnectionSettings() {
+  const lanEnabled = useExperimentValue(EXPERIMENT_IDS.CONFIGURABLE_BIND_URL);
+  const { api, status, failed, refresh, onApplied } = useServerStatus();
   if (!api) return null;
-  const status = snapshot?.api === api ? snapshot.status : null;
   return (
     <>
       {lanEnabled && status && (
@@ -289,11 +304,7 @@ function ConnectionSettings() {
             id="lan-bind"
             className="border-border-light overflow-hidden rounded-lg border"
           >
-            <ConfigurableBindUrlControls
-              status={status}
-              refresh={refresh}
-              onApplied={(next) => setSnapshot({ api, status: next })}
-            />
+            <ConfigurableBindUrlControls status={status} refresh={refresh} onApplied={onApplied} />
           </SettingsAnchor>
         </section>
       )}

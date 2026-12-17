@@ -23,6 +23,12 @@ describe("pairingBaseUrls", () => {
         baseUrl: "http://127.0.0.1:8462",
         networkBaseUrls: [
           "http://localhost:8462",
+          "http://local.localhost.:8462",
+          "http://127.23.0.1:3000",
+          "https://user@example.org",
+          "http://example.org?test",
+          "http://example.org#test",
+          "ftp://example.org",
           "http://[::1]:3000",
           "http://0.0.0.0:3000",
           "invalid",

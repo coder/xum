@@ -16,10 +16,15 @@ export function pairingBaseUrls(
     const { hostname, protocol, username, password, search, hash } = new URL(url);
     if (!["http:", "https:"].includes(protocol) || username || password || search || hash)
       return false;
-    return (
-      !["localhost", "[::1]", "[::]", "0.0.0.0"].includes(hostname) &&
-      !hostname.endsWith(".localhost") &&
-      !hostname.startsWith("127.")
-    );
+    return !isLocalOnly(hostname);
   });
+}
+
+function isLocalOnly(hostname: string): boolean {
+  const host = hostname.replace(/\.$/, "");
+  return (
+    ["localhost", "[::1]", "[::]", "0.0.0.0"].includes(host) ||
+    host.endsWith(".localhost") ||
+    /^127\.\d+\.\d+\.\d+$/.test(host)
+  );
 }
