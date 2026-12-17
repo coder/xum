@@ -5,6 +5,7 @@ import SwiftUI
 struct WorkspacesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.inSidebar) private var sidebar
+    @Environment(\.compactSidebar) private var compactSidebar
     @State private var filter: WorkspaceFilter = .all
     @State private var filterWidth: CGFloat = .infinity
 
@@ -242,13 +243,35 @@ struct WorkspacesView: View {
     }
 
     private func filterBar(_ list: WorkspaceListStore) -> some View {
-        // Equal segments need the widest label three times over, which a 290 pt sidebar does not
-        // have: there the labels drop to their short form and VoiceOver still reads the full one.
-        // (ViewThatFits picks the short form on a phone too, where the full one fits.)
-        filterPicker(list, short: filterWidth < 360)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { filterWidth = $0 }
+        VStack(spacing: XumMetrics.space8) {
+            if sidebar && !compactSidebar { searchField }
+            // Equal segments need the widest label three times over, which a 290 pt sidebar does not
+            // have: there the labels drop to their short form and VoiceOver still reads the full one.
+            // (ViewThatFits picks the short form on a phone too, where the full one fits.)
+            filterPicker(list, short: filterWidth < 360)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { filterWidth = $0 }
+        }
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
+    }
+
+    private var searchField: some View {
+        Button {
+            model.tab = .search
+        } label: {
+            HStack(spacing: XumMetrics.space8) {
+                Image(systemName: "magnifyingglass")
+                Text("Search workspaces")
+                Spacer(minLength: 0)
+                Text("⌘K").textStyle(.caption)
+            }
+            .foregroundStyle(XumColor.contentSecondary)
+            .inputFieldChrome()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Search workspaces")
+        .keyboardShortcut("k", modifiers: .command)
     }
 
     private func filterPicker(_ list: WorkspaceListStore, short: Bool) -> some View {
@@ -389,6 +412,7 @@ extension StatusAppearance {
 /// One workspace row: the status mark, the title, line 2 (runtime prefix, status, sub-agents),
 /// and a trailing column with the relative time over the unread dot or the diff stat.
 struct WorkspaceRow: View {
+    @Environment(\.compactSidebar) private var compactSidebar
     let workspace: Workspace
     let activity: WorkspaceActivity?
     let attention: Attention?
@@ -461,16 +485,29 @@ struct WorkspaceRow: View {
                             .monospacedDigit()
                     }
                     .foregroundStyle(XumColor.contentSecondary)
-                    if unread {
-                        StatusDot(color: XumColor.contentLink, size: 9).accessibilityLabel("Unread")
-                    } else if let diff, diff.added + diff.removed > 0 {
-                        DiffStatText(additions: diff.added, deletions: diff.removed)
+                    if sidebar && !compactSidebar {
+                        HStack(spacing: XumMetrics.space4) {
+                            secondLineMark
+                            if let disclosure {
+                                DisclosureChevron(expanded: disclosure.expanded, action: disclosure.toggle, inline: true)
+                            }
+                        }
+                    } else {
+                        secondLineMark
                     }
                 }
             }
-            if let disclosure { DisclosureChevron(expanded: disclosure.expanded, action: disclosure.toggle) }
+            if let disclosure, !sidebar || compactSidebar || compact { DisclosureChevron(expanded: disclosure.expanded, action: disclosure.toggle) }
         }
         .contentShape(Rectangle())
+    }
+
+    @ViewBuilder private var secondLineMark: some View {
+        if unread {
+            StatusDot(color: XumColor.contentLink, size: 9).accessibilityLabel("Unread")
+        } else if let diff, diff.added + diff.removed > 0 {
+            DiffStatText(additions: diff.added, deletions: diff.removed)
+        }
     }
 
     struct Chrome: ViewModifier {

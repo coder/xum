@@ -122,6 +122,16 @@ nonisolated enum XumMetrics {
 
     static let compactBarSpacing: CGFloat = 2
     static let shortWindow: CGFloat = 700
+
+    static let narrowSidebarWidth: CGFloat = 320
+    static let sidebarMinWidth: CGFloat = 290
+    static let sidebarIdealWidth: CGFloat = 360
+    static let sidebarMaxWidth: CGFloat = 440
+
+    static let sidebarTabBarHeight: CGFloat = 56
+    static let sidebarTabMinHeight: CGFloat = 48
+
+    static let sidebarChevronHeight: CGFloat = 18
 }
 
 nonisolated extension UIColor {

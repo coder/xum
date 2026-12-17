@@ -1,9 +1,10 @@
 import XCTest
 
 final class ComposerLayoutUAT: XCTestCase {
-    private func demoApp() -> XCUIApplication {
+    private func demoApp(arguments: [String] = []) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
+        app.launchArguments = arguments
         app.launch()
         let demo = app.buttons["Try the demo"]
         if demo.waitForExistence(timeout: 3) { demo.tap() }
@@ -56,6 +57,31 @@ final class ComposerLayoutUAT: XCTestCase {
         for (left, right) in zip(buttons, buttons.dropFirst()) {
             XCTAssertFalse(left.frame.intersects(right.frame))
         }
+    }
+
+    func testSidebarTargetsAndSearchReturnToTheWorkspaceList() throws {
+        let app = demoApp(arguments: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
+        try XCTSkipUnless(min(app.frame.width, app.frame.height) >= 700, "Run on a wide window")
+        let show = app.buttons["Show sidebar"].firstMatch
+        if show.exists { show.tap() }
+        let tabs = ["Workspaces", "Inbox", "Settings"].map { app.buttons[$0].firstMatch }
+        for tab in tabs {
+            XCTAssertTrue(tab.waitForExistence(timeout: 5))
+            XCTAssertTrue(tab.isHittable)
+            XCTAssertGreaterThanOrEqual(tab.frame.height, 48)
+            XCTAssertGreaterThanOrEqual(tab.frame.width, 96)
+            let label = tab.staticTexts[tab.label].firstMatch
+            XCTAssertTrue(label.exists)
+            XCTAssertTrue(tab.frame.contains(label.frame), "\(tab.label) extends outside its button")
+        }
+        let search = app.buttons["Search workspaces"].firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        app.buttons["Cancel"].firstMatch.tap()
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertFalse(field.exists)
     }
 
     func testComposerReservesSeparateTouchTargets() {
