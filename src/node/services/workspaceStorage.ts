@@ -86,109 +86,146 @@ async function measureUncached(
   signal?: AbortSignal
 ): Promise<WorkspaceStorageInfo> {
   try {
-    if (signal?.aborted) {
-      return { status: "unknown", error: "aborted" };
+    const measured = await collectMeasuredSet(workspacePath, signal);
+    if ("status" in measured) {
+      return measured;
     }
-
-    const rootStat = await fsp.stat(workspacePath).catch(() => null);
-    if (!rootStat) {
-      return { status: "missing" };
-    }
-    if (!rootStat.isDirectory()) {
-      return { status: "unknown", error: "checkout path is not a directory" };
-    }
-
-    const files: string[] = [];
-    const truncated = await walkRegularFiles(workspacePath, files, signal);
-    if (signal?.aborted) {
-      return { status: "unknown", error: "aborted" };
-    }
-
-    const groups = await collectInodeGroups(files);
-    const allocatedBytes = [...groups.values()].reduce((sum, g) => sum + g.allocationBytes, 0);
-    const apparentBytes = [...groups.values()].reduce((sum, g) => sum + g.apparentBytes, 0);
-
-    if (truncated) {
-      return {
-        status: "unknown",
-        error: `checkout exceeded the ${MAX_FILES}-file measurement cap; numbers are partial`,
-        apparentBytes,
-        allocatedBytes,
-        cloneDetection: "unsupported",
-      };
-    }
-
-    const fstype = await detectFstype(workspacePath);
-    if (process.platform !== "darwin" || fstype !== "apfs") {
-      return finalizeWithoutProbe(allocatedBytes, apparentBytes);
-    }
-
-    const probeResults = await runPrivateSizeProbe(files, signal);
-    if (signal?.aborted) {
-      return { status: "unknown", error: "aborted" };
-    }
-    if (!probeResults) {
-      return {
-        status: "ok",
-        apparentBytes,
-        allocatedBytes,
-        cloneDetection: "unavailable",
-      };
-    }
-
-    let privateBytes = 0;
-    let sharedGroups = 0;
-    let probeMisses = 0;
-    for (const group of groups.values()) {
-      if (group.allocationBytes === 0) {
-        // Empty files occupy no blocks, so there is nothing to attribute as private or shared.
-        group.privateBytes = 0;
-        continue;
-      }
-      if (group.entryCount < group.nlink) {
-        // Links outside the measured set keep extents alive; deletion cannot be proven to reclaim.
-        group.privateBytes = 0;
-        sharedGroups += 1;
-        continue;
-      }
-      const probe = group.probePath != null ? probeResults.get(group.probePath) : undefined;
-      const privateSize = probe?.privateSize;
-      if (privateSize == null) {
-        // The probe missed this inode: its sharing is unknown, so its allocation counts as
-        // shared rather than risking an overcounted reclaimable estimate.
-        group.privateBytes = 0;
-        sharedGroups += 1;
-        probeMisses += 1;
-        continue;
-      }
-      group.privateBytes = Math.min(privateSize, group.allocationBytes);
-      if (group.privateBytes < group.allocationBytes) {
-        sharedGroups += 1;
-      }
-    }
-    privateBytes = [...groups.values()].reduce((sum, g) => sum + g.privateBytes, 0);
-
-    return {
-      status: "ok",
-      apparentBytes,
-      allocatedBytes,
-      privateBytes,
-      sharedBytes: allocatedBytes - privateBytes,
-      reclaimableEstimateBytes: privateBytes,
-      sharedFileCount: sharedGroups,
-      cloneDetection: "apfs",
-      ...(probeMisses > 0
-        ? {
-            error: `the APFS probe missed ${probeMisses} files; their storage is counted as shared`,
-          }
-        : {}),
-    };
+    return await measureCloneSharing(measured, workspacePath, signal);
   } catch (error) {
     return {
       status: "unknown",
       error: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+interface MeasuredSet {
+  apparentBytes: number;
+  allocatedBytes: number;
+  files: string[];
+  groups: Map<string, InodeGroup>;
+}
+
+/** Stats the root, walks the checkout and groups the files by inode. */
+async function collectMeasuredSet(
+  workspacePath: string,
+  signal?: AbortSignal
+): Promise<MeasuredSet | WorkspaceStorageInfo> {
+  if (signal?.aborted) {
+    return { status: "unknown", error: "aborted" };
+  }
+
+  const rootStat = await fsp.stat(workspacePath).catch(() => null);
+  if (!rootStat) {
+    return { status: "missing" };
+  }
+  if (!rootStat.isDirectory()) {
+    return { status: "unknown", error: "checkout path is not a directory" };
+  }
+
+  const files: string[] = [];
+  const truncated = await walkRegularFiles(workspacePath, files, signal);
+  if (signal?.aborted) {
+    return { status: "unknown", error: "aborted" };
+  }
+
+  const groups = await collectInodeGroups(files);
+  const allocatedBytes = [...groups.values()].reduce((sum, g) => sum + g.allocationBytes, 0);
+  const apparentBytes = [...groups.values()].reduce((sum, g) => sum + g.apparentBytes, 0);
+
+  if (truncated) {
+    return {
+      status: "unknown",
+      error: `checkout exceeded the ${MAX_FILES}-file measurement cap; numbers are partial`,
+      apparentBytes,
+      allocatedBytes,
+      cloneDetection: "unsupported",
+    };
+  }
+  return { apparentBytes, allocatedBytes, files, groups };
+}
+
+/** APFS-only tail of the measurement: fstype gate, probe run and private/shared attribution. */
+async function measureCloneSharing(
+  measured: MeasuredSet,
+  workspacePath: string,
+  signal?: AbortSignal
+): Promise<WorkspaceStorageInfo> {
+  const { apparentBytes, allocatedBytes, files, groups } = measured;
+
+  const fstype = await detectFstype(workspacePath);
+  if (process.platform !== "darwin" || fstype !== "apfs") {
+    return finalizeWithoutProbe(allocatedBytes, apparentBytes);
+  }
+
+  const probeResults = await runPrivateSizeProbe(files, signal);
+  if (signal?.aborted) {
+    return { status: "unknown", error: "aborted" };
+  }
+  if (!probeResults) {
+    return {
+      status: "ok",
+      apparentBytes,
+      allocatedBytes,
+      cloneDetection: "unavailable",
+    };
+  }
+
+  const aggregation = aggregateProbeResults(groups, probeResults);
+  return {
+    status: "ok",
+    apparentBytes,
+    allocatedBytes,
+    privateBytes: aggregation.privateBytes,
+    sharedBytes: allocatedBytes - aggregation.privateBytes,
+    reclaimableEstimateBytes: aggregation.privateBytes,
+    sharedFileCount: aggregation.sharedGroups,
+    cloneDetection: "apfs",
+    ...(aggregation.probeMisses > 0
+      ? {
+          error: `the APFS probe missed ${aggregation.probeMisses} files; their storage is counted as shared`,
+        }
+      : {}),
+  };
+}
+
+/** Attributes each inode's allocation as private or shared from the probe's answers. */
+function aggregateProbeResults(
+  groups: Map<string, InodeGroup>,
+  probeResults: Map<string, FileProbeResult>
+): { privateBytes: number; sharedGroups: number; probeMisses: number } {
+  let privateBytes = 0;
+  let sharedGroups = 0;
+  let probeMisses = 0;
+  for (const group of groups.values()) {
+    if (group.allocationBytes === 0) {
+      // Empty files occupy no blocks, so there is nothing to attribute as private or shared.
+      group.privateBytes = 0;
+      continue;
+    }
+    if (group.entryCount < group.nlink) {
+      // Links outside the measured set keep extents alive; deletion cannot be proven to reclaim.
+      group.privateBytes = 0;
+      sharedGroups += 1;
+      continue;
+    }
+    const probe = group.probePath != null ? probeResults.get(group.probePath) : undefined;
+    const privateSize = probe?.privateSize;
+    if (privateSize == null) {
+      // The probe missed this inode: its sharing is unknown, so its allocation counts as
+      // shared rather than risking an overcounted reclaimable estimate.
+      group.privateBytes = 0;
+      sharedGroups += 1;
+      probeMisses += 1;
+      continue;
+    }
+    group.privateBytes = Math.min(privateSize, group.allocationBytes);
+    if (group.privateBytes < group.allocationBytes) {
+      sharedGroups += 1;
+    }
+  }
+  privateBytes = [...groups.values()].reduce((sum, g) => sum + g.privateBytes, 0);
+  return { privateBytes, sharedGroups, probeMisses };
 }
 
 interface FileProbeResult {
@@ -221,30 +258,45 @@ async function walkRegularFiles(
     if (dir === undefined) {
       break;
     }
-    let dirents;
-    try {
-      dirents = await fsp.readdir(dir, { withFileTypes: true });
-    } catch {
-      // Unreadable directory: skipped, not fatal. The measured set stays self-consistent.
+    if (await collectDirectoryFiles(dir, stack, files)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Reads one directory into the measured set, pushing subdirectories onto the stack. Returns true
+ * when the file cap was reached.
+ */
+async function collectDirectoryFiles(
+  dir: string,
+  stack: string[],
+  files: string[]
+): Promise<boolean> {
+  let dirents;
+  try {
+    dirents = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    // Unreadable directory: skipped, not fatal. The measured set stays self-consistent.
+    return false;
+  }
+  for (const dirent of dirents) {
+    if (dirent.isSymbolicLink()) {
       continue;
     }
-    for (const dirent of dirents) {
-      if (dirent.isSymbolicLink()) {
-        continue;
-      }
-      const fullPath = path.join(dir, dirent.name);
-      if (dirent.isDirectory()) {
-        stack.push(fullPath);
-        continue;
-      }
-      if (!dirent.isFile()) {
-        continue;
-      }
-      if (files.length >= MAX_FILES) {
-        return true;
-      }
-      files.push(fullPath);
+    const fullPath = path.join(dir, dirent.name);
+    if (dirent.isDirectory()) {
+      stack.push(fullPath);
+      continue;
     }
+    if (!dirent.isFile()) {
+      continue;
+    }
+    if (files.length >= MAX_FILES) {
+      return true;
+    }
+    files.push(fullPath);
   }
   return false;
 }
@@ -301,37 +353,54 @@ function finalizeWithoutProbe(allocatedBytes: number, apparentBytes: number): Wo
  * answer cannot be determined. Mount points escape spaces as \\040.
  */
 function detectFstype(targetPath: string): Promise<string | null> {
-  const output = new Promise<string | null>((resolve) => {
+  return readMountTable().then((mountOutput) => {
+    if (mountOutput == null) {
+      return null;
+    }
+    return selectFstype(mountOutput.split("\n"), path.resolve(targetPath));
+  });
+}
+
+function readMountTable(): Promise<string | null> {
+  return new Promise((resolve) => {
     execFile("mount", [], { encoding: "utf8", timeout: MOUNT_TIMEOUT_MS }, (error, stdout) => {
       resolve(error === null ? stdout : null);
     });
   });
-  return output.then((mountOutput) => {
-    if (mountOutput == null) {
-      return null;
+}
+
+/** Picks the fstype of the longest mount point that contains the resolved target path. */
+function selectFstype(lines: string[], resolved: string): string | null {
+  let best: { mountPoint: string; fstype: string } | null = null;
+  for (const line of lines) {
+    const entry = parseMountLine(line);
+    if (!entry || !isPathWithin(entry.mountPoint, resolved)) {
+      continue;
     }
-    const resolved = path.resolve(targetPath);
-    let best: { mountPoint: string; fstype: string } | null = null;
-    for (const line of mountOutput.split("\n")) {
-      const onIndex = line.indexOf(" on ");
-      const parenIndex = line.lastIndexOf(" (");
-      if (onIndex <= 0 || parenIndex < onIndex) {
-        continue;
-      }
-      const mountPoint = decodeMountEscapes(line.slice(onIndex + 4, parenIndex));
-      const fstype = line.slice(parenIndex + 2, line.indexOf(",", parenIndex) || line.length - 1);
-      const within =
-        mountPoint === resolved ||
-        resolved.startsWith(mountPoint.endsWith("/") ? mountPoint : mountPoint + "/");
-      if (!within) {
-        continue;
-      }
-      if (!best || mountPoint.length > best.mountPoint.length) {
-        best = { mountPoint, fstype };
-      }
+    if (!best || entry.mountPoint.length > best.mountPoint.length) {
+      best = entry;
     }
-    return best?.fstype ?? null;
-  });
+  }
+  return best?.fstype ?? null;
+}
+
+/** True when targetPath is the mount point itself or lies underneath it. */
+function isPathWithin(mountPoint: string, targetPath: string): boolean {
+  return (
+    mountPoint === targetPath ||
+    targetPath.startsWith(mountPoint.endsWith("/") ? mountPoint : mountPoint + "/")
+  );
+}
+
+function parseMountLine(line: string): { mountPoint: string; fstype: string } | null {
+  const onIndex = line.indexOf(" on ");
+  const parenIndex = line.lastIndexOf(" (");
+  if (onIndex <= 0 || parenIndex < onIndex) {
+    return null;
+  }
+  const mountPoint = decodeMountEscapes(line.slice(onIndex + 4, parenIndex));
+  const fstype = line.slice(parenIndex + 2, line.indexOf(",", parenIndex) || line.length - 1);
+  return { mountPoint, fstype };
 }
 
 function decodeMountEscapes(text: string): string {
@@ -402,10 +471,17 @@ async function runPrivateSizeProbe(
   if (!binaryPath) {
     return null;
   }
+  return probeFileSet(binaryPath, files, signal);
+}
 
+function probeFileSet(
+  binaryPath: string,
+  files: string[],
+  signal?: AbortSignal
+): Promise<Map<string, FileProbeResult> | null> {
   return new Promise((resolve) => {
     const results = new Map<string, FileProbeResult>();
-    let stdoutBuffer = "";
+    const stdout = { buffer: "" };
     let settled = false;
 
     const child = spawn(binaryPath, [], { stdio: ["pipe", "pipe", "ignore"] });
@@ -413,89 +489,108 @@ async function runPrivateSizeProbe(
       child.kill("SIGKILL");
     }, PROBE_RUN_TIMEOUT_MS);
 
-    const finish = (failure: string | null) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timeout);
-      if (failure !== null) {
-        resolve(null);
-        return;
-      }
-      resolve(results);
-    };
-
     const onAbort = () => {
       child.kill("SIGKILL");
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
+    const finish = (failure: string | null) => {
+      signal?.removeEventListener("abort", onAbort);
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timeout);
+      resolve(failure === null ? results : null);
+    };
+
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
-      stdoutBuffer += chunk;
-      let newlineIndex = stdoutBuffer.indexOf("\n");
-      while (newlineIndex !== -1) {
-        const line = stdoutBuffer.slice(0, newlineIndex);
-        stdoutBuffer = stdoutBuffer.slice(newlineIndex + 1);
-        if (line.length > 0) {
-          try {
-            const parsed = JSON.parse(line) as {
-              path?: string;
-              privateSize?: number;
-              error?: string;
-            };
-            if (typeof parsed.path === "string") {
-              if (typeof parsed.error === "string") {
-                results.set(parsed.path, { error: parsed.error });
-              } else if (typeof parsed.privateSize === "number") {
-                results.set(parsed.path, { privateSize: parsed.privateSize });
-              }
-            }
-          } catch {
-            // A malformed line only loses that one file's sharing answer.
-          }
-        }
-        newlineIndex = stdoutBuffer.indexOf("\n");
-      }
+      stdout.buffer += chunk;
+      consumeProbeLines(stdout, results);
     });
     child.on("error", () => {
-      signal?.removeEventListener("abort", onAbort);
       finish("probe process failed to start");
     });
     child.on("close", (code) => {
-      signal?.removeEventListener("abort", onAbort);
-      if (signal?.aborted) {
-        finish("aborted");
-        return;
-      }
-      finish(code === 0 ? null : `probe exited with code ${code ?? "signal"}`);
+      finish(signal?.aborted ? "aborted" : probeExitFailure(code));
     });
 
-    let stdinClosed = false;
-    const writeChunk = () => {
-      while (files.length > 0) {
-        const filePath = files[0];
-        if (filePath === undefined) {
-          break;
-        }
-        const packet = `${Buffer.byteLength(filePath)}\n${filePath}\n`;
-        const written = child.stdin.write(packet);
-        files.shift();
-        if (!written) {
-          child.stdin.once("drain", writeChunk);
-          return;
-        }
-      }
-      stdinClosed = true;
-      child.stdin.end();
-    };
-    child.stdin.on("error", () => {
-      // EPIPE after the probe exits early: the close handler settles the result.
-      if (!stdinClosed) {
-        finish("probe closed stdin early");
-      }
-    });
-    writeChunk();
+    feedProbePaths(child, files, () => finish("probe closed stdin early"));
   });
+}
+
+function probeExitFailure(code: number | null): string | null {
+  return code === 0 ? null : `probe exited with code ${code ?? "signal"}`;
+}
+
+/** Consumes complete newline-delimited JSON lines out of the probe's buffered stdout. */
+function consumeProbeLines(
+  stdout: { buffer: string },
+  results: Map<string, FileProbeResult>
+): void {
+  let newlineIndex = stdout.buffer.indexOf("\n");
+  while (newlineIndex !== -1) {
+    const line = stdout.buffer.slice(0, newlineIndex);
+    stdout.buffer = stdout.buffer.slice(newlineIndex + 1);
+    if (line.length > 0) {
+      parseProbeLine(line, results);
+    }
+    newlineIndex = stdout.buffer.indexOf("\n");
+  }
+}
+
+function parseProbeLine(line: string, results: Map<string, FileProbeResult>): void {
+  try {
+    const parsed = JSON.parse(line) as {
+      path?: string;
+      privateSize?: number;
+      error?: string;
+    };
+    if (typeof parsed.path === "string") {
+      if (typeof parsed.error === "string") {
+        results.set(parsed.path, { error: parsed.error });
+      } else if (typeof parsed.privateSize === "number") {
+        results.set(parsed.path, { privateSize: parsed.privateSize });
+      }
+    }
+  } catch {
+    // A malformed line only loses that one file's sharing answer.
+  }
+}
+
+/**
+ * Writes the length-prefixed paths to the probe's stdin, then closes it. The onEarlyClose
+ * callback settles a run whose probe died before reading every path.
+ */
+interface ProbeChild {
+  stdin: import("node:stream").Writable;
+}
+
+function feedProbePaths(child: ProbeChild, files: string[], onEarlyClose: () => void): void {
+  const stdin = { closed: false };
+  const writeChunk = () => {
+    while (files.length > 0) {
+      const filePath = files[0];
+      if (filePath === undefined) {
+        break;
+      }
+      const packet = `${Buffer.byteLength(filePath)}\n${filePath}\n`;
+      const written = child.stdin.write(packet);
+      files.shift();
+      if (!written) {
+        child.stdin.once("drain", writeChunk);
+        return;
+      }
+    }
+    stdin.closed = true;
+    child.stdin.end();
+  };
+  child.stdin.on("error", () => {
+    // EPIPE after the probe exits early: the close handler settles the result.
+    if (!stdin.closed) {
+      onEarlyClose();
+    }
+  });
+  writeChunk();
 }
