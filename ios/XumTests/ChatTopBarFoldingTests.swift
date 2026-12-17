@@ -5,6 +5,18 @@ import Testing
 /// cover each Live Activity widens the status cluster, and the measured rooms are about 266 pt
 /// with none, 213 pt with one, and about 190 pt with two plus location.
 struct ChatTopBarFoldingTests {
+    @Test func titleAndControlsStayOnTheOpaquePartOfTheScrim() {
+        #expect(abs(XumMetrics.chatBarSolidStop(bar: 50) * 62 - 50) < 0.001)
+        #expect(XumMetrics.chatBarSolidStop(bar: 0) == 0)
+    }
+
+    @Test func regularBarReservesTheLargerControlTargets() {
+        let fold = ChatTopBarFolding.fold(forRoom: 266, metrics: .regular)
+        #expect(!fold.showsBell)
+        #expect(fold.showsInfo && fold.showsTitle)
+        #expect(ChatTopBarFolding.fold(forRoom: 360, metrics: .regular).showsBell)
+    }
+
     @Test func fullRoomKeepsEveryControl() {
         let fold = ChatTopBarFolding.fold(forRoom: 266)
         #expect(fold.showsBell)

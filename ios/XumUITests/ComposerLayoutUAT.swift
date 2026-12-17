@@ -44,6 +44,20 @@ final class ComposerLayoutUAT: XCTestCase {
         XCTAssertEqual(field.value as? String, "Use $deep-research on this project")
     }
 
+    func testWideChatToolbarHasSeparateTouchTargets() throws {
+        let app = demoChat()
+        try XCTSkipUnless(min(app.frame.width, app.frame.height) >= 700, "Run on a wide window")
+        let buttons = ["Notifications", "Workspace info", "More"].map { app.navigationBars.buttons[$0].firstMatch }
+        for button in buttons {
+            XCTAssertTrue(button.waitForExistence(timeout: 5))
+            XCTAssertGreaterThanOrEqual(button.frame.width, 43.5)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 43.5)
+        }
+        for (left, right) in zip(buttons, buttons.dropFirst()) {
+            XCTAssertFalse(left.frame.intersects(right.frame))
+        }
+    }
+
     func testComposerReservesSeparateTouchTargets() {
         let app = demoChat()
         let attach = app.buttons["Attach"]

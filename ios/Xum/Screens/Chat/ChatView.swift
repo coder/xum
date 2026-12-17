@@ -1234,7 +1234,7 @@ struct ChatView: View {
                     attachments: store.draft.visibleAttachments,
                     processingAttachments: store.processingAttachments,
                     oneRow: question != nil,
-                    maxLines: windowHeight < 700 ? 3 : 6,
+                    maxLines: windowHeight < XumMetrics.shortWindow ? 3 : 6,
                     onPick: { count, load in store.attachFiles(count: count, loading: load) },
                     onRemoveAttachment: { store.draft.removeAttachment($0) },
                     reviews: composerReviews(store),
@@ -1818,12 +1818,12 @@ struct ChatView: View {
         }
         if showsTrailing {
             ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 2) {
+                HStack(spacing: barMetrics.spacing) {
                     if fold.showsStackBadge, let stack = prBadge?.stack {
                         PRStackBadgeView(stack: stack)
                     }
                     if let workspace, !workspace.isSideChat, fold.showsBell {
-                        WorkspaceNotifyMenu(workspace: workspace)
+                        WorkspaceNotifyMenu(workspace: workspace, controlSize: barMetrics.control)
                     }
                     if fold.showsInfo {
                         infoButton
@@ -1852,13 +1852,19 @@ struct ChatView: View {
         workspace?.isSideChat == true ? nil : prBadge?.pr
     }
 
+    private var barMetrics: ChatTopBarFolding.Metrics {
+        guard sizeClass == .regular, windowHeight >= XumMetrics.shortWindow,
+              (topBarRoom ?? .infinity) >= XumMetrics.shortWindow else { return .compact }
+        return .regular
+    }
+
     private var fold: ChatTopBarFold {
         let mainChat = workspace?.isSideChat != true
         return ChatTopBarFolding.fold(forRoom: foldRoom,
                                       hasStackBadge: mainChat && prBadge?.stack != nil,
                                       stackBranchDigits: prBadge?.stack.map { String($0.branches.count).count } ?? 1,
                                       hasMenu: mainChat,
-                                      hasBell: workspace?.isSideChat != true)
+                                      hasBell: workspace?.isSideChat != true, metrics: barMetrics)
     }
 
     private var showsTrailing: Bool {
@@ -1871,9 +1877,11 @@ struct ChatView: View {
         } label: {
             Image(systemName: "sidebar.right")
                 .font(.system(size: 14))
-                .frame(width: 32, height: 32)
+                .frame(width: barMetrics.control, height: barMetrics.control)
                 .contentShape(Rectangle())
         }
+        .frame(minHeight: barMetrics.control)
+        .contentShape(Rectangle())
         .foregroundStyle(XumColor.contentPrimary)
         .background(showInfo ? XumColor.surfaceTertiary : .clear, in: Circle())
         .accessibilityLabel("Workspace info")
@@ -1910,10 +1918,12 @@ struct ChatView: View {
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 14, weight: .semibold))
-                .frame(width: 32, height: 32)
+                .frame(width: barMetrics.control, height: barMetrics.control)
                 .contentShape(Rectangle())
         }
         .foregroundStyle(XumColor.contentPrimary)
+        .frame(minHeight: barMetrics.control)
+        .contentShape(Rectangle())
         .accessibilityLabel("More")
     }
 
@@ -1969,6 +1979,7 @@ private struct ObservationScope<Content: View>: View {
 private struct WorkspaceNotifyMenu: View {
     @Environment(AppModel.self) private var model
     let workspace: Workspace
+    let controlSize: CGFloat
 
     var body: some View {
         let on = model.notifyOnResponse(workspace.id)
@@ -1977,10 +1988,12 @@ private struct WorkspaceNotifyMenu: View {
         } label: {
             Image(systemName: on ? "bell.fill" : "bell.slash")
                 .font(.system(size: 14, weight: .semibold))
-                .frame(width: 32, height: 32)
+                .frame(width: controlSize, height: controlSize)
                 .contentShape(Rectangle())
         }
         .foregroundStyle(on ? XumColor.contentPrimary : XumColor.contentSecondary)
+        .frame(minHeight: controlSize)
+        .contentShape(Rectangle())
         .accessibilityLabel("Notifications")
         .accessibilityValue(on ? "Notify on all responses: on" : "Notify on all responses: off")
     }

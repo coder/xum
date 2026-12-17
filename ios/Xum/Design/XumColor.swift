@@ -115,6 +115,13 @@ nonisolated enum XumMetrics {
     static let statusGlyph: CGFloat = 20
     static let statusDot: CGFloat = 9
     static let sendButton: CGFloat = 44
+
+    static func chatBarSolidStop(bar: CGFloat) -> CGFloat {
+        bar / (bar + space12)
+    }
+
+    static let compactBarSpacing: CGFloat = 2
+    static let shortWindow: CGFloat = 700
 }
 
 nonisolated extension UIColor {
