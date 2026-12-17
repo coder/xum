@@ -324,6 +324,7 @@ struct WorkspaceInfoView: View {
         .buttonStyle(.plain)
         .foregroundStyle(XumColor.contentPrimary)
         .glassCircle()
+        .hoverEffect(.highlight)
         .accessibilityLabel(label)
     }
 

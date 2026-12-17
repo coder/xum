@@ -133,6 +133,7 @@ struct RegularRootView: View {
                         } label: {
                             Image(systemName: "sidebar.left")
                         }
+                        .keyboardShortcut("s", modifiers: [.control, .command])
                         .accessibilityLabel(model.splitColumns == .detailOnly ? "Show sidebar" : "Hide sidebar")
                     }
                 }
@@ -216,6 +217,7 @@ struct SidebarTabs: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .accessibilityLabel(label)
                 .accessibilityValue(tab == .inbox && (model.list?.summary.badge ?? 0) > 0 ? "\(model.list?.summary.badge ?? 0) need you" : "")
                 .accessibilityAddTraits(selected ? .isSelected : [])

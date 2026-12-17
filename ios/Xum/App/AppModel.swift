@@ -126,8 +126,8 @@ final class AppModel {
     var path: [String] = []
     /// Regular layout: the selected workspace beside the list.
     var selectedWorkspaceId: String?
-    /// Regular layout sidebar visibility; the tool inspector hides the sidebar so the chat keeps
-    /// its column (docs/04 §2, screen 01).
+    /// Regular layout sidebar visibility; a chat's side panel hides it only when the chat column
+    /// would drop under 440 pt, and restores it when the panel closes (docs/04 §2, screen 01).
     var splitColumns: NavigationSplitViewVisibility = .all
     /// Regular layout: the Settings page shown in the detail column while the Settings tab is open.
     var settingsPage: SettingsPage? = .serverAccess

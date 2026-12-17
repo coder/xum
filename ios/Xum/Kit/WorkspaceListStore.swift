@@ -151,6 +151,16 @@ final class WorkspaceListStore {
     /// and its badge all count these, so they agree.
     var visibleWorkspaces: [Workspace] { workspaces.filter { $0.parentWorkspaceId == nil } }
 
+    /// IPAD-12: the workspace Opt-Cmd-Up/Down lands on, stepping `order` (the rows the list draws
+    /// now) from the workspace on screen. At an end it stops; with nothing on screen, Down opens
+    /// the first row and Up the last.
+    static func neighbor(of current: String?, in order: [String], step: Int) -> String? {
+        guard !order.isEmpty, step != 0 else { return nil }
+        guard let current, let i = order.firstIndex(of: current) else { return step > 0 ? order.first : order.last }
+        let next = i + step
+        return order.indices.contains(next) ? order[next] : nil
+    }
+
     var runningCount: Int { visibleWorkspaces.filter { isActive($0.id) }.count }
     /// The row's spinner: its own turn, a workflow run or a working sub-agent.
     func isActive(_ id: String) -> Bool { WorkspaceActivity.isRowActive(activity[id], delegated: delegated[id] ?? DelegatedActivity()) }

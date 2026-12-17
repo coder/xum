@@ -151,8 +151,9 @@ struct ChatView: View {
                     .ignoresSafeArea(.keyboard)
                     .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { homeIndicatorInset = $0 }
             }
-            if sizeClass == .regular, openActivity != nil || showInfo || selectedTool != nil || pendingQuestion != nil { sidePanel }
+            if sidePanelShown { sidePanel }
         }
+        .modifier(PanelSidebar(isOpen: sidePanelShown))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
         .toolbar(.hidden, for: .tabBar)
@@ -268,9 +269,10 @@ struct ChatView: View {
         .task(id: lineStore == nil) { await lineStore?.loadInstructions() }
         .task(id: lineStore == nil) { await lineStore?.followBashes() }
         .task(id: lineStore == nil) { await lineStore?.followWatchers() }
-        .task(id: pendingQuestion?.toolCallId) {
-            if sizeClass == .regular, pendingQuestion != nil { withAnimation { model.splitColumns = .detailOnly } }
-        }
+    }
+
+    private var sidePanelShown: Bool {
+        sizeClass == .regular && (openActivity != nil || showInfo || selectedTool != nil || pendingQuestion != nil)
     }
 
     /// A plain column rather than `.inspector`: an open inspector turns into a sheet when the
@@ -310,7 +312,7 @@ struct ChatView: View {
                 .padding(.top, 8)
             }
         }
-        .frame(width: 360)
+        .frame(width: XumMetrics.sidePanelWidth)
         .frame(maxHeight: .infinity)
         .background { TapObserver { composerFocus.blur() } }
         .background { XumColor.surfacePrimary.ignoresSafeArea() }
@@ -1097,7 +1099,6 @@ struct ChatView: View {
             ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
                           revealedTool: revealedTool,
                           isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode) { tool in
-                if sizeClass == .regular { withAnimation { model.splitColumns = .detailOnly } }
                 showInfo = false
                 selectedToolId = tool.id
             }
@@ -1317,8 +1318,6 @@ struct ChatView: View {
             if kind != nil, sizeClass == .regular {
                 showInfo = false
                 selectedToolId = nil
-                // List, chat and panel do not fit side by side, as for the info and tool panels.
-                model.splitColumns = .detailOnly
             }
             withAnimation { openActivity = kind }
         })
@@ -1367,7 +1366,6 @@ struct ChatView: View {
 
     private func openInfo() {
         withAnimation {
-            if sizeClass == .regular, !showInfo { model.splitColumns = .detailOnly }
             openActivity = nil
             showInfo = true
         }
@@ -1882,6 +1880,7 @@ struct ChatView: View {
         .contentShape(Rectangle())
         .foregroundStyle(XumColor.contentPrimary)
         .background(showInfo ? XumColor.surfaceTertiary : .clear, in: Circle())
+        .hoverEffect(.highlight)
         .accessibilityLabel("Workspace info")
     }
 
@@ -1922,6 +1921,7 @@ struct ChatView: View {
         .foregroundStyle(XumColor.contentPrimary)
         .frame(minHeight: barMetrics.control)
         .contentShape(Rectangle())
+        .hoverEffect(.highlight)
         .accessibilityLabel("More")
     }
 
@@ -1992,6 +1992,7 @@ private struct WorkspaceNotifyMenu: View {
         .foregroundStyle(on ? XumColor.contentPrimary : XumColor.contentSecondary)
         .frame(minHeight: controlSize)
         .contentShape(Rectangle())
+        .hoverEffect(.highlight)
         .accessibilityLabel("Notifications")
         .accessibilityValue(on ? "Notify on all responses: on" : "Notify on all responses: off")
     }
@@ -2021,4 +2022,43 @@ private struct ChatObservers: ViewModifier {
     let view: ChatView
 
     func body(content: Content) -> some View { view.observing(content) }
+}
+
+private struct PanelSidebar: ViewModifier {
+    let isOpen: Bool
+    @Environment(AppModel.self) private var model
+    @State private var detailWidth: CGFloat = 0
+    @State private var yielded = false
+    @State private var manual = false
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { detailWidth = $0 }
+            .onChange(of: isOpen, initial: true) {
+                manual = false
+                if isOpen { yieldIfNeeded() } else { restore() }
+            }
+            .onChange(of: detailWidth) { yieldIfNeeded() }
+            .onChange(of: model.splitColumns) { old, new in
+                // A user reopening the sidebar takes precedence for the rest of this panel session.
+                if isOpen, old == .detailOnly, new != .detailOnly {
+                    yielded = false
+                    manual = true
+                }
+            }
+            .onDisappear { restore() }
+    }
+
+    private func yieldIfNeeded() {
+        guard isOpen, !manual, model.splitColumns != .detailOnly,
+              XumMetrics.shouldYieldSidebar(detailWidth: detailWidth) else { return }
+        yielded = true
+        withAnimation { model.splitColumns = .detailOnly }
+    }
+
+    private func restore() {
+        guard yielded else { return }
+        yielded = false
+        withAnimation { model.splitColumns = .all }
+    }
 }
