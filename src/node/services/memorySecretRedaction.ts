@@ -378,6 +378,22 @@ const withEscapedBreaksAsSeparators = (text: string): string =>
 const ANY_LINE_BREAK = new RegExp(String.raw`[${LINE_BREAK_CHARS}]|\\[nr]`);
 
 /**
+ * Whether the keys inside the quoted value `value` are read: not where it lies under the segments
+ * glued to an earlier value, which end at `glueEnd`, or under the value of a key inside an earlier
+ * quoted value, which ends at `innerEnd`. That value's marker covers them, and reading them would
+ * read on to the end of the line once for each such key.
+ */
+const readsKeysInside = (
+  value: { at: number; end: number },
+  glueEnd: number,
+  innerEnd: number
+): boolean => value.end > glueEnd && value.at >= innerEnd;
+
+/** Where the furthest of `spans` ends, or `from` where none ends past it. */
+const furthestEnd = (spans: readonly Span[], from: number): number =>
+  spans.reduce((end, span) => Math.max(end, span.at + span.removed), from);
+
+/**
  * Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. A
  * key inside the segments glued to an earlier value is a key pair of its own, as on main: its value
  * can lie past them (`password="a"'b'secret: <value>`). So is a key name inside a quoted value (see
@@ -393,10 +409,7 @@ function keyValueSpans(text: string, pattern: RegExp, across?: Span[]): Span[] {
   for (const match of text.matchAll(pattern)) {
     const at = match.index + match[1].length;
     const end = keyValueEnd(text, match, glueEnd);
-    // A value inside the segments glued to an earlier value, or inside the value of a key inside an
-    // earlier quoted value, lies under that value's marker, and so do the keys inside it: reading
-    // them would read on to the end of the line once for each such key.
-    const inner = end <= glueEnd || at < innerEnd ? [] : [{ at, end }];
+    const inner = readsKeysInside({ at, end }, glueEnd, innerEnd) ? [{ at, end }] : [];
     glueEnd = Math.max(glueEnd, end);
     spans.push({ at, removed: end - at });
     const found = inner.flatMap((value) => keysInsideQuotedValue(text, pattern, value));
@@ -408,7 +421,7 @@ function keyValueSpans(text: string, pattern: RegExp, across?: Span[]): Span[] {
       across.push(...read);
       found.push(...read);
     }
-    innerEnd = Math.max(innerEnd, ...found.map((span) => span.at + span.removed));
+    innerEnd = furthestEnd(found, innerEnd);
   }
   across?.sort((a, b) => a.at - b.at);
   return spans.sort((a, b) => a.at - b.at);
@@ -473,8 +486,7 @@ function keysInsideQuotedValue(
       pos += name.index + 1;
       continue;
     }
-    const span = insideValueSpan(text, match, bounds, readOn);
-    if (span !== null) spans.push(span);
+    spans.push(insideValueSpan(text, match, bounds, readOn));
     pos = match.index + match[0].length;
   }
 }
@@ -492,9 +504,8 @@ function quotedPartWithNames(text: string, at: number, end: number): number {
 }
 
 /**
- * The span of the value of a key that `match` found inside a quoted value, or null where it is
- * empty. It ends no later than `bounds.limit`, the end of the shell word behind the quoted value,
- * and one that reaches the quoted part's end (`bounds.partEnd`) takes that word whole: the value
+ * The span of the value of a key that `match` found inside a quoted value. It ends no later than
+ * `bounds.limit`, the end of the shell word behind the quoted value, and one that reaches the quoted part's end (`bounds.partEnd`) takes that word whole: the value
  * opens at the close, and how it pairs the word's quotes is no shell's reading. In the reader's read
  * (`readOn`) a value also reads to its own end, unless it is a quoted value that no delimiter
  * closes, which would take the lines below to the end of the text.
@@ -504,13 +515,15 @@ function insideValueSpan(
   match: RegExpExecArray,
   bounds: { partEnd: number; limit: number },
   readOn: boolean
-): Span | null {
+): Span {
   const valueAt = match.index + match[1].length;
   const matchEnd = match.index + match[0].length;
   const readsOn = readOn && quotedPartEnd(text, valueAt) !== text.length;
   const own = readsOn ? matchEnd : Math.min(matchEnd, bounds.limit);
   const valueEnd = matchEnd >= bounds.partEnd ? Math.max(own, bounds.limit) : own;
-  return valueEnd > valueAt ? { at: valueAt, removed: valueEnd - valueAt } : null;
+  // A value that would start past the word behind (behind a line break in its key's gap) is empty:
+  // an empty span marks nothing.
+  return { at: valueAt, removed: Math.max(valueEnd - valueAt, 0) };
 }
 
 // The sticky copy of each key pattern, which matches only where it is asked to.
@@ -1310,25 +1323,12 @@ function crossesRawLine(text: string, start: number, end: number): boolean {
 const KEY_NAME = new RegExp(SECRET_NAME, "i");
 const KEY_VALUE_AT = new RegExp(SECRET_KEY_VALUE_PATTERN.source, "iy");
 
-/**
- * The key values inside the quoted value of the key at `value`, read on as the reader reads them.
- * A value under the segments glued to an earlier one (`glueEnd`), or under a value in `inside`, has
- * its keys under the earlier key's (see keyValueSpans), so those stay.
- */
-function insideKeysOf(
-  text: string,
-  value: { at: number; end: number },
-  glueEnd: number,
-  inside: KeyValue[]
-): KeyValue[] {
-  if (value.end <= glueEnd || inside.some((span) => span.at + span.removed > value.at)) {
-    return inside;
-  }
-  return keysInsideQuotedValue(text, SECRET_KEY_VALUE_PATTERN, value, true).map((span) => ({
+// The key values inside the quoted value of the key at `value`, read on as the reader reads them.
+const insideKeys = (text: string, value: { at: number; end: number }): KeyValue[] =>
+  keysInsideQuotedValue(text, SECRET_KEY_VALUE_PATTERN, value, true).map((span) => ({
     ...span,
     bare: span.at + span.removed,
   }));
-}
 
 /**
  * The key values that the key pattern reads in `text` from `from`, a header's value start, on, as
@@ -1344,12 +1344,14 @@ function insideKeysOf(
  * each character of the value is searched once, and each key is matched once, at its name. The key
  * names inside the last key's quoted value have values of their own, which a delimiter of their own
  * can close past the outer value, over a line break (see `keysInsideQuotedValue`, #8757): `keyAt`
- * gives the key that reaches furthest.
+ * gives the last key, read on to the end of the furthest of them. Keys inside a value that lies under an earlier one's are not read again (see
+ * `readsKeysInside`).
  */
 function keysFrom(text: string, from: number): KeyAt {
   let last: KeyValue | undefined;
   let inside: KeyValue[] = [];
   let glueEnd = 0;
+  let innerEnd = 0;
   let pos = from;
   return (at) => {
     for (;;) {
@@ -1363,7 +1365,10 @@ function keysFrom(text: string, from: number): KeyAt {
       }
       const valueAt = match.index + match[1].length;
       const end = keyValueEnd(text, match, glueEnd);
-      inside = insideKeysOf(text, { at: valueAt, end }, glueEnd, inside);
+      if (readsKeysInside({ at: valueAt, end }, glueEnd, innerEnd)) {
+        inside = insideKeys(text, { at: valueAt, end });
+        innerEnd = furthestEnd(inside, innerEnd);
+      }
       // A key inside the segments glued to an earlier key's quoted value reaches their end too.
       glueEnd = Math.max(glueEnd, end);
       pos = match.index + match[0].length;
@@ -1373,11 +1378,7 @@ function keysFrom(text: string, from: number): KeyAt {
     // segments glued to its value, where the last one ends too. A key inside the last one's quoted
     // value can reach further.
     if (last === undefined || last.at > at) return undefined;
-    let far = last;
-    for (const span of inside) {
-      if (span.at <= at && span.at + span.removed > far.at + far.removed) far = span;
-    }
-    return far;
+    return { ...last, removed: furthestEnd(inside, last.at + last.removed) - last.at };
   };
 }
 
