@@ -7,7 +7,10 @@ import { z } from "zod";
 import { MCP_ICON_LIMITS } from "../../constants/mcpIcon";
 import { CODER_ARCHIVE_BEHAVIORS } from "@/common/config/coderArchiveBehavior";
 import { WORKTREE_ARCHIVE_BEHAVIORS } from "@/common/config/worktreeArchiveBehavior";
-import { WORKTREE_CLEANUP_MODES } from "@/common/config/worktreeCleanupMode";
+import {
+  MAX_IDLE_CLEANUP_HOURS,
+  WORKTREE_CLEANUP_MODES,
+} from "@/common/config/worktreeCleanupMode";
 import { HEARTBEAT_MAX_INTERVAL_MS, HEARTBEAT_MIN_INTERVAL_MS } from "@/constants/heartbeat";
 import { DEFAULT_GOAL_DEFAULTS } from "@/constants/goals";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
@@ -1185,7 +1188,7 @@ export const projects = {
     set: {
       input: z.object({
         projectPath: z.string(),
-        hours: z.number().min(1).nullable(),
+        hours: z.number().int().min(1).max(MAX_IDLE_CLEANUP_HOURS).nullable(),
         mode: z.enum(WORKTREE_CLEANUP_MODES),
       }),
       output: ResultSchema(z.void(), z.string()),

@@ -30,7 +30,6 @@ import { setSshPromptService as setSSH2SshPromptService } from "@/node/runtime/S
 import { setSshPromptService } from "@/node/runtime/sshConnectionPool";
 import {
   createKeptWorktreeArchiveCleanupHook,
-  createKeptWorktreeUnarchiveHook,
   createWorktreeArchiveHook,
 } from "@/node/runtime/worktreeLifecycleHooks";
 import { AgentPluginInstallService } from "@/node/services/agentPlugins/installService";
@@ -801,19 +800,11 @@ export const DesktopWiringLive: Layer.Layer<
     workspaceLifecycleHooks.registerAfterArchive(
       createWorktreeArchiveHook({ getWorktreeArchiveBehavior })
     );
-    // Kept archived worktrees run their project's .xum/cleanup hook; on unarchive a cleaned
-    // workspace (cleanupStatus "pending-reinit") re-runs normal initialization once.
     workspaceLifecycleHooks.registerAfterArchive(
       createKeptWorktreeArchiveCleanupHook({
         getWorktreeArchiveBehavior,
         cleanupForArchivedWorkspace: (workspaceId, metadata) =>
           workspaceService.cleanupForArchivedWorkspace(workspaceId, metadata),
-      })
-    );
-    workspaceLifecycleHooks.registerAfterUnarchive(
-      createKeptWorktreeUnarchiveHook({
-        reinitKeptWorkspaceAfterUnarchive: (workspaceId, metadata) =>
-          workspaceService.reinitKeptWorkspaceAfterUnarchive(workspaceId, metadata),
       })
     );
     workspaceService.setWorkspaceLifecycleHooks(workspaceLifecycleHooks);

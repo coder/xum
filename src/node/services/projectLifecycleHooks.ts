@@ -1,3 +1,6 @@
+import * as fs from "node:fs/promises";
+import path from "node:path";
+import { isErrnoWithCode } from "@/node/utils/fs";
 import { listProjectMetadataRelativePaths } from "@/common/compat/legacyMux";
 import { secretsToRecord } from "@/common/types/secrets";
 import type { FrontendWorkspaceMetadata, WorkspaceMetadata } from "@/common/types/workspace";
@@ -8,7 +11,6 @@ import { shellQuote } from "@/common/utils/shell";
 import {
   WORKSPACE_LIFECYCLE_HOOK_MAX_OUTPUT_BYTES,
   WORKSPACE_LIFECYCLE_HOOK_TIMEOUT_SECS,
-  XUM_LIFECYCLE_HOOK_RAN_MARKER,
 } from "@/constants/workspaceHooks";
 import type { Config, SecretsStore } from "@/node/config";
 import { getRuntimeType, getXumEnv } from "@/node/runtime/initHook";
@@ -29,14 +31,52 @@ interface ProjectLifecycleHookOptions {
   secretsStore: Pick<SecretsStore, "getEffectiveSecrets">;
 }
 
-/** The projects whose checkout holds an executable hook for this invocation. */
 export interface ProjectLifecycleHookResult {
+  /** Only kept-worktree cleanup probes for an executable hook before running it. */
   ranProjects: string[];
   /**
    * Projects whose hook ran and exited non-zero, or whose execution threw. Cleanup callers refuse
    * to report success while this is non-empty; archive and delete log it only.
    */
   failedProjects: string[];
+}
+
+export async function resolveKeptWorktreeHook(
+  checkoutPath: string,
+  hook: "cleanup" | "init"
+): Promise<string | null> {
+  for (const candidate of listProjectMetadataRelativePaths(hook)) {
+    const file = path.join(checkoutPath, candidate);
+    try {
+      const directory = await fs.lstat(path.dirname(file));
+      if (!directory.isDirectory()) throw new Error(`Unsafe hook directory for ${candidate}`);
+      const stat = await fs.lstat(file);
+      if (!stat.isFile()) throw new Error(`Unsafe project hook: ${candidate}`);
+      if ((stat.mode & 0o111) !== 0) return candidate;
+    } catch (error) {
+      if (!isErrnoWithCode(error, "ENOENT")) throw error;
+    }
+  }
+  return null;
+}
+
+function lifecycleCommand(hook: "archive" | "delete"): string {
+  return (
+    listProjectMetadataRelativePaths(hook)
+      .map((candidate, index) => {
+        const file = shellQuote(candidate);
+        return `${index === 0 ? "if" : "elif"} [ -f ${file} ] && [ -x ${file} ]; then exec ${file}`;
+      })
+      .join("; ") + "; fi"
+  );
+}
+
+async function cleanupCommand(checkoutPath: string | undefined): Promise<string | null> {
+  if (!checkoutPath) return null;
+  const candidate = await resolveKeptWorktreeHook(checkoutPath, "cleanup");
+  if (!candidate) return null;
+  const file = shellQuote(candidate);
+  return `[ ! -L ${shellQuote(path.dirname(candidate))} ] && [ ! -L ${file} ] && [ -f ${file} ] && exec ${file}`;
 }
 
 /** Run project cleanup before the lifecycle operation removes its checkout or stops its runtime. */
@@ -79,17 +119,11 @@ export async function runProjectLifecycleHook(
         const env = await secretsToRecord(
           options.secretsStore.getEffectiveSecrets(project.projectPath)
         );
-        const candidates = listProjectMetadataRelativePaths(options.hook);
-        // The marker proves the hook file was found and is about to execute: a caller can
-        // detect "a cleanup hook actually ran" from the buffered output after the fact.
-        // Execute only the preferred executable file. Missing hooks need no separate remote probe.
         const command =
-          candidates
-            .map((candidate, index) => {
-              const hookPath = shellQuote(candidate);
-              return `${index === 0 ? "if" : "elif"} [ -f ${hookPath} ] && [ -x ${hookPath} ]; then echo ${XUM_LIFECYCLE_HOOK_RAN_MARKER}; exec ${hookPath}`;
-            })
-            .join("; ") + "; fi";
+          options.hook === "cleanup"
+            ? await cleanupCommand(workspacePath)
+            : lifecycleCommand(options.hook);
+        if (!command) continue;
         const result = await execBuffered(runtime, command, {
           cwd: isMultiProject(metadata)
             ? runtime.getWorkspacePath(project.projectPath, metadata.name)
@@ -110,12 +144,8 @@ export async function runProjectLifecycleHook(
           forcePTY: true,
           maxOutputBytes: WORKSPACE_LIFECYCLE_HOOK_MAX_OUTPUT_BYTES,
         });
-        const ran = result.stdout.includes(XUM_LIFECYCLE_HOOK_RAN_MARKER);
-        if (ran) {
-          ranProjects.push(project.projectPath);
-        }
-        if (ran && result.exitCode !== 0) {
-          // A missing hook exits 0 without the marker; only a hook that ran can fail the pass.
+        if (options.hook === "cleanup") ranProjects.push(project.projectPath);
+        if (result.exitCode !== 0) {
           failedProjects.push(project.projectPath);
           log.warn("Project lifecycle hook failed", {
             workspaceId: metadata.id,

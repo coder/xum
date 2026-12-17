@@ -516,17 +516,22 @@ import {
   type BashWakeCounts,
 } from "@/node/services/bashMonitorActivity";
 import { nodeHostFiles } from "@/node/services/hostFiles/nodeHostFiles";
-import { runProjectLifecycleHook } from "@/node/services/projectLifecycleHooks";
+import {
+  resolveKeptWorktreeHook,
+  runProjectLifecycleHook,
+} from "@/node/services/projectLifecycleHooks";
 import {
   decideKeptWorktreeCleanup,
   KeptWorktreeCleanupRunner,
   verifyCleanupCheckoutOwnership,
 } from "@/node/services/keptWorktreeCleanup";
-import { resolveWorktreeCleanupMode } from "@/common/config/worktreeCleanupMode";
+import { projectAutomationDisabled } from "@/node/utils/projectAutomation";
 import {
-  measureWorkspaceStorage,
-  type WorkspaceStorageInfo,
-} from "@/node/services/workspaceStorage";
+  idleCleanupDue,
+  resolveWorktreeCleanupMode,
+  type WorktreeCleanupMode,
+} from "@/common/config/worktreeCleanupMode";
+import { measureWorkspaceBatch, type WorkspaceStorageInfo } from "@/node/services/workspaceStorage";
 import {
   areArchiveUntrackedPathListsEqual,
   normalizeArchiveUntrackedPaths,
@@ -13331,20 +13336,21 @@ export class WorkspaceService
   /**
    * The guard an unarchive commits under. Returns the release for whichever it took: a workspace
    * use lease for a keep-mode unarchive (#4871), or the structural mutation gate when a snapshot
-   * must be restored (#4476).
+   * must be restored (#4476) or project initialization must rebuild generated files.
    */
   private async acquireUnarchiveGuard(workspaceId: string): Promise<Result<() => Promise<void>>> {
-    const hasSnapshot = () =>
-      findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
-        .worktreeArchiveSnapshot != null;
+    const needsCheckoutMutation = () => {
+      const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+      return entry?.worktreeArchiveSnapshot != null || entry?.cleanupStatus === "pending-reinit";
+    };
 
-    // #4871: a keep-mode unarchive restores no checkout, so the other backend's ordinary
+    // #4871: an untouched keep-mode unarchive restores no checkout, so the other backend's ordinary
     // activity must not refuse it. It must still not mark the workspace active while the other
     // backend deletes the worktree (or otherwise mutates it) under the gate: a use lease held
     // from before the commit to the end (through lifecycle startup, e.g. starting a Coder
     // workspace) either sees that gate (refuse) or is seen by its scan (Dekker ordering in
     // workspaceUseLeases.ts), where a bare gate probe could race the mutator's archived check.
-    if (!hasSnapshot()) {
+    if (!needsCheckoutMutation()) {
       let unarchiveLease: WorkspaceUseLease;
       try {
         unarchiveLease = await workspaceUseLeasesFor(this.config).hold(workspaceId, "unarchive");
@@ -13358,25 +13364,23 @@ export class WorkspaceService
             error: getErrorMessage(error),
           });
         });
-      // A snapshot archive the other backend finished before the lease is visible now, and no
-      // new one can start while it is held: restoring that snapshot needs the gate below. The
-      // lease is released if this check throws, as the caller's finally did before.
-      let snapshotAppeared: boolean;
+      // A snapshot or cleanup completed before the lease is now visible. Neither can
+      // start while it is held. Restoring either requires the gate below.
+      let mutationNeeded: boolean;
       try {
-        snapshotAppeared = hasSnapshot();
+        mutationNeeded = needsCheckoutMutation();
       } catch (error) {
         await releaseUnarchiveLease();
         throw error;
       }
-      if (!snapshotAppeared) {
+      if (!mutationNeeded) {
         return Ok(releaseUnarchiveLease);
       }
       await releaseUnarchiveLease();
     }
 
-    // #4476: restoring a snapshot rewrites the checkout, so it refuses (before unarchiving)
-    // while another backend uses the workspace or its shared sub-agents.
-    // Nothing here stops this backend's own background processes, so they refuse too.
+    // #4476: snapshot restore and re-init rewrite the checkout. Refuse while another
+    // backend uses it or one of its shared sub-agents, or a background process is running.
     const gate = await this.acquireStructuralMutationGate(workspaceId, {
       ignoreKinds: new Set(),
       backgroundProcesses: "refuse",
@@ -13391,6 +13395,41 @@ export class WorkspaceService
         });
       })
     );
+  }
+
+  private async persistUnarchive(
+    workspaceId: string,
+    projectPath: string,
+    workspacePath: string,
+    initializedPath: string | undefined
+  ) {
+    let transition:
+      | { previousUnarchivedAt: string | undefined; persistedUnarchivedAt: string }
+      | undefined;
+    await this.config.editConfig((config) => {
+      const project = config.projects.get(projectPath);
+      if (!project) return config;
+      const entry =
+        project.workspaces.find((w) => w.id === workspaceId) ??
+        project.workspaces.find((w) => w.path === workspacePath);
+      if (!entry || !isWorkspaceArchived(entry.archivedAt, entry.unarchivedAt)) return config;
+      if (entry.cleanupStatus === "pending-reinit") {
+        if (entry.path !== initializedPath || entry.id !== workspaceId) {
+          throw new Error("The checkout changed during unarchive; retry unarchiving");
+        }
+        delete entry.cleanupStatus;
+      }
+      transition = {
+        previousUnarchivedAt: entry.unarchivedAt,
+        persistedUnarchivedAt: new Date().toISOString(),
+      };
+      entry.unarchivedAt = transition.persistedUnarchivedAt;
+      // Records archived before archive-time settlement must reappear as interrupted,
+      // never as a competing active desktop controller.
+      settleArchivedSharedDesktopTask(entry);
+      return config;
+    });
+    return transition;
   }
 
   private async unarchiveUnlocked(workspaceId: string): Promise<Result<void>> {
@@ -13413,41 +13452,26 @@ export class WorkspaceService
       if (!admission.success) return Err(admission.error);
       releaseAdmission = admission.data;
 
-      let didUnarchive = false;
-      let previousUnarchivedAt: string | undefined;
-      let persistedUnarchivedAt: string | undefined;
-
-      await this.config.editConfig((config) => {
-        const projectConfig = config.projects.get(projectPath);
-        if (projectConfig) {
-          const workspaceEntry =
-            projectConfig.workspaces.find((w) => w.id === workspaceId) ??
-            projectConfig.workspaces.find((w) => w.path === workspacePath);
-          if (workspaceEntry) {
-            const wasArchived = isWorkspaceArchived(
-              workspaceEntry.archivedAt,
-              workspaceEntry.unarchivedAt
-            );
-            if (wasArchived) {
-              // Just set unarchivedAt - archived state is derived from archivedAt > unarchivedAt.
-              // This also bumps workspace to top of recency.
-              previousUnarchivedAt = workspaceEntry.unarchivedAt;
-              persistedUnarchivedAt = new Date().toISOString();
-              workspaceEntry.unarchivedAt = persistedUnarchivedAt;
-              // Records archived before archive-time settlement must reappear as interrupted,
-              // never as a competing active desktop controller.
-              settleArchivedSharedDesktopTask(workspaceEntry);
-              didUnarchive = true;
-            }
-          }
+      // Best-effort after-unarchive hooks run too late: the checkout must stay archived
+      // across failures and crashes until init succeeds and we clear the marker atomically.
+      const guarded = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+      let initializedPath: string | undefined;
+      if (guarded?.cleanupStatus === "pending-reinit") {
+        const initialized = await this.reinitKeptWorkspace(workspaceId);
+        if (!initialized.success) {
+          return Err(
+            `Could not initialize this checkout: ${initialized.error}. Fix the problem and retry unarchiving.`
+          );
         }
-        return config;
-      });
-
-      // Only run hooks when the workspace is transitioning from archived → unarchived.
-      if (!didUnarchive) {
-        return Ok(undefined);
+        initializedPath = initialized.data;
       }
+      const transition = await this.persistUnarchive(
+        workspaceId,
+        projectPath,
+        workspacePath,
+        initializedPath
+      );
+      if (!transition) return Ok(undefined);
 
       this.workflowRuns.invalidateActiveWorkflowRunIds(workspaceId);
 
@@ -13480,8 +13504,7 @@ export class WorkspaceService
             projectPath,
             workspacePath,
             hookMetadata,
-            previousUnarchivedAt,
-            persistedUnarchivedAt,
+            ...transition,
           }
         );
         if (!restored.success) {
@@ -13492,7 +13515,7 @@ export class WorkspaceService
       // Restoration succeeded, so the unarchive is final from here: monitor attention held while
       // archived (see dispatchBashMonitorWake) wakes after lifecycle startup below, and still
       // wakes when a follow-up step throws, since a retried unarchive would take the
-      // !didUnarchive exit and never reach this point again.
+      // no-transition exit and never reach this point again.
       try {
         // Lifecycle hooks run *after* we persist unarchivedAt.
         //
@@ -13671,15 +13694,29 @@ export class WorkspaceService
     }
   }
 
-  /**
-   * Run a kept archived worktree's `.xum/cleanup` hooks on demand. Serialized against every other
-   * structural mutation, live use and background process: cleanup deletes generated outputs, and
-   * a concurrent turn, terminal or unarchive could depend on them mid-pass. The need-to-re-init
-   * marker is persisted BEFORE the first hook can partially succeed, so a crash mid-cleanup never
-   * leaves a workspace that looks ready with its generated outputs gone.
-   */
+  async cleanupForArchivedWorkspace(
+    workspaceId: string,
+    metadata: WorkspaceMetadata
+  ): Promise<void> {
+    // Keep-mode archive holds no mutation gate. Avoid even probing the checkout unless opted in.
+    const project = this.config.loadConfigOrDefault().projects.get(metadata.projectPath);
+    if (
+      !project?.trusted ||
+      resolveWorktreeCleanupMode(project.worktreeCleanupMode) !== "on-archive" ||
+      projectAutomationDisabled() ||
+      !decideKeptWorktreeCleanup(metadata).eligible
+    ) {
+      return;
+    }
+    const result = await this.runKeptWorktreeCleanup(workspaceId, "on-archive");
+    if (!result.success) {
+      log.warn("Kept-worktree cleanup after archive failed", { workspaceId, error: result.error });
+    }
+  }
+
   async runKeptWorktreeCleanup(
-    workspaceId: string
+    workspaceId: string,
+    trigger: WorktreeCleanupMode = "manual"
   ): Promise<Result<{ ran: boolean; skipped?: boolean }>> {
     let releaseMutationGate: (() => Promise<void>) | undefined;
     try {
@@ -13689,15 +13726,21 @@ export class WorkspaceService
       });
       if (!gate.success) return Err(`Cannot clean this workspace: ${gate.error}`);
       releaseMutationGate = gate.data;
-      const target = await this.archivedCleanupTarget(workspaceId);
-      if (!target.success) return Err(target.error);
-
-      const outcome = await this.runCleanupForEligibleWorkspace(target.data);
-      if (!outcome.success) return Err(outcome.error);
-      return outcome.data.ran ? Ok({ ran: true }) : Ok({ ran: false, skipped: true });
+      const metadata = await this.archivedCleanupTarget(workspaceId);
+      const runner = new KeptWorktreeCleanupRunner(this.config, this.secretsStore);
+      const probe = await runner.probe(metadata);
+      if (probe.failedProjects.length > 0) return Err("Could not verify the cleanup hook");
+      if (probe.ranProjects.length === 0) return Ok({ ran: false, skipped: true });
+      await this.requireIdleKeptCheckout(metadata);
+      await this.markPendingReinit(metadata, trigger);
+      const result = await runner.run(metadata);
+      await this.emitCurrentWorkspaceMetadata(workspaceId);
+      if (result.failedProjects.length > 0 || result.ranProjects.length === 0) {
+        return Err(`Cleanup hook failed for ${metadata.projectPath}`);
+      }
+      return Ok({ ran: true });
     } catch (error) {
-      const message = getErrorMessage(error);
-      return Err(`Failed to clean workspace: ${message}`);
+      return Err(`Failed to clean workspace: ${getErrorMessage(error)}`);
     } finally {
       await releaseMutationGate?.().catch((error: unknown) => {
         log.warn("Failed to release the mutation gate after kept-worktree cleanup", {
@@ -13708,296 +13751,245 @@ export class WorkspaceService
     }
   }
 
-  /**
-   * Run `.xum/cleanup` hooks for an archived kept worktree whose archive already released the
-   * structural mutation gate (called from the afterArchive hook path). This pass acquires its own
-   * gate: the archive path releases the gate BEFORE afterArchive hooks run, so cleanup serializes
-   * against concurrent structural mutations like any other pass. Best-effort: archive stays
-   * successful, a refused gate or a failed hook is logged, and the pending-reinit marker (set
-   * before the hooks ran) makes the next unarchive re-init.
-   */
-  async cleanupForArchivedWorkspace(
-    workspaceId: string,
-    metadata: WorkspaceMetadata
-  ): Promise<void> {
-    const decision = decideKeptWorktreeCleanup(metadata);
-    if (!decision.eligible) return;
-    if (!this.archiveCleanupEnabled(metadata.projectPath)) return;
-    try {
-      const gate = await this.acquireStructuralMutationGate(workspaceId, {
-        ignoreKinds: new Set(),
-        backgroundProcesses: "refuse",
-      });
-      if (!gate.success) {
-        log.warn("Skipping kept-worktree cleanup after archive: gate unavailable", {
-          workspaceId,
-          reason: gate.error,
-        });
-        return;
-      }
-      try {
-        const outcome = await this.runCleanupForEligibleWorkspace({ ...metadata });
-        if (!outcome.success) {
-          log.warn("Kept-worktree cleanup after archive failed", {
-            workspaceId,
-            error: outcome.error,
-          });
-        }
-      } finally {
-        await gate.data().catch((error: unknown) => {
-          log.warn("Failed to release the mutation gate after archive cleanup", {
-            workspaceId,
-            error: getErrorMessage(error),
-          });
-        });
-      }
-    } catch (error) {
-      log.warn("Kept-worktree cleanup after archive failed", {
-        workspaceId,
-        error: getErrorMessage(error),
-      });
-    }
+  private cleanupAllowed(
+    project: ProjectConfig,
+    entry: Workspace,
+    trigger: WorktreeCleanupMode,
+    lastUse: number | undefined
+  ): boolean {
+    if (projectAutomationDisabled() || !project.trusted) return false;
+    if (trigger === "manual") return true;
+    if (entry.cleanupStatus === "pending-reinit") return false;
+    if (resolveWorktreeCleanupMode(project.worktreeCleanupMode) !== trigger) return false;
+    return trigger !== "idle" || idleCleanupDue(project.idleCleanupHours, lastUse, Date.now());
   }
 
-  /**
-   * Whether this project's policy runs the cleanup automatically when archiving: only the
-   * explicit "on-archive" mode does. The default "manual" keeps the checkout as archived,
-   * and "idle" leaves the checkout to the idle sweep instead.
-   */
-  private archiveCleanupEnabled(projectPath: string): boolean {
-    try {
-      const project = this.config.loadConfigOrDefault().projects.get(projectPath);
-      return resolveWorktreeCleanupMode(project?.worktreeCleanupMode) === "on-archive";
-    } catch (error) {
-      log.warn("Failed to read the kept-worktree cleanup policy; not cleaning after archive", {
-        projectPath,
-        error: getErrorMessage(error),
-      });
-      return false;
+  private archivedCleanupEntry(
+    project: ProjectConfig,
+    metadata: FrontendWorkspaceMetadata
+  ): Workspace {
+    const entry = project.workspaces.find((workspace) => workspace.id === metadata.id);
+    if (
+      !entry ||
+      entry.path !== metadata.namedWorkspacePath ||
+      entry.pendingRemoval != null ||
+      entry.pendingArchive != null ||
+      !isWorkspaceArchived(entry.archivedAt, entry.unarchivedAt)
+    ) {
+      throw new Error("The archived checkout changed before cleanup");
     }
-  } /** Loads the workspace for a manual cleanup and refuses anything but an eligible archived kept worktree. */
-  private async archivedCleanupTarget(workspaceId: string): Promise<Result<WorkspaceMetadata>> {
-    const allMetadata = await this.config.getAllWorkspaceMetadata();
-    const workspaceMetadata = allMetadata.find((metadata) => metadata.id === workspaceId);
-    if (!workspaceMetadata) {
-      return Err(this.workspaceNotFoundError());
-    }
-    if (!isWorkspaceArchived(workspaceMetadata.archivedAt, workspaceMetadata.unarchivedAt)) {
-      return Err("Only archived workspaces can run a kept-worktree cleanup");
-    }
-    const decision = decideKeptWorktreeCleanup(workspaceMetadata);
-    if (!decision.eligible) {
-      return Err(decision.reason);
-    }
-    return Ok(workspaceMetadata);
+    return entry;
   }
 
-  /**
-   * Shared cleanup pass: verify the checkout is the managed worktree, prove a hook exists, durably
-   * mark the workspace pending-reinit, then run the hooks. A workspace with no cleanup hook is
-   * skipped cleanly (and never marked); a refused checkout or a failed hook is an Err and the
-   * marker stays so the next unarchive re-inits.
-   */
-  private async runCleanupForEligibleWorkspace(
-    metadata: WorkspaceMetadata
-  ): Promise<Result<{ ran: boolean }>> {
-    const ownership = await verifyCleanupCheckoutOwnership(metadata);
-    if (!ownership.success) return Err(ownership.error);
-
-    const runner = new KeptWorktreeCleanupRunner(this.config, this.secretsStore);
-    const probe = await runner.probe(metadata);
-    if (probe.ranProjects.length === 0) {
-      log.debug("Skipping kept-worktree cleanup: no project has a .xum/cleanup hook", {
-        workspaceId: metadata.id,
-      });
-      return Ok({ ran: false });
-    }
-    // BEFORE the hooks can partially succeed: a crash mid-cleanup must still re-init on reuse.
-    await this.setWorkspaceCleanupStatus(metadata.id, "pending-reinit");
-    const result = await runner.run(metadata);
-    if (result.failedProjects.length > 0) {
-      return Err(`Cleanup hook failed for: ${result.failedProjects.join(", ")}`);
-    }
-    return Ok({ ran: true });
-  }
-
-  /** Persist the workspace's cleanup marker under the serialized editConfig queue. */
-  private async setWorkspaceCleanupStatus(
-    workspaceId: string,
-    status: "pending-reinit" | undefined
-  ): Promise<void> {
+  // Re-check policy in the serialized edit. A failed or interrupted cleanup may already
+  // have removed generated files by the time we see its exit code.
+  private async markPendingReinit(
+    metadata: FrontendWorkspaceMetadata,
+    trigger: WorktreeCleanupMode
+  ) {
+    const snapshot =
+      trigger === "idle"
+        ? await this.extensionMetadata.getSnapshot(metadata.id, { throwOnError: true })
+        : null;
+    if (snapshot?.streaming) throw new Error("The workspace is streaming");
     await this.config.editConfig((config) => {
-      for (const project of config.projects.values()) {
-        const entry = project.workspaces.find((workspace) => workspace.id === workspaceId);
-        if (entry) {
-          if (status === undefined) {
-            delete entry.cleanupStatus;
-          } else {
-            entry.cleanupStatus = status;
-          }
-          break;
-        }
+      const project = config.projects.get(metadata.projectPath);
+      if (!project) throw new Error("The project was removed before cleanup");
+      const entry = this.archivedCleanupEntry(project, metadata);
+      if (!this.cleanupAllowed(project, entry, trigger, snapshot?.recency)) {
+        throw new Error("Project policy or a pending initialization prevents cleanup");
       }
+      entry.cleanupStatus = "pending-reinit";
       return config;
     });
-    await this.emitCurrentWorkspaceMetadata(workspaceId);
   }
 
-  /**
-   * Re-run normal initialization once for a kept archived workspace whose cleanup may have
-   * removed generated outputs (cleanupStatus "pending-reinit"). Called from the afterUnarchive
-   * hook path; skips workspaces that never need it. The marker is cleared only after init settles
-   * successfully: a failed or vanished init keeps it so the next unarchive retries instead of
-   * leaving a workspace that looks ready with its generated outputs gone.
-   */
-  async reinitKeptWorkspaceAfterUnarchive(
-    workspaceId: string,
-    metadata: WorkspaceMetadata
-  ): Promise<Result<void>> {
-    const decision = decideKeptWorktreeCleanup(metadata);
-    if (!decision.eligible) return Ok(undefined);
-    if (metadata.cleanupStatus !== "pending-reinit") return Ok(undefined);
+  private keptProjectAllowsAutomation(
+    metadata: WorkspaceMetadata,
+    config: ProjectsConfig
+  ): boolean {
+    return (
+      !projectAutomationDisabled() &&
+      isWorkspaceTrustedForSharedExecution(metadata, config.projects)
+    );
+  }
 
-    // Re-check live state: the hook's metadata snapshot may be stale against a concurrent edit.
-    const live = await this.config.getWorkspaceMetadataById(workspaceId, {
+  private async archivedCleanupTarget(workspaceId: string): Promise<FrontendWorkspaceMetadata> {
+    const metadata = await this.config.getWorkspaceMetadataById(workspaceId, {
       probeCheckouts: false,
     });
-    if (live?.cleanupStatus !== "pending-reinit") return Ok(undefined);
-    if (this.initStateManager.getInitState(workspaceId)?.status === "running") {
-      return Ok(undefined);
+    if (!metadata) throw new Error(this.workspaceNotFoundError());
+    if (!isWorkspaceArchived(metadata.archivedAt, metadata.unarchivedAt)) {
+      throw new Error("Only archived workspaces can run a kept-worktree cleanup");
     }
-
-    const started = this.startKeptWorkspaceInit(workspaceId, live);
-    this.clearCleanupMarkerAfterVerifiedInit(workspaceId);
-    return started;
-  }
-
-  /**
-   * Clears the pending-reinit marker once THIS re-init reports success through the init-end
-   * event, which fires only after endInit's final status write landed. A failed init keeps the
-   * marker, so the next unarchive retries instead of presenting a workspace whose generated
-   * outputs were removed by cleanup.
-   */
-  private clearCleanupMarkerAfterVerifiedInit(workspaceId: string): void {
-    const onInitEnd = (event: unknown): void => {
-      if (!isWorkspaceEvent(event) || event.workspaceId !== workspaceId) {
-        return;
-      }
-      this.initStateManager.off("init-end", onInitEnd);
-      if ("exitCode" in event && event.exitCode === 0) {
-        void this.setWorkspaceCleanupStatus(workspaceId, undefined);
-      }
-    };
-    this.initStateManager.on("init-end", onInitEnd);
-    // If the init vanished without reaching endInit (the workspace was removed mid-init), drop
-    // the listener once its settlement promise is gone so it cannot leak past the re-init.
-    void this.retainInitSettlementDrained(workspaceId).then(() => {
-      const status = this.initStateManager.getInitState(workspaceId)?.status;
-      if (status !== "running") {
-        this.initStateManager.off("init-end", onInitEnd);
-      }
-    });
-  }
-
-  private retainInitSettlementDrained(workspaceId: string): Promise<unknown> {
-    return this.initSettlementPromises.get(workspaceId) ?? Promise.resolve();
-  }
-
-  /**
-   * Fire-and-forget re-initialization of a kept workspace's checkout (fork-init template): the
-   * init state, abort controller and settlement are wired exactly as creation does, so archive,
-   * the UI spinner and cancellation behave identically. Worktree runtimes run only the init hook
-   * here (no branch checkout), so the branch/trunk names act as hook-env identity only.
-   */
-  private async startKeptWorkspaceInit(
-    workspaceId: string,
-    metadata: FrontendWorkspaceMetadata
-  ): Promise<Result<void>> {
-    const projectPath = metadata.projectPath;
-    const workspacePath =
-      metadata.namedWorkspacePath ??
-      createRuntime(metadata.runtimeConfig, {}).getWorkspacePath(projectPath, metadata.name);
-    this.initStateManager.startInit(workspaceId, projectPath);
-    const initLogger = this.createInitLogger(workspaceId);
-    const initAbortController = new AbortController();
-    this.initAbortControllers.set(workspaceId, initAbortController);
-
-    const runtime = createRuntime(metadata.runtimeConfig, {
-      projectPath,
-      workspaceName: metadata.name,
-      workspacePath,
-    });
-
-    try {
-      const env = await secretsToRecord(
-        secretsForWorkspace(this.secretsStore, this.config, projectPath, metadata.runtimeConfig)
-      );
-      const initSettled = runBackgroundInit(
-        runtime,
-        {
-          projectPath,
-          branchName: metadata.name,
-          trunkBranch: metadata.taskTrunkBranch ?? "main",
-          workspacePath,
-          initLogger,
-          env,
-          abortSignal: initAbortController.signal,
-          trusted: isInitHookTrusted(
-            this.config,
-            this.config.loadConfigOrDefault().projects.get(projectPath)?.trusted,
-            projectPath,
-            metadata.runtimeConfig
-          ),
-        },
-        workspaceId,
-        workspaceUseLeasesFor(this.config),
-        log
-      );
-      this.retainInitSettlement(workspaceId, initSettled);
-    } catch (error) {
-      initLogger.logComplete(-1);
-      log.warn("Failed to start kept-workspace re-initialization", {
-        workspaceId,
-        error: getErrorMessage(error),
-      });
+    const decision = decideKeptWorktreeCleanup(metadata);
+    if (!decision.eligible) throw new Error(decision.reason);
+    const config = this.config.loadConfigOrDefault();
+    if (!this.keptProjectAllowsAutomation(metadata, config)) {
+      throw new Error("Project automation is disabled or the project is not trusted");
     }
-    return Ok(undefined);
+    if (findWorkspaceEntry(config, workspaceId)?.workspace.worktreeArchiveSnapshot != null) {
+      throw new Error("Cannot clean a snapshot archive");
+    }
+    const ownership = await verifyCleanupCheckoutOwnership(metadata);
+    if (!ownership.success) throw new Error(ownership.error);
+    return metadata;
   }
 
-  /**
-   * Measures checkout disk usage for the requested workspaces. Only managed worktree checkouts are
-   * measured: other runtimes (remote, devcontainer) have no local tree to walk and report
-   * "unsupported". Side chats that share a checkout are deduped by resolved path so one walk
-   * serves every id that maps to it.
-   */
-  async getStorageStatuses(
-    workspaceIds: readonly string[]
-  ): Promise<Record<string, WorkspaceStorageInfo>> {
-    const statuses: Record<string, WorkspaceStorageInfo> = {};
-    const allMetadata = await this.config.getAllWorkspaceMetadata({ probeCheckouts: false });
-    const byId = new Map(allMetadata.map((metadata) => [metadata.id, metadata]));
-    const measurements = new Map<string, Promise<WorkspaceStorageInfo>>();
-    await Promise.all(
-      workspaceIds.map(async (workspaceId) => {
-        const metadata = byId.get(workspaceId);
-        if (!metadata || typeof metadata.namedWorkspacePath !== "string") {
-          statuses[workspaceId] = { status: "missing" };
-          return;
+  private async requireIdleKeptCheckout(metadata: FrontendWorkspaceMetadata) {
+    const config = this.config.loadConfigOrDefault({ throwOnError: true });
+    const otherPaths = new Set<string>();
+    const gated = new Set([metadata.id]);
+    for (const project of config.projects.values()) {
+      for (const row of project.workspaces) {
+        if (row.id === metadata.id) continue;
+        if (this.isGatedCheckoutBorrower(row, metadata.namedWorkspacePath)) {
+          gated.add(row.id);
+        } else if (
+          row.runtimeConfig == null ||
+          ["local", "worktree"].includes(row.runtimeConfig.type)
+        ) {
+          otherPaths.add(row.path);
         }
-        if (!isWorktreeRuntime(metadata.runtimeConfig)) {
-          statuses[workspaceId] = { status: "unsupported" };
-          return;
-        }
-        const checkoutPath = path.resolve(metadata.namedWorkspacePath);
-        let measurement = measurements.get(checkoutPath);
-        if (!measurement) {
-          measurement = measureWorkspaceStorage(checkoutPath);
-          measurements.set(checkoutPath, measurement);
-        }
-        statuses[workspaceId] = await measurement;
-      })
+      }
+    }
+    await this.checkCheckoutAliases(metadata.namedWorkspacePath, otherPaths);
+    for (const id of gated) await this.requireIdleWorkspace(id);
+  }
+
+  // Only the owner's archived, gated borrowers can safely share its pending-init marker.
+  // Other aliases can become active independently, bypassing the owner's unarchive.
+  private isGatedCheckoutBorrower(
+    row: Workspace,
+    checkout: string
+  ): row is Workspace & { id: string } {
+    return (
+      row.id != null &&
+      row.taskIsolation === "none" &&
+      row.path === checkout &&
+      isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
     );
-    return statuses;
+  }
+
+  private async checkCheckoutAliases(checkoutPath: string, otherPaths: Set<string>) {
+    const checkout = await realpathKeepingBackslash(checkoutPath);
+    const signal = AbortSignal.timeout(2_000);
+    const scan = forEachWithConcurrencyLimit([...otherPaths], 8, async (candidate) => {
+      signal.throwIfAborted();
+      try {
+        if (isPathInsideDir(checkout, await realpathKeepingBackslash(expandTilde(candidate)))) {
+          throw new Error("This checkout is shared with another workspace");
+        }
+      } catch (error) {
+        if (!isErrnoWithCode(error, "ENOENT")) throw error;
+      }
+    });
+    if ((await raceWithAbortAndTimeout(scan, { signal })).kind !== "ok") {
+      throw new Error("Could not verify whether the checkout is shared");
+    }
+  }
+
+  private async requireIdleWorkspace(id: string) {
+    const session = this.sessions.get(id) ?? this.transientStartupRecoverySessions.get(id);
+    const activity = {
+      ...this.listLiveWorkspaceActivity(id),
+      pendingTurn: session?.hasActiveOrPendingTurnWork(),
+      preflight: this.sendPreflight.hasSendInPreflight(id),
+      operations: this.operationAdmission.inFlightOperationLabels(id).length,
+      initializing: this.initStateManager.getInitState(id)?.status === "running",
+      activeDescendant: this.agentTaskIntegration?.hasActiveDescendantAgentTasksForWorkspace(id),
+      workflow: hasInProcessWorkflowWork(id),
+      durableWorkflow:
+        await this.agentTaskIntegration?.hasActiveTopLevelWorkflowRunsForWorkspace(id),
+    };
+    if (Object.values(activity).some(Boolean) || (await this.hasUntrackableExternalAppOpen(id))) {
+      throw new Error(`The checkout is busy in workspace ${id}`);
+    }
+  }
+
+  private async reinitKeptWorkspace(workspaceId: string): Promise<Result<string>> {
+    try {
+      const metadata = await this.archivedCleanupTarget(workspaceId);
+      await this.requireIdleKeptCheckout(metadata);
+      const { projectPath, namedWorkspacePath: workspacePath, runtimeConfig } = metadata;
+      const runtime = createRuntime(runtimeConfig, {
+        projectPath,
+        workspaceName: metadata.name,
+        workspacePath,
+      });
+      const env = await secretsToRecord(
+        secretsForWorkspace(this.secretsStore, this.config, projectPath, runtimeConfig)
+      );
+      const hook = await resolveKeptWorktreeHook(workspacePath, "init");
+      const trusted = this.keptProjectAllowsAutomation(metadata, this.config.loadConfigOrDefault());
+      if (!trusted) {
+        return Err("Project automation is disabled or the project is not trusted");
+      }
+      this.initStateManager.startInit(workspaceId, projectPath);
+      const controller = new AbortController();
+      const settled = this.runKeptInitUnderGate(workspaceId, runtime, {
+        projectPath,
+        branchName: metadata.name,
+        trunkBranch: metadata.taskTrunkBranch ?? "main",
+        workspacePath,
+        initLogger: this.createInitLogger(workspaceId),
+        env,
+        abortSignal: AbortSignal.any([controller.signal, AbortSignal.timeout(5 * 60 * 1000)]),
+        trusted,
+        skipInitHook: hook == null,
+      });
+      this.registerExternalBackgroundInit(workspaceId, controller, settled);
+      await settled;
+      const { status, exitCode } = this.initStateManager.getInitState(workspaceId) ?? {};
+      if (status !== "success") {
+        return Err(`Project initialization failed (exit code ${exitCode ?? "unknown"})`);
+      }
+      return Ok(workspacePath);
+    } catch (error) {
+      return Err(getErrorMessage(error));
+    }
+  }
+
+  // The mutation gate already excludes other uses. runBackgroundInit would take an
+  // incompatible init lease and discard the actual hook exit status.
+  private async runKeptInitUnderGate(
+    workspaceId: string,
+    runtime: Runtime,
+    params: WorkspaceInitParams
+  ): Promise<void> {
+    let exitCode: number | undefined;
+    try {
+      const result = await runFullInit(runtime, {
+        ...params,
+        initLogger: {
+          ...params.initLogger,
+          // A nonzero local hook exit is reported only here, not in WorkspaceInitResult.
+          logComplete: (code) => {
+            exitCode ??= code;
+          },
+        },
+      });
+      if (!result.success) throw new Error(result.error);
+      if (
+        !params.skipInitHook &&
+        this.initStateManager.getInitState(workspaceId)?.phase !== "init_hook"
+      ) {
+        throw new Error("The init hook did not run");
+      }
+    } catch (error) {
+      exitCode = -1;
+      params.initLogger.logStderr(getErrorMessage(error));
+    } finally {
+      await this.initStateManager.endInit(workspaceId, exitCode ?? -1);
+    }
+  }
+
+  async getStorageStatuses(
+    workspaceIds: readonly string[],
+    signal?: AbortSignal
+  ): Promise<Record<string, WorkspaceStorageInfo>> {
+    const metadata = await this.config.getAllWorkspaceMetadata({ probeCheckouts: false });
+    return measureWorkspaceBatch(metadata, workspaceIds, signal);
   }
 
   async stopRuntime(workspaceId: string): Promise<Result<void>> {

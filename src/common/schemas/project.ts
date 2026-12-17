@@ -26,7 +26,10 @@ import {
 import { OpenAIReasoningModeSchema, ThinkingLevelSchema } from "@/common/types/thinking";
 import { BackgroundWorkAttentionPolicySchema } from "@/common/types/backgroundWorkAttention";
 import { z } from "zod";
-import { WORKTREE_CLEANUP_MODES } from "@/common/config/worktreeCleanupMode";
+import {
+  MAX_IDLE_CLEANUP_HOURS,
+  WORKTREE_CLEANUP_MODES,
+} from "@/common/config/worktreeCleanupMode";
 import { ServiceTierSchema } from "../config/schemas/providersConfig";
 
 import { RuntimeEnablementIdSchema } from "./ids";
@@ -487,7 +490,7 @@ export const ProjectConfigSchema = z.object({
     description:
       "Hours of inactivity before auto-compacting workspaces. null/undefined = disabled.",
   }),
-  idleCleanupHours: z.number().min(1).nullable().optional().meta({
+  idleCleanupHours: z.number().int().min(1).max(MAX_IDLE_CLEANUP_HOURS).nullable().optional().meta({
     description:
       "Hours of inactivity before running the project's .xum/cleanup hook on archived kept worktrees. null/undefined = disabled.",
   }),

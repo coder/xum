@@ -8,6 +8,7 @@ import { SecretsStore } from "@/node/config";
 import { WorktreeRuntime } from "@/node/runtime/WorktreeRuntime";
 import {
   decideKeptWorktreeCleanup,
+  verifyCleanupCheckoutOwnership,
   type CleanupCandidateMetadata,
   KeptWorktreeCleanupRunner,
 } from "./keptWorktreeCleanup";
@@ -147,6 +148,41 @@ describe("KeptWorktreeCleanupRunner", () => {
     expect((await runner.run(metadata)).ranProjects).toEqual([]);
     expect(await markerExists()).toBe(false);
   });
+
+  test("accepts an aliased source base but refuses a substituted checkout below it", async () => {
+    const alias = path.join(tempDir, "source-alias");
+    await fs.symlink(config.srcDir, alias, "dir");
+    const checkout = path.join(alias, path.relative(config.srcDir, workspacePath));
+    const metadata: CleanupCandidateMetadata = {
+      ...(await getMetadata()),
+      runtimeConfig: { type: "worktree", srcBaseDir: alias },
+      namedWorkspacePath: checkout,
+    };
+    expect(await verifyCleanupCheckoutOwnership(metadata)).toEqual({
+      success: true,
+      data: undefined,
+    });
+    await fs.rename(workspacePath, `${workspacePath}-moved`);
+    await fs.symlink(`${workspacePath}-moved`, workspacePath, "dir");
+    expect((await verifyCleanupCheckoutOwnership(metadata)).success).toBe(false);
+  });
+
+  test.each([".xum", ".xum/cleanup"])(
+    "does not probe or execute through a substituted %s",
+    async (relative) => {
+      await writeCleanupHook(`touch ${shellQuote(markerPath)}`);
+      const runner = new KeptWorktreeCleanupRunner(config, secretsStore);
+      const metadata = await getMetadata();
+      expect((await runner.probe(metadata)).ranProjects).toEqual([projectPath]);
+      const original = path.join(workspacePath, relative);
+      const outside = path.join(tempDir, "outside");
+      await fs.rename(original, outside);
+      await fs.symlink(outside, original);
+      expect((await runner.run(metadata)).ranProjects).toEqual([]);
+      expect(await markerExists()).toBe(false);
+      expect((await runner.probe(metadata)).ranProjects).toEqual([]);
+    }
+  );
 
   test("run executes the hook", async () => {
     await writeCleanupHook(`printf 'ran\\n' >> ${shellQuote(markerPath)}`);

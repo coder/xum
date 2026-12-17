@@ -38,6 +38,7 @@ describe("IdleCleanupService", () => {
                 runtimeConfig: { type: "worktree", srcBaseDir: "/test/src" },
               },
             ],
+            trusted: true,
             idleCleanupHours: 24,
             worktreeCleanupMode: "idle",
           },
@@ -96,19 +97,20 @@ describe("IdleCleanupService", () => {
   });
 
   describe("checkAllWorkspaces eligibility", () => {
-    test("skips projects without idleCleanupHours set", async () => {
-      fixtureConfig.projects.get(testProjectPath)!.idleCleanupHours = null;
+    test("untrusted projects never acquire an idle mark", async () => {
+      fixtureConfig.projects.get(testProjectPath)!.trusted = false;
 
       await service.checkAllWorkspaces();
 
       expect(runCleanupMock).not.toHaveBeenCalled();
+      expect(fixtureWorkspace().workspaceIdleCleanupMarkedAt).toBeUndefined();
     });
 
     test("runs cleanup for an eligible archived kept worktree and persists the mark", async () => {
       await service.checkAllWorkspaces();
 
       expect(runCleanupMock).toHaveBeenCalledTimes(1);
-      expect(runCleanupMock).toHaveBeenCalledWith(testWorkspaceId);
+      expect(runCleanupMock).toHaveBeenCalledWith(testWorkspaceId, "idle");
       const markedAt = fixtureWorkspace().workspaceIdleCleanupMarkedAt;
       expect(markedAt).toBeDefined();
       expect(Number.isFinite(Date.parse(markedAt!))).toBe(true);
@@ -125,6 +127,10 @@ describe("IdleCleanupService", () => {
     });
 
     test.each([
+      {
+        label: "already awaiting init",
+        mutate: (w: Record<string, unknown>) => (w.cleanupStatus = "pending-reinit"),
+      },
       { label: "scratch kind", mutate: (w: Record<string, unknown>) => (w.kind = "scratch") },
       {
         label: "taskIsolation none",
@@ -186,6 +192,7 @@ describe("IdleCleanupService", () => {
             runtimeConfig: { type: "worktree", srcBaseDir: "/another/src" },
           },
         ],
+        trusted: true,
         idleCleanupHours: 24,
         worktreeCleanupMode: "idle",
       });
@@ -203,7 +210,7 @@ describe("IdleCleanupService", () => {
 
       await service.checkAllWorkspaces();
 
-      expect(runCleanupMock).toHaveBeenCalledWith(workspace2Id);
+      expect(runCleanupMock).toHaveBeenCalledWith(workspace2Id, "idle");
     });
   });
 
@@ -279,6 +286,16 @@ describe("IdleCleanupService", () => {
       // A later sweep retries instead of silently skipping this idle period.
       await service.checkAllWorkspaces();
       expect(runCleanupMock).toHaveBeenCalledTimes(2);
+    });
+
+    test("a refusal does not restore a stale mark over a newer sweep", async () => {
+      const newerMark = new Date(now + oneHourMs).toISOString();
+      runCleanupMock.mockImplementation(() => {
+        fixtureWorkspace().workspaceIdleCleanupMarkedAt = newerMark;
+        return Promise.resolve({ success: false, error: "refused" });
+      });
+      await service.checkAllWorkspaces();
+      expect(fixtureWorkspace().workspaceIdleCleanupMarkedAt).toBe(newerMark);
     });
 
     test("keeps an earlier mark when a refused cleanup replaced it", async () => {

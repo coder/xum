@@ -2189,8 +2189,8 @@ export const router = (authToken?: string) => {
       getStorageStatuses: t
         .input(schemas.workspace.getStorageStatuses.input)
         .output(schemas.workspace.getStorageStatuses.output)
-        .handler(async ({ context, input }) =>
-          context.workspaceService.getStorageStatuses(input.workspaceIds)
+        .handler(async ({ context, input, signal }) =>
+          context.workspaceService.getStorageStatuses(input.workspaceIds, signal)
         ),
       getProjectGitStatuses: t
         .input(schemas.workspace.getProjectGitStatuses.input)

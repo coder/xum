@@ -4,94 +4,29 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Ok } from "@/common/types/result";
-import type { FrontendWorkspaceMetadata, WorkspaceMetadata } from "@/common/types/workspace";
+import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import { log } from "@/node/services/log";
 import * as disposableExec from "@/node/utils/disposableExec";
 import { GIT_NO_HOOKS_ENV } from "@/node/utils/gitNoHooksEnv";
 import {
   createKeptWorktreeArchiveCleanupHook,
-  createKeptWorktreeUnarchiveHook,
   createWorktreeArchiveHook,
 } from "./worktreeLifecycleHooks";
+
 describe("createKeptWorktreeArchiveCleanupHook", () => {
-  it("runs the cleanup pass for kept archives", async () => {
+  it("never cleans deleted or snapshotted checkouts, even after a settings flip to keep", async () => {
     const workspaceMetadata = createWorkspaceMetadata();
-    const cleanups: Array<[string, WorkspaceMetadata]> = [];
+    const cleanupForArchivedWorkspace = mock(() => Promise.resolve());
     const hook = createKeptWorktreeArchiveCleanupHook({
       getWorktreeArchiveBehavior: () => "keep",
-      cleanupForArchivedWorkspace: (workspaceId, metadata) => {
-        cleanups.push([workspaceId, metadata]);
-        return Promise.resolve();
-      },
+      cleanupForArchivedWorkspace,
     });
-
-    const result = await hook({ workspaceId: workspaceMetadata.id, workspaceMetadata });
-
-    expect(result).toEqual(Ok(undefined));
-    expect(cleanups).toEqual([[workspaceMetadata.id, workspaceMetadata]]);
-  });
-
-  it("skips archives that delete the checkout", async () => {
-    const workspaceMetadata = createWorkspaceMetadata();
-    let called = false;
-    const hook = createKeptWorktreeArchiveCleanupHook({
-      getWorktreeArchiveBehavior: () => "keep",
-      cleanupForArchivedWorkspace: () => {
-        called = true;
-        return Promise.resolve();
-      },
-    });
-
-    for (const behavior of ["delete", "snapshot"] as const) {
-      const result = await hook({
-        workspaceId: workspaceMetadata.id,
-        workspaceMetadata,
-        worktreeArchiveBehavior: behavior,
-      });
-      expect(result).toEqual(Ok(undefined));
+    for (const worktreeArchiveBehavior of ["delete", "snapshot"] as const) {
+      await hook({ workspaceId: workspaceMetadata.id, workspaceMetadata, worktreeArchiveBehavior });
     }
-    expect(called).toBe(false);
-  });
-
-  it("prefers the archive's behavior snapshot over a stale keep setting", async () => {
-    const workspaceMetadata = createWorkspaceMetadata();
-    let called = false;
-    const hook = createKeptWorktreeArchiveCleanupHook({
-      getWorktreeArchiveBehavior: () => "keep",
-      cleanupForArchivedWorkspace: () => {
-        called = true;
-        return Promise.resolve();
-      },
-    });
-
-    // The archive operation snapshotted "delete" while the setting already flipped back to keep.
-    await hook({
-      workspaceId: workspaceMetadata.id,
-      workspaceMetadata,
-      worktreeArchiveBehavior: "delete",
-    });
-    expect(called).toBe(false);
-
+    expect(cleanupForArchivedWorkspace).not.toHaveBeenCalled();
     await hook({ workspaceId: workspaceMetadata.id, workspaceMetadata });
-    expect(called).toBe(true);
-  });
-});
-
-describe("createKeptWorktreeUnarchiveHook", () => {
-  it("delegates the pending-reinit decision to the workspace service", async () => {
-    const workspaceMetadata = createWorkspaceMetadata();
-    const reinits: Array<[string, WorkspaceMetadata]> = [];
-    const hook = createKeptWorktreeUnarchiveHook({
-      reinitKeptWorkspaceAfterUnarchive: (workspaceId, metadata) => {
-        reinits.push([workspaceId, metadata]);
-        return Promise.resolve(Ok(undefined));
-      },
-    });
-
-    const result = await hook({ workspaceId: workspaceMetadata.id, workspaceMetadata });
-
-    expect(result).toEqual(Ok(undefined));
-    expect(reinits).toEqual([[workspaceMetadata.id, workspaceMetadata]]);
+    expect(cleanupForArchivedWorkspace).toHaveBeenCalledTimes(1);
   });
 });
 

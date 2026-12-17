@@ -4,11 +4,13 @@ import path from "node:path";
 import { Err, Ok, type Result } from "@/common/types/result";
 import { isWorktreeRuntime } from "@/common/types/runtime";
 import type { FrontendWorkspaceMetadata, WorkspaceMetadata } from "@/common/types/workspace";
-import { listProjectMetadataRelativePaths } from "@/common/compat/legacyMux";
-import { isMultiProject } from "@/common/utils/multiProject";
+import { expandTilde } from "@/node/runtime/tildeExpansion";
+import { realpathKeepingBackslash } from "@/node/utils/fs";
+import { getProjects, isMultiProject } from "@/common/utils/multiProject";
 import type { Config, SecretsStore } from "@/node/config";
 import { WorktreeRuntime } from "@/node/runtime/WorktreeRuntime";
 import {
+  resolveKeptWorktreeHook,
   runProjectLifecycleHook,
   type ProjectLifecycleHookResult,
 } from "@/node/services/projectLifecycleHooks";
@@ -54,7 +56,10 @@ export function decideKeptWorktreeCleanup(
   if (metadata.transcriptOnly) {
     return { eligible: false, reason: "This workspace's checkout directory is missing" };
   }
-  if (Array.isArray(metadata.projects) && metadata.projects.length > 1) {
+  if (
+    isMultiProject(metadata) ||
+    getProjects(metadata).some((project) => project.projectPath !== metadata.projectPath)
+  ) {
     return { eligible: false, reason: "Multi-project workspaces are not supported for cleanup" };
   }
   if (typeof metadata.namedWorkspacePath !== "string") {
@@ -65,33 +70,9 @@ export function decideKeptWorktreeCleanup(
 
 const GIT_PROBE_TIMEOUT_MS = 10_000;
 
-/**
- * Whether the checkout holds an executable `.xum/cleanup` hook file. Only regular executable
- * files count: a symlinked or non-regular hook is treated as no hook (nothing gets probed or
- * executed through it).
- */
-async function hasExecutableHookFile(checkoutPath: string): Promise<boolean> {
-  for (const candidate of listProjectMetadataRelativePaths("cleanup")) {
-    const stat = await fsp.lstat(path.join(checkoutPath, candidate)).catch(() => null);
-    if (!stat) continue;
-    if (!stat.isFile() || (stat.mode & 0o111) === 0) {
-      return false;
-    }
-    return true;
-  }
-  return false;
-}
-
-/**
- * Proves the checkout a cleanup hook would run in is exactly the managed worktree this runtime
- * derives for the workspace, is not entered through a symlink, and is linked as a git worktree of
- * the workspace's project. Cleanup executes project code with the workspace's full secrets env, so
- * a persisted path that was tampered with (or never was a managed worktree) must be refused
- * instead of probed or executed.
- */
-export async function verifyCleanupCheckoutOwnership(
+export async function resolveManagedCheckout(
   metadata: CleanupCandidateMetadata
-): Promise<Result<void>> {
+): Promise<Result<string>> {
   const runtimeConfig = metadata.runtimeConfig;
   if (!isWorktreeRuntime(runtimeConfig)) {
     return Err("Kept-worktree cleanup is only supported for worktree runtimes");
@@ -105,14 +86,47 @@ export async function verifyCleanupCheckoutOwnership(
     metadata.projectPath,
     metadata.name
   );
-  const resolvedCheckout = path.resolve(checkoutPath);
-  if (resolvedCheckout !== path.resolve(expectedPath)) {
+  if (
+    !path.isAbsolute(checkoutPath) ||
+    checkoutPath !== path.resolve(expectedPath) ||
+    metadata.name.split(path.sep).includes("..")
+  ) {
     return Err("The checkout path does not match the workspace's managed worktree path");
   }
 
-  const components = await verifyRealDirectoryComponents(resolvedCheckout);
-  if (!components.success) return components;
+  return canonicalCheckout(expandTilde(runtimeConfig.srcBaseDir), checkoutPath);
+}
 
+async function canonicalCheckout(base: string, checkoutPath: string): Promise<Result<string>> {
+  // The configured source base itself may be aliased (e.g. /var on macOS). Below it every
+  // component belongs to Xum, so no redirect is permitted, even to another linked worktree.
+  const relative = path.relative(base, checkoutPath);
+  const canonicalBase = await realpathKeepingBackslash(base).catch(() => null);
+  if (
+    !canonicalBase ||
+    !relative ||
+    relative.split(path.sep).includes("..") ||
+    path.isAbsolute(relative)
+  ) {
+    return Err("The checkout is outside the managed source directory");
+  }
+  let resolvedCheckout = canonicalBase;
+  for (const segment of relative.split(path.sep)) {
+    resolvedCheckout = path.join(resolvedCheckout, segment);
+    const stat = await fsp.lstat(resolvedCheckout).catch(() => null);
+    if (!stat?.isDirectory())
+      return Err("The checkout path is missing or contains a symbolic link");
+  }
+
+  return Ok(resolvedCheckout);
+}
+
+export async function verifyCleanupCheckoutOwnership(
+  metadata: CleanupCandidateMetadata
+): Promise<Result<void>> {
+  const checkout = await resolveManagedCheckout(metadata);
+  if (!checkout.success) return checkout;
+  const resolvedCheckout = checkout.data;
   // A managed worktree links its repository through a regular .git file, never a directory.
   const gitLink = await fsp.lstat(path.join(resolvedCheckout, ".git")).catch(() => null);
   if (!gitLink?.isFile()) {
@@ -143,34 +157,14 @@ async function verifyGitWorktreeLink(
   ) {
     return Err("The checkout is not a linked git worktree of the project repository");
   }
-  if (!(await listsWorktree(projectPath, resolvedCheckout))) {
-    return Err("The project repository does not list this checkout as one of its worktrees");
-  }
-  return Ok(undefined);
-}
-
-/** Walks the path's components with lstat: no symlink components, and the target is a directory. */
-async function verifyRealDirectoryComponents(root: string): Promise<Result<void>> {
-  let accumulated = "";
-  let lastStat: Awaited<ReturnType<typeof fsp.lstat>> | null = null;
-  for (const segment of root.split(path.sep)) {
-    if (segment.length === 0) {
-      if (accumulated === "") {
-        accumulated = path.sep;
-      }
-      continue;
-    }
-    accumulated = path.join(accumulated, segment);
-    lastStat = await fsp.lstat(accumulated).catch(() => null);
-    if (!lastStat) {
-      return Err(`The checkout path component does not exist: ${accumulated}`);
-    }
-    if (lastStat.isSymbolicLink()) {
-      return Err("The checkout path contains a symbolic link component");
-    }
-  }
-  if (!lastStat?.isDirectory()) {
-    return Err("The checkout path is not a directory");
+  const backlink = await fsp
+    .readFile(path.join(checkoutGitDir, "gitdir"), "utf8")
+    .catch(() => null);
+  if (
+    !backlink ||
+    path.resolve(checkoutGitDir, backlink.trimEnd()) !== path.join(resolvedCheckout, ".git")
+  ) {
+    return Err("The linked worktree registration does not point back to this checkout");
   }
   return Ok(undefined);
 }
@@ -185,21 +179,9 @@ async function gitRevParse(
     });
     const { stdout } = await proc.result;
     const trimmed = stdout.trim();
-    return trimmed.length > 0 ? trimmed : null;
+    return trimmed.length > 0 ? await realpathKeepingBackslash(trimmed) : null;
   } catch {
     return null;
-  }
-}
-
-async function listsWorktree(projectPath: string, checkoutPath: string): Promise<boolean> {
-  try {
-    using proc = execFileAsync("git", ["-C", projectPath, "worktree", "list", "--porcelain"], {
-      timeoutMs: GIT_PROBE_TIMEOUT_MS,
-    });
-    const { stdout } = await proc.result;
-    return stdout.split("\n").some((line) => line === `worktree ${checkoutPath}`);
-  } catch {
-    return false;
   }
 }
 
@@ -218,8 +200,7 @@ export class KeptWorktreeCleanupRunner {
   /**
    * Which of the workspace's projects hold an executable `.xum/cleanup` hook. Nothing is executed
    * and no shell runs: hook candidates are lstat'ed in the checkout directly, so probing an
-   * unverified path can never launch project code. A hook that is a symlink or not a regular file
-   * skips cleanly rather than being probed or run.
+   * unverified path can never launch project code. Symlinked or non-regular hooks fail closed.
    */
   async probe(metadata: CleanupCandidateMetadata): Promise<ProjectLifecycleHookResult> {
     const empty: ProjectLifecycleHookResult = { ranProjects: [], failedProjects: [] };
@@ -229,10 +210,13 @@ export class KeptWorktreeCleanupRunner {
     if (!isWorkspaceTrustedForSharedExecution(metadata, config.projects)) return empty;
     const checkoutPath = metadata.namedWorkspacePath;
     if (typeof checkoutPath !== "string") return empty;
-    if (await hasExecutableHookFile(checkoutPath)) {
-      return { ranProjects: [metadata.projectPath], failedProjects: [] };
+    try {
+      const hook = await resolveKeptWorktreeHook(checkoutPath, "cleanup");
+      return hook ? { ranProjects: [metadata.projectPath], failedProjects: [] } : empty;
+    } catch (error) {
+      log.warn("Cannot inspect kept-worktree cleanup hook", { workspaceId: metadata.id, error });
+      return { ranProjects: [], failedProjects: [metadata.projectPath] };
     }
-    return empty;
   }
 
   /** Execute the `.xum/cleanup` hooks. Failures are logged, never thrown (archive stays successful). */

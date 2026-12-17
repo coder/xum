@@ -465,14 +465,14 @@ export const WorkspaceStorageInfoSchema = z.object({
     description: "Allocated bytes owned solely by this checkout's measured file set.",
   }),
   sharedBytes: z.number().nullable().optional().meta({
-    description: "Allocated bytes shared with files outside the measured set (hard links/clones).",
+    description: "Per-file allocation shared through clones or retained by external hard links.",
   }),
   reclaimableEstimateBytes: z.number().nullable().optional().meta({
     description:
       "Conservative estimate scoped to the measured set (allocated minus shared); not exact free space.",
   }),
   sharedFileCount: z.number().nullable().optional().meta({
-    description: "Number of files sharing storage with files outside the measured set.",
+    description: "Number of measured inodes with shared allocation.",
   }),
   cloneDetection: z.enum(["apfs", "unavailable", "unsupported"]).optional().meta({
     description:
