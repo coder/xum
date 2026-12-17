@@ -388,20 +388,27 @@ const ANY_LINE_BREAK = new RegExp(String.raw`[${LINE_BREAK_CHARS}]|\\[nr]`);
 function keyValueSpans(text: string, pattern: RegExp, across?: Span[]): Span[] {
   const spans: Span[] = [];
   let glueEnd = 0;
+  // Where the furthest value of a key inside a quoted value ends.
+  let innerEnd = 0;
   for (const match of text.matchAll(pattern)) {
     const at = match.index + match[1].length;
     const end = keyValueEnd(text, match, glueEnd);
-    // A value inside the segments glued to an earlier value lies under that value's marker, and so
-    // do the keys inside it: reading them would read the word behind it once for each such key.
-    const inner = end <= glueEnd ? null : { at, end };
+    // A value inside the segments glued to an earlier value, or inside the value of a key inside an
+    // earlier quoted value, lies under that value's marker, and so do the keys inside it: reading
+    // them would read on to the end of the line once for each such key.
+    const inner = end <= glueEnd || at < innerEnd ? [] : [{ at, end }];
     glueEnd = Math.max(glueEnd, end);
     spans.push({ at, removed: end - at });
-    if (inner !== null) spans.push(...keysInsideQuotedValue(text, pattern, inner));
+    const found = inner.flatMap((value) => keysInsideQuotedValue(text, pattern, value));
+    spans.push(...found);
     if (across !== undefined) {
       OWN_QUOTE_BEHIND_A_CLOSE.lastIndex = at;
       if (!OWN_QUOTE_BEHIND_A_CLOSE.test(text)) across.push({ at, removed: end - at });
-      if (inner !== null) across.push(...keysInsideQuotedValue(text, pattern, inner, true));
+      const read = inner.flatMap((value) => keysInsideQuotedValue(text, pattern, value, true));
+      across.push(...read);
+      found.push(...read);
     }
+    innerEnd = Math.max(innerEnd, ...found.map((span) => span.at + span.removed));
   }
   across?.sort((a, b) => a.at - b.at);
   return spans.sort((a, b) => a.at - b.at);
@@ -1303,12 +1310,25 @@ function crossesRawLine(text: string, start: number, end: number): boolean {
 const KEY_NAME = new RegExp(SECRET_NAME, "i");
 const KEY_VALUE_AT = new RegExp(SECRET_KEY_VALUE_PATTERN.source, "iy");
 
-// The key values inside a key's quoted value, read on as the reader reads them.
-const insideKeys = (text: string, value: { at: number; end: number }): KeyValue[] =>
-  keysInsideQuotedValue(text, SECRET_KEY_VALUE_PATTERN, value, true).map((span) => ({
+/**
+ * The key values inside the quoted value of the key at `value`, read on as the reader reads them.
+ * A value under the segments glued to an earlier one (`glueEnd`), or under a value in `inside`, has
+ * its keys under the earlier key's (see keyValueSpans), so those stay.
+ */
+function insideKeysOf(
+  text: string,
+  value: { at: number; end: number },
+  glueEnd: number,
+  inside: KeyValue[]
+): KeyValue[] {
+  if (value.end <= glueEnd || inside.some((span) => span.at + span.removed > value.at)) {
+    return inside;
+  }
+  return keysInsideQuotedValue(text, SECRET_KEY_VALUE_PATTERN, value, true).map((span) => ({
     ...span,
     bare: span.at + span.removed,
   }));
+}
 
 /**
  * The key values that the key pattern reads in `text` from `from`, a header's value start, on, as
@@ -1343,9 +1363,7 @@ function keysFrom(text: string, from: number): KeyAt {
       }
       const valueAt = match.index + match[1].length;
       const end = keyValueEnd(text, match, glueEnd);
-      // The keys inside a value under the segments glued to an earlier one are the earlier key's
-      // too (see keyValueSpans), so the earlier ones stay.
-      if (end > glueEnd) inside = insideKeys(text, { at: valueAt, end });
+      inside = insideKeysOf(text, { at: valueAt, end }, glueEnd, inside);
       // A key inside the segments glued to an earlier key's quoted value reaches their end too.
       glueEnd = Math.max(glueEnd, end);
       pos = match.index + match[0].length;

@@ -3153,6 +3153,10 @@ describe("redactSecretLike", () => {
       "cookie headers of keys whose quoted values hold key names",
       repeated(`Cookie: secret:"secret:"`, 3_500),
     ],
+    [
+      "keys whose quoted values hold a key pair, behind blanks",
+      repeated(`password="secret:a" `, 4_000),
+    ],
   ])(
     "scans %s in linear time",
     (_label, textAt) => {
