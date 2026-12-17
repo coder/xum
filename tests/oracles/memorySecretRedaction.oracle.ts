@@ -731,10 +731,12 @@ const SHAPES: readonly Shape[] = [
   // A key name inside a key's quoted value opens a value of its own, so the redaction fails toward
   // redacting (decision on #8758, Option B): behind a closing quote, the first key's value opens,
   // and the value of the name inside it goes on to the end of its line. The first key's name stays.
+  // A word comes first, so a key that ends the line above takes that word as its value, not the
+  // quoted segments: keys inside a quoted segment of an unquoted value are #8752's question.
   {
     name: "key pair inside a key's quoted value behind a closing quote",
-    render: (s) => `"d"secret:",secret:" ${s}`,
-    kept: { before: `"d"secret:`, after: "" },
+    render: (s) => `x "d"secret:",secret:" ${s}`,
+    kept: { before: `x "d"secret:`, after: "" },
   },
   // The same inside a curl cookie (#8757): the inner key's value crosses the line break, and the
   // header's value reads on behind it to the end of the line, as the reader does behind a key's
