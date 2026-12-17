@@ -175,6 +175,37 @@ struct WorkspacesView: View {
             }
         }
         .refreshable { await list.refresh() }
+        .background {
+            if sidebar {
+                WorkspaceNavShortcuts { visibleWorkspaceOrder(list, sections: sections) }
+            }
+        }
+    }
+
+    /// The workspace rows the list draws now, in order: the sections and tiers the user opened,
+    /// each root followed by its expanded tree's workspace rows.
+    private func visibleWorkspaceOrder(_ list: WorkspaceListStore, sections: [WorkspaceSection]) -> [String] {
+        var ids: [String] = []
+        if filter == .active {
+            for kind in ActiveSection.allCases { appendTree(list, into: &ids, roots: list.activeRows(kind)) }
+        } else {
+            for section in sections where list.isSectionExpanded(section.id) {
+                appendTree(list, into: &ids, roots: list.visibleItems(section))
+                for header in list.tierHeaders(section) where header.open { appendTree(list, into: &ids, roots: header.tier.items) }
+            }
+        }
+        return ids
+    }
+
+    private func appendTree(_ list: WorkspaceListStore, into ids: inout [String], roots: [Workspace]) {
+        for w in roots {
+            ids.append(w.id)
+            if list.isExpanded(w.id) == true {
+                for row in list.treeRows(w.id) {
+                    if case .workspace(let child) = row.content { ids.append(child.id) }
+                }
+            }
+        }
     }
 
     private func footRow(_ title: String, systemImage: String, sheet: AppSheet) -> some View {
@@ -190,6 +221,7 @@ struct WorkspacesView: View {
             }
             .contentShape(Rectangle())
         }
+        .hoverEffect(.highlight)
         .surfaceListRow(minHeight: 48)
         .opacity(offline == nil ? 1 : 0.5)
     }
@@ -363,6 +395,7 @@ private struct WorkspaceListRow: View {
             }
         }
             .accessibilityLabel(rowView.accessibilityText)
+            .hoverEffect(.highlight)
             .modifier(WorkspaceRow.Chrome(sidebar: sidebar, selected: selected, minHeight: tree != nil ? 48 : w.isScratch ? 52 : 62))
             .modifier(TreeSeparator(inTree: tree != nil, hasChildren: tree == nil && disclosure?.expanded == true, endsTree: endsTree))
             .workspaceSwipeActions(w, unread: selected ? nil : unread)
@@ -580,5 +613,26 @@ struct WorkspaceRow: View {
         case .coder: return "coder"
         default: return nil
         }
+    }
+}
+
+private struct WorkspaceNavShortcuts: View {
+    @Environment(AppModel.self) private var model
+    let order: () -> [String]
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button("Previous workspace") { openNeighbor(step: -1) }
+                .keyboardShortcut(.upArrow, modifiers: [.option, .command])
+            Button("Next workspace") { openNeighbor(step: 1) }
+                .keyboardShortcut(.downArrow, modifiers: [.option, .command])
+        }
+        .frame(width: 0, height: 0)
+        .opacity(0)
+        .accessibilityHidden(true)
+    }
+
+    private func openNeighbor(step: Int) {
+        if let id = WorkspaceListStore.neighbor(of: model.shownWorkspaceId, in: order(), step: step) { model.open(id) }
     }
 }

@@ -132,6 +132,12 @@ nonisolated enum XumMetrics {
     static let sidebarTabMinHeight: CGFloat = 48
 
     static let sidebarChevronHeight: CGFloat = 18
+    static let sidePanelWidth: CGFloat = 360
+    static let chatColumnMinimum: CGFloat = 440
+
+    static func shouldYieldSidebar(detailWidth: CGFloat) -> Bool {
+        detailWidth > 0 && detailWidth < sidePanelWidth + chatColumnMinimum
+    }
 }
 
 nonisolated extension UIColor {

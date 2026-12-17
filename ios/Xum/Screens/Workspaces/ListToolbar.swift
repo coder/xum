@@ -17,6 +17,7 @@ struct ListToolbar: ToolbarContent {
                     // this title and icon instead of an untitled row.
                     Label("New chat", systemImage: "plus")
                 }
+                .keyboardShortcut("n", modifiers: .command)
                 .disabled(model.list == nil || model.currentOffline)
             }
         }
