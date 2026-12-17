@@ -9,10 +9,10 @@ extension View {
         modifier(ScrollTopFade(color: color))
     }
 
-    /// The same fade over a scroll view SwiftUI cannot observe (a UIKit one), which reports
-    /// whether its content is scrolled under the bar.
-    func scrollTopFade(isScrolled: Bool, _ color: Color = XumColor.surfacePrimary) -> some View {
-        overlay(alignment: .top) { TopFade(color: color, isScrolled: isScrolled, solidBar: true) }
+    /// UIKit can restore the transcript offset before SwiftUI observes its first scroll.
+    /// Keep the title covered even on that first frame.
+    func chatTopFade() -> some View {
+        overlay(alignment: .top) { TopFade(color: XumColor.surfacePrimary, isScrolled: true, solidBar: true) }
     }
 }
 

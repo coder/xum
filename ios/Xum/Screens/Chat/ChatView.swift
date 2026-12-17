@@ -58,7 +58,6 @@ struct ChatView: View {
     }
     @State private var seeded = false
     @State private var transcript = TranscriptController()
-    @State private var transcriptScrolled = false
     @State private var offersJumpToEnd = false
     @State private var topSafeArea: CGFloat = 0
     @State private var bottomSafeArea: CGFloat = 0
@@ -840,7 +839,6 @@ struct ChatView: View {
                 controller: transcript,
                 topSafeArea: topSafeArea,
                 bottomSafeArea: bottomSafeArea,
-                onScrolledChange: { transcriptScrolled = $0 },
                 onTap: { composerFocus.blur() },
                 onJumpToEndChange: { offersJumpToEnd = $0 },
                 onUserDrag: { revealGeneration += 1 }
@@ -860,7 +858,7 @@ struct ChatView: View {
             .ignoresSafeArea(edges: .vertical)
             .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottomSafeArea = $0 }
             .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topSafeArea = $0 }
-            .scrollTopFade(isScrolled: transcriptScrolled)
+            .chatTopFade()
             .onChange(of: messages.last(where: { $0.role == .user }).map(LatestUserRow.init)) { old, new in
                 // The user's own new message always brings the stream back into view.
                 if Self.followsNewUserRow(from: old, to: new) { transcript.scrollToEnd(animated: old != nil) }
