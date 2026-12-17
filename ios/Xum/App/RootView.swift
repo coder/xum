@@ -222,6 +222,7 @@ struct SidebarTabs: View {
             }
         }
         .padding(XumMetrics.space4)
+        .dynamicTypeSize(...(compact ? DynamicTypeSize.accessibility5 : .xxLarge))
         .frame(height: compact ? XumMetrics.sidebarTabMinHeight : XumMetrics.sidebarTabBarHeight)
         .background {
             if compact {

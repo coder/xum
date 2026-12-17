@@ -1,9 +1,10 @@
 import XCTest
 
 final class ComposerLayoutUAT: XCTestCase {
-    private func demoApp() -> XCUIApplication {
+    private func demoApp(arguments: [String] = []) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
+        app.launchArguments = arguments
         app.launch()
         let demo = app.buttons["Try the demo"]
         if demo.waitForExistence(timeout: 3) { demo.tap() }
@@ -59,7 +60,7 @@ final class ComposerLayoutUAT: XCTestCase {
     }
 
     func testSidebarTargetsAndSearchReturnToTheWorkspaceList() throws {
-        let app = demoChat()
+        let app = demoApp(arguments: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
         try XCTSkipUnless(min(app.frame.width, app.frame.height) >= 700, "Run on a wide window")
         let show = app.buttons["Show sidebar"].firstMatch
         if show.exists { show.tap() }
@@ -69,6 +70,9 @@ final class ComposerLayoutUAT: XCTestCase {
             XCTAssertTrue(tab.isHittable)
             XCTAssertGreaterThanOrEqual(tab.frame.height, 48)
             XCTAssertGreaterThanOrEqual(tab.frame.width, 96)
+            let label = tab.staticTexts[tab.label].firstMatch
+            XCTAssertTrue(label.exists)
+            XCTAssertTrue(tab.frame.contains(label.frame), "\(tab.label) extends outside its button")
         }
         let search = app.buttons["Search workspaces"].firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
