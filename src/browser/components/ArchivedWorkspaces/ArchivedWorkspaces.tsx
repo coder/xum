@@ -223,6 +223,13 @@ async function fetchSessionCosts(
   return costs;
 }
 
+/** Ids of archived rows that own a kept worktree checkout worth measuring. */
+function keptCheckoutRowIds(workspaces: readonly FrontendWorkspaceMetadata[]): string[] {
+  return workspaces
+    .filter((workspace) => isWorktreeRuntime(workspace.runtimeConfig) && !workspace.transcriptOnly)
+    .map((workspace) => workspace.id);
+}
+
 /** Add or remove one id from a Set-derived state without mutating the previous set. */
 function membershipOf(prev: Set<string>, id: string, member: boolean): Set<string> {
   const next = new Set(prev);
@@ -529,9 +536,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
 
   // Only kept worktree checkouts are measured: transcript-only entries have no checkout, and
   // non-worktree runtimes have nothing a cleanup hook could reclaim.
-  const storageWorkspaceIds = workspaces
-    .filter((workspace) => isWorktreeRuntime(workspace.runtimeConfig) && !workspace.transcriptOnly)
-    .map((workspace) => workspace.id);
+  const storageWorkspaceIds = keptCheckoutRowIds(workspaces);
 
   const {
     values: storageByWorkspace,
