@@ -249,7 +249,7 @@ export function ServerAccessSection() {
         </p>
       ) : null}
 
-      <LanAccessGroup onStatusSync={pair.refresh} />
+      <LanAccessGroup onStatusSync={pair.apply} />
 
       <PairDeviceGroup pair={pair} offline={offline} />
     </div>
@@ -297,14 +297,15 @@ function StatusNotice(props: { children: ReactNode; error?: boolean }) {
 /**
  * Loads the server status the pairing panel shows. Offline (no api) it settles with no status:
  * the QR could not be trusted anyway, since the server may have restarted with a new token.
- * `refresh` keeps it in step with the LAN / VPN access panel: its Apply restarts the server
- * (which mints a new token) and its Refresh answers after a bind change.
+ * `apply` keeps it in step with the LAN / VPN access panel without a second read: its Apply
+ * restarts the server (which mints a new token) and its Refresh re-reads it, and either pushes
+ * the status it already has.
  */
-export function useApiServerStatus(api: APIClient | null): {
+function useApiServerStatus(api: APIClient | null): {
   status: ApiServerStatus | null;
   loading: boolean;
   error: string | null;
-  refresh: (next?: ApiServerStatus) => void;
+  apply: (next: ApiServerStatus) => void;
   /** The address the QR encodes; kept across reloads, reset to the default when it disappears. */
   selectedUrl: string | null;
   selectUrl: (url: string) => void;
@@ -351,30 +352,16 @@ export function useApiServerStatus(api: APIClient | null): {
     };
   }, [api, applyStatus]);
 
-  const refresh = useCallback(
-    (next?: ApiServerStatus) => {
-      if (next) {
-        setError(null);
-        setLoading(false);
-        applyStatus(next);
-        return;
-      }
-      if (!api) return;
-      api.server
-        .getApiServerStatus()
-        .then((fresh) => {
-          if (!fresh) return;
-          setError(null);
-          applyStatus(fresh);
-        })
-        .catch((statusError) => {
-          setError(getErrorMessage(statusError));
-        });
+  const apply = useCallback(
+    (next: ApiServerStatus) => {
+      setError(null);
+      setLoading(false);
+      applyStatus(next);
     },
-    [api, applyStatus]
+    [applyStatus]
   );
 
-  return { status, loading, error, refresh, selectedUrl, selectUrl: setSelectedUrl };
+  return { status, loading, error, apply, selectedUrl, selectUrl: setSelectedUrl };
 }
 
 function PairDeviceControls(props: {
@@ -555,7 +542,7 @@ export function PairDeviceGroup(props: {
   );
 }
 /** Server access → LAN / VPN access: shown while "Expose API server on LAN/VPN" is on. */
-export function LanAccessGroup(props: { onStatusSync: (next?: ApiServerStatus) => void }) {
+export function LanAccessGroup(props: { onStatusSync: (next: ApiServerStatus) => void }) {
   const enabled = useExperimentValue(EXPERIMENT_IDS.CONFIGURABLE_BIND_URL);
   if (!enabled) return null;
   return (

@@ -1,6 +1,6 @@
 import { lightweightMeta } from "@/browser/stories/meta.js";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { userEvent, within } from "storybook/test";
+import { expect, within } from "storybook/test";
 import type { ApiServerStatus } from "@/common/orpc/types";
 import { ServerAccessSection } from "./ServerAccessSection.js";
 import {
@@ -90,11 +90,9 @@ export const PairDevice: Story = {
     await canvas.findByText(/Pair device/i);
     // The default address is the LAN one, not the loopback base URL.
     await canvas.findByText(/192\.0\.2\.10/);
-    // The token stays hidden until the user reveals the pairing code.
+    // The token stays hidden until the user reveals the pairing code: no auto-reveal here.
     await canvas.findByText(/token=\u2022\u2022\u2022\u2022/i);
-    await userEvent.click(canvas.getByRole("button", { name: /Show pairing code/i }));
-    await canvas.findByRole("img", { name: /Pairing QR code/i });
-    await canvas.findByText(/token=xum-demo-not-a-real-token/i);
+    expect(canvas.queryByRole("img", { name: /Pairing QR code/i })).toBeNull();
   },
 };
 

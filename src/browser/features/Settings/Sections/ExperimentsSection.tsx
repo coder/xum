@@ -303,8 +303,8 @@ function formatTailscaleBindHostLabel(host: ApiServerStatus["tailscaleBindHosts"
 }
 
 export function ConfigurableBindUrlControls(props: {
-  /** Notified whenever the server status this panel loads or applies changes (pairing panel). */
-  onStatusSync?: (next?: ApiServerStatus) => void;
+  /** Notified with the server status this panel loads or applies (pairing panel). */
+  onStatusSync?: (next: ApiServerStatus) => void;
 }) {
   const { onStatusSync } = props;
   const enabled = useExperimentValue(EXPERIMENT_IDS.CONFIGURABLE_BIND_URL);
@@ -354,9 +354,10 @@ export function ConfigurableBindUrlControls(props: {
     }
   }, []);
 
-  const loadStatus = useCallback(async () => {
+  // Returns the status it read, so Refresh can hand it to the pairing panel without a second call.
+  const loadStatus = useCallback(async (): Promise<ApiServerStatus | undefined> => {
     if (!api) {
-      return;
+      return undefined;
     }
 
     const requestId = requestIdRef.current + 1;
@@ -368,17 +369,19 @@ export function ConfigurableBindUrlControls(props: {
     try {
       const next = await api.server.getApiServerStatus();
       if (requestIdRef.current !== requestId) {
-        return;
+        return undefined;
       }
 
       setStatus(next);
       syncFormFromStatus(next);
+      return next;
     } catch (e) {
       if (requestIdRef.current !== requestId) {
-        return;
+        return undefined;
       }
 
       setError(getErrorMessage(e));
+      return undefined;
     } finally {
       if (requestIdRef.current === requestId) {
         setLoading(false);
@@ -610,11 +613,9 @@ export function ConfigurableBindUrlControls(props: {
               variant="outline"
               size="sm"
               onClick={() => {
-                loadStatus()
-                  .then(() => onStatusSync?.())
-                  .catch((e) => {
-                    setError(getErrorMessage(e));
-                  });
+                loadStatus().then((next) => {
+                  if (next) onStatusSync?.(next);
+                });
               }}
               disabled={loading || saving}
             >
