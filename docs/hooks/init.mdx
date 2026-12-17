@@ -23,7 +23,7 @@ Make it executable:
 chmod +x .xum/init
 ```
 
-## Behavior
+## Behavior on creation
 
 - **Runs once** per workspace on creation
 - **Streams output** to the workspace UI in real-time
@@ -32,7 +32,8 @@ chmod +x .xum/init
 
 The init script runs in the workspace directory with the workspace's environment.
 
-For workspace cleanup, use [archive and delete hooks](/hooks/lifecycle).
+If a [cleanup hook](/hooks/lifecycle#clean-a-kept-worktree) ran while a worktree was archived, Xum runs initialization again when you unarchive it.
+Unlike creation, this step must succeed before the workspace becomes active. Make the hook safe to retry.
 
 ## Environment Variables
 
