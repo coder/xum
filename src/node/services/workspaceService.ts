@@ -13688,22 +13688,10 @@ export class WorkspaceService
       });
       if (!gate.success) return Err(`Cannot clean this workspace: ${gate.error}`);
       releaseMutationGate = gate.data;
-      const allMetadata = await this.config.getAllWorkspaceMetadata();
-      const workspaceMetadata = allMetadata.find((metadata) => metadata.id === workspaceId);
-      if (!workspaceMetadata) {
-        return Err(this.workspaceNotFoundError());
-      }
+      const target = await this.archivedCleanupTarget(workspaceId);
+      if (!target.success) return Err(target.error);
 
-      if (!isWorkspaceArchived(workspaceMetadata.archivedAt, workspaceMetadata.unarchivedAt)) {
-        return Err("Only archived workspaces can run a kept-worktree cleanup");
-      }
-
-      const decision = decideKeptWorktreeCleanup(workspaceMetadata);
-      if (!decision.eligible) {
-        return Err(decision.reason);
-      }
-
-      const outcome = await this.runCleanupForEligibleWorkspace(workspaceMetadata);
+      const outcome = await this.runCleanupForEligibleWorkspace(target.data);
       if (!outcome.success) return Err(outcome.error);
       return outcome.data.ran ? Ok({ ran: true }) : Ok({ ran: false, skipped: true });
     } catch (error) {
@@ -13767,6 +13755,23 @@ export class WorkspaceService
         error: getErrorMessage(error),
       });
     }
+  }
+
+  /** Loads the workspace for a manual cleanup and refuses anything but an eligible archived kept worktree. */
+  private async archivedCleanupTarget(workspaceId: string): Promise<Result<WorkspaceMetadata>> {
+    const allMetadata = await this.config.getAllWorkspaceMetadata();
+    const workspaceMetadata = allMetadata.find((metadata) => metadata.id === workspaceId);
+    if (!workspaceMetadata) {
+      return Err(this.workspaceNotFoundError());
+    }
+    if (!isWorkspaceArchived(workspaceMetadata.archivedAt, workspaceMetadata.unarchivedAt)) {
+      return Err("Only archived workspaces can run a kept-worktree cleanup");
+    }
+    const decision = decideKeptWorktreeCleanup(workspaceMetadata);
+    if (!decision.eligible) {
+      return Err(decision.reason);
+    }
+    return Ok(workspaceMetadata);
   }
 
   /**

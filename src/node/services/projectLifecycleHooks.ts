@@ -69,21 +69,7 @@ export async function runProjectLifecycleHook(
         const runtime = createRuntime(metadata.runtimeConfig, {
           projectPath: project.projectPath,
           workspaceName: metadata.name,
-          workspacePath:
-            isMultiProject(metadata) && workspacePath != null
-              ? getWorkspacePathHintForProject(
-                  {
-                    workspaceId: metadata.id,
-                    workspaceName: metadata.name,
-                    workspacePath,
-                    runtimeConfig: metadata.runtimeConfig,
-                    projectPath: metadata.projectPath,
-                    projectName: metadata.projectName,
-                    projects: metadata.projects,
-                  },
-                  project.projectPath
-                )
-              : workspacePath,
+          workspacePath: hookWorkspacePathFor(metadata, workspacePath, project.projectPath),
         });
         const abortSignal = AbortSignal.timeout(WORKSPACE_LIFECYCLE_HOOK_TIMEOUT_SECS * 1000);
         // A cleanup hook must not restart a stopped Coder workspace through an SSH connection.
@@ -159,4 +145,30 @@ export async function runProjectLifecycleHook(
     });
     return { ranProjects: [], failedProjects: [] };
   }
+}
+
+/**
+ * The checkout the hook runs in for one project: the workspace's checkout, or a shared checkout's
+ * per-project path hint when several projects share one workspace.
+ */
+function hookWorkspacePathFor(
+  metadata: WorkspaceMetadata,
+  workspacePath: string | undefined,
+  projectPath: string
+): string | undefined {
+  if (!isMultiProject(metadata) || workspacePath == null) {
+    return workspacePath;
+  }
+  return getWorkspacePathHintForProject(
+    {
+      workspaceId: metadata.id,
+      workspaceName: metadata.name,
+      workspacePath,
+      runtimeConfig: metadata.runtimeConfig,
+      projectPath: metadata.projectPath,
+      projectName: metadata.projectName,
+      projects: metadata.projects,
+    },
+    projectPath
+  );
 }

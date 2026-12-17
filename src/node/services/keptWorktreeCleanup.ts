@@ -66,6 +66,23 @@ export function decideKeptWorktreeCleanup(
 const GIT_PROBE_TIMEOUT_MS = 10_000;
 
 /**
+ * Whether the checkout holds an executable `.xum/cleanup` hook file. Only regular executable
+ * files count: a symlinked or non-regular hook is treated as no hook (nothing gets probed or
+ * executed through it).
+ */
+async function hasExecutableHookFile(checkoutPath: string): Promise<boolean> {
+  for (const candidate of listProjectMetadataRelativePaths("cleanup")) {
+    const stat = await fsp.lstat(path.join(checkoutPath, candidate)).catch(() => null);
+    if (!stat) continue;
+    if (!stat.isFile() || (stat.mode & 0o111) === 0) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
  * Proves the checkout a cleanup hook would run in is exactly the managed worktree this runtime
  * derives for the workspace, is not entered through a symlink, and is linked as a git worktree of
  * the workspace's project. Cleanup executes project code with the workspace's full secrets env, so
@@ -102,19 +119,31 @@ export async function verifyCleanupCheckoutOwnership(
     return Err("The checkout's .git entry is missing or not a regular worktree link file");
   }
 
+  return await verifyGitWorktreeLink(metadata.projectPath, resolvedCheckout);
+}
+
+/** Proves the checkout's git links point at the project repository's registered worktrees. */
+async function verifyGitWorktreeLink(
+  projectPath: string,
+  resolvedCheckout: string
+): Promise<Result<void>> {
   const checkoutGitDir = await gitRevParse(resolvedCheckout, "--git-dir");
   const checkoutCommonDir = await gitRevParse(resolvedCheckout, "--git-common-dir");
-  const projectCommonDir = await gitRevParse(metadata.projectPath, "--git-common-dir");
-  if (!checkoutGitDir || !checkoutCommonDir || !projectCommonDir) {
-    return Err("Could not read the checkout's git repository links");
+  const projectCommonDir = await gitRevParse(projectPath, "--git-common-dir");
+  if (!projectCommonDir || checkoutCommonDir !== projectCommonDir) {
+    return Err(
+      projectCommonDir
+        ? "The checkout is not linked to the project's git repository"
+        : "Could not read the checkout's git repository links"
+    );
   }
-  if (checkoutCommonDir !== projectCommonDir) {
-    return Err("The checkout is not linked to the project's git repository");
-  }
-  if (path.dirname(checkoutGitDir) !== path.join(projectCommonDir, "worktrees")) {
+  if (
+    !checkoutGitDir ||
+    path.dirname(checkoutGitDir) !== path.join(projectCommonDir, "worktrees")
+  ) {
     return Err("The checkout is not a linked git worktree of the project repository");
   }
-  if (!(await listsWorktree(metadata.projectPath, resolvedCheckout))) {
+  if (!(await listsWorktree(projectPath, resolvedCheckout))) {
     return Err("The project repository does not list this checkout as one of its worktrees");
   }
   return Ok(undefined);
@@ -200,13 +229,7 @@ export class KeptWorktreeCleanupRunner {
     if (!isWorkspaceTrustedForSharedExecution(metadata, config.projects)) return empty;
     const checkoutPath = metadata.namedWorkspacePath;
     if (typeof checkoutPath !== "string") return empty;
-
-    for (const candidate of listProjectMetadataRelativePaths("cleanup")) {
-      const stat = await fsp.lstat(path.join(checkoutPath, candidate)).catch(() => null);
-      if (!stat) continue;
-      if (!stat.isFile() || (stat.mode & 0o111) === 0) {
-        return empty;
-      }
+    if (await hasExecutableHookFile(checkoutPath)) {
       return { ranProjects: [metadata.projectPath], failedProjects: [] };
     }
     return empty;
