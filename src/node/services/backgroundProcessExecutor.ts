@@ -1395,10 +1395,8 @@ class MigratedBackgroundHandle implements BackgroundHandle {
   }
 
   async writeMeta(metaJson: string): Promise<void> {
-    // Swallowed on purpose (unlike RuntimeBackgroundHandle): registerMigratedProcess writes
-    // fire-and-forget (a rethrow would surface as an unhandled rejection), and a missing
-    // migrated record errs toward over-refusal, never under-refusal — the crash-orphan probe
-    // fails closed on markerless pid-0 records and on unreadable ones alike.
+    // Unlike a fresh spawn, a migration must still register its already-running command if
+    // this write fails. The crash-orphan probe fails closed on unreadable records.
     try {
       await writeRecordFile(path.join(this.realOutputDir, BG_META_FILENAME), metaJson);
     } catch (error) {
