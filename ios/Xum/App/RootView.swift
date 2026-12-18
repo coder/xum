@@ -127,7 +127,7 @@ struct RegularRootView: View {
         } detail: {
             detail
                 .toolbar {
-                    ToolbarItem(placement: .navigation) {
+                    ToolbarItem(placement: .topBarLeading) {
                         Button {
                             withAnimation { model.splitColumns = model.splitColumns == .detailOnly ? .all : .detailOnly }
                         } label: {
