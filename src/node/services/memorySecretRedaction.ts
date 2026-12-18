@@ -394,6 +394,53 @@ const furthestEnd = (spans: readonly Span[], from: number): number =>
   spans.reduce((end, span) => Math.max(end, span.at + span.removed), from);
 
 /**
+ * Where the furthest value of a key inside a quoted value ends, for the key pass's own read (`own`)
+ * and for the reader's (`across`). The keys inside a later value under it are not read again: the
+ * key pattern's match of the earlier one already read that far, so reading them would read on once
+ * for each such key. The reader's values read on to their own delimiter, over line breaks, to a
+ * quote that can stand lines below. The key pass is under no marker of theirs there, so for `own`
+ * they count only to the end of the raw line their key's value starts on (`lineEnd`, where the
+ * last such line ends): past it, whether the key pass takes a value would hang on a quote lines
+ * below, and deleting that line would change the values the guards count. A line break that a
+ * JSON string escapes does not end the line here: counting it would read the keys under such a
+ * value on each escaped line again, and the guards' limits already cover a value that reads on in
+ * a JSON-escaped file.
+ */
+interface InnerEnds {
+  own: number;
+  across: number;
+  lineEnd: number;
+}
+
+/**
+ * The reader's read of the key value `value` (see `keyValueSpans`): the value itself, unless
+ * OWN_QUOTE_BEHIND_A_CLOSE opens it, and, where `inside` says its keys are read, the values of the
+ * keys inside it, read on to their own delimiter. `inside.found` holds the key pass's values inside
+ * it where `inside.readsInside` says the key pass read them.
+ */
+function readAcross(
+  read: { text: string; pattern: RegExp; across: Span[]; ends: InnerEnds },
+  value: { at: number; end: number },
+  inside: { found: Span[]; readsInside: boolean } | null
+): void {
+  const { text, pattern, across, ends } = read;
+  OWN_QUOTE_BEHIND_A_CLOSE.lastIndex = value.at;
+  if (!OWN_QUOTE_BEHIND_A_CLOSE.test(text)) {
+    across.push({ at: value.at, removed: value.end - value.at });
+  }
+  if (inside === null) return;
+  const readOn = keysInsideQuotedValue(text, pattern, value, true);
+  for (const span of readOn) across.push(span);
+  // The key pass's values that the reader's gate reads too count for it, as when one end served
+  // both: a value that reads on can end before the key pass's value of the same key, which takes
+  // the word behind.
+  const own = inside.readsInside ? inside.found : keysInsideQuotedValue(text, pattern, value);
+  ends.across = furthestEnd(readOn, furthestEnd(own, ends.across));
+  if (value.at > ends.lineEnd) ends.lineEnd = lineEndFrom(text, value.at);
+  ends.own = Math.max(ends.own, Math.min(furthestEnd(readOn, ends.own), ends.lineEnd));
+}
+
+/**
  * Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. A
  * key inside the segments glued to an earlier value is a key pair of its own, as on main: its value
  * can lie past them (`password="a"'b'secret: <value>`). So is a key name inside a quoted value (see
@@ -404,27 +451,26 @@ const furthestEnd = (spans: readonly Span[], from: number): number =>
 function keyValueSpans(text: string, pattern: RegExp, across?: Span[]): Span[] {
   const spans: Span[] = [];
   let glueEnd = 0;
-  // Where the furthest value of a key inside a quoted value ends.
-  let innerEnd = 0;
+  const ends: InnerEnds = { own: 0, across: 0, lineEnd: -1 };
   for (const match of text.matchAll(pattern)) {
     const at = match.index + match[1].length;
     const end = keyValueEnd(text, match, glueEnd);
-    const inner = readsKeysInside({ at, end }, glueEnd, innerEnd) ? [{ at, end }] : [];
+    const value = { at, end };
+    const readsInside = readsKeysInside(value, glueEnd, ends.own);
+    const readsAcross = readsKeysInside(value, glueEnd, ends.across);
     glueEnd = Math.max(glueEnd, end);
     spans.push({ at, removed: end - at });
-    const found = inner.flatMap((value) => keysInsideQuotedValue(text, pattern, value));
+    const found = readsInside ? keysInsideQuotedValue(text, pattern, value) : [];
     // Loops, not `push(...found)`: a quoted value can hold more keys than a call takes arguments.
     for (const span of found) spans.push(span);
+    ends.own = furthestEnd(found, ends.own);
     if (across !== undefined) {
-      OWN_QUOTE_BEHIND_A_CLOSE.lastIndex = at;
-      if (!OWN_QUOTE_BEHIND_A_CLOSE.test(text)) across.push({ at, removed: end - at });
-      const read = inner.flatMap((value) => keysInsideQuotedValue(text, pattern, value, true));
-      for (const span of read) {
-        across.push(span);
-        found.push(span);
-      }
+      readAcross(
+        { text, pattern, across, ends },
+        value,
+        readsAcross ? { found, readsInside } : null
+      );
     }
-    innerEnd = furthestEnd(found, innerEnd);
   }
   across?.sort((a, b) => a.at - b.at);
   return spans.sort((a, b) => a.at - b.at);
