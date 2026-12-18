@@ -106,16 +106,40 @@ function describeNonPlain(value: object): string {
 }
 
 const LONE_SURROGATE = /\p{Cs}/u;
-/** Every key and string of an acyclic output: none may hold a NUL or a lone surrogate. */
+/**
+ * Every key and string of an acyclic output: none may hold a NUL or a lone surrogate. It reads the
+ * keys themselves: a row's path writes them through JSON.stringify, which escapes both.
+ */
 function expectNothingUnsafe(output: unknown): void {
-  for (const [path, kind, detail] of rows(output)) {
-    expect(path.includes("\\u0000") || path.includes("\u0000"), `no-nul-in-key ${path}`).toBe(
-      false
-    );
-    expect(LONE_SURROGATE.test(path), `no-lone-surrogate-in-key ${path}`).toBe(false);
-    if (kind !== "string") continue;
-    expect(detail.includes("\u0000"), `no-nul-in-string ${path}`).toBe(false);
-    expect(LONE_SURROGATE.test(detail), `no-lone-surrogate-in-string ${path}`).toBe(false);
+  const seen = new Set<object>();
+  const stack: unknown[] = [output];
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (typeof value === "string") {
+      expect(
+        value.includes("\u0000"),
+        `no-nul-in-string ${JSON.stringify(value).slice(0, 80)}`
+      ).toBe(false);
+      expect(
+        LONE_SURROGATE.test(value),
+        `no-lone-surrogate-in-string ${JSON.stringify(value).slice(0, 80)}`
+      ).toBe(false);
+      continue;
+    }
+    if (!isPlainContainer(value) || seen.has(value)) continue;
+    seen.add(value);
+    for (const key of Object.keys(value)) {
+      if (!Array.isArray(value)) {
+        expect(key.includes("\u0000"), `no-nul-in-key ${JSON.stringify(key).slice(0, 80)}`).toBe(
+          false
+        );
+        expect(
+          LONE_SURROGATE.test(key),
+          `no-lone-surrogate-in-key ${JSON.stringify(key).slice(0, 80)}`
+        ).toBe(false);
+      }
+      stack.push(value[key]);
+    }
   }
 }
 
@@ -142,6 +166,7 @@ propTest(
       expect(sanitizeUnknownForProviderOutput(output), "second-pass-changes-nothing").toBe(output);
       // Keys are sanitized like values (DQ5).
       const keyed = sanitizeUnknownForProviderOutput({ [piece.raw]: 1, next: piece.raw });
+      expectNothingUnsafe(keyed);
       expect(Object.keys(keyed as object), "key-by-the-rule").toEqual(
         expected === "next" ? ["next"] : [expected, "next"]
       );
@@ -263,7 +288,7 @@ function expectOutput(actual: unknown, expected: unknown, cx: BuildContext): voi
     expect(Object.keys(container), `keys-at ${path}`).toEqual(keys);
     for (let index = keys.length - 1; index >= 0; index -= 1) {
       const key = keys[index];
-      stack.push([`${path}/${JSON.stringify(key)}`, container[key], want[key]]);
+      stack.push([`${path}/${JSON.stringify(key).slice(0, 80)}`, container[key], want[key]]);
     }
   }
 }
@@ -275,8 +300,9 @@ function checkTree(plan: Plan): Built {
   const before = rows(built.input, ids);
   const output = sanitizeUnknownForProviderOutput(built.input);
   expect(rows(built.input, ids), "the-input-never-changes").toEqual(before);
-  expectOutput(output, built.expected, cx);
+  // No NUL and no lone surrogate first, so a break names the rule that guards the request.
   expectNothingUnsafe(output);
+  expectOutput(output, built.expected, cx);
   // The next turn sends what this turn sent: a second pass gives the same JSON.
   expect(rows(sanitizeUnknownForProviderOutput(output)), "second-pass-same-json").toEqual(
     rows(output)

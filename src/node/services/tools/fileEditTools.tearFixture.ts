@@ -1253,6 +1253,17 @@ const BUILT: Array<[string, (generated: History) => History]> = [
     "a replace in a directory",
     built("directory", fileOf("lf", ["alpha"]), replaceOf(lfSlice(0, 5), editText("X"))),
   ],
+  // Bytes no rule predicts (a UTF-16 LE byte-order mark, a NUL, a CRLF, a broken UTF-8 pair): the
+  // tool still returns a result its schema accepts, and a refusal leaves them as they were.
+  [
+    "random bytes",
+    (generated: History): History => ({
+      ...generated,
+      kind: "random",
+      random: [0xff, 0xfe, 0x61, 0x00, 0x0d, 0x0a, 0xc3, 0x28, 0x61],
+      edit: replaceOf(vocab("aaa"), editText("X"), -1),
+    }),
+  ],
   [
     "a replace in a missing file",
     built("missing", fileOf("lf", ["alpha"]), replaceOf(lfSlice(0, 5), editText("X"))),

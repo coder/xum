@@ -56,6 +56,10 @@ import {
 } from "./fileEditTools.tearFixture";
 
 const FILE_NAME = "edited.txt";
+// Under coverage (as CI runs), the edit property takes 0.8 s alone, 0.9 s with 8 copies in
+// parallel and 2.7 s pinned to one core shared with three busy loops; bun's 5 s default leaves
+// under 2x that, so each property gets about 10x.
+const TIMEOUT_MS = 30_000;
 const CALL: ToolExecutionOptions<unknown> = {
   toolCallId: "tear",
   messages: [],
@@ -169,7 +173,7 @@ async function check(history: History): Promise<void> {
 
 propTest(
   "an edit changes only the text it names, and a refused edit changes nothing and says why",
-  { seed: 1, maxRuns: 300 },
+  { seed: 1, maxRuns: 300, timeout: TIMEOUT_MS },
   CONSTRUCTED.reduce(
     (prop, [, history]) => prop.example([history]),
     property(historyGen(), (history) => check(history))
@@ -179,6 +183,6 @@ propTest(
 /** Hint histories: text files, and the whitespace of the needle reshaped more often. */
 propTest(
   "a needle missing only for its whitespace names its one near match's line",
-  { seed: 2, maxRuns: 150 },
+  { seed: 2, maxRuns: 150, timeout: TIMEOUT_MS },
   property(historyGen(6), (history) => check({ ...history, kind: "text" }))
 );
