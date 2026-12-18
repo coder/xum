@@ -829,7 +829,7 @@ export abstract class LocalBaseRuntime implements Runtime {
     let resolvedPath: string;
     let originalMode: number | undefined;
     // A write that fails leaves no folder of its own: its temp file goes, then the folders it
-    // created (the file-tool path oracle's failed-write law).
+    // created (the failed-write rule of fileToolPath.tear.test.ts).
     let createdFolders: string[] = [];
     const failWrite = async (error: unknown): Promise<never> => {
       await fsPromises.unlink(tempPath).catch(() => undefined);

@@ -5,8 +5,9 @@ import { CHAT_ARCHIVE_FILE_NAME, CHAT_FILE_NAME } from "@/common/constants/paths
 import { createMuxMessage } from "@/common/types/message";
 import { createTestHistoryService } from "./testHistoryService";
 
-// History files stay 0o600 (Q2). The history-load file-modes oracle judges appends, removals and
-// rotations; a fork's copy is none of those, so this test pins the mode of the files it creates.
+// History files stay 0o600 (Q2). The file-modes law of historyLoad.tear.test.ts judges appends,
+// removals and rotations; a fork's copy is none of those, so this test pins the mode of the files
+// it creates.
 describe.skipIf(process.platform === "win32")("fork history copy file modes", () => {
   let store: Awaited<ReturnType<typeof createTestHistoryService>>;
   let umask: number;

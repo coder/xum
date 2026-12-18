@@ -596,7 +596,7 @@ describe("assemblePromptPayload", () => {
     expect(wire.indexOf("NEWEST")).toBeLessThan(wire.indexOf("SVG-BODY"));
   });
 
-  // Decision 10 of tests/oracles/requestPrefixParity.oracle.ts: a block stays where it was first
+  // Decision 10 of src/node/services/requestPrefixParity.tear.test.ts: a block stays where it was first
   // sent, so the next request repeats the bytes the last one sent.
   const contextOrder = (payload: Awaited<ReturnType<typeof assemble>>, texts: string[]) => {
     const wire = JSON.stringify(payload.messages);

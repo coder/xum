@@ -1,6 +1,5 @@
-// Which repo files under src/ are tests or test support rather than shipped code. One rule for
-// scripts/check-test-seam-comments.ts (what counts as production source) and
-// scripts/oracles/affected.mjs (what counts as an oracle's test-side input).
+// Which repo files under src/ are tests or test support rather than shipped code: what
+// scripts/check-test-seam-comments.ts counts as production source.
 
 // Test and support directories, including Storybook mocks under src/browser/stories/ and data
 // fixtures (src/**/__fixtures__/).
