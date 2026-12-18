@@ -1,9 +1,19 @@
 /**
  * Property tests (tear pbt under bun test) of a workspace's chat history on disk, ported from the
  * historyLoad oracle (@tanstack/oracles): each law below runs as two tear properties, its
- * generated histories and its constructed ones (historyLoad.tear.testHarness.ts historyLaw), with
- * the law's statement, authority and limits, grammar, model, driver and check unchanged. "The
- * oracle" in the text below is this test. The law texts are the maintainers' adopted wording.
+ * generated histories and its constructed ones (historyLoad.tear.testHarness.ts historyLaw). Each
+ * law's statement, authority and limits are the maintainers' adopted wording, unchanged; "the
+ * oracle" in the text below is this test. Its grammar, model, driver, check and the states each
+ * constructed history must reach (`enters`, judged against `reached`) are the oracle's, with
+ * these additions, each marked where it is:
+ * - constructed histories the port added to close kills the oracle made and the port lost (a reset
+ *   boundary append; each removal over an archive before a refused append);
+ * - each constructed history of the fail-closed and reclaimed-lock laws also names the file system
+ *   call its fault or reclaim lands on, and must reach its planned event at all (`missed`), so a
+ *   shift in the code's call order fails it; the generated histories of those laws must reach
+ *   each fault kind and a reclaim in every run (`generatedReach`);
+ * - "a last-messages read whose chat.jsonl stat fails" faults call 6 (the oracle's 4 had come to
+ *   fault the truncate marker's stat instead).
  *
  * These tests own the promise of a workspace's chat history on disk: whatever chat.jsonl and
  * its archive hold, the provider, chat-open, full and tail reads return exactly the readable rows
@@ -183,6 +193,7 @@ import {
   HISTORY_SEQUENCE_FLOOR_FILE_NAME,
 } from "@/common/constants/paths";
 import {
+  SESSION_HISTORY_COMPACTION_BOUNDARY_NEEDLE,
   SESSION_HISTORY_MAX_LINE_BYTES,
   SESSION_HISTORY_SCAN_CHUNK_BYTES,
 } from "@/common/constants/contextBudget";
@@ -867,6 +878,14 @@ const NO_FLOOR_FILE: ReadonlySet<FloorForm> = new Set([
   "a FIFO",
   "a socket",
   "a symlink",
+]);
+/** Floor files whose text holds no safe next. */
+const MALFORMED_FLOORS: ReadonlySet<FloorForm> = new Set([
+  "string",
+  "negative",
+  "fraction",
+  "not JSON",
+  "not an object",
 ]);
 const floorNamed = (name: FloorForm): number => FLOORS.indexOf(name);
 
@@ -1673,6 +1692,138 @@ const resolveRows = (history: RowsHistory): FilePlan => {
   return { ...plan, windowBytes: Math.max(0, bytes + slack) };
 };
 
+/** Line kinds where the provider read's backward scan of chat.jsonl stops. */
+const STARTS: ReadonlySet<string> = new Set(["boundary", "reset floor", "garbage floor"]);
+
+/** Where the byte window's budget binds: before the epoch's start, and exactly at a line. */
+function byteWindowReached(lines: readonly ModelLine[], maxBytes: number | undefined): string[] {
+  if (maxBytes === undefined) return [];
+  const visited = visitedLines(lines);
+  const fit = fittingLines(lines, visited, 1000, maxBytes);
+  if (fit === visited.length) return [];
+  const kept = visited.slice(0, fit).reduce((sum, index) => sum + (lines[index].size ?? 0), 0);
+  return [
+    "window cut by its byte budget",
+    ...(kept === maxBytes ? ["window at an exact byte fit"] : []),
+  ];
+}
+
+const fileReached = (plan: FilePlan): string[] => {
+  const lines = [...(plan.archive ?? []), ...(plan.chat ?? [])];
+  const model = modelLines(plan);
+  const chatModel = (plan.chat ?? []).map(readKind);
+  const tight = windowOf(model, plan.window);
+  const lastChat = plan.chat?.at(-1);
+  const newestStartIndex = (plan.chat ?? []).findLastIndex((line) => STARTS.has(readKind(line)));
+  const newestStart = plan.chat?.[newestStartIndex];
+  return [
+    ...(newestStart?.kind === "boundary" && newestStart.bytes.length === BOUNDARY_ROW_CEILING
+      ? ["provider read starts at a boundary at the ceiling"]
+      : []),
+    ...(lines.some((line) => line.kind === "boundary" && readKind(line) === "row")
+      ? ["boundary over the ceiling"]
+      : []),
+    ...(lines.some((line) => isRow(line.kind) && NON_JSON_WRAPS.has(line.wrap))
+      ? ["row in non-JSON whitespace"]
+      : []),
+    ...(plan.archive && plan.chat?.[0]?.kind === "boundary" && plan.chat[0].wrap === "BOM before"
+      ? ["BOM before a rotated boundary"]
+      : []),
+    ...(lines.some((line) => line.form === "non-message JSON") ? ["non-message JSON"] : []),
+    ...(plan.archive &&
+    !chatModel.some(
+      (kind) => kind === "boundary" || kind === "reset floor" || kind === "garbage floor"
+    )
+      ? ["provider read from the archive"]
+      : []),
+    // The provider read scans chat.jsonl backward and stops at the newest boundary or floor, so
+    // an oversized line counts only where that scan reaches it.
+    ...(newestStart?.kind === "boundary" &&
+    newestStart.bytes.length > SESSION_HISTORY_MAX_LINE_BYTES
+      ? ["provider read starts at an oversized boundary"]
+      : []),
+    ...((plan.chat ?? [])
+      .slice(newestStartIndex + 1)
+      .some((line) => line.kind === "row" && line.bytes.length > SESSION_HISTORY_MAX_LINE_BYTES)
+      ? ["provider read crosses an oversized row"]
+      : []),
+    ...((plan.chat ?? [])
+      .slice(newestStartIndex + 1)
+      .some((line) => line.kind === "row" && line.bytes.length === SESSION_HISTORY_MAX_LINE_BYTES)
+      ? ["provider read crosses a row at the line limit"]
+      : []),
+    ...((plan.chat ?? [])
+      .slice(newestStartIndex + 1)
+      .some(
+        (line) =>
+          line.kind === "row" &&
+          line.bytes.length > SESSION_HISTORY_MAX_LINE_BYTES &&
+          line.bytes.includes(SESSION_HISTORY_COMPACTION_BOUNDARY_NEEDLE)
+      )
+      ? ["oversized row spelling the boundary key"]
+      : []),
+    ...((plan.chat ?? [])
+      .slice(newestStartIndex + 1)
+      .some(
+        (line) =>
+          line.kind === "no row" &&
+          line.form === "compaction boundary" &&
+          line.bytes.length > SESSION_HISTORY_MAX_LINE_BYTES
+      )
+      ? ["oversized boundary that is no JSON"]
+      : []),
+    ...(newlineAtChunkEdge(plan) ? ["newline at a scan-chunk edge"] : []),
+    ...(lines.some((line) => line.kind === "reset floor" || line.kind === "garbage floor")
+      ? ["reset floor"]
+      : []),
+    // The provider scan never parses a row over the line limit, so it cannot tell that row from
+    // the unreadable lines after a garbage floor; the read owes it all the same.
+    ...(newestStart?.kind === "garbage floor" &&
+    ((plan.chat ?? []).slice(newestStartIndex + 1).find((line) => isRow(line.kind))?.bytes.length ??
+      0) > SESSION_HISTORY_MAX_LINE_BYTES
+      ? ["oversized row first after a garbage floor"]
+      : []),
+    ...(tight.kind === "window" && !tight.reachedEpochStart ? ["trimmed window"] : []),
+    ...byteWindowReached(model, plan.windowBytes),
+    ...(tight.kind === "not-windowable" ? ["window not windowable"] : []),
+    ...(plan.tornEnd && lastChat?.form === "torn row" ? ["torn tail"] : []),
+    ...(plan.tornEnd && lastChat && isRow(lastChat.kind)
+      ? ["complete last row without a newline"]
+      : []),
+    ...(lines.some((line) => line.bytes.length === SESSION_HISTORY_MAX_LINE_BYTES)
+      ? ["line of exactly 1 MiB"]
+      : []),
+    ...(lines.length > 0 && !lines.some((line) => isRow(line.kind)) ? ["garbage-only file"] : []),
+    ...(lines.some((line) => line.form === "boundary with malformed parts")
+      ? ["boundary with malformed parts"]
+      : []),
+    ...(lines.some(
+      (line) =>
+        line.form === "invalid UTF-8 line" || (isRow(line.kind) && line.bytes.includes(0xff))
+    )
+      ? ["invalid UTF-8"]
+      : []),
+    ...(plan.archive && !plan.chat ? ["archive without chat.jsonl"] : []),
+  ];
+};
+
+/** A newline at the first byte of one of the provider scan's chunks of chat.jsonl. */
+function newlineAtChunkEdge(plan: FilePlan): boolean {
+  const chat = plan.chat ?? [];
+  const bytes = Buffer.concat(
+    chat.flatMap((line, index) =>
+      index < chat.length - 1 || !plan.tornEnd ? [line.bytes, Buffer.from("\n")] : [line.bytes]
+    )
+  );
+  for (
+    let at = bytes.length - SESSION_HISTORY_SCAN_CHUNK_BYTES;
+    at >= 0;
+    at -= SESSION_HISTORY_SCAN_CHUNK_BYTES
+  )
+    if (bytes[at] === 10) return true;
+  return false;
+}
+
 const line = (form: number, overrides: Partial<LineHistory> = {}): LineHistory => ({
   form,
   variant: 0,
@@ -1705,6 +1856,7 @@ const FILE_CONSTRUCTED = [
   {
     // F3: a BOM before the boundary that opens chat.jsonl after rotation.
     name: "a BOM before the rotated boundary",
+    enters: ["BOM before a rotated boundary", "row in non-JSON whitespace"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...generated,
       archive: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
@@ -1714,6 +1866,7 @@ const FILE_CONSTRUCTED = [
   },
   {
     name: "a row in each non-JSON whitespace",
+    enters: ["row in non-JSON whitespace"],
     build: (generated: RowsHistory): RowsHistory =>
       withChat(
         generated,
@@ -1725,6 +1878,7 @@ const FILE_CONSTRUCTED = [
   // F2: valid JSON that is no message between rows, every value in three files of the grammar.
   ...[0, 5, 10].map((first) => ({
     name: `non-message JSON values ${first} to ${Math.min(first + 4, NON_MESSAGE_COUNT - 1)} between rows`,
+    enters: ["non-message JSON"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...generated,
       noChat: false,
@@ -1740,6 +1894,7 @@ const FILE_CONSTRUCTED = [
   {
     // F4: rotation sealed the archive behind a boundary whose parts are malformed.
     name: "an archive sealed behind a boundary with malformed parts",
+    enters: ["provider read from the archive"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...generated,
       archive: [line(MESSAGE), line(COMPACTION_BOUNDARY), line(MESSAGE, { role: ASSISTANT })],
@@ -1750,6 +1905,7 @@ const FILE_CONSTRUCTED = [
   },
   {
     name: "an oversized boundary",
+    enters: ["provider read starts at an oversized boundary"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...withChat(
         { ...generated, chat: withoutStarts(generated.chat) },
@@ -1763,6 +1919,7 @@ const FILE_CONSTRUCTED = [
   {
     // The oversized row spells the boundary key, so the scan must parse it to refuse it.
     name: "an oversized malformed boundary",
+    enters: ["oversized row spelling the boundary key", "provider read crosses an oversized row"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...withChat(
         { ...generated, chat: withoutStarts(generated.chat) },
@@ -1777,6 +1934,7 @@ const FILE_CONSTRUCTED = [
     // It spells a compaction boundary, so the scan re-reads it; it is no JSON, so the parse
     // fails and it is no boundary and no row for any read.
     name: "an oversized boundary that is no JSON",
+    enters: ["oversized boundary that is no JSON"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...withChat(
         { ...generated, chat: withoutStarts(generated.chat) },
@@ -1790,6 +1948,7 @@ const FILE_CONSTRUCTED = [
   {
     // The first row's newline is the last chunk's first byte.
     name: "a newline at the first byte of a scan chunk",
+    enters: ["newline at a scan-chunk edge"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...generated,
       archive: [],
@@ -1800,6 +1959,7 @@ const FILE_CONSTRUCTED = [
   },
   {
     name: "a row one byte over the line limit",
+    enters: ["provider read crosses an oversized row"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...withChat(
         { ...generated, chat: withoutStarts(generated.chat) },
@@ -1812,6 +1972,7 @@ const FILE_CONSTRUCTED = [
   {
     // At the line limit the scan still buffers and classifies the row; one byte more streams it.
     name: "a row at the line limit",
+    enters: ["provider read crosses a row at the line limit"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...withChat(
         { ...generated, chat: withoutStarts(generated.chat) },
@@ -1823,6 +1984,7 @@ const FILE_CONSTRUCTED = [
   },
   {
     name: "both reset floors",
+    enters: ["reset floor"],
     build: (generated: RowsHistory): RowsHistory =>
       withChat(
         generated,
@@ -1837,6 +1999,11 @@ const FILE_CONSTRUCTED = [
     // #8525: unreadable lines on both sides of the row over the line limit, so the row ends the
     // run of unreadable lines that the garbage floor excludes whichever side of it they lie.
     name: "an oversized row between unreadable lines after a garbage floor",
+    enters: [
+      "oversized row first after a garbage floor",
+      "provider read crosses an oversized row",
+      "reset floor",
+    ],
     build: (generated: RowsHistory): RowsHistory => ({
       ...generated,
       archive: [],
@@ -1854,6 +2021,7 @@ const FILE_CONSTRUCTED = [
   },
   {
     name: "a tight window over turns",
+    enters: ["trimmed window"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...generated,
       archive: [],
@@ -1871,6 +2039,7 @@ const FILE_CONSTRUCTED = [
   {
     // At the boundary row ceiling the boundary is re-read and starts the read.
     name: "a boundary at the boundary row ceiling",
+    enters: ["provider read starts at a boundary at the ceiling"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...withChat(
         { ...generated, chat: withoutStarts(generated.chat) },
@@ -1884,6 +2053,7 @@ const FILE_CONSTRUCTED = [
   {
     // A byte over the ceiling the boundary is no start, and the read starts at the one before it.
     name: "a boundary one byte over the boundary row ceiling",
+    enters: ["boundary over the ceiling"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...withChat(
         { ...generated, chat: withoutStarts(generated.chat) },
@@ -1899,6 +2069,7 @@ const FILE_CONSTRUCTED = [
   {
     // The budget is the newest four lines' bytes exactly: one byte less keeps three of them.
     name: "a byte budget over turns",
+    enters: ["window cut by its byte budget", "window at an exact byte fit", "trimmed window"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...generated,
       archive: [],
@@ -1916,6 +2087,7 @@ const FILE_CONSTRUCTED = [
   },
   {
     name: "a torn tail",
+    enters: ["torn tail"],
     build: (generated: RowsHistory): RowsHistory => ({
       ...generated,
       noChat: false,
@@ -1955,6 +2127,7 @@ historyLaw({
     constructed: FILE_CONSTRUCTED,
   },
   resolve: resolveRows,
+  reached: fileReached,
   model: (plan) => expectedReads(modelLines(plan), plan),
   driver: async (plan, observe) => {
     const root = await openRoot(plan);
@@ -2085,6 +2258,9 @@ const UNSAFE_INPUTS: Partial<Record<AppendSequence, number>> = {
 const refused = (sequence: AppendSequence): boolean =>
   sequence === "stale" || sequence in UNSAFE_INPUTS;
 const consumes = (sequence: AppendSequence): boolean => !refused(sequence);
+/** An append that provides no sequence, so it takes the next one. */
+const plain = (sequence: AppendSequence): boolean =>
+  sequence === "no metadata" || sequence === "metadata without a sequence";
 const sequenceNamed = (name: AppendSequence): number => APPEND_SEQUENCES.indexOf(name);
 
 interface OpHistory {
@@ -2378,6 +2554,8 @@ interface ReclaimRecord {
   changedBefore: boolean;
   /** The session directory's entries the call changed after the reclaim, by name. */
   changedAfter: string[];
+  /** The file system call the reclaim came after (its method and file), when it reclaimed. */
+  after?: string;
 }
 
 /** The row the successor appends to chat.jsonl once it holds the lock. */
@@ -2423,33 +2601,38 @@ class LockReclaim {
   private root: Root | undefined;
   private before: { files: FileBytes; names: ReadonlySet<string> } | undefined;
   private changedBefore = false;
+  private after: string | undefined;
   private left = new Map<string, string>();
 
   constructor(private readonly at: number) {}
 
   /** The files layer that counts the call's file system calls and reclaims after one. */
   readonly wrap = (files: SessionFiles): SessionFiles => {
+    // Each call is named by its method and file, so a constructed history can name the call its
+    // reclaim must follow: a shift in the code's call order then fails it.
     const after =
-      <A extends unknown[], R>(call: (...args: A) => Promise<R>) =>
+      <A extends unknown[], R>(name: string, call: (...args: A) => Promise<R>) =>
       async (...args: A): Promise<R> => {
         try {
           return await call(...args);
         } finally {
-          await this.afterCall();
+          const file = typeof args[0] === "string" ? stableName(args[0]) : "";
+          await this.afterCall(`${name} ${file}`.trim());
         }
       };
     const promises = { ...files.promises };
     for (const [name, call] of Object.entries(files.promises))
       if (typeof call === "function")
         (promises as Record<string, unknown>)[name] = after(
+          `promises.${name}`,
           (call as (...args: unknown[]) => Promise<unknown>).bind(files.promises)
         );
     return {
       ...files,
       promises,
-      writeFileAtomic: after(files.writeFileAtomic.bind(files)),
-      fsyncParentDirectory: after(files.fsyncParentDirectory.bind(files)),
-      ensurePrivateDir: after(files.ensurePrivateDir.bind(files)),
+      writeFileAtomic: after("writeFileAtomic", files.writeFileAtomic.bind(files)),
+      fsyncParentDirectory: after("fsyncParentDirectory", files.fsyncParentDirectory.bind(files)),
+      ensurePrivateDir: after("ensurePrivateDir", files.ensurePrivateDir.bind(files)),
     };
   };
 
@@ -2463,7 +2646,7 @@ class LockReclaim {
     this.armed = true;
   }
 
-  private async afterCall(): Promise<void> {
+  private async afterCall(call: string): Promise<void> {
     if (!this.armed || this.taken) return;
     this.calls++;
     if (this.calls < this.at || !this.root) return;
@@ -2472,6 +2655,7 @@ class LockReclaim {
       () => false
     );
     if (!held || this.taken) return;
+    this.after = call;
     this.taken = this.take(this.root);
     await this.taken;
   }
@@ -2519,7 +2703,7 @@ class LockReclaim {
       )
       .sort();
     await this.release();
-    return { reclaimed: true, changedBefore: this.changedBefore, changedAfter };
+    return { reclaimed: true, changedBefore: this.changedBefore, changedAfter, after: this.after };
   }
 
   async release(): Promise<void> {
@@ -2804,11 +2988,190 @@ function checkRefusal(
   return undefined;
 }
 
+/** Op `index` is a plain append after one of this build's removals (DECISION_PLAIN_AFTER_REMOVAL). */
+const plainAfterRemoval = (plan: OpsPlan, index: number): boolean => {
+  const append = plan.ops[index];
+  return (
+    append.kind === "append" &&
+    plain(append.sequence) &&
+    plan.ops.slice(0, index).some((earlier) => earlier.kind === "removal")
+  );
+};
+
 /** Op `index` is an append after one of this build's removals (DECISION_P1). */
 const afterRemoval = (plan: OpsPlan, index: number): boolean =>
   plan.ops[index].kind === "append" &&
   plan.ops.slice(0, index).some((earlier) => earlier.kind === "removal");
 
+/** An append on one backend between two on the other, whose counter is then stale. */
+function staleCounter(plan: OpsPlan): boolean {
+  const consuming = plan.ops.flatMap((op, index) =>
+    op.kind === "append" && consumes(op.sequence) ? [{ second: op.second, index }] : []
+  );
+  return consuming.some((first, at) =>
+    consuming
+      .slice(at + 1)
+      .some(
+        (later, offset) =>
+          later.second === first.second &&
+          consuming
+            .slice(at + 1, at + 1 + offset)
+            .some((between) => between.second !== first.second) &&
+          (first.second ||
+            !plan.ops.slice(first.index, later.index).some((op) => op.kind === "restart"))
+      )
+  );
+}
+
+/** A safe sequence in chat.jsonl above a later row's. */
+const outOfOrder = (lines: readonly PlanLine[]): boolean => {
+  const safe = lines.flatMap((line) =>
+    isRow(line.kind) && Number.isSafeInteger(line.sequence) ? [line.sequence as number] : []
+  );
+  return safe.some((sequence, index) => safe.slice(index + 1).some((later) => later < sequence));
+};
+
+/**
+ * chat.jsonl is gone and the archive's newest row holds no safe sequence while an older row does:
+ * the archive's tail scan must read past its newest row.
+ */
+const archiveSequenceBehindTail = (plan: FilePlan): boolean => {
+  const rows = (plan.archive ?? []).filter((line) => isRow(line.kind));
+  return (
+    plan.chat === null && newestRowSequence(rows.slice(-1)) === -1 && newestRowSequence(rows) !== -1
+  );
+};
+
+/** chat.jsonl holds a durable boundary after its first line, so the first provider read rotates. */
+const rotatesAtLoad = (plan: FilePlan): boolean =>
+  (plan.chat ?? []).findLastIndex((line) => line.kind === "boundary") > 0;
+
+/**
+ * A refused durable-boundary append while chat.jsonl still holds rows before its latest boundary:
+ * no accepted boundary append and no removal runs before it, and the sequences law's driver reads
+ * nothing, so nothing has rotated yet. The refusal must leave both files as they are.
+ */
+const refusedBoundaryUnrotated = (plan: OpsPlan): boolean => {
+  if (!rotatesAtLoad(plan)) return false;
+  for (const op of plan.ops) {
+    if (op.kind === "removal" || op.kind === "remove newest") return false;
+    if (op.kind !== "append" || !op.boundary) continue;
+    return refused(op.sequence);
+  }
+  return false;
+};
+
+/**
+ * Rotation at load seals an out-of-order sequence: the newest sequence leaves chat.jsonl for the
+ * archive ahead of an older one, so the archive's tail no longer holds its newest sequence.
+ */
+const sealsOutOfOrder = (plan: FilePlan): boolean => {
+  const chat = plan.chat ?? [];
+  return (
+    rotatesAtLoad(plan) &&
+    outOfOrder(
+      chat.slice(
+        0,
+        chat.findLastIndex((line) => line.kind === "boundary")
+      )
+    )
+  );
+};
+
+const opsReached = (plan: OpsPlan): string[] => {
+  const appends = plan.ops.flatMap((op, index) => (op.kind === "append" ? [{ op, index }] : []));
+  const consuming = appends.filter(({ op }) => consumes(op.sequence));
+  const lines = [...(plan.archive ?? []), ...(plan.chat ?? [])];
+  const restartIndex = plan.ops.findIndex((op) => op.kind === "restart");
+  const removeIndex = plan.ops.findIndex((op) => op.kind === "remove newest");
+  return [
+    ...(staleCounter(plan) ? ["a second backend appended between two appends"] : []),
+    ...(plan.floorName === "256 bytes" ? ["floor of exactly 256 bytes"] : []),
+    ...(appends.length > 0 && (plan.chat === null || plan.chat.length === 0)
+      ? ["append to a missing or empty chat.jsonl"]
+      : []),
+    ...(NO_FLOOR_FILE.has(plan.floorName) && consuming.length > 0
+      ? ["append past a floor file no build wrote"]
+      : []),
+    ...(MALFORMED_FLOORS.has(plan.floorName) && consuming.length > 0
+      ? ["append past a malformed floor"]
+      : []),
+    ...(outOfOrder(plan.chat ?? []) ? ["out-of-order sequences in chat.jsonl"] : []),
+    ...(archiveSequenceBehindTail(plan) ? ["archive's newest sequence behind its newest row"] : []),
+    ...(consuming.some(({ op }) => op.boundary) ? ["boundary appended"] : []),
+    ...(restartIndex !== -1 && appends.some(({ index }) => index > restartIndex)
+      ? ["append after a restart"]
+      : []),
+    ...(plan.tornEnd && plan.chat?.at(-1)?.form === "torn row" && consuming.length >= 2
+      ? ["torn tail then two appends"]
+      : []),
+    ...(plan.tornEnd && (plan.chat?.length ?? 0) > 0 && consuming.some(({ op }) => !op.boundary)
+      ? ["append after a torn last line"]
+      : []),
+    ...(appends.some(({ op }) => op.form === "cmuxMetadata" || op.form === "deep tool payload")
+      ? ["normalized append"]
+      : []),
+    ...(appends.some(({ op }) => op.sequence === "next" || op.sequence === "near the maximum")
+      ? ["explicit sequence accepted"]
+      : []),
+    ...(lines.some(
+      (line) => isRow(line.kind) && (line.sequence === 2 ** 53 || line.sequence === 1e300)
+    )
+      ? ["huge sequence in a row"]
+      : []),
+    ...(lines.some((line) => isRow(line.kind) && line.sequence === MAX - 1)
+      ? ["sequence just below the maximum"]
+      : []),
+    ...(plan.floorName === "1e300" ? ["huge floor"] : []),
+    ...(plan.floorName === "2^53" ? ["floor of exactly 2^53"] : []),
+    ...(plan.floorName === "above the rows" || plan.floorName === "near the maximum"
+      ? ["floor above the rows"]
+      : []),
+    ...(plan.held + consuming.length > MAX ? ["safe sequences run out"] : []),
+    ...(appends.some(({ op }) => op.sequence in UNSAFE_INPUTS) ? ["unsafe explicit sequence"] : []),
+    ...(appends.some(({ op }) => op.sequence === "stale") ? ["stale explicit sequence"] : []),
+    ...(refusedBoundaryUnrotated(plan) ? ["refused boundary append before any rotation"] : []),
+    ...(lines.length > 0 && !lines.some((line) => isRow(line.kind)) ? ["garbage-only file"] : []),
+    ...(rotatesAtLoad(plan) ? ["rotation at load"] : []),
+    ...(sealsOutOfOrder(plan) ? ["rotation at load seals an out-of-order sequence"] : []),
+    ...(removeIndex !== -1 &&
+    appends.some(({ index }) => index < removeIndex) &&
+    appends.some(({ index }) => index > removeIndex)
+      ? ["append after an older build removed the newest row"]
+      : []),
+    ...(appends.some(({ index }) => plainAfterRemoval(plan, index))
+      ? ["plain append after a removal"]
+      : []),
+    ...REMOVALS.flatMap((method) =>
+      removesTheMaximum(plan, method)
+        ? [`${method} removes the row at Number.MAX_SAFE_INTEGER, then an append`]
+        : []
+    ),
+    // No op before it removes the archive a history starts with: only truncateHistory does.
+    ...(plan.archive !== null &&
+    plan.ops.some((op) => op.kind === "removal" && op.method === "truncateHistory")
+      ? ["truncateHistory at 1.0 over an archive"]
+      : []),
+  ];
+};
+/**
+ * A `method` removal right after the append that takes Number.MAX_SAFE_INTEGER (near the maximum,
+ * with no append after it that takes a sequence), and an append after the removal.
+ */
+function removesTheMaximum(plan: OpsPlan, method: Removal): boolean {
+  return plan.ops.some((removal, index) => {
+    const before = plan.ops[index - 1];
+    return (
+      removal.kind === "removal" &&
+      removal.method === method &&
+      before?.kind === "append" &&
+      before.sequence === "near the maximum" &&
+      before.consumingAfter === 0 &&
+      plan.held + MAX_FRESH_OPS < MAX &&
+      plan.ops.slice(index + 1).some((later) => later.kind === "append")
+    );
+  });
+}
 const op = (
   kind:
     | "append"
@@ -2889,6 +3252,7 @@ historyLaw({
     constructed: [
       {
         name: "a boundary appended after rows, then a restart",
+        enters: ["boundary appended", "append after a restart"],
         build: (generated: OpsHistory): OpsHistory =>
           withOps(
             generated,
@@ -2901,6 +3265,7 @@ historyLaw({
         // A reset boundary appended with no publication: the context-reset fence advances the
         // compaction generation before the row lands (historyContextResetFence.ts beforeAppend).
         name: "a reset boundary appended, then a restart",
+        enters: ["boundary appended", "append after a restart"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(
             generated,
@@ -2914,6 +3279,7 @@ historyLaw({
       },
       {
         name: "a torn tail then two appends",
+        enters: ["torn tail then two appends"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(
             generated,
@@ -2931,6 +3297,7 @@ historyLaw({
       {
         // The random seed of #8525: the provider read dropped the row over the line limit.
         name: "a garbage floor, an oversized row and a torn tail, then two appends",
+        enters: ["torn tail then two appends"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(
             generated,
@@ -2951,6 +3318,7 @@ historyLaw({
         // The random seeds of #8525's second class: the load's rotation moves the newest sequence
         // into the archive ahead of an older one, and the archive's tail holds the older one.
         name: "the newest sequence sealed ahead of an older one, then stale appends around a restart",
+        enters: ["rotation at load seals an out-of-order sequence"],
         build: (generated: OpsHistory): OpsHistory =>
           sealsNewestAhead(
             generated,
@@ -2971,6 +3339,7 @@ historyLaw({
         ] as const
       ).map(([named, floor]) => ({
         name: `the newest sequence sealed ahead of an older one ${named}, then a stale append`,
+        enters: ["rotation at load seals an out-of-order sequence"],
         build: (generated: OpsHistory): OpsHistory =>
           sealsNewestAhead(generated, floor, op("append", 0, "stale")),
       })),
@@ -2978,6 +3347,7 @@ historyLaw({
         // The appends take no sequence, so the out-of-order row holds Number.MAX_SAFE_INTEGER: no
         // floor can hold it, and rotation must leave chat.jsonl as it is (DECISION_SEAL_AT_MAX).
         name: "the newest sequence sealed ahead of an older one at Number.MAX_SAFE_INTEGER, then a stale append",
+        enters: ["rotation at load seals an out-of-order sequence"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...sealsNewestAhead(generated, "absent", op("append", 0, "stale")),
           base: 2,
@@ -2985,6 +3355,7 @@ historyLaw({
       },
       {
         name: "legacy metadata and a deep payload appended",
+        enters: ["normalized append"],
         build: (generated: OpsHistory): OpsHistory =>
           withOps(
             generated,
@@ -2994,6 +3365,7 @@ historyLaw({
       },
       {
         name: "an explicit next sequence",
+        enters: ["explicit sequence accepted"],
         build: (generated: OpsHistory): OpsHistory =>
           withOps(
             generated,
@@ -3004,6 +3376,7 @@ historyLaw({
       // The first append of a workspace with no history files, then to an empty chat.jsonl.
       ...[false, true].map((empty) => ({
         name: empty ? "appends to an empty chat.jsonl" : "appends with no history files",
+        enters: ["append to a missing or empty chat.jsonl"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append"), op("append", appendNamed("assistant text"))),
           archive: [],
@@ -3015,6 +3388,7 @@ historyLaw({
       {
         // The floor leaves exactly the room the appends need: one sequence skipped runs them out.
         name: "a floor just below the maximum, then two appends",
+        enters: ["floor above the rows"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append"), op("append", appendNamed("assistant text"))),
           floor: floorNamed("near the maximum"),
@@ -3025,14 +3399,15 @@ historyLaw({
       // below the next one; the second takes the counter, which a malformed floor would break.
       ...(
         [
-          ["oversized", "an oversized floor file"],
-          ["a symlink", "a linked floor file"],
-          ["a FIFO", "a floor FIFO"],
-          ["a socket", "a floor socket"],
-          ["not JSON", "a floor file that is not JSON"],
+          ["oversized", "an oversized floor file", "append past a floor file no build wrote"],
+          ["a symlink", "a linked floor file", "append past a floor file no build wrote"],
+          ["a FIFO", "a floor FIFO", "append past a floor file no build wrote"],
+          ["a socket", "a floor socket", "append past a floor file no build wrote"],
+          ["not JSON", "a floor file that is not JSON", "append past a malformed floor"],
         ] as const
-      ).map(([floor, named]) => ({
+      ).map(([floor, named, state]) => ({
         name: `${named}, then two appends`,
+        enters: [state],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(
             generated,
@@ -3046,6 +3421,7 @@ historyLaw({
     ],
   },
   resolve: resolveOps,
+  reached: opsReached,
   model: opsModel,
   driver: (plan, observe) => driveOps(plan, observe, { reads: READS }),
   check: (plan, observations, model) => {
@@ -3113,6 +3489,7 @@ historyLaw({
 const EXHAUSTED = [
   {
     name: "a floor at the maximum, then appends past it",
+    enters: ["safe sequences run out"],
     build: (generated: OpsHistory): OpsHistory => ({
       ...withOps(generated, op("append"), op("append", 1), op("append", 0, "next")),
       floor: floorNamed("at the maximum"),
@@ -3122,6 +3499,7 @@ const EXHAUSTED = [
   {
     // After the restart the row at the maximum, not the counter, leaves no safe sequence.
     name: "a row at the maximum, then a restart and an append",
+    enters: ["safe sequences run out"],
     build: (generated: OpsHistory): OpsHistory => ({
       ...withOps(generated, op("append"), op("restart"), op("append", 1)),
       floor: floorNamed("at the maximum"),
@@ -3164,6 +3542,12 @@ historyLaw({
       // refused append right after the removal must leave the files as they are.
       ...REMOVALS.map((method) => ({
         name: `an archive, then ${method} twice, each before a refused append`,
+        enters: [
+          "plain append after a removal",
+          "stale explicit sequence",
+          "unsafe explicit sequence",
+          ...(method === "truncateHistory" ? ["truncateHistory at 1.0 over an archive"] : []),
+        ],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(
             generated,
@@ -3187,6 +3571,7 @@ historyLaw({
       {
         // F1: chat.jsonl holds a@0 and b@1e300; three appends took 1e300 three times.
         name: "a huge sequence in a row, then three appends",
+        enters: ["huge sequence in a row"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append"), op("append"), op("append")),
           archive: [],
@@ -3202,6 +3587,7 @@ historyLaw({
       },
       {
         name: "deleteMessages, then an append at the next sequence",
+        enters: ["plain append after a removal"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("deleteMessages"), op("append", 0, "next"), op("append")),
           archive: [],
@@ -3217,6 +3603,7 @@ historyLaw({
         // left behind makes the next read's recovery rename it back, so the reads get the
         // archive's rows again (DECISION_Q17).
         name: "an archive and chat.jsonl, then truncateHistory at 1.0",
+        enters: ["truncateHistory at 1.0 over an archive"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("truncateHistory"), op("append")),
           archive: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT })],
@@ -3232,6 +3619,11 @@ historyLaw({
         // for nothing there too, or the stale append's refusal names 1e300 as the next sequence.
         // Base 1000 puts the next sequence at 1001, which "1e+300" does not contain.
         name: `${method} keeps a row at 1e300, then a stale and a new append`,
+        enters: [
+          "huge sequence in a row",
+          "stale explicit sequence",
+          "plain append after a removal",
+        ],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op(method), op("append", 0, "stale"), op("append")),
           archive: [],
@@ -3247,6 +3639,7 @@ historyLaw({
       })),
       {
         name: "a row at 2^53 - 2, then an append",
+        enters: ["sequence just below the maximum"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append")),
           noChat: false,
@@ -3258,6 +3651,7 @@ historyLaw({
       },
       {
         name: "a huge floor, then appends",
+        enters: ["huge floor"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append"), op("restart"), op("append")),
           floor: floorNamed("1e300"),
@@ -3266,6 +3660,7 @@ historyLaw({
       {
         // A next of exactly 2^53 holds Number.MAX_SAFE_INTEGER (DECISION_FLOOR_AT_MAX).
         name: "a floor of exactly 2^53, then appends",
+        enters: ["floor of exactly 2^53", "safe sequences run out", "stale explicit sequence"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append"), op("restart"), op("append", 1, "stale")),
           floor: floorNamed("2^53"),
@@ -3275,6 +3670,10 @@ historyLaw({
         // The append takes Number.MAX_SAFE_INTEGER; once the removal takes its row out of
         // chat.jsonl, only the floor the removal wrote holds it.
         name: `${method} removes the row at Number.MAX_SAFE_INTEGER, then a restart and a stale append`,
+        enters: [
+          `${method} removes the row at Number.MAX_SAFE_INTEGER, then an append`,
+          "stale explicit sequence",
+        ],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(
             generated,
@@ -3293,6 +3692,7 @@ historyLaw({
       })),
       {
         name: "a floor at 2^53 - 2, then two appends",
+        enters: ["floor above the rows"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append"), op("append")),
           floor: floorNamed("near the maximum"),
@@ -3301,6 +3701,7 @@ historyLaw({
       },
       {
         name: "unsafe explicit sequences",
+        enters: ["unsafe explicit sequence", "sequence just below the maximum"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(
             generated,
@@ -3317,6 +3718,7 @@ historyLaw({
       },
       {
         name: "a stale sequence after a restart",
+        enters: ["stale explicit sequence"],
         build: (generated: OpsHistory): OpsHistory =>
           withOps(generated, op("append"), op("restart"), op("append", 1, "stale")),
       },
@@ -3324,6 +3726,7 @@ historyLaw({
       // 3 (and 2) after rows at 0 to 2.
       ...[1, 3].map((rows) => ({
         name: `${rows === 1 ? "a row at 0" : `rows at 0 to ${rows - 1}`}, then a stale append`,
+        enters: ["stale explicit sequence"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append", 0, "stale")),
           archive: [],
@@ -3337,6 +3740,7 @@ historyLaw({
       {
         // Rotation runs only after an accepted boundary append: a refused one seals nothing.
         name: "a stale boundary append before chat.jsonl rotated",
+        enters: ["stale explicit sequence", "refused boundary append before any rotation"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append", appendNamed("compaction boundary"), "stale")),
           archive: [],
@@ -3349,6 +3753,7 @@ historyLaw({
       },
       {
         name: "a 256-byte floor above the rows, then an append",
+        enters: ["floor of exactly 256 bytes"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append")),
           floor: floorNamed("256 bytes"),
@@ -3358,6 +3763,7 @@ historyLaw({
       {
         // A foreign backend's append lands between two of this one's (the in-lock refresh).
         name: "a second backend appends between two appends",
+        enters: ["a second backend appended between two appends"],
         build: (generated: OpsHistory): OpsHistory =>
           withOps(generated, op("append"), op("second append", 1), op("append")),
       },
@@ -3365,6 +3771,7 @@ historyLaw({
         // The newest sequence comes first, with an older one in its chunk and another past a
         // 1 MiB row, in the next chunk.
         name: "a newer sequence before older ones and a 1 MiB row, then an append",
+        enters: ["out-of-order sequences in chat.jsonl"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append")),
           archive: [],
@@ -3381,6 +3788,7 @@ historyLaw({
       {
         // Without chat.jsonl the archive decides the next sequence, and its newest row holds none.
         name: "an archive whose newest row holds no sequence, without chat.jsonl, then an append",
+        enters: ["archive's newest sequence behind its newest row"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append")),
           archive: [
@@ -3395,6 +3803,7 @@ historyLaw({
     ],
   },
   resolve: resolveOps,
+  reached: opsReached,
   model: opsModel,
   driver: (plan, observe) => driveOps(plan, observe, { reads: READS, afterRemovalsOnly: true }),
   check: (plan, observations, model) => {
@@ -3494,6 +3903,7 @@ historyLaw({
       ...EXHAUSTED,
       {
         name: "a garbage-only file, then appends",
+        enters: ["garbage-only file"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(
             generated,
@@ -3516,6 +3926,7 @@ historyLaw({
     ],
   },
   resolve: resolveOps,
+  reached: opsReached,
   model: () => null,
   driver: (plan, observe) => driveOps(plan, observe, { reads: READS }),
   check: (plan, observations) => {
@@ -3771,6 +4182,52 @@ const sealedAtMax = (generated: RotationHistory, ...sealed: LineHistory[]): Rota
   replay: 0,
 });
 
+const rotationReached = (plan: RotationPlan): string[] => {
+  const chat = plan.chat ?? [];
+  const boundaryAt = chat.findLastIndex((line) => line.kind === "boundary");
+  const replayedRows =
+    boundaryAt >= plan.replayed
+      ? chat
+          .slice(0, plan.replayed)
+          .filter((line) => isRow(line.kind) && safeSequence(line.sequence) !== undefined)
+      : [];
+  const boundaryAppend = plan.ops.some(
+    (op) => op.kind === "append" && op.boundary && consumes(op.sequence)
+  );
+  const sealedSequences = chat
+    .slice(0, Math.max(boundaryAt, 0))
+    .map((line) => (isRow(line.kind) ? safeSequence(line.sequence) : undefined));
+  return [
+    ...(boundaryAt > 0 ? ["rotation at load"] : []),
+    ...(boundaryAt > 0 && !plan.archive ? ["rotation creates the archive"] : []),
+    ...(replayedRows.length > 0 && !plan.replayEdited ? ["replay copy dropped"] : []),
+    ...(replayedRows.length > 0 && plan.replayEdited ? ["edited copy archived"] : []),
+    ...(replayedRows.some((line) => line.wrap === "BOM before") && !plan.replayEdited
+      ? ["BOM-wrapped replay copy"]
+      : []),
+    ...(boundaryAt > 0 && chat.slice(0, boundaryAt).some((line) => !isRow(line.kind))
+      ? ["sealed line that is no row"]
+      : []),
+    ...(boundaryAt > 0 && chat[boundaryAt].form.startsWith("respelled")
+      ? ["rotation at a respelled boundary"]
+      : []),
+    ...(plan.archiveTornEnd && (boundaryAt > 0 || boundaryAppend)
+      ? ["archive torn at its end"]
+      : []),
+    ...(boundaryAppend ? ["boundary appended"] : []),
+    ...(boundaryAt > 0 && plan.floorName === "a directory"
+      ? ["rotation at load past a floor directory"]
+      : []),
+    ...(maxAheadOfLower(sealedSequences)
+      ? ["sealed rows hold Number.MAX_SAFE_INTEGER ahead of a lower sequence"]
+      : []),
+    ...(plan.repaired && boundaryAt > plan.replayed ? ["repaired row archived"] : []),
+    ...(sealedSequences.filter((sequence) => sequence === MAX).length > 1
+      ? ["sealed rows hold Number.MAX_SAFE_INTEGER twice"]
+      : []),
+  ];
+};
+
 historyLaw({
   id: "history-load-rotation",
   owns: [
@@ -3794,6 +4251,7 @@ historyLaw({
     constructed: [
       {
         name: "the archive's newest rows replayed before the seal",
+        enters: ["rotation at load", "replay copy dropped"],
         build: (generated: RotationHistory): RotationHistory => ({
           ...withOps(generated, op("append")),
           archive: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
@@ -3805,6 +4263,7 @@ historyLaw({
       },
       {
         name: "an edited copy of the archive's newest row before the seal",
+        enters: ["rotation at load", "edited copy archived"],
         build: (generated: RotationHistory): RotationHistory => ({
           ...withOps(generated, op("append")),
           archive: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
@@ -3817,6 +4276,7 @@ historyLaw({
       {
         // The copy's byte order mark hides its sequence from a dedupe that does not trim.
         name: "a BOM-wrapped replay copy",
+        enters: ["rotation at load", "replay copy dropped", "BOM-wrapped replay copy"],
         build: (generated: RotationHistory): RotationHistory => ({
           ...withOps(generated, op("append")),
           archive: [
@@ -3831,6 +4291,7 @@ historyLaw({
       },
       {
         name: "rows and a malformed line before a boundary, with no archive",
+        enters: ["rotation at load", "rotation creates the archive", "sealed line that is no row"],
         build: (generated: RotationHistory): RotationHistory => ({
           ...withOps(generated, op("append")),
           archive: [],
@@ -3850,6 +4311,7 @@ historyLaw({
         // Rotation reserves the sequences it seals in the floor file, which takes the place of an
         // empty directory at its path rather than leaving the sealed rows in chat.jsonl.
         name: "rows before a boundary past a floor directory",
+        enters: ["rotation at load", "rotation at load past a floor directory"],
         build: (generated: RotationHistory): RotationHistory => ({
           ...withOps(generated, op("append")),
           noChat: false,
@@ -3861,6 +4323,10 @@ historyLaw({
       },
       {
         name: "Number.MAX_SAFE_INTEGER sealed ahead of a lower sequence",
+        enters: [
+          "rotation at load",
+          "sealed rows hold Number.MAX_SAFE_INTEGER ahead of a lower sequence",
+        ],
         build: (generated: RotationHistory): RotationHistory =>
           sealedAtMax(
             generated,
@@ -3873,11 +4339,13 @@ historyLaw({
       // sequence is no safe integer (-1 compares below the maximum), and the maximum sealed twice.
       {
         name: "Number.MAX_SAFE_INTEGER sealed last",
+        enters: ["rotation at load"],
         build: (generated: RotationHistory): RotationHistory =>
           sealedAtMax(generated, line(MESSAGE), line(MESSAGE, { role: ASSISTANT })),
       },
       {
         name: "a line that is no row at Number.MAX_SAFE_INTEGER sealed ahead of a lower row",
+        enters: ["rotation at load", "sealed line that is no row"],
         build: (generated: RotationHistory): RotationHistory =>
           sealedAtMax(
             generated,
@@ -3889,6 +4357,7 @@ historyLaw({
       },
       {
         name: "Number.MAX_SAFE_INTEGER sealed ahead of a line that is no row with a lower sequence",
+        enters: ["rotation at load", "sealed line that is no row"],
         build: (generated: RotationHistory): RotationHistory =>
           sealedAtMax(
             generated,
@@ -3899,6 +4368,7 @@ historyLaw({
       },
       {
         name: "Number.MAX_SAFE_INTEGER sealed ahead of a row whose sequence is no safe integer",
+        enters: ["rotation at load"],
         build: (generated: RotationHistory): RotationHistory =>
           sealedAtMax(
             generated,
@@ -3911,6 +4381,12 @@ historyLaw({
         // sequence, so the row holds Number.MAX_SAFE_INTEGER; its crash-replay copy and a repaired
         // row hold it too.
         name: "a replay copy and a repaired row of the archive's row at Number.MAX_SAFE_INTEGER",
+        enters: [
+          "rotation at load",
+          "replay copy dropped",
+          "repaired row archived",
+          "sealed rows hold Number.MAX_SAFE_INTEGER twice",
+        ],
         build: (generated: RotationHistory): RotationHistory => ({
           ...withOps(generated, op("append", 0, "stale")),
           archive: [line(MESSAGE)],
@@ -3930,6 +4406,7 @@ historyLaw({
         // The key letter escaped (or the colon spaced): the provider read takes the row for the
         // boundary, so rotation must seal what precedes it.
         name: `rows before a ${form}`,
+        enters: ["rotation at load", "rotation at a respelled boundary"],
         build: (generated: RotationHistory): RotationHistory => ({
           ...withOps(generated, op("append")),
           archive: [],
@@ -3946,6 +4423,7 @@ historyLaw({
       })),
       {
         name: "an archive torn at its end, then a boundary appended",
+        enters: ["archive torn at its end", "boundary appended"],
         build: (generated: RotationHistory): RotationHistory => ({
           ...withOps(generated, op("append"), op("append", appendNamed("compaction boundary"))),
           archive: [line(MESSAGE)],
@@ -3958,6 +4436,7 @@ historyLaw({
     ],
   },
   resolve: resolveRotation,
+  reached: rotationReached,
   model: rotationModel,
   driver: (plan, observe) => driveOps(plan, observe, { reads: ["provider"], files: true }),
   check: checkRotation,
@@ -3988,6 +4467,7 @@ historyLaw({
     constructed: [
       {
         name: "a torn last line, then two appends",
+        enters: ["append after a torn last line"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append"), op("append", appendNamed("assistant text"))),
           noChat: false,
@@ -3997,6 +4477,7 @@ historyLaw({
       },
       {
         name: "appends with no history files, then after a restart",
+        enters: ["append to a missing or empty chat.jsonl"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append"), op("restart"), op("second append", 1)),
           archive: [],
@@ -4008,6 +4489,7 @@ historyLaw({
     ],
   },
   resolve: resolveOps,
+  reached: opsReached,
   model: () => null,
   driver: (plan, observe) => driveOps(plan, observe, { reads: [] }),
   check: (plan, observations) => {
@@ -4069,6 +4551,7 @@ historyLaw({
     constructed: [
       {
         name: "an append takes N, an older build removes N's row, deleteMessages removes the newest row left, a restart, an append",
+        enters: ["append after an older build removed the newest row"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(
             generated,
@@ -4088,12 +4571,14 @@ historyLaw({
       },
       {
         name: "an older build removes the newest row between two appends",
+        enters: ["append after an older build removed the newest row"],
         build: (generated: OpsHistory): OpsHistory =>
           withOps(generated, op("append"), op("remove newest"), op("append", 1)),
       },
       {
         // The stale sequence is the removed row's: only the live counter refuses it.
         name: "a stale sequence after an older build removed the newest row",
+        enters: ["append after an older build removed the newest row"],
         build: (generated: OpsHistory): OpsHistory =>
           withOps(
             generated,
@@ -4106,6 +4591,7 @@ historyLaw({
       {
         // The older build removes the second backend's row, which only its counter remembers.
         name: "the second backend appends around an older build's removal",
+        enters: ["append after an older build removed the newest row"],
         build: (generated: OpsHistory): OpsHistory =>
           withOps(
             generated,
@@ -4118,6 +4604,7 @@ historyLaw({
     ],
   },
   resolve: resolveOps,
+  reached: opsReached,
   model: () => null,
   driver: (plan, observe) => driveOps(plan, observe, { reads: [] }),
   check: (plan, observations) => {
@@ -4166,6 +4653,7 @@ historyLaw({
 const AUDITED_PATHS = [
   {
     name: "rows before a boundary, a boundary append, a restart and an append",
+    enters: ["rotation at load", "boundary appended", "append after a restart"],
     build: (generated: OpsHistory): OpsHistory => ({
       ...withOps(
         generated,
@@ -4181,6 +4669,7 @@ const AUDITED_PATHS = [
   },
   {
     name: "a torn last line, then appends",
+    enters: ["append after a torn last line"],
     build: (generated: OpsHistory): OpsHistory => ({
       ...withOps(generated, op("append"), op("append", appendNamed("assistant text"))),
       noChat: false,
@@ -4235,6 +4724,7 @@ historyLaw({
     constructed: AUDITED_PATHS,
   },
   resolve: resolveOps,
+  reached: opsReached,
   model: () => null,
   driver: (plan, observe) => driveOps(plan, observe, { reads: READS, audits: true }),
   check: (_plan, observations) =>
@@ -4272,6 +4762,7 @@ historyLaw({
     constructed: AUDITED_PATHS,
   },
   resolve: resolveOps,
+  reached: opsReached,
   model: () => null,
   driver: (plan, observe) => driveOps(plan, observe, { reads: READS, audits: true }),
   check: (_plan, observations) =>
@@ -4411,9 +4902,37 @@ function checkStops(observations: readonly Observation[], expected: ExpectedRead
   return pass;
 }
 
+const hasRows = (lines: readonly PlanLine[] | null): boolean =>
+  (lines ?? []).some((entry) => isRow(entry.kind));
+const stopReached = (plan: FilePlan): string[] => {
+  const archiveLast = plan.archive?.at(-1);
+  const chatLast = plan.chat?.at(-1);
+  const tornArchive = (plan.archiveTornEnd ?? false) && archiveLast !== undefined;
+  const lines = [...(plan.archive ?? []), ...(plan.chat ?? [])];
+  return [
+    ...(hasRows(plan.archive) && hasRows(plan.chat) ? ["rows in both files"] : []),
+    ...(tornArchive && isRow(archiveLast.kind) && hasRows(plan.chat)
+      ? ["a torn archive end's row before chat.jsonl's rows"]
+      : []),
+    ...([plan.archive, plan.chat].some(
+      (file) => file !== null && file.some((entry) => entry.bytes.length > 0) && !hasRows(file)
+    )
+      ? ["a file of lines but no rows"]
+      : []),
+    ...(tornArchive && !isRow(archiveLast.kind) ? ["a torn archive end that is no row"] : []),
+    ...(lines.some((entry) => entry.bytes.length >= SESSION_HISTORY_MAX_LINE_BYTES)
+      ? ["a line at the line limit or over it"]
+      : []),
+    ...(plan.tornEnd && chatLast !== undefined && isRow(chatLast.kind)
+      ? ["complete last row without a newline"]
+      : []),
+  ];
+};
+
 const STOP_CONSTRUCTED = [
   {
     name: "rows in the archive and chat.jsonl",
+    enters: ["rows in both files"],
     build: (generated: StopHistory): StopHistory => ({
       ...generated,
       archive: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
@@ -4427,6 +4946,7 @@ const STOP_CONSTRUCTED = [
   {
     // iterateForward hands a last line without a newline to the visitor in a call of its own.
     name: "an archive torn after a row, then chat.jsonl's rows",
+    enters: ["rows in both files", "a torn archive end's row before chat.jsonl's rows"],
     build: (generated: StopHistory): StopHistory => ({
       ...generated,
       archive: [line(MESSAGE, { role: USER }), line(MESSAGE, { role: ASSISTANT })],
@@ -4440,6 +4960,7 @@ const STOP_CONSTRUCTED = [
   {
     // An archive of lines that are no row, ahead of a chat.jsonl of rows.
     name: "an archive of lines but no rows",
+    enters: ["a file of lines but no rows"],
     build: (generated: StopHistory): StopHistory => ({
       ...generated,
       archive: [line(formNamed("malformed JSON")), line(formNamed("non-message JSON"))],
@@ -4473,6 +4994,7 @@ historyLaw({
     constructed: STOP_CONSTRUCTED,
   },
   resolve: resolveStop,
+  reached: stopReached,
   model: (plan) => expectedReads(modelLines(plan), plan),
   driver: driveStops,
   check: (_plan, observations, expected) => checkStops(observations, expected),
@@ -4519,6 +5041,24 @@ const resolveModes = (history: ModeHistory): ModePlan => ({
   batch: history.batch,
 });
 
+function modesReached(plan: ModePlan): string[] {
+  const [first] = plan.ops;
+  const cut =
+    first.kind === "partial truncation" && (plan.archive ?? []).some((line) => isRow(line.kind));
+  return [
+    ...opsReached(plan),
+    ...(plan.batch &&
+    first.kind === "append" &&
+    !first.second &&
+    (plan.chat === null || plan.chat.length === 0)
+      ? ["batch append to a missing or empty chat.jsonl"]
+      : []),
+    ...(cut ? ["truncateHistory below 1.0 of an archive"] : []),
+    ...(cut && plan.chat === null
+      ? ["truncateHistory below 1.0 of an archive without chat.jsonl"]
+      : []),
+  ];
+}
 /** Rows in the archive for a partial truncation to cut: it keeps the newer ones. */
 const ARCHIVED_ROWS = [
   line(MESSAGE, { role: USER }),
@@ -4540,6 +5080,7 @@ const cutsTheArchive = (generated: ModeHistory, noChat: boolean): ModeHistory =>
 const MODE_PATHS = [
   {
     name: "appends that create chat.jsonl, then a boundary append that makes the archive",
+    enters: ["append to a missing or empty chat.jsonl", "boundary appended"],
     build: (generated: ModeHistory): ModeHistory => ({
       ...withOps(
         generated,
@@ -4569,6 +5110,10 @@ const MODE_PATHS = [
   {
     // appendChat's atomic branch writes chat.jsonl whole, so the batch's first row creates it.
     name: "batch appends that create chat.jsonl",
+    enters: [
+      "append to a missing or empty chat.jsonl",
+      "batch append to a missing or empty chat.jsonl",
+    ],
     build: (generated: ModeHistory): ModeHistory => ({
       ...withOps(generated, op("append"), op("append", appendNamed("assistant text"))),
       archive: [],
@@ -4582,10 +5127,15 @@ const MODE_PATHS = [
   },
   {
     name: "truncateHistory below 1.0 of an archive and chat.jsonl",
+    enters: ["truncateHistory below 1.0 of an archive"],
     build: (generated: ModeHistory): ModeHistory => cutsTheArchive(generated, false),
   },
   {
     name: "truncateHistory below 1.0 of an archive without chat.jsonl",
+    enters: [
+      "truncateHistory below 1.0 of an archive",
+      "truncateHistory below 1.0 of an archive without chat.jsonl",
+    ],
     build: (generated: ModeHistory): ModeHistory => cutsTheArchive(generated, true),
   },
 ];
@@ -4639,6 +5189,7 @@ historyLaw({
     constructed: MODE_PATHS,
   },
   resolve: resolveModes,
+  reached: modesReached,
   model: () => null,
   driver: (plan, observe) =>
     driveOps(plan, observe, { reads: READS, modes: true, batch: plan.batch }),
@@ -4681,6 +5232,31 @@ function resolveReclaim(history: ReclaimHistory): ReclaimPlan {
     batch: history.batch && last.kind === "append" && !last.second,
   };
 }
+
+/** Where the reclaim landed in the last op, from its record. */
+function reclaimStates(plan: ReclaimPlan, trace: readonly Observation[]): string[] {
+  const index = plan.ops.length - 1;
+  const record = observed(trace, `op ${index}: reclaim`) as ReclaimRecord | undefined;
+  if (!record?.reclaimed) return ["reclaim never reached"];
+  const op = plan.ops[index];
+  const when = record.changedBefore ? "after" : "before";
+  if (op.kind === "restart") return ["rotation at load reclaimed"];
+  if (op.kind === "removal") return [`removal reclaimed ${when} it changed the files`];
+  if (op.kind === "append") {
+    const kind = plan.batch ? "batch append" : op.boundary ? "boundary append" : "append";
+    return [`${kind} reclaimed ${when} it changed the files`];
+  }
+  return [];
+}
+
+/**
+ * Truncate recovery stats the archive's tombstone and its marker at once (Promise.all), so either
+ * may be the call a reclaim follows; a reclaim after either is named as one call.
+ */
+const truncateArtifactStat = (call: string): string =>
+  /^promises\.stat chat-archive\.jsonl\.truncate(\.json)?$/.test(call)
+    ? "promises.stat of the truncate tombstone or marker"
+    : call;
 
 /** The outcome of op `index`, wherever its kind records it. */
 function opOutcome(
@@ -4784,17 +5360,31 @@ historyLaw({
   histories: {
     arbitrary: reclaimHistory,
     runs: 10,
+    missed: "reclaim never reached",
+    generatedReach: ["a reclaim happened"],
     constructed: [
       {
         name: "an append reclaimed before it writes",
+        enters: [
+          "append reclaimed before it changed the files",
+          "reclaimed after promises.stat of the truncate tombstone or marker",
+        ],
         build: (generated: ReclaimHistory) => reclaimAt(generated, 10, op("append")),
       },
       {
         name: "an append reclaimed after its row, before its receipt",
+        enters: [
+          "append reclaimed after it changed the files",
+          "reclaimed after promises.stat chat.jsonl",
+        ],
         build: (generated: ReclaimHistory) => reclaimAt(generated, 21, op("append")),
       },
       {
         name: "a batch append reclaimed before it replaces chat.jsonl",
+        enters: [
+          "batch append reclaimed before it changed the files",
+          "reclaimed after promises.readFile chat.jsonl",
+        ],
         build: (generated: ReclaimHistory) => ({
           ...reclaimAt(generated, BATCH_AT, op("append")),
           batch: true,
@@ -4802,6 +5392,10 @@ historyLaw({
       },
       {
         name: "a batch append reclaimed after it replaced chat.jsonl",
+        enters: [
+          "batch append reclaimed after it changed the files",
+          "reclaimed after promises.stat chat.jsonl",
+        ],
         build: (generated: ReclaimHistory) => ({
           ...reclaimAt(generated, BATCH_AT + 2, op("append")),
           batch: true,
@@ -4809,10 +5403,18 @@ historyLaw({
       },
       {
         name: "deleteMessages reclaimed before it writes",
+        enters: [
+          "removal reclaimed before it changed the files",
+          "reclaimed after promises.readFile chat.jsonl",
+        ],
         build: (generated: ReclaimHistory) => reclaimAt(generated, 12, op("deleteMessages")),
       },
       {
         name: "deleteMessages reclaimed before it unlinks a linked floor file",
+        enters: [
+          "removal reclaimed before it changed the files",
+          "reclaimed after promises.lstat history-sequence-floor.json",
+        ],
         build: (generated: ReclaimHistory) => ({
           ...reclaimAt(generated, 18, op("deleteMessages")),
           floor: floorNamed("a symlink"),
@@ -4820,6 +5422,10 @@ historyLaw({
       },
       {
         name: "deleteMessages reclaimed before it removes a floor directory",
+        enters: [
+          "removal reclaimed before it changed the files",
+          "reclaimed after promises.lstat history-sequence-floor.json",
+        ],
         build: (generated: ReclaimHistory) => ({
           ...reclaimAt(generated, 18, op("deleteMessages")),
           floor: floorNamed("a directory"),
@@ -4827,6 +5433,10 @@ historyLaw({
       },
       {
         name: "truncateHistory reclaimed before it renames the archive",
+        enters: [
+          "removal reclaimed before it changed the files",
+          "reclaimed after writeFileAtomic chat-archive.jsonl.truncate.json",
+        ],
         build: (generated: ReclaimHistory) => ({
           ...reclaimAt(generated, 26, op("truncateHistory")),
           archive: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT })],
@@ -4835,27 +5445,51 @@ historyLaw({
       },
       {
         name: "truncateHistory reclaimed before it writes",
+        enters: [
+          "removal reclaimed before it changed the files",
+          "reclaimed after promises.readFile chat-archive.jsonl",
+        ],
         build: (generated: ReclaimHistory) => reclaimAt(generated, 12, op("truncateHistory")),
       },
       {
         name: "deleteMessages reclaimed after its compaction fence, before its rewrite",
+        enters: [
+          "removal reclaimed before it changed the files",
+          "reclaimed after promises.rm continuous-compaction-generation.continuous-<id>",
+        ],
         build: (generated: ReclaimHistory) => reclaimAt(generated, 26, op("deleteMessages")),
       },
       {
         name: "truncateAfterMessage reclaimed after its compaction fence, before its rewrite",
+        enters: [
+          "removal reclaimed before it changed the files",
+          "reclaimed after promises.rm continuous-compaction-generation.continuous-<id>",
+        ],
         build: (generated: ReclaimHistory) => reclaimAt(generated, 23, op("truncateAfterMessage")),
       },
       {
         name: "truncateHistory reclaimed after its compaction fence, before its rewrite",
+        enters: [
+          "removal reclaimed before it changed the files",
+          "reclaimed after promises.rm continuous-compaction-generation.continuous-<id>",
+        ],
         build: (generated: ReclaimHistory) => reclaimAt(generated, 23, op("truncateHistory")),
       },
       {
         name: "a boundary append reclaimed before its rotation writes the floor",
+        enters: [
+          "boundary append reclaimed after it changed the files",
+          "reclaimed after promises.stat chat-archive.jsonl",
+        ],
         build: (generated: ReclaimHistory) =>
           reclaimAt(generated, 28, op("append", appendNamed("compaction boundary"))),
       },
       {
         name: "a reset boundary append reclaimed before its compaction fence writes",
+        enters: [
+          "boundary append reclaimed before it changed the files",
+          "reclaimed after promises.rename history-append-provenance.json.<id>.tmp",
+        ],
         build: (generated: ReclaimHistory) => ({
           ...reclaimAt(generated, 7, op("append", appendNamed("reset boundary"))),
           chat: [],
@@ -4863,6 +5497,10 @@ historyLaw({
       },
       {
         name: "a restart's first provider read reclaimed while it rotates",
+        enters: [
+          "rotation at load reclaimed",
+          "reclaimed after promises.stat of the truncate tombstone or marker",
+        ],
         build: (generated: ReclaimHistory) => ({
           ...reclaimAt(generated, 12, op("restart")),
           chat: [line(MESSAGE), line(COMPACTION_BOUNDARY), line(MESSAGE, { role: ASSISTANT })],
@@ -4871,6 +5509,19 @@ historyLaw({
     ],
   },
   resolve: resolveReclaim,
+  reached: (plan, trace) => {
+    const states = reclaimStates(plan, trace);
+    const record = observed(trace, `op ${plan.ops.length - 1}: reclaim`) as
+      | ReclaimRecord
+      | undefined;
+    return [
+      ...opsReached(plan),
+      ...states,
+      ...(record?.reclaimed
+        ? ["a reclaim happened", `reclaimed after ${truncateArtifactStat(String(record.after))}`]
+        : []),
+    ];
+  },
   model: () => null,
   driver: (plan, observe) =>
     driveOps(plan, observe, { reads: [], reclaim: { at: plan.at, batch: plan.batch } }),
@@ -5127,6 +5778,26 @@ async function driveFault(
   }
 }
 
+const isAppendCall = (call: FaultCall) => !(READS as readonly string[]).includes(call);
+
+function faultStates(plan: FaultPlan, trace: readonly Observation[]): string[] {
+  const record = observed(trace, "fault") as FaultRecord | undefined;
+  const outcome = observed(trace, "faulted") as Outcome<unknown> | undefined;
+  if (!record?.landed || !outcome) return ["fault never reached"];
+  if (plan.mode !== "fail")
+    return [`a ${plan.call === "provider" ? "provider" : "window"} read's file swapped`];
+  const kind = isAppendCall(plan.call) ? "append" : "read";
+  return [`a failed ${kind} returned ${"ok" in outcome ? "its result" : "Err"}`];
+}
+
+/** The kind of fault each landed state's prefix names; the generated histories reach each kind. */
+const FAULT_KINDS: Readonly<Record<string, string>> = {
+  "a failed read": "a read failed",
+  "a failed append": "an append failed",
+  "a provider read's file swapped": "a read's file swapped",
+  "a window read's file swapped": "a read's file swapped",
+};
+
 function checkFault(plan: FaultPlan, observations: readonly Observation[]): Verdict {
   const record = observed(observations, "fault") as FaultRecord | undefined;
   const outcome = observed(observations, "faulted") as Outcome<unknown> | undefined;
@@ -5214,9 +5885,15 @@ historyLaw({
   histories: {
     arbitrary: faultHistory,
     runs: 10,
+    missed: "fault never reached",
+    generatedReach: ["a read failed", "an append failed", "a read's file swapped"],
     constructed: [
       {
         name: "a provider read whose rotation at load fails",
+        enters: [
+          "a failed read returned its result",
+          "fault at handle.writeFile chat-archive.jsonl",
+        ],
         build: (generated: FaultHistory) => ({
           ...faultAt(generated, "provider", "fail", 34),
           chat: [line(MESSAGE), line(COMPACTION_BOUNDARY), line(MESSAGE, { role: ASSISTANT })],
@@ -5224,18 +5901,26 @@ historyLaw({
       },
       {
         name: "a last-messages read whose chat.jsonl stat fails",
-        build: (generated: FaultHistory) => faultAt(generated, "last", "fail", 4),
+        enters: ["a failed read returned Err", "fault at handle.stat chat.jsonl"],
+        // Call 6 is the read's stat of chat.jsonl; the oracle's 4 faulted the truncate marker's stat.
+        build: (generated: FaultHistory) => faultAt(generated, "last", "fail", 6),
       },
       {
         name: "an append whose chat.jsonl write fails",
+        enters: ["a failed append returned Err", "fault at promises.appendFile chat.jsonl"],
         build: (generated: FaultHistory) => faultAt(generated, "append", "fail", 24),
       },
       {
         name: "an append whose stat of chat.jsonl fails in its sequence scan",
+        enters: ["a failed append returned Err", "fault at promises.stat chat.jsonl"],
         build: (generated: FaultHistory) => faultAt(generated, "append", "fail", 15),
       },
       {
         name: "an append whose floor read fails under a full floor",
+        enters: [
+          "a failed append returned Err",
+          "fault at promises.open history-sequence-floor.json",
+        ],
         build: (generated: FaultHistory) => ({
           ...faultAt(generated, "append", "fail", 19),
           floor: floorNamed("2^53"),
@@ -5243,6 +5928,10 @@ historyLaw({
       },
       {
         name: "an append whose floor stat fails under a full floor",
+        enters: [
+          "a failed append returned Err",
+          "fault at handle.stat history-sequence-floor.json",
+        ],
         build: (generated: FaultHistory) => ({
           ...faultAt(generated, "append", "fail", 20),
           floor: floorNamed("2^53"),
@@ -5250,6 +5939,10 @@ historyLaw({
       },
       {
         name: "an append whose floor read fails after its open under a full floor",
+        enters: [
+          "a failed append returned Err",
+          "fault at handle.read history-sequence-floor.json",
+        ],
         build: (generated: FaultHistory) => ({
           ...faultAt(generated, "append", "fail", 21),
           floor: floorNamed("2^53"),
@@ -5257,14 +5950,20 @@ historyLaw({
       },
       {
         name: "an append whose receipt write fails",
+        enters: [
+          "a failed append returned its result",
+          "fault at handle.writeFile history-append-provenance.json.<id>.tmp",
+        ],
         build: (generated: FaultHistory) => faultAt(generated, "append", "fail", 7),
       },
       {
         name: "chat.jsonl replaced during a provider read",
+        enters: ["a provider read's file swapped", "fault at replace after read 1 of chat.jsonl"],
         build: (generated: FaultHistory) => faultAt(generated, "provider", "replace", 1),
       },
       {
         name: "chat.jsonl resized during a window read",
+        enters: ["a window read's file swapped", "fault at resize after read 1 of chat.jsonl"],
         build: (generated: FaultHistory) => faultAt(generated, "window", "resize", 1),
       },
       {
@@ -5272,11 +5971,22 @@ historyLaw({
         // only a missing file may be skipped there, or the read returns no rows as Ok. Last in the
         // list, so no seeded draw moves.
         name: "a full read whose open of chat.jsonl fails",
+        enters: ["a failed read returned Err", "fault at promises.open chat.jsonl"],
         build: (generated: FaultHistory) => faultAt(generated, "full", "fail", 5),
       },
     ],
   },
   resolve: resolveFault,
+  reached: (plan, trace) => [
+    ...faultStates(plan, trace),
+    ...((observed(trace, "fault") as FaultRecord | undefined)?.landed
+      ? [`fault at ${String((observed(trace, "fault") as FaultRecord).landed)}`]
+      : []),
+    ...faultStates(plan, trace).flatMap((state) => {
+      const kind = Object.entries(FAULT_KINDS).find(([prefix]) => state.startsWith(prefix));
+      return kind ? [kind[1]] : [];
+    }),
+  ],
   model: () => null,
   driver: (plan, observe) => driveFault(plan, observe),
   check: (plan, observations) => checkFault(plan, observations),

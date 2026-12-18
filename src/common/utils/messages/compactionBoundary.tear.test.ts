@@ -1,14 +1,12 @@
-// Property test (tear pbt under bun test) of the two durable-boundary predicates every history
-// read starts from, ported from the historyLoad oracle's rows law ("the latest durable boundary
+// Exhaustive table test of the two durable-boundary predicates every history read starts from,
+// ported from the historyLoad oracle's rows law ("the latest durable boundary
 // (an assistant row with compactionBoundary: true, compacted of true, user, idle or heartbeat and
 // a positive integer epoch, or an assistant row with contextBoundaryKind: \"reset\")").
 // Authority: compactionBoundary.ts isDurableCompactionBoundaryMarker ("malformed persisted
 // boundary metadata should be ignored, not crash request assembly") and
 // isDurableContextResetBoundaryMarker; historyService.test.ts "does not treat malformed
 // compactionBoundary rows as structural boundaries".
-import { expect } from "bun:test";
-import { gen, property } from "@anomaly/tear/pbt";
-import { propTest } from "@anomaly/tear/pbt/bun";
+import { expect, test } from "bun:test";
 import type { MuxMessage } from "@/common/types/message";
 import {
   isDurableCompactionBoundaryMarker,
@@ -50,9 +48,6 @@ const KINDS = [
   { value: undefined, ok: false },
 ] as const;
 
-const pick = <T>(list: readonly T[]) =>
-  gen.int({ min: 0, max: list.length - 1 }).map((i) => list[i]);
-
 /** A row as a read parses it: the role and metadata are whatever the line held. */
 function message(role: string, metadata: Record<string, unknown> | undefined): MuxMessage {
   const defined = metadata
@@ -63,48 +58,46 @@ function message(role: string, metadata: Record<string, unknown> | undefined): M
   return row as unknown as MuxMessage;
 }
 
-propTest(
-  "a compaction boundary is durable exactly when assistant, flagged, compacted and at a positive epoch",
-  { seed: 1, maxRuns: 400 },
-  property(
-    pick(ROLES),
-    pick(BOUNDARY_FLAGS),
-    pick(COMPACTED),
-    pick(EPOCHS),
-    gen.bool(),
-    (role, flag, compacted, epoch, noMetadata, cx) => {
-      const row = message(
-        role,
-        noMetadata
-          ? undefined
-          : {
-              compactionBoundary: flag.value,
-              compacted: compacted.value,
-              compactionEpoch: epoch.value,
-            }
-      );
-      const owed = !noMetadata && role === "assistant" && flag.ok && compacted.ok && epoch.ok;
-      cx.collect(owed ? "durable" : "not durable");
-      expect(isDurableCompactionBoundaryMarker(row), "durable compaction boundary").toBe(owed);
-    }
-  ).example(["assistant", BOUNDARY_FLAGS[0], COMPACTED[3], EPOCHS[1], false])
-);
+// Every combination, not a sample: 3 roles x 4 flags x 7 compacted values x 9 epochs, each with
+// and without metadata, is 1512 rows, which take milliseconds.
+test("a compaction boundary is durable exactly when assistant, flagged, compacted and at a positive epoch", () => {
+  let cases = 0;
+  for (const role of ROLES)
+    for (const flag of BOUNDARY_FLAGS)
+      for (const compacted of COMPACTED)
+        for (const epoch of EPOCHS)
+          for (const noMetadata of [false, true]) {
+            const row = message(
+              role,
+              noMetadata
+                ? undefined
+                : {
+                    compactionBoundary: flag.value,
+                    compacted: compacted.value,
+                    compactionEpoch: epoch.value,
+                  }
+            );
+            const owed = !noMetadata && role === "assistant" && flag.ok && compacted.ok && epoch.ok;
+            expect(
+              isDurableCompactionBoundaryMarker(row),
+              `durable compaction boundary: ${JSON.stringify({ role, flag: String(flag.value), compacted: String(compacted.value), epoch: String(epoch.value), noMetadata })}`
+            ).toBe(owed);
+            cases++;
+          }
+  expect(cases, "every combination is checked").toBe(1512);
+  // The read paths call the compaction predicate with no message (an unreadable row).
+  expect(isDurableCompactionBoundaryMarker(undefined), "undefined is no boundary").toBe(false);
+});
 
-propTest(
-  "a reset boundary is durable exactly when an assistant row holds the reset kind",
-  { seed: 1, maxRuns: 100 },
-  property(pick(ROLES), pick(KINDS), gen.bool(), (role, kind, noMetadata) => {
-    const row = message(role, noMetadata ? undefined : { contextBoundaryKind: kind.value });
-    const owed = !noMetadata && role === "assistant" && kind.ok;
-    expect(isDurableContextResetBoundaryMarker(row), "durable reset boundary").toBe(owed);
-  }).example(["assistant", KINDS[0], false])
-);
-
-// The read paths call the compaction predicate with no message (an unreadable row).
-propTest(
-  "no message is no compaction boundary",
-  { seed: 1, maxRuns: 1 },
-  property(gen.constant(undefined), (none) => {
-    expect(isDurableCompactionBoundaryMarker(none), "undefined is no boundary").toBe(false);
-  })
-);
+test("a reset boundary is durable exactly when an assistant row holds the reset kind", () => {
+  for (const role of ROLES)
+    for (const kind of KINDS)
+      for (const noMetadata of [false, true]) {
+        const row = message(role, noMetadata ? undefined : { contextBoundaryKind: kind.value });
+        const owed = !noMetadata && role === "assistant" && kind.ok;
+        expect(
+          isDurableContextResetBoundaryMarker(row),
+          `durable reset boundary: ${JSON.stringify({ role, kind: String(kind.value), noMetadata })}`
+        ).toBe(owed);
+      }
+});

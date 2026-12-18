@@ -190,13 +190,12 @@ propTest(
     gen.int({ min: 1, max: 1_000_000 }),
     gen.tuple(gen.int({ min: 0, max: 1000 }), gen.int({ min: 0, max: 1000 })),
     (seed, cuts, cx) => {
-      let taken = 0;
       for (const row of generateRows(mulberry32(seed), { oversized: false, adversarial: true })) {
         const bytes = Buffer.from(row);
         const text = bytes.toString("utf8");
         const fast = readPlainHistoryRow(text, segmentsOf(bytes, cuts), bytes.length);
+        cx.collect(fast === null ? "a row declined" : "a row taken");
         if (fast === null) continue;
-        taken++;
         expect(typeof fast, "the fast path returns null or a message").toBe("object");
         expect(
           isDurableContextBoundaryMarker(fast) || isManualHistoryReset(fast, false),
@@ -206,7 +205,11 @@ propTest(
           classifyHistoryScanRow(text, freshProbe())!
         );
       }
-      cx.collect(taken > 0 ? "rows taken" : "none taken");
     }
-  ).example([1, [250, 750]])
+  )
+    .example([1, [250, 750]])
+    // Both outcomes must occur, or the property judges nothing (a fast path that declines every
+    // row passes every assertion above).
+    .cover("a row taken", 0)
+    .cover("a row declined", 0)
 );
