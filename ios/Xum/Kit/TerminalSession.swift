@@ -28,11 +28,20 @@ import UIKit
         let body: JSONValue = ["sessionId": .string(id)]
         defer {
             _ = view.resignFirstResponder()
-            view.isUserInteractionEnabled = false
+            view.terminalDelegate = nil
+            view.inputAccessoryView = nil
+            view.inputView = UIView(frame: .zero)
+            view.allowMouseReporting = false
+            view.isUserInteractionEnabled = true
             view.updateUiClosed()
             writes.continuation.finish()
         }
         do {
+            for await _ in writes.stream {
+                try await sendPendingSize(client, id)
+                if size == nil { break }
+            }
+            try Task.checkCancellation()
             let code = try await withThrowingTaskGroup(of: Int.self) { group in
                 group.addTask { try await self.read(client, body) }
                 group.addTask { try await self.write(client, id) }
@@ -62,8 +71,6 @@ import UIKit
             case (.connecting, "screenState"):
                 view.feed(text: data)
                 status = .live
-                let terminal = view.getTerminal()
-                sizeChanged(source: view, newCols: terminal.cols, newRows: terminal.rows)
                 view.isUserInteractionEnabled = true
                 _ = view.becomeFirstResponder()
             case (.live, "output"): view.feed(text: data)
@@ -73,15 +80,18 @@ import UIKit
         throw URLError(.networkConnectionLost)
     }
 
+    private func sendPendingSize(_ client: APIClient, _ id: String) async throws {
+        try Task.checkCancellation()
+        guard let size else { return }
+        self.size = nil
+        try await client.call("terminal/resize", [
+            "sessionId": .string(id), "cols": .number(Double(size.cols)), "rows": .number(Double(size.rows)),
+        ])
+    }
+
     private func write(_ client: APIClient, _ id: String) async throws -> Int {
         for await _ in writes.stream {
-            try Task.checkCancellation()
-            if let size {
-                self.size = nil
-                try await client.call("terminal/resize", [
-                    "sessionId": .string(id), "cols": .number(Double(size.cols)), "rows": .number(Double(size.rows)),
-                ])
-            }
+            try await sendPendingSize(client, id)
             try Task.checkCancellation()
             if !input.isEmpty {
                 let data = input
@@ -99,7 +109,7 @@ import UIKit
     }
 
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-        guard status == .live, newCols > 0, newRows > 0 else { return }
+        guard newCols > 0, newRows > 0 else { return }
         size = (newCols, newRows)
         writes.continuation.yield()
     }

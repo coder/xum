@@ -11,16 +11,25 @@ struct TerminalSessionTests {
         let release = AsyncStream<Void>.makeStream()
         var writes: [JSONValue] = []
         var sizes: [JSONValue] = []
+        var sizeAtAttach: JSONValue?
 
         var client: APIClient {
             let transport = HTTPTransport(stream: { request in
-                let stream = request.url?.lastPathComponent == "attach" ? self.output.stream : self.exit.stream
+                let stream = await self.open(request)
                 return (stream, Self.response(request))
             }, send: { request in
                 try await self.accept(request)
                 return (Data(), Self.response(request))
             })
             return APIClient(baseURL: URL(string: "http://127.0.0.1:1/")!, credential: nil, transport: transport)
+        }
+
+        func open(_ request: URLRequest) -> AsyncThrowingStream<Data, Error> {
+            if request.url?.lastPathComponent == "attach" {
+                sizeAtAttach = sizes.last
+                return output.stream
+            }
+            return exit.stream
         }
 
         nonisolated static func response(_ request: URLRequest) -> HTTPURLResponse {
@@ -48,13 +57,14 @@ struct TerminalSessionTests {
         let shell = Shell(), session = TerminalSession()
         let task = Task { await session.connect(client: shell.client, id: "chosen") }
         defer { task.cancel() }
-        session.view.resize(cols: 80, rows: 24)
+        session.view.resize(cols: 44, rows: 21)
         session.view.send(txt: "before attachment")
         try shell.emit("screenState", "start")
         try shell.emit("output", "\u{1B}[32m✓\u{1B}[0m\u{1B}[6n")
         func screen() -> String { String(decoding: session.view.getTerminal().getBufferAsData(), as: UTF8.self) }
         await eventually { screen().contains("start✓") }
         #expect(screen().contains("start✓"))
+        #expect(shell.sizeAtAttach == ["sessionId": "chosen", "cols": 44, "rows": 21])
         session.view.send(txt: "echo ")
         await eventually { !shell.writes.isEmpty }
         session.view.send(txt: "café")
@@ -67,13 +77,15 @@ struct TerminalSessionTests {
         shell.exit.continuation.yield(Data("event: message\ndata: 7\n\n".utf8))
         await task.value
         #expect(session.status == .exited(7))
-        #expect(!session.view.isUserInteractionEnabled)
+        #expect(session.view.isUserInteractionEnabled)
+        #expect(session.view.inputAccessoryView == nil)
     }
 
     @Test func droppedStreamCancelsOutstandingInputWithoutSendingTheQueuedReturn() async throws {
         let shell = Shell(), session = TerminalSession()
         let task = Task { await session.connect(client: shell.client, id: "a") }
         defer { task.cancel() }
+        session.view.resize(cols: 46, rows: 24)
         try shell.emit("screenState", "")
         await eventually { session.status == .live }
         session.view.send(txt: "ls")
@@ -83,6 +95,7 @@ struct TerminalSessionTests {
         await task.value
         guard case .disconnected = session.status else { Issue.record("Expected disconnection"); return }
         #expect(shell.writes == [["sessionId": "a", "data": "ls"]])
-        #expect(!session.view.isUserInteractionEnabled)
+        #expect(session.view.isUserInteractionEnabled)
+        #expect(session.view.inputAccessoryView == nil)
     }
 }
