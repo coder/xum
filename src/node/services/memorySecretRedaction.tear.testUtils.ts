@@ -636,15 +636,42 @@ export interface Planned {
   shape?: Shape;
   lead?: string;
 }
+/** A line as a note of `layers` JSON layers writes it; `index` tags its secret. */
+export function planLine(l: Line, index: number, layers: number): Planned {
+  if (l.kind === "prose") return { text: l.i < 0 ? ANY_ORDINARY[-1 - l.i] : PROSE[l.i] };
+  const shape = SHAPES[l.s];
+  const secret = secretFor(shape, l.body, index);
+  const render = layers > 0 && shape.escaped ? shape.escaped : shape.render;
+  const lead = l.lead < 0 ? ALL_LEADS[-1 - l.lead] : LEADS[l.lead];
+  return { text: lead + render(secret), secret, shape, lead };
+}
 export function plan(lines: Line[], layers: number): Planned[] {
-  return lines.map((l, index) => {
-    if (l.kind === "prose") return { text: l.i < 0 ? ANY_ORDINARY[-1 - l.i] : PROSE[l.i] };
-    const shape = SHAPES[l.s];
-    const secret = secretFor(shape, l.body, index);
-    const render = layers > 0 && shape.escaped ? shape.escaped : shape.render;
-    const lead = l.lead < 0 ? ALL_LEADS[-1 - l.lead] : LEADS[l.lead];
-    return { text: lead + render(secret), secret, shape, lead };
-  });
+  return lines.map((l, index) => planLine(l, index, layers));
+}
+
+// The one shape whose value, in a note escaped twice, reads on past its line into the lines below
+// it, up to the quote before a curl cookie's header name (the oracle's readsOnBelow), and the curl
+// cookie whose single-quoted argument opens right before that name.
+export const READS_ON_BELOW =
+  "single-quoted curl cookie holding a key whose quoted value opens behind its argument's close and a double quote";
+export const NAME_AT_ARGUMENT_QUOTE =
+  "single-quoted curl cookie holding a key whose quoted value opens at the close of a segment glued behind its argument's close";
+/**
+ * The secrets that "secrets go" does not promise (its limit, the oracle's unpromisedSecrets): a curl
+ * cookie whose single-quoted argument opens right before the header's name, on a line below
+ * READS_ON_BELOW in a note escaped twice. The value above closes at that quote and takes the
+ * header's name, so the curl cookie's value stays, as on main (#8356's class). Everywhere else such
+ * a curl cookie's value must go.
+ */
+export function unpromisedSecrets(lines: readonly Planned[], layers: number): string[] {
+  const unpromised: string[] = [];
+  let open = false;
+  for (const line of lines) {
+    if (!line.shape || line.secret === undefined) continue;
+    if (open && line.shape.nameAtArgumentQuote === true) unpromised.push(line.secret);
+    open ||= layers === 2 && line.shape.name === READS_ON_BELOW;
+  }
+  return unpromised;
 }
 export const note = gen.record({
   lines: gen.array(line, { minLength: 1, maxLength: 6 }),

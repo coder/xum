@@ -12,7 +12,12 @@ import {
   redactSecretLike,
   redactWithinCap,
 } from "./memorySecretRedaction";
-import { SHAPES } from "./memorySecretRedaction.tear.testUtils";
+import {
+  COOKIE_BEHIND_KEYS,
+  NAME_AT_ARGUMENT_QUOTE,
+  READS_ON_BELOW,
+  SHAPES,
+} from "./memorySecretRedaction.tear.testUtils";
 
 const SEED = { seed: 1, maxRuns: 10 };
 const M = "[redacted]";
@@ -401,4 +406,86 @@ propTest(
   })
     .example(["\u2028", false])
     .example(["\u2029", true])
+);
+
+// #8356's class (the oracle's ABOVE_A_NAME_AT_ARGUMENT_QUOTE histories of "secrets go"): a curl
+// cookie whose single-quoted argument opens right before the header's name, below a cookie header
+// behind a key's value of punctuation or below another such curl cookie, at every layer, and below
+// READS_ON_BELOW escaped once: there its value must go (PR 8682 ended the key's value above before
+// its line). Escaped twice below READS_ON_BELOW, the value above reads on to the argument's quote
+// and takes the header's name; the law does not promise that curl cookie's value (its limit), and
+// every other secret must still go.
+const ABOVE_A_NAME_AT_ARGUMENT_QUOTE: Array<{ above: string; layers: number; readsOn: boolean }> = [
+  ...[...COOKIE_BEHIND_KEYS, NAME_AT_ARGUMENT_QUOTE].flatMap((above) =>
+    [0, 1, 2].map((layers) => ({ above, layers, readsOn: false }))
+  ),
+  { above: READS_ON_BELOW, layers: 2, readsOn: true },
+  { above: READS_ON_BELOW, layers: 1, readsOn: false },
+];
+propTest(
+  "constructed: a curl cookie whose argument opens at its header's name below a value goes",
+  SEED,
+  property(gen.constant(0), () => {
+    for (const { above, layers, readsOn } of ABOVE_A_NAME_AT_ARGUMENT_QUOTE) {
+      const lines = linesOfShapes([above, NAME_AT_ARGUMENT_QUOTE], layers);
+      const [aboveSecret, curlSecret] = lines.flatMap((l) => (l.secret ? [l.secret] : []));
+      const out = redactSecretLike(enc(lines.map((l) => l.text).join("\n"), layers));
+      // An unpromised secret that stays is not read as a run of a promised one.
+      const shown = readsOn ? out.split(curlSecret).join(" ") : out;
+      expect(
+        leak(shown, readsOn ? [aboveSecret] : [aboveSecret, curlSecret]),
+        `below ${above}, escaped ${layers}: ${JSON.stringify(out)}`
+      ).toBeUndefined();
+    }
+  })
+);
+
+// The escaped laws' constructed histories, escaped once, twice and as a JSON object's value.
+const ESCAPE: Array<[string, (t: string) => string]> = [
+  ["escaped once", (t) => JSON.stringify(t)],
+  ["escaped twice", (t) => JSON.stringify(JSON.stringify(t))],
+  ["a JSON object's value", (t) => JSON.stringify({ output: t })],
+];
+
+// "escaped redaction stays": a curl cookie with a header name glued behind its quote, over another
+// curl cookie. The marker that the decoded reading writes joins the two lines' frames, and a second
+// reading takes more of them, which the rounds of redactSecretLike take at once.
+propTest(
+  "constructed: an escaped glued header over a curl cookie redacts to a text a second redaction keeps",
+  SEED,
+  property(gen.int({ min: 0, max: ESCAPE.length - 1 }), (e) => {
+    const text = [
+      shape("curl cookie with a header name glued behind its quote").render(
+        secretOf("x", BODIES[0], 0)
+      ),
+      shape("curl cookie").render(secretOf("x", BODIES[1], 1)),
+    ].join("\n");
+    const raw = redactSecretLike(text);
+    expect(redactSecretLike(raw), "the raw note is in the domain").toBe(raw);
+    const [name, escape] = ESCAPE[e];
+    const out = redactSecretLike(escape(text));
+    expect(redactSecretLike(out), `${name}: ${JSON.stringify(out)}`).toBe(out);
+  })
+    .example([0])
+    .example([1])
+    .example([2])
+);
+
+// "escaped guards refuse what raw refuses": a value on the line under its key added to a file. Only
+// the decoded reading takes it out of the escaped file.
+propTest(
+  "constructed: a value under its key added to a file is refused raw and escaped",
+  SEED,
+  property(gen.int({ min: 0, max: ESCAPE.length - 1 }), (e) => {
+    const previous = `${PROSE0}\n`;
+    const updated = `${PROSE0}\n${shape("password with its value on the next line").render(secretOf("x", BODIES[0], 9))}\n`;
+    expect(addsSecretLike(previous, updated), "refused raw").toBe(true);
+    expect(containsSecretLike(updated), "the raw file is refused").toBe(true);
+    const [name, escape] = ESCAPE[e];
+    expect(addsSecretLike(escape(previous), escape(updated)), `${name}: refused`).toBe(true);
+    expect(containsSecretLike(escape(updated)), `${name}: the file is refused`).toBe(true);
+  })
+    .example([0])
+    .example([1])
+    .example([2])
 );

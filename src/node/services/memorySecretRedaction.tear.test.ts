@@ -4,7 +4,7 @@
 // in STANDALONE_SECRET_PATTERNS, the key pair and the cookie header; Thomas Kosiewski's decisions of
 // 2026-12-03, 12-04 Option B, 12-15 Option A). The tables restate those documented shapes and lines.
 import { expect } from "bun:test";
-import { gen, property } from "@anomaly/tear/pbt";
+import { gen, property, type Gen } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import {
   addsSecretLike,
@@ -27,19 +27,21 @@ import {
   leaked,
   secretFor,
   body,
+  type Line,
   type Planned,
   plan,
+  planLine,
   note,
+  anyLine,
   anyNote,
+  unpromisedSecrets,
 } from "./memorySecretRedaction.tear.testUtils";
 
 const SEED = { seed: 1 };
 const M = "[redacted]";
 const shapeIndex = (shape: Shape) => SHAPES.indexOf(shape);
-// The oracle's limits: a nameAtArgumentQuote curl cookie below a value that reads on (escaped
-// twice) is not promised to go; behind an unclosed single-quoted value nothing is promised to stay.
-const usable = (p: Planned, layers: number) =>
-  !p.shape || !(layers === 2 && p.shape.nameAtArgumentQuote);
+// The oracle's limit on "ordinary text stays": behind an unclosed single-quoted value nothing is
+// promised to stay. (The limit of "secrets go" is unpromisedSecrets.)
 const stays = (p: Planned, layers: number) =>
   !p.shape ||
   !(
@@ -51,12 +53,17 @@ propTest(
   "secrets go: no six-character run of any secret survives",
   SEED,
   property(anyNote, ({ lines, layers }, cx) => {
-    const planned = plan(lines, layers).filter((p) => usable(p, layers));
-    const secrets = planned.flatMap((p) => (p.secret ? [p.secret] : []));
+    const planned = plan(lines, layers);
+    const unpromised = unpromisedSecrets(planned, layers);
+    const secrets = planned.flatMap((p) =>
+      p.secret !== undefined && !unpromised.includes(p.secret) ? [p.secret] : []
+    );
     cx.collect(`layers ${layers}`);
     const text = enc(planned.map((p) => p.text).join("\n"), layers);
     const out = redactSecretLike(text);
-    expect(leaked(out, secrets), `leak in ${JSON.stringify(text)}`).toBeUndefined();
+    // An unpromised secret that stays is not read as a run of a promised one: bodies can share runs.
+    const shown = unpromised.reduce((t, secret) => t.split(secret).join(" "), out);
+    expect(leaked(shown, secrets), `leak in ${JSON.stringify(text)}`).toBeUndefined();
     if (secrets.length > 0) expect(containsSecretLike(text), "the guard refuses it").toBe(true);
   })
 );
@@ -91,7 +98,7 @@ propTest(
     gen.int({ min: 0, max: REFUSED_ORDINARY.length - 1 }),
     gen.bool(),
     ({ lines, layers }, r, refused) => {
-      let planned = plan(lines, layers).filter((p) => usable(p, layers) && stays(p, layers));
+      let planned = plan(lines, layers).filter((p) => stays(p, layers));
       // The oracle's limit: behind a credential that only an escaped note's decoded reading shows
       // (redaction reads its output again), a curl cookie's marker takes its argument's closing
       // quote, and the oracle wrote such a cookie as prose.
@@ -195,7 +202,7 @@ propTest(
     body,
     gen.int({ min: 0, max: RENAMES.length - 1 }),
     ({ lines }, p, extra, rn) => {
-      const planned = plan(lines, 0).filter((x) => usable(x, 0) && !x.shape?.endsInAKey);
+      const planned = plan(lines, 0).filter((x) => !x.shape?.endsInAKey);
       // Both are files, as the oracle wrote them: each line ends in a line break.
       const file = (texts: string[]) => texts.map((t) => `${t}\n`).join("");
       const texts = planned.map((x) => x.text);
@@ -441,6 +448,131 @@ propTest(
       }
       expect(redactSecretLike(out), "settled: redaction leaves it as it is").toBe(out);
       for (const l of prose) expect(out.includes(inside(l)), `prose stays: ${l}`).toBe(true);
+    }
+  )
+);
+
+// "escaped redaction stays" (the oracle's memory-redaction-escaped-redaction-stays; #8126, the
+// decision of 2026-12-15, Option S1): for every raw note whose redaction a second redaction leaves
+// as it is, the note JSON-escaped once, twice or as a JSON object's value redacts to a text that a
+// second redaction leaves as it is. Its limits: a note whose own redaction a second pass changes is
+// out of the domain, and so is a value in a single-quoted shell argument that no `'` closes on its
+// line (its second redaction takes the closing quote of the note's string, as main's reading does).
+// The oracle's state "a glued header above another credential": a curl cookie with a header name
+// glued behind its quote, whose marker the decoded reading writes joins its frame to the lines
+// below, so a second reading takes more of them, which the rounds of redactSecretLike take at once.
+// Drawn notes reach it only by chance: a redaction without rounds fails this law on 4 of 2559 drawn
+// notes in its domain, and on 154 of 822 that start with it, so half the notes start with it.
+const GLUED_HEADER = SHAPES.findIndex(
+  (x) => x.name === "curl cookie with a header name glued behind its quote"
+);
+propTest(
+  "escaped redaction stays: a second redaction of an escaped note's redaction takes nothing more",
+  SEED,
+  property(
+    anyNote,
+    gen.int({ min: 0, max: ESCAPINGS.length - 1 }),
+    gen.frequency<string | null>([
+      [1, gen.constant(null)],
+      [1, body],
+    ]),
+    ({ lines }, e, glued, cx) => {
+      const above: Line[] =
+        glued === null ? [] : [{ kind: "cred", s: GLUED_HEADER, body: glued, lead: 0 }];
+      const planned = plan([...above, ...lines], 0);
+      const text = planned.map((p) => p.text).join("\n");
+      const raw = redactSecretLike(text);
+      if (
+        redactSecretLike(raw) !== raw ||
+        planned.some((p) => p.shape?.unclosedSingleQuote === true)
+      ) {
+        cx.collect("out of the domain");
+        return;
+      }
+      const [name, escape] = ESCAPINGS[e];
+      cx.collect(name);
+      const out = redactSecretLike(escape(text));
+      expect(redactSecretLike(out), `redacted again: ${JSON.stringify(out)}`).toBe(out);
+    }
+  )
+);
+
+// "escaped guards refuse what raw refuses" (the oracle's
+// memory-redaction-escaped-guards-refuse-what-raw-refuses; Option A on PR 8699, the decision of
+// 2026-12-15): for every edit of the guard law's files (keep, move, copy or delete lines, rename a
+// pair's key, add lines) and both files JSON-escaped the same way, each guard that refuses the raw
+// files refuses the escaped ones. Only refusal carries over (its limit).
+type Edit =
+  | { op: "keep"; at: number }
+  | { op: "add"; line: Line }
+  | { op: "rename"; at: number; key: number };
+const RENAMED_KEYS = ["password pair", "api key pair", "db password pair", "client secret pair"];
+const RENAMES_FROM = new Set([...RENAMED_KEYS, "password pair of symbols"]);
+// Only the decoded reading takes a value on the line under its key out of an escaped file (the
+// oracle's constructed history): an added line is one in five times such a value, which drawn
+// lines reach by chance (one shape of the table's).
+const VALUE_UNDER_ITS_KEY = SHAPES.findIndex(
+  (x) => x.name === "password with its value on the next line"
+);
+const addedLine: Gen<Line> = gen.frequency<Line>([
+  [4, anyLine],
+  [1, body.map((b): Line => ({ kind: "cred", s: VALUE_UNDER_ITS_KEY, body: b, lead: 0 }))],
+]);
+const edit: Gen<Edit> = gen.frequency<Edit>([
+  [3, gen.int({ min: 0, max: 7 }).map((at): Edit => ({ op: "keep", at }))],
+  [1, addedLine.map((line): Edit => ({ op: "add", line }))],
+  [
+    1,
+    gen
+      .record({
+        at: gen.int({ min: 0, max: 7 }),
+        key: gen.int({ min: 0, max: RENAMED_KEYS.length - 1 }),
+      })
+      .map((r): Edit => ({ op: "rename", ...r })),
+  ],
+]);
+/** The line with its pair's key renamed, its lead and secret kept. */
+function renamed(p: Planned, key: number): Planned {
+  if (!p.shape || !RENAMES_FROM.has(p.shape.name)) return p;
+  const shape = SHAPES.find((x) => x.name === RENAMED_KEYS[key])!;
+  return { ...p, shape, text: (p.lead ?? "") + shape.render(p.secret!) };
+}
+// A key that ends its line takes the next line's first word: in a file, where every line ends in a
+// line break, it stands only as the last line (the oracle's keysWhereTheyStay).
+const keysWhereTheyStay = (lines: Planned[]): Planned[] =>
+  lines.map((p, i) => (i < lines.length - 1 && ENDS_IN_KEY(p) ? { text: PROSE[0] } : p));
+const fileOf = (lines: Planned[]) => lines.map((p) => `${p.text}\n`).join("");
+const GUARDS: Array<[string, (previous: string, updated: string) => boolean]> = [
+  ["containsSecretLike(previous)", (previous) => containsSecretLike(previous)],
+  ["containsSecretLike(updated)", (_previous, updated) => containsSecretLike(updated)],
+  ["addsSecretLike", (previous, updated) => addsSecretLike(previous, updated)],
+];
+propTest(
+  "escaped guards refuse what raw refuses",
+  SEED,
+  property(
+    anyNote,
+    gen.array(edit, { maxLength: 10 }),
+    gen.int({ min: 0, max: ESCAPINGS.length - 1 }),
+    ({ lines }, edits, e, cx) => {
+      const previous = plan(lines, 0);
+      // A kept or renamed line keeps its secret; an added line's secret is new.
+      const updated = edits.map((op, i) => {
+        if (op.op === "add") return planLine(op.line, 100 + i, 0);
+        const p = previous[op.at % previous.length];
+        return op.op === "rename" ? renamed(p, op.key) : p;
+      });
+      const raw: [string, string] = [
+        fileOf(keysWhereTheyStay(previous)),
+        fileOf(keysWhereTheyStay(updated)),
+      ];
+      const [name, escape] = ESCAPINGS[e];
+      const escaped: [string, string] = [escape(raw[0]), escape(raw[1])];
+      for (const [guard, call] of GUARDS) {
+        if (!call(...raw)) continue;
+        cx.collect(`${guard} refuses`);
+        expect(call(...escaped), `${guard}, ${name}: refused raw, so refused escaped`).toBe(true);
+      }
     }
   )
 );
