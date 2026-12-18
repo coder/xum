@@ -272,7 +272,7 @@
  *   up to it out of every later request, and no law states that (not generated).
  */
 
-import { afterAll, expect } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { gen, property, sample, type Gen } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/bun";
 import { MAX_TOOL_PAYLOAD_JSON_DEPTH } from "@/constants/json";
@@ -6450,6 +6450,8 @@ const STATES = {
 } satisfies Record<string, (plan: Plan) => boolean>;
 type State = keyof typeof STATES;
 const ALL_STATES = Object.keys(STATES) as State[];
+/** The states a chat's plan reaches, read from the plan alone (the oracle's `reached`). */
+const reached = (plan: Plan): State[] => ALL_STATES.filter((state) => STATES[state](plan));
 
 // ---------------------------------------------------------------------------------------------
 // Constructed histories: each state, built on a generated history and inside its bounds.
@@ -8770,6 +8772,9 @@ const FAILED_WRITE_STATES = {
 };
 type FailedWriteState = keyof typeof FAILED_WRITE_STATES;
 const FAILED_WRITE_STATE_NAMES = Object.keys(FAILED_WRITE_STATES) as FailedWriteState[];
+/** The states a failed-write plan reaches, read from the plan alone (the oracle's `reached`). */
+const reachedFailedWrite = (plan: Plan): FailedWriteState[] =>
+  FAILED_WRITE_STATE_NAMES.filter((state) => FAILED_WRITE_STATES[state](plan));
 
 const failedWriteHistories = {
   arbitrary: failedWriteArb,
@@ -8889,6 +8894,52 @@ const CHAT_LAWS = [
 const [{ value: CHAT_BASE }] = sample(chatArb, { seed: 1, count: 1 });
 const [{ value: FAILED_WRITE_BASE }] = sample(failedWriteArb, { seed: 1, count: 1 });
 
+/**
+ * A history drives real services on disk, so a failing one shrinks only this far, and a slow case
+ * is no failure: the same settings as historyLoad.tear.testHarness.ts. tear's defaults fail a run
+ * whose generated cases take over 2 s (TooSlow) and shrink up to 1000 trials, each one a full drive.
+ */
+const SHRINK = { maxShrinkTrials: 40, maxShrinkStalls: 10, slowCaseMs: null } as const;
+
+/**
+ * The oracle's reach rules: every state the histories declare is named by a constructed history,
+ * and each constructed history, built on the base its property runs it on, reaches every state it
+ * names. A construction that no longer reaches its state would otherwise pass while judging
+ * nothing of that state.
+ */
+function reachViolations<H, S extends string>(
+  sources: {
+    states: readonly S[];
+    constructed: ReadonlyArray<{ name: string; enters: readonly S[]; build: (generated: H) => H }>;
+  },
+  base: H,
+  statesOf: (history: H) => readonly S[]
+): string[] {
+  const named = new Set(sources.constructed.flatMap((construction) => construction.enters));
+  const unnamed = sources.states.filter((state) => !named.has(state));
+  const missed = sources.constructed.flatMap((construction) => {
+    const entered = new Set(statesOf(construction.build(base)));
+    const missing = construction.enters.filter((state) => !entered.has(state));
+    return missing.length === 0
+      ? []
+      : [`"${construction.name}" does not enter ${missing.join(", ")}`];
+  });
+  return [...unnamed.map((state) => `no constructed history names "${state}"`), ...missed];
+}
+
+test("each constructed history reaches every state it names, and every declared state is named", () => {
+  expect(
+    reachViolations(histories, CHAT_BASE, (history) => reached(resolveChat(history))),
+    "chat histories"
+  ).toEqual([]);
+  expect(
+    reachViolations(failedWriteHistories, FAILED_WRITE_BASE, (history) =>
+      reachedFailedWrite(resolveFailedWrite(history))
+    ),
+    "failed-write histories"
+  ).toEqual([]);
+});
+
 const chatProperty = property(chatArb, async (history) => {
   useParityRoot();
   for (const spec of CHAT_LAWS) expect(await judge(spec, history), spec.id).toBeUndefined();
@@ -8896,7 +8947,7 @@ const chatProperty = property(chatArb, async (history) => {
 
 propTest(
   "every request rebuilt from chat.jsonl starts with the bytes the last request sent, and the rebuild is the conversation the turns ran",
-  { seed: 1, maxRuns: 4, timeout: 600_000 },
+  { seed: 1, maxRuns: 4, timeout: 600_000, ...SHRINK },
   histories.constructed.reduce(
     (p, construction) => p.example([construction.build(CHAT_BASE)]),
     chatProperty
@@ -8913,7 +8964,7 @@ const failedWriteProperty = property(failedWriteArb, async (history) => {
 
 propTest(
   "a resume whose [CONTINUE] record write fails sends the same request and reports one warning",
-  { seed: 1, maxRuns: 4, timeout: 300_000 },
+  { seed: 1, maxRuns: 4, timeout: 300_000, ...SHRINK },
   failedWriteHistories.constructed.reduce(
     (p, construction) => p.example([construction.build(FAILED_WRITE_BASE)]),
     failedWriteProperty
