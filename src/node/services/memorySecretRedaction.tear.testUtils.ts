@@ -511,6 +511,37 @@ export const SHAPES: readonly Shape[] = [
     kept: { before: `token: 'decoy'"g"'h'api_key=`, after: "", beforeAs: "token: " },
     escaped: (s) => `token: 'decoy''g''h'api_key=${s}`,
   },
+  // A key name glued behind a key's quoted value goes with that value, and a key pair behind the
+  // name goes as a pair of its own: keys are read inside a quoted value, never in the text glued
+  // behind it (#8791).
+  {
+    name: "key pair behind a key name glued to a key's quoted value",
+    render: (s) => `password="decoy"token: secret: ${s}`,
+    kept: {
+      before: `password="decoy"token: secret: `,
+      after: "",
+      beforeAs: "password=[redacted] secret: ",
+    },
+  },
+  // A key name inside a key's quoted value opens a value of its own, so the redaction fails toward
+  // redacting (decision on #8758, Option B): behind a closing quote, the first key's value opens,
+  // and the value of the name inside it goes on to the end of its line. The first key's name stays.
+  // A word comes first, so a key that ends the line above takes that word as its value, not the
+  // quoted segments: keys inside a quoted segment of an unquoted value are #8752's question.
+  {
+    name: "key pair inside a key's quoted value behind a closing quote",
+    render: (s) => `x "d"secret:",secret:" ${s}`,
+    kept: { before: `x "d"secret:`, after: "" },
+  },
+  // The same inside a curl cookie (#8757): the inner key's value crosses the line break, and the
+  // header's value reads on behind it to the end of the line, as the reader does behind a key's
+  // value (readThroughKeys). No `'` closes the first line's argument.
+  {
+    name: "curl cookie holding a key pair inside a key's quoted value across a line break",
+    render: (s) => `curl -H 'Cookie: 'g'token: ',password='\n;' ${s}`,
+    kept: { before: "curl -H 'Cookie: ", after: "" },
+    unclosedSingleQuote: true,
+  },
   {
     name: "quoted key pair glued behind a key's quoted value",
     render: (s) => `password="decoy""secret": "${s}"`,

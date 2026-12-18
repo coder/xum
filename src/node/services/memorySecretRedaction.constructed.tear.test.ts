@@ -17,6 +17,7 @@ import {
   NAME_AT_ARGUMENT_QUOTE,
   READS_ON_BELOW,
   SHAPES,
+  secretFor,
 } from "./memorySecretRedaction.tear.testUtils";
 
 const SEED = { seed: 1, maxRuns: 10 };
@@ -153,6 +154,13 @@ const GROUPS: string[][] = [
   [
     "curl cookie holding a key whose quoted value opens at its argument's close behind a quoted cookie header and a single quote",
   ],
+  // Key names inside a key's quoted value and glued behind it (#8757, #8758): drawn notes reach each
+  // shape only by chance.
+  [
+    "key pair behind a key name glued to a key's quoted value",
+    "key pair inside a key's quoted value behind a closing quote",
+  ],
+  ["curl cookie holding a key pair inside a key's quoted value across a line break"],
 ];
 
 propTest(
@@ -488,4 +496,74 @@ propTest(
     .example([0])
     .example([1])
     .example([2])
+);
+
+// The cap law's histories of #8791 ("cap shows only its own text"): a password pair on a line of its
+// own that the cap cuts, below a key whose quoted value holds an auth scheme (a key name that opens
+// no pair of its own), and above an open JWT run that a cut window stops before. The oracle drew the
+// cap; here it falls at every character inside the credential. The window is a prefix of the whole
+// redaction, shows no part of the secret, and keeps what the whole and the text's first cap
+// characters agree on, except that with cut it may stop where a run that could start a JWT ends
+// the redacted text.
+const OPEN_JWT_RUN = /^eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?$/;
+const CAP_CUTS: Array<{ name: string; head: string; tail: string; cuts: boolean[] }> = [
+  { name: "above an open JWT run", head: "", tail: "eyJhbGciOi", cuts: [true] },
+  {
+    name: "below a bearer value inside a key's quoted value",
+    head: 'token="Bearer "',
+    tail: "",
+    cuts: [false, true],
+  },
+];
+propTest(
+  "constructed windows: a key pair that the cap cuts shows none of its secret and keeps the agreed text",
+  SEED,
+  property(gen.constant(0), () => {
+    const pair = shape("password pair");
+    const secret = secretFor(pair, "bcdfghjklmnpqrstvwxyz012", 0);
+    const credential = pair.render(secret);
+    for (const { name, head, tail, cuts } of CAP_CUTS) {
+      const text = `${head}\n${credential}\n${tail}`;
+      const start = head.length + 1;
+      const whole = redactSecretLike(text);
+      for (let cap = start + 1; cap < start + credential.length; cap++) {
+        const agreed = redactSecretLike(text.slice(0, cap));
+        let common = 0;
+        while (common < agreed.length && agreed[common] === whole[common]) common++;
+        for (const cut of cuts) {
+          const shown = redactWithinCap(text, cap, { cut });
+          const at = `${name}, cap ${cap}, cut ${String(cut)}: ${JSON.stringify(shown)}`;
+          expect(whole.startsWith(shown), `prefix of the whole, ${at}`).toBe(true);
+          expect(leak(shown, [secret]), `no part of the secret, ${at}`).toBeUndefined();
+          if (shown.length < common)
+            expect(
+              cut && OPEN_JWT_RUN.test(whole.slice(shown.length)),
+              `keeps the agreed text, ${at}`
+            ).toBe(true);
+        }
+      }
+    }
+  })
+);
+
+// "guards agree on edits": deleting a line adds no credential. The tear property found this file at
+// seed 36: a key pair inside a key's quoted value, a curl cookie holding one across a line break,
+// and a quoted credential pair. The reader's read of the first line's inner value read on to the
+// quote of the last line, and the key pass skipped the curl cookie's inner key while that quote
+// stood, so deleting the first line or the last one made it take one more value.
+propTest(
+  "constructed edits: deleting a line below or above a key pair inside a key's quoted value adds none",
+  SEED,
+  property(gen.constant(0), () => {
+    const lines = [
+      "key pair inside a key's quoted value behind a closing quote",
+      "curl cookie holding a key pair inside a key's quoted value across a line break",
+      "quoted credential pair",
+    ].map((name, i) => shape(name).render(secretFor(shape(name), BODIES[i], i)));
+    const file = (texts: string[]) => texts.map((t) => `${t}\n`).join("");
+    for (let deleted = 0; deleted < lines.length; deleted++) {
+      const kept = lines.filter((_, i) => i !== deleted);
+      expect(addsSecretLike(file(lines), file(kept)), `deleting line ${deleted}`).toBe(false);
+    }
+  })
 );
