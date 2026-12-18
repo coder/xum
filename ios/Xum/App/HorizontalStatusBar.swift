@@ -24,8 +24,8 @@ extension EnvironmentValues {
 extension View {
     /// Measures `topBarRoom` for the bars of the views inside. With the horizontal status bar on
     /// the Duo's outer display the clock sits in the navigation bar's row, and a Live Activity
-    /// (music playing) widens the status items from 200 to 253 pt. The bar then folds every item
-    /// into one "..." menu unless they fit, so the server menu sizes itself to this room.
+    /// (music playing) widens the status items from 200 to 253 pt. The chat toolbar folds its
+    /// actions to fit the remaining space.
     func measuresTopBarRoom() -> some View { modifier(TopBarRoomReader()) }
 }
 

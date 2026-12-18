@@ -109,7 +109,6 @@ struct RegularRootView: View {
                 sidebarContent
                     .toolbar(removing: .sidebarToggle)
                     .environment(\.inSidebar, true)
-                    .measuresTopBarRoom()
                     .environment(\.compactSidebar, compactSidebar)
             }
             .navigationSplitViewColumnWidth(min: XumMetrics.sidebarMinWidth,

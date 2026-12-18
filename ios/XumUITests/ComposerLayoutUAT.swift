@@ -95,6 +95,42 @@ final class ComposerLayoutUAT: XCTestCase {
         XCTAssertFalse(field.exists)
     }
 
+    func testCompactSidebarGapAndLeadingChatTitle() throws {
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        defer { device.orientation = original }
+        device.orientation = .landscapeLeft
+        let app = demoChat()
+        try XCTSkipUnless(min(app.frame.width, app.frame.height) >= 600, "Run with a split-view sidebar")
+        let show = app.buttons["Show sidebar"].firstMatch
+        if show.exists { show.tap() }
+        let hide = app.buttons["Hide sidebar"].firstMatch
+        XCTAssertTrue(hide.waitForExistence(timeout: 5))
+        let filter = app.segmentedControls.firstMatch
+        let firstSection = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'harbor-api,'")).firstMatch
+        XCTAssertTrue(filter.waitForExistence(timeout: 5))
+        XCTAssertTrue(firstSection.waitForExistence(timeout: 5))
+        let gap = firstSection.frame.minY - filter.frame.maxY
+        XCTAssertGreaterThanOrEqual(gap, 0)
+        XCTAssertLessThanOrEqual(gap, 12)
+
+        let bar = app.navigationBars
+        let title = bar.staticTexts["Add rate limiting to the public API"].firstMatch
+        let context = bar.staticTexts.matching(NSPredicate(format: "label CONTAINS 'harbor-api'")).firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertTrue(context.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(title.frame.width, 100)
+        XCTAssertGreaterThan(context.frame.width, 100)
+        XCTAssertEqual(title.frame.minX, context.frame.minX, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(title.frame.minX, hide.frame.maxX)
+        XCTAssertLessThanOrEqual(title.frame.minX - hide.frame.maxX, 32)
+        XCTAssertTrue(context.label.contains("rate-limit"))
+        hide.tap()
+        XCTAssertTrue(show.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(title.frame.minX, show.frame.maxX)
+        XCTAssertLessThanOrEqual(title.frame.minX - show.frame.maxX, 32)
+    }
+
     func testSidebarActionsStayPutWhileTyping() throws {
         let device = XCUIDevice.shared
         let original = device.orientation

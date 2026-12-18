@@ -156,6 +156,7 @@ struct ChatView: View {
         .modifier(PanelSidebar(isOpen: sidePanelShown))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
+        .toolbarRole(.editor)
         .toolbar(.hidden, for: .tabBar)
         .onAppear {
             isShown = true
@@ -1796,7 +1797,7 @@ struct ChatView: View {
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
         if fold.showsTitle {
             ToolbarItem(placement: .principal) {
-                VStack(spacing: 1) {
+                VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
                         Text(workspace?.displayName ?? workspaceId)
                             .textStyle(.rowTitle, size: 15)
@@ -1934,27 +1935,17 @@ struct ChatView: View {
         return nil
     }
 
-    /// `projectName · runtime · serverName` in mono, with the `ssh` runtime word in `content-link`,
-    /// or `WAITING ON YOU · …` in the warning color.
     @ViewBuilder private var subtitle: some View {
         if let waitingOn {
             Text("WAITING ON YOU · \(waitingOn)")
                 .textStyle(.code, size: 11)
                 .foregroundStyle(XumColor.warning)
                 .lineLimit(1)
-        } else if workspace?.isSideChat != true {
-            // A side chat runs in its main chat's checkout, so a runtime here would misdescribe it.
-            let ws = workspace
-            let runtime = ws?.runtime ?? .local
-            let base = XumColor.contentSecondary
-            HStack(spacing: 0) {
-                Text("\(ws?.projectName ?? "") · ").foregroundStyle(base)
-                Text(runtime.label.lowercased()).foregroundStyle(runtime == .ssh ? XumColor.contentLink : base)
-                // The demo's name is the chip beside the title.
-                if !model.inDemo { Text(" · \(serverName)").foregroundStyle(base) }
-            }
-            .textStyle(.code, size: 11)
-            .lineLimit(1)
+        } else if let workspace, let context = workspace.chatSubtitle(branch: info?.branch) {
+            Text(context)
+                .textStyle(.code, size: 11)
+                .foregroundStyle(XumColor.contentSecondary)
+                .lineLimit(1)
         }
     }
 }

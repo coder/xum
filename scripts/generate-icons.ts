@@ -35,7 +35,8 @@ const ROOT = path.resolve(__dirname, "..");
 const SOURCE_BLACK = path.join(ROOT, "docs", "img", "logo-black.svg");
 const SOURCE_WHITE = path.join(ROOT, "docs", "img", "logo-white.svg");
 
-const WORDMARK_TARGETS = {
+const SVG_TARGETS = {
+  "ios/Xum/Assets.xcassets/AppMark.imageset/app-mark.svg": renderSquareLogo("black"),
   "docs/img/black-xum.svg": renderDocsWordmark("black"),
   "docs/img/white-xum.svg": renderDocsWordmark("white"),
   "src/browser/assets/logos/xum-logo-dark.svg": renderAppWordmark("white"),
@@ -271,7 +272,7 @@ async function generateSourceLogos() {
   await writeFile(SOURCE_WHITE, renderSquareLogo("white"));
   console.log("✓ docs/img/logo-white.svg");
 
-  for (const [relativePath, svg] of Object.entries(WORDMARK_TARGETS)) {
+  for (const [relativePath, svg] of Object.entries(SVG_TARGETS)) {
     await writeFile(path.join(ROOT, relativePath), svg);
     console.log(`✓ ${relativePath}`);
   }

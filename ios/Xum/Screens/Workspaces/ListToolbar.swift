@@ -13,7 +13,7 @@ struct ListToolbar: ToolbarContent {
                 }
                 .keyboardShortcut("1", modifiers: .command)
             } else {
-                ServerMenuButton(trailing: sidebar ? .sidebar : newChat ? .newChat : .none)
+                ServerMenuButton()
             }
         }
         if sidebar {
