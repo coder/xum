@@ -17,6 +17,7 @@ import {
   NAME_AT_ARGUMENT_QUOTE,
   READS_ON_BELOW,
   SHAPES,
+  readOnOverEscapedBreaks,
   secretFor,
 } from "./memorySecretRedaction.tear.testUtils";
 
@@ -564,6 +565,53 @@ propTest(
     for (let deleted = 0; deleted < lines.length; deleted++) {
       const kept = lines.filter((_, i) => i !== deleted);
       expect(addsSecretLike(file(lines), file(kept)), `deleting line ${deleted}`).toBe(false);
+    }
+  })
+);
+
+// "guards agree on edits" over JSON-escaped files: the same file escaped. Deleting its first line
+// escaped once or twice, or its last line escaped once, is refused (it fails closed): the value of
+// the key inside the first line's quoted value reads on over the escaped line breaks to the last
+// line's quote, and the key pass skips the keys inside the curl cookie's quoted value while it
+// does. The law's limit on such a read-on excuses these three; deleting the last line escaped
+// twice is the limit's on a value in a single-quoted argument that no `'` closes on its line, as on
+// main. Raw, each deletion is let through (the guard fix). A file with no such read-on is let
+// through escaped too.
+propTest(
+  "constructed edits: escaped deletions around a read-on value are what the limits excuse",
+  SEED,
+  property(gen.constant(0), () => {
+    const lines = [
+      "key pair inside a key's quoted value behind a closing quote",
+      "curl cookie holding a key pair inside a key's quoted value across a line break",
+      "quoted credential pair",
+    ].map((name, i) => shape(name).render(secretFor(shape(name), BODIES[i], i)));
+    const file = (texts: string[]) => texts.map((t) => `${t}\n`).join("");
+    const without = (i: number) => file(lines.filter((_, j) => j !== i));
+    for (const [layers, deleted] of [
+      [1, 0],
+      [1, 2],
+      [2, 0],
+    ]) {
+      const at = `escaped ${layers}, deleting line ${deleted}`;
+      expect(readOnOverEscapedBreaks(file(lines), without(deleted), layers), at).toBe(true);
+      expect(readOnOverEscapedBreaks(file(lines), without(deleted), 0), `raw: ${at}`).toBe(false);
+      expect(addsSecretLike(file(lines), without(deleted)), `raw: ${at}`).toBe(false);
+    }
+    const plain = [
+      shape("password pair").render(secretFor(shape("password pair"), BODIES[0], 0)),
+      shape("quoted credential pair").render(
+        secretFor(shape("quoted credential pair"), BODIES[1], 1)
+      ),
+      PROSE0,
+    ];
+    for (const layers of [1, 2]) {
+      const [previous, updated] = [file(plain), file(plain.slice(1))];
+      expect(readOnOverEscapedBreaks(previous, updated, layers), "no read-on").toBe(false);
+      expect(
+        addsSecretLike(enc(previous, layers), enc(updated, layers)),
+        `escaped ${layers}: deleting a line adds none`
+      ).toBe(false);
     }
   })
 );
