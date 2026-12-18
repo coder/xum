@@ -110,17 +110,8 @@ struct RegularRootView: View {
                     .toolbar(removing: .sidebarToggle)
                     .environment(\.inSidebar, true)
                     .measuresTopBarRoom()
-                    .safeAreaInset(edge: .bottom) {
-                        SidebarTabs()
-                            .padding(.horizontal, compactSidebar ? XumMetrics.space12 : 0)
-                            .padding(.bottom, compactSidebar ? XumMetrics.space8 : 0)
-                    }
                     .environment(\.compactSidebar, compactSidebar)
             }
-            // The tabs stay at the bottom, under the keyboard, as a tab bar does: riding the chat
-            // composer's keyboard, they were left mid-screen when it hid with no frame update
-            // reaching this column (after a screenshot, #8280). Search keeps the room for its field.
-            .ignoresSafeArea(.keyboard, edges: model.tab == .search ? [] : .bottom)
             .navigationSplitViewColumnWidth(min: XumMetrics.sidebarMinWidth,
                                             ideal: compactSidebar ? XumMetrics.narrowSidebarWidth : XumMetrics.sidebarIdealWidth,
                                             max: compactSidebar ? XumMetrics.sidebarIdealWidth : XumMetrics.sidebarMaxWidth)
@@ -140,9 +131,10 @@ struct RegularRootView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .background {
-            Color.clear.ignoresSafeArea()
+            Color.clear
                 .onGeometryChange(for: Bool.self) { min($0.size.width, $0.size.height) < XumMetrics.shortWindow }
                 action: { compactSidebar = $0 }
+                .ignoresSafeArea()
         }
     }
 
@@ -165,73 +157,6 @@ struct RegularRootView: View {
         } else {
             EmptyStateView("Pick a workspace", systemImage: "folder", description: "Its chat opens here.")
                 .background(XumColor.surfacePrimary)
-        }
-    }
-}
-
-struct SidebarTabs: View {
-    @Environment(\.compactSidebar) private var compact
-    @Environment(AppModel.self) private var model
-
-    private let tabs: [(AppTab, String, String)] = [
-        (.workspaces, "Workspaces", "folder"), (.inbox, "Inbox", "tray"), (.settings, "Settings", "gearshape"),
-        (.search, "Search", "magnifyingglass"),
-    ]
-
-    var body: some View {
-        HStack(spacing: XumMetrics.space4) {
-            ForEach(tabs.filter { compact || $0.0 != .search }, id: \.0) { tab, label, icon in
-                let selected = model.tab == tab
-                Button {
-                    model.tab = tab
-                } label: {
-                    Group {
-                        if compact {
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: icon)
-                                    if selected { Text(label).font(.geist(14, weight: .semibold)) }
-                                }
-                                .fixedSize()
-                                Image(systemName: icon)
-                            }
-                            .frame(maxWidth: selected ? .infinity : 52, minHeight: 40)
-                            .background(selected ? XumColor.surfaceTertiary : .clear, in: Capsule())
-                        } else {
-                            VStack(spacing: XumMetrics.space4) {
-                                Image(systemName: icon)
-                                Text(label).font(.geist(11, weight: .medium)).lineLimit(1).minimumScaleFactor(0.8)
-                            }
-                            .frame(maxWidth: .infinity, minHeight: XumMetrics.sidebarTabMinHeight)
-                            .background(selected ? XumColor.surfaceTertiary : .clear, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
-                        }
-                    }
-                    .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentSecondary)
-                    .overlay(alignment: .topTrailing) {
-                        if tab == .inbox, let n = model.list?.summary.badge, n > 0 {
-                            Text("\(n)").font(.geist(11, weight: .semibold)).foregroundStyle(XumColor.contentInvert)
-                                .frame(minWidth: 17, minHeight: 17).background(XumColor.surfaceInvertPrimary, in: Capsule())
-                                .offset(x: -6, y: 2)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .hoverEffect(.highlight)
-                .accessibilityLabel(label)
-                .accessibilityValue(tab == .inbox && (model.list?.summary.badge ?? 0) > 0 ? "\(model.list?.summary.badge ?? 0) need you" : "")
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
-        .padding(XumMetrics.space4)
-        .dynamicTypeSize(...(compact ? DynamicTypeSize.accessibility5 : .xxLarge))
-        .frame(height: compact ? XumMetrics.sidebarTabMinHeight : XumMetrics.sidebarTabBarHeight)
-        .background {
-            if compact {
-                Capsule().fill(XumColor.surfaceSecondary).glassEffect(.regular, in: .capsule)
-            } else {
-                XumColor.surfaceSecondary.ignoresSafeArea(edges: .bottom)
-            }
         }
     }
 }

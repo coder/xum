@@ -33,11 +33,4 @@ struct SidebarLayoutTests {
         let leaf = try timeEdge(parent: false)
         #expect(abs(parent - leaf) <= 1)
     }
-
-    @Test func labelledTabsFitInTheSidebar() {
-        let tabs = SidebarTabs().environment(AppModel.shared)
-        let size = UIHostingController(rootView: tabs).sizeThatFits(in: CGSize(width: 320, height: CGFloat.infinity))
-        #expect(size.width <= 320)
-        #expect(size.height == 56)
-    }
 }

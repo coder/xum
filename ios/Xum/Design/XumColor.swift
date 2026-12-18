@@ -128,9 +128,6 @@ nonisolated enum XumMetrics {
     static let sidebarIdealWidth: CGFloat = 360
     static let sidebarMaxWidth: CGFloat = 440
 
-    static let sidebarTabBarHeight: CGFloat = 56
-    static let sidebarTabMinHeight: CGFloat = 48
-
     static let sidebarChevronHeight: CGFloat = 18
     static let sidePanelWidth: CGFloat = 360
     static let chatColumnMinimum: CGFloat = 440

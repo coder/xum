@@ -12,8 +12,7 @@ final class IpadPanelUAT: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
     }
 
-    /// The sidebar's tab bar: only the split view's sidebar column carries it.
-    private var sidebar: XCUIElement { app.buttons["Workspaces"].firstMatch }
+    private var sidebar: XCUIElement { app.buttons["Search workspaces"].firstMatch }
     private var infoToggle: XCUIElement { app.buttons["Workspace info"].firstMatch }
     private var infoClose: XCUIElement { app.buttons["Close"].firstMatch }
 

@@ -5,8 +5,10 @@ import SwiftUI
 struct ServerMenuButton: View {
     @Environment(AppModel.self) private var model
     @Environment(\.topBarRoom) private var barRoom
-    /// New chat shares the bar's row on the trailing side.
-    var sharesBar = false
+    @Environment(\.compactSidebar) private var compactSidebar
+
+    enum Trailing { case none, newChat, sidebar }
+    var trailing: Trailing = .none
 
     var body: some View {
         Menu {
@@ -39,7 +41,7 @@ struct ServerMenuButton: View {
                 labelRow(chevron: false).padding(.horizontal, 4)
             }
             .foregroundStyle(XumColor.contentPrimary)
-            .frame(maxWidth: Self.labelLimit(barRoom: barRoom, sharesBar: sharesBar))
+            .frame(maxWidth: labelLimit)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Server: \(currentName), \(currentStatus.shortLabel.lowercased()). Switch server")
         }
@@ -66,13 +68,16 @@ struct ServerMenuButton: View {
         }
     }
 
-    /// The widest label that keeps the menu in the bar: when the items do not fit, iOS folds
-    /// all of them into one "..." menu, the server name included. Measured on the Duo's outer
-    /// display: items start 20 pt in, the glass adds 20 pt to the label, New chat (48 pt) needs
-    /// 24 pt between it and the menu, a lone menu 20 pt before the edge; 4 pt spare.
-    static func labelLimit(barRoom: CGFloat?, sharesBar: Bool) -> CGFloat? {
+    /// Reserve the toolbar group even before the first measurement. Once iOS moves New Chat
+    /// into overflow, shrinking the server label alone doesn't bring it back. The short-window
+    /// toolbar needs more room for its outer margins and larger accessibility symbols.
+    private var labelLimit: CGFloat? {
+        if trailing == .sidebar {
+            let reserved: CGFloat = compactSidebar ? 268 : 236
+            return max(XumMetrics.space40, (barRoom ?? XumMetrics.sidebarMinWidth) - reserved)
+        }
         guard let barRoom else { return nil }
-        let taken: CGFloat = 20 + 20 + (sharesBar ? 24 + 48 : 20) + 4
+        let taken: CGFloat = 20 + 20 + (trailing == .newChat ? 24 + 48 : 20) + 4
         return max(72, barRoom - taken)
     }
 

@@ -61,18 +61,29 @@ final class ComposerLayoutUAT: XCTestCase {
 
     func testSidebarTargetsAndSearchReturnToTheWorkspaceList() throws {
         let app = demoApp(arguments: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"])
-        try XCTSkipUnless(min(app.frame.width, app.frame.height) >= 700, "Run on a wide window")
         let show = app.buttons["Show sidebar"].firstMatch
         if show.exists { show.tap() }
-        let tabs = ["Workspaces", "Inbox", "Settings"].map { app.buttons[$0].firstMatch }
-        for tab in tabs {
-            XCTAssertTrue(tab.waitForExistence(timeout: 5))
-            XCTAssertTrue(tab.isHittable)
-            XCTAssertGreaterThanOrEqual(tab.frame.height, 48)
-            XCTAssertGreaterThanOrEqual(tab.frame.width, 96)
-            let label = tab.staticTexts[tab.label].firstMatch
-            XCTAssertTrue(label.exists)
-            XCTAssertTrue(tab.frame.contains(label.frame), "\(tab.label) extends outside its button")
+        try XCTSkipUnless(min(app.frame.width, app.frame.height) >= 600, "Run with a split-view sidebar")
+        let inbox = app.buttons["Inbox"].firstMatch
+        let settings = app.buttons["Settings"].firstMatch
+        let newChat = app.buttons["New chat"].firstMatch
+        XCTAssertTrue(newChat.waitForExistence(timeout: 5))
+        for button in [inbox, settings] {
+            XCTAssertTrue(button.waitForExistence(timeout: 5))
+            XCTAssertTrue(button.isHittable)
+            XCTAssertEqual(button.frame.midY, newChat.frame.midY, accuracy: 1)
+        }
+        XCTAssertLessThanOrEqual(inbox.frame.maxX, settings.frame.minX)
+        XCTAssertLessThanOrEqual(settings.frame.maxX, newChat.frame.minX)
+        let workspaces = app.buttons["Workspaces"].firstMatch
+        for button in [inbox, settings] {
+            let original = button.frame
+            button.tap()
+            XCTAssertTrue(workspaces.waitForExistence(timeout: 5))
+            XCTAssertEqual(button.frame.midX, original.midX, accuracy: 1)
+            XCTAssertEqual(button.frame.midY, original.midY, accuracy: 1)
+            workspaces.tap()
+            XCTAssertTrue(workspaces.waitForNonExistence(timeout: 5))
         }
         let search = app.buttons["Search workspaces"].firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
@@ -82,6 +93,23 @@ final class ComposerLayoutUAT: XCTestCase {
         app.buttons["Cancel"].firstMatch.tap()
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         XCTAssertFalse(field.exists)
+    }
+
+    func testSidebarActionsStayPutWhileTyping() throws {
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        defer { device.orientation = original }
+        device.orientation = .landscapeLeft
+        let app = demoChat()
+        try XCTSkipUnless(app.frame.width >= 1160, "Run in a full-size tablet window")
+        let show = app.buttons["Show sidebar"].firstMatch
+        if show.exists { show.tap() }
+        let inbox = app.buttons["Inbox"].firstMatch
+        XCTAssertTrue(inbox.waitForExistence(timeout: 5))
+        let frame = inbox.frame
+        app.textFields.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.5)).tap()
+        try XCTSkipUnless(app.keyboards.firstMatch.waitForExistence(timeout: 5), "Requires the software keyboard")
+        XCTAssertEqual(inbox.frame, frame)
     }
 
     func testReadableChatAcrossWideWindowRotations() throws {
