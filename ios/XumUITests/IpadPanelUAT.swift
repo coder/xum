@@ -60,6 +60,8 @@ final class IpadPanelUAT: XCTestCase {
         XCTAssertTrue(infoClose.waitForExistence(timeout: 8), "Info did not open")
         waitSidebar(false, timeout: 5, "yielded while Info is open in portrait")
         shot("portrait-info-yielded")
+        XCTAssertTrue(show.waitForExistence(timeout: 5))
+        XCTAssertLessThan(show.frame.maxX, app.frame.midX, "Show sidebar belongs on the left when Info is open")
 
         infoClose.tap()
         waitSidebar(true, timeout: 8, "restored after Info closed")
