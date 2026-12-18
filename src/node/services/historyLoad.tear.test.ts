@@ -2225,6 +2225,24 @@ const APPEND_FORMS: readonly AppendForm[] = [
       };
     },
   },
+  {
+    // Three parts, so a read-back sees past the first one: a row's later parts reordered,
+    // dropped or doubled on the way to disk change no single-part row.
+    name: "text in three parts",
+    boundary: false,
+    build: (id) => ({
+      message: {
+        id,
+        role: "user",
+        parts: [...textParts("one"), ...textParts("two"), ...textParts("three")],
+      },
+      read: {
+        id,
+        role: "user",
+        parts: [...textParts("one"), ...textParts("two"), ...textParts("three")],
+      },
+    }),
+  },
 ];
 const appendNamed = (name: string): number => APPEND_FORMS.findIndex((form) => form.name === name);
 
@@ -3111,6 +3129,9 @@ const opsReached = (plan: OpsPlan): string[] => {
     ...(appends.some(({ op }) => op.form === "cmuxMetadata" || op.form === "deep tool payload")
       ? ["normalized append"]
       : []),
+    ...(appends.some(({ op }) => op.form === "text in three parts")
+      ? ["append in several parts"]
+      : []),
     ...(appends.some(({ op }) => op.sequence === "next" || op.sequence === "near the maximum")
       ? ["explicit sequence accepted"]
       : []),
@@ -3250,6 +3271,12 @@ historyLaw({
     arbitrary: opsHistory,
     runs: 20,
     constructed: [
+      {
+        name: "an append in three parts, then a restart",
+        enters: ["append in several parts"],
+        build: (generated: OpsHistory): OpsHistory =>
+          withOps(generated, op("append", appendNamed("text in three parts")), op("restart")),
+      },
       {
         name: "a boundary appended after rows, then a restart",
         enters: ["boundary appended", "append after a restart"],
