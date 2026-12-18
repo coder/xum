@@ -3,8 +3,6 @@ import SwiftUI
 /// Search tab: filter the current server's workspaces by name or project.
 struct SearchView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.inSidebar) private var sidebar
-    @Environment(\.compactSidebar) private var compactSidebar
     @State private var query = ""
 
     private var results: [Workspace] {
@@ -58,12 +56,5 @@ struct SearchView: View {
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Search")
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Workspaces and projects")
-        .toolbar {
-            if sidebar && !compactSidebar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { model.tab = .workspaces }
-                }
-            }
-        }
     }
 }

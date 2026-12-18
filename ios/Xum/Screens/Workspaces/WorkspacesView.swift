@@ -5,7 +5,6 @@ import SwiftUI
 struct WorkspacesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.inSidebar) private var sidebar
-    @Environment(\.compactSidebar) private var compactSidebar
     @State private var filter: WorkspaceFilter = .all
     @State private var filterWidth: CGFloat = .infinity
 
@@ -276,7 +275,7 @@ struct WorkspacesView: View {
 
     private func filterBar(_ list: WorkspaceListStore) -> some View {
         VStack(spacing: XumMetrics.space8) {
-            if sidebar && !compactSidebar { searchField }
+            if sidebar { searchField.dynamicTypeSize(...DynamicTypeSize.xxxLarge) }
             // Equal segments need the widest label three times over, which a 290 pt sidebar does not
             // have: there the labels drop to their short form and VoiceOver still reads the full one.
             // (ViewThatFits picks the short form on a phone too, where the full one fits.)

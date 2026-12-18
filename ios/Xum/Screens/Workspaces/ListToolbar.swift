@@ -1,13 +1,38 @@
 import SwiftUI
 
-/// The top of every list tab: the server menu leading, New chat trailing, as toolbar items so
-/// the bar stays put while the rows scroll.
 struct ListToolbar: ToolbarContent {
     @Environment(AppModel.self) private var model
+    @Environment(\.inSidebar) private var sidebar
     var newChat = true
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) { ServerMenuButton(sharesBar: newChat) }
+        ToolbarItem(placement: .topBarLeading) {
+            if sidebar && model.tab != .workspaces {
+                Button { model.tab = .workspaces } label: {
+                    Label(model.tab == .search ? "Cancel" : "Workspaces", systemImage: "chevron.backward")
+                }
+                .keyboardShortcut("1", modifiers: .command)
+            } else {
+                ServerMenuButton(trailing: sidebar ? .sidebar : newChat ? .newChat : .none)
+            }
+        }
+        if sidebar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                let badge = model.list?.summary.badge ?? 0
+                Button { model.tab = .inbox } label: {
+                    Label("Inbox", systemImage: model.tab == .inbox ? "tray.fill" : "tray")
+                }
+                .badge(badge)
+                .accessibilityValue(badge > 0 ? "\(badge) need you" : "")
+                .accessibilityAddTraits(model.tab == .inbox ? .isSelected : [])
+                .keyboardShortcut("2", modifiers: .command)
+                Button { model.tab = .settings } label: {
+                    Label("Settings", systemImage: model.tab == .settings ? "gearshape.fill" : "gearshape")
+                }
+                .accessibilityAddTraits(model.tab == .settings ? .isSelected : [])
+                .keyboardShortcut("3", modifiers: .command)
+            }
+        }
         if newChat {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -25,9 +50,8 @@ struct ListToolbar: ToolbarContent {
 }
 
 extension View {
-    /// The list tabs show no title: the tab bar already names them, and a large title stretched
-    /// down with the rows on pull to refresh, taking the pinned filter with it (Mike). The title
-    /// stays set for VoiceOver and the back button.
+    /// A large title stretched down on pull to refresh, taking the pinned filter with it. Keep
+    /// the title for VoiceOver and the back button.
     func listTabTitle() -> some View {
         navigationBarTitleDisplayMode(.inline).toolbar(removing: .title)
     }
