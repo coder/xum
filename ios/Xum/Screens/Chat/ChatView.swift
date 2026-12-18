@@ -21,6 +21,7 @@ struct ChatView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.topBarRoom) private var topBarRoom
     @State private var store: ChatStore?
+    @State private var terminal: WorkspaceTerminal.Target?
     @State private var agent = "exec"
     /// The user's pick or the agent's saved model. The composer follows the current server's
     /// default until there is one the server offers: its catalog can still be loading.
@@ -226,6 +227,10 @@ struct ChatView: View {
                 Task { await list.scan(workspaceId) }
             }
         }
+        .fullScreenCover(item: $terminal) { target in
+            WorkspaceTerminal(target: target)
+        }
+        .onChange(of: model.servers.currentID) { terminal = nil }
         // Regular width (iPhone Duo inner display): the tool detail is a persistent side panel
         // beside the chat instead of a modal sheet; tapping another row swaps its content.
         .sheet(isPresented: toolSheetShown) {
@@ -1887,6 +1892,14 @@ struct ChatView: View {
 
     private var moreMenu: some View {
         Menu {
+            if let workspace, !workspace.isArchived, model.servers.current?.isDemo == false {
+                Button("Terminal", systemImage: "terminal") {
+                    if let client = model.servers.currentClient {
+                        terminal = WorkspaceTerminal.Target(workspace: workspace, client: client)
+                    }
+                }
+                .keyboardShortcut("`", modifiers: .control)
+            }
             if let entry = workspacePR, let url = URL(string: entry.url) {
                 Link(destination: url) {
                     Label(String("PR #\(entry.number)"), systemImage: "arrow.up.right")
