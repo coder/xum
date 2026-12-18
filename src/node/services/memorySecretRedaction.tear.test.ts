@@ -35,6 +35,7 @@ import {
   anyLine,
   anyNote,
   unpromisedSecrets,
+  readOnOverEscapedBreaks,
 } from "./memorySecretRedaction.tear.testUtils";
 
 const SEED = { seed: 1 };
@@ -188,6 +189,28 @@ propTest(
   )
 );
 
+// "guards agree on edits" (the oracle's memory-redaction-guards-agree). Statement: for every note,
+// also JSON-escaped once or twice, containsSecretLike is true exactly when the note holds a
+// credential or a line that main's guard refuses. For every edit that keeps, moves, copies or deletes
+// lines, renames the key of a `name=value` or `name: value` pair and keeps its value as written, and
+// adds ordinary lines or credentials, addsSecretLike(previous, updated) is true when updated holds
+// some credential more often than previous does or holds such a line where previous holds none,
+// and false when neither holds such a line and no credential is more often.
+// Limits: No edit inside a line (the accepted false refusal of an edit inside a matched value), and
+// no rename that changes how the value is written: quoting it or moving it into a cookie header
+// changes the value the passes take out, and is refused. Both files have the same JSON layers, at
+// most two. Where a file holds a line that main's guard refuses, addsSecretLike is promised only to
+// refuse an added credential: main's key read of that line runs to the next quote in the text, so an
+// edit after it can read as a new value and be refused, as on main. The same holds where a
+// JSON-escaped file holds a value in a single-quoted shell argument that no `'` closes on its line:
+// escaped once, on the file's last line it takes the string's closing quote, and escaped twice it
+// reads on through the lines below it ("ordinary text stays" states why), so an edit below it can
+// read as a new value and be refused, as on main. It holds too where, in a JSON-escaped file, the
+// value of a key inside another key's quoted value reads on over the escaped line breaks to a later
+// quote, so the key pass skips the keys inside the quoted values of the lines it covers: an edit
+// that ends that read-on can make the key pass take a value it skipped, and be refused; in a raw
+// file such a value counts for the key pass only to the end of its line, so raw files are not
+// affected, and the refusal fails closed (it shows no secret).
 const RENAMES: Array<[(s: string) => string, (s: string) => string]> = [
   [(s) => `password=${s}`, (s) => `API_KEY: ${s}`],
   [(s) => `DB_PASSWORD = ${s}`, (s) => `client_secret:${s}`],
@@ -573,6 +596,87 @@ propTest(
         cx.collect(`${guard} refuses`);
         expect(call(...escaped), `${guard}, ${name}: refused raw, so refused escaped`).toBe(true);
       }
+    }
+  )
+);
+
+// "guards agree on edits", its false-refusal half over JSON-escaped files: files of the raw
+// property's grammar, as the oracle wrote them escaped (escaped renders, the escaping witnesses as
+// raw, a cookie header behind a key's value of punctuation as prose, keys that end a line only
+// last), escaped once or twice, and edits that keep, move, copy or delete lines and add ordinary
+// lines. Where no credential is more often, addsSecretLike is false, unless a limit excuses it.
+const WITNESSES = [
+  "shell value glued behind markup in double quotes",
+  "password with its value on the next line",
+];
+const escapedFileLine = (p: Planned): Planned => {
+  if (!p.shape) return p;
+  if (COOKIE_BEHIND_KEY.has(shapeIndex(p.shape))) return { text: PROSE[0] };
+  if (WITNESSES.includes(p.shape.name))
+    return { ...p, text: (p.lead ?? "") + p.shape.render(p.secret!) };
+  return p;
+};
+type KeptOrAdded = { op: "keep"; at: number } | { op: "add"; prose: number };
+const keptOrAdded: Gen<KeptOrAdded> = gen.frequency<KeptOrAdded>([
+  [3, gen.int({ min: 0, max: 7 }).map((at): KeptOrAdded => ({ op: "keep", at }))],
+  [
+    1,
+    gen.int({ min: 0, max: PROSE.length - 1 }).map((prose): KeptOrAdded => ({ op: "add", prose })),
+  ],
+]);
+const counts = (lines: Planned[]) => {
+  const m = new Map<string, number>();
+  for (const p of lines) if (p.secret !== undefined) m.set(p.secret, (m.get(p.secret) ?? 0) + 1);
+  return m;
+};
+/**
+ * The limit on a value in a single-quoted shell argument that no `'` closes on its line: escaped
+ * once, where such a line is either file's last; escaped twice, where the text below the first such
+ * line differs between the files.
+ */
+function unclosedQuoteExcuses(previous: Planned[], updated: Planned[], layers: number): boolean {
+  const unclosed = (p: Planned) => p.shape?.unclosedSingleQuote === true;
+  if (layers === 1)
+    return [previous, updated].some((f) => f.length > 0 && unclosed(f[f.length - 1]));
+  return [previous, updated].some((f) => {
+    const at = f.findIndex(unclosed);
+    if (at === -1) return false;
+    const below = (g: Planned[]) => {
+      const i = g.findIndex((p) => p.text === f[at].text);
+      return i === -1 ? null : fileOf(g.slice(i + 1));
+    };
+    return below(previous) !== below(updated);
+  });
+}
+propTest(
+  "guards agree on escaped edits: an edit that adds no credential is let through",
+  SEED,
+  property(
+    note,
+    gen.array(keptOrAdded, { maxLength: 10 }),
+    gen.int({ min: 1, max: 2 }),
+    ({ lines }, edits, layers, cx) => {
+      const previous = plan(lines, layers).map(escapedFileLine);
+      const updated = edits.map((op) =>
+        op.op === "add" ? { text: PROSE[op.prose] } : previous[op.at % previous.length]
+      );
+      const [before, after] = [keysWhereTheyStay(previous), keysWhereTheyStay(updated)];
+      const held = counts(before);
+      if ([...counts(after)].some(([secret, n]) => n > (held.get(secret) ?? 0))) {
+        cx.collect("a credential more often");
+        return;
+      }
+      const raw = [fileOf(before), fileOf(after)];
+      const refused = addsSecretLike(enc(raw[0], layers), enc(raw[1], layers));
+      if (!refused) {
+        cx.collect("let through");
+        return;
+      }
+      const excused =
+        unclosedQuoteExcuses(before, after, layers) ||
+        readOnOverEscapedBreaks(raw[0], raw[1], layers);
+      cx.collect(excused ? "refused, excused by a limit" : "refused");
+      expect(excused, `refused, escaped ${layers}: ${JSON.stringify(raw)}`).toBe(true);
     }
   )
 );

@@ -511,6 +511,37 @@ export const SHAPES: readonly Shape[] = [
     kept: { before: `token: 'decoy'"g"'h'api_key=`, after: "", beforeAs: "token: " },
     escaped: (s) => `token: 'decoy''g''h'api_key=${s}`,
   },
+  // A key name glued behind a key's quoted value goes with that value, and a key pair behind the
+  // name goes as a pair of its own: keys are read inside a quoted value, never in the text glued
+  // behind it (#8791).
+  {
+    name: "key pair behind a key name glued to a key's quoted value",
+    render: (s) => `password="decoy"token: secret: ${s}`,
+    kept: {
+      before: `password="decoy"token: secret: `,
+      after: "",
+      beforeAs: "password=[redacted] secret: ",
+    },
+  },
+  // A key name inside a key's quoted value opens a value of its own, so the redaction fails toward
+  // redacting (decision on #8758, Option B): behind a closing quote, the first key's value opens,
+  // and the value of the name inside it goes on to the end of its line. The first key's name stays.
+  // A word comes first, so a key that ends the line above takes that word as its value, not the
+  // quoted segments: keys inside a quoted segment of an unquoted value are #8752's question.
+  {
+    name: "key pair inside a key's quoted value behind a closing quote",
+    render: (s) => `x "d"secret:",secret:" ${s}`,
+    kept: { before: `x "d"secret:`, after: "" },
+  },
+  // The same inside a curl cookie (#8757): the inner key's value crosses the line break, and the
+  // header's value reads on behind it to the end of the line, as the reader does behind a key's
+  // value (readThroughKeys). No `'` closes the first line's argument.
+  {
+    name: "curl cookie holding a key pair inside a key's quoted value across a line break",
+    render: (s) => `curl -H 'Cookie: 'g'token: ',password='\n;' ${s}`,
+    kept: { before: "curl -H 'Cookie: ", after: "" },
+    unclosedSingleQuote: true,
+  },
   {
     name: "quoted key pair glued behind a key's quoted value",
     render: (s) => `password="decoy""secret": "${s}"`,
@@ -693,3 +724,58 @@ export const anyNote = gen.record({
   lines: gen.array(anyLine, { minLength: 1, maxLength: 8 }),
   layers: gen.int({ min: 0, max: 2 }),
 });
+
+// The limits of "guards agree on edits" over JSON-escaped files, computed from a file's raw text
+// (its lines before JSON.stringify writes them).
+
+// A key name of the key patterns, its separator behind it.
+const KEY_NAME =
+  /[\w-]*(?:api[_-]?key|secret|token|passw(?:or)?d|credential|authorization)[\w-]*[ \t]*[:=]/i;
+// A key and its quoted value on one line: the name, the quote, the value's text, the closing quote.
+const KEY_QUOTED_VALUE = new RegExp(`${KEY_NAME.source}[ \\t]*(["'])((?:(?!\\1).)*)\\1`, "gi");
+
+/**
+ * The lines of a JSON-escaped file whose keys inside a quoted value the key pass skips (the new
+ * limit of "guards agree on edits"): below a line where a key's quoted value holds a key name, the
+ * inner key's value opens at the outer value's closing quote, and no such quote follows on that
+ * line, so it reads on over the escaped line breaks to the next line that holds that quote. Each
+ * line it covers on the way, up to that line, that holds a key's quoted value with a key name in
+ * it is one such line.
+ */
+export function skippedInnerKeyLines(rawFile: string): string[] {
+  const lines = rawFile.split("\n");
+  const skipped: string[] = [];
+  const holdsInnerKey = (line: string) =>
+    [...line.matchAll(KEY_QUOTED_VALUE)].some((m) => KEY_NAME.test(m[2]));
+  for (let i = 0; i < lines.length; i++) {
+    for (const m of lines[i].matchAll(KEY_QUOTED_VALUE)) {
+      if (!KEY_NAME.test(m[2])) continue;
+      const quote = m[1];
+      if (lines[i].slice(m.index + m[0].length).includes(quote)) continue;
+      const close = lines.findIndex((line, j) => j > i && line.includes(quote));
+      if (close === -1) continue;
+      for (let k = i + 1; k < close; k++) if (holdsInnerKey(lines[k])) skipped.push(lines[k]);
+      const head = lines[close].slice(0, lines[close].indexOf(quote));
+      if (holdsInnerKey(head)) skipped.push(lines[close]);
+    }
+  }
+  return skipped;
+}
+
+/**
+ * Whether the new limit excuses a refused edit of two JSON-escaped files: the edit ends such a
+ * read-on over a line that updated still holds, so the key pass takes a value there that it
+ * skipped in previous. Raw files never.
+ */
+export function readOnOverEscapedBreaks(
+  previous: string,
+  updated: string,
+  layers: number
+): boolean {
+  if (layers === 0) return false;
+  const stillSkipped = skippedInnerKeyLines(updated);
+  const lines = updated.split("\n");
+  return skippedInnerKeyLines(previous).some(
+    (line) => lines.includes(line) && !stillSkipped.includes(line)
+  );
+}
