@@ -1,3 +1,4 @@
+import GameController
 import SwiftUI
 
 /// Workspaces tab root (W1): Pinned, one section per project and `Chats` last, a pinned filter
@@ -7,6 +8,7 @@ struct WorkspacesView: View {
     @Environment(\.inSidebar) private var sidebar
     @State private var filter: WorkspaceFilter = .all
     @State private var filterWidth: CGFloat = .infinity
+    @State private var hasHardwareKeyboard = false
 
     var body: some View {
         Group {
@@ -294,7 +296,7 @@ struct WorkspacesView: View {
                 Image(systemName: "magnifyingglass")
                 Text("Search workspaces")
                 Spacer(minLength: 0)
-                Text("⌘K").textStyle(.caption)
+                if hasHardwareKeyboard { Text("⌘K").textStyle(.caption) }
             }
             .foregroundStyle(XumColor.contentSecondary)
             .inputFieldChrome()
@@ -303,6 +305,9 @@ struct WorkspacesView: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Search workspaces")
         .keyboardShortcut("k", modifiers: .command)
+        .onAppear { hasHardwareKeyboard = GCKeyboard.coalesced != nil }
+        .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in hasHardwareKeyboard = true }
+        .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidDisconnect)) { _ in hasHardwareKeyboard = false }
     }
 
     private func filterPicker(_ list: WorkspaceListStore, short: Bool) -> some View {
@@ -409,7 +414,11 @@ private struct WorkspaceListRow: View {
 struct SidebarAwareListStyle: ViewModifier {
     let sidebar: Bool
     func body(content: Content) -> some View {
-        if sidebar { content.listStyle(.plain) } else { content.listStyle(.insetGrouped) }
+        if sidebar {
+            content.listStyle(.plain).contentMargins(.top, 0, for: .scrollContent)
+        } else {
+            content.listStyle(.insetGrouped)
+        }
     }
 }
 

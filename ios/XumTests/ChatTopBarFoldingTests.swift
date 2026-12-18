@@ -5,6 +5,21 @@ import Testing
 /// cover each Live Activity widens the status cluster, and the measured rooms are about 266 pt
 /// with none, 213 pt with one, and about 190 pt with two plus location.
 struct ChatTopBarFoldingTests {
+    @Test func chatContextFollowsTheCheckoutWithoutRepeatingTheTitle() throws {
+        var workspace = try #require(Workspace(json: ["id": "w", "projectName": "app", "name": "feature/login", "title": "Login"]))
+        let initial = try #require(workspace.chatSubtitle(branch: nil))
+        #expect(initial.contains(workspace.projectName) && initial.contains(workspace.name))
+        let switched = try #require(workspace.chatSubtitle(branch: "main"))
+        #expect(switched.contains("main") && !switched.contains(workspace.name))
+        workspace.title = nil
+        #expect(workspace.chatSubtitle(branch: nil) == workspace.projectName)
+        workspace.isScratch = true
+        #expect(workspace.chatSubtitle(branch: nil) == nil)
+        workspace.isScratch = false
+        workspace.isSideChat = true
+        #expect(workspace.chatSubtitle(branch: "main") == nil)
+    }
+
     @Test func titleAndControlsStayOnTheOpaquePartOfTheScrim() {
         #expect(abs(XumMetrics.chatBarSolidStop(bar: 50) * 62 - 50) < 0.001)
         #expect(XumMetrics.chatBarSolidStop(bar: 0) == 0)

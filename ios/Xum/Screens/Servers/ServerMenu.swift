@@ -4,11 +4,6 @@ import SwiftUI
 /// servers, then Add Server and Manage Servers (docs/01 §7.4).
 struct ServerMenuButton: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.topBarRoom) private var barRoom
-    @Environment(\.compactSidebar) private var compactSidebar
-
-    enum Trailing { case none, newChat, sidebar }
-    var trailing: Trailing = .none
 
     var body: some View {
         Menu {
@@ -34,51 +29,13 @@ struct ServerMenuButton: View {
                 }
             }
         } label: {
-            // Short of room the chevron and the side padding go first, so the name keeps more of
-            // itself before it truncates.
-            ViewThatFits(in: .horizontal) {
-                labelRow(chevron: true).padding(.horizontal, 6)
-                labelRow(chevron: false).padding(.horizontal, 4)
-            }
-            .foregroundStyle(XumColor.contentPrimary)
-            .frame(maxWidth: labelLimit)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Server: \(currentName), \(currentStatus.shortLabel.lowercased()). Switch server")
+            Image("AppMark")
+                .resizable()
+                .scaledToFit()
+                .frame(width: XumMetrics.space40, height: XumMetrics.space40)
+                .foregroundStyle(XumColor.contentPrimary)
         }
-        // A bar that has folded its items into "..." keeps them there when an item shrinks;
-        // only a new item makes it measure again. The room changes when the Live Activity
-        // comes, usually after the bar has been laid out with the old room.
-        .id(barRoom)
-    }
-
-    private func labelRow(chevron: Bool) -> some View {
-        HStack(spacing: chevron ? 8 : 6) {
-            StatusMark(status: currentStatus)
-            if model.inDemo {
-                DemoChip()
-            } else {
-                Text(currentName)
-                    .textStyle(.rowTitle, size: 15)
-                    .lineLimit(1)
-            }
-            if chevron {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 11, weight: .semibold))
-            }
-        }
-    }
-
-    /// Reserve the toolbar group even before the first measurement. Once iOS moves New Chat
-    /// into overflow, shrinking the server label alone doesn't bring it back. The short-window
-    /// toolbar needs more room for its outer margins and larger accessibility symbols.
-    private var labelLimit: CGFloat? {
-        if trailing == .sidebar {
-            let reserved: CGFloat = compactSidebar ? 268 : 236
-            return max(XumMetrics.space40, (barRoom ?? XumMetrics.sidebarMinWidth) - reserved)
-        }
-        guard let barRoom else { return nil }
-        let taken: CGFloat = 20 + 20 + (trailing == .newChat ? 24 + 48 : 20) + 4
-        return max(72, barRoom - taken)
+        .accessibilityLabel("Server: \(currentName), \(currentStatus.shortLabel.lowercased()). Switch server")
     }
 
     private func isCurrent(_ id: String) -> Binding<Bool> {

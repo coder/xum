@@ -43,6 +43,17 @@ struct Workspace: Identifiable, Hashable, Sendable {
         return name
     }
 
+    func chatSubtitle(branch: String?) -> String? {
+        guard !isSideChat, !isScratch else { return nil }
+        // Use the same fallback as Workspace Info. Probing Git just to draw the header would
+        // wake stopped runtimes.
+        let checkout = branch ?? name
+        var parts: [String] = []
+        if !projectName.isEmpty, projectName != displayName { parts.append(projectName) }
+        if !checkout.isEmpty, checkout != displayName, checkout != projectName, checkout != id { parts.append(checkout) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     init?(json: JSONValue) {
         guard let id = json["id"]?.string else { return nil }
         self.id = id
