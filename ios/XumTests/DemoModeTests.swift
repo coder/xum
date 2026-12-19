@@ -241,11 +241,12 @@ struct DemoTurnTests {
         return events
     }
 
-    private func send(_ client: APIClient, _ text: String, _ sendId: String) -> Task<JSONValue?, Never> {
+    private func send(_ client: APIClient, _ text: String, _ sendId: String, afterTurn: Bool = false) -> Task<JSONValue?, Never> {
         Task {
-            try? await client.call("workspace/sendMessage", [
-                "workspaceId": .string(workspaceId), "message": .string(text),
-                "options": ["model": "anthropic:claude-sonnet-5-5", "agentId": "exec", "thinkingLevel": "medium", "sendId": .string(sendId)],
+            var options: JSONValue = ["model": "anthropic:claude-sonnet-5-5", "agentId": "exec", "thinkingLevel": "medium", "sendId": .string(sendId)]
+            if afterTurn { options = options.setting("queueDispatchMode", "turn-end") }
+            return try? await client.call("workspace/sendMessage", [
+                "workspaceId": .string(workspaceId), "message": .string(text), "options": options,
             ])
         }
     }
@@ -274,11 +275,13 @@ struct DemoTurnTests {
         #expect(try await status(client, "send-1") == "accepted")
 
         // A send during the turn is queued: it answers at once and is pending, not accepted.
-        let queued = await send(client, "And then run the tests", "send-2").value
+        let queued = await send(client, "And then run the tests", "send-2", afterTurn: true).value
         #expect(queued?["success"]?.bool == true)
         #expect(try await status(client, "send-2") == "pending")
         let waiting = try await replay(client)
-        #expect(waiting.first { $0["type"]?.string == "queued-message-changed" }?["sendIds"] == ["send-2"])
+        let queue = try #require(waiting.first { $0["type"]?.string == "queued-message-changed" })
+        #expect(queue["sendIds"] == ["send-2"])
+        #expect(queue["queueDispatchMode"] == "turn-end")
 
         let call = try #require(joined.first { $0["type"]?.string == "tool-call-start" }?["toolCallId"]?.string)
         try await client.call("workspace/answerAskUserQuestion", ["workspaceId": .string(workspaceId), "toolCallId": .string(call), "answers": [:]])

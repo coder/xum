@@ -5,6 +5,7 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @AppStorage(Appearance.storageKey) private var appearance = Appearance.server.rawValue
+    @AppStorage(Composer.enterSendsKey) private var enterSends = false
     @Environment(\.inSidebar) private var sidebar
     @State private var stats = ServerStats()
     @AppStorage(AlertKind.finished.settingKey) private var alertFinished = true
@@ -237,8 +238,23 @@ struct SettingsView: View {
                 Self.rowLabel(icon: "bell", title: "Notifications", value: sidebar ? nil : NotificationSettingsView.summary(
                     enabledAlerts, authorization: LocalNotifications.shared.authorization))
             }
+            Picker(selection: $enterSends) {
+                Text("⌘ Enter").tag(false)
+                Text("Enter").tag(true)
+            } label: {
+                Label {
+                    Text("Send with").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                } icon: {
+                    Image(systemName: "keyboard").foregroundStyle(XumColor.contentSecondary)
+                }
+            }
+            .pickerStyle(.menu)
+            .surfaceListRow(minHeight: Self.rowHeight)
         } header: {
-            SectionLabel("This iPhone").textCase(nil).padding(.horizontal, -16)
+            SectionLabel("This \(DeviceNoun.current)")
+                .textCase(nil).padding(.horizontal, -16)
+        } footer: {
+            SettingsFooter("On a hardware keyboard, Shift + Enter starts a new line. Control + Enter sends after the current turn.")
         }
     }
 
