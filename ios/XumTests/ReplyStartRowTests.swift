@@ -17,6 +17,21 @@ struct ReplyStartRowTests {
         s.messages.filter(ChatView.showsRow).map(\.id)
     }
 
+    @Test func footerRequiresVisibleReplyTextAtATurnBoundary() {
+        let wake = ChatMessage(id: "w", role: .user, parts: [],
+                               special: .machine(MachineRow(kind: .backgroundWake, summary: "wake", content: "")))
+        let tool = ToolCall(id: "b", name: "bash", input: [:], state: .done)
+        var reply = ChatMessage(id: "r", role: .assistant, parts: [.tool(tool)])
+        #expect(!ChatView.showFooter(at: 0, in: [reply, wake]))
+        reply.parts += [.reasoning(id: "thought", "thinking"), .text(id: "gap", " \n")]
+        #expect(!ChatView.showFooter(at: 0, in: [reply]))
+        reply.parts.append(.text(id: "answer", "done"))
+        #expect(ChatView.showFooter(at: 0, in: [reply, wake]))
+        #expect(!ChatView.showFooter(at: 0, in: [reply, reply]))
+        reply.isStreaming = true
+        #expect(!ChatView.showFooter(at: 0, in: [reply]))
+    }
+
     @Test func aStartedReplyShowsNoRowUntilItsFirstContent() {
         let s = store()
         s.apply(["type": "stream-start", "messageId": "a1", "model": "m", "historySequence": 2])
