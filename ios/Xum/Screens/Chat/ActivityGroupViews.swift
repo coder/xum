@@ -103,7 +103,7 @@ private extension View {
     }
 }
 
-private struct ActivityEventRow: View {
+struct ActivityEventRow: View {
     let event: ActivityEvent
     let compact: Bool
     let open: Bool

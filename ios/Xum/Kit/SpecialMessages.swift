@@ -5,7 +5,6 @@ import Foundation
 /// `muxMetadata`, `kind`) or from envelopes inside rows the backend marked synthetic, so a user
 /// who types a lookalike envelope still sees an ordinary bubble.
 enum SpecialMessage: Hashable, Sendable {
-    /// A compact right-aligned row, "summary ›", that expands to the raw prompt.
     case machine(MachineRow)
     case subagentReport(SubagentReport)
     case subagentFailure(SubagentFailure)
@@ -14,7 +13,6 @@ enum SpecialMessage: Hashable, Sendable {
     case localCommand(String)
     /// A user bubble with a label: "from artifact", or "auto" (dimmed) for other machine prompts.
     case labeled(UserRowLabel)
-    /// The left-aligned "Message from …" card of an agent peer message.
     case peerMessage(PeerMessage)
     /// A context reset row (a rollover's fresh window): a labelled divider.
     case contextBoundary(String)
