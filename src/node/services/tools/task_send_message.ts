@@ -256,7 +256,6 @@ function sendFailureResult(error: SendFailure, taskId: string) {
             : { status: "error" as const, taskId, error: error.message };
 }
 
-/** A flat turn waits for a descendant's answer with task_await; a bash-only turn has none. */
 function inputSchemaFor(config: ToolConfiguration) {
   return config.bashVariant === "bashOnly"
     ? BashOnlyTaskSendMessageToolArgsSchema

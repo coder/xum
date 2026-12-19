@@ -3,6 +3,7 @@ import { knownFinalMessageRefFields } from "@/common/types/workspaceTurn";
 import { capStructuredResultForModel } from "@/common/utils/workflowRunMessages";
 import { clockOf, nodeClock, type HostClock } from "@/node/utils/hostClock";
 import { tool } from "ai";
+import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
 
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import { readSubagentGitPatchArtifact } from "@/node/services/subagentGitPatchArtifacts";
@@ -578,12 +579,42 @@ class AwaitedWorkspaceTurnGroups {
   }
 }
 
+async function canAwaitProcess(
+  taskService: TaskService,
+  workspaceId: string,
+  owner: string
+): Promise<boolean> {
+  if (owner === workspaceId) return true;
+  return (
+    (await taskService.isDescendantAgentTask(workspaceId, owner)) &&
+    !(await taskService.isWorkflowOwnedDescendantAgentTask?.(workspaceId, owner))
+  );
+}
+
+async function listAwaitableBashTasks(
+  config: ToolConfiguration,
+  taskService: TaskService,
+  workspaceId: string,
+  callerProcesses: ReadonlySet<string> | undefined
+): Promise<string[]> {
+  if (!config.backgroundProcessManager) return [];
+  const ids: string[] = [];
+  for (const proc of await config.backgroundProcessManager.list()) {
+    if (proc.status !== "running" || callerProcesses?.has(proc.id)) continue;
+    if (await canAwaitProcess(taskService, workspaceId, proc.workspaceId))
+      ids.push(toBashTaskId(proc.id));
+  }
+  return dedupeStrings(ids);
+}
+
 export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
   const clock = clockOf(config);
   return tool({
     description: TOOL_DEFINITIONS.task_await.description,
     inputSchema: TOOL_DEFINITIONS.task_await.schema,
-    execute: async (args, { abortSignal }): Promise<unknown> => {
+    execute: async (args, options): Promise<unknown> => {
+      const { abortSignal } = options;
+      const callerProcesses = bridgedCallOf(options)?.processIds;
       const workspaceId = requireWorkspaceId(config, "task_await");
       const taskService = requireTaskService(config, "task_await");
       const workspaceTurnManager = requireWorkspaceTurnManager(config, "task_await");
@@ -603,31 +634,8 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       const isWorkflowOwnedDescendantAgentTask = async (taskId: string): Promise<boolean> =>
         (await taskService.isWorkflowOwnedDescendantAgentTask?.(workspaceId, taskId)) ?? false;
 
-      const listInScopeBackgroundBashTaskIds = async (): Promise<string[]> => {
-        if (!config.backgroundProcessManager) {
-          return [];
-        }
-
-        const bashTaskIds: string[] = [];
-        const processes = await config.backgroundProcessManager.list();
-        for (const proc of processes) {
-          if (proc.status !== "running") continue;
-          const inScope =
-            proc.workspaceId === workspaceId ||
-            (await taskService.isDescendantAgentTask(workspaceId, proc.workspaceId));
-          if (!inScope) continue;
-          if (
-            proc.workspaceId !== workspaceId &&
-            (await isWorkflowOwnedDescendantAgentTask(proc.workspaceId))
-          ) {
-            continue;
-          }
-
-          bashTaskIds.push(toBashTaskId(proc.id));
-        }
-
-        return dedupeStrings(bashTaskIds);
-      };
+      const listInScopeBackgroundBashTaskIds = () =>
+        listAwaitableBashTasks(config, taskService, workspaceId, callerProcesses);
       const listInScopeWorkflowRunIds = async (): Promise<string[]> => {
         if (config.workflowService?.listRuns == null) {
           return [];
@@ -817,6 +825,13 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
         }
 
         if (maybeProcessId) {
+          if (callerProcesses?.has(maybeProcessId)) {
+            return {
+              status: "error" as const,
+              taskId,
+              error: "Cannot await the calling bash process.",
+            };
+          }
           if (!config.backgroundProcessManager) {
             return {
               status: "error" as const,
@@ -830,16 +845,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             return { status: "not_found" as const, taskId };
           }
 
-          const inScope =
-            proc.workspaceId === workspaceId ||
-            (await taskService.isDescendantAgentTask(workspaceId, proc.workspaceId));
-          if (!inScope) {
-            return { status: "invalid_scope" as const, taskId };
-          }
-          if (
-            proc.workspaceId !== workspaceId &&
-            (await isWorkflowOwnedDescendantAgentTask(proc.workspaceId))
-          ) {
+          if (!(await canAwaitProcess(taskService, workspaceId, proc.workspaceId))) {
             return { status: "invalid_scope" as const, taskId };
           }
 

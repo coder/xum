@@ -17,7 +17,7 @@ export const BRIDGED_OPEN_WORK_MAX = TASK_BEST_OF_MAX;
  * child it starts (a workspace task rejects `n`), a workflow run one, any other call none.
  */
 export function openWorkOf(toolName: string, input: unknown): number {
-  if (toolName === "workflow_run") return 1;
+  if (toolName === "workflow_run" || toolName === "workflow_resume") return 1;
   if (toolName !== "task") return 0;
   const n = isPlainObject(input) ? input.n : undefined;
   return typeof n === "number" ? n : 1;

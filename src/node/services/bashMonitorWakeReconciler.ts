@@ -59,11 +59,7 @@ interface BashMonitorMatchSnapshot {
   throughOffset: number;
 }
 
-/**
- * A bash-only exit wake: a monitor that watches no output and wakes its owner once, when the
- * process exits on its own with a code. A bash-only model has no task_await, so the wake names
- * where it reads the output itself.
- */
+/** An exit wake has no filter to guide the next read, so its prompt points to the log. */
 export interface BashMonitorExitWake {
   /** Process group ID; absent when Xum has none (a command moved from a remote exec). */
   pid?: number;
@@ -554,7 +550,6 @@ function exitWakeTailCommand(signal: ExitWakeSignal): string {
   return `tail -n ${EXIT_WAKE_TAIL_LINES} ${shellQuote(signal.exitWake.logPath)}`;
 }
 
-/** An exit wake names no task: a bash-only model has no task_await, so it reads the log itself. */
 function describeExitWake(signal: ExitWakeSignal): string {
   return [
     `Process: ${signal.displayName ?? signal.processId}`,
@@ -574,10 +569,7 @@ function buildExitWakePrompt(signals: readonly ExitWakeSignal[], lead: boolean):
   return `${BASH_MONITOR_WAKE_HEADINGS.processExited}\n\n${signals.map(describeExitWake).join("\n\n---\n\n")}\n\n${closing.join(" ")}`;
 }
 
-/**
- * The prompt of a wake: monitor signals as buildPrompt renders them, then exit wakes in a block
- * of their own, which names no monitor and no task_await (a bash-only call has neither).
- */
+// Mixed wakes need separate read instructions: task IDs for monitors, logs for exit wakes.
 function buildWakePrompt(signals: readonly DerivedSignal[]): string {
   const exitWakes = signals.filter(isExitWake);
   const monitorSignals = signals.filter((signal) => !isExitWake(signal));

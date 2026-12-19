@@ -2716,9 +2716,7 @@ describe("BackgroundProcessManager", () => {
     });
   });
 
-  // A bash-only call in the background wakes its owner once, when the process exits on its own
-  // with a code. The manager's side of that promise is the settlement it records: `wakeOnExit`
-  // on the snapshot the wake reconciler reads says whether a wake is owed.
+  // The reconciler relies on the terminal snapshot to decide whether an exit wake is owed.
   describe("exit wakes", () => {
     function stoppedEvent(processId: string): Promise<MonitorStoppedPayload> {
       return new Promise((resolve) => {

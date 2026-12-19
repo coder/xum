@@ -1,7 +1,4 @@
-// A bash-only parent waits for its children inside `xum tool` calls, and each call's exit wake
-// carries what the child said. What else reaches such a parent must be the only way it learns a
-// result (the bridged call is gone, or the child speaks on its own), and its text may name only
-// tools the parent's bash-only turn has.
+// A blocking CLI call prints the child's answer, so a separate wake would duplicate it.
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import assert from "node:assert";
 import * as path from "path";
@@ -51,8 +48,7 @@ const FINAL_REPORT = "Verdict: PASS. Watching the deploy log in the background."
 const NOTHING_NEW = "The deploy log monitor exited. Nothing changed: my verdict stands.";
 const LATE_RESULT = "The deploy log monitor matched: build 42 failed after all.";
 const MONITOR_WAKE = "A background bash monitor matched output.";
-/** The tools a bash-only turn lacks (the bridge serves none of them). */
-const TOOLS_BASH_ONLY_LACKS = /\b(?:task_await|task_stop|bash_output|workflow_resume)\b/;
+const TOOLS_OMITTED_FROM_WAKE = /\b(?:task_await|task_stop|bash_output|workflow_resume)\b/;
 
 let rootDir: string;
 beforeEach(async () => {
@@ -417,7 +413,7 @@ describe("TaskService delivery to a bash-only parent", () => {
     expect(reports[1]).not.toHaveProperty("lateAfter");
   });
 
-  test("a busy bash-only parent's report wake names no tool its turn lacks", async () => {
+  test("a busy bash-only parent's report wake needs no follow-up tool call", async () => {
     const config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");
     await saveWorkspaces(
@@ -453,15 +449,15 @@ describe("TaskService delivery to a bash-only parent", () => {
     expect(wakes).toHaveLength(1);
     const text = String(wakes[0]?.[1]);
     expect(text.startsWith(BACKGROUND_WORK_WAKE_OPENINGS.subagentsCompleted)).toBe(true);
-    expect(text).not.toMatch(TOOLS_BASH_ONLY_LACKS);
+    expect(text).not.toMatch(TOOLS_OMITTED_FROM_WAKE);
   });
 
-  test("a workspace turn's wake to a bash-only owner carries its output and names no tool it lacks", async () => {
+  test("a workspace turn's wake to a bash-only owner carries its output without a follow-up tool call", async () => {
     const { taskIds, text } = await workspaceTurnWakeToBashOnlyOwner(["Final review report"]);
 
     expect(text).toContain(taskIds[0]);
     expect(text).toContain("Final review report");
-    expect(text).not.toMatch(TOOLS_BASH_ONLY_LACKS);
+    expect(text).not.toMatch(TOOLS_OMITTED_FROM_WAKE);
   });
 
   // The wake carries the output itself, so an oversized output must not become an oversized

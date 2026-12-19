@@ -52,6 +52,14 @@ function setup() {
         result: await blockOn(script_path, options.abortSignal),
       }),
     }),
+    workflow_resume: tool({
+      inputSchema: z.object({ run_id: z.string() }),
+      execute: async ({ run_id }, options) => ({
+        status: "completed",
+        runId: run_id,
+        result: await blockOn(run_id, options.abortSignal),
+      }),
+    }),
     remember: tool({
       description: "Remembers a title.",
       inputSchema: z.object({ title: z.string() }),
@@ -121,6 +129,10 @@ describe("the open work of bridged calls", () => {
     expect((refused as BridgeRefusal).message).toContain(
       `at most ${BRIDGED_OPEN_WORK_MAX} children`
     );
+
+    expect(await refusalOf("ws-a", "workflow_resume", { run_id: "wfr_1" }, "wfr_1")).toMatchObject({
+      status: 429,
+    });
 
     // A call that starts nothing, and another workspace's calls, hold none of these slots.
     expect(await call("ws-a", "remember", { title: "hi" })).toMatchObject({ isError: false });

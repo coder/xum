@@ -189,6 +189,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
           isHeld: (taskId) => holders.isHeld(taskId),
           answered: holds.drop,
           bashCall: { messageId: key.messageId, toolCallId: key.parentToolCallId },
+          processIds: call.processIds,
           notice,
         }),
       });
@@ -280,8 +281,13 @@ function refuseAfterResult(name: string): void {
   );
 }
 
-/** Calls that wait on a child task or a workflow run: they also get a start row and a record. */
-const BLOCKING_TOOLS: ReadonlySet<string> = new Set(["task", "task_send_message", "workflow_run"]);
+// A start record tracks ownership, not just waiting: task_await does not own the work.
+const BLOCKING_TOOLS: ReadonlySet<string> = new Set([
+  "task",
+  "task_send_message",
+  "workflow_run",
+  "workflow_resume",
+]);
 
 /** A task_send_message waits for its answer only with wait; it returns once delivered otherwise. */
 function blocks(name: string, input: unknown): boolean {

@@ -13,6 +13,9 @@ import { createMCPClient, type MCPClientHandle } from "@/node/services/mcpClient
 import { wrapMCPTools } from "@/node/services/mcpServerManager";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { applyToolPolicyAndGrants } from "@/node/services/toolAssembly";
+import { createFileEditInsertTool } from "@/node/services/tools/file_edit_insert";
+import { createFileEditReplaceStringTool } from "@/node/services/tools/file_edit_replace_string";
+import { createFileReadTool } from "@/node/services/tools/file_read";
 import { createBashTool } from "@/node/services/tools/bash";
 import { createTestToolConfig } from "@/node/services/tools/testHelpers";
 import { createTodoReadTool, createTodoWriteTool } from "@/node/services/tools/todo";
@@ -54,8 +57,7 @@ const paged = tool({
 });
 
 const spawnish = tool({
-  description:
-    "Starts a job and waits for it. Read its log later with bash_output.\nThe job runs in the workspace.\n- task_stop stops it.\n- quick: a short job [poll it with task_await]",
+  description: "Starts a job and waits for it.",
   inputSchema: z.object({
     prompt: z.string().describe("What to do."),
     timeout_secs: z.number().nullish().describe("How long the job may run."),
@@ -162,6 +164,9 @@ beforeAll(async () => {
   const turnTools: Record<string, Tool> = {
     ...assembled,
     bash: createBashTool(config),
+    file_read: createFileReadTool(config),
+    file_edit_insert: createFileEditInsertTool(config),
+    file_edit_replace_string: createFileEditReplaceStringTool(config),
     todo_write: todoWrite,
     todo_read: createTodoReadTool(config),
     paged,
@@ -236,6 +241,9 @@ describe("xum tool", () => {
     expect(names).toEqual([
       "archive",
       "failing",
+      "file_edit_insert",
+      "file_edit_replace_string",
+      "file_read",
       "fixture_explode",
       "fixture_labels",
       "fixture_match",
@@ -335,6 +343,34 @@ describe("xum tool", () => {
     });
   });
 
+  test("file commands read and edit the same workspace file through the CLI", async () => {
+    const file = path.join(work.path, "sample.txt");
+    await fs.writeFile(file, "first\n");
+    const read = await xum(["file_read", "--path", file]);
+    expect(read.stdout).toContain("first");
+    const replace = await xum([
+      "file_edit_replace_string",
+      "--path",
+      file,
+      "--old_string",
+      "first",
+      "--new_string",
+      "second",
+    ]);
+    expect(replace.code).toBe(0);
+    const insert = await xum([
+      "file_edit_insert",
+      "--path",
+      file,
+      "--insert_before",
+      "second",
+      "--content",
+      "first\n",
+    ]);
+    expect(insert.code).toBe(0);
+    expect(await fs.readFile(file, "utf8")).toBe("first\nsecond\n");
+  });
+
   test("todo_read reads the list a bridged todo_write wrote", async () => {
     const wrote = await xum([
       "todo_write",
@@ -348,16 +384,8 @@ describe("xum tool", () => {
     });
   });
 
-  // The bridge serves each tool's own schema: a field is a field, whatever its name. It drops
-  // only the text that names a tool it does not serve.
-  test("a tool's fields are served as declared, and text naming an unserved tool is dropped", async () => {
+  test("a tool's fields are served as declared", async () => {
     const help = await xum(["spawnish", "--help"]);
-    expect(help.stdout).toContain("Starts a job and waits for it.");
-    expect(help.stdout).toContain("The job runs in the workspace.");
-    // A list item that names an unserved tool goes whole; an aside that names one goes alone.
-    expect(help.stdout).not.toContain("stops it");
-    expect(help.stdout).toContain("- quick: a short job\n");
-    expect(help.stdout).not.toMatch(/bash_output|task_stop|task_await/);
     expect(help.stdout).toContain("--prompt <string> (required)");
     expect(help.stdout).toContain("--timeout_secs <number>");
 

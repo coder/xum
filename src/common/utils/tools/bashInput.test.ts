@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { BASH_ONLY_DEFAULT_ASYNC_AFTER_MS } from "@/common/constants/toolLimits";
+import { BashOnlyBashArgsSchema } from "@/common/utils/tools/toolDefinitions";
 import { bashInput } from "@/common/utils/tools/bashInput";
 
 describe("bashInput", () => {
@@ -21,6 +22,27 @@ describe("bashInput", () => {
         bashInput({ command: "ls", description: "List", async_after_ms: asyncAfterMs })
       ).toMatchObject({ script: "ls", async_after_ms: BASH_ONLY_DEFAULT_ASYNC_AFTER_MS });
     }
+  });
+
+  test("a bash-only monitor requires an immediate background start and forwards the shared options", () => {
+    const options = {
+      monitor: { filter: "^READY", wake_on_exit: false, max_events: 1 },
+      timeout_secs: 15,
+      model_intent: "Waiting for the server",
+      outside_sandbox_reason: "Read the server log",
+    };
+    const call = { command: "tail -f server.log", description: "Watch server", ...options };
+    for (const async_after_ms of [undefined, null, 1]) {
+      expect(BashOnlyBashArgsSchema.safeParse({ ...call, async_after_ms }).success).toBe(false);
+    }
+    expect(bashInput({ ...call, async_after_ms: 0 })).toMatchObject(options);
+    expect(
+      BashOnlyBashArgsSchema.safeParse({
+        ...call,
+        async_after_ms: 0,
+        monitor: { filter: "^READY", durable: { expires_in_hours: -1 } },
+      }).success
+    ).toBe(false);
   });
 
   test("a stored flat call reads as today, with no async_after_ms", () => {

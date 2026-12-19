@@ -1303,7 +1303,6 @@ function buildWorkspaceTurnOutputPrompt(
   return workspaceTurnOutputWake(turns, share, framing);
 }
 
-/** The bash-only form of buildCompletedWorkspaceTurnPrompt: a bash-only turn has no task_await. */
 function buildBashOnlyCompletedWorkspaceTurnPrompt(turns: readonly BashOnlyWakeTurn[]): string {
   return buildWorkspaceTurnOutputPrompt(
     turns,

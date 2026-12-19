@@ -1466,14 +1466,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     };
   }
 
-  /**
-   * Count running background processes whose wake-on-match monitor is still armed.
-   * Surfaced through workspace activity so the sidebar can show that a workspace is
-   * still waiting on a monitor even though no stream is active. Exit wakes do not count (see
-   * getArmedExitWakeCount): every background process of a bash-only call has one, a dev server
-   * included, and this count also drives the chat's waiting barrier, keep-awake and cache
-   * keep-warm.
-   */
+  // Exit wakes alone should not trigger cache warming: even a bash-only dev server
+  // can have one without an explicit monitor.
   getActiveMonitorCount(
     workspaceId: string,
     purpose: "activity" | "keep-warm" = "activity"

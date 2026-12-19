@@ -650,8 +650,6 @@ describe("a best-of group over the parallel limit", () => {
 });
 
 describe("a bash-only best-of with an interrupted candidate", () => {
-  // The call prints the group itself and has no task_await, so the kept report goes out whole,
-  // past one page, and the note names no tool the call cannot reach.
   test("returns the other candidate's whole report and names no task_await", async () => {
     const s = await setUp();
     const call = s.runBridgedTask({ ...BEST_OF_3, n: 2 }, new AbortController());

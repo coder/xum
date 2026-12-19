@@ -9,8 +9,8 @@ description: Prefer shell watchers over heartbeats for conditions. Use before an
 
 Check the `bash` arguments you have:
 
-- **No `monitor` argument (bash-only):** run one bounded `command` that exits on success, failure or deadline. If the tool promises an exit wake, end your turn and read the log on wake. Otherwise set `async_after_ms` longer than the bound to get the result in this turn. Skip the examples below: `monitor` is a bash argument, not a separate tool.
-- **One-off wait:** use `run_in_background: true`, `timeout_secs` and a plain `monitor`, whether watching output or polling an API. Without `monitor`, background bash in this mode never wakes you.
+- **One-off wait:** use a plain `monitor` and `timeout_secs` with `run_in_background: true`. Without a monitor, flat background bash never wakes you.
+- **Bash-only:** in the examples use `command` for `script`, `description` for `display_name`, and `async_after_ms: 0` for `run_in_background: true`. Without a monitor, follow the tool's exit-wake guidance. Read and stop from a separate bash call: `xum tool task_await --task_ids bash:<id> --timeout_secs 0`, `xum tool task_stop --task_ids watch:<name>`. Keep `xum tool` out of durable scripts: restarted runs have no turn's bridge.
 - **Must survive Xum restarts:** add `monitor.durable`, omit `timeout_secs` and set `expires_in_hours` inside `durable`. A durable watcher retries even successful exits.
 
 ## Monitor contract
@@ -66,7 +66,7 @@ The script stays quiet while the run is pending, including on the first poll aft
 
 - Xum relaunches the script when it restarts or the script exits, **even on `exit 0`**. `wake_on_exit` does not apply. Exits back off from 30 seconds, doubling each time. Five consecutive short runs that exit end the watcher with a wake. A run lasting at least ten minutes resets the failure count.
 - Use a single-project local or worktree workspace, not a sub-agent. Stay inside the sandbox. The filter uses RE2 (no backreferences or lookarounds) on the first 4096 characters of each line.
-- `display_name` identifies the watcher. Use an ASCII letter or digit followed by up to 47 letters, digits, `.`, `_` or `-`. Reusing a name replaces that watcher.
+- `display_name` (`description` in bash-only mode) identifies the watcher. Use an ASCII letter or digit followed by up to 47 letters, digits, `.`, `_` or `-`. Reusing a name replaces that watcher.
 - A wake starts fresh by default (`context: "reset"`), so name the watcher for what it watches. Use `"normal"` when you need the conversation or `"compact"` to summarize first.
 - `expires_in_hours` is a whole number (default 168, maximum 8760, 0 never expires). Expiry is silent. Use a plain monitor if you need a timeout wake.
 

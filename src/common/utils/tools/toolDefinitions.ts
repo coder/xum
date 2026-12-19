@@ -528,39 +528,21 @@ const taskToolBaseShape = {
     ),
 };
 
-// Canonical schema (always includes `isolation`) — used for the execute() re-parse and token
-// counting so `isolation` is accepted regardless of the runtime the args were produced on.
-export const TaskToolArgsSchema = z
-  .object({
-    ...taskToolBaseShape,
-    isolation: TaskIsolationSchema.nullish().describe(TASK_ISOLATION_PARAM_DESCRIPTION),
-  })
-  .strict()
-  .superRefine(refineTaskToolAgentArgs);
-
-// Variant WITHOUT `isolation`, advertised on runtimes that cannot share the parent checkout (e.g.
-// local). `.strict()` makes it reject the field outright, so it never enters LLM context there.
-const TaskToolArgsSchemaWithoutIsolation = z
-  .object(taskToolBaseShape)
-  .strict()
-  .superRefine(refineTaskToolAgentArgs);
-
-// Bash-only variants: a bridged call blocks and the shell's `&` backgrounds it, so they have no
-// run_in_background, and `.strict()` refuses it as any other unknown key.
-const BashOnlyTaskToolArgsSchema = z
-  .object({
-    ...taskToolBaseShape,
-    isolation: TaskIsolationSchema.nullish().describe(TASK_ISOLATION_PARAM_DESCRIPTION),
-  })
-  .omit({ run_in_background: true })
-  .strict()
-  .superRefine(refineTaskToolAgentArgs);
-
-const BashOnlyTaskToolArgsSchemaWithoutIsolation = z
-  .object(taskToolBaseShape)
-  .omit({ run_in_background: true })
-  .strict()
-  .superRefine(refineTaskToolAgentArgs);
+// Local tasks already share the checkout. Bridged tasks leave backgrounding to the shell.
+// Omit those options before refining: Zod rejects .omit() on a refined schema.
+const TaskArgs = z.strictObject({
+  ...taskToolBaseShape,
+  isolation: TaskIsolationSchema.nullish().describe(TASK_ISOLATION_PARAM_DESCRIPTION),
+});
+const LocalTaskArgs = TaskArgs.omit({ isolation: true });
+export const TaskToolArgsSchema = TaskArgs.superRefine(refineTaskToolAgentArgs);
+const TaskToolArgsSchemaWithoutIsolation = LocalTaskArgs.superRefine(refineTaskToolAgentArgs);
+const BashOnlyTaskToolArgsSchema = TaskArgs.omit({ run_in_background: true }).superRefine(
+  refineTaskToolAgentArgs
+);
+const BashOnlyTaskToolArgsSchemaWithoutIsolation = LocalTaskArgs.omit({
+  run_in_background: true,
+}).superRefine(refineTaskToolAgentArgs);
 
 /**
  * Pick the task tool input schema for a runtime. `isolation` is only advertised on runtimes that
@@ -1775,7 +1757,7 @@ export const WorkflowRunToolResultSchema = z
 // last durable event (potentially side-effectful), so it must be requested explicitly via mode.
 export const WorkflowResumeModeSchema = z.enum(["resume", "retry_from_checkpoint"]);
 
-export const WorkflowResumeToolArgsSchema = z
+const WorkflowResumeArgs = z
   .object({
     run_id: z.string().min(1).describe("Run ID (wfr_...) in this workspace."),
     run_in_background: z
@@ -1797,16 +1779,27 @@ export const WorkflowResumeToolArgsSchema = z
       .nullish()
       .describe("Or the corrected script's path, as in workflow_run."),
   })
-  .strict()
-  .superRefine((args, ctx) => {
-    if (args.script_path != null && args.script_source != null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Provide at most one of script_path or script_source.",
-        path: ["script_path"],
-      });
-    }
-  });
+  .strict();
+
+function refineWorkflowResumeToolArgs(
+  args: { script_path?: string | null; script_source?: string | null },
+  ctx: z.RefinementCtx
+): void {
+  if (args.script_path != null && args.script_source != null) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Provide at most one of script_path or script_source.",
+      path: ["script_path"],
+    });
+  }
+}
+
+export const WorkflowResumeToolArgsSchema = WorkflowResumeArgs.superRefine(
+  refineWorkflowResumeToolArgs
+);
+export const BashOnlyWorkflowResumeToolArgsSchema = WorkflowResumeArgs.omit({
+  run_in_background: true,
+}).superRefine(refineWorkflowResumeToolArgs);
 
 export const WorkflowResumeToolResultSchema = z
   .object({
@@ -2586,19 +2579,48 @@ const BashInternalArgsObjectSchema = BashToolArgsObjectSchema.extend({
   async_after_ms: z.number().min(0).nullish(),
 });
 
-// What the bash-only bash tool takes from the model. History keeps these bytes: the schema has no
-// transform, so the parsed input the AI SDK records is what the model sent.
-export const BashOnlyBashArgsSchema = z.object({
-  command: z.string(),
-  // Sonnet 5.5 sends a chat's first call as `{command}` alone unless both this text and the line in
-  // the bash-only prompt say description is required; either one alone still let it through.
-  description: z
-    .string()
-    .describe(
-      'Required. What the command does, in a few words, for the user, e.g. "List test files"'
+type BashStart = Pick<
+  z.input<typeof BashInternalArgsObjectSchema>,
+  "run_in_background" | "async_after_ms"
+>;
+
+export function bashStartsInBackground(args: BashStart): boolean {
+  return args.run_in_background === true || args.async_after_ms === 0;
+}
+
+export function bashMonitorError(args: BashStart & { monitor?: unknown }): string | undefined {
+  if (args.monitor == null || bashStartsInBackground(args)) return undefined;
+  return args.async_after_ms != null || "command" in args
+    ? "monitor requires async_after_ms=0"
+    : "monitor requires run_in_background=true";
+}
+
+function refineBashMonitor(args: BashStart & { monitor?: unknown }, ctx: z.RefinementCtx): void {
+  const message = bashMonitorError(args);
+  if (message) ctx.addIssue({ code: "custom", path: ["monitor"], message });
+}
+
+// Preserve field names in history; bashInput translates them before hooks run.
+export const BashOnlyBashArgsSchema = BashInternalArgsObjectSchema.omit({
+  script: true,
+  display_name: true,
+  run_in_background: true,
+})
+  .extend({
+    command: BashToolArgsObjectSchema.shape.script,
+    // Repeat the prompt's requirement to discourage calls with only `command`.
+    description: BashToolArgsObjectSchema.shape.display_name.describe(
+      'Required. What the command does, in a few words, for the user, e.g. "List test files". For a durable watcher use its unique name instead, e.g. "ci-42".'
     ),
-  async_after_ms: z.number().min(0).nullish(),
-});
+    timeout_secs: BashToolArgsObjectSchema.shape.timeout_secs.describe(
+      "Optional kill deadline in seconds, including time in the background. No default."
+    ),
+    monitor: BashToolArgsObjectSchema.shape.monitor.describe(
+      "Requires async_after_ms: 0. Matching lines wake you. Read with `xum tool task_await` and cancel with `xum tool task_stop`."
+    ),
+  })
+  .strict()
+  .superRefine(refineBashMonitor);
 
 const BASH_ONLY_BASH_DESCRIPTION_HEAD =
   "Runs a command in bash in the workspace. The description is shown to the user.\n" +
@@ -2607,7 +2629,7 @@ const BASH_ONLY_BASH_DESCRIPTION_HEAD =
 
 export const BASH_ONLY_BASH_DESCRIPTION =
   BASH_ONLY_BASH_DESCRIPTION_HEAD +
-  "The result gives its process ID and log path, and Xum wakes you when it exits on its own.";
+  "The result gives its process ID and log path, and unless you set a monitor, Xum wakes you when it exits on its own.";
 
 /**
  * The bash-only description where no wake reaches the model after its turn: a headless `xum run`
@@ -2617,10 +2639,6 @@ export const BASH_ONLY_NO_WAKE_BASH_DESCRIPTION =
   BASH_ONLY_BASH_DESCRIPTION_HEAD +
   "The result gives its process ID and log path. No wake follows your turn here, so give a command whose result you need an async_after_ms longer than it runs.";
 
-/**
- * How a bash-only background result tells the model to wait. Bash-only has no await tool, so the
- * exit wake is the wait; told only that Xum wakes it, Sonnet 5.5 and Opus 5.5 still slept or polled.
- */
 export const BASH_ONLY_WAIT_ADVICE =
   "Xum wakes you when it exits. To wait for it, end your turn or do other work; do not sleep or poll.";
 
@@ -2666,19 +2684,10 @@ function normalizeBashArgs(acceptedKeys: ReadonlySet<string>) {
   };
 }
 
-const monitorNeedsBackground = (args: {
-  monitor?: unknown;
-  run_in_background?: boolean | null;
-}): boolean => args.monitor == null || args.run_in_background === true;
-const MONITOR_NEEDS_BACKGROUND_ISSUE = {
-  path: ["monitor"],
-  message: "monitor requires run_in_background=true",
-};
-
 /** Parses the internal view of a bash call: the flat schema plus async_after_ms. */
 export const BashInternalArgsSchema = z.preprocess(
   normalizeBashArgs(bashAcceptedKeys(BashInternalArgsObjectSchema)),
-  BashInternalArgsObjectSchema.refine(monitorNeedsBackground, MONITOR_NEEDS_BACKGROUND_ISSUE)
+  BashInternalArgsObjectSchema.superRefine(refineBashMonitor)
 );
 
 // The edit tools' arguments, apart from their preprocess (path and alias spellings), so the
@@ -2726,7 +2735,7 @@ export const TOOL_DEFINITIONS = {
       "On Windows this is Git Bash: discard output with `>/dev/null`, not `>nul`.",
     schema: z.preprocess(
       normalizeBashArgs(bashAcceptedKeys(BashToolArgsObjectSchema)),
-      BashToolArgsObjectSchema.refine(monitorNeedsBackground, MONITOR_NEEDS_BACKGROUND_ISSUE)
+      BashToolArgsObjectSchema.superRefine(refineBashMonitor)
     ),
   },
   file_read: {

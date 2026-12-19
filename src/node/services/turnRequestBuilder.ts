@@ -1513,11 +1513,8 @@ interface PreparedModelAttempt {
  */
 const MAX_TOOL_CATALOG_OVERVIEW_MODELS_PER_WORKSPACE = 4;
 
-/**
- * The post-compaction attachments a turn's request carries. A bash-only turn has no task_await
- * (the bridge does not serve it), so its index of compacted reports names the report files under
- * the session dirs instead, as its bash names them.
- */
+// Bash-only report paths must resolve outside Xum, even when its session root
+// points through a process-local file descriptor.
 async function postCompactionAttachmentsForToolMode(
   toolMode: ToolMode,
   attachments: PostCompactionAttachment[] | null | undefined,

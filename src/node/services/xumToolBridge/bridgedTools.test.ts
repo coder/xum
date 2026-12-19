@@ -3,6 +3,7 @@ import { tool, type Tool } from "ai";
 import { z } from "zod";
 import { createTaskTool } from "@/node/services/tools/task";
 import { createTestToolConfig, TestTempDir } from "@/node/services/tools/testHelpers";
+import { createWorkflowResumeTool } from "@/node/services/tools/workflow_resume";
 import { createWorkflowRunTool } from "@/node/services/tools/workflow_run";
 import {
   bridgedTool,
@@ -42,14 +43,13 @@ describe("bridgedTools", () => {
     for (const name of DESKTOP_TOOLS) expect(bridgedTool(tools, name)).toBeUndefined();
   });
 
-  // Bash-only backgrounds work with the shell's `&` only: its task and workflow_run have no
-  // background mode, so a call that still names one is refused as any key the tool lacks.
-  test("bash-only task and workflow_run take no run_in_background: it is refused as an unknown key", async () => {
+  test("blocking bash-only calls refuse run_in_background as an unknown key", async () => {
     using dir = new TestTempDir("bridged-tools-handle-fields");
     const config = { ...createTestToolConfig(dir.path), bashVariant: "bashOnly" as const };
     const cases: Array<[string, Tool, Record<string, unknown>]> = [
       ["task", createTaskTool(config), { agentId: "explore", prompt: "Look", title: "Reader" }],
       ["workflow_run", createWorkflowRunTool(config), { script_path: "./workflows/w.js" }],
+      ["workflow_resume", createWorkflowResumeTool(config), { run_id: "wfr_existing" }],
     ];
     for (const [name, bashOnlyTool, input] of cases) {
       const described = await describeBridgedTool(name, bashOnlyTool);
