@@ -322,3 +322,11 @@ struct ContextUse: Equatable {
     var fraction: Double? { window.map { min(1, Double(tokens) / Double(max($0, 1))) } }
     var percentLabel: String? { fraction.map { "\(Int(($0 * 100).rounded()))% used" } }
 }
+
+extension Array where Element == ToolCall {
+    var stepSpan: TimeInterval? {
+        guard let first = compactMap(\.startedAt).min(),
+              let last = compactMap({ $0.state == .running ? Date() : $0.endedAt }).max() else { return nil }
+        return Swift.max(0, last.timeIntervalSince(first))
+    }
+}

@@ -181,11 +181,7 @@ struct ToolGroupCard: View {
     private var defaultExpanded: Bool { state == .running || isLatestTurn }
     private var expanded: Bool { userExpanded ?? (defaultExpanded || containsRevealedTool) }
 
-    private var span: TimeInterval? {
-        guard let first = tools.compactMap(\.startedAt).min() else { return nil }
-        let last = tools.compactMap { $0.state == .running ? Date() : $0.endedAt }.max() ?? first
-        return max(0, last.timeIntervalSince(first))
-    }
+    private var span: TimeInterval? { tools.stepSpan }
 
     var body: some View {
         let segments = StepSegment.of(tools)

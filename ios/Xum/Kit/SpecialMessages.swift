@@ -566,12 +566,13 @@ enum MachinePrompts {
     ]
     static let layoutNudge = "<notification>\nYou ended your turn, but Xum checked the layout of a published HTML artifact that changed since you last published it and found an issue that no publish result has shown you. Publish each HTML artifact that changed since you last published it again with the artifact tool: its result lists the layout issues. Fix the ones that matter and publish again to confirm. Do not redo work you already did.\n</notification>"
     static let nudgeSeparator = "\n\n"
+    static let failedBackgroundWake = "Background sub-agents failed"
     /// getBackgroundWorkWakeSummary, in its order.
     static let backgroundWakes: [(opening: String, summary: String)] = [
         ("Background workspace turn(s) have reached a terminal state:", "Background workspace turn finished"),
         ("You have active background ", "Waiting for background work"),
         ("Background sub-agent task(s) have completed.", "Background sub-agents finished"),
-        ("Background sub-agent task(s) failed terminally and will not produce reports.", "Background sub-agents failed"),
+        ("Background sub-agent task(s) failed terminally and will not produce reports.", failedBackgroundWake),
         ("The workflow below has finished.", "Background workflow finished"),
     ]
     static let subagentFailureFooter = "This sub-agent task failed terminally and will not produce a report. Do not re-await it."
