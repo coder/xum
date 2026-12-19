@@ -40,7 +40,6 @@ struct ModelPicker: View {
     @State private var controlsHeight: CGFloat = 0
 
     private var shownCatalog: [String] { showAll ? catalog + hidden : catalog }
-    private var matchingModels: [String] { ModelCatalog.filtered(shownCatalog, query: query) }
 
     /// Content height once measured; 0 before the first layout keeps today's 480 pt first frame.
     private var fittedHeight: CGFloat {
@@ -50,15 +49,22 @@ struct ModelPicker: View {
 
     /// One row of the picker's list in display order: the Auto entry pinned above the models while
     /// the routing experiment is on, then the models. `selected` is the checkmark the user sees.
-    enum Row: Equatable {
+    enum Row: Equatable, Identifiable {
         case auto(active: Bool)
         case model(id: String, selected: Bool)
+
+        var id: String? {
+            if case .model(let id, _) = self { return id }
+            return nil
+        }
     }
 
     var rows: [Row] {
         var result: [Row] = []
         if autoRouting { result.append(.auto(active: autoActive)) }
-        for id in matchingModels { result.append(.model(id: id, selected: id == modelId && !autoActive)) }
+        for id in ModelCatalog.filtered(shownCatalog, query: query) {
+            result.append(.model(id: id, selected: id == modelId && !autoActive))
+        }
         return result
     }
 
@@ -90,16 +96,16 @@ struct ModelPicker: View {
                     .onHeightChange { searchHeight = $0 }
                 ScrollViewReader { proxy in
                     ScrollView {
-                        list.onHeightChange { listHeight = $0 }
+                        list.onHeightChange { height in
+                            if query.isEmpty { listHeight = height }
+                        }
                     }
                     .scrollDismissesKeyboard(.immediately)
-                    .onAppear { proxy.scrollTo(modelId, anchor: .center) }
-                }
-                .overlay {
-                    if rows.isEmpty {
-                        Text("No matching models").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
+                    .onAppear {
+                        if query.isEmpty { proxy.scrollTo(Optional(modelId), anchor: .center) }
                     }
                 }
+                .id(query)
             }
             VStack(spacing: 0) {
                 ThinkingControl(modelId: modelId, thinking: $thinking, onPick: onPickThinking, compact: short)
@@ -123,7 +129,8 @@ struct ModelPicker: View {
             .frame(maxHeight: short ? .infinity : nil, alignment: .bottom)
             .onHeightChange { controlsHeight = $0 }
         }
-        .frame(width: isSheet ? nil : 340, height: isSheet ? nil : fittedHeight)
+        .frame(width: isSheet ? nil : 340)
+        .frame(idealHeight: isSheet ? nil : fittedHeight, maxHeight: isSheet ? nil : fittedHeight)
     }
 
     private var searchField: some View {
@@ -149,24 +156,33 @@ struct ModelPicker: View {
     }
 
     private var list: some View {
-        let shared = ModelCatalog.sharedNames(matchingModels)
+        let results = rows
+        let models = results.compactMap(\.id)
+        let shared = ModelCatalog.sharedNames(models)
+        let hasHiddenMatch = !showAll && !query.isEmpty && !ModelCatalog.filtered(hidden, query: query).isEmpty
         return LazyVStack(spacing: 0) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { entry in
-                switch entry.element {
-                case .auto(let active):
-                    autoRow(active: active)
-                case .model(let id, let selected):
-                    row(id, selected: selected, showProvider: shared.contains(ModelName.modelPart(id)))
-                        .id(id)
+            ForEach(results) { result in
+                Group {
+                    switch result {
+                    case .auto(let active):
+                        autoRow(active: active)
+                    case .model(let id, let selected):
+                        row(id, selected: selected, showProvider: shared.contains(ModelName.modelPart(id)))
+                    }
                 }
-                Divider().padding(.leading, 16)
+                .overlay(alignment: .bottom) { Divider().padding(.leading, 16) }
             }
-            if !hidden.isEmpty {
+            if models.isEmpty && !hasHiddenMatch {
+                Text("No matching models")
+                    .textStyle(.callout)
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            if !hidden.isEmpty && (query.isEmpty || showAll || hasHiddenMatch) {
                 Button {
                     showAll.toggle()
-                    query = ""
                 } label: {
-                    Text(showAll ? "Show fewer models" : "Show all models…")
+                    Text(hasHiddenMatch ? "Show hidden matches" : showAll ? "Show fewer models" : "Show all models…")
                         .textStyle(.callout)
                         .foregroundStyle(XumColor.contentSecondary)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
