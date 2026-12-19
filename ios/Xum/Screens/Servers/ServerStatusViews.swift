@@ -127,7 +127,7 @@ struct ServersDestinations: ViewModifier {
         content.navigationDestination(for: ServersRoute.self) { route in
             switch route {
             case .add(let prefill, let bonjourName): AddServerView(stack: stack, prefill: prefill, bonjourName: bonjourName)
-            case .detail(let id): ServerDetailView(serverID: id, stack: stack)
+            case .detail(let id, let updatesOnly): ServerDetailView(serverID: id, stack: stack, updatesOnly: updatesOnly)
             case .access(let id): ServerAccessView(serverID: id)
             case .share(let id): ShareServerView(serverID: id)
             case .addAddress(let id): AddAddressView(serverID: id)

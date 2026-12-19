@@ -163,15 +163,20 @@ final class ListsUAT: UATCase {
         }
         if newChatReach != .missing { closeSheet("new chat sheet") }
 
-        // Manage Servers from the server menu.
-        pill.tap()
-        _ = waitForMenu(excluding: baseline)
-        if let manage = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Manage Servers'")).allElementsBoundByIndex.first {
-            event("servers sheet open")
-            manage.tap()
+        for action in ["Update", "Manage Server"] {
+            pill.tap()
+            let button = app.buttons[action]
+            XCTAssertTrue(button.waitForExistence(timeout: 5))
+            button.tap()
+            XCTAssertTrue(app.navigationBars[UATEnv.serverName].waitForExistence(timeout: 5))
+            if action == "Update" {
+                XCTAssertTrue(app.staticTexts["Updates"].exists)
+                XCTAssertFalse(app.buttons["Add Address"].exists)
+            } else {
+                XCTAssertTrue(app.buttons["Add Address"].exists)
+            }
+            app.navigationBars.buttons["Servers"].firstMatch.tap()
             closeSheet("servers sheet")
-        } else {
-            dismissMenu()
         }
 
         let after = sample("menus end", chrome)
