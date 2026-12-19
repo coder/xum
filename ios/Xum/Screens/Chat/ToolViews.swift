@@ -154,8 +154,6 @@ struct ToolRevealRequest: Hashable, Sendable {
 /// One collapsible steps card for the consecutive tool calls of a message (docs/02 §3.2).
 struct ToolGroupCard: View {
     let tools: [ToolCall]
-    /// The tool shown in the regular-width inspector, highlighted in `surface-tertiary`.
-    var inspectedId: String?
     /// A tool call requested by Timeline Reveal: forces the card (and any collapsed window/polls
     /// group containing it) open so the row renders and reports its frame.
     var revealedTool: ToolRevealRequest?
@@ -256,12 +254,7 @@ struct ToolGroupCard: View {
     }
 
     private func toolRow(_ tool: ToolCall) -> some View {
-        let color = activityCompact == nil ? XumColor.surfaceTertiary : XumColor.surfaceSecondary
-        let inset = activityCompact == nil ? 0 : XumMetrics.space8
-        return ToolRow(tool: tool, bashSummaryMode: bashSummaryMode, activityCompact: activityCompact) { onTap(tool) }
-            .padding(.horizontal, inset)
-            .background(tool.id == inspectedId ? color : .clear, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
-            .padding(.horizontal, -inset)
+        ToolRow(tool: tool, bashSummaryMode: bashSummaryMode, activityCompact: activityCompact) { onTap(tool) }
             .modifier(TranscriptToolFrameModifier(toolCallId: tool.id))
     }
 

@@ -5,7 +5,6 @@ struct ActivityGroupRow: Hashable {
     var expanded: Bool
     var openEvents: Set<String>
     var lifecyclePhrase: String?
-    var inspectedId: String?
     var revealedTool: ToolRevealRequest?
     var bashSummaryMode: BashSummaryMode = .intentCommand
 }
