@@ -17,7 +17,7 @@ enum ToolMeta {
     static func summary(_ t: ToolCall) -> String {
         if let h = ToolHeadline.of(t) { return h.detail ?? h.title }
         if t.name == "bash" {
-            let script = t.input["script"]?.string ?? t.input["command"]?.string ?? ""
+            let script = StepText.command(t)
             return ChatFormat.firstLine(script)
         }
         if t.name.hasPrefix("file_") {

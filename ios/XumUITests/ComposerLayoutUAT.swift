@@ -45,6 +45,41 @@ final class ComposerLayoutUAT: XCTestCase {
         XCTAssertEqual(field.value as? String, "Use $deep-research on this project")
     }
 
+    func testToolSheet() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "iPad tool presentation")
+        let original = XCUIDevice.shared.orientation
+        defer { XCUIDevice.shared.orientation = original }
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let app = demoChat()
+        let group = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '5 steps,'")).firstMatch
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.64, dy: 0.3))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.64, dy: 0.75)))
+        XCTAssertTrue(group.waitForExistence(timeout: 5))
+        if group.value as? String == "Collapsed" { group.tap() }
+        let step = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'bash,'")).firstMatch
+        XCTAssertTrue(step.waitForExistence(timeout: 5))
+        step.tap()
+        let next = app.buttons["Next step"]
+        XCTAssertTrue(next.waitForExistence(timeout: 5))
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "preview"
+        shot.lifetime = .keepAlways
+        add(shot)
+        let close = app.buttons["Close"].firstMatch
+        XCTAssertLessThan(close.frame.minX, app.frame.midX, "Step detail should open over the chat, not in the trailing column")
+        XCTAssertTrue(next.isHittable)
+        next.tap()
+        XCTAssertTrue(app.staticTexts["Step 3 of 5"].waitForExistence(timeout: 5))
+        app.buttons["Previous step"].tap()
+        XCTAssertTrue(app.staticTexts["Step 2 of 5"].waitForExistence(timeout: 5))
+        app.buttons["Command"].tap()
+        XCTAssertTrue(app.buttons["Copy"].isHittable)
+        app.buttons["Call"].tap()
+        app.buttons["Output"].tap()
+        close.tap()
+        XCTAssertTrue(next.waitForNonExistence(timeout: 5))
+    }
+
     func testWideChatToolbarHasSeparateTouchTargets() throws {
         let app = demoChat()
         try XCTSkipUnless(min(app.frame.width, app.frame.height) >= 700, "Run on a wide window")

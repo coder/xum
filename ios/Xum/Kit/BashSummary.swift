@@ -36,7 +36,7 @@ enum BashCollapsedSummary: Equatable {
         // bashInput.ts bashIntent: a bash-only call's description is its intent. A flat call's
         // `description` is only an alias of display_name.
         let intent = isBashOnlyInput(t.input) ? description : t.input["model_intent"]?.string
-        return build(script: t.input["script"]?.string ?? t.input["command"]?.string ?? "",
+        return build(script: StepText.command(t),
                      modelIntent: intent, displayName: t.input["display_name"]?.string ?? description, mode: mode)
     }
 
