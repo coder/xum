@@ -1,9 +1,5 @@
 import Foundation
 
-extension ToolCall {
-    var bashCommand: String { input["script"]?.string ?? input["command"]?.string ?? "" }
-}
-
 /// `appearance.bashCollapsedSummaryMode` (storage.ts BASH_COLLAPSED_SUMMARY_MODES).
 enum BashSummaryMode: String, CaseIterable, Hashable, Sendable {
     case command
@@ -40,7 +36,7 @@ enum BashCollapsedSummary: Equatable {
         // bashInput.ts bashIntent: a bash-only call's description is its intent. A flat call's
         // `description` is only an alias of display_name.
         let intent = isBashOnlyInput(t.input) ? description : t.input["model_intent"]?.string
-        return build(script: t.bashCommand,
+        return build(script: StepText.command(t),
                      modelIntent: intent, displayName: t.input["display_name"]?.string ?? description, mode: mode)
     }
 

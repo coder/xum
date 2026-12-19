@@ -183,7 +183,7 @@ struct ToolDetailSheet: View {
                 wrappedText(outputText)
             }
         case .command:
-            wrappedText(current.bashCommand)
+            wrappedText(StepText.command(current))
         case .diff:
             if diff.isEmpty { emptyText("No file changes in this call.") } else {
                 StepCodeView(lines: diff.map(StepCodeView.Line.init), path: path)
@@ -202,7 +202,7 @@ struct ToolDetailSheet: View {
     }
 
     private func wrappedText(_ text: String) -> some View {
-        StepCodeView(lines: StepFileLine.parse(text, numbered: false).map { .init(text: $0.text) }, wraps: true)
+        StepCodeView(lines: StepFileLine.parse(text, numbered: false).map { .init(text: $0.text) }, wrapsLines: true)
     }
 
     private var path: String? { current.input["path"]?.string ?? current.input["file_path"]?.string }
@@ -219,7 +219,7 @@ struct ToolDetailSheet: View {
     private var copyText: String {
         switch tab {
         case .output: outputText
-        case .command: current.bashCommand
+        case .command: StepText.command(current)
         case .diff: StepDiff.text(diff)
         case .file: fileLines.map(\.text).joined(separator: "\n")
         case .result: resultText
@@ -267,25 +267,25 @@ struct StepCodeView: View {
 
     let lines: [Line]
     var path: String?
-    var wraps = false
+    var wrapsLines = false
 
     @State private var viewport: CGFloat = 0
 
     private var numberWidth: CGFloat? {
-        guard !wraps else { return nil }
+        guard !wrapsLines else { return nil }
         let maxNumber = lines.compactMap(\.number).max()
         return maxNumber.map { CGFloat(String($0).count) * 8 + 8 }
     }
 
-    private var isDiff: Bool { !wraps && lines.contains { $0.kind != nil } }
+    private var isDiff: Bool { !wrapsLines && lines.contains { $0.kind != nil } }
 
     var body: some View {
-        ScrollView(wraps ? .vertical : [.vertical, .horizontal]) {
+        ScrollView(wrapsLines ? .vertical : [.vertical, .horizontal]) {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { _, line in row(line) }
             }
             .padding(.vertical, 8)
-            .frame(minWidth: wraps ? nil : viewport, alignment: .leading)
+            .frame(minWidth: wrapsLines ? nil : viewport, alignment: .leading)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { viewport = $0 }
         .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: XumMetrics.cardRadius, style: .continuous))
@@ -315,7 +315,7 @@ struct StepCodeView: View {
                     Text(line.text.isEmpty ? " " : line.text)
                 }
             }
-            .fixedSize(horizontal: !wraps, vertical: true)
+            .fixedSize(horizontal: !wrapsLines, vertical: true)
             .padding(.trailing, 12)
         }
         .padding(.leading, isDiff || numberWidth != nil ? 4 : 12)

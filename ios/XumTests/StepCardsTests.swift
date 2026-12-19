@@ -56,6 +56,15 @@ struct StepCardsTests {
         #expect(rowHeight(streaming) == rowHeight(call("bash", .running, input: ["script": "echo step"])))
     }
 
+    @Test func longCommandsKeepOnlyTheFirstLineInTheSummaryAndPreserveTheFullScript() {
+        let script = "echo start\n" + String(repeating: "  echo 'a long command'\n", count: 500) + "echo end\n"
+        for key in ["script", "command"] {
+            let tool = call("bash", input: .object([key: .string(script)]))
+            #expect(ToolMeta.summary(tool) == "echo start")
+            #expect(StepText.command(tool) == script)
+        }
+    }
+
     @MainActor
     @Test(arguments: [375, 660])
     func longCommandsLeaveRoomToReadAndScrollOutput(width: Int) async throws {
@@ -84,7 +93,7 @@ struct StepCardsTests {
     }
 
     @Test func detailOpensOnTheTabThatHasContent() {
-        #expect(StepTab.tabs(for: "bash").first == .output)
+        #expect(StepTab.tabs(for: "bash") == [.output, .command, .call])
         #expect(StepTab.tabs(for: "file_edit_insert") == [.diff, .file, .call])
         #expect(StepTab.tabs(for: "file_read") == [.file, .call])
         #expect(StepTab.tabs(for: "web_fetch") == [.result, .call])

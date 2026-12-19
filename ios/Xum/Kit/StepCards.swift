@@ -185,6 +185,10 @@ struct StepFileLine: Equatable {
 }
 
 enum StepText {
+    static func command(_ t: ToolCall) -> String {
+        t.input["script"]?.string ?? t.input["command"]?.string ?? ""
+    }
+
     /// A tool result's main text: bash `output`, a read's `content`, else the shared fallback.
     static func output(_ output: JSONValue?) -> String {
         guard let output, !output.isNull else { return "" }

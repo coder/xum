@@ -966,8 +966,6 @@ struct ChatView: View {
     }
 
     private func inspectTool(_ tool: ToolCall) {
-        showInfo = false
-        openActivity = nil
         selectedToolId = tool.id
     }
 
