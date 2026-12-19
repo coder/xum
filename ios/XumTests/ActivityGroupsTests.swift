@@ -83,6 +83,18 @@ struct ActivityGroupsTests {
         #expect(!state.isExpanded(after))
     }
 
+    @Test func failedPeerPayloadKeepsItsOwnRowAndReadableSender() throws {
+        let peer = PeerMessage(fromWorkspaceId: "w2", fromTitle: "Reviewer", message: "Findings")
+        let message = ChatMessage(id: "peer", role: .assistant, parts: [], failure: StreamFailure(message: "offline", type: "network"),
+                                  special: .peerMessage(peer))
+        let items = TranscriptItem.build([wake("before"), message, wake("after")])
+        try #require(items.count == 3)
+        #expect(items[1] == .message(1))
+        let event = try #require(ActivityEvent(message))
+        #expect(event.title.contains(peer.sender))
+        #expect(event.trigger.failure == message.failure)
+    }
+
     @Test func streamingWorkLeavesWhenTextArrives() throws {
         var reply = ChatMessage(id: "r", role: .assistant, parts: [], isStreaming: true)
         let trigger = wake("a")

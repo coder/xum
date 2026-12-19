@@ -1,24 +1,25 @@
 import SwiftUI
-import UIKit
 
-/// A machine-authored row's view, as the web's MessageRenderer presents it.
 struct SpecialMessageView: View {
     let special: SpecialMessage
     let message: ChatMessage
+    @State private var open = false
+    @State private var compact = false
+    @Environment(\.dynamicTypeSize) private var type
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         switch special {
-        case .machine(let row): MachineRowView(row: row)
-        case .subagentReport(let report):
-            VStack(alignment: .trailing, spacing: 6) {
-                SubagentReportCard(report: report)
-                RowLabel(text: report.status == .inProgress ? "subagent update" : "subagent report", systemImage: "person.2",
-                         tint: report.status == .inProgress ? XumColor.highlightSky : XumColor.success)
-            }
-        case .subagentFailure(let failure):
-            VStack(alignment: .trailing, spacing: 6) {
-                SubagentFailureCard(failure: failure)
-                RowLabel(text: "subagent", systemImage: "person.2")
+        case .machine, .subagentReport, .subagentFailure, .peerMessage:
+            if let event = ActivityEvent(message) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ActivityEventRow(event: event, compact: compact || type.isAccessibilitySize, open: open) {
+                        layoutIntent?()
+                        open.toggle()
+                    }
+                    if open { ActivityDetails(event: event) { EmptyView() } }
+                }
+                .onGeometryChange(for: Bool.self) { $0.size.width < XumMetrics.eventCompactBelow } action: { compact = $0 }
             }
         case .goal(let goal):
             VStack(alignment: .trailing, spacing: 6) {
@@ -44,7 +45,6 @@ struct SpecialMessageView: View {
             }
             .opacity(label.isDimmed ? 0.7 : 1)
             .frame(maxWidth: .infinity, alignment: .trailing)
-        case .peerMessage(let peer): PeerMessageCard(peer: peer)
         case .contextBoundary(let label): ContextBoundaryDivider(label: label)
         }
     }
@@ -66,159 +66,6 @@ private struct RowLabel: View {
         .padding(.vertical, 2)
         .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 3))
     }
-}
-
-/// CollapsibleMachineMessage: "icon summary ›", right-aligned, expanding to the raw prompt.
-struct MachineRowView: View {
-    let row: MachineRow
-    @State private var expanded = false
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
-
-    private var icon: String {
-        switch row.kind {
-        case .contextBudget: "exclamationmark.triangle"
-        case .bashMonitor: "dot.radiowaves.up.forward"
-        case .peerTrigger: "bubble.left"
-        case .todoNudge: "checklist"
-        case .statusPageNudge, .layoutNudge: "rectangle.3.group"
-        case .backgroundWake: "bell"
-        }
-    }
-
-    var body: some View {
-        VStack(alignment: .trailing, spacing: 6) {
-            Button {
-                layoutIntent?(revealEnd: !expanded)
-                expanded.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: icon).font(.system(size: 12, weight: .medium))
-                    Text(row.summary).textStyle(.caption).lineLimit(1).truncationMode(.tail)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                }
-                .foregroundStyle(XumColor.contentSecondary)
-                .padding(.horizontal, 8)
-                .frame(minHeight: XumMetrics.touchTarget)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-            .accessibilityHint(expanded ? "Hides details" : "Shows details")
-            if expanded {
-                WakePromptBox(content: row.content)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-}
-
-/// SubagentReportMessageContent inside a full-width user-side surface, collapsed by default.
-struct SubagentReportCard: View {
-    let report: SubagentReport
-    @State private var expanded = false
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                layoutIntent?(revealEnd: !expanded)
-                expanded.toggle()
-            } label: {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "person.2").font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(XumColor.contentSecondary).padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(report.title).textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
-                        meta
-                    }
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                        .padding(.top, 3)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .combine)
-            .accessibilityHint(expanded ? "Hides subagent report details" : "Shows subagent report details")
-            if expanded {
-                ReportBody(report: report)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .contextMenu {
-            Button { UIPasteboard.general.string = report.copyText } label: { Label("Copy", systemImage: "doc.on.doc") }
-        }
-    }
-
-    private var meta: some View {
-        let inProgress = report.status == .inProgress
-        var parts = [report.agentType]
-        if let model = report.model { parts.append(ModelName.display(model)) }
-        if let level = report.thinkingLevel { parts.append("thinking: \(level)") }
-        // The web's meta row wraps (flex-wrap): the status moves under a long model name.
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) {
-                Text(parts.joined(separator: " · ")).lineLimit(1)
-                Text("·")
-                status(inProgress)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(parts.joined(separator: " · ")).lineLimit(2)
-                status(inProgress)
-            }
-        }
-        .textStyle(.caption)
-        .foregroundStyle(XumColor.contentSecondary)
-    }
-}
-
-private extension SubagentReportCard {
-    func status(_ inProgress: Bool) -> some View {
-        Label(report.statusLabel, systemImage: inProgress ? "dot.radiowaves.left.and.right" : "checkmark.circle")
-            .labelStyle(TightLabel())
-            .foregroundStyle(inProgress ? XumColor.highlightSky : XumColor.success)
-            .fixedSize()
-    }
-}
-
-private struct TightLabel: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 3) { configuration.icon.font(.system(size: 10)); configuration.title }
-    }
-}
-
-/// SubagentFailureMessageContent.
-struct SubagentFailureCard: View {
-    let failure: SubagentFailure
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: failure.isSuperseded ? "arrow.left.arrow.right" : "exclamationmark.circle")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(failure.isSuperseded ? XumColor.contentSecondary : XumColor.destructive)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(failure.title).textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary)
-                    Text(failure.agentType).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
-                }
-                FailureBody(failure: failure)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-
 }
 
 /// GoalSyntheticMessageContent in the user bubble.
@@ -248,44 +95,6 @@ struct GoalCardView: View {
         .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .frame(maxWidth: 300, alignment: .trailing)
         .frame(maxWidth: .infinity, alignment: .trailing)
-    }
-}
-
-/// AgentPeerMessage: an assistant-side "Message from …" row, collapsed by default.
-struct PeerMessageCard: View {
-    let peer: PeerMessage
-    @State private var expanded = false
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                layoutIntent?(revealEnd: !expanded)
-                expanded.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    RowLabel(text: "agent message", systemImage: nil)
-                    Image(systemName: "bubble.left").font(.system(size: 12, weight: .medium))
-                    Text("Message from \(peer.sender)").textStyle(.caption).lineLimit(1).truncationMode(.tail)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
-                }
-                .foregroundStyle(XumColor.contentSecondary)
-                .frame(minHeight: XumMetrics.touchTarget)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint(expanded ? "Hides message" : "Shows message")
-            if expanded {
-                AssistantTextView(text: peer.message)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(XumColor.surfaceSecondary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(XumColor.border))
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

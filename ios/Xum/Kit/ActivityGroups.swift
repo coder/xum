@@ -31,7 +31,7 @@ enum TranscriptItem: Equatable {
             events = []
         }
         for (index, message) in messages.enumerated() {
-            if let event = ActivityEvent(message) {
+            if message.failure == nil, !message.isPartial, let event = ActivityEvent(message) {
                 if event.isNudge, !events.isEmpty {
                     events[events.count - 1].foldedNudges.append(message)
                 } else {
@@ -89,7 +89,7 @@ struct ActivityEvent: Identifiable, Hashable {
     private(set) var isNudge = false
 
     init?(_ message: ChatMessage) {
-        guard message.compaction == nil, message.failure == nil, !message.isPartial, let special = message.special else { return nil }
+        guard message.compaction == nil, let special = message.special else { return nil }
         trigger = message
         switch special {
         case .machine(let row):
