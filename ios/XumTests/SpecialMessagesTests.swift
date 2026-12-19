@@ -198,6 +198,7 @@ struct SpecialMessagesTests {
             ["muxMetadata": ["type": "agent-peer-message", "fromWorkspaceId": "w2", "relationship": "sibling", "payloadMessageId": "gone"]]) { $1 }))
         let shown = SpecialMessage.foldingPeerTriggers(s.messages)
         #expect(shown.map(\.id) == ["payload", "orphan"])
+        #expect(TranscriptItem.build(shown).first?.activity?.events.map(\.id) == ["payload", "orphan"])
         guard case .machine(let r)? = shown.last?.special else { Issue.record("orphan trigger is not a machine row"); return }
         #expect(r.kind == .peerTrigger)
     }
