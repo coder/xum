@@ -4,12 +4,14 @@ import { nodeClock } from "@/node/utils/hostClock";
 import type { z } from "zod";
 
 import { getErrorMessage } from "@/common/utils/errors";
+import { isTerminalWorkflowRunStatus, type WorkflowRunRecord } from "@/common/types/workflow";
 import { WorkflowRunRecordSchema } from "@/common/orpc/schemas";
 import type { BridgedBashCall, WorkflowRunAttachedEvent } from "@/common/types/stream";
 import type { WorkspaceChatMessage } from "@/common/orpc/types";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import { recordAgentWorkflowRunReference } from "@/node/services/agentWorkflowRunReferences";
 import { log } from "@/node/services/log";
+import type { BridgedCall } from "@/node/services/xumToolBridge/bridgedCall";
 import type { TaskService } from "@/node/services/taskService";
 import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
 
@@ -64,6 +66,39 @@ export function emitChatEventBestEffort(
       eventType: event.type,
       error: getErrorMessage(error),
     });
+  });
+}
+
+/**
+ * What a foreground start adds: the call's abort signal, and for a bridged call no backgrounding,
+ * as a queued message must not end the call early. A bridged run's CLI process waits for it, which
+ * a parent's turn end must not hold.
+ */
+export function foregroundWorkflowOptions(
+  abortSignal: AbortSignal | undefined,
+  bridged: BridgedCall | undefined
+) {
+  return {
+    ...(abortSignal != null ? { abortSignal } : {}),
+    ...(bridged != null
+      ? { backgroundOnMessageQueued: false, attentionPolicy: "notify_on_terminal" as const }
+      : {}),
+  };
+}
+
+// A bridged call has no top-level history part to suppress a second terminal wake.
+export async function markWorkflowDelivered(
+  config: ToolConfiguration,
+  workspaceId: string,
+  run: WorkflowRunRecord
+): Promise<void> {
+  if (!isTerminalWorkflowRunStatus(run.status)) return;
+  await config.taskService?.markWorkflowRunTerminalAttentionSettled?.({
+    ownerWorkspaceId: workspaceId,
+    runId: run.id,
+    status: run.status,
+    runUpdatedAt: run.updatedAt,
+    settledAs: "delivered",
   });
 }
 

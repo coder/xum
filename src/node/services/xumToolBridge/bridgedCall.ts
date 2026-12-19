@@ -31,6 +31,8 @@ export interface BridgedCall {
   readonly delivered?: () => Promise<void>;
   /** The bash call that runs this call: the transcript row its timeline entries link to. */
   readonly bashCall: BridgedBashCall;
+  /** A background `xum tool task_await` must not wait for its own shell. */
+  readonly processIds?: ReadonlySet<string>;
   /**
    * Prints a line on the CLI's stderr while the call still runs, such as its place in line for a
    * parallel slot. The call has no card of its own, so this is what the bash card shows.

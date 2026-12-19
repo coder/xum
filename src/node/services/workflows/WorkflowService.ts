@@ -164,6 +164,11 @@ export interface StartWorkflowInput {
   attentionPolicy?: BackgroundWorkAttentionPolicy;
 }
 
+export type ForegroundWorkflowOptions = Pick<
+  StartWorkflowInput,
+  "abortSignal" | "backgroundOnMessageQueued" | "attentionPolicy"
+>;
+
 export interface ResumeWorkflowRunInput {
   workspaceId: string;
   runId: string;
@@ -635,7 +640,7 @@ export class WorkflowService {
   }
 
   async resumeRun(
-    input: ResumeWorkflowRunInput & { abortSignal?: AbortSignal }
+    input: ResumeWorkflowRunInput & ForegroundWorkflowOptions
   ): Promise<StartNamedWorkflowResult> {
     // Archive admission pairing; see resumeRunInBackground.
     using _archiveAdmission = acquireWorkflowArchiveAdmission(
@@ -649,14 +654,14 @@ export class WorkflowService {
       workspaceId: input.workspaceId,
       run,
       projectTrusted: input.projectTrusted,
-      abortSignal: input.abortSignal,
+      foreground: input,
       runnerOptions: { allowResumeFromInterrupted: run.status === "interrupted", replaceScript },
       backgroundedFailureMessage: "Backgrounded workflow resume failed:",
     });
   }
 
   async retryRunFromCheckpoint(
-    input: ResumeWorkflowRunInput & { abortSignal?: AbortSignal }
+    input: ResumeWorkflowRunInput & ForegroundWorkflowOptions
   ): Promise<StartNamedWorkflowResult> {
     // Archive admission pairing; see resumeRunInBackground.
     using _archiveAdmission = acquireWorkflowArchiveAdmission(
@@ -670,7 +675,7 @@ export class WorkflowService {
       workspaceId: input.workspaceId,
       run,
       projectTrusted: input.projectTrusted,
-      abortSignal: input.abortSignal,
+      foreground: input,
       runnerOptions: { allowRetryFromFailedCheckpoint: true, replaceScript },
       backgroundedFailureMessage: "Backgrounded workflow checkpoint retry failed:",
     });
@@ -684,12 +689,12 @@ export class WorkflowService {
     workspaceId: string;
     run: WorkflowRunStatusSnapshot;
     projectTrusted: boolean;
-    abortSignal?: AbortSignal;
+    foreground: ForegroundWorkflowOptions;
     runnerOptions: WorkflowResumeRunnerOptions;
     backgroundedFailureMessage: string;
   }): Promise<StartNamedWorkflowResult> {
     const runId = input.run.id;
-    if (isAbortSignalAborted(input.abortSignal)) {
+    if (isAbortSignalAborted(input.foreground.abortSignal)) {
       // The caller was aborted before the runner started; leave the run in its current
       // (still resumable) state instead of churning status transitions.
       throw new Error(`Workflow run interrupted: ${runId}`);
@@ -703,7 +708,7 @@ export class WorkflowService {
     const abortInterrupt = this.interruptRunOnAbort(
       input.workspaceId,
       runId,
-      input.abortSignal,
+      input.foreground.abortSignal,
       runnerAbortController
     );
     try {
@@ -723,6 +728,8 @@ export class WorkflowService {
           );
         },
         ...input.runnerOptions,
+        backgroundOnMessageQueued: input.foreground.backgroundOnMessageQueued,
+        attentionPolicy: input.foreground.attentionPolicy,
       });
       await this.notifyRunStatusChanged(input.run, "completed");
       return { runId, status: "completed", result };
@@ -751,7 +758,11 @@ export class WorkflowService {
       abortInterrupt.remove();
       try {
         await abortInterrupt.wait();
-        await this.ensureInterruptedAfterAbort(input.workspaceId, runId, input.abortSignal);
+        await this.ensureInterruptedAfterAbort(
+          input.workspaceId,
+          runId,
+          input.foreground.abortSignal
+        );
       } finally {
         unregisterRunnerAbort();
       }

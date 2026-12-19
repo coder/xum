@@ -34,6 +34,7 @@ import {
   BASH_ONLY_SUBAGENT_WAIT_ADVICE,
   BASH_ONLY_WAIT_ADVICE,
   BashInternalArgsSchema,
+  bashMonitorError,
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
 import { toBashTaskId } from "./taskId";
@@ -1653,17 +1654,17 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         ? "Rewrote `>nul`/`2>nul` → `/dev/null` (bash tool runs in bash; use `/dev/null` to discard output)."
         : undefined;
 
-      // Handle explicit background execution (run_in_background=true)
       const withNotice = (result: BashToolResult): BashToolResult =>
         addNoticeToBashToolResult(
           addNoticeToBashToolResult(result, nulRedirectNote),
           fileReadNotice
         );
 
-      if (monitor != null && !args.run_in_background) {
+      const monitorError = bashMonitorError(args);
+      if (monitorError) {
         return withNotice({
           success: false,
-          error: "monitor requires run_in_background=true",
+          error: monitorError,
           exitCode: -1,
           wall_duration_ms: 0,
         });
@@ -1773,7 +1774,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             displayName: safeDisplayName,
             isForeground: false, // Explicit background
             monitor: plan.config,
-            exitWake: bashOnlyCall,
+            exitWake: bashOnlyCall && plan.config == null,
             delegatedWork: config.delegatedWork === true,
             workspaceTurnHandleId: config.workspaceTurnHandleId,
             timeoutSecs: plan.timeoutSecs,

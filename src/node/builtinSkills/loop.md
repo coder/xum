@@ -64,7 +64,7 @@ Prefer a watcher over a heartbeat when a script can detect the condition. Read `
 
 - For one wait, use `bash` with `run_in_background: true`, `timeout_secs` and `monitor`. A matching line or, by default, process exit wakes you. Without `monitor`, background bash in this mode needs an explicit `task_await`.
 - To survive restarts, add `monitor.durable`, omit `timeout_secs` and use `expires_in_hours`. Set `max_events: 1` for a terminal signal. Exiting alone does not end a durable watcher.
-- In bash-only mode (no `monitor` argument), run one bounded `command` that exits on success, failure or deadline. Follow the tool's exit-wake guidance.
+- In bash-only mode use `command`, `description` (the watcher name) and `async_after_ms: 0` with the same `monitor`. Read or cancel with `xum tool task_await` or `xum tool task_stop`. Without `monitor`, follow the tool's exit-wake guidance.
 
 ## Ask when the route changes risk
 

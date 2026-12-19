@@ -1,4 +1,6 @@
 import { tool } from "ai";
+import type { z } from "zod";
+import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
 import { nodeClock } from "@/node/utils/hostClock";
 
 import { getErrorMessage } from "@/common/utils/errors";
@@ -8,13 +10,14 @@ import type {
   ToolFactory,
   WorkflowResumeServiceInput,
 } from "@/common/utils/tools/tools";
-import { isTerminalWorkflowRunStatus, type WorkflowRunRecord } from "@/common/types/workflow";
+import type { WorkflowRunRecord } from "@/common/types/workflow";
 import {
   describeFailedWorkflowRunRecovery,
   getWorkflowCheckpointRetryEligibility,
 } from "@/common/utils/workflowRetryEligibility";
 import { WorkflowRunRecordSchema } from "@/common/orpc/schemas";
 import {
+  BashOnlyWorkflowResumeToolArgsSchema,
   WorkflowResumeToolResultSchema,
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
@@ -23,6 +26,8 @@ import { isWorkflowRunTaskId } from "./taskId";
 import { resolveToolWorkflowScript } from "./workflowScriptInput";
 import {
   emitWorkflowRunAttachedEvent,
+  foregroundWorkflowOptions,
+  markWorkflowDelivered,
   parseToolResult,
   recordBackgroundWorkflowRunReference,
   requireWorkspaceId,
@@ -135,6 +140,7 @@ async function describeResumeFailure(
   service: WorkflowResumeService,
   input: WorkflowResumeServiceInput,
   eventsBefore: number,
+  onFailure: ((run: WorkflowRunRecord) => Promise<void>) | undefined,
   error: unknown
 ): Promise<unknown> {
   const run = await getWorkflowRunForWorkspace(service, input.workspaceId, input.runId).catch(
@@ -143,6 +149,7 @@ async function describeResumeFailure(
   if (run?.status !== "failed" || run.events.length === eventsBefore) {
     return error;
   }
+  await onFailure?.(run);
   return new Error(`${getErrorMessage(error)}. ${describeFailedWorkflowRunRecovery(run)}`, {
     cause: error,
   });
@@ -152,12 +159,14 @@ async function dispatchWorkflowResume(
   service: WorkflowResumeService,
   mode: WorkflowResumeMode,
   input: WorkflowResumeServiceInput,
-  options: { background: boolean; abortSignal: AbortSignal | undefined; eventsBefore: number }
+  options: {
+    background: boolean;
+    foreground: ReturnType<typeof foregroundWorkflowOptions>;
+    eventsBefore: number;
+    onFailure?: (run: WorkflowRunRecord) => Promise<void>;
+  }
 ): Promise<{ runId: string; status: string; result: unknown }> {
-  const foregroundInput = {
-    ...input,
-    ...(options.abortSignal != null ? { abortSignal: options.abortSignal } : {}),
-  };
+  const foregroundInput = { ...input, ...options.foreground };
   try {
     if (mode === "retry_from_checkpoint") {
       return options.background
@@ -174,15 +183,32 @@ async function dispatchWorkflowResume(
         `${getErrorMessage(error)}. It does not need resuming — await it with task_await.`
       );
     }
-    throw await describeResumeFailure(service, input, options.eventsBefore, error);
+    throw await describeResumeFailure(
+      service,
+      input,
+      options.eventsBefore,
+      options.onFailure,
+      error
+    );
   }
+}
+
+type WorkflowResumeToolArgs = z.output<typeof BashOnlyWorkflowResumeToolArgsSchema> & {
+  run_in_background?: boolean | null;
+};
+
+function workflowResumeInputSchema(config: ToolConfiguration) {
+  return config.bashVariant === "bashOnly"
+    ? BashOnlyWorkflowResumeToolArgsSchema
+    : TOOL_DEFINITIONS.workflow_resume.schema;
 }
 
 export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.workflow_resume.description,
-    inputSchema: TOOL_DEFINITIONS.workflow_resume.schema,
-    execute: async (args, options): Promise<unknown> => {
+    inputSchema: workflowResumeInputSchema(config),
+    execute: async (args: WorkflowResumeToolArgs, options): Promise<unknown> => {
+      const bridged = bridgedCallOf(options);
       const workspaceId = requireWorkspaceId(config, "workflow_resume");
       const workflowService = requireWorkflowResumeService(config);
 
@@ -206,29 +232,10 @@ export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration)
       // Wall clock: the sidecar stores it as createdAtMs beside WorkflowService times (#7282).
       const invocationStartedAtMs = nodeClock.nowMs();
 
-      // A kernel-nested resume (mux.workflow_resume inside code_execution) leaves no top-level
-      // workflow_resume part in history, so the history-walk consumption predicates cannot see
-      // that this turn already received the terminal result. Persist consumption durably so the
-      // terminal-attention drain never re-delivers it.
-      const markTerminalAttentionSettled = async (
-        terminalRun: Pick<WorkflowRunRecord, "id" | "status" | "updatedAt">
-      ) => {
-        if (!isTerminalWorkflowRunStatus(terminalRun.status)) {
-          return;
-        }
-        await config.taskService?.markWorkflowRunTerminalAttentionSettled?.({
-          ownerWorkspaceId: workspaceId,
-          runId: terminalRun.id,
-          status: terminalRun.status,
-          runUpdatedAt: terminalRun.updatedAt,
-          settledAs: "delivered",
-        });
-      };
-
       // Idempotent success: the work is already done, so hand back the durable result instead
       // of failing the agent's recovery loop (e.g. resuming after a crash that actually finished).
       if (run.status === "completed" && mode === "resume") {
-        await markTerminalAttentionSettled(run);
+        await markWorkflowDelivered(config, workspaceId, run);
         return parseToolResult(
           WorkflowResumeToolResultSchema,
           {
@@ -246,7 +253,9 @@ export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration)
       assertRunStatusAllowsMode(run, mode, hasScript);
       const script = hasScript ? await resolveToolWorkflowScript(config, args) : undefined;
 
+      await bridged?.started({ kind: "workflow_run", runId });
       await emitWorkflowRunAttachedEvent({
+        bashCall: bridged?.bashCall,
         config,
         workspaceId,
         toolCallId: options.toolCallId,
@@ -265,8 +274,11 @@ export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration)
         },
         {
           background: args.run_in_background === true,
-          abortSignal: options.abortSignal,
+          foreground: foregroundWorkflowOptions(options.abortSignal, bridged),
           eventsBefore: run.events.length,
+          onFailure: bridged
+            ? (failed) => markWorkflowDelivered(config, workspaceId, failed)
+            : undefined,
         }
       );
 
@@ -304,7 +316,7 @@ export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration)
         refreshedRun != null &&
         refreshedRun.status === dispatched.status
       ) {
-        await markTerminalAttentionSettled(refreshedRun);
+        await markWorkflowDelivered(config, workspaceId, refreshedRun);
       }
 
       return parseToolResult(

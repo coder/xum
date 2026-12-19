@@ -300,6 +300,48 @@ describe("ACP ToolRouter", () => {
     expect(armedDelays).not.toContain(BASH_DEFAULT_TIMEOUT_SECS * 1000);
   });
 
+  it("refuses monitor requests before launching an unmonitored editor terminal", async () => {
+    const createTerminal = jest.fn();
+    const { router } = createRouter({ createTerminal });
+    const result = await router.delegateToEditor("session-1", "bash", {
+      command: "echo READY",
+      description: "ci",
+      async_after_ms: 0,
+      monitor: { filter: "READY", durable: {} },
+    });
+    expect(result).toMatchObject({ success: false });
+    expect(createTerminal).not.toHaveBeenCalled();
+  });
+
+  it("keeps an explicit bash-only deadline across a move to the background", async () => {
+    const { router } = createRouter({
+      createTerminal: async () => ({
+        id: "bounded",
+        currentOutput: async () => ({ output: "", truncated: false }),
+        waitForExit: () => new Promise(() => undefined),
+        release: async () => undefined,
+        [Symbol.asyncDispose]: async () => undefined,
+      }),
+    });
+    const run = (ms: number) =>
+      withRecordedTimeouts(
+        () =>
+          router.delegateToEditor("session-1", "bash", {
+            command: "tail -f server.log",
+            description: "Watch server",
+            async_after_ms: ms,
+            timeout_secs: 5,
+          }),
+        1
+      );
+    const foreground = await run(10000);
+    expect(foreground.result).toMatchObject({ success: false, exitCode: -1 });
+    expect(foreground.armedDelays).toEqual([5000]);
+    const background = await run(2000);
+    expect(background.result).toMatchObject({ success: true });
+    expect(background.armedDelays).toEqual([2000, 3000]);
+  });
+
   it("moves a delegated bash-only call to the background after async_after_ms, never killing it", async () => {
     let killCalls = 0;
     let releaseCalls = 0;

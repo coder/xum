@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/await-thenable, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/require-await */
 import { describe, expect, mock, test } from "bun:test";
 import type { ToolExecutionOptions } from "ai";
+import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
 import { createWorkflowResumeTool } from "./workflow_resume";
 import { WorkflowRunAlreadyActiveError } from "@/node/services/workflows/WorkflowRunner";
 import { TestTempDir, createTestToolConfig } from "./testHelpers";
@@ -131,6 +132,43 @@ describe("workflow_resume tool", () => {
       mode: "resume",
       run: expect.objectContaining({ id: "wfr_resume_me" }),
     });
+  });
+
+  test("a bridged resume records the run and keeps the CLI waiting for its result", async () => {
+    using tempDir = new TestTempDir("test-workflow-resume-bridge");
+    const workflowService = buildWorkflowService();
+    const started = mock(async () => undefined);
+    const bashCall = { messageId: "message", toolCallId: "bash" };
+    const emitChatEvent = mock(async () => undefined);
+    const tool = createWorkflowResumeTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      workflowService,
+      emitChatEvent,
+      bashVariant: "bashOnly",
+    });
+    const abortSignal = new AbortController().signal;
+    await tool.execute!(
+      { run_id: "wfr_resume_me" },
+      {
+        ...mockToolCallOptions,
+        abortSignal,
+        context: bridgedCallContext({
+          started,
+          bashCall,
+          isHeld: () => false,
+          answered: () => undefined,
+        }),
+      }
+    );
+    expect(started).toHaveBeenCalledWith({ kind: "workflow_run", runId: "wfr_resume_me" });
+    expect(emitChatEvent).toHaveBeenCalledWith(expect.objectContaining({ bashCall }));
+    expect(workflowService.resumeRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        backgroundOnMessageQueued: false,
+        attentionPolicy: "notify_on_terminal",
+        abortSignal,
+      })
+    );
   });
 
   test("emits a workflow run attachment before resuming", async () => {

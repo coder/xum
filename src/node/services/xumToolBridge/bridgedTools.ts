@@ -26,18 +26,8 @@ import { modelFacingToolOutput } from "@/node/utils/messages/stripWorkflowRunRec
 import { BRIDGED_OPEN_WORK_MAX } from "./bridgedOpenWork";
 
 const NOT_BRIDGED: ReadonlySet<string> = new Set([
-  // bash runs `xum tool`, and files are read and edited with the shell.
+  // bash runs `xum tool`; it cannot invoke itself through the bridge.
   "bash",
-  "file_read",
-  "file_edit_replace_string",
-  "file_edit_insert",
-  // Handles to background work: a bridged call blocks, and the shell runs background work.
-  "task_await",
-  "task_stop",
-  "bash_output",
-  "bash_background_list",
-  "bash_background_terminate",
-  "workflow_resume",
   // Flat-mode features: plan mode and tool search (the bridge serves every tool, and activating
   // one would change the turn's tool set).
   "propose_plan",
@@ -56,12 +46,6 @@ const NOT_BRIDGED: ReadonlySet<string> = new Set([
   "desktop_type",
   "desktop_key_press",
 ]);
-
-/**
- * Description text that names a handle tool goes: models call what the text describes, and the
- * bridge does not serve these tools.
- */
-const HANDLE_TEXT = /\b(?:task_await|task_stop|bash_output|workflow_resume)\b/;
 
 const MAX_INPUT_ISSUES = 10;
 
@@ -103,21 +87,19 @@ function mcpServerInputSchema(tool: Tool): Record<string, unknown> | undefined {
   return getMCPServerInputSchema(unsanitizedTool(tool) as Tool);
 }
 
-function isMcpTool(tool: Tool): boolean {
-  return mcpServerInputSchema(tool) !== undefined;
+export function bridgedToolDescription(tool: Tool): string {
+  return typeof tool.description === "string" ? tool.description : "";
 }
 
-export function bridgedToolDescription(tool: Tool): string {
-  const description = typeof tool.description === "string" ? tool.description : "";
-  return isMcpTool(tool) ? description : withoutHandleText(description);
-}
+const WORKFLOW_NOTE = `Through \`xum tool\` it blocks until the run ends: it prints \`run_id\`, \`status\` and the result, and exits 1 unless the run completed. Killing the command interrupts the run. An open run counts as one of the ${BRIDGED_OPEN_WORK_MAX} children and workflow runs that bridged calls in one workspace keep open at most.`;
 
 /** How a blocking call answers through the CLI, which its flat description does not say. */
 const BLOCKING_NOTES: Partial<Record<string, string>> = {
   task: `Through \`xum tool\` it blocks until every report: it prints \`task_id: <id>\` and the report for each task, and exits 1 when a task fails. Killing the command stops its tasks. Bridged calls in one workspace keep at most ${BRIDGED_OPEN_WORK_MAX} children and workflow runs open at once: a call past that exits 1 before it starts anything, so wait for reports first.`,
   task_send_message:
     "Through `xum tool`, the answer to a message for your own descendant reaches you only through a call that prints it. With `--wait` the send is that call: it wakes an idle child, blocks until the child's answer and prints it as `task_id: <id>` and the report, so redirect it to keep it with the child's output (`>> out.md 2>&1`, async_after_ms 0). Messages sent while the child runs one turn all join that turn, and each waiting send prints that turn's final reply. Without `--wait` it prints the delivery at once, and only while another `xum tool` call (the `task` that runs the child, or a waiting send) holds the child's output; otherwise it is refused. Killing a waiting command stops the child.",
-  workflow_run: `Through \`xum tool\` it blocks until the run ends: it prints \`run_id\`, \`status\` and the result, and exits 1 unless the run completed. Killing the command interrupts the run. An open run counts as one of the ${BRIDGED_OPEN_WORK_MAX} children and workflow runs that bridged calls in one workspace keep open at most.`,
+  workflow_run: WORKFLOW_NOTE,
+  workflow_resume: WORKFLOW_NOTE,
 };
 
 export async function describeBridgedTool(
@@ -136,49 +118,11 @@ export async function describeBridgedTool(
     { name, inputSchema: asSchemaObject(await extractToolJsonSchema(tool)), strict: tool.strict },
     { anthropicWire: true }
   );
-  return {
-    name,
-    description,
-    inputSchema: withoutHandleDescriptions(inputSchema) as ToolInputJsonSchema,
-  };
+  return { name, description, inputSchema: asSchemaObject(inputSchema) };
 }
 
 function asSchemaObject(schema: unknown): ToolInputJsonSchema {
   return isPlainObject(schema) ? schema : {};
-}
-
-/** A bracketed or parenthesized aside, such as "(context kept)". */
-const ASIDE = /\s*(?:\[[^\]\n]*\]|\([^)\n]*\))/g;
-
-/**
- * Drops what describes a handle: an aside that names one, then a list item that still does (its
- * later sentences lean on the first, as "true returns at once"), else each sentence that does.
- */
-function withoutHandleText(text: string): string {
-  return text
-    .split("\n")
-    .flatMap((line) => {
-      if (!HANDLE_TEXT.test(line)) return [line];
-      const trimmed = line.replace(ASIDE, (aside) => (HANDLE_TEXT.test(aside) ? "" : aside));
-      if (!HANDLE_TEXT.test(trimmed)) return [trimmed];
-      if (/^\s*[-*] /.test(trimmed)) return [];
-      const kept = trimmed.split(/(?<=[.!?])\s+/).filter((sentence) => !HANDLE_TEXT.test(sentence));
-      return kept.length > 0 ? [kept.join(" ")] : [];
-    })
-    .join("\n");
-}
-
-function withoutHandleDescriptions(node: unknown): unknown {
-  if (Array.isArray(node)) return node.map(withoutHandleDescriptions);
-  if (!isPlainObject(node)) return node;
-  return Object.fromEntries(
-    Object.entries(node).map(([key, value]) => [
-      key,
-      key === "description" && typeof value === "string"
-        ? withoutHandleText(value)
-        : withoutHandleDescriptions(value),
-    ])
-  );
 }
 
 export type ParsedToolInput =
@@ -403,18 +347,21 @@ const BLOCKING_ANSWERS: Partial<
       isPlainObject(output) && output.status === "reported" ? completedReports(output) : undefined;
     return reports !== undefined ? { text: reports, isError: false } : undefined;
   },
-  workflow_run: (output) => {
-    if (!isPlainObject(output)) return undefined;
-    const completed = output.status === "completed";
-    const result =
-      typeof output.result === "string" ? output.result : JSON.stringify(output.result ?? null);
-    const body = completed ? result : (runError(output) ?? result);
-    return {
-      text: `run_id: ${String(output.runId)}\nstatus: ${String(output.status)}\n${body}`,
-      isError: !completed,
-    };
-  },
+  workflow_run: workflowAnswer,
+  workflow_resume: workflowAnswer,
 };
+
+function workflowAnswer(output: unknown) {
+  if (!isPlainObject(output)) return undefined;
+  const completed = output.status === "completed";
+  const result =
+    typeof output.result === "string" ? output.result : JSON.stringify(output.result ?? null);
+  const body = completed ? result : (runError(output) ?? result);
+  return {
+    text: `run_id: ${String(output.runId)}\nstatus: ${String(output.status)}\n${body}`,
+    isError: !completed,
+  };
+}
 
 /** Why a run that did not complete ended: its last error event, else the tool's note. */
 function runError(output: Record<string, unknown>): string | undefined {
