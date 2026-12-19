@@ -161,6 +161,7 @@ struct ToolGroupCard: View {
     var revealedTool: ToolRevealRequest?
     /// Older turns start collapsed; the latest turn and a running group start expanded.
     var isLatestTurn = true
+    var activityCompact: Bool?
     var bashSummaryMode: BashSummaryMode = .intentCommand
     var onTap: (ToolCall) -> Void = { _ in }
 
@@ -170,7 +171,6 @@ struct ToolGroupCard: View {
     /// The reader's toggles of folded task_await polls, by the segment id.
     @State private var pollsExpanded: [String: Bool] = [:]
     @Environment(\.transcriptLayoutIntent) private var layoutIntent
-    @Environment(\.transcriptToolFrameReporter) private var toolFrameReporter
 
     private var state: StepGroupState { StepGroupState.of(tools.map(\.state)) }
     private var revealedToolId: String? { revealedTool?.toolId }
@@ -186,15 +186,21 @@ struct ToolGroupCard: View {
     var body: some View {
         let segments = StepSegment.of(tools)
         let hidden = StepWindow.hiddenCount(segments.count, showAll: showAll || containsRevealedTool)
-        VStack(spacing: 0) {
-            if case .bare(let tool) = StepCardLayout.of(tools) {
-                toolRow(tool)
+        Group {
+            if activityCompact != nil {
+                stepRows(segments, hidden: hidden)
             } else {
-                card(segments: segments, hidden: hidden)
+                VStack(spacing: 0) {
+                    if case .bare(let tool) = StepCardLayout.of(tools) {
+                        toolRow(tool)
+                    } else {
+                        card(segments: segments, hidden: hidden)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .card(radius: 18)
             }
         }
-        .padding(.horizontal, 14)
-        .card(radius: 18)
         .onChange(of: revealedTool) { _, newRequest in
             guard let id = newRequest?.toolId, tools.contains(where: { $0.id == id }) else { return }
             userExpanded = true
@@ -215,48 +221,48 @@ struct ToolGroupCard: View {
             .buttonStyle(.plain)
             .accessibilityLabel(headerAccessibility)
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-        if expanded {
-            VStack(spacing: 0) {
-                if hidden > 0 {
-                    Button {
-                        layoutIntent?()
-                        showAll = true
-                    } label: {
-                        Text(StepWindow.earlierLabel(hidden))
-                            .textStyle(.callout)
-                            .foregroundStyle(XumColor.contentLink)
-                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+        if expanded { stepRows(segments, hidden: hidden).padding(.bottom, 4) }
+    }
+
+    private func stepRows(_ segments: [StepSegment], hidden: Int) -> some View {
+        VStack(spacing: 0) {
+            if hidden > 0 {
+                Button {
+                    layoutIntent?()
+                    showAll = true
+                } label: {
+                    Text(StepWindow.earlierLabel(hidden))
+                        .textStyle(.callout)
+                        .foregroundStyle(XumColor.contentLink)
+                        .frame(maxWidth: .infinity, minHeight: XumMetrics.touchTarget, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
-                ForEach(segments.suffix(segments.count - hidden)) { segment in
-                    switch segment {
-                    case .tool(let tool):
-                        toolRow(tool)
-                    case .polls(let polls):
-                        let containsRevealed = revealedToolId.map { id in polls.tools.contains { $0.id == id } } ?? false
-                        let open = polls.alwaysExpanded || containsRevealed || (pollsExpanded[segment.id] ?? false)
-                        TaskAwaitPollsRow(polls: polls, expanded: open) { pollsExpanded[segment.id] = !open }
-                        if open {
-                            ForEach(polls.tools) { toolRow($0).padding(.leading, 16) }
-                        }
+                .buttonStyle(.plain)
+            }
+            ForEach(segments.suffix(segments.count - hidden)) { segment in
+                switch segment {
+                case .tool(let tool):
+                    toolRow(tool)
+                case .polls(let polls):
+                    let containsRevealed = revealedToolId.map { id in polls.tools.contains { $0.id == id } } ?? false
+                    let open = polls.alwaysExpanded || containsRevealed || (pollsExpanded[segment.id] ?? false)
+                    TaskAwaitPollsRow(polls: polls, expanded: open) { pollsExpanded[segment.id] = !open }
+                    if open {
+                        ForEach(polls.tools) { toolRow($0).padding(.leading, XumMetrics.space16) }
                     }
                 }
             }
-            .padding(.bottom, 4)
         }
     }
 
     private func toolRow(_ tool: ToolCall) -> some View {
-        ToolRow(tool: tool, bashSummaryMode: bashSummaryMode) { onTap(tool) }
-            .background(
-                tool.id == inspectedId ? XumColor.surfaceTertiary : .clear,
-                in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius, style: .continuous)
-            )
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TranscriptRowSpace.name)) } action: { frame in
-                toolFrameReporter?(tool.id, frameInRow: frame)
-            }
+        let color = activityCompact == nil ? XumColor.surfaceTertiary : XumColor.surfaceSecondary
+        let inset = activityCompact == nil ? 0 : XumMetrics.space8
+        return ToolRow(tool: tool, bashSummaryMode: bashSummaryMode, activityCompact: activityCompact) { onTap(tool) }
+            .padding(.horizontal, inset)
+            .background(tool.id == inspectedId ? color : .clear, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
+            .padding(.horizontal, -inset)
+            .modifier(TranscriptToolFrameModifier(toolCallId: tool.id))
     }
 
     private var countText: String { tools.count == 1 ? "1 step" : "\(tools.count) steps" }
@@ -299,6 +305,8 @@ struct ToolGroupCard: View {
 struct ToolRow: View {
     let tool: ToolCall
     var bashSummaryMode: BashSummaryMode = .intentCommand
+    var activityCompact: Bool?
+    @Environment(\.dynamicTypeSize) private var type
     var onTap: () -> Void = {}
 
     var body: some View {
@@ -325,9 +333,18 @@ struct ToolRow: View {
                 .font(.system(size: 13))
                 .foregroundStyle(XumColor.contentSecondary)
                 .frame(width: 18)
-            summary
-            Spacer(minLength: 8)
-            trailing
+            if let activityCompact {
+                Text(ToolMeta.activityTitle(tool, mode: bashSummaryMode))
+                    .textStyle(.callout).foregroundStyle(XumColor.contentPrimary)
+                    .lineLimit(type.isAccessibilitySize ? nil : activityCompact ? 2 : 1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                trailing
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(XumColor.contentSecondary)
+            } else {
+                summary
+                Spacer(minLength: 8)
+                trailing
+            }
         }
         .frame(minHeight: 44)
         .contentShape(Rectangle())

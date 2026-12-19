@@ -107,18 +107,7 @@ struct MachineRowView: View {
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
             .accessibilityHint(expanded ? "Hides details" : "Shows details")
             if expanded {
-                ScrollView {
-                    Text(row.content)
-                        .textStyle(.caption)
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8)
-                }
-                .frame(maxHeight: 320)
-                .fixedSize(horizontal: false, vertical: true)
-                .background(XumColor.surfaceSecondary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(XumColor.border))
+                WakePromptBox(content: row.content)
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -129,7 +118,6 @@ struct MachineRowView: View {
 struct SubagentReportCard: View {
     let report: SubagentReport
     @State private var expanded = false
-    @State private var structuredExpanded = false
     @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
@@ -158,33 +146,7 @@ struct SubagentReportCard: View {
             .accessibilityElement(children: .combine)
             .accessibilityHint(expanded ? "Hides subagent report details" : "Shows subagent report details")
             if expanded {
-                AssistantTextView(text: report.reportMarkdown)
-                if let structured = report.structuredOutput {
-                    Divider()
-                    Button {
-                        layoutIntent?(revealEnd: !structuredExpanded)
-                        structuredExpanded.toggle()
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
-                                .rotationEffect(.degrees(structuredExpanded ? 90 : 0))
-                            Image(systemName: "curlybraces").font(.system(size: 10))
-                            Text("Structured output").textStyle(.caption)
-                        }
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .frame(minHeight: 32)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    if structuredExpanded {
-                        ScrollView([.horizontal, .vertical]) {
-                            Text(structured).textStyle(.code).foregroundStyle(XumColor.contentPrimary).textSelection(.enabled).padding(8)
-                        }
-                        .frame(maxHeight: 320)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: 6))
-                    }
-                }
+                ReportBody(report: report)
             }
         }
         .padding(.horizontal, 14)
@@ -192,12 +154,8 @@ struct SubagentReportCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .contextMenu {
-            Button { UIPasteboard.general.string = copyText } label: { Label("Copy", systemImage: "doc.on.doc") }
+            Button { UIPasteboard.general.string = report.copyText } label: { Label("Copy", systemImage: "doc.on.doc") }
         }
-    }
-
-    private var copyText: String {
-        ([report.reportMarkdown] + (report.structuredOutput.map { ["Structured output:\n" + $0] } ?? [])).joined(separator: "\n\n")
     }
 
     private var meta: some View {
@@ -240,8 +198,6 @@ private struct TightLabel: LabelStyle {
 /// SubagentFailureMessageContent.
 struct SubagentFailureCard: View {
     let failure: SubagentFailure
-    @State private var details = false
-    @Environment(\.transcriptLayoutIntent) private var layoutIntent
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -254,34 +210,7 @@ struct SubagentFailureCard: View {
                     Text(failure.title).textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary)
                     Text(failure.agentType).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                 }
-                Text(failure.body).textStyle(.callout).foregroundStyle(XumColor.contentSecondary).textSelection(.enabled)
-                Button {
-                    layoutIntent?(revealEnd: !details)
-                    details.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).rotationEffect(.degrees(details ? 90 : 0))
-                        Text("Technical details").textStyle(.caption)
-                    }
-                    .foregroundStyle(XumColor.contentSecondary)
-                    .frame(minHeight: 32)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                if details {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(detailRows, id: \.0) { label, value in
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(label).foregroundStyle(XumColor.contentSecondary).frame(width: 110, alignment: .leading)
-                                Text(value).textStyle(.code).foregroundStyle(XumColor.contentPrimary).textSelection(.enabled)
-                            }
-                        }
-                        if failure.isSuperseded {
-                            Text(failure.errorMessage).foregroundStyle(XumColor.contentSecondary).padding(.top, 4)
-                        }
-                    }
-                    .textStyle(.caption)
-                }
+                FailureBody(failure: failure)
             }
         }
         .padding(.horizontal, 14)
@@ -290,11 +219,6 @@ struct SubagentFailureCard: View {
         .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
-    private var detailRows: [(String, String)] {
-        [("Task ID", failure.taskId), ("Error type", failure.errorType),
-         ("Execution ID", failure.executionId), ("Execution version", failure.executionVersion)]
-            .compactMap { label, value in value.map { (label, $0) } }
-    }
 }
 
 /// GoalSyntheticMessageContent in the user bubble.

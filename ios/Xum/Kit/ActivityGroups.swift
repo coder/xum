@@ -134,6 +134,14 @@ struct ActivityEvent: Identifiable, Hashable {
         }
     }
 
+    var wakePrompt: String? {
+        let prompts = ([trigger] + foldedNudges).compactMap { message -> String? in
+            guard case .machine(let row) = message.special else { return nil }
+            return row.content
+        }
+        return prompts.isEmpty ? nil : prompts.joined(separator: "\n\n")
+    }
+
     var detail: String {
         var parts = [source].compactMap { $0 }
         let steps = finishedTools

@@ -174,6 +174,7 @@ struct ThinkingBlock: View {
     let startedAt: Date?
     let endedAt: Date?
     let isStreaming: Bool
+    var inActivity = false
 
     @State private var expanded = false
     @Environment(\.transcriptLayoutIntent) private var layoutIntent
@@ -224,9 +225,13 @@ struct ThinkingBlock: View {
             expanded.toggle()
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                if inActivity {
+                    Image(systemName: "sparkle").frame(width: XumMetrics.space20)
+                } else {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }
                 if isStreaming {
                     TimelineView(.periodic(from: .now, by: 1)) { ctx in Text(title(now: ctx.date)) }
                     ProgressView().controlSize(.mini)
@@ -234,10 +239,11 @@ struct ThinkingBlock: View {
                     Text(title(now: Date()))
                 }
                 Spacer(minLength: 0)
+                if inActivity { Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption) }
             }
-            .textStyle(.body)
+            .textStyle(inActivity ? .callout : .body)
             .foregroundStyle(XumColor.contentSecondary)
-            .frame(minHeight: 32)
+            .frame(minHeight: inActivity ? XumMetrics.touchTarget : XumMetrics.space32)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -248,7 +254,7 @@ struct ThinkingBlock: View {
         let seconds = startedAt.map { Int(max(0, (isStreaming ? now : (endedAt ?? now)).timeIntervalSince($0))) }
         if isStreaming { return seconds.map { "Thinking… \(ChatFormat.spacedDuration($0))" } ?? "Thinking…" }
         guard let seconds, seconds >= 1 else { return "Thinking" }
-        return "Thought for \(ChatFormat.spacedDuration(seconds))"
+        return "Thought for " + (inActivity ? ChatFormat.duration(TimeInterval(seconds)) : ChatFormat.spacedDuration(seconds))
     }
 }
 
