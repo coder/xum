@@ -88,6 +88,12 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var text: String {
         parts.compactMap { if case .text(_, let t) = $0 { return t }; return nil }.joined()
     }
+    var hasVisibleText: Bool {
+        parts.contains { part in
+            guard case .text(_, let text) = part else { return false }
+            return text.rangeOfCharacter(from: .whitespacesAndNewlines.inverted) != nil
+        }
+    }
     var tools: [ToolCall] { parts.compactMap { if case .tool(let t) = $0 { return t }; return nil } }
 }
 

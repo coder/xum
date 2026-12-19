@@ -817,7 +817,7 @@ struct ChatView: View {
         // Only the newest card acts, and only once the turn is over (RetryBarrier, InterruptedBarrier).
         let turnOver = !store.isStreaming && store.caughtUp && store.reconnectAttempt == 0
         for (i, m) in messages.enumerated() {
-            let value = RowValue(message: m, footer: showFooter(at: i, in: messages), context: context,
+            let value = RowValue(message: m, footer: Self.showFooter(at: i, in: messages), context: context,
                                  showSource: sourceShown.contains(m.id), startHereDisabled: !store.caughtUp || store.isStreaming || startingHere,
                                  workBundleExpanded: workBundleExpanded[m.id],
                                  unconfirmed: m.sendingId.map(store.draft.isUnconfirmed) ?? false)
@@ -1148,9 +1148,9 @@ struct ChatView: View {
     }
 
     /// Footer only under the last assistant message of a turn, once it has finished streaming.
-    private func showFooter(at i: Int, in messages: [ChatMessage]) -> Bool {
+    static func showFooter(at i: Int, in messages: [ChatMessage]) -> Bool {
         let m = messages[i]
-        guard m.role == .assistant, m.special == nil, !m.isStreaming, !m.parts.isEmpty else { return false }
+        guard m.role == .assistant, m.special == nil, !m.isStreaming, m.hasVisibleText else { return false }
         return i == messages.count - 1 || messages[i + 1].role == .user
     }
 
