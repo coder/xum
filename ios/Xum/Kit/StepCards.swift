@@ -83,6 +83,7 @@ enum StepWindow {
 /// Step detail tabs (docs/02 §9); the first is the one the detail opens on.
 enum StepTab: String, CaseIterable {
     case output = "Output"
+    case command = "Command"
     case diff = "Diff"
     case file = "File"
     case result = "Result"
@@ -90,7 +91,7 @@ enum StepTab: String, CaseIterable {
 
     static func tabs(for name: String) -> [StepTab] {
         switch StepKind.of(name) {
-        case .command: [.output, .call]
+        case .command: [.output, .command, .call]
         case .edit: [.diff, .file, .call]
         case .read: [.file, .call]
         case .other: [.result, .call]
@@ -184,6 +185,10 @@ struct StepFileLine: Equatable {
 }
 
 enum StepText {
+    static func command(_ t: ToolCall) -> String {
+        t.input["script"]?.string ?? t.input["command"]?.string ?? ""
+    }
+
     /// A tool result's main text: bash `output`, a read's `content`, else the shared fallback.
     static func output(_ output: JSONValue?) -> String {
         guard let output, !output.isNull else { return "" }

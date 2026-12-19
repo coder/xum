@@ -110,7 +110,7 @@ struct ToolDetailSheet: View {
                         if let detail = headline.detail { target(detail).textStyle(.code, size: 13) }
                     }
                 } else {
-                    target(summaryTarget).textStyle(.code, size: 16)
+                    target(ToolMeta.summary(current)).textStyle(.code, size: 16)
                 }
             }
             HStack(spacing: 4) {
@@ -131,18 +131,11 @@ struct ToolDetailSheet: View {
     }
 
     private func target(_ text: String) -> some View {
-        // A script can be hundreds of lines. Keep the tabs and actions reachable;
-        // the Call tab always has the complete input.
         Text(text)
             .foregroundStyle(XumColor.contentPrimary)
             .lineLimit(3)
             .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
-    }
-
-    private var summaryTarget: String {
-        if current.name == "bash" { return current.input["script"]?.string ?? current.input["command"]?.string ?? "" }
-        return ToolMeta.summary(current)
     }
 
     private var hasLead: Bool { StepText.exitCode(current) != nil || current.state != .done }
@@ -188,6 +181,11 @@ struct ToolDetailSheet: View {
             if outputText.isEmpty { emptyText(current.state == .running ? "No output yet." : "No output.") } else {
                 StepCodeView(lines: StepFileLine.parse(outputText, numbered: false).map { .init(text: $0.text) })
             }
+        case .command:
+            // The Call tab escapes newlines in JSON. Keep the raw script readable
+            // without letting its length move the tabs or actions offscreen.
+            StepCodeView(lines: StepFileLine.parse(StepText.command(current), numbered: false).map { .init(text: $0.text) },
+                         wrapsLines: true)
         case .diff:
             if diff.isEmpty { emptyText("No file changes in this call.") } else {
                 StepCodeView(lines: diff.map(StepCodeView.Line.init), path: path)
@@ -219,6 +217,7 @@ struct ToolDetailSheet: View {
     private var copyText: String {
         switch tab {
         case .output: outputText
+        case .command: StepText.command(current)
         case .diff: StepDiff.text(diff)
         case .file: fileLines.map(\.text).joined(separator: "\n")
         case .result: resultText
@@ -246,7 +245,7 @@ struct ToolDetailSheet: View {
     }
 }
 
-/// Mono lines that scroll both ways inside a bordered box, so nothing is cut off. Numbers show
+/// Mono lines in a scrollable box. Commands wrap; other tabs scroll both ways. Numbers show
 /// only when a line has a real one; diff rows carry their sign and tint.
 struct StepCodeView: View {
     struct Line: Equatable {
@@ -267,6 +266,7 @@ struct StepCodeView: View {
 
     let lines: [Line]
     var path: String?
+    var wrapsLines = false
 
     @State private var viewport: CGFloat = 0
 
@@ -278,7 +278,7 @@ struct StepCodeView: View {
     private var isDiff: Bool { lines.contains { $0.kind != nil } }
 
     var body: some View {
-        ScrollView([.vertical, .horizontal]) {
+        ScrollView(wrapsLines ? .vertical : [.vertical, .horizontal]) {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { _, line in row(line) }
             }
@@ -313,7 +313,7 @@ struct StepCodeView: View {
                     Text(line.text.isEmpty ? " " : line.text)
                 }
             }
-            .fixedSize()
+            .fixedSize(horizontal: !wrapsLines, vertical: true)
             .padding(.trailing, 12)
         }
         .padding(.leading, isDiff || numberWidth != nil ? 4 : 12)

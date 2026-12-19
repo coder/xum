@@ -72,6 +72,8 @@ final class ComposerLayoutUAT: XCTestCase {
         XCTAssertTrue(app.staticTexts["Step 3 of 5"].waitForExistence(timeout: 5))
         app.buttons["Previous step"].tap()
         XCTAssertTrue(app.staticTexts["Step 2 of 5"].waitForExistence(timeout: 5))
+        app.buttons["Command"].tap()
+        XCTAssertTrue(app.buttons["Copy"].isHittable)
         app.buttons["Call"].tap()
         app.buttons["Output"].tap()
         close.tap()
