@@ -882,7 +882,7 @@ struct ChatView: View {
                 } else if let value = shown[id] {
                     AnyView(messageRow(value, store: store))
                 } else if let group = groups[id] {
-                    AnyView(activityRow(group, store: store))
+                    AnyView(activityRow(group))
                 } else if let extra = extras[id] {
                     AnyView(extraRow(extra, store: store))
                 } else {
@@ -979,27 +979,32 @@ struct ChatView: View {
         Task { await store.loadOlder() }
     }
 
-    private func activityRow(_ row: ActivityGroupRow, store: ChatStore) -> some View {
-        ActivityGroupView(row: row) {
+    private func inspectTool(_ tool: ToolCall) {
+        showInfo = false
+        selectedToolId = tool.id
+    }
+
+    private func activityRow(_ row: ActivityGroupRow) -> some View {
+        ActivityGroupView(row: row, toggleGroup: {
             activityExpansion.groups[row.group.id] = !row.expanded
-        } toggleEvent: { id in
+        }, toggleEvent: { id in
             activityExpansion.events.formSymmetricDifference([id])
-        } inspect: { tool in
-            showInfo = false
-            selectedToolId = tool.id
-        } details: { event, _ in
-            VStack(alignment: .leading, spacing: XumMetrics.space8) {
-                ForEach([event.trigger] + event.foldedNudges) { message in
-                    if let special = message.special { SpecialMessageView(special: special, message: message) }
-                }
+        }, inspect: inspectTool) { event, compact in
+            ActivityDetails(event: event) {
                 ForEach(event.work) { message in
                     ForEach(bodyElements(message)) { element in
-                        elementView(element, message: message, showSource: false, bashSummaryMode: row.bashSummaryMode,
-                                    revealedTool: row.revealedTool, store: store)
+                        switch element.kind {
+                        case .reasoning(let text, let live):
+                            ThinkingBlock(text: text, startedAt: message.reasoningStartedAt, endedAt: message.reasoningEndedAt,
+                                          isStreaming: live, inActivity: true)
+                        case .tools(let tools):
+                            ToolGroupCard(tools: tools, inspectedId: row.inspectedId, revealedTool: row.revealedTool,
+                                          activityCompact: compact, bashSummaryMode: row.bashSummaryMode, onTap: inspectTool)
+                        case .text, .plan, .answered: EmptyView()
+                        }
                     }
                 }
             }
-            .padding(.leading, XumMetrics.space40)
         }
     }
 
@@ -1156,10 +1161,7 @@ struct ChatView: View {
         case .tools(let tools):
             ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
                           revealedTool: revealedTool,
-                          isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode) { tool in
-                showInfo = false
-                selectedToolId = tool.id
-            }
+                          isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode, onTap: inspectTool)
         case .answered(let answered, let toolCallId):
             AnsweredQuestionsLine(answered: answered)
                 .modifier(TranscriptToolFrameModifier(toolCallId: toolCallId))

@@ -134,6 +134,11 @@ private struct ActivityEventRow: View {
         .buttonStyle(.plain)
         .accessibilityLabel([event.title, detail, event.result?.text, time].compactMap { $0 }.joined(separator: ", "))
         .activityDisclosure(open)
+        .contextMenu {
+            if case .subagentReport(let report) = event.trigger.special {
+                Button { UIPasteboard.general.string = report.copyText } label: { Label("Copy", systemImage: "doc.on.doc") }
+            }
+        }
         .modifier(TranscriptToolFrameModifier(toolCallId: "event." + event.id))
     }
 }

@@ -24,6 +24,7 @@ struct ActivityGroupsTests {
         #expect(g.events.map(\.id) == ["a", "b"])
         #expect(g.events.map { $0.work.map(\.id) } == [["1", "2"], ["3"]])
         #expect(g.events.first?.foldedNudges == [nudge])
+        #expect(g.events.first?.wakePrompt == "a\n\nn")
         #expect(g.stepCount == 3)
         let standalone = try group([nudge, work("1")])
         #expect(standalone.events.first?.trigger == nudge)
