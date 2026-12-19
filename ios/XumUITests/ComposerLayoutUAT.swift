@@ -143,7 +143,7 @@ final class ComposerLayoutUAT: XCTestCase {
         let inbox = app.buttons["Inbox"].firstMatch
         XCTAssertTrue(inbox.waitForExistence(timeout: 5))
         let frame = inbox.frame
-        app.textFields.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.5)).tap()
+        app.textViews.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.5)).tap()
         try XCTSkipUnless(app.keyboards.firstMatch.waitForExistence(timeout: 5), "Requires the software keyboard")
         XCTAssertEqual(inbox.frame, frame)
     }
@@ -215,7 +215,7 @@ final class ComposerLayoutUAT: XCTestCase {
         let app = demoChat()
         try XCTSkipUnless(app.frame.width < 600, "Run on a phone or closed Duo")
         let chip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Model: '")).firstMatch
-        app.textFields.firstMatch.tap()
+        app.textViews.firstMatch.tap()
         chip.tap()
         let search = app.textFields.matching(NSPredicate(format: "placeholderValue BEGINSWITH 'Search '")).firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))

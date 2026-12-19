@@ -9,11 +9,10 @@ struct Composer: View {
     static let enterSendsKey = "xum.composer.enterSends"
     @AppStorage(Self.enterSendsKey) private var enterSends = false
     @State private var editor = ComposerEditor()
-    @State private var restoreFocusAfterNewline = false
     @Binding var text: String
     var focused: FocusState<Bool>.Binding
     /// The caret, for the inline `$skill` and `@file` menus.
-    var selection: Binding<TextSelection?>?
+    @Binding var selection: TextSelection?
     @Binding var agent: String
     @Binding var modelId: String
     @Binding var thinking: ThinkingLevel
@@ -163,51 +162,41 @@ struct Composer: View {
     }
 
     private var field: some View {
-        textField
+        // A vertical TextField ends editing on hardware Return even when the key is handled.
+        // Let TextEditor insert newlines natively and size its viewport to the visible lines.
+        Text(text.isEmpty ? placeholder : text)
+            .foregroundStyle(Color(uiColor: .placeholderText))
+            .opacity(text.isEmpty ? 1 : 0)
+            .lineLimit(text.isEmpty ? 1 : maxLines)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityHidden(true)
+            .overlay {
+                TextEditor(text: $text, selection: $selection)
+                    .scrollContentBackground(.hidden)
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .accessibilityLabel(placeholder)
+                    .writingToolsBehavior(.disabled)
+                    .focused(focused)
+                    .modifier(PasteImages(enabled: onPick != nil, attach: attach))
+                    .background(ComposerTextView(plain: text.hasPrefix("/"), focused: focused.wrappedValue, editor: editor))
+                    .onKeyPress(.return, phases: .down, action: handleReturn)
+            }
             .textStyle(.body)
-            .foregroundStyle(XumColor.contentPrimary)
-            .lineLimit(1...max(1, maxLines))
             .padding(.horizontal, 2)
-            .focused(focused)
             .frame(minHeight: oneRow ? ComposerMetrics.roundButton : nil)
-            .modifier(PasteImages(enabled: onPick != nil, attach: attach))
-            .background(PlainPunctuation(plain: text.hasPrefix("/"), editor: editor))
-            .onChange(of: focused.wrappedValue) { _, active in
-                if !active, restoreFocusAfterNewline {
-                    restoreFocusAfterNewline = false
-                    focused.wrappedValue = true
-                }
-            }
-            .onKeyPress(.return, phases: [.down, .up]) { press in
-                if press.phase == .up {
-                    guard restoreFocusAfterNewline else { return .ignored }
-                    restoreFocusAfterNewline = false
-                    DispatchQueue.main.async { focused.wrappedValue = true }
-                    return .handled
-                }
-                guard focused.wrappedValue, let field = editor.activeInput(), field.markedTextRange == nil else { return .ignored }
-                let modifiers = press.modifiers.subtracting(.capsLock)
-                if modifiers == .shift || (modifiers.isEmpty && !enterSends) {
-                    guard let range = field.selectedTextRange else { return .ignored }
-                    field.replace(range, withText: "\n")
-                    restoreFocusAfterNewline = true
-                } else if modifiers == .command || modifiers.isEmpty {
-                    if canSend { onSend() }
-                } else if modifiers == .control {
-                    sendAfterTurn?()
-                } else {
-                    return .ignored
-                }
-                return .handled
-            }
     }
 
-    @ViewBuilder private var textField: some View {
-        if let selection {
-            TextField(placeholder, text: $text, selection: selection, axis: .vertical)
+    private func handleReturn(_ press: KeyPress) -> KeyPress.Result {
+        guard let field = editor.field, field.isFirstResponder, field.markedTextRange == nil else { return .ignored }
+        let modifiers = press.modifiers.subtracting(.capsLock)
+        if modifiers == .command || (modifiers.isEmpty && enterSends) {
+            if canSend { onSend() }
+        } else if modifiers == .control {
+            sendAfterTurn?()
         } else {
-            TextField(placeholder, text: $text, axis: .vertical)
+            return .ignored
         }
+        return .handled
     }
 
     private static func load(_ items: [PhotosPickerItem]) async -> [PickedFile] {
@@ -396,29 +385,18 @@ struct Composer: View {
 }
 
 @MainActor private final class ComposerEditor {
-    weak var marker: UIView?
-
-    func activeInput() -> UITextInput? {
-        marker?.window.flatMap { firstResponder(in: $0) }
-    }
-
-    private func firstResponder(in view: UIView) -> UITextInput? {
-        if view.isFirstResponder { return view as? UITextInput }
-        for child in view.subviews { if let input = firstResponder(in: child) { return input } }
-        return nil
-    }
+    weak var field: UITextView?
 }
 
-/// Smart Punctuation off while the text is a slash command, so `--turns` and `"quoted"` stay as
-/// typed. SwiftUI has no modifier for it: this finds the field's UITextView, the nearest one
-/// above the marker.
-private struct PlainPunctuation: UIViewRepresentable {
+/// SwiftUI exposes neither the editor's text insets nor Smart Punctuation. Configure the
+/// nearest text view so the lines match the sizing text and slash arguments stay literal.
+private struct ComposerTextView: UIViewRepresentable {
     var plain: Bool
+    var focused: Bool
     let editor: ComposerEditor
 
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
-        editor.marker = view
         view.isUserInteractionEnabled = false
         return view
     }
@@ -429,7 +407,12 @@ private struct PlainPunctuation: UIViewRepresentable {
         DispatchQueue.main.async {
             var ancestor = view.superview
             while let current = ancestor {
-                if let field = Self.textView(in: current) {
+                if let field = textView(in: current, behind: view) {
+                    if editor.field !== field {
+                        editor.field = field
+                        field.textContainerInset = .zero
+                        field.textContainer.lineFragmentPadding = 0
+                    }
                     let dashes: UITextSmartDashesType = plain ? .no : .default
                     let quotes: UITextSmartQuotesType = plain ? .no : .default
                     guard field.smartDashesType != dashes || field.smartQuotesType != quotes else { return }
@@ -444,9 +427,16 @@ private struct PlainPunctuation: UIViewRepresentable {
         }
     }
 
-    private static func textView(in view: UIView) -> UITextView? {
-        if let field = view as? UITextView { return field }
-        for child in view.subviews { if let field = textView(in: child) { return field } }
+    private func textView(in view: UIView, behind marker: UIView) -> UITextView? {
+        // The question card's answer field can share this ancestor with the composer.
+        if let field = view as? UITextView {
+            if focused { return field.isFirstResponder ? field : nil }
+            let center = CGPoint(x: marker.bounds.midX, y: marker.bounds.midY)
+            return field.bounds.contains(marker.convert(center, to: field)) ? field : nil
+        }
+        for child in view.subviews {
+            if let field = textView(in: child, behind: marker) { return field }
+        }
         return nil
     }
 }
