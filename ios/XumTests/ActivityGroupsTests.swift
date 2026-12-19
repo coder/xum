@@ -55,6 +55,20 @@ struct ActivityGroupsTests {
         }
     }
 
+    @Test func disclosureDefaultsFollowRealTurnsAndRememberOverrides() throws {
+        let user = ChatMessage(id: "u", role: .user, parts: [])
+        let items = TranscriptItem.build([wake("a"), wake("b"), user, wake("c"), wake("d")])
+        let old = try #require(items.first?.activity)
+        let latest = try #require(items.last?.activity)
+        var expansion = ActivityExpansion()
+        #expect(!expansion.isExpanded(old))
+        #expect(expansion.isExpanded(latest))
+        expansion.groups[latest.id] = false
+        #expect(!expansion.isExpanded(latest))
+        let single = try #require(TranscriptItem.build([wake("a"), user]).first?.activity)
+        #expect(expansion.isExpanded(single))
+    }
+
     @Test func streamingWorkLeavesWhenTextArrives() throws {
         var reply = ChatMessage(id: "r", role: .assistant, parts: [], isStreaming: true)
         let trigger = wake("a")

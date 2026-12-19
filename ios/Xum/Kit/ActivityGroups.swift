@@ -43,6 +43,7 @@ struct ActivityGroup: Identifiable, Hashable {
     let isLatestTurn: Bool
     var running: ToolCall? { events.last?.work.last?.tools.last { $0.state == .running } }
     var isThinking: Bool { running == nil && events.last?.work.last?.isStreaming == true }
+    var isLive: Bool { running != nil || isThinking }
     var stepCount: Int { events.reduce(0) { $0 + $1.tools.count } }
 }
 
@@ -166,5 +167,26 @@ extension BashMonitorRecord {
         case .monitorFailed: .plain("Monitor failed")
         case .monitorStopped: .plain("Monitor stopped")
         }
+    }
+}
+
+struct ActivityExpansion {
+    var groups: [String: Bool] = [:]
+    var events: Set<String> = []
+
+    func isExpanded(_ group: ActivityGroup) -> Bool {
+        group.events.count == 1 || (groups[group.id] ?? (group.isLatestTurn || group.isLive))
+    }
+
+    mutating func reveal(messageId: String, in items: [TranscriptItem]) -> (row: String, event: String)? {
+        for case .group(let group) in items {
+            for event in group.events where event.id == messageId || event.work.contains(where: { $0.id == messageId })
+                || event.foldedNudges.contains(where: { $0.id == messageId }) {
+                groups[group.id] = true
+                events.insert(event.id)
+                return (group.id, event.id)
+            }
+        }
+        return nil
     }
 }
