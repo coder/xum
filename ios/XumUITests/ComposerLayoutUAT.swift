@@ -183,6 +183,34 @@ final class ComposerLayoutUAT: XCTestCase {
         try checkColumn("Portrait without sidebar")
     }
 
+    func testModelSearchCanBeClearedAndRefinedAboveTheKeyboard() throws {
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        defer { device.orientation = original }
+        if UIDevice.current.userInterfaceIdiom == .pad { device.orientation = .landscapeLeft }
+        let app = demoChat()
+        let chip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Model: '")).firstMatch
+        chip.tap()
+        let search = app.textFields.matching(NSPredicate(format: "placeholderValue CONTAINS 'models'")).firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("astra")
+        let astra = app.buttons["GPT-6.3 Astra"].firstMatch
+        XCTAssertTrue(astra.waitForExistence(timeout: 5) && astra.isHittable)
+        let clear = app.buttons["Clear search"].firstMatch
+        clear.tap()
+        XCTAssertTrue(search.isHittable)
+        search.typeText("astra opus")
+        XCTAssertTrue(astra.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["No matching models"].firstMatch.isHittable)
+        clear.tap()
+        search.typeText("6.3 gpt astra")
+        XCTAssertTrue(astra.waitForExistence(timeout: 5) && astra.isHittable)
+        astra.tap()
+        if app.buttons["OK"].exists { app.buttons["OK"].tap() }
+        XCTAssertTrue(chip.label.contains("Astra"), chip.label)
+    }
+
     func testCompactModelSearchKeepsThinkingAvailableUntilOK() throws {
         let app = demoChat()
         try XCTSkipUnless(app.frame.width < 600, "Run on a phone or closed Duo")

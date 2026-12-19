@@ -12,15 +12,20 @@ enum ModelCatalog {
 
     static func providerName(_ provider: String) -> String { providerNames[provider] ?? provider }
 
-    /// ModelSelector.tsx: one flat list in the server's order. A query keeps the models whose id
-    /// or alias contains it (modelFilter.ts), or whose display name does.
+    private static let aliasesByModel = Dictionary(grouping: ModelIdentity.aliases, by: \.value).mapValues { $0.map(\.key) }
+
     static func filtered(_ catalog: [String], query: String) -> [String] {
-        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return catalog }
+        let terms = query.lowercased().split(whereSeparator: \.isWhitespace)
+        guard !terms.isEmpty else { return catalog }
         return catalog.filter { id in
-            if id.lowercased().contains(q) || ModelName.display(id).lowercased().contains(q) { return true }
-            let canonical = ModelIdentity.normalizeToCanonical(id)
-            return ModelIdentity.aliases.contains { $0.value == canonical && $0.key.contains(q) }
+            let raw = id.lowercased()
+            if terms.allSatisfy({ raw.contains($0) }) { return true }
+            let display = ModelName.display(id).lowercased()
+            let provider = providerName(ModelName.provider(id)).lowercased()
+            let aliases = aliasesByModel[ModelIdentity.normalizeToCanonical(id)] ?? []
+            return terms.allSatisfy { term in
+                raw.contains(term) || display.contains(term) || provider.contains(term) || aliases.contains { $0.contains(term) }
+            }
         }
     }
 

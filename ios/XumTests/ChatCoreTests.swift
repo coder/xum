@@ -138,6 +138,19 @@ struct AgentAndModelPickerTests {
         #expect(ModelCatalog.filtered(catalog, query: "nothing").isEmpty)
     }
 
+    @Test func modelSearchCombinesProviderDisplayNameVersionAndAliasInAnyOrder() {
+        let direct = "openai:gpt-6.3-astra"
+        let routed = "openrouter:openai/gpt-6.3-astra"
+        let gemini = "google-vertex:gemini-3.1-pro-preview"
+        let gateway = "openrouter:google/gemini-3.1-pro-preview"
+        let catalog = [routed, "openai:gpt-6.2-astra", direct, "openai:gpt-6.2-sol", gemini, gateway]
+        #expect(ModelCatalog.filtered(catalog, query: "  ASTRA  6.3  gpt ") == [routed, direct])
+        #expect(ModelCatalog.filtered(catalog, query: "OpenRouter astra") == [routed])
+        #expect(ModelCatalog.filtered(catalog, query: "Vertex AI 3.1") == [gemini])
+        #expect(ModelCatalog.filtered(catalog, query: "gemini-pro openrouter") == [gateway])
+        #expect(ModelCatalog.filtered(catalog, query: "astra sol").isEmpty)
+    }
+
     @Test func providerIsNamedOnlyWhereTwoRowsShareAModelName() {
         let shared = ModelCatalog.sharedNames(["anthropic:claude-opus-5-5", "openrouter:claude-opus-5-5", "openai:gpt-6-luna"])
         #expect(shared == ["claude-opus-5-5"])
