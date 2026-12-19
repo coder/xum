@@ -411,6 +411,137 @@
       }
     },
     {
+      "id": "demo-build-deps",
+      "role": "user",
+      "parts": [
+        {
+          "type": "text",
+          "text": "A background process exited.\n\nProcess: Check the new build dependencies\nStatus: exited (code 0)"
+        }
+      ],
+      "metadata": {
+        "historySequence": 1,
+        "timestamp": 1796381641000,
+        "synthetic": true,
+        "uiVisible": true,
+        "muxMetadata": {
+          "type": "bash-monitor-wake",
+          "records": [
+            {
+              "kind": "match",
+              "displayName": "Check the new build dependencies",
+              "filter": "",
+              "filterExclude": false,
+              "terminal": {
+                "status": "exited",
+                "exitCode": 0
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "demo-build-failed",
+      "role": "user",
+      "parts": [
+        {
+          "type": "text",
+          "text": "A background process exited.\n\nProcess: Run a production build with the updated configuration\nStatus: exited (code 1)"
+        }
+      ],
+      "metadata": {
+        "historySequence": 2,
+        "timestamp": 1796381642000,
+        "synthetic": true,
+        "uiVisible": true,
+        "muxMetadata": {
+          "type": "bash-monitor-wake",
+          "records": [
+            {
+              "kind": "match",
+              "displayName": "Run a production build with the updated configuration",
+              "filter": "",
+              "filterExclude": false,
+              "terminal": {
+                "status": "exited",
+                "exitCode": 1
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "demo-build-logs",
+      "role": "assistant",
+      "parts": [
+        {
+          "type": "reasoning",
+          "text": "Check the first error and compare it with the module format in the config.",
+          "timestamp": 1796381643000
+        },
+        {
+          "type": "dynamic-tool",
+          "toolCallId": "toolu_demo_build_log",
+          "toolName": "bash",
+          "input": {
+            "script": "grep -m1 'Error' build.log",
+            "model_intent": "Find the first error in the build log",
+            "display_name": "Find the first error in the build log"
+          },
+          "timestamp": 1796381647000,
+          "state": "output-available",
+          "output": {
+            "success": true,
+            "output": "ReferenceError: module is not defined in ES module scope",
+            "exitCode": 0,
+            "wall_duration_ms": 1900
+          }
+        },
+        {
+          "type": "dynamic-tool",
+          "toolCallId": "toolu_demo_build_config",
+          "toolName": "bash",
+          "input": {
+            "script": "head -n 1 vite.config.js",
+            "model_intent": "Check the export in the build configuration",
+            "display_name": "Check the export in the build configuration"
+          },
+          "timestamp": 1796381649000,
+          "state": "output-available",
+          "output": {
+            "success": true,
+            "output": "module.exports = {",
+            "exitCode": 0,
+            "wall_duration_ms": 1900
+          }
+        }
+      ],
+      "metadata": {
+        "historySequence": 3,
+        "timestamp": 1796381643000,
+        "model": "anthropic:claude-sonnet-5-5",
+        "agentId": "exec"
+      }
+    },
+    {
+      "id": "demo-build-review",
+      "role": "user",
+      "parts": [
+        {
+          "type": "text",
+          "text": "<mux_subagent_report>\n{\"taskId\": \"build-review\", \"agentType\": \"explore\", \"status\": \"completed\", \"title\": \"Browser compatibility review\", \"reportMarkdown\": \"The current browser targets cover all supported versions. The **legacy plugin** is no longer needed.\", \"structuredOutput\": {\"legacyPluginRequired\": false}}\n</mux_subagent_report>"
+        }
+      ],
+      "metadata": {
+        "historySequence": 4,
+        "timestamp": 1796381651000,
+        "synthetic": true,
+        "uiVisible": true
+      }
+    },
+    {
       "id": "assistant-1796381640420-b3u7i4gvx",
       "role": "assistant",
       "parts": [
@@ -439,8 +570,8 @@
         }
       ],
       "metadata": {
-        "historySequence": 1,
-        "timestamp": 1796381640420,
+        "historySequence": 5,
+        "timestamp": 1796381652420,
         "model": "anthropic:claude-sonnet-5-5",
         "thinkingLevel": "medium",
         "usage": {
