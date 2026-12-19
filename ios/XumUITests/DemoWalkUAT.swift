@@ -121,19 +121,21 @@ final class DemoWalkUAT: XCTestCase {
         if enteredDemo { tap("Try the demo") }
         XCTAssertTrue(serverMenu.waitForExistence(timeout: 10))
         tap("New chat")
-        let field = app.textFields.firstMatch
+        let field = app.textViews.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.5)).tap()
         app.typeKey("a", modifierFlags: .command)
         app.typeText("Question")
         app.typeKey("\n", modifierFlags: [])
         app.typeKey("b", modifierFlags: [])
-        XCTAssertEqual((field.value as? String)?.lowercased(), "question\nb")
+        app.typeKey("\n", modifierFlags: .shift)
+        app.typeKey("c", modifierFlags: [])
+        XCTAssertEqual((field.value as? String)?.lowercased(), "question\nb\nc")
         record("newline")
         app.typeKey("\n", modifierFlags: .command)
         XCTAssertTrue(app.buttons["Question card"].waitForExistence(timeout: 15))
-        let followUp = app.textFields.matching(NSPredicate(
-            format: "placeholderValue IN {'Queue a follow-up', 'Or reply in your own words'}"
+        let followUp = app.textViews.matching(NSPredicate(
+            format: "label IN {'Queue a follow-up', 'Or reply in your own words'}"
         )).firstMatch
         XCTAssertTrue(followUp.waitForExistence(timeout: 15))
         followUp.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.5)).tap()
