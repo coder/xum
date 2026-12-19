@@ -774,13 +774,18 @@ struct ChatView: View {
     struct LatestUserRow: Equatable {
         let id: String
         let sending: Bool
-        init(_ m: ChatMessage) { id = m.id; sending = m.sendingId != nil }
+        let isReaderMessage: Bool
+        init(_ m: ChatMessage) {
+            id = m.id
+            sending = m.sendingId != nil
+            isReaderMessage = m.isReaderMessage
+        }
     }
 
     /// The server's row taking a sending row's place is the same message: a reader who scrolled
     /// up while it was confirmed stays where they are.
     static func followsNewUserRow(from old: LatestUserRow?, to new: LatestUserRow?) -> Bool {
-        guard let new, new != old else { return false }
+        guard let new, new.isReaderMessage, new != old else { return false }
         return !(old?.sending == true && !new.sending)
     }
 
@@ -887,7 +892,7 @@ struct ChatView: View {
             .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottomSafeArea = $0 }
             .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topSafeArea = $0 }
             .chatTopFade()
-            .onChange(of: messages.last(where: { $0.role == .user && $0.special == nil }).map(LatestUserRow.init)) { old, new in
+            .onChange(of: messages.last(where: { $0.role == .user }).map(LatestUserRow.init)) { old, new in
                 // The user's own new message always brings the stream back into view.
                 if Self.followsNewUserRow(from: old, to: new) { transcript.scrollToEnd(animated: old != nil) }
             }
