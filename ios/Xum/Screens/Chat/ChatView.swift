@@ -44,7 +44,7 @@ struct ChatView: View {
     /// no longer replace the composer's.
     @State private var settingsEdited = false
     /// The inspected call is looked up in the store on each render, so a call that is still
-    /// running keeps its output and state current in the open inspector.
+    /// running keeps its output and state current in the open sheet.
     @State private var selectedToolId: String?
     private var selectedTool: ToolCall? {
         guard let id = selectedToolId else { return nil }
@@ -54,8 +54,7 @@ struct ChatView: View {
     /// The sheet stays up while previous / next swap its step: an item binding would present
     /// every step as a new sheet (Mike).
     private var toolSheetShown: Binding<Bool> {
-        // Unfolding to regular width ends the sheet, not the selection: the side panel shows it.
-        Binding(get: { sizeClass != .regular && selectedTool != nil }, set: { if !$0, sizeClass != .regular { selectedToolId = nil } })
+        Binding(get: { selectedTool != nil }, set: { if !$0 { selectedToolId = nil } })
     }
     @State private var seeded = false
     @State private var transcript = TranscriptController()
@@ -195,8 +194,6 @@ struct ChatView: View {
         // The server hands back a queued message it did not run (Stop, a refused send): put it
         // back in the composer, then let the server drop its held copy.
         .onChange(of: store?.restoredInput?.seq) { takeRestoredInput() }
-        // The side column shows one panel: a tapped tool row takes it from the activity panel.
-        .onChange(of: selectedToolId) { if selectedToolId != nil, sizeClass == .regular { openActivity = nil } }
         .onChange(of: model.unsentFirstMessages[workspaceId] != nil) { takeUnsentFirstMessage() }
         // A chat opened right after create or fork gets its metadata later, and the first send
         // saves its agent and settings after that.
@@ -232,11 +229,9 @@ struct ChatView: View {
             WorkspaceTerminal(target: target)
         }
         .onChange(of: model.servers.currentID) { terminal = nil }
-        // Regular width (iPhone Duo inner display): the tool detail is a persistent side panel
-        // beside the chat instead of a modal sheet; tapping another row swaps its content.
         .sheet(isPresented: toolSheetShown) {
             if let tool = selectedTool {
-                ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: { selectedToolId = $0.id })
+                ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: inspectTool)
                     // Each step opens at its top with its own tab, as in a new sheet.
                     .id(tool.id)
             }
@@ -279,15 +274,13 @@ struct ChatView: View {
     }
 
     private var sidePanelShown: Bool {
-        sizeClass == .regular && (openActivity != nil || showInfo || selectedTool != nil || pendingQuestion != nil)
+        sizeClass == .regular && (openActivity != nil || showInfo || pendingQuestion != nil)
     }
 
     /// A plain column rather than `.inspector`: an open inspector turns into a sheet when the
     /// Duo folds, and that sheet stayed on the outer display, empty, after the split view went away.
     @ViewBuilder private var sidePanel: some View {
         Group {
-            // A pending question takes the panel (read the plan while answering); a tapped tool
-            // row replaces it until the panel is closed.
             if openActivity != nil, let store, let lineStore {
                 ObservationScope {
                     ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
@@ -303,10 +296,6 @@ struct ChatView: View {
                     onOpenChildWorkspace: openChildFromInfo,
                     onOpenSideChat: sideChatOpener
                 )
-            } else if let tool = selectedTool {
-                ToolDetailSheet(tool: tool, onAsk: askAbout, onClose: { selectedToolId = nil }, steps: steps(around: tool),
-                                onNavigate: { selectedToolId = $0.id })
-                    .id(tool.id)
             } else if let question = pendingQuestion, let store {
                 QuestionCard(question: question, panel: true, form: formBinding(store, question.toolCallId),
                              busy: store.answersInFlight.contains(question.toolCallId),
@@ -753,9 +742,7 @@ struct ChatView: View {
         case replayFailed
     }
 
-    /// The chat state that rows read (plan cards, the inspected tool row).
     private struct RowContext: Hashable {
-        var inspectedId: String?
         var latestPlanToolId: String?
         var planFileToolId: String?
         var planFileContent: String?
@@ -800,7 +787,6 @@ struct ChatView: View {
     private func messages(_ store: ChatStore) -> some View {
         let messages = SpecialMessage.foldingPeerTriggers(store.messages) + store.sendingMessages
         let context = RowContext(
-            inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
             latestPlanToolId: store.latestPlanToolId,
             planFileToolId: planFile?.toolId,
             planFileContent: planFile?.content,
@@ -835,7 +821,7 @@ struct ChatView: View {
                 let value = ActivityGroupRow(group: group, expanded: activityExpansion.isExpanded(group),
                                              openEvents: activityExpansion.events.intersection(group.events.map(\.id)),
                                              lifecyclePhrase: group.id == tailGroup?.id ? status.lifecyclePhrase : nil,
-                                             inspectedId: context.inspectedId, revealedTool: revealedTool,
+                                             revealedTool: revealedTool,
                                              bashSummaryMode: context.bashSummaryMode)
                 rows.append(TranscriptRow(id: group.id, value: value, isLive: group.isLive))
                 groups[group.id] = value
@@ -981,6 +967,7 @@ struct ChatView: View {
 
     private func inspectTool(_ tool: ToolCall) {
         showInfo = false
+        openActivity = nil
         selectedToolId = tool.id
     }
 
@@ -998,7 +985,7 @@ struct ChatView: View {
                             ThinkingBlock(text: text, startedAt: message.reasoningStartedAt, endedAt: message.reasoningEndedAt,
                                           isStreaming: live, inActivity: true)
                         case .tools(let tools):
-                            ToolGroupCard(tools: tools, inspectedId: row.inspectedId, revealedTool: row.revealedTool,
+                            ToolGroupCard(tools: tools, revealedTool: row.revealedTool,
                                           activityCompact: compact, bashSummaryMode: row.bashSummaryMode, onTap: inspectTool)
                         case .text, .plan, .answered: EmptyView()
                         }
@@ -1159,8 +1146,7 @@ struct ChatView: View {
         case .reasoning(let text, let live):
             ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt, isStreaming: live)
         case .tools(let tools):
-            ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
-                          revealedTool: revealedTool,
+            ToolGroupCard(tools: tools, revealedTool: revealedTool,
                           isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode, onTap: inspectTool)
         case .answered(let answered, let toolCallId):
             AnsweredQuestionsLine(answered: answered)
@@ -1372,12 +1358,11 @@ struct ChatView: View {
                           instructions: lineStore?.instructions)
     }
 
-    /// On regular width the panel takes the side column, in place of the info or tool panel.
+    /// On regular width the panel takes the side column, in place of the info panel.
     private var activityBinding: Binding<ActivityChipKind?> {
         Binding(get: { openActivity }, set: { kind in
             if kind != nil, sizeClass == .regular {
                 showInfo = false
-                selectedToolId = nil
             }
             withAnimation { openActivity = kind }
         })
