@@ -51,6 +51,23 @@ struct ChatActivityTests {
         #expect(a.phrase == ChatActivity(turnActive: true, reconnecting: true).phrase)
     }
 
+    @Test func liveGroupReplacesWorkButNotLifecycleFeedback() {
+        var activity = ChatActivity(turnActive: true, runningToolName: "bash")
+        #expect(activity.lifecyclePhrase == nil)
+        activity.interrupting = true
+        let stopping = activity.lifecyclePhrase
+        #expect(stopping != nil)
+        #expect(stopping == activity.phrase)
+        activity.runningToolName = nil
+        activity.isReasoning = true
+        activity.reconnecting = true
+        #expect(activity.lifecyclePhrase != stopping)
+        #expect(activity.lifecyclePhrase == activity.phrase)
+        activity.reconnecting = false
+        activity.interrupting = false
+        #expect(activity.lifecyclePhrase == nil)
+    }
+
     @Test func allDocksShowWhenThereIsRoom() {
         let r = ChatDock.visible([.notSent, .queued, .connection], short: false)
         #expect(r.shown == [.connection, .queued, .notSent])

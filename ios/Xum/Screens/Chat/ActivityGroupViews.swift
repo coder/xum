@@ -4,6 +4,7 @@ struct ActivityGroupRow: Hashable {
     let group: ActivityGroup
     var expanded: Bool
     var openEvents: Set<String>
+    var lifecyclePhrase: String?
     var inspectedId: String?
     var revealedTool: ToolRevealRequest?
     var bashSummaryMode: BashSummaryMode = .intentCommand
@@ -42,7 +43,7 @@ struct ActivityGroupView<Details: View>: View {
             if let tool = group.running {
                 Button { inspect(tool) } label: {
                     ActivityLineItem(title: ToolMeta.activityTitle(tool, mode: row.bashSummaryMode),
-                                     detail: "Running · " + tool.name, compact: compact, running: true) {
+                                     detail: row.lifecyclePhrase ?? ("Running · " + tool.name), compact: compact, running: true) {
                         if let start = tool.startedAt {
                             TimelineView(.periodic(from: .now, by: 1)) { tick in
                                 Text(ChatFormat.duration(tick.date.timeIntervalSince(start)))
@@ -53,7 +54,7 @@ struct ActivityGroupView<Details: View>: View {
                 .buttonStyle(.plain)
                 .overlay(alignment: .top) { hairline }
             } else if group.isThinking {
-                ActivityLineItem(title: "Thinking", detail: "Running", compact: compact, running: true) { EmptyView() }
+                ActivityLineItem(title: "Thinking", detail: row.lifecyclePhrase ?? "Running", compact: compact, running: true) { EmptyView() }
                     .overlay(alignment: .top) { hairline }
             }
         }

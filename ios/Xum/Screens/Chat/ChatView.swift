@@ -826,12 +826,15 @@ struct ChatView: View {
         // Only the newest card acts, and only once the turn is over (RetryBarrier, InterruptedBarrier).
         let turnOver = !store.isStreaming && store.caughtUp && store.reconnectAttempt == 0
         let items = TranscriptItem.build(messages)
+        let status = activity(store)
+        let tailGroup = items.last?.activity
         for item in items {
             let i: Int
             switch item {
             case .group(let group):
                 let value = ActivityGroupRow(group: group, expanded: activityExpansion.isExpanded(group),
                                              openEvents: activityExpansion.events.intersection(group.events.map(\.id)),
+                                             lifecyclePhrase: group.id == tailGroup?.id ? status.lifecyclePhrase : nil,
                                              inspectedId: context.inspectedId, revealedTool: revealedTool,
                                              bashSummaryMode: context.bashSummaryMode)
                 rows.append(TranscriptRow(id: group.id, value: value, isLive: group.isLive))
@@ -860,7 +863,7 @@ struct ChatView: View {
         if let last = messages.last, last.role == .user, !store.isStreaming, store.lifecyclePhase == "interrupted" {
             add("interrupted.tail", .interrupted(canContinue: turnOver, busy: store.retrying, error: store.retryError))
         }
-        if items.last?.activity?.isLive != true, let phrase = activity(store).phrase {
+        if tailGroup?.isLive != true, let phrase = status.phrase {
             add("status", .status(phrase: phrase, startedAt: store.turnStartedAt, model: store.streamThinking?.model ?? modelId))
         }
         if store.replayFailed { add("replayFailed", .replayFailed) }
