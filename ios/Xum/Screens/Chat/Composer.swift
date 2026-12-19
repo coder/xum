@@ -178,7 +178,13 @@ struct Composer: View {
                     focused.wrappedValue = true
                 }
             }
-            .onKeyPress(.return, phases: .down) { press in
+            .onKeyPress(.return, phases: [.down, .up]) { press in
+                if press.phase == .up {
+                    guard restoreFocusAfterNewline else { return .ignored }
+                    restoreFocusAfterNewline = false
+                    DispatchQueue.main.async { focused.wrappedValue = true }
+                    return .handled
+                }
                 guard focused.wrappedValue, let field = editor.activeInput(), field.markedTextRange == nil else { return .ignored }
                 let modifiers = press.modifiers.subtracting(.capsLock)
                 if modifiers == .shift || (modifiers.isEmpty && !enterSends) {
