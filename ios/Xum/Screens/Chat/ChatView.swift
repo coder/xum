@@ -51,11 +51,16 @@ struct ChatView: View {
         for m in store?.structuralMessages.reversed() ?? [] { if let t = m.tools.first(where: { $0.id == id }) { return t } }
         return nil
     }
+    // The iPad toolbar overlaps the step controls in the side column. Only the
+    // unfolded phone keeps the tool beside the transcript.
+    private var usesToolPanel: Bool { sizeClass == .regular && UIDevice.current.userInterfaceIdiom == .phone }
+    private var panelTool: ToolCall? { usesToolPanel ? selectedTool : nil }
+
     /// The sheet stays up while previous / next swap its step: an item binding would present
     /// every step as a new sheet (Mike).
     private var toolSheetShown: Binding<Bool> {
         // Unfolding to regular width ends the sheet, not the selection: the side panel shows it.
-        Binding(get: { sizeClass != .regular && selectedTool != nil }, set: { if !$0, sizeClass != .regular { selectedToolId = nil } })
+        Binding(get: { !usesToolPanel && selectedTool != nil }, set: { if !$0, !usesToolPanel { selectedToolId = nil } })
     }
     @State private var seeded = false
     @State private var transcript = TranscriptController()
@@ -195,8 +200,6 @@ struct ChatView: View {
         // The server hands back a queued message it did not run (Stop, a refused send): put it
         // back in the composer, then let the server drop its held copy.
         .onChange(of: store?.restoredInput?.seq) { takeRestoredInput() }
-        // The side column shows one panel: a tapped tool row takes it from the activity panel.
-        .onChange(of: selectedToolId) { if selectedToolId != nil, sizeClass == .regular { openActivity = nil } }
         .onChange(of: model.unsentFirstMessages[workspaceId] != nil) { takeUnsentFirstMessage() }
         // A chat opened right after create or fork gets its metadata later, and the first send
         // saves its agent and settings after that.
@@ -232,8 +235,6 @@ struct ChatView: View {
             WorkspaceTerminal(target: target)
         }
         .onChange(of: model.servers.currentID) { terminal = nil }
-        // Regular width (iPhone Duo inner display): the tool detail is a persistent side panel
-        // beside the chat instead of a modal sheet; tapping another row swaps its content.
         .sheet(isPresented: toolSheetShown) {
             if let tool = selectedTool {
                 ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: { selectedToolId = $0.id })
@@ -279,7 +280,7 @@ struct ChatView: View {
     }
 
     private var sidePanelShown: Bool {
-        sizeClass == .regular && (openActivity != nil || showInfo || selectedTool != nil || pendingQuestion != nil)
+        sizeClass == .regular && (openActivity != nil || showInfo || panelTool != nil || pendingQuestion != nil)
     }
 
     /// A plain column rather than `.inspector`: an open inspector turns into a sheet when the
@@ -303,7 +304,7 @@ struct ChatView: View {
                     onOpenChildWorkspace: openChildFromInfo,
                     onOpenSideChat: sideChatOpener
                 )
-            } else if let tool = selectedTool {
+            } else if let tool = panelTool {
                 ToolDetailSheet(tool: tool, onAsk: askAbout, onClose: { selectedToolId = nil }, steps: steps(around: tool),
                                 onNavigate: { selectedToolId = $0.id })
                     .id(tool.id)
@@ -800,7 +801,7 @@ struct ChatView: View {
     private func messages(_ store: ChatStore) -> some View {
         let messages = SpecialMessage.foldingPeerTriggers(store.messages) + store.sendingMessages
         let context = RowContext(
-            inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
+            inspectedId: panelTool?.id,
             latestPlanToolId: store.latestPlanToolId,
             planFileToolId: planFile?.toolId,
             planFileContent: planFile?.content,
@@ -980,7 +981,10 @@ struct ChatView: View {
     }
 
     private func inspectTool(_ tool: ToolCall) {
-        showInfo = false
+        if usesToolPanel {
+            showInfo = false
+            openActivity = nil
+        }
         selectedToolId = tool.id
     }
 
@@ -1159,7 +1163,7 @@ struct ChatView: View {
         case .reasoning(let text, let live):
             ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt, isStreaming: live)
         case .tools(let tools):
-            ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
+            ToolGroupCard(tools: tools, inspectedId: panelTool?.id,
                           revealedTool: revealedTool,
                           isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode, onTap: inspectTool)
         case .answered(let answered, let toolCallId):

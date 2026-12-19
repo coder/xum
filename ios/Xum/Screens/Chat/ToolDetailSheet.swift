@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// Step detail (docs/02 §9, H7): one tool call with its siblings in the card, tabs by tool, Copy
-/// and Ask About This. A `.large` sheet on compact width, the chat's side column on regular width.
+/// and Ask About This. A large sheet except on the unfolded phone, where it sits beside the chat.
 struct ToolDetailSheet: View {
     let tool: ToolCall
     /// Receives the quoted reference; the composer appends it (`StepText.appending`).
@@ -131,13 +131,15 @@ struct ToolDetailSheet: View {
     }
 
     private func target(_ text: String) -> some View {
+        // A script can be hundreds of lines. Keep the tabs and actions reachable;
+        // the Call tab always has the complete input.
         Text(text)
             .foregroundStyle(XumColor.contentPrimary)
+            .lineLimit(3)
             .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)
     }
 
-    /// The full command or path: the row truncates it, the detail wraps it.
     private var summaryTarget: String {
         if current.name == "bash" { return current.input["script"]?.string ?? current.input["command"]?.string ?? "" }
         return ToolMeta.summary(current)
