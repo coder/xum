@@ -37,6 +37,7 @@ struct MachineRow: Hashable, Sendable {
     var content: String
     /// A peer trigger's payload row ("historyId\nfromWorkspaceId"): the trigger hides while that card shows.
     var peerPayloadKey: String?
+    var records: [BashMonitorRecord] = []
 }
 
 struct SubagentReport: Hashable, Sendable {
@@ -125,7 +126,8 @@ extension SpecialMessage {
         let mux = meta?["muxMetadata"]
         if synthetic, let row = contextBudgetRow(text: text, mux: mux) { return .machine(row) }
         if let records = BashMonitorRecord.records(mux) {
-            return .machine(MachineRow(kind: .bashMonitor, summary: BashMonitorRecord.summary(records), content: text))
+            return .machine(MachineRow(kind: .bashMonitor, summary: BashMonitorRecord.summary(records),
+                                       content: text, records: records))
         }
         if synthetic, let trigger = peerTrigger(mux) {
             return .machine(MachineRow(kind: .peerTrigger, summary: "Agent message notification", content: text,
@@ -413,6 +415,29 @@ struct BashMonitorRecord: Hashable, Sendable {
     var staleTerminal: Settlement?
 
     var settlement: Settlement? { terminal ?? staleTerminal }
+
+    enum Outcome: Equatable {
+        case exited(code: Int?), killed, failed, settledUnknown, matched, monitorFailed, monitorStopped
+    }
+
+    var outcome: Outcome {
+        if kind == .monitorLost { return lostReason == "runtime-failure" ? .monitorFailed : .monitorStopped }
+        guard let settlement else { return .matched }
+        switch settlement.status {
+        case "exited": return .exited(code: settlement.exitCode)
+        case "killed": return .killed
+        case "failed": return .failed
+        default: return .settledUnknown
+        }
+    }
+
+    var isFailure: Bool {
+        switch outcome {
+        case .exited(let code): (code ?? 0) != 0
+        case .killed, .failed: true
+        case .settledUnknown, .matched, .monitorFailed, .monitorStopped: false
+        }
+    }
 
     /// getValidBashMonitorWakeRecords: every record valid, else the row is ordinary; a malformed
     /// settlement drops only that field.
