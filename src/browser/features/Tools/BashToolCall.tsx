@@ -109,11 +109,6 @@ function BashAttachments(props: { calls: NestedToolCall[] | undefined }) {
   );
 }
 
-/**
- * Where the call runs and how long it may: a bash-only call starts in the background at
- * async_after_ms 0 and moves there later otherwise, with no kill deadline; a flat call keeps its
- * stored run_in_background, also after a send to background.
- */
 function describeBashRun(args: BashToolArgs, backgroundProcessId: string | null) {
   const isBackground =
     args.async_after_ms != null

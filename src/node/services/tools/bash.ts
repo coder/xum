@@ -1617,9 +1617,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         outside_sandbox_reason,
         async_after_ms,
       } = args;
-      // A bash-only call: no default deadline, moves to the background after async_after_ms, and
-      // wakes its owner when it exits. Read from the view the call runs with, so a hook's rewrite
-      // decides.
+      // Use the post-hook input so a hook can change the call's background behavior.
       const bashOnlyCall = async_after_ms != null;
       // Validate script input
 

@@ -69,11 +69,8 @@ export function emitChatEventBestEffort(
   });
 }
 
-/**
- * What a foreground start adds: the call's abort signal, and for a bridged call no backgrounding,
- * as a queued message must not end the call early. A bridged run's CLI process waits for it, which
- * a parent's turn end must not hold.
- */
+// The CLI must keep waiting for the result across queued messages, but the owner
+// must be free to end its turn while the shell runs in the background.
 export function foregroundWorkflowOptions(
   abortSignal: AbortSignal | undefined,
   bridged: BridgedCall | undefined

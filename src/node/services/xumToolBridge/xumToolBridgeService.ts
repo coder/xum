@@ -281,7 +281,7 @@ function refuseAfterResult(name: string): void {
   );
 }
 
-/** Calls that wait on a child task or a workflow run: they also get a start row and a record. */
+// A start record tracks ownership, not just waiting: task_await does not own the work.
 const BLOCKING_TOOLS: ReadonlySet<string> = new Set([
   "task",
   "task_send_message",

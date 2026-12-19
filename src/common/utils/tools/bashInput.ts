@@ -19,16 +19,8 @@ const NativeBashArgsSchema = z
   .strict();
 const NATIVE_RESTART_SCRIPT = ":";
 
-/**
- * The internal view of a stored bash call input, or null when it is no bash input. History keeps
- * the bytes the model sent, in one of three shapes:
- * - bash-only `{command, description, async_after_ms?, ...}`
- * - flat `{script, display_name, ...}`, with its `command` and `description` aliases
- * - Anthropic's native `{command, restart?}`
- * Every reader (execute, cards, summaries, formatters) maps through here. A bash-only or native
- * call's view always carries async_after_ms, so its presence marks a call with no default
- * deadline that moves to the background.
- */
+// History keeps the original field names. Bash-only and Anthropic native calls need an
+// async_after_ms value even when omitted so they do not inherit the flat kill deadline.
 export function bashInput(input: unknown): BashToolArgs | null {
   const bashOnly = BashOnlyBashArgsSchema.safeParse(input);
   if (bashOnly.success) return internalView(bashOnly.data);
@@ -53,10 +45,6 @@ function internalView({ command, description, ...options }: BashOnlyBashArgs): B
   });
 }
 
-/**
- * The kill deadline a foreground run of the call gets, or undefined for none: a bash-only call
- * has no default deadline (it moves to the background after async_after_ms), only an explicit one.
- */
 export function bashForegroundDeadlineSecs(view: BashToolArgs): number | undefined {
   return view.timeout_secs ?? (view.async_after_ms != null ? undefined : BASH_DEFAULT_TIMEOUT_SECS);
 }

@@ -2062,9 +2062,6 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     }
   );
 
-  // After compaction a turn learns how to re-read each compacted report. A bash-only turn has no
-  // task_await (the bridge does not serve it), so it is told the files that hold the reports and
-  // reads them with bash. A flat turn still re-fetches with task_await.
   const COMPACTED_CHILD = "child-reported";
   const FIRST_REPORT = "Verdict: PASS. Build 42 is green.";
   const LATER_REPORT = "Verdict: FAIL. Build 43 broke the deploy.";

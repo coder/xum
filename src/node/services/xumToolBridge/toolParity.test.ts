@@ -23,7 +23,7 @@ async function modelSchema(name: string, tool: Tool) {
 test("bash-only exposes the flat tools and their input contracts, directly or through xum tool", async () => {
   using dir = new TestTempDir("tool-parity");
   const { workspaceId, initStateManager } = getTestDeps();
-  // Service presence gates the optional tools. No handler runs in this schema check.
+  // Empty service stubs enable optional tools without invoking their handlers.
   const config = {
     ...createTestToolConfig(dir.path),
     experiments: { memory: true, tokenBudget: true, artifacts: true },
@@ -51,7 +51,7 @@ test("bash-only exposes the flat tools and their input contracts, directly or th
   });
   if (!bridged) throw new Error("No bash-only bridge");
   const commands = bridgedToolNames(bridged);
-  // A new gated tool must join the fixture or explicitly account for why it cannot run here.
+  // Guard against silently skipping tools gated on a missing service.
   expect(
     Object.keys(TOOL_DEFINITIONS)
       .filter((name) => !(name in flat))
@@ -74,14 +74,14 @@ test("bash-only exposes the flat tools and their input contracts, directly or th
     "propose_status",
     "tool_catalog_search",
   ]);
-  // Plan and desktop agents run flat. Tool search is replaced by the CLI catalog.
+  // Plan agents run flat, so propose_plan has no bash-only counterpart.
   const expected = Object.keys(flat).filter((name) => name !== "propose_plan");
   expect([...new Set([...Object.keys(modelTools), ...commands])].sort()).toEqual(expected.sort());
 
   for (const name of expected) {
     const reference = await modelSchema(name, flat[name]);
     const properties = { ...reference.properties };
-    // The shell backgrounds blocking calls, and a send can optionally wait for a reply.
+    // The shell handles backgrounding for blocking CLI calls.
     if (["task", "workflow_run", "workflow_resume"].includes(name))
       delete properties.run_in_background;
     if (name === "task_send_message") properties.wait = { type: "boolean" };

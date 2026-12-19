@@ -563,7 +563,6 @@ function buildPendingTaskResult(params: {
   note: string;
   reports?: readonly CompletedTaskInfo[];
   forceGrouped?: boolean;
-  /** false: each report whole, for a bash-only call that has no task_await to page with. */
   paged?: boolean;
 }): z.infer<typeof TaskToolResultSchema> {
   const status = toAggregatePendingStatus(params.tasks.map((task) => task.status));
@@ -976,7 +975,6 @@ function buildSettledWorkspaceTurnGroupResult(
     status:
       outcomes[index].kind === "completed" ? ("completed" as const) : ("interrupted" as const),
   }));
-  // An unpaged result goes to a bash-only call, which has no task_await: its group is final here.
   const note = paged
     ? buildInterruptedTaskNote(tasks.length)
     : "Some candidates were interrupted before reporting; these are the group's final results.";

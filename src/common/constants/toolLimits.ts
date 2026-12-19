@@ -8,8 +8,8 @@ export const BASH_DEFAULT_TIMEOUT_SECS = 60;
 // model at least one more step (the move result, then a wait or the exit wake).
 export const BASH_ONLY_DEFAULT_ASYNC_AFTER_MS = 60_000;
 
-// The cap of a bash-only sub-agent's report hold. Its own background processes (`&`,
-// async_after_ms) hold its report: it waits for one by ending its turn, and the exit wake resumes
+// The cap of a bash-only sub-agent's report hold. Its own background processes with
+// exit wakes hold its report: it waits for one by ending its turn, and the exit wake resumes
 // it. A cap after the latest of them started, or after the sub-agent last answered, Xum checks
 // them and nudges it about those that showed no progress since
 // (BASH_ONLY_REPORT_HOLD_BUSY_CPU_SHARE), to stop the ones it forgot or keep waiting

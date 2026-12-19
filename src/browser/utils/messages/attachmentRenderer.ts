@@ -41,13 +41,7 @@ const COMPLETED_REPORTS_HEADER =
 const COMPLETED_REPORTS_FOOTER =
   '\n\nRe-fetch any full report (reportMarkdown + structuredOutput) with task_await(task_ids: ["<id>"], timeout_secs: 0) instead of re-running the work.';
 
-/**
- * How the model re-reads a full report. A bash-only turn has no task_await (the `xum tool` bridge
- * does not serve it), so it is told the files instead. task_await returns a task's latest report,
- * and a task sent more work keeps those later reports in the handle records of whichever
- * workspace sent it, not in report.json. The directories are Xum's own, not repo bytes (see
- * renderReadFilesReference), and bash-only runs where bash can read them.
- */
+// Only embed Xum's session directories in shell instructions, not paths from the repository.
 function completedReportsFooter(attachment: CompletedReportsIndexAttachment): string {
   const files = attachment.reportFiles;
   if (files == null) return COMPLETED_REPORTS_FOOTER;

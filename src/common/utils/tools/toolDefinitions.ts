@@ -528,8 +528,8 @@ const taskToolBaseShape = {
     ),
 };
 
-// Local runtimes cannot share the parent checkout. A bridged call blocks and the shell
-// backgrounds it. Omit before refining so every variant runs the same cross-field checks.
+// Local tasks already share the checkout. Bridged tasks leave backgrounding to the shell.
+// Omit those options before refining: Zod rejects .omit() on a refined schema.
 const TaskArgs = z.strictObject({
   ...taskToolBaseShape,
   isolation: TaskIsolationSchema.nullish().describe(TASK_ISOLATION_PARAM_DESCRIPTION),
@@ -2600,7 +2600,7 @@ function refineBashMonitor(args: BashStart & { monitor?: unknown }, ctx: z.Refin
   if (message) ctx.addIssue({ code: "custom", path: ["monitor"], message });
 }
 
-// Keep the model's spelling in history. Only bashInput translates it for hooks and execution.
+// Preserve field names in history; bashInput translates them before hooks run.
 export const BashOnlyBashArgsSchema = BashInternalArgsObjectSchema.omit({
   script: true,
   display_name: true,
@@ -2608,7 +2608,7 @@ export const BashOnlyBashArgsSchema = BashInternalArgsObjectSchema.omit({
 })
   .extend({
     command: BashToolArgsObjectSchema.shape.script,
-    // Sonnet 5.5 omits description unless both this text and the prompt say it is required.
+    // Repeat the prompt's requirement to discourage calls with only `command`.
     description: BashToolArgsObjectSchema.shape.display_name.describe(
       'Required. What the command does, in a few words, for the user, e.g. "List test files". For a durable watcher use its unique name instead, e.g. "ci-42".'
     ),
@@ -2639,9 +2639,6 @@ export const BASH_ONLY_NO_WAKE_BASH_DESCRIPTION =
   BASH_ONLY_BASH_DESCRIPTION_HEAD +
   "The result gives its process ID and log path. No wake follows your turn here, so give a command whose result you need an async_after_ms longer than it runs.";
 
-/**
- * Told only that Xum wakes it, Sonnet 5.5 and Opus 5.5 still slept or polled.
- */
 export const BASH_ONLY_WAIT_ADVICE =
   "Xum wakes you when it exits. To wait for it, end your turn or do other work; do not sleep or poll.";
 

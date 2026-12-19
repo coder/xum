@@ -134,42 +134,80 @@ describe("workflow_resume tool", () => {
     });
   });
 
-  test("a bridged resume records the run and keeps the CLI waiting for its result", async () => {
-    using tempDir = new TestTempDir("test-workflow-resume-bridge");
-    const workflowService = buildWorkflowService();
-    const started = mock(async () => undefined);
-    const bashCall = { messageId: "message", toolCallId: "bash" };
-    const emitChatEvent = mock(async () => undefined);
-    const tool = createWorkflowResumeTool({
-      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
-      workflowService,
-      emitChatEvent,
-      bashVariant: "bashOnly",
-    });
-    const abortSignal = new AbortController().signal;
-    await tool.execute!(
-      { run_id: "wfr_resume_me" },
-      {
-        ...mockToolCallOptions,
-        abortSignal,
-        context: bridgedCallContext({
-          started,
-          bashCall,
-          isHeld: () => false,
-          answered: () => undefined,
+  test.each(["completed", "interrupted"] as const)(
+    "a bridged resume owns its %s result without a second wake",
+    async (status) => {
+      using tempDir = new TestTempDir("test-workflow-resume-bridge");
+      const before = buildRun();
+      const after = buildRun({
+        status,
+        updatedAt: "2026-05-29T00:00:03.000Z",
+        events: [
+          ...before.events,
+          { sequence: 3, type: "status", at: "2026-05-29T00:00:02.000Z", status: "running" },
+          { sequence: 4, type: "status", at: "2026-05-29T00:00:03.000Z", status },
+        ],
+      });
+      const controller = new AbortController();
+      const getRun = mock(async () => after);
+      getRun.mockImplementationOnce(async () => before);
+      const workflowService = buildWorkflowService({
+        getRun,
+        resumeRun: mock(async () => {
+          if (status === "interrupted") {
+            controller.abort();
+            throw new Error("Interrupted");
+          }
+          return { runId: after.id, status, result: "resumed" };
         }),
-      }
-    );
-    expect(started).toHaveBeenCalledWith({ kind: "workflow_run", runId: "wfr_resume_me" });
-    expect(emitChatEvent).toHaveBeenCalledWith(expect.objectContaining({ bashCall }));
-    expect(workflowService.resumeRun).toHaveBeenCalledWith(
-      expect.objectContaining({
-        backgroundOnMessageQueued: false,
-        attentionPolicy: "notify_on_terminal",
-        abortSignal,
-      })
-    );
-  });
+      });
+      const markWorkflowRunTerminalAttentionSettled = mock(async () => undefined);
+      const started = mock(async () => undefined);
+      const bashCall = { messageId: "message", toolCallId: "bash" };
+      const emitChatEvent = mock(async () => undefined);
+      const tool = createWorkflowResumeTool({
+        ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+        workflowService,
+        emitChatEvent,
+        taskService: { markWorkflowRunTerminalAttentionSettled } as unknown as TaskService,
+        bashVariant: "bashOnly",
+      });
+      const abortSignal = controller.signal;
+      const call = Promise.resolve(
+        tool.execute!(
+          { run_id: "wfr_resume_me" },
+          {
+            ...mockToolCallOptions,
+            abortSignal,
+            context: bridgedCallContext({
+              started,
+              bashCall,
+              isHeld: () => false,
+              answered: () => undefined,
+            }),
+          }
+        )
+      );
+      if (status === "interrupted") await expect(call).rejects.toThrow("Interrupted");
+      else await expect(call).resolves.toMatchObject({ status, result: "resumed" });
+      expect(markWorkflowRunTerminalAttentionSettled).toHaveBeenCalledWith({
+        ownerWorkspaceId: before.workspaceId,
+        runId: after.id,
+        status,
+        runUpdatedAt: after.updatedAt,
+        settledAs: "delivered",
+      });
+      expect(started).toHaveBeenCalledWith({ kind: "workflow_run", runId: "wfr_resume_me" });
+      expect(emitChatEvent).toHaveBeenCalledWith(expect.objectContaining({ bashCall }));
+      expect(workflowService.resumeRun).toHaveBeenCalledWith(
+        expect.objectContaining({
+          backgroundOnMessageQueued: false,
+          attentionPolicy: "notify_on_terminal",
+          abortSignal,
+        })
+      );
+    }
+  );
 
   test("emits a workflow run attachment before resuming", async () => {
     using tempDir = new TestTempDir("test-workflow-resume-attached");

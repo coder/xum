@@ -146,10 +146,9 @@ async function describeResumeFailure(
   const run = await getWorkflowRunForWorkspace(service, input.workspaceId, input.runId).catch(
     () => null
   );
-  if (run?.status !== "failed" || run.events.length === eventsBefore) {
-    return error;
-  }
+  if (run == null || run.events.length === eventsBefore) return error;
   await onFailure?.(run);
+  if (run.status !== "failed") return error;
   return new Error(`${getErrorMessage(error)}. ${describeFailedWorkflowRunRecovery(run)}`, {
     cause: error,
   });
@@ -277,7 +276,7 @@ export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration)
           foreground: foregroundWorkflowOptions(options.abortSignal, bridged),
           eventsBefore: run.events.length,
           onFailure: bridged
-            ? (failed) => markWorkflowDelivered(config, workspaceId, failed)
+            ? (latest) => markWorkflowDelivered(config, workspaceId, latest)
             : undefined,
         }
       );
@@ -305,12 +304,8 @@ export const createWorkflowResumeTool: ToolFactory = (config: ToolConfiguration)
       const refreshedRunIsStale =
         isBackgroundDispatch && refreshedRun != null && refreshedRun.status === run.status;
 
-      // Foreground only: a background dispatch can still observe the stale pre-dispatch
-      // terminal status, and settling it would absorb the retried run's future terminal wake.
-      // The settled marker binds to the run's terminal generation (updatedAt), so it needs a
-      // refreshed record that reflects the dispatched terminal status; when the refresh failed
-      // or lags, skip the marker and the wake settles as consumed from the tool result in
-      // history on the next scan (worst case one redundant wake for a kernel-nested resume).
+      // Marking a stale snapshot could suppress the retry's wake. Prefer a possible duplicate
+      // for nested or bridged resumes, which lack a top-level result to prove delivery.
       if (
         !isBackgroundDispatch &&
         refreshedRun != null &&

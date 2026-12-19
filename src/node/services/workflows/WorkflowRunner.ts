@@ -1139,7 +1139,7 @@ export class WorkflowRunner {
       script == null
         ? await this.runStore.getRun(runId)
         : await this.runStore.replaceScript(runId, script, { expectedLeaseOwnerId: this.runnerId });
-    // Only the resume that owns the lease may change how the caller waits for this run.
+    // A bridged resume that loses the lease race must not change the active run's wake policy.
     if (options?.attentionPolicy != null && options.attentionPolicy !== run.attentionPolicy) {
       await this.runStore.setAttentionPolicy(runId, options.attentionPolicy);
     }
