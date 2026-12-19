@@ -112,6 +112,43 @@ final class DemoWalkUAT: XCTestCase {
         tap("Send", file: file, line: line)
     }
 
+    func testComposerHardwareReturn() {
+        continueAfterFailure = false
+        app = XCUIApplication()
+        app.launchArguments = ["-xum.composer.enterSends", "NO"]
+        app.launch()
+        let enteredDemo = app.buttons["Try the demo"].waitForExistence(timeout: 5)
+        if enteredDemo { tap("Try the demo") }
+        XCTAssertTrue(serverMenu.waitForExistence(timeout: 10))
+        tap("New chat")
+        let field = app.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.5)).tap()
+        app.typeKey("a", modifierFlags: .command)
+        app.typeText("Question")
+        app.typeKey("\n", modifierFlags: [])
+        app.typeKey("b", modifierFlags: [])
+        XCTAssertEqual((field.value as? String)?.lowercased(), "question\nb")
+        record("newline")
+        app.typeKey("\n", modifierFlags: .command)
+        XCTAssertTrue(app.buttons["Question card"].waitForExistence(timeout: 15))
+        let followUp = app.textFields.matching(NSPredicate(
+            format: "placeholderValue IN {'Queue a follow-up', 'Or reply in your own words'}"
+        )).firstMatch
+        XCTAssertTrue(followUp.waitForExistence(timeout: 15))
+        followUp.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.5)).tap()
+        app.typeText("Run the tests")
+        app.typeKey("\n", modifierFlags: .control)
+        wait(for: "sends after this turn")
+        record("after-turn")
+        if enteredDemo {
+            if !serverMenu.isHittable { back() }
+            serverMenu.tap()
+            tap("Exit demo")
+            XCTAssertTrue(app.buttons["Try the demo"].waitForExistence(timeout: 10))
+        }
+    }
+
     // MARK: The walk
 
     func testTheDemoFromWelcomeToExit() {

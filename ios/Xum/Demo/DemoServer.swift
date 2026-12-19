@@ -617,9 +617,11 @@ nonisolated struct DemoState: Sendable {
 
     func queuedMessageChanged(_ id: String) -> JSONValue {
         let queued = queued[id] ?? []
+        let afterTurn = !queued.isEmpty && queued.allSatisfy { $0.options["queueDispatchMode"] == "turn-end" }
         return ["type": "queued-message-changed", "workspaceId": .string(id), "hasQueuedMessages": .bool(!queued.isEmpty),
                 "queuedMessages": .array(queued.map { .string($0.message) }), "displayText": .string(queued.map(\.message).joined(separator: "\n")),
-                "sendIds": .array(queued.compactMap { $0.sendId.map(JSONValue.string) }), "fileParts": [], "queueDispatchMode": "tool-end",
+                "sendIds": .array(queued.compactMap { $0.sendId.map(JSONValue.string) }), "fileParts": [],
+                "queueDispatchMode": afterTurn ? "turn-end" : "tool-end",
                 "hasCompactionRequest": false, "acpPromptIds": []]
     }
 

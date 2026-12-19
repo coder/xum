@@ -6,6 +6,10 @@ import UniformTypeIdentifiers
 /// The chat composer (docs/02 §5): the field, then compact controls: agent menu, one model chip
 /// with the thinking level, context ring, attach, Stop and Send.
 struct Composer: View {
+    static let enterSendsKey = "xum.composer.enterSends"
+    @AppStorage(Self.enterSendsKey) private var enterSends = false
+    @State private var editor = ComposerEditor()
+    @State private var restoreFocusAfterNewline = false
     @Binding var text: String
     var focused: FocusState<Bool>.Binding
     /// The caret, for the inline `$skill` and `@file` menus.
@@ -79,6 +83,10 @@ struct Composer: View {
 
     private var canSend: Bool {
         ready && hasContent && processingAttachments == 0 && !sending
+    }
+
+    private var sendAfterTurn: (() -> Void)? {
+        canSend && onCancelEdit == nil ? onSendAfterTurn : nil
     }
 
     private var hasContent: Bool {
@@ -163,7 +171,29 @@ struct Composer: View {
             .focused(focused)
             .frame(minHeight: oneRow ? ComposerMetrics.roundButton : nil)
             .modifier(PasteImages(enabled: onPick != nil, attach: attach))
-            .background(PlainPunctuation(plain: text.hasPrefix("/")))
+            .background(PlainPunctuation(plain: text.hasPrefix("/"), editor: editor))
+            .onChange(of: focused.wrappedValue) { _, active in
+                if !active, restoreFocusAfterNewline {
+                    restoreFocusAfterNewline = false
+                    focused.wrappedValue = true
+                }
+            }
+            .onKeyPress(.return, phases: .down) { press in
+                guard focused.wrappedValue, let field = editor.activeInput(), field.markedTextRange == nil else { return .ignored }
+                let modifiers = press.modifiers.subtracting(.capsLock)
+                if modifiers == .shift || (modifiers.isEmpty && !enterSends) {
+                    guard let range = field.selectedTextRange else { return .ignored }
+                    field.replace(range, withText: "\n")
+                    restoreFocusAfterNewline = true
+                } else if modifiers == .command || modifiers.isEmpty {
+                    if canSend { onSend() }
+                } else if modifiers == .control {
+                    sendAfterTurn?()
+                } else {
+                    return .ignored
+                }
+                return .handled
+            }
     }
 
     @ViewBuilder private var textField: some View {
@@ -347,15 +377,29 @@ struct Composer: View {
             .buttonStyle(.plain)
             .disabled(!canSend)
             .opacity(canSend || sending ? 1 : 0.32)
-            .keyboardShortcut(.return, modifiers: .command)
+            .keyboardShortcut(focused.wrappedValue ? nil : KeyboardShortcut(.return, modifiers: .command))
             .contextMenu {
-                if canSend, onCancelEdit == nil, let onSendAfterTurn {
+                if let sendAfterTurn {
                     Button(QueuedMessage.DispatchMode.toolEnd.menuLabel, action: onSend)
-                    Button(QueuedMessage.DispatchMode.turnEnd.menuLabel, action: onSendAfterTurn)
+                    Button(QueuedMessage.DispatchMode.turnEnd.menuLabel, action: sendAfterTurn)
                 }
             }
             .accessibilityLabel(sending ? "Sending" : "Send")
         }
+    }
+}
+
+@MainActor private final class ComposerEditor {
+    weak var marker: UIView?
+
+    func activeInput() -> UITextInput? {
+        marker?.window.flatMap { firstResponder(in: $0) }
+    }
+
+    private func firstResponder(in view: UIView) -> UITextInput? {
+        if view.isFirstResponder { return view as? UITextInput }
+        for child in view.subviews { if let input = firstResponder(in: child) { return input } }
+        return nil
     }
 }
 
@@ -364,9 +408,11 @@ struct Composer: View {
 /// above the marker.
 private struct PlainPunctuation: UIViewRepresentable {
     var plain: Bool
+    let editor: ComposerEditor
 
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
+        editor.marker = view
         view.isUserInteractionEnabled = false
         return view
     }
