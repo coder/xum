@@ -31,7 +31,7 @@ enum AppSheet: Identifiable, Hashable {
 enum ServersRoute: Hashable {
     /// Add Server with the field filled (a pasted link, a Found nearby row, a scanned address).
     case add(prefill: String?, bonjourName: String?)
-    case detail(serverID: String)
+    case detail(serverID: String, updatesOnly: Bool = false)
     case access(serverID: String)
     case share(serverID: String)
     case addAddress(serverID: String)
@@ -46,7 +46,7 @@ enum ServersRoute: Hashable {
     var serverID: String? {
         switch self {
         case .add: nil
-        case .detail(let id), .access(let id), .share(let id), .addAddress(let id): id
+        case .detail(let id, _), .access(let id), .share(let id), .addAddress(let id): id
         case .signIn(let t), .github(let t), .token(let t): t.serverID
         case .coder(.new): nil
         case .coder(.reauth(let id)): id

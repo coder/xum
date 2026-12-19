@@ -1,7 +1,5 @@
 import SwiftUI
 
-/// S1: the leading toolbar item on Workspaces, Inbox and Settings. A system menu of the saved
-/// servers, then Add Server and Manage Servers (docs/01 §7.4).
 struct ServerMenuButton: View {
     @Environment(AppModel.self) private var model
 
@@ -17,16 +15,25 @@ struct ServerMenuButton: View {
                     }
                 }
             }
+            if let server = currentServer {
+                Section {
+                    if !server.isDemo {
+                        Button { model.openAnalytics() } label: { Label("Analytics", systemImage: "chart.bar") }
+                        Button { model.openServers(.detail(serverID: server.id, updatesOnly: true)) } label: {
+                            Label("Update", systemImage: "arrow.down.circle")
+                        }
+                        .disabled(!currentStatus.isConnected)
+                    }
+                    Button { model.openServers(.detail(serverID: server.id)) } label: {
+                        Label("Manage Server", systemImage: "server.rack")
+                    }
+                    if server.isDemo {
+                        Button { model.exitDemo() } label: { Label("Exit demo", systemImage: "rectangle.portrait.and.arrow.right") }
+                    }
+                }
+            }
             Section {
-                if !model.inDemo {
-                    // The web's title bar chart button; the demo fixture has no analytics routes.
-                    Button { model.openAnalytics() } label: { Label("Analytics", systemImage: "chart.bar") }
-                }
                 Button { model.openAddServer() } label: { Label("Add Server", systemImage: "plus") }
-                Button { model.openServers() } label: { Label("Manage Servers", systemImage: "server.rack") }
-                if model.inDemo {
-                    Button { model.exitDemo() } label: { Label("Exit demo", systemImage: "rectangle.portrait.and.arrow.right") }
-                }
             }
         } label: {
             Image("AppMark")

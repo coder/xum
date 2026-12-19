@@ -6,6 +6,7 @@ struct ServerDetailView: View {
     @Environment(\.dismiss) private var dismiss
     let serverID: String
     let stack: ServersStack
+    let updatesOnly: Bool
     @State private var renaming: ServerRecord?
     @State private var forgetting: ServerRecord?
     @State private var confirmSignOut = false
@@ -48,9 +49,11 @@ struct ServerDetailView: View {
         let status = model.servers.shownStatus(serverID)
         return List {
             Section { statusCard(server, status) }
-            if let link = server.coder { CoderSection(server: server, link: link, status: status) }
-            addressesSection(server)
-            signInSection(server, status)
+            if !updatesOnly {
+                if let link = server.coder { CoderSection(server: server, link: link, status: status) }
+                addressesSection(server)
+                signInSection(server, status)
+            }
             Section("Server") {
                 LabeledContent("Version", value: model.servers.status[serverID]?.version ?? server.lastVersion ?? "Unknown")
             }
@@ -85,7 +88,7 @@ struct ServerDetailView: View {
             Text("The GitHub session ends on the server and is removed from this \(DeviceNoun.current).")
         }
         .refreshable { await model.servers.refresh(serverID) }
-        .task(id: status.isConnected) { await loadServerFacts(server) }
+        .task(id: status.isConnected) { if !updatesOnly { await loadServerFacts(server) } }
         .onAppear { model.serverScreenAppeared() }
         .onDisappear { model.serverScreenDisappeared() }
     }

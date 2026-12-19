@@ -165,13 +165,12 @@ final class DemoWalkUAT: XCTestCase {
         serverMenu.tap()
         wait(for: "Exit demo", timeout: 5)
         record("server-menu")
-        tap("Manage Servers")
-        wait(for: "Sample data in the app")
-        record("servers")
-        tap("Details for Demo")
+        tap("Manage Server")
         wait(for: "Nothing is sent over the network")
         record("server-detail")
         back()
+        wait(for: "Sample data in the app")
+        record("servers")
         tap("Close")
 
         // A chat, and one of each scripted turn.
