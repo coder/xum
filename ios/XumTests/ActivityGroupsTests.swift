@@ -55,6 +55,33 @@ struct ActivityGroupsTests {
         }
     }
 
+    @Test func disclosureDefaultsFollowRealTurnsAndRememberOverrides() throws {
+        let user = ChatMessage(id: "u", role: .user, parts: [])
+        let items = TranscriptItem.build([wake("a"), wake("b"), user, wake("c"), wake("d")])
+        let old = try #require(items.first?.activity)
+        let latest = try #require(items.last?.activity)
+        var expansion = ActivityExpansion()
+        #expect(!expansion.isExpanded(old))
+        #expect(expansion.isExpanded(latest))
+        expansion.groups[latest.id] = false
+        #expect(!expansion.isExpanded(latest))
+        let single = try #require(TranscriptItem.build([wake("a"), user]).first?.activity)
+        #expect(expansion.isExpanded(single))
+    }
+
+    @Test func pagingPreservesAGroupChoiceAndArtifactSendsStartANewTurn() throws {
+        let artifact = ChatMessage(id: "send", role: .user, parts: [], special: .labeled(.fromArtifact(title: "Review")))
+        let recent = [wake("a"), wake("b"), artifact]
+        let before = try #require(TranscriptItem.build(recent).first?.activity)
+        let after = try #require(TranscriptItem.build([wake("older")] + recent).first?.activity)
+        var state = ActivityExpansion()
+        #expect(!state.isExpanded(before))
+        state.groups[before.id] = true
+        #expect(state.isExpanded(after))
+        state.groups[after.id] = false
+        #expect(!state.isExpanded(after))
+    }
+
     @Test func streamingWorkLeavesWhenTextArrives() throws {
         var reply = ChatMessage(id: "r", role: .assistant, parts: [], isStreaming: true)
         let trigger = wake("a")

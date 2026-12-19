@@ -101,6 +101,7 @@ struct ChatView: View {
     @State private var composerFocus = ComposerFocusRequester()
     /// Replies shown as their markdown source (the footer's More menu).
     @State private var sourceShown: Set<String> = []
+    @State private var activityExpansion = ActivityExpansion()
     /// The reader's own toggles of hyper density's work bundles, by message id.
     @State private var workBundleExpanded: [String: Bool] = [:]
     /// Tool call requested by Timeline Reveal (with a monotonic nonce so repeated reveals of the
@@ -441,7 +442,9 @@ struct ChatView: View {
                 revealedTool = nil
             }
             if sizeClass != .regular { showInfo = false }
-            transcript.revealRow(message.id, toolCallId: anchor.toolCallId, animated: true)
+            let items = TranscriptItem.build(SpecialMessage.foldingPeerTriggers(store.messages))
+            let target = activityExpansion.reveal(messageId: message.id, in: items)
+            transcript.revealRow(target?.row ?? message.id, toolCallId: anchor.toolCallId ?? target.map { "event." + $0.event })
             return .revealed
         case .cancelled:
             return .cancelled
@@ -771,13 +774,18 @@ struct ChatView: View {
     struct LatestUserRow: Equatable {
         let id: String
         let sending: Bool
-        init(_ m: ChatMessage) { id = m.id; sending = m.sendingId != nil }
+        let isReaderMessage: Bool
+        init(_ m: ChatMessage) {
+            id = m.id
+            sending = m.sendingId != nil
+            isReaderMessage = m.isReaderMessage
+        }
     }
 
     /// The server's row taking a sending row's place is the same message: a reader who scrolled
     /// up while it was confirmed stays where they are.
     static func followsNewUserRow(from old: LatestUserRow?, to new: LatestUserRow?) -> Bool {
-        guard let new, new != old else { return false }
+        guard let new, new.isReaderMessage, new != old else { return false }
         return !(old?.sending == true && !new.sending)
     }
 
@@ -807,6 +815,7 @@ struct ChatView: View {
         var rows: [TranscriptRow] = []
         if store.hasOlder { rows.append(TranscriptRow(id: TranscriptCollection.olderID, value: store.loadingOlder)) }
         var shown: [String: RowValue] = [:]
+        var groups: [String: ActivityGroupRow] = [:]
         var extras: [String: ExtraRow] = [:]
         func add(_ id: String, _ row: ExtraRow) {
             guard extras[id] == nil else { return }
@@ -816,7 +825,24 @@ struct ChatView: View {
         let tailId = messages.last?.id
         // Only the newest card acts, and only once the turn is over (RetryBarrier, InterruptedBarrier).
         let turnOver = !store.isStreaming && store.caughtUp && store.reconnectAttempt == 0
-        for (i, m) in messages.enumerated() {
+        let items = TranscriptItem.build(messages)
+        let status = activity(store)
+        let tailGroup = items.last?.activity
+        for item in items {
+            let i: Int
+            switch item {
+            case .group(let group):
+                let value = ActivityGroupRow(group: group, expanded: activityExpansion.isExpanded(group),
+                                             openEvents: activityExpansion.events.intersection(group.events.map(\.id)),
+                                             lifecyclePhrase: group.id == tailGroup?.id ? status.lifecyclePhrase : nil,
+                                             inspectedId: context.inspectedId, revealedTool: revealedTool,
+                                             bashSummaryMode: context.bashSummaryMode)
+                rows.append(TranscriptRow(id: group.id, value: value, isLive: group.isLive))
+                groups[group.id] = value
+                continue
+            case .message(let index): i = index
+            }
+            let m = messages[i]
             let value = RowValue(message: m, footer: Self.showFooter(at: i, in: messages), context: context,
                                  showSource: sourceShown.contains(m.id), startHereDisabled: !store.caughtUp || store.isStreaming || startingHere,
                                  workBundleExpanded: workBundleExpanded[m.id],
@@ -837,7 +863,7 @@ struct ChatView: View {
         if let last = messages.last, last.role == .user, !store.isStreaming, store.lifecyclePhase == "interrupted" {
             add("interrupted.tail", .interrupted(canContinue: turnOver, busy: store.retrying, error: store.retryError))
         }
-        if let phrase = activity(store).phrase {
+        if tailGroup?.isLive != true, let phrase = status.phrase {
             add("status", .status(phrase: phrase, startedAt: store.turnStartedAt, model: store.streamThinking?.model ?? modelId))
         }
         if store.replayFailed { add("replayFailed", .replayFailed) }
@@ -855,6 +881,8 @@ struct ChatView: View {
                     AnyView(LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) })
                 } else if let value = shown[id] {
                     AnyView(messageRow(value, store: store))
+                } else if let group = groups[id] {
+                    AnyView(activityRow(group, store: store))
                 } else if let extra = extras[id] {
                     AnyView(extraRow(extra, store: store))
                 } else {
@@ -949,6 +977,30 @@ struct ChatView: View {
         // The rows being read stay put while the older page lands above them.
         transcript.holdPlace()
         Task { await store.loadOlder() }
+    }
+
+    private func activityRow(_ row: ActivityGroupRow, store: ChatStore) -> some View {
+        ActivityGroupView(row: row) {
+            activityExpansion.groups[row.group.id] = !row.expanded
+        } toggleEvent: { id in
+            activityExpansion.events.formSymmetricDifference([id])
+        } inspect: { tool in
+            showInfo = false
+            selectedToolId = tool.id
+        } details: { event, _ in
+            VStack(alignment: .leading, spacing: XumMetrics.space8) {
+                ForEach([event.trigger] + event.foldedNudges) { message in
+                    if let special = message.special { SpecialMessageView(special: special, message: message) }
+                }
+                ForEach(event.work) { message in
+                    ForEach(bodyElements(message)) { element in
+                        elementView(element, message: message, showSource: false, bashSummaryMode: row.bashSummaryMode,
+                                    revealedTool: row.revealedTool, store: store)
+                    }
+                }
+            }
+            .padding(.leading, XumMetrics.space40)
+        }
     }
 
     @ViewBuilder private func messageRow(_ value: RowValue, store: ChatStore) -> some View {

@@ -1,5 +1,17 @@
 import Foundation
 
+extension ChatMessage {
+    fileprivate var activityRowID: String { "activity." + id }
+
+    var isReaderMessage: Bool {
+        guard role == .user else { return false }
+        switch special {
+        case nil, .labeled(.fromArtifact): return true
+        default: return false
+        }
+    }
+}
+
 enum TranscriptItem: Equatable {
     case message(Int)
     case group(ActivityGroup)
@@ -10,12 +22,12 @@ enum TranscriptItem: Equatable {
     }
 
     static func build(_ messages: [ChatMessage]) -> [TranscriptItem] {
-        let lastUser = messages.lastIndex { $0.role == .user && $0.special == nil } ?? -1
+        let lastUser = messages.lastIndex(where: \.isReaderMessage) ?? -1
         var items: [TranscriptItem] = []
         var events: [ActivityEvent] = []
         func flush(before index: Int) {
             guard let first = events.first else { return }
-            items.append(.group(ActivityGroup(id: "activity." + first.id, events: events, isLatestTurn: index > lastUser)))
+            items.append(.group(ActivityGroup(id: first.trigger.activityRowID, events: events, isLatestTurn: index > lastUser)))
             events = []
         }
         for (index, message) in messages.enumerated() {
@@ -41,8 +53,14 @@ struct ActivityGroup: Identifiable, Hashable {
     let id: String
     let events: [ActivityEvent]
     let isLatestTurn: Bool
+
+    var triggerRowIDs: [String] {
+        events.flatMap { [$0.trigger.activityRowID] + $0.foldedNudges.map(\.activityRowID) }
+    }
+
     var running: ToolCall? { events.last?.work.last?.tools.last { $0.state == .running } }
     var isThinking: Bool { running == nil && events.last?.work.last?.isStreaming == true }
+    var isLive: Bool { running != nil || isThinking }
     var stepCount: Int { events.reduce(0) { $0 + $1.tools.count } }
 }
 
@@ -166,5 +184,29 @@ extension BashMonitorRecord {
         case .monitorFailed: .plain("Monitor failed")
         case .monitorStopped: .plain("Monitor stopped")
         }
+    }
+}
+
+struct ActivityExpansion {
+    var groups: [String: Bool] = [:]
+    var events: Set<String> = []
+
+    func isExpanded(_ group: ActivityGroup) -> Bool {
+        if group.events.count == 1 { return true }
+        if let choice = groups[group.id] { return choice }
+        if !groups.isEmpty, let previous = group.triggerRowIDs.lazy.compactMap({ groups[$0] }).first { return previous }
+        return group.isLatestTurn || group.isLive
+    }
+
+    mutating func reveal(messageId: String, in items: [TranscriptItem]) -> (row: String, event: String)? {
+        for case .group(let group) in items {
+            for event in group.events where event.id == messageId || event.work.contains(where: { $0.id == messageId })
+                || event.foldedNudges.contains(where: { $0.id == messageId }) {
+                groups[group.id] = true
+                events.insert(event.id)
+                return (group.id, event.id)
+            }
+        }
+        return nil
     }
 }

@@ -69,6 +69,12 @@ struct DemoFixtureTests {
             let store = ChatStore(workspaceId: id, client: APIClient(baseURL: URL(string: "https://fixtures.invalid/")!, credential: nil), call: { _, _ in .null })
             for row in rows { store.apply(row.setting("type", "message")) }
             store.apply(["type": "caught-up", "replay": "full", "historyReplayStatus": "complete", "hasOlderHistory": false])
+            if id == "2e6fb04d93" {
+                let groups = TranscriptItem.build(store.messages).compactMap(\.activity)
+                #expect(groups.count == 1)
+                #expect(groups.first?.events.map(\.tone) == [.neutral, .failure, .sky])
+                #expect(groups.first?.events.map { $0.tools.count } == [0, 2, 0])
+            }
             #expect(store.hasLoaded)
             #expect(store.messages.count == rows.count)
             #expect(store.messages.first?.role == .user)
