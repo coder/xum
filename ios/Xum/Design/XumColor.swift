@@ -110,7 +110,6 @@ nonisolated enum XumMetrics {
     static let touchTarget: CGFloat = 44
     static let eventRowPadding: CGFloat = 10
     static let eventCompactBelow: CGFloat = 600
-    static let eventHeaderHeight: CGFloat = 36
     static let eventTitleSize: CGFloat = 15
     static let eventTitleSpacing: CGFloat = 1
     static let eventPillPadding: CGFloat = 7
