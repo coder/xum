@@ -38,23 +38,23 @@ struct ActivityGroupView<Details: View>: View {
                     }
                     if open { details(event, compact) }
                 }
-                if let tool = group.running {
-                    Button { inspect(tool) } label: {
-                        ActivityLineItem(title: ToolMeta.activityTitle(tool, mode: row.bashSummaryMode),
-                                         detail: "Running · " + tool.name, compact: compact, running: true) {
-                            if let start = tool.startedAt {
-                                TimelineView(.periodic(from: .now, by: 1)) { tick in
-                                    Text(ChatFormat.duration(tick.date.timeIntervalSince(start)))
-                                }
+            }
+            if let tool = group.running {
+                Button { inspect(tool) } label: {
+                    ActivityLineItem(title: ToolMeta.activityTitle(tool, mode: row.bashSummaryMode),
+                                     detail: "Running · " + tool.name, compact: compact, running: true) {
+                        if let start = tool.startedAt {
+                            TimelineView(.periodic(from: .now, by: 1)) { tick in
+                                Text(ChatFormat.duration(tick.date.timeIntervalSince(start)))
                             }
                         }
                     }
-                    .buttonStyle(.plain)
-                    .overlay(alignment: .top) { hairline }
-                } else if group.isThinking {
-                    ActivityLineItem(title: "Thinking", detail: "Running", compact: compact, running: true) { EmptyView() }
-                        .overlay(alignment: .top) { hairline }
                 }
+                .buttonStyle(.plain)
+                .overlay(alignment: .top) { hairline }
+            } else if group.isThinking {
+                ActivityLineItem(title: "Thinking", detail: "Running", compact: compact, running: true) { EmptyView() }
+                    .overlay(alignment: .top) { hairline }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -72,22 +72,35 @@ struct ActivityGroupView<Details: View>: View {
             layoutIntent?()
             toggleGroup()
         } label: {
-            HStack(spacing: XumMetrics.space8) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: XumMetrics.space8) { heading(count) }
-                    VStack(alignment: .leading, spacing: 0) { heading(count) }
+            Group {
+                if type.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: XumMetrics.space4) {
+                        heading(count)
+                        HStack { actionLabel }
+                    }
+                } else {
+                    HStack(spacing: XumMetrics.space8) {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: XumMetrics.space8) { heading(count) }
+                            VStack(alignment: .leading, spacing: 0) { heading(count) }
+                        }
+                        Spacer(minLength: 0)
+                        actionLabel
+                    }
                 }
-                Spacer(minLength: 0)
-                Text(row.expanded ? "Collapse" : "Show").textStyle(.caption)
-                Image(systemName: row.expanded ? "chevron.down" : "chevron.up").font(.caption)
             }
             .foregroundStyle(XumColor.contentSecondary)
-            .frame(minHeight: max(XumMetrics.eventHeaderHeight, XumMetrics.touchTarget))
+            .frame(maxWidth: .infinity, minHeight: XumMetrics.touchTarget, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Background activity, " + count)
         .activityDisclosure(row.expanded)
+    }
+
+    @ViewBuilder private var actionLabel: some View {
+        Text(row.expanded ? "Collapse" : "Show").textStyle(.caption)
+        Image(systemName: row.expanded ? "chevron.down" : "chevron.up").font(.caption)
     }
 
     @ViewBuilder private func heading(_ count: String) -> some View {
@@ -145,9 +158,12 @@ private struct ActivityLineItem<Time: View>: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if !type.isAccessibilitySize { clock }
                 }
-                if type.isAccessibilitySize { clock }
+                if type.isAccessibilitySize {
+                    clock
+                    if let result = event?.result { ResultLabel(result: result) }
+                }
                 HStack(spacing: XumMetrics.space8) {
-                    if compact, let result = event?.result { ResultLabel(result: result, separator: true) }
+                    if compact, !type.isAccessibilitySize, let result = event?.result { ResultLabel(result: result, separator: true) }
                     Text(detail).textStyle(.caption)
                         .foregroundStyle(running ? XumColor.contentLink : XumColor.contentSecondary)
                     if !compact, let result = event?.result {

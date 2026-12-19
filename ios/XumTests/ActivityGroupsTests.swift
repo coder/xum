@@ -69,6 +69,19 @@ struct ActivityGroupsTests {
         #expect(expansion.isExpanded(single))
     }
 
+    @Test func pagingPreservesAGroupChoiceAndArtifactSendsStartANewTurn() throws {
+        let artifact = ChatMessage(id: "send", role: .user, parts: [], special: .labeled(.fromArtifact(title: "Review")))
+        let recent = [wake("a"), wake("b"), artifact]
+        let before = try #require(TranscriptItem.build(recent).first?.activity)
+        let after = try #require(TranscriptItem.build([wake("older")] + recent).first?.activity)
+        var state = ActivityExpansion()
+        #expect(!state.isExpanded(before))
+        state.groups[before.id] = true
+        #expect(state.isExpanded(after))
+        state.groups[after.id] = false
+        #expect(!state.isExpanded(after))
+    }
+
     @Test func streamingWorkLeavesWhenTextArrives() throws {
         var reply = ChatMessage(id: "r", role: .assistant, parts: [], isStreaming: true)
         let trigger = wake("a")

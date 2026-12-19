@@ -8,6 +8,7 @@ struct TranscriptRow: Equatable {
     var value: AnyHashable
     /// The streaming answer, which grows only at its end.
     var isLive = false
+    var activity: ActivityGroupRow? { value.base as? ActivityGroupRow }
 }
 
 /// ChatView's handle on the transcript's scroll actions.
@@ -282,7 +283,11 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         let systemTop = collectionView.adjustedContentInset.top - collectionView.contentInset.top
         let systemBottom = collectionView.adjustedContentInset.bottom - collectionView.contentInset.bottom
         let visible = collectionView.bounds.height - systemTop - top - systemBottom - bottom
-        let fill = itemIDs.isEmpty ? 0 : max(0, visible - collectionView.contentSize.height)
+        var fill = itemIDs.isEmpty ? 0 : max(0, visible - collectionView.contentSize.height)
+        if case .reading(let id, _) = scroller.mode, rows[id]?.activity != nil {
+            let remaining = -collectionView.contentOffset.y - systemTop - top
+            fill = max(fill, min(remaining, collectionView.contentInset.top - top))
+        }
         if collectionView.contentInset.bottom != bottom { collectionView.contentInset.bottom = bottom }
         if abs(collectionView.contentInset.top - (top + fill)) > 0.25 { collectionView.contentInset.top = top + fill }
     }
@@ -296,6 +301,12 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         for row in newRows where byID[row.id] == nil {
             byID[row.id] = row
             ids.append(row.id)
+        }
+        var prepended: (id: String, bottom: CGFloat)?
+        if case .reading(let id, _) = scroller.mode, byID[id] == nil, rows[id]?.activity != nil,
+           let frame = frame(ofItem: id),
+           let replacement = newRows.first(where: { $0.activity?.group.triggerRowIDs.contains(id) == true }) {
+            prepended = (replacement.id, frame.maxY - geometry.offset)
         }
         let changed = ids.filter { id in rows[id].map { $0 != byID[id] } ?? false }
         for id in changed { toolFramesInRow.removeValue(forKey: id) }
@@ -322,6 +333,13 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             // rather than being undone by the immediately following layout pass.
             collectionView.layoutIfNeeded()
             performReveal(pending.id, toolCallId: pending.toolCallId, animated: pending.animated)
+        } else if let prepended, let index = dataSource.indexPath(for: prepended.id) {
+            settleAround(index, toolCallId: nil)
+            if let frame = frame(ofItem: prepended.id) {
+                let offset = frame.maxY - prepended.bottom
+                setOffset(min(max(offset, geometry.minOffset), geometry.maxOffset), animated: false)
+                scroller.holdPlace()
+            }
         } else if let active = activeReveal, CACurrentMediaTime() <= active.deadline,
                   changed.contains(active.rowId),
                   let indexPath = dataSource.indexPath(for: active.rowId) {
