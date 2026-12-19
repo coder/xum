@@ -26,55 +26,63 @@ import UIKit
 
     func connect(client: APIClient, id: String) async {
         let body: JSONValue = ["sessionId": .string(id)]
-        defer {
-            _ = view.resignFirstResponder()
-            view.terminalDelegate = nil
-            view.inputAccessoryView = nil
-            view.inputView = UIView(frame: .zero)
-            view.allowMouseReporting = false
-            view.isUserInteractionEnabled = true
-            view.updateUiClosed()
-            writes.continuation.finish()
-        }
+        defer { view.updateUiClosed() }
         do {
             for await _ in writes.stream {
                 try await sendPendingSize(client, id)
                 if size == nil { break }
             }
             try Task.checkCancellation()
-            let code = try await withThrowingTaskGroup(of: Int.self) { group in
+            try await withThrowingTaskGroup(of: Void.self) { group in
                 group.addTask { try await self.read(client, body) }
+                group.addTask { try await self.watchExit(client, body) }
                 group.addTask { try await self.write(client, id) }
-                group.addTask {
-                    for try await code in await client.subscribe("terminal/onExit", body) {
-                        guard let code = code.int else { throw APIError.decoding }
-                        return code
-                    }
-                    throw URLError(.networkConnectionLost)
-                }
-                defer { group.cancelAll() }
-                return try await group.next()
+                for try await _ in group {}
             }
-            if !Task.isCancelled, let code { status = .exited(code) }
         } catch {
+            if case .exited = status { return }
+            stopInput()
             if !Task.isCancelled {
                 status = .disconnected((error as? APIError)?.errorDescription ?? "Terminal connection lost")
             }
         }
     }
 
-    private func read(_ client: APIClient, _ body: JSONValue) async throws -> Int {
+    private func stopInput() {
+        input = ""
+        size = nil
+        writes.continuation.finish()
+        _ = view.resignFirstResponder()
+        view.terminalDelegate = nil
+        view.inputAccessoryView = nil
+        view.inputView = UIView(frame: .zero)
+        view.allowMouseReporting = false
+        view.isUserInteractionEnabled = true
+    }
+
+    private func watchExit(_ client: APIClient, _ body: JSONValue) async throws {
+        for try await event in client.subscribe("terminal/onExit", body) {
+            try Task.checkCancellation()
+            guard let code = event.int else { throw APIError.decoding }
+            status = .exited(code)
+            stopInput()
+            return
+        }
+        throw URLError(.networkConnectionLost)
+    }
+
+    private func read(_ client: APIClient, _ body: JSONValue) async throws {
+        var receivedScreen = false
         for try await event in client.subscribe("terminal/attach", body) {
             try Task.checkCancellation()
-            guard let data = event["data"]?.string else { throw APIError.decoding }
-            switch (status, event["type"]?.string) {
-            case (.connecting, "screenState"):
-                view.feed(text: data)
+            guard let data = event["data"]?.string,
+                  event["type"]?.string == (receivedScreen ? "output" : "screenState") else { throw APIError.decoding }
+            view.feed(text: data)
+            receivedScreen = true
+            if status == .connecting {
                 status = .live
                 view.isUserInteractionEnabled = true
                 _ = view.becomeFirstResponder()
-            case (.live, "output"): view.feed(text: data)
-            default: throw APIError.decoding
             }
         }
         throw URLError(.networkConnectionLost)
@@ -89,17 +97,21 @@ import UIKit
         ])
     }
 
-    private func write(_ client: APIClient, _ id: String) async throws -> Int {
-        for await _ in writes.stream {
-            try await sendPendingSize(client, id)
-            try Task.checkCancellation()
-            if !input.isEmpty {
-                let data = input
-                input = ""
-                try await client.call("terminal/sendInput", ["sessionId": .string(id), "data": .string(data)])
+    private func write(_ client: APIClient, _ id: String) async throws {
+        do {
+            for await _ in writes.stream {
+                try await sendPendingSize(client, id)
+                try Task.checkCancellation()
+                if !input.isEmpty {
+                    let data = input
+                    input = ""
+                    try await client.call("terminal/sendInput", ["sessionId": .string(id), "data": .string(data)])
+                }
             }
+        } catch {
+            if case .exited = status { return }
+            throw error
         }
-        throw CancellationError()
     }
 
     func send(source: TerminalView, data: ArraySlice<UInt8>) {

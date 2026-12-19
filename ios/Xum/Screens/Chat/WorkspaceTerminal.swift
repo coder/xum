@@ -10,7 +10,6 @@ struct WorkspaceTerminal: View {
 
     let target: Target
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
     @State private var page = Page.load(openIfEmpty: true)
     @State private var confirmClose = false
     @State private var attempt = 0
@@ -82,10 +81,8 @@ struct WorkspaceTerminal: View {
                 }
             }
         case .session(let id):
-            if scenePhase != .background {
-                TerminalPane(client: target.client, id: id, retry: { attempt += 1 }, newSession: { page = .create })
-                    .id(attempt)
-            }
+            TerminalPane(client: target.client, id: id, retry: { attempt += 1 }, newSession: { page = .create })
+                .id(attempt)
         case .failed(let message):
             ContentUnavailableView {
                 Label("Terminal unavailable", systemImage: "terminal")
@@ -128,17 +125,21 @@ private struct TerminalPane: View {
     let id: String
     let retry: () -> Void
     let newSession: () -> Void
-    @State private var session = TerminalSession()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var session: TerminalSession?
 
     var body: some View {
         VStack(spacing: 0) {
-            TerminalSurface(view: session.view)
-                .padding(8)
-                .background(.black)
-                .overlay {
-                    if session.status == .connecting { ProgressView("Connecting…") }
-                }
-            switch session.status {
+            if let session {
+                TerminalSurface(view: session.view)
+                    .id(ObjectIdentifier(session))
+                    .padding(8)
+                    .background(.black)
+                    .overlay {
+                        if session.status == .connecting { ProgressView("Connecting…") }
+                    }
+            }
+            switch session?.status {
             case .disconnected(let message):
                 HStack {
                     Text(message).font(.callout)
@@ -154,7 +155,16 @@ private struct TerminalPane: View {
             default: EmptyView()
             }
         }
-        .task { await session.connect(client: client, id: id) }
+        .task(id: scenePhase == .background) {
+            guard scenePhase != .background else { return }
+            switch session?.status {
+            case .exited, .disconnected: return
+            case .live, .connecting, nil:
+                let next = TerminalSession()
+                session = next
+                await next.connect(client: client, id: id)
+            }
+        }
     }
 }
 

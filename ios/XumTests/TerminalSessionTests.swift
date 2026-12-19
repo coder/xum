@@ -75,9 +75,30 @@ struct TerminalSessionTests {
         #expect(shell.writes == [["sessionId": "chosen", "data": "echo "], ["sessionId": "chosen", "data": "café\r"]])
         #expect(shell.sizes.last == ["sessionId": "chosen", "cols": 47, "rows": 19])
         shell.exit.continuation.yield(Data("event: message\ndata: 7\n\n".utf8))
+        await eventually { session.status == .exited(7) }
+        #expect(session.status == .exited(7))
+        try shell.emit("output", "final")
+        shell.output.continuation.finish()
         await task.value
+        #expect(screen().contains("start✓final"))
         #expect(session.status == .exited(7))
         #expect(session.view.isUserInteractionEnabled)
+        #expect(session.view.inputAccessoryView == nil)
+    }
+
+    @Test func earlyExitStillDisplaysTheSnapshotWithoutReopeningInput() async throws {
+        let shell = Shell(), session = TerminalSession()
+        session.view.resize(cols: 44, rows: 21)
+        let task = Task { await session.connect(client: shell.client, id: "ended") }
+        defer { task.cancel() }
+        shell.exit.continuation.yield(Data("event: message\ndata: 3\n\n".utf8))
+        await eventually { session.status == .exited(3) }
+        try shell.emit("screenState", "completed")
+        try shell.emit("output", " task")
+        shell.output.continuation.finish()
+        await task.value
+        #expect(String(decoding: session.view.getTerminal().getBufferAsData(), as: UTF8.self).contains("completed task"))
+        #expect(session.status == .exited(3))
         #expect(session.view.inputAccessoryView == nil)
     }
 
