@@ -139,10 +139,16 @@ test("a no-auth server accepts local top-level runs and rejects unknown agents b
         message: "[mock:list-languages] First turn",
         thinking: "MED",
         agentId: "exec",
+        model: "sonnet",
       };
       await assert.rejects(
         person.client.run({ ...request, requestId: randomUUID(), agentId: "not-installed" })
       );
+      await assert.rejects(
+        person.client.run({ ...request, requestId: randomUUID(), model: "not-a-model" }),
+        { code: "BAD_REQUEST" }
+      );
+      expect(await person.client.list({})).toHaveLength(1);
       const launched = await person.client.run(request);
       const stream = await person.client.follow(
         { requestId: request.requestId },
@@ -177,6 +183,39 @@ test("a no-auth server accepts local top-level runs and rejects unknown agents b
     { noAuth: true, git: true }
   );
 }, 45000);
+
+test("a restarted host returns unknown for unproven work and gone for a removed workspace", async () => {
+  using home = new DisposableTempDir("workspace-cli-recovery");
+  const stores = createConfigStores(home.path);
+  const { parentId: workspaceId } = await saveLocalParentWorkspace(stores.config, home.path);
+  const services = new ServiceContainer(stores);
+  const tools = new XumToolBridgeService({
+    xumHome: home.path,
+    cliLaunch: { execPath: process.execPath, entry: "index.js", electron: false },
+  });
+  const host = new WorkspaceCliHost(services.toORPCContext(), tools);
+  const requestId = randomUUID();
+  try {
+    await host.receipts.submit(
+      { kind: "send", input: { requestId, workspaceId, message: "work" } },
+      { kind: "person" },
+      () => Promise.resolve({ workspaceId, state: "running" })
+    );
+    await host.stop();
+    const restarted = new WorkspaceCliHost(services.toORPCContext(), tools);
+    try {
+      expect(await restarted.receipts.status(requestId)).toMatchObject({ state: "unknown" });
+      await stores.config.removeWorkspace(workspaceId);
+      expect(await restarted.receipts.status(requestId)).toMatchObject({ state: "gone" });
+    } finally {
+      await restarted.stop();
+    }
+  } finally {
+    await host.stop();
+    await tools.stop();
+    await services.dispose();
+  }
+});
 
 for (const cause of ["background", "disconnect", "revoke"]) {
   test(`a quiet CLI wait releases its scheduler slot on ${cause} without stopping the work`, async () => {

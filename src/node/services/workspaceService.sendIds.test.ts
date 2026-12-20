@@ -20,6 +20,7 @@ import {
   SEND_ID_PARTLY_ACCEPTED_MESSAGE,
   SEND_ID_REFUSED_MESSAGE,
 } from "@/node/services/sendIds";
+import type { StreamStopCause } from "@/common/types/streamStopCause";
 import type { TurnCompletion } from "@/node/services/streamManager";
 import {
   createTestProject,
@@ -175,13 +176,13 @@ describe("idempotent sends (real host)", () => {
       await until(() => streaming, "the first turn to stream");
     };
     /** End the current stream normally (event first, then the completion), as StreamManager does. */
-    const endStream = async (text = "done") => {
+    const endStream = async (text = "done", stopCause?: StreamStopCause) => {
       const index = completions.length - 1;
       const event = {
         type: "stream-end" as const,
         workspaceId,
         messageId: `assistant-${index + 1}`,
-        metadata: { model, finishReason: "stop" },
+        metadata: { model, finishReason: "stop", stopCause },
         parts: [{ type: "text" as const, text }],
       };
       streaming = false;
@@ -305,6 +306,41 @@ describe("idempotent sends (real host)", () => {
     );
     expect(await readCliAnswer(fixture, first.input, first.origin, "assistant-2")).toBeUndefined();
     expect(await readCliAnswer(fixture, next.input, next.origin)).toBeUndefined();
+  });
+
+  test("CLI required-tool completion returns its own answer live and after recovery", async () => {
+    const h = await createStack();
+    const cli = await h.sendCli("reported");
+    const messageId = await cli.dispatched;
+    const stopCause = { kind: "required-tool" } as const;
+    await h.endStream("report", stopCause);
+    const saved = await fixture.historyService.appendToHistory(
+      workspaceId,
+      createMuxMessage(messageId, "assistant", "report", { stopCause })
+    );
+    expect(saved.success).toBe(true);
+    const recovered = await readCliAnswer(fixture, cli.input, cli.origin, messageId);
+    expect({ live: await cli.finished, recovered }).toMatchObject({
+      live: { state: "completed", answer: "report" },
+      recovered: "report",
+    });
+  });
+
+  test.each([
+    [{ kind: "queued-input", entryId: "next" }, "superseded"],
+    [{ kind: "step-limit" }, "failed"],
+  ] as const)("CLI stop %j does not expose an incomplete answer", async (stopCause, state) => {
+    const h = await createStack();
+    const cli = await h.sendCli("interrupted");
+    const messageId = await cli.dispatched;
+    await h.endStream("partial", stopCause);
+    expect(await cli.finished).toMatchObject({ state });
+    const saved = await fixture.historyService.appendToHistory(
+      workspaceId,
+      createMuxMessage(messageId, "assistant", "partial", { stopCause })
+    );
+    expect(saved.success).toBe(true);
+    expect(await readCliAnswer(fixture, cli.input, cli.origin, messageId)).toBeUndefined();
   });
 
   test("a CLI send survives composer edit, then Stop cancels it without holding it as a draft", async () => {

@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { ORPCError } from "@orpc/client";
 import { Command } from "commander";
-import type { CliReceipt, CliRunInput, CliSendInput } from "@/common/orpc/schemas/workspaceCli";
+import type {
+  CliReceipt,
+  CliRunInput,
+  CliSendInput,
+  CliWorkspace,
+} from "@/common/orpc/schemas/workspaceCli";
 import { getArgsAfterSplice, WORKSPACE_COMMANDS } from "./argv";
 import { connectWorkspaceCli, type WorkspaceConnection } from "./workspaceClient";
 
@@ -55,6 +60,15 @@ async function reconnect<T>(
   }
 }
 
+function isPending(receipt: CliReceipt) {
+  return receipt.state === "running" || receipt.state === "queued";
+}
+
+function reportReceipt(requestId: string, receipt: CliReceipt, options: OutputOptions) {
+  if (receipt.requestId !== requestId) throw new Error("Unexpected workspace receipt.");
+  if (!options.quiet) console.error(`Workspace: ${receipt.workspaceId} (${receipt.state})`);
+}
+
 function printReceipt(receipt: CliReceipt, options: OutputOptions, wait: boolean) {
   if (options.json) console.log(JSON.stringify(receipt));
   if ("error" in receipt) {
@@ -78,7 +92,7 @@ async function followRequest(
     const events = await client.follow({ requestId, traceId }, { signal });
     for await (const event of events) {
       if (event.requestId !== requestId) throw new Error("Unexpected workspace receipt.");
-      if (event.state !== "queued" && event.state !== "running") return event;
+      if (!isPending(event)) return event;
     }
     throw new Error(`Lost connection. Recover with xum logs --request ${requestId}.`);
   });
@@ -109,9 +123,8 @@ export async function submit(
       `Submission outcome unknown. Check xum logs --request ${requestId} before retrying.`
     );
   }
-  if (receipt.requestId !== requestId) throw new Error("Unexpected workspace receipt.");
-  if (!options.quiet) console.error(`Workspace: ${receipt.workspaceId} (${receipt.state})`);
-  if (wait && (receipt.state === "running" || receipt.state === "queued")) {
+  reportReceipt(requestId, receipt, options);
+  if (wait && isPending(receipt)) {
     // Passive logs viewers do not release the sender's scheduler slot.
     receipt = await followRequest(connection, requestId, signal, connection.traceId);
   }
@@ -125,8 +138,7 @@ interface WorkspaceOptions extends OutputOptions {
   yes?: boolean;
 }
 
-export async function main(): Promise<number> {
-  const [command, ...args] = getArgsAfterSplice();
+function workspaceProgram(command: string) {
   const program = new Command()
     .name(`xum ${command}`)
     .description(WORKSPACE_COMMANDS[command])
@@ -153,7 +165,12 @@ export async function main(): Promise<number> {
         .option("--request <id>", "read the result of a run or send");
       break;
   }
-  program.parse(args, { from: "user" });
+  return program;
+}
+
+function parseWorkspaceCommand() {
+  const [command, ...args] = getArgsAfterSplice();
+  const program = workspaceProgram(command).parse(args, { from: "user" });
   const options = program.opts<WorkspaceOptions>();
   const [workspaceId, ...message] = program.args;
   if (command === "logs" && Boolean(workspaceId) === Boolean(options.request)) {
@@ -161,75 +178,100 @@ export async function main(): Promise<number> {
   }
   if (command === "rm" && !options.yes)
     throw new Error("Removal requires explicit confirmation with --yes.");
+  return { command, options, workspaceId, message: message.join(" ") };
+}
+
+function printWorkspaces(workspaces: CliWorkspace[], options: OutputOptions) {
+  if (options.json) {
+    console.log(JSON.stringify(workspaces));
+    return;
+  }
+  for (const item of workspaces) {
+    console.log(
+      options.quiet
+        ? item.workspaceId
+        : [item.workspaceId, item.status, item.title ?? item.name, item.projectPath].join("\t")
+    );
+  }
+}
+
+async function readRequest(
+  connection: WorkspaceConnection,
+  requestId: string,
+  options: WorkspaceOptions,
+  signal: AbortSignal
+) {
+  const receipt = options.follow
+    ? await followRequest(connection, requestId, signal)
+    : await connection.client.status({ requestId }, { signal });
+  reportReceipt(requestId, receipt, options);
+  return printReceipt(receipt, options, true);
+}
+
+function readLogs(
+  connection: WorkspaceConnection,
+  workspaceId: string,
+  options: WorkspaceOptions,
+  signal: AbortSignal
+) {
+  let after: number | undefined;
+  return reconnect(connection, signal, async ({ client }) => {
+    const logs = await client.logs({ workspaceId, follow: options.follow, after }, { signal });
+    for await (const line of logs) {
+      if (after != null && line.sequence <= after) continue;
+      console.log(
+        options.json
+          ? JSON.stringify(line)
+          : options.quiet
+            ? line.text
+            : `${line.fromWorkspaceId ?? line.role}: ${line.text}`
+      );
+      after = line.sequence;
+    }
+    if (options.follow) throw new Error("Lost connection to the workspace logs.");
+    return 0;
+  });
+}
+
+async function stopOrRemove(
+  client: WorkspaceConnection["client"],
+  command: "stop" | "rm",
+  workspaceId: string,
+  options: OutputOptions,
+  signal: AbortSignal
+) {
+  const result =
+    command === "stop"
+      ? await client.stop({ workspaceId }, { signal })
+      : await client.remove({ workspaceId, confirmed: true }, { signal });
+  if (options.json) console.log(JSON.stringify(result));
+  else if (!options.quiet) console.log(workspaceId);
+  return 0;
+}
+
+export async function main(): Promise<number> {
+  const { command, options, workspaceId, message } = parseWorkspaceCommand();
   return connected(async (signal) => {
     const connection = await requireServer();
-    const { client } = connection;
     switch (command) {
       case "send":
-        return submit(
-          connection,
-          { workspaceId, message: message.join(" ") },
-          Boolean(options.wait),
-          options,
-          signal
-        );
+        return submit(connection, { workspaceId, message }, Boolean(options.wait), options, signal);
       case "ls":
       case "ps": {
-        const workspaces = await client.list({ activeOnly: command === "ps" }, { signal });
-        if (options.json) console.log(JSON.stringify(workspaces));
-        else
-          for (const item of workspaces) {
-            console.log(
-              options.quiet
-                ? item.workspaceId
-                : [item.workspaceId, item.status, item.title ?? item.name, item.projectPath].join(
-                    "\t"
-                  )
-            );
-          }
+        const workspaces = await connection.client.list(
+          { activeOnly: command === "ps" },
+          { signal }
+        );
+        printWorkspaces(workspaces, options);
         break;
       }
-      case "logs": {
-        if (options.request) {
-          const requestId = options.request;
-          const receipt = options.follow
-            ? await followRequest(connection, requestId, signal)
-            : await client.status({ requestId }, { signal });
-          if (receipt.requestId !== requestId) throw new Error("Unexpected workspace receipt.");
-          if (!options.quiet) console.error(`Workspace: ${receipt.workspaceId} (${receipt.state})`);
-          return printReceipt(receipt, options, true);
-        }
-        let after: number | undefined;
-        await reconnect(connection, signal, async ({ client: reader }) => {
-          const logs = await reader.logs(
-            { workspaceId, follow: options.follow, after },
-            { signal }
-          );
-          for await (const line of logs) {
-            if (after != null && line.sequence <= after) continue;
-            console.log(
-              options.json
-                ? JSON.stringify(line)
-                : options.quiet
-                  ? line.text
-                  : `${line.fromWorkspaceId ?? line.role}: ${line.text}`
-            );
-            after = line.sequence;
-          }
-          if (options.follow) throw new Error("Lost connection to the workspace logs.");
-        });
-        break;
-      }
+      case "logs":
+        return options.request
+          ? readRequest(connection, options.request, options, signal)
+          : readLogs(connection, workspaceId, options, signal);
       case "stop":
-      case "rm": {
-        const result =
-          command === "stop"
-            ? await client.stop({ workspaceId }, { signal })
-            : await client.remove({ workspaceId, confirmed: true }, { signal });
-        if (options.json) console.log(JSON.stringify(result));
-        else if (!options.quiet) console.log(workspaceId);
-        break;
-      }
+      case "rm":
+        return stopOrRemove(connection.client, command, workspaceId, options, signal);
     }
     return 0;
   });

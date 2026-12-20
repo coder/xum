@@ -1425,6 +1425,32 @@ describe("MessageQueue", () => {
       expect(second.internal?.onAcceptedPreStreamFailure).toBeUndefined();
     });
 
+    it("retains the sender's receipt callbacks when reordering supersedes a CLI continuation", () => {
+      const onCanceled = () => undefined;
+      const onAcceptedPreStreamFailure = () => undefined;
+      const cliReceipt = { requestId: "peer" };
+      queue.add(
+        "Peer trigger",
+        { model: "gpt-4", agentId: "exec", muxMetadata: metadata },
+        {
+          synthetic: true,
+          agentInitiated: true,
+          workspaceTurnContinuation: true,
+          cliReceipt,
+          onCanceled,
+          onAcceptedPreStreamFailure,
+        }
+      );
+      queue.add("Send now", { model: "gpt-4", agentId: "exec" });
+      expect(queue.setVisibleQueueDispatchMode("tool-end")).toBe(true);
+      expect(queue.dequeueNext().message).toBe("Send now");
+      const peer = queue.dequeueNext();
+      expect(peer.options?.muxMetadata).toBeUndefined();
+      expect(peer.internal?.cliReceipt).toBe(cliReceipt);
+      expect(peer.internal?.onCanceled).toBe(onCanceled);
+      expect(peer.internal?.onAcceptedPreStreamFailure).toBe(onAcceptedPreStreamFailure);
+    });
+
     it("should preserve an original queued workspace-turn prompt during reordering", () => {
       const onAccepted = () => undefined;
       const onCanceled = () => undefined;

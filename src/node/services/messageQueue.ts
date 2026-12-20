@@ -99,6 +99,17 @@ function isWorkspaceTurnMetadata(meta: unknown): meta is WorkspaceTurnMetadata {
   );
 }
 
+function sameWorkspaceTurn(
+  metadata: WorkspaceTurnMetadata,
+  other: Pick<WorkspaceTurnMetadata, "taskHandleId" | "ownerWorkspaceId" | "turnId">
+): boolean {
+  return (
+    metadata.taskHandleId === other.taskHandleId &&
+    metadata.ownerWorkspaceId === other.ownerWorkspaceId &&
+    metadata.turnId === other.turnId
+  );
+}
+
 // Plan-review feedback is authentic only while its metadata and its single envelope text describe
 // the same record (getAuthenticPlanReviewRecord). Batched behind an earlier message it would lose
 // the metadata; batched ahead of a later message its envelope would gain trailing text — either
@@ -258,6 +269,17 @@ interface QueuedMessageInternalOptions {
     isStale: () => boolean,
     capture?: CompactionReplacementCapture
   ) => void;
+}
+
+/** Each of these binds a single dispatch, so its entry cannot batch with another add. */
+function hasDispatchCallbacks(internal: QueuedMessageInternalOptions = {}): boolean {
+  return (
+    internal.cliReceipt != null ||
+    internal.onAccepted != null ||
+    internal.onAcceptedPreStreamFailure != null ||
+    internal.onCanceled != null ||
+    internal.cancelSignal != null
+  );
 }
 
 type QueueClearCallbacks = Pick<
@@ -576,9 +598,7 @@ export class MessageQueue {
       const metadata = entry.muxMetadata;
       return (
         isWorkspaceTurnMetadata(metadata) &&
-        metadata.taskHandleId === taskHandleId &&
-        metadata.ownerWorkspaceId === ownerWorkspaceId &&
-        metadata.turnId === turnId
+        sameWorkspaceTurn(metadata, { taskHandleId, ownerWorkspaceId, turnId })
       );
     });
   }
@@ -627,9 +647,7 @@ export class MessageQueue {
     const metadata = this.nextDispatchableEntry()?.muxMetadata;
     return (
       isWorkspaceTurnMetadata(metadata) &&
-      metadata.taskHandleId === taskHandleId &&
-      metadata.ownerWorkspaceId === ownerWorkspaceId &&
-      metadata.turnId === turnId
+      sameWorkspaceTurn(metadata, { taskHandleId, ownerWorkspaceId, turnId })
     );
   }
 
@@ -701,18 +719,15 @@ export class MessageQueue {
       // Withdrawn entries drain as no-ops: neither predecessors nor correlation holders, as in
       // hasAllWorkspaceTurnContinuations.
       if (!isEntryDispatchable(entry)) continue;
-      const metadata = isWorkspaceTurnMetadata(entry.muxMetadata) ? entry.muxMetadata : undefined;
-      const matchesPriorCorrelation =
-        metadata != null &&
-        !hasUnrelatedPredecessor &&
-        (priorCorrelation == null ||
-          (metadata.taskHandleId === priorCorrelation.taskHandleId &&
-            metadata.ownerWorkspaceId === priorCorrelation.ownerWorkspaceId &&
-            metadata.turnId === priorCorrelation.turnId));
-
-      if (metadata == null) {
+      const metadata = entry.muxMetadata;
+      if (!isWorkspaceTurnMetadata(metadata)) {
         hasUnrelatedPredecessor = true;
-      } else if (!matchesPriorCorrelation) {
+        continue;
+      }
+      if (
+        hasUnrelatedPredecessor ||
+        (priorCorrelation != null && !sameWorkspaceTurn(metadata, priorCorrelation))
+      ) {
         hasUnrelatedPredecessor = true;
         if (entry.workspaceTurnContinuation) {
           // Mirror WorkspaceService.stripWorkspaceTurnCorrelation for entries whose correlation
@@ -848,18 +863,13 @@ export class MessageQueue {
       queuedDigests.has(identity.id)
     );
 
-    const incomingHasAcceptedCallbacks =
-      internal?.onAccepted != null ||
-      internal?.onAcceptedPreStreamFailure != null ||
-      internal?.onCanceled != null ||
-      internal?.cancelSignal != null;
     const incomingIsUserAuthored =
       internal?.synthetic !== true && internal?.agentInitiated !== true;
     // Sealed entries must own their turn end-to-end: workspace-turn metadata and
     // internal callbacks correlate to exactly one dispatch, and display metadata
     // must not leak onto batched follow-ups.
     const incomingIsSealed =
-      internal?.cliReceipt != null ||
+      hasDispatchCallbacks(internal) ||
       internal?.sealed === true ||
       overlapsQueuedSendIds ||
       // A keyed add owns its entry, so prefix removal takes exactly the keyed send.
@@ -886,8 +896,7 @@ export class MessageQueue {
       internal?.taskTurnKind != null ||
       // An ACP prompt's turn binds the one dispatch that carries its correlation (#5170):
       // batching would drop that correlation or lend it to other messages.
-      options?.acpPromptId != null ||
-      incomingHasAcceptedCallbacks;
+      options?.acpPromptId != null;
     const incomingMode = options?.queueDispatchMode ?? "tool-end";
 
     const tail = this.entries[this.entries.length - 1];
@@ -1494,14 +1503,11 @@ export class MessageQueue {
       ...launchesTurnFields(entry.launchesTurnCount === entry.addCount),
       ...(entry.goalKind != null ? { goalKind: entry.goalKind, goalId: entry.goalId } : {}),
       ...(entry.taskTurnKind != null ? { taskTurnKind: entry.taskTurnKind } : {}),
-      ...(entry.onCanceled != null ? { onCanceled: entry.onCanceled } : {}),
+      ...clearCallbacksFor(entry),
       ...(entry.cancelState != null ? { cancelState: entry.cancelState } : {}),
       ...(entry.cancelSignal != null ? { cancelSignal: entry.cancelSignal } : {}),
       ...(entry.cliReceipt != null ? { cliReceipt: entry.cliReceipt } : {}),
       ...(entry.onAccepted != null ? { onAccepted: entry.onAccepted } : {}),
-      ...(entry.onAcceptedPreStreamFailure != null
-        ? { onAcceptedPreStreamFailure: entry.onAcceptedPreStreamFailure }
-        : {}),
       ...(entry.preTurnMessages != null && entry.preTurnMessages.length > 0
         ? { preTurnMessages: entry.preTurnMessages }
         : {}),

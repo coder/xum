@@ -128,6 +128,17 @@ export const WORKSPACE_COMMANDS: Record<string, string> = {
   rm: "Remove a workspace",
 };
 
+export function isWorkspaceCommand(command: string | undefined): boolean {
+  return command != null && Object.hasOwn(WORKSPACE_COMMANDS, command);
+}
+
+// The tool bridge already initialized its home. Workspace shells can inherit a
+// different root, so don't migrate the default home before resolving the binding.
+export function shouldInitializeHome(command: string | undefined, env: NodeJS.ProcessEnv): boolean {
+  if (command === "run") return !env.XUM_WORKSPACE_ROOT && !env.XUM_WORKSPACE_SANDBOX;
+  return command !== "tool" && !isWorkspaceCommand(command);
+}
+
 /**
  * Check if a command is available in the current environment.
  * - "run" requires bun/node - it's not bundled in Electron.

@@ -11,6 +11,7 @@ import {
   saveLocalParentWorkspace,
   streamEnd,
   streamError,
+  workspaceTurnManagerFor,
 } from "./taskService.testHarness";
 import {
   waitForWorkspaceTaskStatus,
@@ -162,6 +163,109 @@ describe("CLI task receipts", () => {
       answer: "rechecked",
     });
   });
+  test("recovery settles a stopped follow-up from its own turn without running the prompt again", async () => {
+    const ctx = await setup();
+    const { workspaceId } = await createCliTask(ctx, ctx.run, { kind: "person" }, ctx.callbacks);
+    await ctx.report(workspaceId, "done");
+    const input = { workspaceId, requestId: "follow-up", message: "recheck" };
+    expect(await sendCliTaskMessage(ctx, input, { kind: "person" }, ctx.callbacks)).toBe("running");
+    const executionId = findWorkspaceInConfig(ctx.config, workspaceId)?.taskExecutionId;
+    assert(executionId);
+    ctx.callbacks.finish.mockRejectedValueOnce(new Error("receipt store unavailable"));
+    const interrupted = await workspaceTurnManagerFor(ctx.taskService).interruptWorkspaceTurn(
+      ctx.parentId,
+      executionId
+    );
+    expect(interrupted.success).toBe(true);
+    expect(findWorkspaceInConfig(ctx.config, workspaceId)?.taskCli?.requestIds).toEqual([
+      input.requestId,
+    ]);
+
+    const reboot = createTaskServiceHarness(ctx.config, {
+      workspaceService: ctx.host.workspaceService,
+    });
+    reboot.taskService.setCliReceiptCallbacks(ctx.callbacks);
+    ctx.callbacks.finish.mockClear();
+    await reboot.taskService.recoverInterruptedTasks();
+    expect(ctx.callbacks.finish).toHaveBeenCalledTimes(1);
+    expect(ctx.callbacks.finish).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId, requestId: input.requestId, state: "stopped" })
+    );
+    expect(findWorkspaceInConfig(ctx.config, workspaceId)?.taskCli?.requestIds).toEqual([]);
+    expect(ctx.sendMessage).toHaveBeenCalledTimes(2);
+  });
+
+  test("canceling live guidance stops only its receipt and leaves the original request attached", async () => {
+    const ctx = await setup();
+    const { workspaceId } = await createCliTask(ctx, ctx.run, { kind: "person" }, ctx.callbacks);
+    ctx.sendMessage.mockResolvedValueOnce(Ok(undefined));
+    const input = { workspaceId, requestId: "cancel-me", message: "while running" };
+    expect(await sendCliTaskMessage(ctx, input, { kind: "person" }, ctx.callbacks)).toBe("queued");
+    const options = ctx.sendMessage.mock.calls.at(-1)?.[3];
+    expect(options).toMatchObject({
+      acceptanceOrigin: "manual",
+      synthetic: false,
+      agentInitiated: false,
+      cliReceipt: { requestId: input.requestId },
+    });
+    await options?.onCanceled?.("stopped");
+    expect(ctx.callbacks.finish).toHaveBeenCalledTimes(1);
+    expect(ctx.callbacks.finish).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId, requestId: input.requestId, state: "stopped" })
+    );
+    const task = findWorkspaceInConfig(ctx.config, workspaceId);
+    expect(task?.taskPendingGuidance).toBeUndefined();
+    expect(task?.taskCli?.requestIds).toEqual([ctx.run.requestId]);
+    expect(task?.taskStatus).toBe("awaiting_report");
+  });
+
+  test("recovery restores manual guidance as user input and peer guidance as an untrusted message", async () => {
+    const ctx = await setup();
+    const { workspaceId } = await createCliTask(ctx, ctx.run, { kind: "person" }, ctx.callbacks);
+    ctx.sendMessage.mockResolvedValueOnce(Ok(undefined)).mockResolvedValueOnce(Ok(undefined));
+    const manual = { workspaceId, requestId: "manual", message: "check again" };
+    const peer = { workspaceId, requestId: "peer", message: "also check this" };
+    expect(await sendCliTaskMessage(ctx, manual, { kind: "person" }, ctx.callbacks)).toBe("queued");
+    expect(
+      await sendCliTaskMessage(
+        ctx,
+        peer,
+        {
+          kind: "workspace",
+          workspaceId: "another",
+          generation: "one",
+        },
+        ctx.callbacks
+      )
+    ).toBe("queued");
+    const reboot = createTaskServiceHarness(ctx.config, {
+      workspaceService: ctx.host.workspaceService,
+    });
+    reboot.taskService.setCliReceiptCallbacks(ctx.callbacks);
+    await reboot.taskService.recoverInterruptedTasks();
+    expect(ctx.sendMessage).toHaveBeenCalledTimes(5);
+    const [manualReplay, peerReplay] = ctx.sendMessage.mock.calls.slice(-2);
+    expect(manualReplay[1]).toBe(manual.message);
+    expect(manualReplay[3]).toMatchObject({
+      acceptanceOrigin: "manual",
+      cliReceipt: { requestId: manual.requestId },
+      synthetic: false,
+    });
+    expect(peerReplay[1]).not.toContain(peer.message);
+    expect(peerReplay[3]).toMatchObject({
+      acceptanceOrigin: "automatic",
+      cliReceipt: { requestId: peer.requestId },
+      synthetic: true,
+    });
+    expect(peerReplay[3]?.preTurnMessages?.[0]?.metadata?.muxMetadata).toMatchObject({
+      type: "agent-peer-message",
+      fromWorkspaceId: "another",
+      relationship: "unrelated",
+    });
+    expect(findWorkspaceInConfig(ctx.config, workspaceId)?.taskPendingGuidance).toBeUndefined();
+    expect(ctx.callbacks.started).toHaveBeenCalledWith(peer.requestId, workspaceId);
+  });
+
   async function queue() {
     const ctx = await setup();
     await ctx.config.editConfig((c) => {

@@ -28,12 +28,15 @@ import { Command } from "commander";
 import { VERSION } from "../version";
 import {
   CLI_GLOBAL_FLAGS,
+  type CliEnvironment,
   WORKSPACE_COMMANDS,
   detectCliEnvironment,
   getParseOptions,
   getSubcommand,
   isCommandAvailable,
   isElectronLaunchArg,
+  isWorkspaceCommand,
+  shouldInitializeHome,
 } from "./argv";
 import { exitAfterStdoutFlush, trackStdioWrites } from "./processExit";
 import { warnIfUnsupportedNode } from "./nodeVersion";
@@ -48,14 +51,7 @@ async function bootstrapCli(): Promise<void> {
     // One stderr line on a Node older than xum server supports (#6968) or affected by
     // CVE-2026-111497. It never exits.
     warnIfUnsupportedNode();
-    // Workspace shells inherit a root distinct from XUM_ROOT. Never migrate an
-    // unrelated default home before resolving the caller's workspace binding.
-    const command = getSubcommand();
-    if (
-      command !== "tool" &&
-      !(command && Object.hasOwn(WORKSPACE_COMMANDS, command)) &&
-      !(command === "run" && (process.env.XUM_WORKSPACE_ROOT || process.env.XUM_WORKSPACE_SANDBOX))
-    ) {
+    if (shouldInitializeHome(getSubcommand(), process.env)) {
       const transition = await initializeXumHomeTransition();
       cleanupObsoleteXumBinArtifacts(transition.activePath);
     }
@@ -81,6 +77,16 @@ function runMain(cli: CliModule, flushTimeoutMs?: number): void {
     });
 }
 
+// These modules define their own command name and parse only the remaining args.
+function prepareHeadlessCommand(command: "run" | "workflow" | "trust", env: CliEnvironment): void {
+  if (!isCommandAvailable(command, env)) {
+    console.error(`The '${command}' command is only available via the CLI (bun xum ${command}).`);
+    console.error("It is not bundled in Electron.");
+    process.exit(1);
+  }
+  process.argv.splice(env.firstArgIndex, 1);
+}
+
 function startCli(): void {
   const env = detectCliEnvironment();
   const subcommand = getSubcommand(process.argv, env);
@@ -93,34 +99,19 @@ function startCli(): void {
   // Route known subcommands to their dedicated entry points (each has its own Commander instance)
 
   if (subcommand === "run") {
-    if (!isCommandAvailable("run", env)) {
-      console.error("The 'run' command is only available via the CLI (bun xum run).");
-      console.error("It is not bundled in Electron.");
-      process.exit(1);
-    }
-    process.argv.splice(env.firstArgIndex, 1); // Remove "run" since runCommand.ts defines .name("xum run")
+    prepareHeadlessCommand("run", env);
     // Standalone NDJSON can include megabytes of attached images. Allow a long flush.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     runMain(require("./runCommand") as CliModule, 30_000);
-  } else if (subcommand && Object.hasOwn(WORKSPACE_COMMANDS, subcommand)) {
+  } else if (isWorkspaceCommand(subcommand)) {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     runMain(require("./workspaceCommands") as CliModule);
   } else if (subcommand === "workflow" || subcommand === "wf") {
-    if (!isCommandAvailable("workflow", env)) {
-      console.error("The 'workflow' command is only available via the CLI (bun xum workflow).");
-      console.error("It is not bundled in Electron.");
-      process.exit(1);
-    }
-    process.argv.splice(env.firstArgIndex, 1); // Remove "workflow"/"wf" since workflow.ts defines .name("xum workflow")
+    prepareHeadlessCommand("workflow", env);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     runMain(require("./workflow") as CliModule);
   } else if (subcommand === "trust") {
-    if (!isCommandAvailable("trust", env)) {
-      console.error("The 'trust' command is only available via the CLI (bun xum trust).");
-      console.error("It is not bundled in Electron.");
-      process.exit(1);
-    }
-    process.argv.splice(env.firstArgIndex, 1); // Remove "trust" since trust.ts defines .name("xum trust")
+    prepareHeadlessCommand("trust", env);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     runMain(require("./trust") as CliModule);
   } else if (subcommand === "tool") {

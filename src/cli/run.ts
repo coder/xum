@@ -267,17 +267,20 @@ function renderUnknown(value: unknown): string {
   }
 }
 
+const LOG_LEVELS: readonly LogLevel[] = ["error", "warn", "info", "debug"];
+
 async function main(opts: RunOptions, messageArg: string): Promise<number> {
   const keepBackgroundProcesses =
     opts.keepBackgroundProcesses === true ||
     resolveXumEnvironmentValue("KEEP_BACKGROUND_PROCESSES", process.env) === "1";
   // Configure log level early (before any logging happens)
   if (opts.logLevel) {
-    const level = opts.logLevel.toLowerCase();
-    if (level === "error" || level === "warn" || level === "info" || level === "debug") {
-      log.setLevel(level as LogLevel);
+    const requestedLevel = opts.logLevel.toLowerCase();
+    const level = LOG_LEVELS.find((candidate) => candidate === requestedLevel);
+    if (level) {
+      log.setLevel(level);
     } else {
-      console.error(`Invalid log level "${opts.logLevel}". Expected: error, warn, info, debug`);
+      console.error(`Invalid log level "${opts.logLevel}". Expected: ${LOG_LEVELS.join(", ")}`);
       process.exit(1);
     }
   } else if (opts.verbose) {
@@ -303,7 +306,7 @@ async function main(opts: RunOptions, messageArg: string): Promise<number> {
     process.exit(1);
   }
 
-  const message = messageArg?.trim() || stdinMessage.trim() || goalObjective;
+  const message = messageArg.trim() || stdinMessage.trim() || goalObjective;
 
   if (!message) {
     console.error("Error: No message provided. Pass as argument, pipe via stdin, or use --goal.");

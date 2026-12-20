@@ -9,6 +9,7 @@ import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumTool
 import type { ServerService } from "@/node/services/serverService";
 import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import { extractBearerToken, safeEq } from "./authMiddleware";
+import type { ToolHandoffs } from "./workspaceTool";
 import { workspaceCliRouter } from "./workspaceCli";
 
 async function recover(services: CliServices, row: CliRequestRecord) {
@@ -39,6 +40,7 @@ export class WorkspaceCliHost {
   readonly receipts: CliReceipts;
   private readonly handler = new RPCHandler({ workspaceCli: workspaceCliRouter });
   private readonly endpoints = new AsyncMutex();
+  private readonly toolHandoffs: ToolHandoffs = new Map();
   private readonly shutdown = new AbortController();
   private privateServer?: Server;
   private endpoint?: string;
@@ -105,39 +107,58 @@ export class WorkspaceCliHost {
     }
   }
 
-  async handle(
+  private async authorize(
     req: IncomingMessage,
-    res: ServerResponse,
-    prefix: `/${string}`,
-    userProof?: string
+    userProof: string | undefined,
+    disconnected: AbortSignal
   ) {
     const proof = extractBearerToken(req.headers.authorization);
     const person =
       userProof === ""
         ? req.headers.authorization == null
         : Boolean(proof && userProof && safeEq(proof, userProof));
-    const lease = proof && !person ? await this.bindings.authenticate(proof) : undefined;
-    if (!person && !lease) {
+    const lifetime = [disconnected, this.shutdown.signal];
+    if (person) {
+      const accessSignal = AbortSignal.any(lifetime);
+      return {
+        origin: { kind: "person" as const },
+        expiresAt: undefined,
+        dispose: undefined,
+        accessSignal,
+        assertActive: () => accessSignal.throwIfAborted(),
+      };
+    }
+    if (!proof) return;
+    const lease = await this.bindings.authenticate(proof);
+    if (!lease) return;
+    return { ...lease, accessSignal: AbortSignal.any([...lifetime, lease.signal]) };
+  }
+
+  async handle(
+    req: IncomingMessage,
+    res: ServerResponse,
+    prefix: `/${string}`,
+    userProof?: string
+  ) {
+    const disconnected = new AbortController();
+    const access = await this.authorize(req, userProof, disconnected.signal);
+    if (!access) {
       res.writeHead(401).end();
       return;
     }
-    const disconnected = new AbortController();
+    const { origin, accessSignal, assertActive, expiresAt, dispose } = access;
     const close = () => disconnected.abort();
     res.once("close", close);
     try {
       if (res.destroyed) return;
-      const accessSignal = AbortSignal.any([
-        disconnected.signal,
-        this.shutdown.signal,
-        ...(lease ? [lease.signal] : []),
-      ]);
-      const assertActive = lease?.assertActive ?? (() => accessSignal.throwIfAborted());
       assertActive();
       const { matched } = await this.handler.handle(req, res, {
         prefix,
         context: {
-          origin: lease?.origin ?? { kind: "person" },
+          origin,
           accessSignal,
+          expiresAt,
+          toolHandoffs: this.toolHandoffs,
           assertActive,
           services: this.services,
           tools: this.tools,
@@ -150,7 +171,7 @@ export class WorkspaceCliHost {
     } finally {
       res.off("close", close);
       close();
-      lease?.dispose();
+      dispose?.();
     }
   }
 

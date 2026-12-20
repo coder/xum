@@ -493,14 +493,15 @@ describe("archiving a workspace that does not run", () => {
     expect(await s.taskAwait([CHILD], 0)).toEqual([INTERRUPTED]);
   });
 
-  test("a root workspace is archived as before", async () => {
+  test("archiving a root retires CLI access and preserves its other fields", async () => {
     const s = await setUp(() => []);
     const before = s.row(PARENT);
 
     expect(await s.workspaceService.archive(PARENT)).toEqual(Ok({ kind: "archived" }));
 
-    const { archivedAt, ...after } = s.row(PARENT) ?? {};
+    const { archivedAt, workspaceCliGeneration, ...after } = s.row(PARENT) ?? {};
     expect(archivedAt).toBeTruthy();
+    expect(workspaceCliGeneration).toBeNull();
     expect(after).toEqual(before ?? {});
   });
 });

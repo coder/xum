@@ -13,6 +13,7 @@ import {
   type CliRunInput,
 } from "@/common/orpc/schemas/workspaceCli";
 import type { OnChatEvent } from "@/common/orpc/types";
+import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
 import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import { isWorkspaceActivityBusy } from "@/common/utils/workspaceActivity";
 import { isWorkspaceArchived } from "@/common/utils/archive";
@@ -27,7 +28,7 @@ import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumTool
 import { createReplayBufferedStreamMessageRelay } from "@/node/services/replayBufferedStreamMessageRelay";
 import { subscriptionIterable } from "./streamBridge";
 import { inFlightProcedureMiddleware } from "./inFlightProcedures";
-import { workspaceToolProcedure } from "./workspaceTool";
+import { workspaceToolProcedure, type ToolHandoffs } from "./workspaceTool";
 import type { ORPCContext } from "./context";
 
 export interface WorkspaceCliContext {
@@ -37,6 +38,8 @@ export interface WorkspaceCliContext {
   receipts: CliReceipts;
   assertActive: () => void;
   accessSignal: AbortSignal;
+  expiresAt?: number;
+  toolHandoffs: ToolHandoffs;
   serverService?: ORPCContext["serverService"];
   persistent: boolean;
 }
@@ -50,6 +53,61 @@ function activeTarget(context: WorkspaceCliContext, id: string) {
   const row = findActiveTarget(context, id);
   if (!row) throw new ORPCError("NOT_FOUND", { message: "Workspace not found or archived" });
   return row;
+}
+
+function topLevelModel(input: CliRunInput) {
+  if (input.model == null) return undefined;
+  const { model } = normalizeModelInput(input.model);
+  if (!model)
+    throw new ORPCError("BAD_REQUEST", {
+      message: 'Invalid model. Expected "provider:model-id" or a known alias.',
+    });
+  return model;
+}
+
+async function topLevelProject(services: CliServices, input: CliRunInput) {
+  if (!input.dir || input.isolation != null)
+    throw new ORPCError("BAD_REQUEST", {
+      message: "Top-level runs require a project directory and cannot use --isolation",
+    });
+  if (!isProjectTrusted(services.config, input.dir))
+    throw new ORPCError("FORBIDDEN", { message: "Choose a trusted Xum project with --dir." });
+  if (input.agentId) {
+    const agents = await listAgentDefinitions(services, { projectPath: input.dir });
+    if (!agents.some((agent) => agent.id === input.agentId && agent.uiSelectable))
+      throw new ORPCError("BAD_REQUEST", {
+        message: "Choose an enabled, selectable workspace agent.",
+      });
+  }
+  return input.dir;
+}
+
+async function createTopLevelWorkspace(context: WorkspaceCliContext, input: CliRunInput) {
+  const { services, assertActive } = context;
+  const dir = await topLevelProject(services, input);
+  const project = services.config.loadConfigOrDefault().projects.get(dir);
+  const trunk =
+    input.runtime === "local"
+      ? undefined
+      : await detectDefaultTrunkBranch(project?.parentProjectPath ?? dir).catch(() => {
+          throw new ORPCError("BAD_REQUEST", {
+            message: "No usable Git branch. Choose a checked-out project or use --runtime local.",
+          });
+        });
+  assertActive();
+  const result = await services.workspaceService.create(
+    dir,
+    undefined,
+    trunk,
+    input.title,
+    input.runtime === "local" ? { type: "local" } : undefined,
+    undefined,
+    undefined,
+    undefined,
+    { awaitMaterialization: true, defaultUnrelatedConsent: "none" }
+  );
+  if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
+  return result.data.metadata.id;
 }
 
 async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
@@ -69,45 +127,15 @@ async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
         activeTarget(context, input.parentId);
         return createCliTask(services, { ...input, parentId: input.parentId }, origin, callbacks);
       }
-      if (!input.dir || input.isolation != null)
-        throw new ORPCError("BAD_REQUEST", {
-          message: "Top-level runs require a project directory and cannot use --isolation",
-        });
-      if (!isProjectTrusted(services.config, input.dir))
-        throw new ORPCError("FORBIDDEN", { message: "Choose a trusted Xum project with --dir." });
-      if (input.agentId) {
-        const agents = await listAgentDefinitions(services, { projectPath: input.dir });
-        if (!agents.some((agent) => agent.id === input.agentId && agent.uiSelectable))
-          throw new ORPCError("BAD_REQUEST", {
-            message: "Choose an enabled, selectable workspace agent.",
-          });
-      }
-      const project = services.config.loadConfigOrDefault().projects.get(input.dir);
-      const trunk =
-        input.runtime === "local"
-          ? undefined
-          : await detectDefaultTrunkBranch(project?.parentProjectPath ?? input.dir).catch(() => {
-              throw new ORPCError("BAD_REQUEST", {
-                message:
-                  "No usable Git branch. Choose a checked-out project or use --runtime local.",
-              });
-            });
-      assertActive();
-      const result = await services.workspaceService.create(
-        input.dir,
-        undefined,
-        trunk,
-        input.title,
-        input.runtime === "local" ? { type: "local" } : undefined,
-        undefined,
-        undefined,
-        undefined,
-        { awaitMaterialization: true, defaultUnrelatedConsent: "none" }
-      );
-      if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
-      const workspaceId = result.data.metadata.id;
+      const model = topLevelModel(input);
+      const workspaceId = await createTopLevelWorkspace(context, input);
       try {
-        const state = await sendCliMessage(services, { ...input, workspaceId }, origin, callbacks);
+        const state = await sendCliMessage(
+          services,
+          { ...input, workspaceId, model },
+          origin,
+          callbacks
+        );
         return { workspaceId, state };
       } catch (error) {
         await callbacks.finish({

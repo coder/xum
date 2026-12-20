@@ -3,6 +3,7 @@ import { Command } from "commander";
 import { resolveXumEnvironmentEntry } from "@/common/compat/xumEnv";
 import { ServiceTierSchema, type ServiceTier } from "@/common/config/schemas/providersConfig";
 import type { ExperimentId } from "@/common/constants/experiments";
+import type { CliRunInput } from "@/common/orpc/schemas/workspaceCli";
 import { DEFAULT_THINKING_LEVEL, THINKING_DISPLAY_LABELS } from "@/common/types/thinking";
 import { defaultModel } from "@/common/utils/ai/models";
 import { getParseOptions } from "./argv";
@@ -15,16 +16,16 @@ import { connected, submit } from "./workspaceCommands";
 // models; the distinction only matters at the provider boundary (OpenAI / Opus 4.7+).
 export const THINKING_LABELS_LIST = [...new Set(Object.values(THINKING_DISPLAY_LABELS))].join(", ");
 
-export async function gatherMessageFromStdin(): Promise<string> {
-  if (process.stdin.isTTY) {
+export async function gatherMessageFromStdin(
+  stdin: AsyncIterable<unknown> & { isTTY?: boolean } = process.stdin
+): Promise<string> {
+  if (stdin.isTTY) {
     return "";
   }
 
   const chunks: Uint8Array[] = [];
-  for await (const chunk of process.stdin) {
-    if (Buffer.isBuffer(chunk)) {
-      chunks.push(chunk);
-    } else if (typeof chunk === "string") {
+  for await (const chunk of stdin) {
+    if (typeof chunk === "string") {
       chunks.push(Buffer.from(chunk));
     } else if (chunk instanceof Uint8Array) {
       chunks.push(chunk);
@@ -54,7 +55,7 @@ function collectMcpServers(value: string, previous: MCPServerEntry[]): MCPServer
   return [...previous, { name, command }];
 }
 
-function parseRunOptions() {
+function parseRunOptions(argv: string[]) {
   const program = new Command();
 
   program
@@ -137,7 +138,7 @@ In standalone mode a goal the agent creates with set_goal is adopted and driven 
 `
     );
 
-  program.parse(process.argv, getParseOptions());
+  program.parse(argv, getParseOptions());
 
   return program;
 }
@@ -189,81 +190,97 @@ const CONNECTED_OPTIONS = new Set([
   "quiet",
 ]);
 
-export async function main(): Promise<number> {
-  const program = parseRunOptions();
-  const opts = program.opts<RunOptions>();
-  const explicit = (key: keyof RunOptions) => program.getOptionValueSource(key) === "cli";
-  const messageArg = program.args.join(" ");
-  assertWorkspaceCliAllowed(process.env);
-  const connection = opts.standalone ? null : await connectWorkspaceCli();
-  if (!connection) {
-    if (
-      opts.parentId != null ||
-      opts.detach ||
-      opts.agent != null ||
-      opts.isolation != null ||
-      opts.title != null
-    ) {
-      throw new Error(
-        "--parent-id, --detach, --agent, --isolation and --title require a running server and cannot be used with --standalone."
-      );
-    }
-    // Do not pass a parent workspace's binding or trace through the private runner.
-    for (const key of [
-      "WORKSPACE_ID",
-      "WORKSPACE_ROOT",
-      "SERVER_AUTH_TOKEN_FILE",
-      "TOOL_CALL_ID",
-    ]) {
-      let entry = resolveXumEnvironmentEntry(key, process.env);
-      while (entry) {
-        delete process.env[entry.name];
-        entry = resolveXumEnvironmentEntry(key, process.env);
-      }
-    }
-    // eslint-disable-next-line no-restricted-syntax -- connected runs must not load providers or private services
-    const { runStandalone } = await import("./run");
-    return runStandalone(opts, messageArg);
+function assertStandaloneOptions(opts: RunOptions): void {
+  if (
+    opts.parentId != null ||
+    opts.detach ||
+    opts.agent != null ||
+    opts.isolation != null ||
+    opts.title != null
+  ) {
+    throw new Error(
+      "--parent-id, --detach, --agent, --isolation and --title require a running server and cannot be used with --standalone."
+    );
   }
+}
+
+function clearWorkspaceBinding(env: NodeJS.ProcessEnv): void {
+  // Do not pass a parent workspace's binding or trace through the private runner.
+  for (const key of ["WORKSPACE_ID", "WORKSPACE_ROOT", "SERVER_AUTH_TOKEN_FILE", "TOOL_CALL_ID"]) {
+    let entry = resolveXumEnvironmentEntry(key, env);
+    while (entry) {
+      delete env[entry.name];
+      entry = resolveXumEnvironmentEntry(key, env);
+    }
+  }
+}
+
+function assertConnectedOptions(program: Command, opts: RunOptions): void {
   for (const option of program.options) {
     const key = option.attributeName();
     if (program.getOptionValueSource(key) === "cli" && !CONNECTED_OPTIONS.has(key)) {
       throw new Error(`${option.long ?? key} requires --standalone.`);
     }
   }
-  if (opts.agent != null && explicit("mode")) throw new Error("Specify either --mode or --agent.");
-  if (opts.mode !== "exec" && opts.mode !== "plan") throw new Error("--mode must be plan or exec.");
-  const runtime = explicit("runtime") ? opts.runtime : undefined;
+  if (opts.agent != null && program.getOptionValueSource("mode") === "cli")
+    throw new Error("Specify either --mode or --agent.");
+  if (!["exec", "plan"].includes(opts.mode)) throw new Error("--mode must be plan or exec.");
+}
+
+function connectedPlacement(
+  runtime: string | undefined,
+  isolation: string | undefined
+): Pick<CliRunInput, "runtime" | "isolation"> {
   if (runtime != null && runtime !== "local" && runtime !== "worktree")
     throw new Error(
       "Connected runs require a local or worktree runtime. Use --standalone for other runtimes."
     );
-  const isolation = opts.isolation;
   if (isolation != null && isolation !== "fork" && isolation !== "none")
     throw new Error("--isolation must be fork or none.");
-  const parentId = opts.parentId ?? connection.parentId;
+  return { runtime, isolation };
+}
+
+function connectedRunOptions(
+  program: Command,
+  opts: RunOptions,
+  inheritedParentId: string | undefined
+): Omit<CliRunInput, "requestId" | "message"> {
+  assertConnectedOptions(program, opts);
+  const explicit = <K extends keyof RunOptions>(key: K) =>
+    program.getOptionValueSource(key) === "cli" ? opts[key] : undefined;
+  const placement = connectedPlacement(explicit("runtime"), opts.isolation);
+  const parentId = opts.parentId ?? inheritedParentId;
   if (parentId != null && !parentId.trim())
     throw new Error("A workspace parent ID must be nonempty.");
+  return {
+    parentId,
+    ...(!parentId || explicit("dir") != null ? { dir: resolve(opts.dir) } : {}),
+    ...placement,
+    model: explicit("model"),
+    thinking: explicit("thinking"),
+    agentId: opts.agent ?? opts.mode,
+    title: opts.title,
+    detach: opts.detach,
+  };
+}
+
+export async function main(argv = process.argv): Promise<number> {
+  const program = parseRunOptions(argv);
+  const opts = program.opts<RunOptions>();
+  const messageArg = program.args.join(" ");
+  assertWorkspaceCliAllowed(process.env);
+  const connection = opts.standalone ? null : await connectWorkspaceCli();
+  if (!connection) {
+    assertStandaloneOptions(opts);
+    clearWorkspaceBinding(process.env);
+    // eslint-disable-next-line no-restricted-syntax -- connected runs must not load providers or private services
+    const { runStandalone } = await import("./run");
+    return runStandalone(opts, messageArg);
+  }
+  const options = connectedRunOptions(program, opts, connection.parentId);
   const message = messageArg.trim() || (await gatherMessageFromStdin()).trim();
   if (!message) throw new Error("No message provided. Pass as argument or pipe via stdin.");
   return connected((signal) =>
-    submit(
-      connection,
-      {
-        parentId,
-        ...(!parentId || explicit("dir") ? { dir: resolve(opts.dir) } : {}),
-        runtime,
-        model: explicit("model") ? opts.model : undefined,
-        thinking: explicit("thinking") ? opts.thinking : undefined,
-        agentId: opts.agent ?? opts.mode,
-        isolation,
-        title: opts.title,
-        detach: opts.detach,
-        message,
-      },
-      !opts.detach,
-      opts,
-      signal
-    )
+    submit(connection, { ...options, message }, !opts.detach, opts, signal)
   );
 }

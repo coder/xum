@@ -60,6 +60,11 @@ export interface TailscaleBindHost {
 
 const TAILSCALE_IP_COMMAND_TIMEOUT_MS = 1_000;
 
+function resolveBindHost(host: string | undefined): string {
+  const trimmed = typeof host === "string" ? host.trim() : "";
+  return trimmed || "127.0.0.1";
+}
+
 function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
 
@@ -384,8 +389,7 @@ export class ServerService {
       );
     }
 
-    const bindHost =
-      typeof options.host === "string" && options.host.trim() ? options.host.trim() : "127.0.0.1";
+    const bindHost = resolveBindHost(options.host);
 
     this.apiAuthToken = options.authToken;
 

@@ -11,6 +11,7 @@ import { XUM_TOOL_CALL_ID_ENV } from "@/common/constants/xumToolBridge";
 import { connectWorkspaceCli } from "./workspaceClient";
 import type {
   BridgeErrorBody,
+  BridgeEvent,
   BridgedToolCallAnswer,
   BridgedToolCallRequest,
   BridgedToolDescription,
@@ -54,7 +55,10 @@ class CliExit extends Error {
   }
 }
 
-type Bridge = NonNullable<Awaited<ReturnType<typeof connectWorkspaceCli>>> & { traceId: string };
+type Bridge = NonNullable<Awaited<ReturnType<typeof connectWorkspaceCli>>> & {
+  traceId: string;
+  env: NodeJS.ProcessEnv;
+};
 
 function invalidInputText(error: BridgeErrorBody, tool: string | undefined): string {
   const issues = (error.issues ?? []).map(
@@ -64,14 +68,37 @@ function invalidInputText(error: BridgeErrorBody, tool: string | undefined): str
   return [error.message, ...issues, hint].join("\n");
 }
 
+async function* toolEvents(
+  bridge: Bridge,
+  op: "whoami" | "list" | "describe" | "call",
+  input: unknown
+): AsyncGenerator<BridgeEvent> {
+  const { traceId } = bridge;
+  let events = await bridge.client.tool({ traceId, op, input });
+  for (;;) {
+    const current = events;
+    for await (const event of current) {
+      if ("renew" in event) {
+        // Authenticate a replacement reader before closing this one. Never resend tool input.
+        const next = await connectWorkspaceCli(bridge.env);
+        if (next?.traceId !== traceId)
+          throw new CliExit(EXIT.failed, "Cannot renew this tool call.");
+        events = await next.client.tool({ traceId, op: "resume", continuation: event.renew });
+        break;
+      }
+      yield event;
+    }
+    if (current === events) return;
+  }
+}
+
 async function callBridge(
   bridge: Bridge,
   op: "whoami" | "list" | "describe" | "call",
   input: { name?: string } & Record<string, unknown>,
   onNotice: (text: string) => void = () => undefined
 ): Promise<unknown> {
-  const events = await bridge.client.tool({ traceId: bridge.traceId, op, input });
-  for await (const event of events) {
+  for await (const event of toolEvents(bridge, op, input)) {
     if ("notice" in event) {
       onNotice(event.notice);
     } else if (event.ok) {
@@ -246,7 +273,7 @@ export async function main(
     if (!connection?.traceId) {
       throw new CliExit(EXIT.failed, "run this in a Xum bash call with the workspace CLI");
     }
-    return await run({ ...connection, traceId: connection.traceId }, args, { io, env });
+    return await run({ ...connection, traceId: connection.traceId, env }, args, { io, env });
   } catch (error) {
     io.stderr.write(`xum tool ${args[0]}: ${getErrorMessage(error)}\n`);
     return error instanceof CliExit ? error.code : EXIT.failed;

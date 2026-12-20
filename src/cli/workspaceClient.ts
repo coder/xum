@@ -52,11 +52,7 @@ async function readBinding(file: string) {
   }
 }
 
-async function connect(
-  baseUrl: string,
-  token?: string,
-  instanceId?: string
-): Promise<WorkspaceConnection["client"]> {
+function serverAddress(baseUrl: string): URL {
   const url = URL.parse(baseUrl);
   if (
     !url ||
@@ -68,6 +64,23 @@ async function connect(
   ) {
     throw new Error("Invalid Xum server address.");
   }
+  return url;
+}
+
+function workspaceInstanceId(version: unknown): string | undefined {
+  if (version != null && typeof version === "object" && "workspaceCliInstanceId" in version) {
+    const id = version.workspaceCliInstanceId;
+    if (typeof id === "string") return id;
+  }
+  return undefined;
+}
+
+async function connect(
+  baseUrl: string,
+  token?: string,
+  instanceId?: string
+): Promise<WorkspaceConnection["client"]> {
+  const url = serverAddress(baseUrl);
   if (instanceId != null && !["127.0.0.1", "[::1]", "localhost"].includes(url.hostname)) {
     throw new Error("A workspace connection requires a local Xum server.");
   }
@@ -79,14 +92,8 @@ async function connect(
   })
     .then(async (response): Promise<unknown> => (response.ok ? response.json() : null))
     .catch(() => null);
-  if (
-    !version ||
-    typeof version !== "object" ||
-    !("workspaceCliInstanceId" in version) ||
-    typeof version.workspaceCliInstanceId !== "string" ||
-    !version.workspaceCliInstanceId ||
-    (instanceId != null && version.workspaceCliInstanceId !== instanceId)
-  ) {
+  const actualId = workspaceInstanceId(version);
+  if (!actualId || (instanceId != null && actualId !== instanceId)) {
     throw new Error(
       "Cannot verify the Xum workspace server. Check that it is running and up to date."
     );
@@ -109,6 +116,56 @@ async function canonicalRoot(path: string) {
   }
 }
 
+async function connectBoundWorkspace(
+  root: string,
+  workspaceId: string | undefined,
+  file: string | undefined,
+  traceId: string | undefined
+): Promise<WorkspaceConnection> {
+  if (!file || !workspaceId)
+    throw new Error("Missing workspace connection. Start a new workspace shell.");
+  const binding = await readBinding(file);
+  if (
+    binding.workspaceId !== workspaceId ||
+    (await realpathKeepingBackslash(binding.root)) !== root
+  ) {
+    throw new Error("Workspace connection does not match this workspace or root.");
+  }
+  return {
+    client: await connect(binding.baseUrl, binding.token, binding.instanceId),
+    parentId: workspaceId,
+    traceId,
+  };
+}
+
+async function connectFromLock(
+  root: string | undefined,
+  parentId?: string
+): Promise<WorkspaceConnection | null> {
+  // eslint-disable-next-line no-restricted-syntax -- only person discovery needs the Zod server lock schema; xum tool must stay light
+  const { ServerLockfile } = await import("@/node/services/serverLockfile");
+  const home = root ?? getXumHome();
+  const lock = new ServerLockfile(home);
+  const data = await lock.read();
+  if (data) return { client: await connect(data.baseUrl, data.token), parentId };
+  // The lock reader treats stale, malformed and missing files alike. Only the last
+  // allows a private run, and never when an inherited parent was requested.
+  try {
+    await lstat(lock.getLockPath());
+  } catch (error) {
+    if (!isErrnoWithCode(error, "ENOENT")) throw error;
+    if (parentId != null) throw new Error("The inherited parent requires a running Xum server.");
+    try {
+      await lstat(join(home, WORKSPACE_BINDINGS_DIR, WORKSPACE_OWNER_LOCK));
+    } catch (ownerError) {
+      if (isErrnoWithCode(ownerError, "ENOENT")) return null;
+      throw ownerError;
+    }
+    throw new Error("The Xum root is already claimed, but its server is unavailable.");
+  }
+  throw new Error("The Xum server lock is stale or unreadable. Check the selected root.");
+}
+
 /** Null means no server is configured for this root, never a failed connection. */
 export async function connectWorkspaceCli(
   env: NodeJS.ProcessEnv = process.env
@@ -121,53 +178,17 @@ export async function connectWorkspaceCli(
   const file = value("SERVER_AUTH_TOKEN_FILE");
   const traceId = value("TOOL_CALL_ID");
   const workspaceId = value("WORKSPACE_ID");
-  let changedRoot = false;
-  if (inherited != null || file != null || traceId != null) {
+  if ([inherited, file, traceId].some((field) => field != null)) {
     if (!inherited) throw new Error("Missing workspace root. Start a new workspace shell.");
     const original = await canonicalRoot(inherited);
-    if (root) changedRoot = (await canonicalRoot(root)) !== original;
-    if (!changedRoot) {
-      if (!file || !workspaceId)
-        throw new Error("Missing workspace connection. Start a new workspace shell.");
-      const binding = await readBinding(file);
-      if (
-        binding.workspaceId !== workspaceId ||
-        (await realpathKeepingBackslash(binding.root)) !== original
-      ) {
-        throw new Error("Workspace connection does not match this workspace or root.");
-      }
-      return {
-        client: await connect(binding.baseUrl, binding.token, binding.instanceId),
-        parentId: workspaceId,
-        traceId,
-      };
-    }
+    // An explicit switch to another root drops both the parent and inherited endpoint.
+    if (root && (await canonicalRoot(root)) !== original) return connectFromLock(root);
+    return connectBoundWorkspace(original, workspaceId, file, traceId);
   }
 
-  const parentId = changedRoot ? undefined : workspaceId;
-  const serverUrl = changedRoot ? undefined : value("SERVER_URL");
+  const serverUrl = value("SERVER_URL");
   if (serverUrl) {
-    return { client: await connect(serverUrl, value("SERVER_AUTH_TOKEN")), parentId };
+    return { client: await connect(serverUrl, value("SERVER_AUTH_TOKEN")), parentId: workspaceId };
   }
-  // eslint-disable-next-line no-restricted-syntax -- only person discovery needs the Zod server lock schema; xum tool must stay light
-  const { ServerLockfile } = await import("@/node/services/serverLockfile");
-  const lock = new ServerLockfile(root ?? getXumHome());
-  const data = await lock.read();
-  if (data) return { client: await connect(data.baseUrl, data.token), parentId };
-  // The lock reader treats stale, malformed and missing files alike. Only the last
-  // allows a private run, and never when an inherited parent was requested.
-  try {
-    await lstat(lock.getLockPath());
-  } catch (error) {
-    if (!isErrnoWithCode(error, "ENOENT")) throw error;
-    if (parentId != null) throw new Error("The inherited parent requires a running Xum server.");
-    try {
-      await lstat(join(root ?? getXumHome(), WORKSPACE_BINDINGS_DIR, WORKSPACE_OWNER_LOCK));
-    } catch (ownerError) {
-      if (isErrnoWithCode(ownerError, "ENOENT")) return null;
-      throw ownerError;
-    }
-    throw new Error("The Xum root is already claimed, but its server is unavailable.");
-  }
-  throw new Error("The Xum server lock is stale or unreadable. Check the selected root.");
+  return connectFromLock(root, workspaceId);
 }

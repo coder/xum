@@ -1380,6 +1380,19 @@ function toolSearchRuntimeFor(input: {
   return defersMcp || defersBuiltIns ? {} : undefined;
 }
 
+// Explicit summaries remain recovery operations, not token-budget turns.
+function isExplicitCompaction(
+  agentId: string,
+  metadata: MuxMessageMetadata | undefined,
+  latestUserMessage: MuxMessage | undefined
+): boolean {
+  return (
+    agentId === "compact" ||
+    metadata?.type === "compaction-request" ||
+    latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request"
+  );
+}
+
 function xumToolBridgeOpener(
   bridge: TurnRequestBuilderBindings["xumToolBridge"],
   available: boolean
@@ -2765,15 +2778,15 @@ export class TurnRequestBuilder {
           toolPolicy: agent.toolPolicy.filter((rule) => rule.action !== "require"),
         }))
       : resolvedSwitchableAgents;
-    // Explicit summaries remain recovery operations, not token-budget turns.
     // Inspect this request's last effective user row, never an older compact command.
     const latestUserMessage = providerRequestMessages.findLast(
       (message) => message.role === "user"
     );
-    const isCompactionRequest =
-      effectiveAgentId === "compact" ||
-      muxMetadata?.type === "compaction-request" ||
-      latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request";
+    const isCompactionRequest = isExplicitCompaction(
+      effectiveAgentId,
+      muxMetadata,
+      latestUserMessage
+    );
     const delegatedWork = runsDelegatedWork(metadata, muxMetadata, opts.turnOrigin, cfg);
     const workspaceTools = bashOnlyWorkspaceInputOf({
       experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
@@ -3997,7 +4010,7 @@ export class TurnRequestBuilder {
         }
         this.followArtifactToolAfterAssembly(workspaceId, assistantMessageId, callableTools());
         // Flat turns inherit workspace access, not a second way to invoke model tools.
-        turnBridge.publishTools(toolMode === "bashOnly" ? callableTools() : {});
+        turnBridge.publishTools(bridgeTools ?? {});
 
         // The window section goes last, resolved from the rows being sent, so start() can
         // re-render it without rerunning assembly middleware or tool construction.

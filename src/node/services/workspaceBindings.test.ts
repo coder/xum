@@ -149,6 +149,7 @@ describe("workspace CLI bindings", () => {
     const file = await launch();
     const original = readBinding(file);
     const access = await connect(file);
+    expect(access.expiresAt).toBe(start + 60 * minute);
     const inode = statSync(file).ino;
     setSystemTime(start + 47 * minute);
     await owner.refresh();
@@ -157,9 +158,13 @@ describe("workspace CLI bindings", () => {
     await owner.refresh();
     expect(statSync(file).ino).not.toBe(inode);
     access.assertActive();
+    const renewed = await connect(file);
+    expect(renewed.expiresAt).toBe(start + 108 * minute);
     setSystemTime(start + 60 * minute);
     expect(Boolean(await owner.authenticate(original.token))).toBe(false);
     expect(access.assertActive).toThrow();
+    renewed.assertActive();
+    renewed.dispose();
     (await connect(file)).dispose();
   });
 
@@ -201,6 +206,39 @@ describe("workspace CLI bindings", () => {
     expect(next).not.toBe(file);
     expect(existsSync(file)).toBe(false);
     (await connect(next)).dispose();
+  });
+
+  it("retires a missing publication on restart even if its config row was restored", async () => {
+    const file = await launch();
+    const snapshot = harness.config.loadConfigOrDefault();
+    await harness.config.removeWorkspace(id);
+    await owner.stop();
+    expect(existsSync(file)).toBe(false);
+    await harness.config.editConfig(() => snapshot);
+    owner = new WorkspaceBindings(harness.config);
+    await owner.setEndpoint(endpoint);
+    const next = await launch();
+    expect(next).not.toBe(file);
+    expect(existsSync(file)).toBe(false);
+    (await connect(next)).dispose();
+  });
+
+  it("revokes a multi-project reader when another project's sandbox turns on", async () => {
+    const other = path.join(harness.rootDir, "other");
+    await harness.config.editConfig((config) => {
+      const workspace = config.projects.get(projectPath)?.workspaces.find((row) => row.id === id);
+      assert(workspace);
+      config.projects.set(other, { workspaces: [] });
+      workspace.projects = [{ projectPath: other, projectName: "other" }];
+      return config;
+    });
+    const file = await launch();
+    const reader = await connect(file);
+    await harness.config.updateProjectAgentSandbox(other, { enabled: true });
+    expect(reader.signal.aborted).toBe(true);
+    await assert.rejects(launch());
+    await harness.config.updateProjectAgentSandbox(other, { enabled: false });
+    expect(await launch()).not.toBe(file);
   });
 
   it("aborts a quiet reader on expiry without waiting for an event", async () => {

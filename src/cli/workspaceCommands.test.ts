@@ -1,11 +1,15 @@
-import { expect, test } from "bun:test";
-import { symlink, writeFile } from "node:fs/promises";
+import { expect, spyOn, test } from "bun:test";
+import assert from "node:assert/strict";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { os, type Router } from "@orpc/server";
+import { ORPCError, os, type Router } from "@orpc/server";
 import { RPCHandler } from "@orpc/server/fetch";
 import { z } from "zod";
+import { WORKSPACE_BINDINGS_DIR, WORKSPACE_OWNER_LOCK } from "@/common/workspaceBinding";
 import { ServerLockfile } from "@/node/services/serverLockfile";
 import { DisposableTempDir } from "@/node/services/tempDir";
+import { connectWorkspaceCli } from "./workspaceClient";
+import { connected, main } from "./workspaceCommands";
 
 function cli(root: string, args: string[], env?: Record<string, string>) {
   return Bun.spawn([process.execPath, join(__dirname, "index.ts"), ...args], {
@@ -322,4 +326,230 @@ test("logs -f reconnects by cursor without repeating a line and stops after boun
       .split("\n")
       .map((line) => JSON.parse(line) as unknown)
   ).toEqual(await lines);
+});
+
+// Exercise the command in this process against the same HTTP fixtures as the binary.
+async function invoke(env: NodeJS.ProcessEnv, ...args: string[]) {
+  const { argv, env: previous } = process;
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const out = spyOn(console, "log").mockImplementation((line: string) => {
+    stdout.push(line);
+  });
+  const err = spyOn(console, "error").mockImplementation((line: string) => {
+    stderr.push(line);
+  });
+  try {
+    process.argv = [process.execPath, "xum", ...args];
+    process.env = env;
+    return { code: await main(), stdout, stderr };
+  } finally {
+    process.argv = argv;
+    process.env = previous;
+    out.mockRestore();
+    err.mockRestore();
+  }
+}
+
+test("only a waiting sender lends its trace across reconnects, never a passive viewer", async () => {
+  using root = new DisposableTempDir();
+  const sends: Array<z.infer<typeof submission>> = [];
+  const follow = lookup.extend({ traceId: z.string().optional() });
+  const reads: Array<z.infer<typeof follow>> = [];
+  const answer = Promise.resolve("done");
+  using server = serve({
+    send: os.input(submission).handler(({ input }) => {
+      sends.push(input);
+      return { requestId: input.requestId, workspaceId: "W", state: "queued" };
+    }),
+    follow: os.input(follow).handler(async function* ({ input }) {
+      reads.push(input);
+      yield { requestId: input.requestId, workspaceId: "W", state: "running" };
+      if (reads.length > 1)
+        yield {
+          requestId: input.requestId,
+          workspaceId: "W",
+          state: "completed",
+          answer: await answer,
+        };
+    }),
+  });
+  const file = join(root.path, "binding");
+  await writeFile(
+    file,
+    JSON.stringify({
+      root: root.path,
+      workspaceId: "P",
+      generation: "1",
+      baseUrl: server.url.origin,
+      token: "fixture",
+      instanceId: "fixture",
+      installationId: "fixture",
+    }),
+    { mode: 0o600 }
+  );
+  const env = {
+    XUM_WORKSPACE_ROOT: root.path,
+    XUM_WORKSPACE_ID: "P",
+    XUM_SERVER_AUTH_TOKEN_FILE: file,
+    XUM_TOOL_CALL_ID: "trace",
+  };
+  await assert.rejects(connectWorkspaceCli({ ...env, XUM_WORKSPACE_ID: "other" }));
+  const result = await invoke(env, "send", "W", "two", "words", "--wait");
+  expect(result.code).toBe(0);
+  expect(result.stdout).toEqual(["done"]);
+  expect(sends).toHaveLength(1);
+  const { requestId } = sends[0];
+  expect(result.stderr.join(" ")).toContain(requestId);
+  expect(sends[0]).toMatchObject({ workspaceId: "W", message: "two words", traceId: "trace" });
+  expect(reads).toEqual([
+    { requestId, traceId: "trace" },
+    { requestId, traceId: "trace" },
+  ]);
+  const replay = await invoke(env, "logs", "-f", "--request", requestId, "--json");
+  expect(JSON.parse(replay.stdout[0])).toMatchObject({ requestId, answer: "done" });
+  expect(reads[2]).toEqual({ requestId });
+  const detached = await invoke(env, "send", "W", "other", "-q");
+  expect(detached.stdout).toEqual(["W"]);
+  expect(sends[1].traceId).toBeUndefined();
+  expect(reads).toHaveLength(3);
+});
+
+test("receipt failures return 1 with structured output and unrelated results are rejected", async () => {
+  const requestId = crypto.randomUUID();
+  const failure = { requestId, workspaceId: "W", state: "failed", error: "quota" };
+  using server = serve({ status: os.handler(() => failure), send: os.handler(() => failure) });
+  const env = { XUM_SERVER_URL: server.url.origin };
+  const result = await invoke(env, "logs", "--request", requestId, "--json", "-q");
+  expect(result.code).toBe(1);
+  expect(JSON.parse(result.stdout[0])).toEqual(failure);
+  expect(result.stderr).toEqual(["failed: quota"]);
+  await assert.rejects(invoke(env, "logs", "--request", crypto.randomUUID()));
+  await assert.rejects(invoke(env, "send", "W", "message"));
+});
+
+const logLines = Promise.resolve([
+  { sequence: 0, role: "user", text: "hello" },
+  { sequence: 1, role: "assistant", fromWorkspaceId: "P", text: "answer" },
+]);
+
+test("logs retry a transient outage but stop on a permanent rejection and keep the cursor", async () => {
+  const cursors: Array<number | undefined> = [];
+  using server = serve({
+    logs: os.input(z.object({ after: z.number().optional() })).handler(async function* ({ input }) {
+      cursors.push(input.after);
+      yield* (await logLines).slice(0, cursors.length);
+      if (cursors.length === 1) throw new ORPCError("SERVICE_UNAVAILABLE");
+      throw new ORPCError("FORBIDDEN");
+    }),
+  });
+  const env = { XUM_SERVER_URL: server.url.origin };
+  await assert.rejects(invoke(env, "logs", "W", "-f"), { code: "FORBIDDEN" });
+  expect(cursors).toEqual([undefined, 0]);
+});
+
+test("workspace output distinguishes active rows, senders, and confirmed actions", async () => {
+  using root = new DisposableTempDir();
+  const env = { XUM_ROOT: root.path };
+  const effects: string[] = [];
+  const target = z.object({ workspaceId: z.string() });
+  using server = serve({
+    list: os
+      .input(z.object({ activeOnly: z.boolean() }))
+      .handler(({ input }) =>
+        input.activeOnly
+          ? [workspace]
+          : [workspace, { ...workspace, workspaceId: "I", title: "Idle", status: "idle" }]
+      ),
+    logs: os.input(target).handler(async function* () {
+      yield* await logLines;
+    }),
+    stop: os.input(target).handler(({ input }) => {
+      effects.push(`stop ${input.workspaceId}`);
+      return { ok: true };
+    }),
+    remove: os.input(target.extend({ confirmed: z.literal(true) })).handler(({ input }) => {
+      effects.push(`remove ${input.workspaceId}`);
+      return { ok: true };
+    }),
+  });
+  await new ServerLockfile(root.path).acquire(server.url.origin, "");
+  for (const args of [["rm", "W"], ["logs"], ["logs", "W", "--request", crypto.randomUUID()]]) {
+    await assert.rejects(invoke(env, ...args));
+  }
+  expect((await invoke(env, "ps", "-q")).stdout).toEqual(["W"]);
+  expect((await invoke(env, "ls")).stdout).toEqual([
+    "W\trunning\twork\t/project",
+    "I\tidle\tIdle\t/project",
+  ]);
+  expect((await invoke(env, "logs", "W")).stdout).toEqual(["user: hello", "P: answer"]);
+  expect((await invoke(env, "logs", "W", "-q")).stdout).toEqual(["hello", "answer"]);
+  expect(
+    (await invoke(env, "logs", "W", "--json")).stdout.map((line) => JSON.parse(line) as unknown)
+  ).toEqual(await logLines);
+  expect((await invoke(env, "stop", "W")).stdout).toEqual(["W"]);
+  expect((await invoke(env, "rm", "W", "--yes", "--json")).stdout).toEqual(['{"ok":true}']);
+  expect(effects).toEqual(["stop W", "remove W"]);
+});
+
+test("an interrupt aborts only the connected observer and leaves no handler behind", async () => {
+  const before = process.listeners("SIGINT");
+  const code = await connected((signal) => {
+    // Do not signal unrelated listeners in the test runner.
+    const interrupt = process.listeners("SIGINT").find((listener) => !before.includes(listener));
+    interrupt?.("SIGINT");
+    signal.throwIfAborted();
+    return Promise.resolve(0);
+  });
+  expect(code).toBe(130);
+  expect(process.listeners("SIGINT")).toEqual(before);
+});
+
+test("discovery allows only an unclaimed root to run privately", async () => {
+  using root = new DisposableTempDir();
+  const env = { XUM_ROOT: root.path };
+  expect(await connectWorkspaceCli(env)).toBeNull();
+  await assert.rejects(invoke(env, "ls"));
+  await assert.rejects(connectWorkspaceCli({ ...env, XUM_WORKSPACE_ID: "P" }));
+  await assert.rejects(connectWorkspaceCli({ ...env, XUM_TOOL_CALL_ID: "trace" }));
+  await assert.rejects(connectWorkspaceCli({ ...env, XUM_WORKSPACE_SANDBOX: "1" }));
+  const bindings = join(root.path, WORKSPACE_BINDINGS_DIR);
+  await mkdir(bindings);
+  await writeFile(join(bindings, WORKSPACE_OWNER_LOCK), "claimed");
+  await assert.rejects(connectWorkspaceCli(env));
+  using stale = new DisposableTempDir();
+  await writeFile(new ServerLockfile(stale.path).getLockPath(), "invalid");
+  await assert.rejects(connectWorkspaceCli({ XUM_ROOT: stale.path }));
+});
+
+test("a root change drops inherited discovery; a symlink to the same root cannot bypass it", async () => {
+  using root = new DisposableTempDir();
+  using other = new DisposableTempDir();
+  const alias = join(other.path, "alias");
+  await symlink(root.path, alias, "junction");
+  const env = {
+    XUM_ROOT: root.path,
+    XUM_WORKSPACE_ROOT: alias,
+    XUM_WORKSPACE_ID: "P",
+    XUM_SERVER_URL: "invalid",
+  };
+  await assert.rejects(connectWorkspaceCli(env));
+  const malformed = join(root.path, "malformed");
+  await writeFile(malformed, "invalid", { mode: 0o600 });
+  await assert.rejects(connectWorkspaceCli({ ...env, XUM_SERVER_AUTH_TOKEN_FILE: malformed }));
+  expect(await connectWorkspaceCli({ ...env, XUM_ROOT: other.path })).toBeNull();
+  expect(
+    await connectWorkspaceCli({ ...env, XUM_WORKSPACE_ROOT: join(other.path, "moved") })
+  ).toBeNull();
+});
+
+test("invalid server addresses and endpoints without a workspace instance fail closed", async () => {
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => Response.json({ mode: "server" }),
+  });
+  for (const url of ["invalid", "file:///tmp", `${server.url.origin}/?query`, server.url.origin]) {
+    await assert.rejects(connectWorkspaceCli({ XUM_SERVER_URL: url }));
+  }
 });

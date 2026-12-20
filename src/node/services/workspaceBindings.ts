@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { jwtVerify, SignJWT } from "jose";
+import { jwtVerify, SignJWT, type JWTPayload } from "jose";
 import { resolveAgentSandboxSettings } from "@/common/config/schemas/agentSandbox";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import type { CliOrigin } from "@/common/orpc/schemas/workspaceCli";
@@ -38,6 +38,46 @@ interface Endpoint {
   root: string;
   directory: string;
   lock: ProcessFileLock;
+}
+
+function isPrivateToOwner(stat: fs.Stats): boolean {
+  return !process.getuid || (stat.uid === process.getuid() && (stat.mode & 0o077) === 0);
+}
+
+// A multi-project command is subject to every constituent project's sandbox.
+function isSandboxed(config: ProjectsConfig, projectPath: string, workspace: Workspace): boolean {
+  for (const key of [projectPath, ...(workspace.projects ?? []).map((ref) => ref.projectPath)]) {
+    const parent = config.projects.get(key)?.parentProjectPath ?? key;
+    if (
+      resolveAgentSandboxSettings(config.agentSandbox, config.projects.get(parent)?.agentSandbox)
+        .enabled
+    )
+      return true;
+  }
+  return false;
+}
+
+function bindingLifetime({ iat, exp }: JWTPayload) {
+  if (typeof iat !== "number" || !Number.isSafeInteger(iat) || exp !== iat + LIFETIME) return;
+  const issuedAt = iat * 1000;
+  const expiresAt = exp * 1000;
+  if (issuedAt > Date.now() || expiresAt <= Date.now()) return;
+  return { issuedAt, expiresAt };
+}
+
+function bindingClaims(payload: JWTPayload, instanceId: string) {
+  const { sub, generation, aud } = payload;
+  if (
+    !sub ||
+    typeof sub !== "string" ||
+    typeof generation !== "string" ||
+    payload.instanceId !== instanceId ||
+    aud !== AUDIENCE
+  )
+    return;
+  const lifetime = bindingLifetime(payload);
+  if (!lifetime) return;
+  return { workspaceId: sub, generation, ...lifetime };
 }
 
 function publication(endpoint: Endpoint, workspaceId: string, generation: string): Publication {
@@ -79,18 +119,10 @@ export class WorkspaceBindings {
     const { type } = workspace.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG;
     if (
       (type !== "local" && type !== "worktree") ||
-      isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)
+      isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt) ||
+      isSandboxed(config, projectPath, workspace)
     )
       return;
-    // A multi-project command is subject to every constituent project's sandbox.
-    for (const key of [projectPath, ...(workspace.projects ?? []).map((ref) => ref.projectPath)]) {
-      const parent = config.projects.get(key)?.parentProjectPath ?? key;
-      if (
-        resolveAgentSandboxSettings(config.agentSandbox, config.projects.get(parent)?.agentSandbox)
-          .enabled
-      )
-        return;
-    }
     return workspace;
   }
 
@@ -103,11 +135,7 @@ export class WorkspaceBindings {
       const directory = path.join(root, WORKSPACE_BINDINGS_DIR);
       await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
       const stat = await fs.promises.lstat(directory);
-      if (
-        !stat.isDirectory() ||
-        (process.getuid && (stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0))
-      )
-        throw unavailable();
+      if (!stat.isDirectory() || !isPrivateToOwner(stat)) throw unavailable();
       const lock = await acquireProcessFileLock({
         lockPath: path.join(directory, WORKSPACE_OWNER_LOCK),
         label: "workspace CLI owner",
@@ -132,6 +160,15 @@ export class WorkspaceBindings {
   /** Reissue only files that belonged to this installation and still match a live generation. */
   private async recover(endpoint: Endpoint): Promise<void> {
     const names = new Set(await fs.promises.readdir(endpoint.directory));
+    this.restorePublications(endpoint, names);
+    for (const name of names) {
+      if (/^(?:[a-f0-9]{64}\.json|[a-f0-9-]{36}\.tmp)$/.test(name)) {
+        await fs.promises.unlink(path.join(endpoint.directory, name));
+      }
+    }
+  }
+
+  private restorePublications(endpoint: Endpoint, names: Set<string>): void {
     const config = this.config.loadConfigOrDefault({ throwOnError: true });
     for (const project of config.projects.values()) {
       for (const { id, workspaceCliGeneration: generation } of project.workspaces) {
@@ -145,29 +182,35 @@ export class WorkspaceBindings {
         }
       }
     }
-    for (const name of names) {
-      if (/^(?:[a-f0-9]{64}\.json|[a-f0-9-]{36}\.tmp)$/.test(name)) {
-        await fs.promises.unlink(path.join(endpoint.directory, name));
-      }
-    }
+  }
+
+  private currentEndpoint(): Endpoint | undefined {
+    return this.stopped ? undefined : this.endpoint;
+  }
+
+  private assignGeneration(
+    workspaceId: string,
+    previous: Workspace["workspaceCliGeneration"],
+    next: string
+  ): Promise<void> {
+    return this.config.editConfigIfChanged((config) => {
+      const fresh = this.eligible(config, workspaceId);
+      if (!fresh || fresh.workspaceCliGeneration !== previous || this.stopped) throw unavailable();
+      fresh.workspaceCliGeneration = next;
+      return config;
+    });
   }
 
   async envFor(workspaceId: string): Promise<Record<string, string>> {
     await using _lock = await this.mutex.acquire();
-    const endpoint = this.endpoint;
-    if (!endpoint || this.stopped) throw unavailable();
+    const endpoint = this.currentEndpoint();
+    if (!endpoint) throw unavailable();
     const workspace = this.eligible(this.config.loadConfigOrDefault(), workspaceId);
     if (!workspace) throw unavailable();
     let generation = workspace.workspaceCliGeneration;
     if (!generation || this.retired.has(generation)) {
       const next = randomUUID();
-      await this.config.editConfigIfChanged((config) => {
-        const fresh = this.eligible(config, workspaceId);
-        if (!fresh || fresh.workspaceCliGeneration !== generation || this.stopped)
-          throw unavailable();
-        fresh.workspaceCliGeneration = next;
-        return config;
-      });
+      await this.assignGeneration(workspaceId, generation, next);
       generation = next;
     }
     let entry = this.published.get(workspaceId);
@@ -192,7 +235,8 @@ export class WorkspaceBindings {
 
   async refresh(): Promise<void> {
     await using _lock = await this.mutex.acquire();
-    if (this.endpoint && !this.stopped) await this.rotate(this.endpoint);
+    const endpoint = this.currentEndpoint();
+    if (endpoint) await this.rotate(endpoint);
   }
 
   private async rotate(endpoint: Endpoint): Promise<void> {
@@ -233,11 +277,7 @@ export class WorkspaceBindings {
   private async publishIfDue(endpoint: Endpoint, entry: Publication): Promise<void> {
     if (Date.now() < entry.refreshAt) {
       const stat = await fs.promises.lstat(entry.file).catch(() => undefined);
-      if (
-        stat?.isFile() &&
-        (!process.getuid || (stat.uid === process.getuid() && (stat.mode & 0o077) === 0))
-      )
-        return;
+      if (stat?.isFile() && isPrivateToOwner(stat)) return;
     }
     entry.refreshAt = 0;
     const { workspaceId, generation } = entry.origin;
@@ -302,8 +342,8 @@ export class WorkspaceBindings {
   }
 
   async authenticate(token: string) {
-    const endpoint = this.endpoint;
-    if (!endpoint || this.stopped) return;
+    const endpoint = this.currentEndpoint();
+    if (!endpoint) return;
     const verified = await jwtVerify(token, this.key, {
       algorithms: [ALGORITHM],
       issuer: endpoint.installationId,
@@ -313,25 +353,17 @@ export class WorkspaceBindings {
       maxTokenAge: LIFETIME,
     }).catch(() => undefined);
     if (!verified) return;
-    const { sub, generation, instanceId, iat, exp, aud } = verified.payload;
-    if (
-      !sub ||
-      typeof sub !== "string" ||
-      typeof generation !== "string" ||
-      instanceId !== this.instanceId ||
-      aud !== AUDIENCE ||
-      typeof iat !== "number" ||
-      !Number.isSafeInteger(iat) ||
-      exp !== iat + LIFETIME ||
-      iat * 1000 > Date.now() ||
-      exp * 1000 <= Date.now()
-    )
-      return;
-    const entry = this.published.get(sub);
-    if (generation !== entry?.origin.generation || !this.active(entry)) return;
+    const claims = bindingClaims(verified.payload, this.instanceId);
+    if (!claims) return;
+    const entry = this.published.get(claims.workspaceId);
+    if (claims.generation !== entry?.origin.generation || !this.active(entry)) return;
+    return this.trackReader(entry, claims.issuedAt, claims.expiresAt);
+  }
+
+  private trackReader(entry: Publication, issuedAt: number, expiresAt: number) {
     const reader = new AbortController();
-    entry.readers.set(reader, exp * 1000);
-    const timer = setTimeout(() => reader.abort(), exp * 1000 - Date.now());
+    entry.readers.set(reader, expiresAt);
+    const timer = setTimeout(() => reader.abort(), expiresAt - Date.now());
     timer.unref();
     const dispose = () => {
       clearTimeout(timer);
@@ -341,15 +373,15 @@ export class WorkspaceBindings {
     const assertActive = () => {
       if (
         !entry.readers.has(reader) ||
-        Date.now() < iat * 1000 ||
-        Date.now() >= exp * 1000 ||
+        Date.now() < issuedAt ||
+        Date.now() >= expiresAt ||
         !this.active(entry)
       ) {
         reader.abort();
         throw unavailable();
       }
     };
-    return { origin: { ...entry.origin }, signal: reader.signal, assertActive, dispose };
+    return { origin: { ...entry.origin }, signal: reader.signal, expiresAt, assertActive, dispose };
   }
 
   async stop(): Promise<void> {

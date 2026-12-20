@@ -950,9 +950,25 @@ function dropEmptyWorkspaceId(
   return rest;
 }
 
+function normalizeWorkspaceCliState(persisted: ProjectConfig["workspaces"][number]) {
+  const hasMalformedCliGeneration =
+    persisted.workspaceCliGeneration != null &&
+    !WorkspaceConfigSchema.shape.workspaceCliGeneration.safeParse(persisted.workspaceCliGeneration)
+      .success;
+  const hasMalformedTaskCli =
+    persisted.taskCli !== undefined &&
+    !WorkspaceConfigSchema.shape.taskCli.safeParse(persisted.taskCli).success;
+  if (!hasMalformedCliGeneration && !hasMalformedTaskCli) return persisted;
+  const workspace = { ...persisted };
+  if (hasMalformedCliGeneration) workspace.workspaceCliGeneration = null;
+  if (hasMalformedTaskCli) delete workspace.taskCli;
+  return workspace;
+}
+
 function normalizePersistedWorkspace(
-  workspace: ProjectConfig["workspaces"][number]
+  raw: ProjectConfig["workspaces"][number]
 ): ProjectConfig["workspaces"][number] {
+  const workspace = normalizeWorkspaceCliState(raw);
   const persisted = workspace as ProjectConfig["workspaces"][number] &
     Record<string, unknown> & {
       workflowSchedule?: unknown;
@@ -961,13 +977,6 @@ function normalizePersistedWorkspace(
   const hasBestOf = Object.hasOwn(persisted, "bestOf");
   // Children read experiments from ExperimentsService; a spawn-time snapshot must not linger.
   const hasLegacyTaskExperiments = Object.hasOwn(persisted, "taskExperiments");
-  const hasMalformedCliGeneration =
-    persisted.workspaceCliGeneration != null &&
-    !WorkspaceConfigSchema.shape.workspaceCliGeneration.safeParse(persisted.workspaceCliGeneration)
-      .success;
-  const hasMalformedTaskCli =
-    persisted.taskCli !== undefined &&
-    !WorkspaceConfigSchema.shape.taskCli.safeParse(persisted.taskCli).success;
   const hasMalformedTaskAttemptId =
     persisted.taskAttemptId !== undefined && !isTaskAttemptId(persisted.taskAttemptId);
   // A malformed removal marker (hand edit, corruption) is dropped rather than kept: every task
@@ -1007,8 +1016,6 @@ function normalizePersistedWorkspace(
     !hasLegacyWorkflowSchedule &&
     !hasBestOf &&
     !hasLegacyTaskExperiments &&
-    !hasMalformedCliGeneration &&
-    !hasMalformedTaskCli &&
     !hasMalformedTaskAttemptId &&
     !hasMalformedPendingRemoval &&
     !hasMalformedPendingArchive &&
@@ -1023,8 +1030,6 @@ function normalizePersistedWorkspace(
   const nextWorkspace = { ...persisted };
   delete nextWorkspace.workflowSchedule;
   delete nextWorkspace.taskExperiments;
-  if (hasMalformedCliGeneration) nextWorkspace.workspaceCliGeneration = null;
-  if (hasMalformedTaskCli) delete nextWorkspace.taskCli;
   if (hasMalformedPendingRemoval) delete nextWorkspace.pendingRemoval;
   if (hasMalformedPendingArchive) delete nextWorkspace.pendingArchive;
   if (hasMalformedTaskAttemptId) healMalformedTaskAttemptId(nextWorkspace);

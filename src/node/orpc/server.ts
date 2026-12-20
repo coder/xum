@@ -145,6 +145,9 @@ export interface OrpcServer {
 // --- Server Factory ---
 
 function formatHostForUrl(host: string): string {
+  // Wildcard addresses are not routable. Advertise loopback in the server URLs.
+  if (host === "0.0.0.0" || host === "::") return "127.0.0.1";
+
   const trimmed = host.trim();
 
   // IPv6 URLs must be bracketed: http://[::1]:1234
@@ -1959,9 +1962,7 @@ export async function createOrpcServer({
   }
   const actualPort = address.port;
 
-  // Wildcard addresses (0.0.0.0, ::) are not routable - convert to loopback for lockfile
-  const connectableHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
-  const connectableHostForUrl = formatHostForUrl(connectableHost);
+  const connectableHostForUrl = formatHostForUrl(host);
 
   return {
     httpServer,

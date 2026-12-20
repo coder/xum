@@ -13,7 +13,8 @@ import { workspaceToolProcedure } from "@/node/orpc/workspaceTool";
 import type { BashCallBridgeGrant, XumToolBridgeService } from "./xumToolBridgeService";
 
 /** Real RPC wire and CLI binding file. Stub the issuer and authentication, not the tool route. */
-export function serveTestTools(tools: XumToolBridgeService, home: string) {
+export function serveTestTools(tools: XumToolBridgeService, home: string, expiry?: () => number) {
+  const toolHandoffs: WorkspaceCliContext["toolHandoffs"] = new Map();
   const handler = new RPCHandler({ workspaceCli: { tool: workspaceToolProcedure } });
   const instanceId = randomUUID();
   const origins = new Map<string, WorkspaceCliContext["origin"]>();
@@ -28,9 +29,14 @@ export function serveTestTools(tools: XumToolBridgeService, home: string) {
     const context = {
       origin,
       tools,
+      toolHandoffs,
+      expiresAt: expiry?.(),
       accessSignal: access.signal,
       assertActive: () => access.signal.throwIfAborted(),
-    } satisfies Pick<WorkspaceCliContext, "origin" | "tools" | "assertActive" | "accessSignal">;
+    } satisfies Pick<
+      WorkspaceCliContext,
+      "origin" | "tools" | "assertActive" | "accessSignal" | "expiresAt" | "toolHandoffs"
+    >;
     handler
       .handle(request, response, { prefix: "/orpc", context: context as WorkspaceCliContext })
       .then(({ matched }) => {
@@ -110,7 +116,7 @@ export async function callTestTool(
   );
   for await (const event of events) {
     if ("notice" in event) onNotice?.(event.notice);
-    else return event;
+    else if ("ok" in event) return event;
   }
   throw new Error("missing tool answer");
 }

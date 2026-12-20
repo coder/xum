@@ -58,6 +58,31 @@ type Dispatch = (callbacks: CliCallbacks) => Promise<Accepted>;
 const isTerminal = (receipt: CliReceipt): receipt is CliOutcome =>
   receipt.state !== "queued" && receipt.state !== "running";
 
+function unknownRequest() {
+  return new ORPCError("CONFLICT", {
+    message: "Request outcome unknown. The command was not repeated.",
+  });
+}
+
+function requestWorkspace(row: CliRequestRecord) {
+  return (
+    row.receipt?.workspaceId ??
+    (row.pending?.kind === "send" ? row.pending.input.workspaceId : undefined)
+  );
+}
+
+function advancesReceipt(
+  previous: CliReceipt | undefined,
+  next: CliReceipt,
+  messageId?: string
+): boolean {
+  if (!previous) return true;
+  if (isTerminal(previous)) return false;
+  if (previous.state === "running" && next.state === "queued") return false;
+  // Dispatch adds the engine message ID to an already running receipt.
+  return previous.state !== next.state || messageId != null;
+}
+
 /** A request belongs to the installation, not the connection that is watching it.
  * The endpoint owner is the sole writer. The task / turn still owns execution. */
 export class CliReceipts {
@@ -145,15 +170,10 @@ export class CliReceipts {
     await this.writes.withLock(id, async () => {
       const row = await this.read(id);
       if (!row) throw new ORPCError("NOT_FOUND", { message: "CLI request not found" });
-      const previous = row.receipt;
-      const target =
-        previous?.workspaceId ??
-        (row.pending?.kind === "send" ? row.pending.input.workspaceId : undefined);
+      const target = requestWorkspace(row);
       if (target != null && next.workspaceId !== target)
         throw new Error("CLI request target changed");
-      if (previous && isTerminal(previous)) return;
-      if (previous?.state === "running" && next.state === "queued") return;
-      if (previous?.state === next.state && messageId == null) return;
+      if (!advancesReceipt(row.receipt, next, messageId)) return;
       await this.persist(id, {
         ...row,
         receipt: next,
@@ -167,22 +187,24 @@ export class CliReceipts {
     const row = await this.read(id);
     if (!row) throw new ORPCError("NOT_FOUND", { message: "CLI request not found" });
     if (row.receipt && isTerminal(row.receipt)) return row.receipt;
-    if (row.owner !== this.owner) {
-      const result = await this.recover?.(row);
-      if (result) {
-        if (isTerminal(result)) await this.finish(result);
-        return result;
-      }
-      if (row.receipt)
-        return {
-          ...row.receipt,
-          state: "unknown",
-          error: "The server restarted without proof of completion. The command was not repeated.",
-        };
-    } else if (row.receipt) return row.receipt;
-    throw new ORPCError("CONFLICT", {
-      message: "Request outcome unknown. The command was not repeated.",
-    });
+    if (row.owner !== this.owner) return this.recoverStatus(row);
+    if (row.receipt) return row.receipt;
+    throw unknownRequest();
+  }
+
+  private async recoverStatus(row: CliRequestRecord): Promise<CliReceipt> {
+    const result = await this.recover?.(row);
+    if (result) {
+      if (isTerminal(result)) await this.finish(result);
+      return result;
+    }
+    if (row.receipt)
+      return {
+        ...row.receipt,
+        state: "unknown",
+        error: "The server restarted without proof of completion. The command was not repeated.",
+      };
+    throw unknownRequest();
   }
 
   async *follow(id: string, signal: AbortSignal): AsyncGenerator<CliReceipt> {

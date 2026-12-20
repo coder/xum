@@ -32,25 +32,34 @@ export async function createCliTask(
   return { workspaceId, state };
 }
 
+// A live workspace turn takes input through the ordinary send path. Only the task
+// scheduler can splice a queued prompt or reactivate a finished child.
+function cliGuidanceOwner(task: ReturnType<typeof findWorkspaceEntry>): string | undefined {
+  const workspace = task?.workspace;
+  if (
+    !workspace?.parentWorkspaceId ||
+    isActiveWorkspaceTurnTaskStatus(workspace.taskExecutionStatus)
+  )
+    return undefined;
+  if (workspace.taskStatus === "starting")
+    throw new ORPCError("BAD_REQUEST", { message: "Task is starting. Wait for the first turn." });
+  return workspace.taskStatus == null ? undefined : workspace.parentWorkspaceId;
+}
+
 export async function sendCliTaskMessage(
   services: Pick<CliServices, "taskService" | "config">,
   input: CliSendInput,
   origin: CliOrigin,
   callbacks: CliCallbacks
 ): Promise<"queued" | "running" | undefined> {
-  const task = findWorkspaceEntry(
-    services.config.loadConfigOrDefault(),
-    input.workspaceId
-  )?.workspace;
-  if (!task?.parentWorkspaceId || isActiveWorkspaceTurnTaskStatus(task.taskExecutionStatus))
-    return undefined;
-  if (task.taskStatus === "starting")
-    throw new ORPCError("BAD_REQUEST", { message: "Task is starting. Wait for the first turn." });
-  if (task.taskStatus == null) return undefined;
+  const ownerId = cliGuidanceOwner(
+    findWorkspaceEntry(services.config.loadConfigOrDefault(), input.workspaceId)
+  );
+  if (!ownerId) return undefined;
   // The owner controls scheduling only. A different sender's words and identity are
   // carried in the untrusted payload, never in an ancestor-authored instruction.
   const result = await services.taskService.sendCliTaskGuidance(
-    task.parentWorkspaceId,
+    ownerId,
     input,
     origin,
     callbacks.assertActive

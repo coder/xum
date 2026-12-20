@@ -4800,12 +4800,13 @@ export class AgentSession {
       return Err(createUnknownSendMessageError(SESSION_SHUTDOWN_SEND_BLOCKED_MESSAGE));
     if (internal?.preparation)
       return this.prepareMessage(message, options, internal, internal.preparation);
+    const acceptanceOrigin = internal?.acceptanceOrigin ?? "manual";
     if (!internal?.readCompactionAdmission) {
       const admission = internal?.recoveryReplacement
         ? Promise.resolve(Ok(internal.recoveryReplacement))
         : this.historyService.captureCompactionReplacement(this.workspaceId, {
             onRepaired: () => this.clearUsageState(),
-            replaceUnreadable: (internal?.acceptanceOrigin ?? "manual") === "manual",
+            replaceUnreadable: acceptanceOrigin === "manual",
           });
       internal = { ...internal, readCompactionAdmission: () => admission };
     }
@@ -4813,15 +4814,13 @@ export class AgentSession {
     // PREPARING or exits: an auto-retry whose backoff ends meanwhile defers instead of moving the
     // turn under the send. Only user sends: their acceptance cancels the pending retry anyway.
     const releaseManualPreflight =
-      internal?.synthetic !== true && (internal?.acceptanceOrigin ?? "manual") === "manual"
+      internal?.synthetic !== true && acceptanceOrigin === "manual"
         ? this.beginManualSendPreflight()
         : undefined;
     const attempt: PreparationAttempt = {
       intent: "send",
-      acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
-      compactionAdmissionStale: this.captureCompactionAdmission(
-        internal?.acceptanceOrigin ?? "manual"
-      ),
+      acceptanceOrigin,
+      compactionAdmissionStale: this.captureCompactionAdmission(acceptanceOrigin),
       owner: internal?.turnReservation,
       expectedTurn: this.coordinator.turnId,
       outcome: "preparing",
@@ -8695,15 +8694,16 @@ export class AgentSession {
   }): Promise<AgentSessionInterruptResult> {
     this.assertNotDisposed("interruptStream");
     this.abortTurnStopHooksOnHardStop(options);
+    const { soft, abandonPartial, sendQueuedImmediately, preserveCompactionIntent } = options ?? {};
     const settled = Promise.withResolvers<boolean>();
     const initiallySettled = Promise.withResolvers<Result<void>>();
     let physicallyStopped = false;
     let settledCapture: CompactionReplacementCapture | undefined;
-    const preserveQueue = options?.sendQueuedImmediately
+    const preserveQueue = sendQueuedImmediately
       ? this.messageQueue.captureReceiptedQueue()
       : undefined;
     const cancellation =
-      options?.soft || options?.preserveCompactionIntent
+      soft || preserveCompactionIntent
         ? undefined
         : this.cancelCompaction(false, settled.promise, {
             onCaptured: (capture) => {
@@ -8737,7 +8737,7 @@ export class AgentSession {
     const deferred = cancellation && options?.deferCompactionSettlement;
     const generation = this.compactionStopGeneration;
     // Physical Stop can acknowledge startup abort delivery before that original producer exits.
-    const producerCompletion = this.coordinator.captureInterruptSettlement(options?.soft, true);
+    const producerCompletion = this.coordinator.captureInterruptSettlement(soft, true);
     let producerSettled = producerCompletion === undefined;
     producerCompletion?.then(
       () => {
@@ -8827,8 +8827,8 @@ export class AgentSession {
     // renderer before replacement PREPARING invalidates its operation identity.
     // Startup edits must still preempt a blocked envelope; soft stop only requests
     // a future boundary, so neither joins policy here.
-    const interruptedPolicy = this.coordinator.captureInterruptSettlement(options?.soft);
-    this.contextController.onUserInterrupt({ abandonPartial: options?.abandonPartial === true });
+    const interruptedPolicy = this.coordinator.captureInterruptSettlement(soft);
+    this.contextController.onUserInterrupt({ abandonPartial: abandonPartial === true });
 
     // Explicit user interruption should immediately stop any pending auto-retry loop. Abandon,
     // not a bare cancel: a Stop that also disables auto-retry starts its opt-out before this
@@ -8836,7 +8836,7 @@ export class AgentSession {
     // finds no retry left and stays silent. The renderer must still leave its countdown.
     this.retryManager.abandon("user_interrupt");
 
-    if (options?.soft !== true) {
+    if (soft !== true) {
       this.queuedProviderToolEndAbortInFlight = false;
       this.activeToolCallIds.clear();
     }
@@ -9006,11 +9006,10 @@ export class AgentSession {
     // Re-read at every pre-stream checkpoint below: dispose or shutdown can land while a
     // recovery-initiated stream (which carries no abortSignal) awaits commitPartial, file-change
     // detection, or history reads, and must not reach the provider afterwards.
+    const isTurnLive = () =>
+      this.coordinator.isCurrentTurn(turn) && !this.coordinator.closing && !abortSignal?.aborted;
     const isStreamStartAborted = (): boolean =>
-      preparation?.compactionAdmissionStale() === true ||
-      !this.coordinator.isCurrentTurn(turn) ||
-      this.coordinator.closing ||
-      abortSignal?.aborted === true;
+      preparation?.compactionAdmissionStale() === true || !isTurnLive();
 
     if (isStreamStartAborted()) {
       return Ok(undefined);
@@ -9568,32 +9567,12 @@ export class AgentSession {
         this.adoptEvaluatorGoalCharge(preparation);
         // An already-resolved handle can launch recovery synchronously. Release the
         // valid edit's history exclusion first; canceled startup keeps it through its callback.
-        if (
-          this.coordinator.isCurrentTurn(turn) &&
-          !this.coordinator.closing &&
-          !abortSignal?.aborted
-        )
-          this.releasePreparationEdit(preparation);
+        if (isTurnLive()) this.releasePreparationEdit(preparation);
       }
-      // A raw workspace event can be late, or belong to a retry. Hand the sender only the
-      // engine promise for this preparation, and join its bookkeeping before terminal policy.
-      const handle = streamResult.data;
-      const receipt = preparation?.cliReceipt?.onDispatch?.(handle).catch((error: unknown) => {
-        log.error("Send receipt failed", {
-          requestId: preparation.cliReceipt?.requestId,
-          workspaceId: this.workspaceId,
-          error: getErrorMessage(error),
-        });
+      const handle = this.joinSendReceipt(streamResult.data, preparation?.cliReceipt);
+      this.coordinator.consumeCompletion(operation, handle).catch((error: unknown) => {
+        log.error("Failed to consume turn completion", { error: getErrorMessage(error) });
       });
-      const completion =
-        receipt == null
-          ? handle.completion
-          : Promise.all([handle.completion, receipt]).then(([result]) => result);
-      this.coordinator
-        .consumeCompletion(operation, { messageId: handle.messageId, completion })
-        .catch((error: unknown) => {
-          log.error("Failed to consume turn completion", { error: getErrorMessage(error) });
-        });
       completionTransferred = true;
       return Ok(undefined);
     } finally {
@@ -9601,6 +9580,23 @@ export class AgentSession {
       // failures. A delivered handle keeps ownership through independent engine + policy completion.
       if (!completionTransferred) this.coordinator.finishStartup(operation);
     }
+  }
+
+  // A workspace event can be late or belong to a retry. Hand the sender only this preparation's
+  // engine promise, and join its bookkeeping before terminal policy.
+  private joinSendReceipt(handle: TurnStreamHandle, receipt?: CliSendReceipt): TurnStreamHandle {
+    const dispatched = receipt?.onDispatch?.(handle).catch((error: unknown) => {
+      log.error("Send receipt failed", {
+        requestId: receipt.requestId,
+        workspaceId: this.workspaceId,
+        error: getErrorMessage(error),
+      });
+    });
+    if (dispatched == null) return handle;
+    return {
+      messageId: handle.messageId,
+      completion: Promise.all([handle.completion, dispatched]).then(([result]) => result),
+    };
   }
 
   private resolveCompactionRequest(
@@ -12894,9 +12890,15 @@ export class AgentSession {
       // consume a replacement entry or notify callbacks already handled by queue removal.
       if (this.messageQueue.peekNext()?.identity !== candidate.identity) return Ok(undefined);
       attempt.queued = true;
-      const { entryId, message, options, internal, enqueuedAtMs } = this.messageQueue.dequeueNext();
+      const {
+        entryId,
+        message,
+        options,
+        internal = {},
+        enqueuedAtMs,
+      } = this.messageQueue.dequeueNext();
       // Synchronously with the dequeue: the entry's ids stay pending (getPendingSendIds).
-      attempt.sendIdentities = internal?.sendIdentities;
+      attempt.sendIdentities = internal.sendIdentities;
       // Admission transfers the cut to this turn; streamStarted or this attempt's failure
       // settlement records the outcome (see QueueCutReceipt).
       const receipt = entryId != null ? this.queueCutReceipts.get(entryId) : undefined;
@@ -12909,9 +12911,9 @@ export class AgentSession {
         read: candidate.inputForRestore,
         readSend: candidate.sendForRestore,
       };
-      attempt.acceptanceOrigin = internal?.acceptanceOrigin ?? "manual";
-      attempt.onFailure = internal?.onAcceptedPreStreamFailure;
-      attempt.cliReceipt = internal?.cliReceipt;
+      attempt.acceptanceOrigin = internal.acceptanceOrigin ?? "manual";
+      attempt.onFailure = internal.onAcceptedPreStreamFailure;
+      attempt.cliReceipt = internal.cliReceipt;
       this.dispatchingQueuedEntry = true;
       this.dispatchingQueuedEntryMuxMetadata = options?.muxMetadata;
       this.preparingWorkspaceTurnMetadata = getWorkspaceTurnMuxMetadata(options?.muxMetadata);
@@ -12930,14 +12932,14 @@ export class AgentSession {
         attempt.compactionAdmissionStale = admission;
         attempt.queuedStopAdmission = stopAdmission;
         const captured = stopAdmission?.readCapture();
-        if (captured) internal?.refreshCompactionAdmission?.(admission, captured);
+        if (captured) internal.refreshCompactionAdmission?.(admission, captured);
         else if (!stopAdmission) {
           const fresh = await this.historyService.captureCompactionReplacement(this.workspaceId, {
             onRepaired: () => this.clearUsageState(),
-            replaceUnreadable: (internal?.acceptanceOrigin ?? "manual") === "manual",
+            replaceUnreadable: (internal.acceptanceOrigin ?? "manual") === "manual",
           });
           if (!fresh.success) return Err(createUnknownSendMessageError(fresh.error));
-          internal?.refreshCompactionAdmission?.(admission, fresh.data);
+          internal.refreshCompactionAdmission?.(admission, fresh.data);
         }
       }
       return this.sendMessage(message, options, {

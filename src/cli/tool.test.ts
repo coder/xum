@@ -564,3 +564,51 @@ describe("xum tool usage", () => {
     }
   });
 });
+
+test("a quiet tool renews its reader without a second dispatch or interrupt", async () => {
+  using dir = new DisposableTempDir("xum-tool-renewal");
+  const replacement = Promise.withResolvers<void>();
+  let readers = 0;
+  let calls = 0;
+  let interrupted = false;
+  const tools = new XumToolBridgeService({
+    xumHome: dir.path,
+    cliLaunch: SOURCE_CLI,
+    ops: {
+      whoami: async ({ signal }) => {
+        calls++;
+        signal.addEventListener("abort", () => {
+          interrupted = true;
+        });
+        await replacement.promise;
+        return { answer: "done" };
+      },
+    },
+  });
+  const server = serveTestTools(tools, dir.path, () => {
+    if (++readers === 1) return Date.now() + 60_000;
+    replacement.resolve();
+    return Date.now() + 3_600_000;
+  });
+  try {
+    const turn = tools.forTurn({ workspaceId: "ws-renew", messageId: "m", agentId: "exec" });
+    turn.publishTools({});
+    const grant = await turn.bash.openCall("bash");
+    if (!grant) throw new Error("missing tool grant");
+    let output = "";
+    const code = await main(["whoami"], grant.env, {
+      stdout: { write: (text: string) => ((output += text), true) },
+      stderr: { write: () => true },
+      stdin: [],
+    });
+    expect(code).toBe(0);
+    expect(JSON.parse(output)).toEqual({ answer: "done" });
+    expect(readers).toBe(2);
+    expect(calls).toBe(1);
+    expect(interrupted).toBe(false);
+  } finally {
+    replacement.resolve();
+    server.close();
+    await tools.stop();
+  }
+});
