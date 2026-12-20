@@ -400,7 +400,7 @@ private struct WorkspaceListRow: View {
         }
             .accessibilityLabel(rowView.accessibilityText)
             .modifier(WorkspaceRow.Chrome(sidebar: sidebar, selected: selected, minHeight: tree != nil ? 48 : w.isScratch ? 52 : 62))
-            .hoverEffect(.highlight)
+            .hoverEffect(.automatic)
             .modifier(TreeSeparator(inTree: tree != nil, hasChildren: tree == nil && disclosure?.expanded == true, endsTree: endsTree))
             .workspaceSwipeActions(w, unread: selected ? nil : unread)
             .contextMenu {
@@ -558,13 +558,16 @@ struct WorkspaceRow: View {
 
         func body(content: Content) -> some View {
             if sidebar {
+                let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
                 content
                     .padding(.horizontal, 12)
-                    .frame(minHeight: 52)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    // The preview alone can cover the padding while the trackpad still misses it.
+                    .contentShape([.interaction, .hoverEffect], shape)
                     .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
                     .listRowSeparator(.hidden)
                     .listRowBackground(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        shape
                             // The web marks the current chat with `surface-quaternary` at 50%.
                             .fill(selected ? XumColor.surfaceQuaternary.opacity(0.5) : .clear)
                             .padding(.horizontal, 8)

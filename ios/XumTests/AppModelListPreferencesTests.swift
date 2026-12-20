@@ -43,6 +43,21 @@ struct AppModelListPreferencesTests {
         while !until(), Date() < end { try? await Task.sleep(nanoseconds: 10_000_000) }
     }
 
+    @Test func fallbackSelectionFollowsThePublishedListOrder() async throws {
+        let m = model(ConfigBackend())
+        let list = try #require(m.list)
+        list.stop()
+        list.preferences.flat = true
+        for id in ["a", "b"] { list.upsert(try #require(Workspace(json: workspaceJSON(id)))) }
+        #expect(m.shownWorkspaceId == "a")
+
+        // Activity arrives before the list publishes the new row order.
+        await list.applyActivity(["type": "activity", "workspaceId": "b", "activity": ["recency": 1, "streaming": false]])
+        #expect(m.shownWorkspaceId == "a")
+        list.syncRows()
+        #expect(m.shownWorkspaceId == "b")
+    }
+
     @Test func aConfigChangeMadeElsewhereReachesTheListAndSettings() async throws {
         let backend = ConfigBackend()
         let m = model(backend)

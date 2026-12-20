@@ -138,8 +138,10 @@ final class AppModel {
     /// Regular layout never shows an empty detail once the list loads: it falls back to the top row,
     /// also when the selected workspace is gone (archived or removed elsewhere).
     var shownWorkspaceId: String? {
-        if let id = selectedWorkspaceId, list?.loaded != true || list?.workspace(id) != nil { return id }
-        return list?.sections.first?.allItems.first?.id
+        // Each sidebar row reads this while scrolling. Use the published order, not a fresh sort.
+        if let id = selectedWorkspaceId, list?.loaded != true || list?.workspaceIds.contains(id) == true { return id }
+        let first = list?.listSections.first
+        return first?.items.first?.id ?? first?.tiers.first?.items.first?.id
     }
 
     /// Composer defaults (the server stores per-workspace settings; these seed new chats).
