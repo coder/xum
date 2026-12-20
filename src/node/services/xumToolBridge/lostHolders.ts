@@ -1,5 +1,5 @@
 /**
- * Holders lost to a Xum restart (bash-only experiment). A blocking `xum tool` call holds the
+ * Holders lost to a restart during an upgrade. Legacy blocking `xum tool` calls held the
  * output of the children it runs or waits on (bridgedHolders.ts), and its CLI dies with the Xum
  * process: the shell's redirection of that output is gone. Such a call never gets an end row in
  * its side log (a crash writes none, and a stop leaves it out: XumToolBridgeService.beginShutdown),
@@ -171,7 +171,7 @@ function codeSpan(text: string): string {
 }
 
 function reattachLine(child: LostHolderChild): string {
-  const send = `xum tool task_send_message --task_id ${child.taskId} --wait --message '${RESUME_MESSAGE}'`;
+  const send = `xum send ${child.taskId} --wait '${RESUME_MESSAGE}'`;
   // Security: the title is a model's tool input, so it is shown as quoted data, never as prose.
   const name = `- ${child.taskId} (title ${codeSpan(child.title.slice(0, TITLE_PREVIEW_CHARS))})`;
   const target = child.command?.target;

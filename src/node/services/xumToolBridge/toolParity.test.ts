@@ -74,17 +74,19 @@ test("bash-only exposes the flat tools and their input contracts, directly or th
     "propose_status",
     "tool_catalog_search",
   ]);
-  // Plan agents run flat, so propose_plan has no bash-only counterpart.
-  const expected = Object.keys(flat).filter((name) => name !== "propose_plan");
+  // Plan agents run flat. Workspace operations use the shared CLI rather than xum tool.
+  const workspaceCommands = ["task", "task_send_message", "task_remove"];
+  for (const name of workspaceCommands) expect(flat[name]).toBeDefined();
+  const expected = Object.keys(flat).filter(
+    (name) => name !== "propose_plan" && !workspaceCommands.includes(name)
+  );
   expect([...new Set([...Object.keys(modelTools), ...commands])].sort()).toEqual(expected.sort());
 
   for (const name of expected) {
     const reference = await modelSchema(name, flat[name]);
     const properties = { ...reference.properties };
     // The shell handles backgrounding for blocking CLI calls.
-    if (["task", "workflow_run", "workflow_resume"].includes(name))
-      delete properties.run_in_background;
-    if (name === "task_send_message") properties.wait = { type: "boolean" };
+    if (["workflow_run", "workflow_resume"].includes(name)) delete properties.run_in_background;
     if (name === "bash") {
       properties.command = properties.script;
       properties.description = properties.display_name;

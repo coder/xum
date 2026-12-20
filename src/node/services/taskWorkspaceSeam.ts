@@ -23,6 +23,7 @@ import type { JobActivity } from "@/node/utils/processGroupActivity";
 import type { RetiredExitWake } from "@/node/services/bashMonitorWakeReconciler";
 import type { StreamErrorRecoveryOutcome } from "@/node/services/agentSession";
 import type { TurnId } from "@/node/services/turnCoordinator";
+import type { TurnStreamHandle } from "./streamManager";
 import type { SendIdentity } from "@/node/services/sendIds";
 import type { RuntimeConfig } from "@/common/types/runtime";
 import type {
@@ -57,7 +58,10 @@ import type {
   TaskIsolation,
   TaskWorkspaceLifecycleToolTargetResultSchema,
 } from "@/common/utils/tools/toolDefinitions";
-import type { WorkspaceTurnTaskStatus } from "@/node/services/taskHandleStore";
+import type {
+  WorkspaceTurnTaskHandleRecord,
+  WorkspaceTurnTaskStatus,
+} from "@/node/services/taskHandleStore";
 
 /**
  * One-directional service ports keep task and workspace orchestration from depending on each
@@ -86,6 +90,8 @@ export interface ResolvedWorkspaceAiSettings {
 export type WorkspaceLifecycleResult = z.infer<typeof TaskWorkspaceLifecycleToolTargetResultSchema>;
 
 export interface TaskCreateArgs {
+  /** Direct CLI creation only. The parent is a scheduler owner, not necessarily the sender. */
+  cli?: { requestId: string; senderWorkspaceId?: string; assertActive?: () => void };
   parentWorkspaceId: string;
   kind: TaskKind;
   /** Preferred identifier (matches agent definition id). */
@@ -398,7 +404,17 @@ export interface WorkspaceLiveActivity {
 /** Who requested acceptance, independent of transcript visibility and provider billing. */
 export type TurnAcceptanceOrigin = "manual" | "automatic";
 
+export interface CliSendReceipt {
+  requestId: string;
+  /** Task guidance settles with the task. Ordinary sends follow their own engine turn. */
+  onDispatch?: (handle: TurnStreamHandle) => Promise<void>;
+}
+
 export interface SendMessageInternalOptions {
+  /** Recheck submission authority at handoff. A queued turn outlives its submitting connection. */
+  assertSubmissionActive?: () => void;
+  /** A receipted send owns one dispatch, never a composer draft. Observe its exact engine handle. */
+  cliReceipt?: CliSendReceipt;
   /**
    * Set only by the artifact-interaction sender (Artifacts M5b). Generic sends refuse
    * `muxMetadata.artifactInteraction`, so the "from artifact" label cannot be spoofed.
@@ -1092,6 +1108,7 @@ export interface AgentTaskIntegration {
 }
 
 export interface WorkspaceTurnTaskHost {
+  settleCliTaskTurn?(record: WorkspaceTurnTaskHandleRecord): Promise<void>;
   acquireTaskCreationLock(): Promise<AsyncDisposable>;
   backgroundForegroundWaitIfQueued(
     shouldBackgroundOnQueuedMessage: boolean,

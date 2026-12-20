@@ -26,6 +26,11 @@ import { modelFacingToolOutput } from "@/node/utils/messages/stripWorkflowRunRec
 import { BRIDGED_OPEN_WORK_MAX } from "./bridgedOpenWork";
 
 const NOT_BRIDGED: ReadonlySet<string> = new Set([
+  // The workspace CLI handles these. Listing, awaiting and stopping also serve background
+  // shells, durable watchers and workflows, which are not workspaces.
+  "task",
+  "task_send_message",
+  "task_remove",
   // bash runs `xum tool`; it cannot invoke itself through the bridge.
   "bash",
   // Flat-mode features: plan mode and tool search (the bridge serves every tool, and activating
@@ -91,13 +96,10 @@ export function bridgedToolDescription(tool: Tool): string {
   return typeof tool.description === "string" ? tool.description : "";
 }
 
-const WORKFLOW_NOTE = `Through \`xum tool\` it blocks until the run ends: it prints \`run_id\`, \`status\` and the result, and exits 1 unless the run completed. Killing the command interrupts the run. An open run counts as one of the ${BRIDGED_OPEN_WORK_MAX} children and workflow runs that bridged calls in one workspace keep open at most.`;
+const WORKFLOW_NOTE = `Through \`xum tool\` it blocks until the run ends: it prints \`run_id\`, \`status\` and the result, and exits 1 unless the run completed. Killing the command interrupts the run. An open run counts as one of the ${BRIDGED_OPEN_WORK_MAX} workflow runs that bridged calls in one workspace keep open at most.`;
 
 /** How a blocking call answers through the CLI, which its flat description does not say. */
 const BLOCKING_NOTES: Partial<Record<string, string>> = {
-  task: `Through \`xum tool\` it blocks until every report: it prints \`task_id: <id>\` and the report for each task, and exits 1 when a task fails. Killing the command stops its tasks. Bridged calls in one workspace keep at most ${BRIDGED_OPEN_WORK_MAX} children and workflow runs open at once: a call past that exits 1 before it starts anything, so wait for reports first.`,
-  task_send_message:
-    "Through `xum tool`, the answer to a message for your own descendant reaches you only through a call that prints it. With `--wait` the send is that call: it wakes an idle child, blocks until the child's answer and prints it as `task_id: <id>` and the report, so redirect it to keep it with the child's output (`>> out.md 2>&1`, async_after_ms 0). Messages sent while the child runs one turn all join that turn, and each waiting send prints that turn's final reply. Without `--wait` it prints the delivery at once, and only while another `xum tool` call (the `task` that runs the child, or a waiting send) holds the child's output; otherwise it is refused. Killing a waiting command stops the child.",
   workflow_run: WORKFLOW_NOTE,
   workflow_resume: WORKFLOW_NOTE,
 };
@@ -311,42 +313,9 @@ function jsonAnswer(output: SdkModelOutput, isError: boolean): BridgedToolCallAn
   return { format: "json", isError: isError || isFailedOutput(output), value };
 }
 
-/** A report as a shell reads it: its task ID on the first line, then the report itself. */
-function reportBlock(taskId: string, reportMarkdown: string): string {
-  return `task_id: ${taskId}\n${reportMarkdown}`;
-}
-
-function completedReports(output: Record<string, unknown>): string | undefined {
-  if (typeof output.taskId === "string" && typeof output.reportMarkdown === "string") {
-    return reportBlock(output.taskId, output.reportMarkdown);
-  }
-  if (!Array.isArray(output.reports)) return undefined;
-  return output.reports
-    .filter(isPlainObject)
-    .map((report) => reportBlock(String(report.taskId), String(report.reportMarkdown)))
-    .join("\n\n");
-}
-
-/**
- * The text answers of the calls that wait on a child task or a workflow run: the reports or the
- * run's result, and a failure (exit 1) for anything that did not complete.
- */
 const BLOCKING_ANSWERS: Partial<
   Record<string, (output: unknown) => { text: string; isError: boolean } | undefined>
 > = {
-  task: (output) => {
-    if (!isPlainObject(output)) return undefined;
-    const reports = output.status === "completed" ? completedReports(output) : undefined;
-    return reports !== undefined
-      ? { text: reports, isError: false }
-      : { text: JSON.stringify(output), isError: true };
-  },
-  // A send that does not wait answers with its delivery status, as any tool result.
-  task_send_message: (output) => {
-    const reports =
-      isPlainObject(output) && output.status === "reported" ? completedReports(output) : undefined;
-    return reports !== undefined ? { text: reports, isError: false } : undefined;
-  },
   workflow_run: workflowAnswer,
   workflow_resume: workflowAnswer,
 };
@@ -409,8 +378,8 @@ function isErrorResult(output: unknown): boolean {
 }
 
 /**
- * The task tools' failure statuses: at the top (task_send_message, task_retitle) or per target in
- * `results` (task_workspace_lifecycle, task_remove), where one failed target fails the call as a
+ * The task tools' failure statuses: at the top (task_retitle) or per target in
+ * `results` (task_workspace_lifecycle), where one failed target fails the call as a
  * shell command with one bad argument does.
  */
 const FAILURE_STATUSES: ReadonlySet<unknown> = new Set([

@@ -1,3 +1,4 @@
+import { WORKSPACE_BINDINGS_DIR } from "@/common/workspaceBinding";
 import {
   resolveAgentSandboxSettings,
   type AgentSandboxPatch,
@@ -35,8 +36,15 @@ export class AgentSandboxService {
     private readonly config: Config,
     options: { privateConfigRoot?: string } = {}
   ) {
-    this.hiddenFiles =
-      options.privateConfigRoot === undefined ? [] : privateConfigFiles(options.privateConfigRoot);
+    this.hiddenFiles = [
+      ...privateWorkspaceFiles(config.rootDir),
+      ...(options.privateConfigRoot === undefined
+        ? []
+        : [
+            ...privateConfigFiles(options.privateConfigRoot),
+            ...privateWorkspaceFiles(options.privateConfigRoot),
+          ]),
+    ];
   }
 
   async start(): Promise<void> {
@@ -92,6 +100,10 @@ export class AgentSandboxService {
       log.warn("The agent sandbox could not start", { reason: getErrorMessage(error) });
     }
   }
+}
+
+function privateWorkspaceFiles(rootDir: string): string[] {
+  return [path.join(rootDir, WORKSPACE_BINDINGS_DIR), path.join(rootDir, "cli-requests")];
 }
 
 /** Also the temp files that writeFileAtomic() renames over each one, and config.json's backups. */

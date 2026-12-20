@@ -109,6 +109,7 @@ import {
   DelegatedCreationMarkSchema,
   PendingArchiveSchema,
   PendingRemovalSchema,
+  WorkspaceConfigSchema,
 } from "@/common/schemas/project";
 import { sanitizeLaunchToolPolicy } from "@/common/utils/tools/launchToolPolicyRecord";
 import {
@@ -949,9 +950,25 @@ function dropEmptyWorkspaceId(
   return rest;
 }
 
+function normalizeWorkspaceCliState(persisted: ProjectConfig["workspaces"][number]) {
+  const hasMalformedCliGeneration =
+    persisted.workspaceCliGeneration != null &&
+    !WorkspaceConfigSchema.shape.workspaceCliGeneration.safeParse(persisted.workspaceCliGeneration)
+      .success;
+  const hasMalformedTaskCli =
+    persisted.taskCli !== undefined &&
+    !WorkspaceConfigSchema.shape.taskCli.safeParse(persisted.taskCli).success;
+  if (!hasMalformedCliGeneration && !hasMalformedTaskCli) return persisted;
+  const workspace = { ...persisted };
+  if (hasMalformedCliGeneration) workspace.workspaceCliGeneration = null;
+  if (hasMalformedTaskCli) delete workspace.taskCli;
+  return workspace;
+}
+
 function normalizePersistedWorkspace(
-  workspace: ProjectConfig["workspaces"][number]
+  raw: ProjectConfig["workspaces"][number]
 ): ProjectConfig["workspaces"][number] {
+  const workspace = normalizeWorkspaceCliState(raw);
   const persisted = workspace as ProjectConfig["workspaces"][number] &
     Record<string, unknown> & {
       workflowSchedule?: unknown;
@@ -4824,6 +4841,12 @@ export class Config {
     }
   }
 
+  /** Indexed row for hot read-only checks. Only a durable id may authorize a workspace. */
+  findRegisteredWorkspace(workspaceId: string, snapshot: ProjectsConfig) {
+    this.ensureWorkspaceIndex(snapshot);
+    return this.workspaceIndex.get(workspaceId);
+  }
+
   /**
    * This installation's identity (installationIdentity.ts), created on first use under this
    * config's root. Rejects with InstallationIdentityError when the file is unusable.
@@ -4885,8 +4908,7 @@ export class Config {
   } | null {
     const config = this.loadConfigOrDefault({ throwOnError: options?.throwOnError });
 
-    this.ensureWorkspaceIndex(config);
-    const indexed = this.workspaceIndex.get(workspaceId);
+    const indexed = this.findRegisteredWorkspace(workspaceId, config);
     if (indexed) {
       const { projectPath, workspace } = indexed;
       const attributionProjectPath = workspace.projects?.[0]?.projectPath ?? projectPath;
@@ -5939,6 +5961,10 @@ export class Config {
         const existing = project.workspaces[existingIndex];
         project.workspaces[existingIndex] = {
           ...workspaceEntry,
+          // A stale metadata write must not undo archive or revive a retired CLI binding.
+          archivedAt: existing.archivedAt,
+          unarchivedAt: existing.unarchivedAt,
+          workspaceCliGeneration: existing.workspaceCliGeneration,
           taskAttemptId: existing.taskAttemptId,
           taskAttemptUnproven: existing.taskAttemptUnproven,
           // Backend-owned (CREATOR_WORKSPACE_ID_DESCRIPTION): kept from the row, so a metadata
@@ -5949,6 +5975,7 @@ export class Config {
           inheritedMessagingIsolation: existing.inheritedMessagingIsolation,
           // Server-owned, not part of WorkspaceMetadata (see TaskLaunchStart in taskService).
           taskPromptSendId: existing.taskPromptSendId,
+          taskCli: existing.taskCli,
           taskAttemptRetiredBy: existing.taskAttemptRetiredBy,
           taskTerminalFailure: existing.taskTerminalFailure,
           taskReservationTombstones: existing.taskReservationTombstones,

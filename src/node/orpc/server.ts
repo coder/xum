@@ -145,6 +145,9 @@ export interface OrpcServer {
 // --- Server Factory ---
 
 function formatHostForUrl(host: string): string {
+  // Wildcard addresses are not routable. Advertise loopback in the server URLs.
+  if (host === "0.0.0.0" || host === "::") return "127.0.0.1";
+
   const trimmed = host.trim();
 
   // IPv6 URLs must be bracketed: http://[::1]:1234
@@ -1189,7 +1192,11 @@ export async function createOrpcServer({
 
   // Version endpoint
   app.get("/version", (_req, res) => {
-    res.json({ ...VERSION, mode: "server" });
+    res.json({
+      ...VERSION,
+      mode: "server",
+      workspaceCliInstanceId: context.workspaceCli?.bindings.instanceId,
+    });
   });
 
   function getRequestIpAddress(
@@ -1656,6 +1663,13 @@ export async function createOrpcServer({
     interceptors: [onError(onOrpcError)],
   });
 
+  const workspaceCli = context.workspaceCli;
+  if (workspaceCli) {
+    app.use("/orpc/workspaceCli", async (req, res) => {
+      await workspaceCli.handle(req, res, getDirectAppProxyHandlerPrefix(req, "/orpc"), authToken);
+    });
+  }
+
   // Mount ORPC handler on /orpc and all subpaths
   app.use("/orpc", async (req, res, next) => {
     const { matched } = await orpcHandler.handle(req, res, {
@@ -1948,9 +1962,7 @@ export async function createOrpcServer({
   }
   const actualPort = address.port;
 
-  // Wildcard addresses (0.0.0.0, ::) are not routable - convert to loopback for lockfile
-  const connectableHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
-  const connectableHostForUrl = formatHostForUrl(connectableHost);
+  const connectableHostForUrl = formatHostForUrl(host);
 
   return {
     httpServer,

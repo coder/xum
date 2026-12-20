@@ -11,6 +11,33 @@ describe("MessageQueue", () => {
     queue = new MessageQueue();
   });
 
+  it("keeps a person's receipted send manual but outside composer actions", () => {
+    const options = { model: "m", agentId: "exec" };
+    const send = { id: "srv-cli-two", digest: "digest" };
+    queue.add("one", options);
+    queue.add("two", options, {
+      sendIdentities: [send],
+      cliReceipt: { requestId: "two", onDispatch: () => Promise.resolve() },
+    });
+    queue.add("three", options);
+    expect(queue.getVisibleDisplayText()).toBe("one\nthree");
+    expect(queue.getInputForRestore()?.text).toBe("one\nthree");
+    expect(queue.getVisibleSendIds()).toEqual([]);
+    expect(queue.hasManualUserInput()).toBe(true);
+    expect(queue.setVisibleQueueDispatchMode("tool-end")).toBe(true);
+    expect(queue.dequeueNext().message).toBe("one");
+    expect(queue.dequeueNext().message).toBe("three");
+    expect(queue.hasManualUserInput()).toBe(true);
+    expect(queue.prioritizeNextUserEntry()).toBe(false);
+    expect(queue.peekNext()?.acceptanceOrigin).toBe("manual");
+    expect(queue.peekNext()?.inputForRestore()).toBeUndefined();
+    expect(queue.peekNext()?.sendForRestore()).toBeUndefined();
+    expect(queue.dequeueNext()).toMatchObject({
+      message: "two",
+      internal: { sendIdentities: [send], cliReceipt: { requestId: "two" } },
+    });
+  });
+
   describe("acceptance origin", () => {
     it.each([0, 1])("keeps every compaction probe on a batch (stale add=%s)", (staleAdd) => {
       const stale = [false, false];
@@ -1396,6 +1423,32 @@ describe("MessageQueue", () => {
       });
       expect(second.internal?.onCanceled).toBeUndefined();
       expect(second.internal?.onAcceptedPreStreamFailure).toBeUndefined();
+    });
+
+    it("retains the sender's receipt callbacks when reordering supersedes a CLI continuation", () => {
+      const onCanceled = () => undefined;
+      const onAcceptedPreStreamFailure = () => undefined;
+      const cliReceipt = { requestId: "peer" };
+      queue.add(
+        "Peer trigger",
+        { model: "gpt-4", agentId: "exec", muxMetadata: metadata },
+        {
+          synthetic: true,
+          agentInitiated: true,
+          workspaceTurnContinuation: true,
+          cliReceipt,
+          onCanceled,
+          onAcceptedPreStreamFailure,
+        }
+      );
+      queue.add("Send now", { model: "gpt-4", agentId: "exec" });
+      expect(queue.setVisibleQueueDispatchMode("tool-end")).toBe(true);
+      expect(queue.dequeueNext().message).toBe("Send now");
+      const peer = queue.dequeueNext();
+      expect(peer.options?.muxMetadata).toBeUndefined();
+      expect(peer.internal?.cliReceipt).toBe(cliReceipt);
+      expect(peer.internal?.onCanceled).toBe(onCanceled);
+      expect(peer.internal?.onAcceptedPreStreamFailure).toBe(onAcceptedPreStreamFailure);
     });
 
     it("should preserve an original queued workspace-turn prompt during reordering", () => {

@@ -66,8 +66,11 @@ export function bashOnlyWorkspaceInputOf(input: {
  * start its own CLI (the server bundle) gives bash no `xum`.
  */
 export function isBashOnlyWorkspace(input: BashOnlyWorkspaceInput): boolean {
+  return input.experimentEnabled && supportsWorkspaceCli(input);
+}
+
+export function supportsWorkspaceCli(input: BashOnlyWorkspaceInput): boolean {
   return (
-    input.experimentEnabled &&
     input.platform !== "win32" &&
     (input.runtimeType === "local" || input.runtimeType === "worktree") &&
     !input.sideChat &&

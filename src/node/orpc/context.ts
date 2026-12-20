@@ -1,3 +1,4 @@
+import type { WorkspaceCliHost } from "@/node/orpc/workspaceCliHost";
 import type { IJSRuntimeFactory } from "@/node/services/ptc/runtime";
 import type { RowTreeClient } from "@/node/orpc/staticWorkspaceView/rowTreeClient";
 import type { IncomingHttpHeaders } from "http";
@@ -77,6 +78,7 @@ import type { OrpcEffectServices } from "@/node/orpc/effectContext";
 export interface ORPCContext extends WithEffectContext<OrpcEffectServices> {
   /** Only `xum server` sets it: the static workspace view's row trees (workspace.history.tail). */
   rowTreeClient?: RowTreeClient;
+  workspaceCli?: WorkspaceCliHost;
   config: Config;
   sessionLocator: WorkspaceSessionLocator;
   providersConfigStore: ProvidersConfigStore;

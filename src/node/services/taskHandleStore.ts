@@ -96,6 +96,8 @@ export interface WorkspaceTurnTaskHandleRecord {
    * Missing/legacy records default to `blocking_until_terminal`.
    */
   attentionPolicy?: BackgroundWorkAttentionPolicy;
+  /** A CLI reactivation has its own destination, even when the original child reported to a parent. */
+  cliReceiptOnly?: true;
   /**
    * ISO timestamp set only after a terminal `notify_on_terminal` wake-up was
    * accepted/sent for this handle. Restart-safe one-shot dedupe: a present marker
@@ -158,6 +160,7 @@ const WorkspaceTurnTaskHandleRecordSchema = z
     recoveryAttempts: z.number().int().nonnegative().optional(),
     error: z.string().optional(),
     attentionPolicy: BackgroundWorkAttentionPolicySchema.optional(),
+    cliReceiptOnly: z.literal(true).optional(),
     directParentResultDeliveryRequiredAt: z.string().optional(),
     directParentResultDeliveredAt: z.string().optional(),
     terminalAttentionNotifiedAt: z.string().optional(),

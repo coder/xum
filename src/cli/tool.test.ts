@@ -1,13 +1,11 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { serveTestTools } from "@/node/services/xumToolBridge/workspaceTool.testHarness";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
-import * as http from "node:http";
-import type { AddressInfo } from "node:net";
 import * as path from "node:path";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { tool, type Tool } from "ai";
 import { z } from "zod";
-import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
 import { sanitizeMCPToolsForOpenAI } from "@/common/utils/tools/schemaSanitizer";
 import { createMCPClient, type MCPClientHandle } from "@/node/services/mcpClient";
 import { wrapMCPTools } from "@/node/services/mcpServerManager";
@@ -127,6 +125,7 @@ const throwing = tool({
 let home: DisposableTempDir;
 let work: DisposableTempDir;
 let bridge: XumToolBridgeService;
+let endpoint: ReturnType<typeof serveTestTools>;
 let mcp: MCPClientHandle;
 let env: NodeJS.ProcessEnv;
 let todoWrite: Tool;
@@ -180,6 +179,7 @@ beforeAll(async () => {
     ...mcpTools,
   };
   bridge = new XumToolBridgeService({ xumHome: home.path, cliLaunch: SOURCE_CLI });
+  endpoint = serveTestTools(bridge, home.path);
   const turn = bridge.forTurn({ workspaceId: "ws-cli", messageId: "msg-1", agentId: "exec" });
   turn.publishTools(turnTools);
   const grant = await turn.bash.openCall("call-1");
@@ -193,6 +193,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  endpoint.close();
   await bridge.stop();
   await mcp.close();
   work[Symbol.dispose]();
@@ -487,7 +488,7 @@ describe("xum tool", () => {
     expect((await xum(["list", "extra"])).code).toBe(2);
   });
 
-  test("a token serves only the tools of its own agent's turns", async () => {
+  test("an old bash trace cannot access a new agent’s tools", async () => {
     const run = async (grantEnv: Record<string, string> | undefined, args: string[]) => {
       let stdout = "";
       let stderr = "";
@@ -515,15 +516,14 @@ describe("xum tool", () => {
     exec.publishTools({ paged, failing });
     const leftover = await run(exploreCall?.env, ["paged", "--path", "a.md"]);
     expect(leftover.code).toBe(1);
-    expect(leftover.stderr).toContain("ran under the explore agent");
-    expect(leftover.stderr).toContain("now runs exec");
+    expect(leftover.stdout).toBe("");
     expect((await run(exploreCall?.env, ["list"])).code).toBe(1);
 
     const execCall = await exec.bash.openCall("exec-call");
     expect((await run(execCall?.env, ["list"])).stdout).toContain("failing");
   });
 
-  test("a revoked token fails every command with exit 1", async () => {
+  test("a revoked trace fails every command with exit 1", async () => {
     const turn = bridge.forTurn({ workspaceId: "ws-revoked", messageId: "msg-2", agentId: "exec" });
     turn.publishTools({ failing });
     const grant = await turn.bash.openCall("call-2");
@@ -543,94 +543,8 @@ describe("xum tool", () => {
   });
 });
 
-describe("xum tool against a bridge stand-in", () => {
-  const servers: http.Server[] = [];
-
-  afterEach(async () => {
-    await Promise.all(
-      servers.splice(0).map((server) => new Promise((resolve) => server.close(resolve)))
-    );
-  });
-
-  interface Received {
-    method?: string;
-    path?: string;
-    authorization?: string;
-  }
-
-  function listen(server: http.Server): Promise<number> {
-    return new Promise((resolve) => {
-      server.listen(0, "127.0.0.1", () => resolve((server.address() as AddressInfo).port));
-    });
-  }
-
-  function bridgeEnv(url: string): NodeJS.ProcessEnv {
-    return { [XUM_TOOL_URL_ENV]: url, [XUM_TOOL_TOKEN_ENV]: "xumtool_test" };
-  }
-
-  async function bridgeAnswering(
-    status: number,
-    body: string
-  ): Promise<{ env: NodeJS.ProcessEnv; received: Received[] }> {
-    const received: Received[] = [];
-    const server = http.createServer((req, res) => {
-      received.push({
-        method: req.method,
-        path: req.url,
-        authorization: req.headers.authorization,
-      });
-      req.resume();
-      req.on("end", () => {
-        res.writeHead(status, { "content-type": "application/json" });
-        res.end(body);
-      });
-    });
-    servers.push(server);
-    const port = await listen(server);
-    return { env: bridgeEnv(`http://127.0.0.1:${port}/workspaces/ws-a`), received };
-  }
-
-  test("posts the operation with the call's token and prints its result as JSON", async () => {
-    const stand = await bridgeAnswering(200, JSON.stringify({ ok: true, result: { id: "ws-a" } }));
-    const { code, stdout } = await xum(["whoami"], "", stand.env);
-    expect(code).toBe(0);
-    expect(JSON.parse(stdout)).toEqual({ id: "ws-a" });
-    expect(stand.received).toEqual([
-      { method: "POST", path: "/workspaces/ws-a/whoami", authorization: "Bearer xumtool_test" },
-    ]);
-  });
-
-  test("exits 1 with the bridge's reason when it refuses the call", async () => {
-    const reason = "the token was revoked";
-    const stand = await bridgeAnswering(
-      401,
-      JSON.stringify({ ok: false, error: { message: reason } })
-    );
-    const { code, stdout, stderr } = await xum(["whoami"], "", stand.env);
-    expect(code).toBe(1);
-    expect(stdout).toBe("");
-    expect(stderr).toContain(reason);
-  });
-
-  test("exits 1 with the HTTP status when the answer is not JSON", async () => {
-    const stand = await bridgeAnswering(502, "Bad Gateway");
-    const { code, stderr } = await xum(["list"], "", stand.env);
-    expect(code).toBe(1);
-    expect(stderr).toContain("502");
-  });
-
-  test("exits 1 when the bridge cannot be reached or is not configured", async () => {
-    const closed = http.createServer();
-    const port = await listen(closed);
-    await new Promise((resolve) => closed.close(resolve));
-    const unreachable = await xum(
-      ["list"],
-      "",
-      bridgeEnv(`http://127.0.0.1:${port}/workspaces/ws`)
-    );
-    expect(unreachable.code).toBe(1);
-    expect(unreachable.stdout).toBe("");
-
+describe("xum tool usage", () => {
+  test("outside a bash call the CLI fails without discovering a person’s server", async () => {
     const outsideBash = await xum(["list"], "", {});
     expect(outsideBash.code).toBe(1);
     expect(outsideBash.stdout).toBe("");
@@ -649,4 +563,52 @@ describe("xum tool against a bridge stand-in", () => {
       });
     }
   });
+});
+
+test("a quiet tool renews its reader without a second dispatch or interrupt", async () => {
+  using dir = new DisposableTempDir("xum-tool-renewal");
+  const replacement = Promise.withResolvers<void>();
+  let readers = 0;
+  let calls = 0;
+  let interrupted = false;
+  const tools = new XumToolBridgeService({
+    xumHome: dir.path,
+    cliLaunch: SOURCE_CLI,
+    ops: {
+      whoami: async ({ signal }) => {
+        calls++;
+        signal.addEventListener("abort", () => {
+          interrupted = true;
+        });
+        await replacement.promise;
+        return { answer: "done" };
+      },
+    },
+  });
+  const server = serveTestTools(tools, dir.path, () => {
+    if (++readers === 1) return Date.now() + 60_000;
+    replacement.resolve();
+    return Date.now() + 3_600_000;
+  });
+  try {
+    const turn = tools.forTurn({ workspaceId: "ws-renew", messageId: "m", agentId: "exec" });
+    turn.publishTools({});
+    const grant = await turn.bash.openCall("bash");
+    if (!grant) throw new Error("missing tool grant");
+    let output = "";
+    const code = await main(["whoami"], grant.env, {
+      stdout: { write: (text: string) => ((output += text), true) },
+      stderr: { write: () => true },
+      stdin: [],
+    });
+    expect(code).toBe(0);
+    expect(JSON.parse(output)).toEqual({ answer: "done" });
+    expect(readers).toBe(2);
+    expect(calls).toBe(1);
+    expect(interrupted).toBe(false);
+  } finally {
+    replacement.resolve();
+    server.close();
+    await tools.stop();
+  }
 });

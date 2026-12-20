@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { tool, type Tool } from "ai";
 import { z } from "zod";
-import { createTaskTool } from "@/node/services/tools/task";
 import { createTestToolConfig, TestTempDir } from "@/node/services/tools/testHelpers";
 import { createWorkflowResumeTool } from "@/node/services/tools/workflow_resume";
 import { createWorkflowRunTool } from "@/node/services/tools/workflow_run";
@@ -34,12 +33,24 @@ function refusalOf(parsed: ParsedToolInput, key: string): string {
 }
 
 describe("bridgedTools", () => {
+  test("workspace commands replace task creation, messaging and removal, not background jobs", () => {
+    const tools = Object.fromEntries(
+      ["task", "task_send_message", "task_remove", "task_list", "task_stop", "task_await"].map(
+        (name) => [name, local()]
+      )
+    );
+    expect(bridgedToolNames(tools)).toEqual(["task_await", "task_list", "task_stop"]);
+    for (const name of ["task", "task_send_message", "task_remove"]) {
+      expect(bridgedTool(tools, name)).toBeUndefined();
+    }
+  });
+
   // A script could chain mouse and keyboard actions that the user sees as one bash step.
   test("serves no desktop or computer tool: each input action stays its own model step", () => {
     const tools = Object.fromEntries(
-      [...DESKTOP_TOOLS, "computer", "task"].map((name) => [name, local()])
+      [...DESKTOP_TOOLS, "computer", "memory"].map((name) => [name, local()])
     );
-    expect(bridgedToolNames(tools)).toEqual(["task"]);
+    expect(bridgedToolNames(tools)).toEqual(["memory"]);
     for (const name of DESKTOP_TOOLS) expect(bridgedTool(tools, name)).toBeUndefined();
   });
 
@@ -47,7 +58,6 @@ describe("bridgedTools", () => {
     using dir = new TestTempDir("bridged-tools-handle-fields");
     const config = { ...createTestToolConfig(dir.path), bashVariant: "bashOnly" as const };
     const cases: Array<[string, Tool, Record<string, unknown>]> = [
-      ["task", createTaskTool(config), { agentId: "explore", prompt: "Look", title: "Reader" }],
       ["workflow_run", createWorkflowRunTool(config), { script_path: "./workflows/w.js" }],
       ["workflow_resume", createWorkflowResumeTool(config), { run_id: "wfr_existing" }],
     ];

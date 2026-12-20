@@ -1,11 +1,11 @@
-// The `xum tool` bridge tokens of a workspace end only on a user Stop (and for the descendants
+// The `xum tool` bridge traces of a workspace end only on a user Stop (and for the descendants
 // that Stop stops), on Terminate of the call's process in the background-processes banner, and
 // when the workspace stops. Driven through the real WorkspaceService entry points with a real
-// bridge: a token is live when its bridge request is answered.
+// bridge: a trace is live when its bridge request is answered.
 import * as fs from "fs/promises";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
+import { callTestTool, serveTestTools } from "./xumToolBridge/workspaceTool.testHarness";
 import { Ok } from "@/common/types/result";
 import type { Config } from "@/node/config";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
@@ -31,12 +31,13 @@ const PARENT = "bridge-parent";
 const CHILD = "bridge-child";
 const OTHER = "bridge-other";
 
-describe("WorkspaceService revokes xum tool bridge tokens", () => {
+describe("WorkspaceService revokes xum tool bridge traces", () => {
   let config: Config;
   let historyService: HistoryService;
   let cleanup: () => Promise<void>;
   let service: WorkspaceService;
   let bridge: XumToolBridgeService;
+  let endpoint: ReturnType<typeof serveTestTools>;
   let manager: BackgroundProcessManager;
   let projectPath: string;
   const sessions: AgentSession[] = [];
@@ -80,6 +81,7 @@ describe("WorkspaceService revokes xum tool bridge tokens", () => {
       xumHome: path.join(config.rootDir, "home"),
       cliLaunch: { execPath: process.execPath, entry: "/xum/dist/cli/index.js", electron: false },
     });
+    endpoint = serveTestTools(bridge, config.rootDir);
     service.setXumToolBridge(bridge);
     for (const id of [PARENT, CHILD, OTHER]) sessions.push(service.getOrCreateSession(id));
   });
@@ -87,6 +89,7 @@ describe("WorkspaceService revokes xum tool bridge tokens", () => {
   afterEach(async () => {
     for (const session of sessions.splice(0)) await session.dispose();
     await manager.terminateAll();
+    endpoint.close();
     await bridge.stop();
     await cleanup();
   });
@@ -100,15 +103,10 @@ describe("WorkspaceService revokes xum tool bridge tokens", () => {
   }
 
   async function live(granted: BashCallBridgeGrant): Promise<boolean> {
-    const response = await fetch(`${granted.env[XUM_TOOL_URL_ENV]}/whoami`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${granted.env[XUM_TOOL_TOKEN_ENV]}` },
-      body: "{}",
-    });
-    return response.status === 200;
+    return (await callTestTool(granted, "whoami")).ok;
   }
 
-  test("a user Stop ends the workspace's tokens and those of the descendants it stops", async () => {
+  test("a user Stop ends the workspace's traces and those of the descendants it stops", async () => {
     const [parent, child, other] = [await grant(PARENT), await grant(CHILD), await grant(OTHER)];
     expect(await service.interruptStream(PARENT, USER_STOP)).toEqual(Ok(undefined));
     expect([await live(parent), await live(child), await live(other)]).toEqual([
@@ -124,13 +122,13 @@ describe("WorkspaceService revokes xum tool bridge tokens", () => {
     ["send-now", { sendQueuedImmediately: true }],
     ["ACP disconnect", { abandonPartial: true }],
     ["soft", { soft: true }],
-  ] as const)("an interrupt that is not a user Stop keeps every token (%s)", async (_, options) => {
+  ] as const)("an interrupt that is not a user Stop keeps every trace (%s)", async (_, options) => {
     const [parent, child] = [await grant(PARENT), await grant(CHILD)];
     await service.interruptStream(PARENT, options);
     expect([await live(parent), await live(child)]).toEqual([true, true]);
   });
 
-  test("Terminate in the banner ends only the token of that process's call", async () => {
+  test("Terminate in the banner ends only the trace of that process's call", async () => {
     const terminated = await grant(PARENT, "call-bg");
     const kept = await grant(PARENT, "call-fg");
     const spawned = await manager.spawn(new LocalRuntime(projectPath), PARENT, "sleep 30", {
@@ -174,13 +172,13 @@ describe("WorkspaceService revokes xum tool bridge tokens", () => {
     expect((await manager.list(PARENT)).filter((proc) => proc.status === "running")).toEqual([]);
   });
 
-  test("archiving a workspace ends its tokens", async () => {
+  test("archiving a workspace ends its traces", async () => {
     const [parent, other] = [await grant(PARENT), await grant(OTHER)];
     expect((await service.archive(PARENT)).success).toBe(true);
     expect([await live(parent), await live(other)]).toEqual([false, true]);
   });
 
-  test("removing a workspace ends its tokens", async () => {
+  test("removing a workspace ends its traces", async () => {
     const [parent, other] = [await grant(PARENT), await grant(OTHER)];
     expect((await service.remove(PARENT)).success).toBe(true);
     expect([await live(parent), await live(other)]).toEqual([false, true]);

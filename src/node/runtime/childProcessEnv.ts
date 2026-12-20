@@ -1,11 +1,7 @@
 import * as path from "node:path";
-import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
+import { assignXumEnvironmentValue, resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import { getXumHome } from "@/common/constants/paths";
-import {
-  SERVER_AUTH_TOKEN_ENV_NAMES,
-  XUM_TOOL_TOKEN_ENV,
-  XUM_TOOL_URL_ENV,
-} from "@/common/constants/xumToolBridge";
+import { SERVER_AUTH_TOKEN_ENV_NAMES } from "@/common/constants/xumToolBridge";
 
 const CHILD_ENV_KEYS_TO_STRIP = [
   "AGENT_BROWSER_SESSION",
@@ -20,18 +16,33 @@ const CHILD_ENV_KEYS_TO_STRIP = [
   "CHROME_DESKTOP",
 ] as const;
 
-// A sandboxed command can reach the API on loopback. Without the token it cannot answer a card.
-const SANDBOXED_CHILD_ENV_KEYS_TO_STRIP = [
-  ...CHILD_ENV_KEYS_TO_STRIP,
-  ...SERVER_AUTH_TOKEN_ENV_NAMES,
-] as const;
+// An agent inherits a root *default*, never an explicit root selection or server override.
+// Drop both spellings, including alternate casing on Windows.
+const overrides: NodeJS.ProcessEnv = {};
+for (const suffix of ["ROOT", "SERVER_URL", "TOOL_URL", "TOOL_TOKEN"]) {
+  assignXumEnvironmentValue(overrides, suffix, "");
+}
+const SERVER_OVERRIDES = new Set([...Object.keys(overrides), ...SERVER_AUTH_TOKEN_ENV_NAMES]);
+const WORKSPACE_CONTEXT = new Set([
+  "XUM_WORKSPACE_ROOT",
+  "XUM_SERVER_AUTH_TOKEN_FILE",
+  "XUM_TOOL_CALL_ID",
+  "XUM_WORKSPACE_SANDBOX",
+]);
 
-/** The env of a sandboxed agent command: Xum's child env minus the server auth token. */
+function stripKeys(env: NodeJS.ProcessEnv, names: ReadonlySet<string>): void {
+  for (const key of Object.keys(env)) {
+    if (names.has(key.toUpperCase())) delete env[key];
+  }
+}
+
+/** A sandbox cannot inherit a binding, discover an instance or start a private runner. */
 export function stripSandboxedChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const stripped: NodeJS.ProcessEnv = { ...env };
-  for (const key of SANDBOXED_CHILD_ENV_KEYS_TO_STRIP) {
-    delete stripped[key];
-  }
+  for (const key of CHILD_ENV_KEYS_TO_STRIP) delete stripped[key];
+  stripKeys(stripped, SERVER_OVERRIDES);
+  stripKeys(stripped, WORKSPACE_CONTEXT);
+  stripped.XUM_WORKSPACE_SANDBOX = "1";
   return stripped;
 }
 
@@ -216,7 +227,10 @@ export function mergeChildEnv(
  */
 export function hostChildEnv(mode: "inherit" | "minimal" | undefined): NodeJS.ProcessEnv {
   if (mode === "minimal") return pickMinimalChildEnv(process.env);
-  const { [XUM_TOOL_URL_ENV]: _url, [XUM_TOOL_TOKEN_ENV]: _token, ...env } = process.env;
+  const env = { ...process.env };
+  stripKeys(env, WORKSPACE_CONTEXT);
+  delete env.XUM_TOOL_URL;
+  delete env.XUM_TOOL_TOKEN;
   return env;
 }
 
@@ -237,6 +251,7 @@ export function localExecEnv(
     ...callerEnv,
   });
   for (const key of unsetHostEnv) delete env[key];
+  if (callerEnv.XUM_WORKSPACE_ROOT !== undefined) stripKeys(env, SERVER_OVERRIDES);
   const callerSetPath = callerEnv.PATH !== undefined && callerEnv.PATH.length > 0;
   const execPath = (callerSetPath ? env.PATH : (env.PATH ?? env.Path)) ?? DEFAULT_EXEC_PATH;
   return { env, path: execPath };

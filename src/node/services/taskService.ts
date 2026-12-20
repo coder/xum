@@ -1,3 +1,5 @@
+import type { CliOrigin, CliSendInput } from "@/common/orpc/schemas/workspaceCli";
+import type { CliCallbacks } from "@/node/services/cliReceipts";
 import { ServiceTierSchema, type ServiceTier } from "@/common/config/schemas/providersConfig";
 import { DesktopInputCoordinator } from "@/node/services/desktop/DesktopInputCoordinator";
 import { randomUUID } from "node:crypto";
@@ -35,6 +37,7 @@ import { hardStopTimeOf } from "@/node/config/hardStopStamp";
 import type { AIService } from "@/node/services/aiService";
 import {
   buildWorkspaceAgentContext,
+  isSupersededWorkspaceTurnInterrupt,
   workspaceTurnTerminalAttentionSuppressed,
   workspaceTurnWakeReplacedByStop,
   type WorkspaceTurnCreateArgs,
@@ -970,7 +973,10 @@ export interface AgentTaskTimestamps {
   reportedAt?: string;
 }
 
-type RpcTaskCreateArgs = Omit<TaskCreateArgs, "thinkingLevel" | "abortSignal" | "onPersisted"> & {
+type RpcTaskCreateArgs = Omit<
+  TaskCreateArgs,
+  "thinkingLevel" | "abortSignal" | "onPersisted" | "cli"
+> & {
   thinkingLevel?: string;
 };
 
@@ -1449,6 +1455,34 @@ function isAgentRunnableAsChild(
 export const TASK_CREATE_STOPPED_ERROR =
   "Task.create: refused because the spawning call was aborted or the parent workspace is being stopped";
 
+type TaskCli = NonNullable<WorkspaceConfigEntry["taskCli"]>;
+type CliTaskOutcome = NonNullable<TaskCli["terminal"]>;
+
+// A reactivation's handle owns its outcome. Ordinary attempts settle in the same config
+// edit as the task status, and the first terminal write wins even if publication retries.
+function recordCliTaskOutcome(cli: TaskCli | undefined, outcome: CliTaskOutcome): boolean {
+  if (cli?.requestIds.length && !cli.executionId) cli.terminal ??= outcome;
+  return cli?.receiptOnly === true;
+}
+
+function cliTurnOutcome(record: WorkspaceTurnSnapshot): CliTaskOutcome {
+  if (record.status === "completed") {
+    return { state: "completed", answer: record.reportMarkdown ?? "" };
+  }
+  const state = isSupersededWorkspaceTurnInterrupt(record)
+    ? "superseded"
+    : record.status === "interrupted"
+      ? "stopped"
+      : "failed";
+  return { state, error: record.error ?? "Task stopped" };
+}
+
+function cliLaunch(cli: TaskCreateArgs["cli"]): TaskCli | undefined {
+  if (!cli) return undefined;
+  cli.assertActive?.();
+  return { receiptOnly: true, requestIds: [cli.requestId], manual: cli.senderWorkspaceId == null };
+}
+
 export interface TaskCreateResult {
   desktopOwnerWorkspaceId?: string;
   taskId: string;
@@ -1642,10 +1676,20 @@ interface ReactivationPlan {
   readonly refreshedEntry: NonNullable<ReturnType<typeof findWorkspaceEntry>>;
   readonly agentTaskAi: AgentTaskTurnAi | undefined;
   readonly previousAttemptId: string | undefined;
-  readonly keptBrief: string | undefined;
-  readonly briefSendId: string | undefined;
+  readonly brief: { readonly text: string; readonly sendId: string } | undefined;
   readonly lineage: { readonly proven: boolean; readonly reason: string };
   readonly reactivationAttemptId: string;
+}
+
+// A send can persist its row and still fail, leaving taskPrompt behind. A fresh send ID
+// lets the next reactivation recognize the accepted brief without replaying it (#5544).
+function reactivationBrief(
+  params: ReactivationParams,
+  task: WorkspaceConfigEntry
+): ReactivationPlan["brief"] {
+  if (params.prependKeptBrief !== true) return undefined;
+  const text = coerceNonEmptyString(task.taskPrompt);
+  return text != null ? { text, sendId: mintTaskBriefSendId() } : undefined;
 }
 
 /** What the identity CAS wrote: set inside its config edit, read after it. */
@@ -1834,6 +1878,7 @@ interface TaskLaunchPlan {
   bestOf?: TaskCreateArgs["bestOf"];
   onRefusal?: TaskCreateArgs["onRefusal"];
   attentionPolicy?: TaskCreateArgs["attentionPolicy"];
+  taskCli?: TaskCli;
   taskDesktopOwnerWorkspaceId?: string;
   /**
    * Reservation cancellation (createMany abortSignal), re-checked after every await of the launch
@@ -2559,6 +2604,7 @@ export type SendAgentTreeMessageError = SendAgentTaskMessageError | AgentPeerMes
 
 /** An agent message's delivery to a sub-agent: its payload rows and its text and attribution. */
 interface TrustedDescendantMessageOptions {
+  cli?: WorkspaceTurnCreateArgs["cli"];
   /** The payload rows the trigger names, persisted with it whichever path delivers it. */
   preTurnMessages?: MuxMessage[];
   /**
@@ -2567,6 +2613,74 @@ interface TrustedDescendantMessageOptions {
    * and sender so a restart rebuilds the envelope.
    */
   agentMessage?: { text: string; trigger: AgentPeerMessageMeta };
+}
+
+type CliGuidance = Pick<
+  NonNullable<TrustedDescendantMessageOptions["cli"]>,
+  "requestId" | "manual"
+>;
+type PendingGuidance = NonNullable<AgentTaskWorkspaceEntry["taskPendingGuidance"]>[number];
+
+function replayedCliGuidance(
+  task: AgentTaskWorkspaceEntry,
+  guidance: PendingGuidance
+): CliGuidance | undefined {
+  if (!task.taskCli?.requestIds.includes(guidance.id)) return undefined;
+  return { requestId: guidance.id, manual: guidance.fromWorkspaceId == null };
+}
+
+function guidanceOrigin(cli: CliGuidance | undefined) {
+  const manual = cli?.manual === true;
+  return {
+    ...(cli ? { cliReceipt: { requestId: cli.requestId } } : {}),
+    acceptanceOrigin: manual ? ("manual" as const) : ("automatic" as const),
+    synthetic: !manual,
+    agentInitiated: !manual,
+  };
+}
+
+// A queued correction shares the launch's authority; a live reservation has its own.
+// Attach the receipt in the prompt or guidance edit so Stop and recovery see the same requests.
+function attachGuidanceReceipt(
+  workspace: WorkspaceConfigEntry,
+  cli: NonNullable<TrustedDescendantMessageOptions["cli"]>,
+  target: { kind: "queued"; initialPrompt: string } | { kind: "live"; guidanceId: string }
+): void {
+  cli.assertActive?.();
+  if (
+    target.kind === "queued" &&
+    (workspace.taskStatus !== "queued" ||
+      coerceNonEmptyString(workspace.taskPrompt) !== target.initialPrompt)
+  ) {
+    throw new Error("Task started while sending guidance");
+  }
+  const receipts = (workspace.taskCli ??= { receiptOnly: false, requestIds: [], manual: false });
+  if (target.kind === "live") {
+    if (receipts.terminal || receipts.executionId)
+      throw new Error("Task changed while sending guidance");
+    receipts.requestIds.push(target.guidanceId);
+  } else {
+    receipts.requestIds.push(cli.requestId);
+    receipts.manual ||= cli.manual;
+  }
+}
+
+// Acceptance removes the reservation but keeps its receipt until the task reports.
+function clearGuidanceReservation(
+  workspace: WorkspaceConfigEntry,
+  guidanceId: string,
+  canceled: CliGuidance | undefined
+): number {
+  const remaining = (workspace.taskPendingGuidance ?? []).filter(
+    (guidance) => guidance.id !== guidanceId
+  );
+  workspace.taskPendingGuidance = remaining.length > 0 ? remaining : undefined;
+  if (canceled && workspace.taskCli) {
+    workspace.taskCli.requestIds = workspace.taskCli.requestIds.filter(
+      (id) => id !== canceled.requestId
+    );
+  }
+  return remaining.length;
 }
 
 /** One deferred redelivery attempt of a trusted descendant message (F54). */
@@ -3216,7 +3330,7 @@ function isActiveStartupTask(
 function isStartupRedriveCandidate(
   task: AgentTaskWorkspaceEntry,
   inUseElsewhere: ReadonlySet<string>
-): boolean {
+): task is StartupRedriveTask {
   return (
     isActiveStartupTask(task, inUseElsewhere) &&
     !isWorkspaceArchived(task.archivedAt, task.unarchivedAt)
@@ -3246,6 +3360,27 @@ function isIdleLegacyStartupTask(
   return state === "idle" && pendingGuidanceCount === 0 && lacksLegacyRestartEvidence(task, state);
 }
 
+type StartupRedriveTask = AgentTaskWorkspaceEntry & { id: string };
+
+type CliTaskRecovery =
+  | { kind: "terminal"; taskId: string; cli: TaskCli }
+  | { kind: "turn"; ownerId: string; executionId: string };
+
+/** Only these requests have a durable outcome or a handle that can supply one. */
+function recoverableCliTasks(tasks: readonly AgentTaskWorkspaceEntry[]): CliTaskRecovery[] {
+  const pending: CliTaskRecovery[] = [];
+  for (const task of tasks) {
+    const cli = task.taskCli;
+    if (!task.id || !cli?.requestIds.length) continue;
+    if (cli.terminal) {
+      pending.push({ kind: "terminal", taskId: task.id, cli });
+    } else if (cli.executionId && task.parentWorkspaceId) {
+      pending.push({ kind: "turn", ownerId: task.parentWorkspaceId, executionId: cli.executionId });
+    }
+  }
+  return pending;
+}
+
 /**
  * What startup recovery read after its queue drain, for every re-drive step: snapshots, never
  * re-read after a re-drive's awaits.
@@ -3254,8 +3389,8 @@ interface StartupRecoverySnapshot {
   readonly config: ProjectsConfig;
   readonly taskIndex: AgentTaskIndex;
   readonly states: ReadonlyMap<string | undefined, StartupRecoveryState>;
-  readonly awaitingReportTasks: readonly AgentTaskWorkspaceEntry[];
-  readonly runningTasks: readonly AgentTaskWorkspaceEntry[];
+  readonly awaitingReportTasks: readonly StartupRedriveTask[];
+  readonly runningTasks: readonly StartupRedriveTask[];
 }
 
 /** Whether shutdown aborted startup recovery; logs the stage it stopped before. */
@@ -3710,6 +3845,12 @@ function probedTaskStatus(probe: AttemptArtifactProbe): AgentTaskStatus | undefi
  * parent- or timer-driven decision), which keeps today's unconditional writes.
  */
 export type AttemptFence = string | null;
+
+function reportRefusal(ws: WorkspaceConfigEntry, expectedAttemptId: AttemptFence) {
+  if (ws.taskAttemptRetiredBy != null) return "retired";
+  if (rowSupersedes(ws, expectedAttemptId)) return "superseded";
+  return undefined;
+}
 
 /**
  * Who a stream event belongs to, read in the event's own tick (resolveStreamAttemptAtEvent):
@@ -4991,6 +5132,56 @@ function selectPendingBestOfGroup(
 }
 
 export class TaskService implements AgentTaskIntegration {
+  private cliReceipts?: {
+    started(requestId: string, workspaceId: string): Promise<void>;
+    finish: CliCallbacks["finish"];
+  };
+
+  setCliReceiptCallbacks(callbacks: NonNullable<TaskService["cliReceipts"]>): void {
+    this.cliReceipts = callbacks;
+  }
+
+  async settleCliTaskTurn(record: WorkspaceTurnSnapshot): Promise<void> {
+    const cli = this.taskRowOf(record.workspaceId)?.taskCli;
+    if (
+      !cli ||
+      cli.executionId !== record.handleId ||
+      isActiveWorkspaceTurnTaskStatus(record.status)
+    )
+      return;
+    // The handle is already durable. Replaying it at startup is safe, but an older handle
+    // must never settle a subsequent reactivation's request.
+    await this.publishCliTaskReceipts(record.workspaceId, {
+      ...cli,
+      terminal: cliTurnOutcome(record),
+    });
+  }
+
+  // The task's status and the receipt outcome commit in the same config edit. A restart
+  // between that write and the request store write replays the outcome, never the prompt.
+  private async publishCliTaskReceipts(workspaceId: string, cli: TaskCli): Promise<void> {
+    const callbacks = this.cliReceipts;
+    if (!callbacks || !cli.terminal) return;
+    try {
+      for (const requestId of cli.requestIds) {
+        await callbacks.finish({ workspaceId, requestId, ...cli.terminal });
+      }
+      // Keep only the destination after the durable handoff. A new execution may already own it.
+      await this.editWorkspaceEntry(
+        workspaceId,
+        (ws) => {
+          if (ws.taskCli?.requestIds[0] !== cli.requestIds[0]) return;
+          ws.taskCli = cli.receiptOnly
+            ? { receiptOnly: true, manual: false, requestIds: [] }
+            : undefined;
+        },
+        { allowMissing: true }
+      );
+    } catch (error) {
+      log.error("Could not persist CLI task outcome", { workspaceId, error });
+    }
+  }
+
   // Serialize stream-end processing per workspace to avoid races when
   // finalizing reported tasks and cleanup state transitions. Lock order: acquired BEFORE the
   // task-tree lifecycle lock. Stream-end finalization and cleanup rechecks hold this lock while
@@ -6106,6 +6297,7 @@ export class TaskService implements AgentTaskIntegration {
     const previousStatus = workspace.taskStatus;
     const persistedQueuedPrompt = coerceNonEmptyString(workspace.taskPrompt);
     workspace.taskStatus = "interrupted";
+    recordCliTaskOutcome(workspace.taskCli, { state: "stopped", error: "Task stopped" });
     workspace.reportedAt = undefined;
     markChildGoalPauseOwed(workspace);
 
@@ -6876,12 +7068,15 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<boolean> {
     assert(workspaceId.length > 0, "editWorkspaceEntry: workspaceId must be non-empty");
 
+    let pending: TaskCli | undefined;
     let found = false;
     await this.config.editConfig((config) => {
       for (const [_projectPath, project] of config.projects) {
         const ws = project.workspaces.find((w) => w.id === workspaceId);
         if (!ws) continue;
+        const previous = ws.taskCli?.terminal;
         updater(ws, config);
+        if (previous == null && ws.taskCli?.terminal != null) pending = ws.taskCli;
         found = true;
         return config;
       }
@@ -6893,6 +7088,7 @@ export class TaskService implements AgentTaskIntegration {
       throw new Error(`editWorkspaceEntry: workspace ${workspaceId} not found`);
     });
 
+    if (pending) await this.publishCliTaskReceipts(workspaceId, pending);
     return found;
   }
 
@@ -6931,6 +7127,17 @@ export class TaskService implements AgentTaskIntegration {
     const startupStartedAt = Date.now();
     const startupConfig = this.config.loadConfigOrDefault();
     this.logStartupRecoveryStarting(startupConfig);
+    for (const pending of recoverableCliTasks(this.listAgentTaskWorkspaces(startupConfig))) {
+      if (pending.kind === "terminal") {
+        await this.publishCliTaskReceipts(pending.taskId, pending.cli);
+      } else {
+        const record = await this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
+          pending.ownerId,
+          pending.executionId
+        );
+        if (record) await this.settleCliTaskTurn(record);
+      }
+    }
     await this.hardStopsRefilled();
 
     await this.getWorkspaceTurnManager().reconcileAgentTaskExecutionIds();
@@ -6963,8 +7170,7 @@ export class TaskService implements AgentTaskIntegration {
       await Promise.all(
         candidates.map(
           async (task) =>
-            // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-            [task.id, await this.workspaceService.getStartupRecoveryState(task.id!)] as const
+            [task.id, await this.workspaceService.getStartupRecoveryState(task.id)] as const
         )
       )
     );
@@ -6992,13 +7198,11 @@ export class TaskService implements AgentTaskIntegration {
     };
 
     for (const task of snapshot.awaitingReportTasks) {
-      if (!task.id) continue;
       if (startupRecoveryCancelled(options, "awaiting-report")) return;
       await this.resumeAwaitingReportTask(task.id, task, snapshot, tally);
     }
 
     for (const task of snapshot.runningTasks) {
-      if (!task.id) continue;
       if (startupRecoveryCancelled(options, "running")) return;
       await this.resumeRunningTask(task.id, task, snapshot, tally);
     }
@@ -7130,7 +7334,7 @@ export class TaskService implements AgentTaskIntegration {
   private listStartupRedriveCandidates(
     config: ProjectsConfig,
     inUseElsewhere: ReadonlySet<string>
-  ): AgentTaskWorkspaceEntry[] {
+  ): StartupRedriveTask[] {
     return this.listAgentTaskWorkspaces(config).filter((task) =>
       isStartupRedriveCandidate(task, inUseElsewhere)
     );
@@ -7138,12 +7342,11 @@ export class TaskService implements AgentTaskIntegration {
 
   /** Stops each `stopped` candidate that is neither streaming nor busy, under its tree lock. */
   private async settleStoppedStartupTasks(
-    candidates: readonly AgentTaskWorkspaceEntry[],
+    candidates: readonly StartupRedriveTask[],
     states: StartupRecoverySnapshot["states"]
   ): Promise<void> {
     for (const task of candidates) {
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-      const id = task.id!;
+      const id = task.id;
       if (states.get(id) !== "stopped") continue;
       await this.withTaskTreeLifecycleLock(id, async () => {
         if (this.aiService.isStreaming(id) || this.workspaceService.isBusyForMessage(id)) return;
@@ -7251,7 +7454,7 @@ export class TaskService implements AgentTaskIntegration {
   ): boolean {
     // Avoid resuming a task while it still has blocking active descendants (it shouldn't report yet).
     const hasBlockingActiveDescendants =
-      this.listBlockingActiveDescendantAgentTaskIdsUsingIndex(taskIndex, taskId).length > 0;
+      this.listReportingDescendants(taskIndex, taskId).length > 0;
     if (hasBlockingActiveDescendants) {
       tally.skippedAwaitingReportDueToActiveDescendants += 1;
       return true;
@@ -7341,7 +7544,7 @@ export class TaskService implements AgentTaskIntegration {
       return true;
     }
     const hasBlockingActiveDescendants =
-      this.listBlockingActiveDescendantAgentTaskIdsUsingIndex(taskIndex, taskId).length > 0;
+      this.listReportingDescendants(taskIndex, taskId).length > 0;
     if (hasBlockingActiveDescendants && pendingGuidance.length === 0) {
       tally.skippedRunningDueToActiveDescendants += 1;
       return true;
@@ -7434,7 +7637,12 @@ export class TaskService implements AgentTaskIntegration {
         sendResult = Err({ type: "unknown", raw: SEND_ADMISSION_STALE_MESSAGE });
         break;
       }
-      const replay = this.pendingGuidanceReplay(guidance, task.parentWorkspaceId);
+      const cli = replayedCliGuidance(task, guidance);
+      const replay = this.pendingGuidanceReplay(
+        guidance,
+        task.parentWorkspaceId,
+        cli ? taskId : undefined
+      );
       sendResult = await this.workspaceService.sendMessage(
         taskId,
         replay.text,
@@ -7444,7 +7652,7 @@ export class TaskService implements AgentTaskIntegration {
           ...(replay.muxMetadata != null ? { muxMetadata: replay.muxMetadata } : {}),
         },
         {
-          ...this.taskGuidanceSendOptions(taskId, guidance.id, task.taskStatus ?? "running"),
+          ...this.taskGuidanceSendOptions(taskId, guidance.id, task.taskStatus ?? "running", cli),
           restoreQueued: queueOnly,
           turnAdmission: token,
           admissionStale: () => token.admissionStale(),
@@ -7470,16 +7678,24 @@ export class TaskService implements AgentTaskIntegration {
    * family message), the labeled text the earlier build replayed.
    */
   private pendingGuidanceReplay(
-    guidance: NonNullable<AgentTaskWorkspaceEntry["taskPendingGuidance"]>[number],
-    taskParentWorkspaceId: string | undefined
+    guidance: PendingGuidance,
+    taskParentWorkspaceId: string | undefined,
+    cliTargetId?: string
   ): { text: string; muxMetadata?: MuxMessageMetadata; preTurnMessages?: MuxMessage[] } {
     if (guidance.fromWorkspaceId == null) {
+      if (cliTargetId) return { text: guidance.message };
       return { text: `Updated guidance from parent:\n\n${guidance.message}` };
     }
     const prepared = this.prepareAgentMessageEnvelope({
       senderWorkspaceId: guidance.fromWorkspaceId,
       senderEntry: findWorkspaceEntry(this.config.loadConfigOrDefault(), guidance.fromWorkspaceId),
-      relation: "target_descendant",
+      relation: cliTargetId
+        ? (this.resolveAgentTreeTargetRelation(
+            this.config.loadConfigOrDefault(),
+            guidance.fromWorkspaceId,
+            cliTargetId
+          ) ?? "target_unrelated")
+        : "target_descendant",
       senderIsCreator: taskParentWorkspaceId === guidance.fromWorkspaceId,
       message: guidance.message,
     });
@@ -7969,7 +8185,9 @@ export class TaskService implements AgentTaskIntegration {
     taskId: string,
     workTs: number
   ): Promise<Omit<LostHolderChild, "command"> | null> {
-    const status = this.taskRowOf(taskId)?.taskStatus;
+    const task = this.taskRowOf(taskId);
+    if (task?.taskCli?.receiptOnly) return null;
+    const status = task?.taskStatus;
     if (status != null && ACTIVE_AGENT_TASK_STATUSES.has(status)) {
       // No drain: it would launch a queued child of a lost call before it is stopped here, and
       // recovery drains the queue once every such child is stopped.
@@ -10142,6 +10360,7 @@ export class TaskService implements AgentTaskIntegration {
           ws.taskStatus = "interrupted";
           markChildGoalPauseOwed(ws);
           ws.taskLaunchError = message;
+          recordCliTaskOutcome(ws.taskCli, { state: "failed", error: message });
           // Survives a restart: the in-memory record alone is lost with the process (#4674).
           if (this.initStateManager.getUnsanitizedCheckoutError(taskId)) {
             ws.taskCheckoutUnsanitized = true;
@@ -10650,6 +10869,9 @@ export class TaskService implements AgentTaskIntegration {
     plan: TaskLaunchPlan,
     checkout: ReservedLaunchCheckout
   ): Promise<void> {
+    for (const requestId of plan.taskCli?.requestIds ?? []) {
+      await this.cliReceipts?.started(requestId, plan.taskId);
+    }
     const startOptions = {
       model: plan.taskModelString,
       agentId: plan.agentId,
@@ -10669,7 +10891,7 @@ export class TaskService implements AgentTaskIntegration {
     // dispatch so a Stop landing during the send's own awaits captures it, and record that an
     // admission was attempted — a later launch failure can no longer claim "never admitted".
     const admission = this.admitTaskWorkspaceTurn(plan.taskId, {
-      acceptanceOrigin: "automatic",
+      acceptanceOrigin: plan.taskCli?.manual ? "manual" : "automatic",
       expectedAttemptId: plan.attemptId,
     });
     if (admission.kind !== "admitted") {
@@ -10698,9 +10920,9 @@ export class TaskService implements AgentTaskIntegration {
     const sendResult =
       plan.start.kind === "sendMessage"
         ? await this.workspaceService.sendMessage(plan.taskId, plan.start.prompt, startOptions, {
-            acceptanceOrigin: "automatic",
+            acceptanceOrigin: plan.taskCli?.manual ? "manual" : "automatic",
             allowQueuedAgentTask: true,
-            agentInitiated: true,
+            agentInitiated: !plan.taskCli?.manual,
             // The task's first turn, with the agent its creator chose (launchToolPolicy.ts).
             launchesTurn: true,
             turnAdmission: admission.token,
@@ -10723,9 +10945,9 @@ export class TaskService implements AgentTaskIntegration {
             skipOnSendCompaction: true,
           })
         : await this.workspaceService.resumeStream(plan.taskId, startOptions, {
-            acceptanceOrigin: "automatic",
+            acceptanceOrigin: plan.taskCli?.manual ? "manual" : "automatic",
             allowQueuedAgentTask: true,
-            agentInitiated: true,
+            agentInitiated: !plan.taskCli?.manual,
             turnAdmission: admission.token,
           });
     if (!sendResult.success) {
@@ -11264,6 +11486,20 @@ export class TaskService implements AgentTaskIntegration {
     return this.resolveTaskCreateAiSettings(placement, parentBranchName, skipInitHook);
   }
 
+  private prepareCliTaskBrief({ args, cfg, parentWorkspaceId, prompt }: TaskCreatePlacement) {
+    args.cli?.assertActive?.();
+    const sender = args.cli?.senderWorkspaceId;
+    if (sender == null) return undefined;
+    const senderIsCreator = sender === parentWorkspaceId;
+    return this.prepareAgentMessageEnvelope({
+      senderWorkspaceId: sender,
+      senderEntry: findWorkspaceEntry(cfg, sender),
+      relation: senderIsCreator ? "target_descendant" : "target_unrelated",
+      senderIsCreator,
+      message: prompt,
+    });
+  }
+
   /** Resolves the task's model and thinking settings, then queues or launches the task. */
   private async resolveTaskCreateAiSettings(
     placement: TaskCreatePlacement,
@@ -11341,7 +11577,7 @@ export class TaskService implements AgentTaskIntegration {
       thinkingLevel: childAiSettings.thinkingLevel,
     });
 
-    const plan: TaskCreatePlan = {
+    let plan: TaskCreatePlan = {
       ...placement,
       parentBranchName,
       skipInitHook,
@@ -11351,6 +11587,16 @@ export class TaskService implements AgentTaskIntegration {
       createdAt,
     };
 
+    const prepared = this.prepareCliTaskBrief(placement);
+    if (prepared) {
+      // Persist untrusted caller bytes before the first user row. Only its fixed trigger
+      // belongs in the launch or queued prompt.
+      const appended = await this.appendAgentMessagePayloadRows(taskId, [
+        agentMessagePayloadRow(prepared),
+      ]);
+      if (!appended.success) return Err("Could not persist the CLI task brief");
+      plan = { ...plan, prompt: prepared.trigger };
+    }
     if (shouldQueue) {
       return this.createQueuedTask(plan);
     }
@@ -11626,6 +11872,7 @@ export class TaskService implements AgentTaskIntegration {
       taskOnRefusal: plan.args.onRefusal,
       taskIsolation: plan.useSharedWorkspace ? "none" : undefined,
       taskAttentionPolicy: plan.args.attentionPolicy,
+      taskCli: cliLaunch(plan.args.cli),
       taskDesktopOwnerWorkspaceId: plan.taskDesktopOwnerWorkspaceId,
       projects: checkout.inheritedProjects,
     });
@@ -11802,6 +12049,7 @@ export class TaskService implements AgentTaskIntegration {
     launch: TaskLaunchState
   ): TaskLaunchDispatch {
     const { taskId } = plan;
+    const manual = plan.args.cli != null && plan.args.cli.senderWorkspaceId == null;
     assert(launch.launchAttempt != null, "the first send runs once the launch owns its attempt");
     // Start immediately (counts towards parallel limit). Launch fence, as in startReservedAgentTask:
     // the obligation is bound under the owned attempt before dispatch and the token doubles as the
@@ -11813,7 +12061,7 @@ export class TaskService implements AgentTaskIntegration {
     // since — a launch decided for A never dispatches its prompt under B (refused, and the
     // failure path leaves B's row alone).
     const admission = this.admitTaskWorkspaceTurn(taskId, {
-      acceptanceOrigin: "automatic",
+      acceptanceOrigin: manual ? "manual" : "automatic",
       expectedAttemptId: launch.attemptId,
     });
     launch.sendAdmitted = admission.kind === "admitted";
@@ -11844,8 +12092,9 @@ export class TaskService implements AgentTaskIntegration {
             serviceTier: plan.childAiSettings.serviceTier,
           },
           {
-            acceptanceOrigin: "automatic",
-            agentInitiated: true,
+            acceptanceOrigin: manual ? "manual" : "automatic",
+            agentInitiated: !manual,
+            skipOnSendCompaction: plan.args.cli?.senderWorkspaceId != null,
             // The task's first turn, with the agent its creator chose (launchToolPolicy.ts).
             launchesTurn: true,
             turnAdmission: token,
@@ -11955,6 +12204,7 @@ export class TaskService implements AgentTaskIntegration {
           ws.taskStatus = "interrupted";
           markChildGoalPauseOwed(ws);
           ws.taskLaunchError = message;
+          recordCliTaskOutcome(ws.taskCli, { state: "failed", error: message });
           // Survives a restart, like markTaskLaunchFailed (#4674).
           if (this.initStateManager.getUnsanitizedCheckoutError(taskId)) {
             ws.taskCheckoutUnsanitized = true;
@@ -12007,6 +12257,16 @@ export class TaskService implements AgentTaskIntegration {
     return false;
   }
 
+  /** Sample after closing admission: any live obligation needs Stop rather than idle settlement. */
+  private hasLiveTaskExecution(taskId: string): boolean {
+    return (
+      this.workspaceService.getActiveTurnGeneration(taskId) != null ||
+      this.getWorkspaceTurnManager().getLiveWorkspaceTurnRegistration(taskId) != null ||
+      this.aiService.isStreaming(taskId) ||
+      this.attemptLedger.hasPendingAdmissions(taskId)
+    );
+  }
+
   /**
    * failTaskLaunch after its durable marker landed on a row this launch still owns: stops what
    * is live under the row, or settles the idle attempt, then finishes the failure.
@@ -12025,10 +12285,7 @@ export class TaskService implements AgentTaskIntegration {
     // case the row is theirs from here on and only this attempt's own obligations count.
     const rowStillOurs = this.currentTaskAttemptId(taskId) === launch.attemptId;
     const liveExecution = rowStillOurs
-      ? this.workspaceService.getActiveTurnGeneration(taskId) != null ||
-        this.getWorkspaceTurnManager().getLiveWorkspaceTurnRegistration(taskId) != null ||
-        this.aiService.isStreaming(taskId) ||
-        this.attemptLedger.hasPendingAdmissions(taskId)
+      ? this.hasLiveTaskExecution(taskId)
       : this.isLiveUnderLaunchAttempt(taskId, launch.attemptId);
     if (rowStillOurs && liveExecution) {
       return this.stopFailedTaskLaunch(taskId, message, mark);
@@ -12230,6 +12487,7 @@ export class TaskService implements AgentTaskIntegration {
       taskOnRefusal: plan.args.onRefusal,
       taskIsolation: plan.useSharedWorkspace ? "none" : undefined,
       taskAttentionPolicy: plan.args.attentionPolicy,
+      taskCli: cliLaunch(plan.args.cli),
       taskDesktopOwnerWorkspaceId: plan.taskDesktopOwnerWorkspaceId,
       projects: plan.parentMeta.projects,
     });
@@ -12297,6 +12555,7 @@ export class TaskService implements AgentTaskIntegration {
    * the child is neither streaming nor under an active continuation.
    */
   private async reactivateInactiveAgentTask(params: {
+    cli?: TrustedDescendantMessageOptions["cli"];
     ancestorWorkspaceId: string;
     taskId: string;
     message: string;
@@ -12440,13 +12699,25 @@ export class TaskService implements AgentTaskIntegration {
     agentTaskAi: AgentTaskTurnAi | undefined
   ): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
     const { taskId } = params;
-    // Verified by the caller: not streaming and no active continuation, and
-    // concurrent task-machinery sends serialize on the lifecycle + event
-    // locks held there, so no task-driven turn admission can be in flight
-    // during this append; the rows precede the reactivation prompt row
-    // createWorkspaceTurn sends. A createWorkspaceTurn failure leaves an
-    // untriggered untrusted-labeled row behind.
-    if (params.preTurnMessages != null && params.preTurnMessages.length > 0) {
+    // Reactivation holds the tree and event locks: waiting for another child to finish here
+    // can deadlock its settlement. Refuse a full scheduler before retiring the old attempt.
+    // createWorkspaceTurn still claims the actual slot under the scheduler mutex.
+    if (params.cli) {
+      const config = this.config.loadConfigOrDefault();
+      const limit = (config.taskSettings ?? DEFAULT_TASK_SETTINGS).maxParallelAgentTasks;
+      const active =
+        this.countActiveAgentTasks(config) +
+        (await this.getWorkspaceTurnManager().countActiveWorkspaceTurns());
+      params.cli.assertActive?.();
+      if (active >= limit)
+        return Err({
+          code: "send_failed",
+          message: "All task slots are busy. Retry this follow-up when a task finishes.",
+        });
+    } else if (params.preTurnMessages?.length) {
+      // No stream or active continuation, and the lifecycle and event locks exclude new
+      // sends. Non-CLI messages can append before the turn, leaving an untriggered payload
+      // if the turn fails. CLI messages must wait for admission instead.
       const appendOutcome = await this.appendAgentMessagePayloadRows(
         taskId,
         params.preTurnMessages
@@ -12464,15 +12735,7 @@ export class TaskService implements AgentTaskIntegration {
     // whatever createWorkspaceTurn returns or throws (P3: never roll an id back) — a refused
     // reactivation leaves an owned, unsettled attempt that a later Stop settles.
     const previousAttemptId = refreshedEntry.workspace.taskAttemptId;
-    // A prepended brief gets a fresh brief send id, stored with the attempt commit before the
-    // send (#5544). The send can make its row durable and still return Err, which keeps
-    // taskPrompt; the launch's id is on no row, so only this id lets the next reawakening's
-    // lookup (dropKeptTaskPromptAlreadyInHistory) recognize the row and not prepend it again.
-    const keptBrief =
-      params.prependKeptBrief === true
-        ? coerceNonEmptyString(refreshedEntry.workspace.taskPrompt)
-        : undefined;
-    const briefSendId = keptBrief != null ? mintTaskBriefSendId() : undefined;
+    const brief = reactivationBrief(params, refreshedEntry.workspace);
     // The terminated attempt's goal stays paused across reactivation (also covers a set_goal that
     // raced the termination); a failed pause leaves taskGoalPauseOwed fencing goal turns.
     await this.settleChildGoalPause(taskId, { force: true });
@@ -12484,8 +12747,7 @@ export class TaskService implements AgentTaskIntegration {
       refreshedEntry,
       agentTaskAi,
       previousAttemptId,
-      keptBrief,
-      briefSendId,
+      brief,
       lineage,
       reactivationAttemptId,
     });
@@ -12580,11 +12842,12 @@ export class TaskService implements AgentTaskIntegration {
     plan: ReactivationPlan,
     commit: ReactivationCommit
   ): void {
-    const { refreshedEntry, briefSendId, lineage } = plan;
+    const { refreshedEntry, brief, lineage } = plan;
+    plan.params.cli?.assertActive?.();
     ws.taskAttemptId = plan.reactivationAttemptId;
     // Only the brief this reactivation prepends: a rewrite since the read is its writer's.
-    if (briefSendId != null && ws.taskPrompt === refreshedEntry.workspace.taskPrompt) {
-      ws.taskPromptSendId = briefSendId;
+    if (brief != null && ws.taskPrompt === refreshedEntry.workspace.taskPrompt) {
+      ws.taskPromptSendId = brief.sendId;
     }
     commit.committedProven = lineage.proven && ws.taskAttemptUnproven !== true;
     if (!commit.committedProven) ws.taskAttemptUnproven = true;
@@ -12691,7 +12954,7 @@ export class TaskService implements AgentTaskIntegration {
     plan: ReactivationPlan,
     lateAfter: string | undefined
   ): WorkspaceTurnCreateArgs {
-    const { params, refreshedEntry, agentTaskAi, keptBrief, briefSendId } = plan;
+    const { params, refreshedEntry, agentTaskAi, brief } = plan;
     const { ancestorWorkspaceId, taskId } = params;
     const { message, ...silentLate } = lateTurnMessage(
       params.message,
@@ -12700,7 +12963,7 @@ export class TaskService implements AgentTaskIntegration {
     );
     return {
       ownerWorkspaceId: ancestorWorkspaceId,
-      prompt: keptBrief != null ? `${keptBrief}\n\n${message}` : message,
+      prompt: brief != null ? `${brief.text}\n\n${message}` : message,
       title:
         coerceNonEmptyString(refreshedEntry.workspace.title) ??
         coerceNonEmptyString(refreshedEntry.workspace.name) ??
@@ -12711,20 +12974,22 @@ export class TaskService implements AgentTaskIntegration {
         queueDispatchMode: params.queueDispatchMode,
       },
       allowAgentWorkspace: true,
+      // A CLI refusal (including a lost slot) must not leave its peer payload in the chat.
+      ...(params.cli ? { cli: { ...params.cli, preTurnMessages: params.preTurnMessages } } : {}),
       attentionPolicy: "notify_on_terminal",
       ...(params.sendMessage != null ? { sendMessage: params.sendMessage } : {}),
       ...followsPayloadRowsField(params.preTurnMessages),
       // A kept brief makes the prompt more than the trigger: it stays a visible prompt.
-      ...(params.agentMessageTrigger != null && keptBrief == null
+      ...(params.agentMessageTrigger != null && brief == null
         ? { agentPeerMessageTrigger: params.agentMessageTrigger }
         : {}),
       ...(lateAfter != null ? { lateAfter } : {}),
       ...silentLate,
       ...(agentTaskAi != null ? { agentTaskAi } : {}),
-      ...(keptBrief != null && briefSendId != null
+      ...(brief != null
         ? {
             sendIdentities: [
-              { ...taskBriefSendIdentity(keptBrief, briefSendId), unpublished: true },
+              { ...taskBriefSendIdentity(brief.text, brief.sendId), unpublished: true },
             ],
           }
         : {}),
@@ -12894,6 +13159,29 @@ export class TaskService implements AgentTaskIntegration {
     return (await this.getDescendantAgentTaskExecutionSnapshot(parentWorkspaceId, taskId))?.record;
   }
 
+  async sendCliTaskGuidance(
+    ownerId: string,
+    input: CliSendInput,
+    origin: CliOrigin,
+    assertActive?: () => void
+  ) {
+    const peer =
+      origin.kind === "workspace"
+        ? await this.prepareCliAgentMessage(origin.workspaceId, input.workspaceId, input.message)
+        : undefined;
+    return this.dispatchTrustedDescendantMessage(
+      ownerId,
+      input.workspaceId,
+      peer?.trigger ?? input.message,
+      "turn-end",
+      {
+        cli: { requestId: input.requestId, manual: origin.kind === "person", assertActive },
+        preTurnMessages: peer?.preTurnMessages,
+        agentMessage: peer ? { text: input.message, trigger: peer.peerTriggerMeta } : undefined,
+      }
+    );
+  }
+
   /**
    * Trusted ancestor guidance keeps its dedicated lifecycle machinery: queued prompt splice,
    * inactive-task reactivation, and durable live-guidance reservation.
@@ -12959,6 +13247,7 @@ export class TaskService implements AgentTaskIntegration {
     // prompt row. Persisted before the splice: a splice failure leaves an
     // untriggered untrusted-labeled row behind.
     if (options?.preTurnMessages != null && options.preTurnMessages.length > 0) {
+      options.cli?.assertActive?.();
       const appendOutcome = await this.appendAgentMessagePayloadRows(
         taskId,
         options.preTurnMessages
@@ -12968,6 +13257,8 @@ export class TaskService implements AgentTaskIntegration {
       }
     }
     await this.editWorkspaceEntry(taskId, (workspace) => {
+      if (options?.cli)
+        attachGuidanceReceipt(workspace, options.cli, { kind: "queued", initialPrompt });
       workspace.taskPrompt = `${initialPrompt}\n\n${labeledMessage}`;
       // No send carried this prompt; its launch mints its own id.
       workspace.taskPromptSendId = undefined;
@@ -13096,6 +13387,22 @@ export class TaskService implements AgentTaskIntegration {
     );
   }
 
+  // An in-memory deferral is not durable CLI acceptance. Refuse a changed target so
+  // the caller can retry rather than waiting for a receipt the task does not own.
+  private cliTargetChanged(
+    deferral: DescendantMessageDeferral,
+    target: TrustedMessageTarget,
+    archived: boolean
+  ): boolean {
+    if (!deferral.options?.cli) return false;
+    return (
+      archived ||
+      target.continuationActive ||
+      (target.inactive && this.aiService.isStreaming(deferral.taskId)) ||
+      this.deferredDescendantMessagesByTask.has(deferral.taskId)
+    );
+  }
+
   /**
    * Decide whether the target is inactive (no active continuation, and reported, interrupted or
    * archived), hand a message that waits for an idle target to the F54 deferral, then route it.
@@ -13119,6 +13426,10 @@ export class TaskService implements AgentTaskIntegration {
     );
     const inactive =
       !continuationActive && isInactiveAgentTaskStatus(entry.workspace.taskStatus, legacyArchived);
+    const target = { entry, continuationActive, inactive };
+    if (this.cliTargetChanged(deferral, target, legacyArchived)) {
+      return Err({ code: "send_failed", message: "Task changed while sending. Please try again." });
+    }
     const deferred = this.deferDescendantMessage(deferral, {
       inactive,
       archived: legacyArchived,
@@ -13126,11 +13437,7 @@ export class TaskService implements AgentTaskIntegration {
       taskStatus: entry.workspace.taskStatus,
     });
     if (deferred != null) return deferred;
-    return await this.routeTrustedMessage(deferral, labeledMessage, preparedReawakenAi, {
-      entry,
-      continuationActive,
-      inactive,
-    });
+    return await this.routeTrustedMessage(deferral, labeledMessage, preparedReawakenAi, target);
   }
 
   /**
@@ -13156,6 +13463,7 @@ export class TaskService implements AgentTaskIntegration {
         ...(options?.agentMessage != null
           ? { agentMessageTrigger: options.agentMessage.trigger }
           : {}),
+        ...(options?.cli ? { cli: options.cli } : {}),
         aiRefresh: { prepared: preparedReawakenAi },
         // Read in the inactive decision's tick, as reactivateInactiveAgentTask's statusAtDecision.
         ...(target.entry.workspace.taskStatus === "reported" ? { newWork: true as const } : {}),
@@ -13234,10 +13542,12 @@ export class TaskService implements AgentTaskIntegration {
       });
     }
 
-    const guidanceId = randomUUID();
+    const cli = options?.cli;
+    const guidanceId = cli?.requestId ?? randomUUID();
     await this.editActiveWorkspaceEntry(
       taskId,
       (workspace) => {
+        if (cli) attachGuidanceReceipt(workspace, cli, { kind: "live", guidanceId });
         (workspace.taskPendingGuidance ??= []).push({
           id: guidanceId,
           // Startup recovery rebuilds an agent message's envelope from its text and sender.
@@ -13289,7 +13599,7 @@ export class TaskService implements AgentTaskIntegration {
       workspaceTurnMuxMetadata,
       options?.agentMessage?.trigger
     );
-    const guidance = this.taskGuidanceSendOptions(taskId, guidanceId, previousStatus);
+    const guidance = this.taskGuidanceSendOptions(taskId, guidanceId, previousStatus, options?.cli);
     let accepted = false;
     // Admission classification: guidance into a live child continues its attempt (no rotation).
     const sendResult = await this.workspaceService.sendMessage(
@@ -13490,17 +13800,24 @@ export class TaskService implements AgentTaskIntegration {
   private taskGuidanceSendOptions(
     taskId: string,
     guidanceId: string,
-    previousStatus: AgentTaskStatus
+    previousStatus: AgentTaskStatus,
+    cli?: CliGuidance
   ) {
     const clear = async (failed = false): Promise<void> => {
+      const canceled = failed ? cli : undefined;
+      if (canceled) {
+        await this.cliReceipts?.finish({
+          requestId: canceled.requestId,
+          workspaceId: taskId,
+          state: "stopped",
+          error: "Task guidance was cancelled before it could run.",
+        });
+      }
       await this.editWorkspaceEntry(
         taskId,
         (workspace) => {
-          const remaining = (workspace.taskPendingGuidance ?? []).filter(
-            (guidance) => guidance.id !== guidanceId
-          );
-          workspace.taskPendingGuidance = remaining.length > 0 ? remaining : undefined;
-          if (failed && remaining.length === 0 && workspace.taskStatus === "running") {
+          const remaining = clearGuidanceReservation(workspace, guidanceId, canceled);
+          if (failed && remaining === 0 && workspace.taskStatus === "running") {
             workspace.taskStatus = this.aiService.isStreaming(taskId)
               ? previousStatus
               : "awaiting_report";
@@ -13512,12 +13829,13 @@ export class TaskService implements AgentTaskIntegration {
     const onCanceled = () => clear(true);
     // Live and restored guidance must share the same handoff and settlement lifecycle.
     return {
-      acceptanceOrigin: "automatic" as const,
-      synthetic: true,
-      agentInitiated: true,
+      ...guidanceOrigin(cli),
       startStreamInBackground: true,
       queueDedupeKey: guidanceId,
-      onAccepted: () => clear(),
+      onAccepted: async () => {
+        await clear();
+        if (cli) await this.cliReceipts?.started(cli.requestId, taskId);
+      },
       onCanceled,
       onAcceptedPreStreamFailure: onCanceled,
     };
@@ -14101,6 +14419,45 @@ export class TaskService implements AgentTaskIntegration {
         admission.relation === "target_descendant" &&
         creatorClaimOf(admission.targetEntry.workspace) === admission.senderWorkspaceId,
     });
+  }
+
+  /** CLI authority is independent of ancestry. Relationship labels still come from the server. */
+  async prepareCliAgentMessage(senderWorkspaceId: string, targetId: string, message: string) {
+    const cfg = this.config.loadConfigOrDefault();
+    const relation =
+      this.resolveAgentTreeTargetRelation(cfg, senderWorkspaceId, targetId) ?? "target_unrelated";
+    const target = findWorkspaceEntry(cfg, targetId)?.workspace;
+    const prepared = this.prepareAgentMessageEnvelope({
+      senderWorkspaceId,
+      senderEntry: findWorkspaceEntry(cfg, senderWorkspaceId),
+      relation,
+      senderIsCreator: target?.parentWorkspaceId === senderWorkspaceId,
+      message,
+    });
+    const turns = this.getWorkspaceTurnManager();
+    const live = turns.getLiveWorkspaceTurnRegistration(targetId);
+    const continuation =
+      live &&
+      (target?.parentWorkspaceId != null ||
+        continuesDelegatedTurn(
+          {
+            senderWorkspaceId,
+            targetId,
+            relation,
+            index: this.buildAgentTaskIndex(cfg),
+          },
+          live
+        ))
+        ? await turns.getActiveWorkspaceTurnMuxMetadataForWorkspace(targetId, {
+            requireAcceptedRegistration: true,
+          })
+        : undefined;
+    return {
+      trigger: prepared.trigger,
+      preTurnMessages: [agentMessagePayloadRow(prepared)],
+      peerTriggerMeta: prepared.peerTriggerMeta,
+      muxMetadata: agentMessageTriggerMuxMetadata(continuation, prepared.peerTriggerMeta),
+    };
   }
 
   /** An agent message's envelope, payload metadata and fixed trigger, for any relation. */
@@ -18891,26 +19248,10 @@ export class TaskService implements AgentTaskIntegration {
     const cfg = this.config.loadConfigOrDefault();
     const index = this.buildAgentTaskIndex(cfg);
 
-    const result: string[] = [];
-    const walk = descendantWalkFrom(index, workspaceId);
-    const stack: Array<{ taskId: string; workflowOwned: boolean }> = walk
-      .childrenOf(workspaceId)
-      .map((taskId) => ({ taskId, workflowOwned: false }));
-    for (let next = stack.pop(); next != null; next = stack.pop()) {
-      const entry = index.byId.get(next.taskId);
-      const workflowOwned = next.workflowOwned || entry?.workflowTask != null;
-      if (
-        entry != null &&
-        this.isActiveAgentTaskEntry(entry) &&
-        !(options.excludeWorkflowTasks && workflowOwned)
-      ) {
-        result.push(next.taskId);
-      }
-      for (const child of walk.childrenOf(next.taskId)) {
-        stack.push({ taskId: child, workflowOwned });
-      }
-    }
-    return result;
+    return this.listReportingDescendants(index, workspaceId, {
+      ...options,
+      includeBackground: true,
+    });
   }
 
   private async unarchiveAgentTaskAncestry(
@@ -20640,7 +20981,9 @@ export class TaskService implements AgentTaskIntegration {
     taskIndex: AgentTaskIndex
   ): Promise<boolean> {
     assert(workspaceId.length > 0, "hasActiveTaskOwnedWork requires workspaceId");
-    if (this.hasActiveDescendantAgentTasksUsingIndex(taskIndex, workspaceId)) {
+    if (
+      this.listReportingDescendants(taskIndex, workspaceId, { includeBackground: true }).length > 0
+    ) {
       return true;
     }
     if (
@@ -20658,7 +21001,7 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<boolean> {
     assert(workspaceId.length > 0, "hasBlockingActiveWorkForTerminalDrain requires workspaceId");
     if (
-      this.listBlockingActiveDescendantAgentTaskIdsUsingIndex(taskIndex, workspaceId, {
+      this.listReportingDescendants(taskIndex, workspaceId, {
         excludeWorkflowTasks: true,
       }).length > 0
     ) {
@@ -20710,15 +21053,40 @@ export class TaskService implements AgentTaskIntegration {
     );
   }
 
-  private listBlockingActiveDescendantAgentTaskIdsUsingIndex(
+  private skipsReportingSubtree(
+    index: AgentTaskIndex,
+    taskId: string,
+    entry: AgentTaskWorkspaceEntry | undefined,
+    includeBackground: boolean | undefined
+  ): boolean {
+    // A receipt-only child never wakes its parent. Waiting for that wake would strand the
+    // parent's own final answer even after every other child had reported.
+    if (entry?.taskCli?.receiptOnly) return true;
+    return (
+      !includeBackground &&
+      (this.resolveAgentTaskAttentionPolicy(taskId, index) === "notify_on_terminal" ||
+        this.waiters.isTaskQueueBackgrounded(taskId))
+    );
+  }
+
+  private isReportingTask(
+    entry: AgentTaskWorkspaceEntry | undefined,
+    workflowOwned: boolean,
+    excludeWorkflowTasks: boolean | undefined
+  ): boolean {
+    return (
+      entry != null &&
+      this.isActiveAgentTaskEntry(entry) &&
+      !(excludeWorkflowTasks && workflowOwned)
+    );
+  }
+
+  private listReportingDescendants(
     index: AgentTaskIndex,
     workspaceId: string,
-    options: { excludeWorkflowTasks?: boolean } = {}
+    options: { excludeWorkflowTasks?: boolean; includeBackground?: boolean } = {}
   ): string[] {
-    assert(
-      workspaceId.length > 0,
-      "listBlockingActiveDescendantAgentTaskIdsUsingIndex: workspaceId must be non-empty"
-    );
+    assert(workspaceId.length > 0, "listReportingDescendants: workspaceId must be non-empty");
 
     const result: string[] = [];
     const walk = descendantWalkFrom(index, workspaceId);
@@ -20728,21 +21096,13 @@ export class TaskService implements AgentTaskIntegration {
     for (let next = stack.pop(); next != null; next = stack.pop()) {
       const entry = index.byId.get(next.taskId);
       const workflowOwned = next.workflowOwned || entry?.workflowTask != null;
-      const nonBlockingSubtree =
-        this.resolveAgentTaskAttentionPolicy(next.taskId, index) === "notify_on_terminal" ||
-        this.waiters.isTaskQueueBackgrounded(next.taskId);
-      if (
-        !nonBlockingSubtree &&
-        entry != null &&
-        this.isActiveAgentTaskEntry(entry) &&
-        !(options.excludeWorkflowTasks && workflowOwned)
-      ) {
+      if (this.skipsReportingSubtree(index, next.taskId, entry, options.includeBackground))
+        continue;
+      if (this.isReportingTask(entry, workflowOwned, options.excludeWorkflowTasks)) {
         result.push(next.taskId);
       }
-      if (!nonBlockingSubtree) {
-        for (const child of walk.childrenOf(next.taskId)) {
-          stack.push({ taskId: child, workflowOwned });
-        }
+      for (const child of walk.childrenOf(next.taskId)) {
+        stack.push({ taskId: child, workflowOwned });
       }
     }
     return result;
@@ -21279,6 +21639,7 @@ export class TaskService implements AgentTaskIntegration {
       },
       skipInitHook: request.skipInitHook,
       preferredTrunkBranch: task.taskTrunkBranch,
+      taskCli: task.taskCli,
       workflowTask: task.workflowTask,
       bestOf: this.getEffectiveTaskGroup(taskId, task),
       attemptId,
@@ -22597,7 +22958,7 @@ export class TaskService implements AgentTaskIntegration {
     activeWorkspaceTurnIds: readonly string[]
   ): string[] {
     return [
-      ...this.listBlockingActiveDescendantAgentTaskIdsUsingIndex(ctx.taskIndex, ctx.workspaceId, {
+      ...this.listReportingDescendants(ctx.taskIndex, ctx.workspaceId, {
         excludeWorkflowTasks: true,
       }),
       ...activeWorkspaceTurnIds,
@@ -23041,11 +23402,10 @@ export class TaskService implements AgentTaskIntegration {
       return;
     }
 
-    const activeDescendantTaskIds = this.listActiveDescendantAgentTaskIds(workspaceId);
-    const blockingDescendantTaskIds = this.listBlockingActiveDescendantAgentTaskIdsUsingIndex(
-      taskIndex,
-      workspaceId
-    );
+    const activeDescendantTaskIds = this.listReportingDescendants(taskIndex, workspaceId, {
+      includeBackground: true,
+    });
+    const blockingDescendantTaskIds = this.listReportingDescendants(taskIndex, workspaceId);
     if (blockingDescendantTaskIds.length > 0) {
       if (state.status === "awaiting_report") {
         await this.setTaskStatus(workspaceId, "running", {
@@ -24896,17 +25256,13 @@ export class TaskService implements AgentTaskIntegration {
       ownedAttempt,
       "terminal-failure"
     );
-    const sampleLiveExecution = (): boolean =>
-      this.workspaceService.getActiveTurnGeneration(workspaceId) != null ||
-      this.getWorkspaceTurnManager().getLiveWorkspaceTurnRegistration(workspaceId) != null ||
-      this.aiService.isStreaming(workspaceId) ||
-      this.attemptLedger.hasPendingAdmissions(workspaceId);
     let stopRecord: WorkspaceStopRecord | undefined;
-    if (expectedAttemptId == null && sampleLiveExecution()) {
+    if (expectedAttemptId == null && this.hasLiveTaskExecution(workspaceId)) {
       await using _lock = await this.mutex.acquire();
       stopRecord = this.taskStopLatch.beginWorkspaceStop(workspaceId);
     }
     let superseded = false;
+    let receiptOnly = false;
     let transitionedToInterrupted = false;
     let parentWorkspaceId = entry.workspace.parentWorkspaceId;
     const found = await this.editWorkspaceEntry(
@@ -24918,6 +25274,10 @@ export class TaskService implements AgentTaskIntegration {
         parentWorkspaceId = ws.parentWorkspaceId;
         ws.taskStatus = "interrupted";
         ws.taskLaunchError = failure.errorMessage;
+        receiptOnly = recordCliTaskOutcome(ws.taskCli, {
+          state: "failed",
+          error: failure.errorMessage,
+        });
         markChildGoalPauseOwed(ws);
         // #4579: binds the failure to the attempt this CAS matched. The artifacts below are
         // log-only on I/O errors, and taskLaunchError is not attempt-bound or failure-only.
@@ -24948,7 +25308,7 @@ export class TaskService implements AgentTaskIntegration {
       {
         await using _lock = await this.mutex.acquire();
         rowStillExpected = this.currentTaskAttemptId(workspaceId) === expectedAttemptId;
-        if (rowStillExpected && sampleLiveExecution()) {
+        if (rowStillExpected && this.hasLiveTaskExecution(workspaceId)) {
           stopRecord = this.taskStopLatch.beginWorkspaceStop(workspaceId);
         }
       }
@@ -24966,7 +25326,7 @@ export class TaskService implements AgentTaskIntegration {
     // replace a child that must fail its step (onRefusal: "fail"). Still after the superseded
     // checks above, so a call decided for another attempt writes nothing. A failed artifact
     // write is only logged (known gap: a later restart could then replace the child).
-    if (parentWorkspaceId) {
+    if (parentWorkspaceId && !receiptOnly) {
       const cfg = this.config.loadConfigOrDefault();
       const index = this.buildAgentTaskIndex(cfg);
       const ancestorWorkspaceIds = this.listAncestorWorkspaceIdsUsingParentById(
@@ -25045,6 +25405,7 @@ export class TaskService implements AgentTaskIntegration {
     // Free this task's concurrency slot for queued siblings.
     this.scheduleMaybeStartQueuedTasks();
 
+    if (receiptOnly) return;
     await this.maybeResumeParentAfterTerminalChildFailure(
       workspaceId,
       entry,
@@ -25997,17 +26358,30 @@ export class TaskService implements AgentTaskIntegration {
     | "superseded"
     | "retired"
   > {
-    // An unowned stream's decision (see StreamEndDecision) is keyed by the attempt the stream was
-    // admitted under when the caller knows it, else by the row as read before this report.
+    // An unowned stream's decision uses the admission fence, falling back to the pre-report row.
     const unownedReportedAttemptId =
       reportedAttempt == null
         ? (expectedAttemptId ?? latestEntryBeforeReport?.workspace.taskAttemptId)
         : undefined;
-    let superseded = false;
-    let retired = false;
+    const resolveReport = (outcome: "published" | "indeterminate") => {
+      if (outcome === "published") {
+        this.attemptLedger.releaseReportedTaskAttempt(childWorkspaceId, reportedAttempt);
+      }
+      this.streamEndLedger.resolveStreamEndDecision(
+        childWorkspaceId,
+        this.streamEndLedger.findPendingStreamEndDecision(
+          childWorkspaceId,
+          reportedAttempt,
+          unownedReportedAttemptId
+        ),
+        outcome
+      );
+    };
+    let refusal: ReturnType<typeof reportRefusal>;
     // The attempt the `reported` write below lands on: every artifact of this report is bound to it
     // (#7003), so a reader can tell it from an earlier attempt's report.
     let reportedAttemptId: string | undefined;
+    let receiptOnly = false;
     // A report ends the attempt, never the goal: the child's goal pause is owed in the same write
     // that publishes the report (never completed), and settled below.
     // Notify clients immediately even if we can't delete the workspace yet.
@@ -26017,11 +26391,14 @@ export class TaskService implements AgentTaskIntegration {
         // A workflow claim retired the attempt (#4545): its replacement owns the step's outcome, so
         // a late report (another backend's turn bound to the same id) is refused. The claim needs
         // `interrupted` and this write sets `reported`, so config lets exactly one of them land.
-        retired = ws.taskAttemptRetiredBy != null;
-        superseded = retired || rowSupersedes(ws, expectedAttemptId);
-        if (superseded) return;
+        refusal = reportRefusal(ws, expectedAttemptId);
+        if (refusal) return;
         reportedAttemptId = ws.taskAttemptId;
         ws.taskStatus = "reported";
+        receiptOnly = recordCliTaskOutcome(ws.taskCli, {
+          state: "completed",
+          answer: reportArgs.reportMarkdown,
+        });
         ws.reportedAt = getIsoNow();
         markChildGoalPauseOwed(ws);
         // Successful completion resets the persisted recovery circuit breaker.
@@ -26029,9 +26406,9 @@ export class TaskService implements AgentTaskIntegration {
       },
       { allowMissing: true }
     );
-    if (superseded) {
+    if (refusal) {
       log.info(
-        retired
+        refusal === "retired"
           ? "[task-attempt] report not published: a workflow claim retired its attempt"
           : "[task-attempt] report not published: its attempt was superseded by another writer",
         {
@@ -26041,16 +26418,8 @@ export class TaskService implements AgentTaskIntegration {
       );
       // Never a continuation of the reporting attempt; its held entries are refused (they also
       // read stale at their own gates, since the row names another attempt).
-      this.streamEndLedger.resolveStreamEndDecision(
-        childWorkspaceId,
-        this.streamEndLedger.findPendingStreamEndDecision(
-          childWorkspaceId,
-          reportedAttempt,
-          unownedReportedAttemptId
-        ),
-        "indeterminate"
-      );
-      return retired ? "retired" : "superseded";
+      resolveReport("indeterminate");
+      return refusal;
     }
     this.clearTaskRecovery(childWorkspaceId);
     await this.settleChildGoalPause(childWorkspaceId);
@@ -26079,18 +26448,16 @@ export class TaskService implements AgentTaskIntegration {
       this.resolveWaiters(childWorkspaceId, reportArgs);
       this.scheduleMaybeStartQueuedTasks();
       // Reported row, no release, nobody to report to: not a continuation of the attempt.
-      this.streamEndLedger.resolveStreamEndDecision(
-        childWorkspaceId,
-        this.streamEndLedger.findPendingStreamEndDecision(
-          childWorkspaceId,
-          reportedAttempt,
-          unownedReportedAttemptId
-        ),
-        "indeterminate"
-      );
+      resolveReport("indeterminate");
       return null;
     }
 
+    if (receiptOnly) {
+      resolveReport("published");
+      this.resolveWaiters(childWorkspaceId, reportArgs);
+      this.scheduleMaybeStartQueuedTasks();
+      return null;
+    }
     const reportTitle = coerceNonEmptyString(reportArgs.title);
     this.timelineRecorder.record(parentWorkspaceId, {
       kind: "task.reported",
@@ -26158,28 +26525,7 @@ export class TaskService implements AgentTaskIntegration {
     // durable everywhere → published (held follow-ups are refused and handed back); otherwise the
     // row says reported while the attempt stays owned — neither a continuation nor a completion,
     // so held follow-ups are refused rather than run under an attempt of unknown standing.
-    if (persistedInEveryAncestor) {
-      this.attemptLedger.releaseReportedTaskAttempt(childWorkspaceId, reportedAttempt);
-      this.streamEndLedger.resolveStreamEndDecision(
-        childWorkspaceId,
-        this.streamEndLedger.findPendingStreamEndDecision(
-          childWorkspaceId,
-          reportedAttempt,
-          unownedReportedAttemptId
-        ),
-        "published"
-      );
-    } else {
-      this.streamEndLedger.resolveStreamEndDecision(
-        childWorkspaceId,
-        this.streamEndLedger.findPendingStreamEndDecision(
-          childWorkspaceId,
-          reportedAttempt,
-          unownedReportedAttemptId
-        ),
-        "indeterminate"
-      );
-    }
+    resolveReport(persistedInEveryAncestor ? "published" : "indeterminate");
 
     return { parentWorkspaceId, latestChildEntry, isWorkflowOwnedChildReport };
   }

@@ -404,9 +404,7 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
       expect(findWorkspaceInConfig(config, CHILD)?.taskStatus).toBe("interrupted");
       const notices = sendsTo(PARENT).map((args) => args[1]);
       expect(notices).toHaveLength(1);
-      expect(notices[0]).toContain(
-        `xum tool task_send_message --task_id ${CHILD} --wait --message `
-      );
+      expect(notices[0]).toContain(`xum send ${CHILD} --wait `);
       expect(notices[0]).toContain(`>> ${OUT} 2>&1`);
       expect((await callOf(PARENT))?.result?.ok).toBe(false);
 
@@ -518,7 +516,7 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     expect(sendsTo(CHILD)).toHaveLength(0);
     expect(sendsTo(GRANDCHILD)).toHaveLength(0);
     const kept = findWorkspaceInConfig(config, CHILD)?.taskPrompt ?? "";
-    expect(kept.split(`--task_id ${GRANDCHILD} --wait`)).toHaveLength(2);
+    expect(kept.split(`xum send ${GRANDCHILD} --wait`)).toHaveLength(2);
   });
 
   test("a notice the parent does not take leaves the call open, and the next start sends it", async () => {
@@ -554,7 +552,7 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
 
       const notices = sendsTo(PARENT);
       expect(notices).toHaveLength(told);
-      for (const notice of notices) expect(notice[1]).toContain(`--task_id ${CHILD} --wait`);
+      for (const notice of notices) expect(notice[1]).toContain(`xum send ${CHILD} --wait`);
       expect(sendsTo(CHILD)).toHaveLength(0);
       expect((await callOf(PARENT))?.result?.ok).toBe(false);
     }
@@ -572,7 +570,7 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     await taskService.recoverInterruptedTasks();
 
     expect(sendsTo(PARENT)).toHaveLength(1);
-    expect(sendsTo(PARENT)[0]?.[1]).toContain(`--task_id ${CHILD} --wait`);
+    expect(sendsTo(PARENT)[0]?.[1]).toContain(`xum send ${CHILD} --wait`);
   });
 
   test("a grouped call's child that reported is not run again; its sibling that still ran is named", async () => {
@@ -588,8 +586,8 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     await taskService.recoverInterruptedTasks();
 
     const notice = sendsTo(PARENT)[0]?.[1];
-    expect(notice).toContain(`--task_id ${sibling} --wait`);
-    expect(notice).not.toContain(`--task_id ${CHILD} `);
+    expect(notice).toContain(`xum send ${sibling} --wait`);
+    expect(notice).not.toContain(`xum send ${CHILD} `);
   });
 
   // An upgrade's first start: a build before this one left its crash-cut calls open for good,
@@ -622,7 +620,7 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
 
     const notices = sendsTo(PARENT);
     expect(notices).toHaveLength(1);
-    expect(notices[0]?.[1]).toContain(`--task_id ${CHILD} --wait`);
+    expect(notices[0]?.[1]).toContain(`xum send ${CHILD} --wait`);
     expect(notices[0]?.[1]).not.toContain(oldReported);
     expect(notices[0]?.[1]).not.toContain(oldStopped);
     expect(sendsTo(oldReported)).toHaveLength(0);
@@ -799,7 +797,7 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
 
     await flushTerminalAttentionDrains(taskService);
     const delivered = sendsTo(PARENT).at(-1);
-    expect(delivered?.[1]).toContain(`--task_id ${CHILD} --wait`);
+    expect(delivered?.[1]).toContain(`xum send ${CHILD} --wait`);
     expect(delivered?.[2]).toMatchObject({ toolPolicy: policy });
     expect((await callOf(PARENT))?.result?.ok).toBe(false);
   });
@@ -841,7 +839,7 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     await taskService.recoverInterruptedTasks();
 
     const notice = sendsTo(PARENT)[0]?.[1] ?? "";
-    expect(notice).toContain(`--task_id ${CHILD} --wait`);
+    expect(notice).toContain(`xum send ${CHILD} --wait`);
     expect(notice).not.toContain(OUT);
     expect(notice).not.toContain("compare a > b");
   });
@@ -866,7 +864,7 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
       await flushTerminalAttentionDrains(taskService);
 
       const delivered = sendsTo(PARENT).at(-1)?.[1] ?? "";
-      expect(delivered).toContain(`--task_id ${CHILD} --wait`);
+      expect(delivered).toContain(`xum send ${CHILD} --wait`);
       expect(delivered).not.toContain(OUT);
       expect((await callOf(PARENT))?.result?.ok).toBe(false);
     }
@@ -890,7 +888,7 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     await taskService.recoverInterruptedTasks();
 
     const parentWake = promptsAtSends.find(({ to }) => to === PARENT);
-    expect(parentWake?.prompt).toContain(`--task_id ${GRANDCHILD} --wait`);
+    expect(parentWake?.prompt).toContain(`xum send ${GRANDCHILD} --wait`);
   });
 
   // The kept prompt outlives a reset of the child's context: the re-attach prepends it to the
@@ -915,7 +913,7 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     expect(reattached.success).toBe(true);
     const prompts = sendsTo(CHILD).map(([, prompt]) => prompt);
     expect(prompts).toHaveLength(1);
-    expect(prompts[0]).toContain(`--task_id ${GRANDCHILD} --wait`);
+    expect(prompts[0]).toContain(`xum send ${GRANDCHILD} --wait`);
     expect(prompts[0]).not.toContain(inner);
     expect(prompts[0]).not.toContain("compare a > b");
   });
@@ -937,11 +935,11 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
 
     const notices = sendsTo(PARENT);
     expect(notices).toHaveLength(1);
-    expect(notices[0]?.[1]).toContain(`--task_id ${CHILD} --wait`);
+    expect(notices[0]?.[1]).toContain(`xum send ${CHILD} --wait`);
     expect(sendsTo(CHILD)).toHaveLength(0);
     expect(sendsTo(GRANDCHILD)).toHaveLength(0);
     expect(findWorkspaceInConfig(config, CHILD)?.taskPrompt).toContain(
-      `--task_id ${GRANDCHILD} --wait`
+      `xum send ${GRANDCHILD} --wait`
     );
   });
 });

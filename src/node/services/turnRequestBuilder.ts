@@ -301,6 +301,7 @@ import { applyCapabilityGrants } from "@/common/utils/tools/capabilityGrants";
 import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
 import {
   bashOnlyWorkspaceInputOf,
+  supportsWorkspaceCli,
   hasNoInteractiveUser,
   isDesktopAgentChain,
   resolveTurnToolMode,
@@ -1105,7 +1106,11 @@ function systemPromptToolsetOf(
       creatorMessagingAllowed &&
       (bridged === undefined
         ? toolUsable("task_send_message", tools.task_send_message !== undefined, activeToolPolicy)
-        : commonXumTools.includes("task_send_message")),
+        : toolUsable(
+            "task_send_message",
+            bridged.task_send_message !== undefined,
+            activeToolPolicy
+          )),
     structuredResultRequired:
       bridged === undefined
         ? toolUsable("agent_report", tools.agent_report !== undefined, activeToolPolicy)
@@ -1215,13 +1220,13 @@ function expectedStructuredResultRequired(
 function expectedCreatorReachable(
   creatorMessagingAllowed: boolean,
   toolMode: ToolMode,
-  activeToolPolicy: ActiveToolPolicy,
-  commonXumTools: readonly CommonXumTool[]
+  activeToolPolicy: ActiveToolPolicy
 ): boolean {
-  if (!creatorMessagingAllowed) return false;
-  return toolMode === "bashOnly"
-    ? commonXumTools.includes("task_send_message")
-    : toolUsable("task_send_message", true, activeToolPolicy);
+  return (
+    creatorMessagingAllowed &&
+    toolMode !== "none" &&
+    toolUsable("task_send_message", true, activeToolPolicy)
+  );
 }
 
 /** Whether a registered status_update survives the active tool policy (see above). */
@@ -1375,12 +1380,24 @@ function toolSearchRuntimeFor(input: {
   return defersMcp || defersBuiltIns ? {} : undefined;
 }
 
-/** The `xum tool` bridge of a turn attempt's bash calls: bash-only turns only (toolMode.ts). */
+// Explicit summaries remain recovery operations, not token-budget turns.
+function isExplicitCompaction(
+  agentId: string,
+  metadata: MuxMessageMetadata | undefined,
+  latestUserMessage: MuxMessage | undefined
+): boolean {
+  return (
+    agentId === "compact" ||
+    metadata?.type === "compaction-request" ||
+    latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request"
+  );
+}
+
 function xumToolBridgeOpener(
   bridge: TurnRequestBuilderBindings["xumToolBridge"],
-  toolMode: ToolMode
+  available: boolean
 ): (turn: XumToolBridgeTurn) => AttemptXumToolBridge {
-  return toolMode === "bashOnly" && bridge !== undefined
+  return available && bridge !== undefined
     ? (turn) => bridge.forTurn(turn)
     : () => NO_XUM_TOOL_BRIDGE;
 }
@@ -2761,24 +2778,25 @@ export class TurnRequestBuilder {
           toolPolicy: agent.toolPolicy.filter((rule) => rule.action !== "require"),
         }))
       : resolvedSwitchableAgents;
-    // Explicit summaries remain recovery operations, not token-budget turns.
     // Inspect this request's last effective user row, never an older compact command.
     const latestUserMessage = providerRequestMessages.findLast(
       (message) => message.role === "user"
     );
-    const isCompactionRequest =
-      effectiveAgentId === "compact" ||
-      muxMetadata?.type === "compaction-request" ||
-      latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request";
+    const isCompactionRequest = isExplicitCompaction(
+      effectiveAgentId,
+      muxMetadata,
+      latestUserMessage
+    );
     const delegatedWork = runsDelegatedWork(metadata, muxMetadata, opts.turnOrigin, cfg);
+    const workspaceTools = bashOnlyWorkspaceInputOf({
+      experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
+      metadata,
+      runtime,
+      workspacePath,
+      bridgeAvailable: this.dependencies.bindings.xumToolBridge?.available === true,
+    });
     const turnToolMode = resolveTurnToolMode({
-      workspace: bashOnlyWorkspaceInputOf({
-        experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
-        metadata,
-        runtime,
-        workspacePath,
-        bridgeAvailable: this.dependencies.bindings.xumToolBridge?.available === true,
-      }),
+      workspace: workspaceTools,
       agentId: effectiveAgentId,
       planLike: agentIsPlanLike,
       desktop: isDesktopAgentChain(agentInheritanceChain),
@@ -3045,7 +3063,7 @@ export class TurnRequestBuilder {
     const runtimeType = getRuntimeType(metadata.runtimeConfig);
     const openXumToolBridge = xumToolBridgeOpener(
       this.dependencies.bindings.xumToolBridge,
-      toolMode
+      supportsWorkspaceCli(workspaceTools)
     );
     // The scratch dir lives where commands run: the host session dir for local/worktree, the
     // remote host or container otherwise (runtimeScratchDir.ts). Undefined leaves
@@ -3181,8 +3199,7 @@ export class TurnRequestBuilder {
       creatorReachable: expectedCreatorReachable(
         creatorMessagingAllowed,
         toolMode,
-        activeToolPolicy,
-        prePolicyCommonXumTools
+        activeToolPolicy
       ),
       structuredResultRequired: expectedStructuredResultRequired(metadata, activeToolPolicy),
     };
@@ -3804,8 +3821,7 @@ export class TurnRequestBuilder {
           workspaceId,
           messageId: assistantMessageId,
           agentId: effectiveAgentId,
-          // The token keeps this for as long as it lives: a call made after its bash call
-          // returned goes out live too.
+          // Background calls can finish after bash has returned.
           emitBridgeCall: (call) => {
             const event = bridgeCallLiveEvent(workspaceId, call);
             this.dependencies.emit(event.type, event as never);
@@ -3993,7 +4009,8 @@ export class TurnRequestBuilder {
             : applyCapabilityGrants(attemptTools, capabilityGrants);
         }
         this.followArtifactToolAfterAssembly(workspaceId, assistantMessageId, callableTools());
-        turnBridge.publishTools(callableTools());
+        // Flat turns inherit workspace access, not a second way to invoke model tools.
+        turnBridge.publishTools(bridgeTools ?? {});
 
         // The window section goes last, resolved from the rows being sent, so start() can
         // re-render it without rerunning assembly middleware or tool construction.
