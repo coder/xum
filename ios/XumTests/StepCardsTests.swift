@@ -92,8 +92,8 @@ struct StepCardsTests {
         #expect(scroll.contentSize.width <= scroll.bounds.width + 1)
     }
 
-    @Test func detailOpensOnTheTabThatHasContent() {
-        #expect(StepTab.tabs(for: "bash") == [.output, .command, .call])
+    @Test func detailTabsFollowToolOrder() {
+        #expect(StepTab.tabs(for: "bash") == [.command, .output, .call])
         #expect(StepTab.tabs(for: "file_edit_insert") == [.diff, .file, .call])
         #expect(StepTab.tabs(for: "file_read") == [.file, .call])
         #expect(StepTab.tabs(for: "web_fetch") == [.result, .call])

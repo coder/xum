@@ -61,6 +61,7 @@ final class ComposerLayoutUAT: XCTestCase {
         step.tap()
         let next = app.buttons["Next step"]
         XCTAssertTrue(next.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Output"].isSelected)
         let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         shot.name = "preview"
         shot.lifetime = .keepAlways
@@ -72,7 +73,9 @@ final class ComposerLayoutUAT: XCTestCase {
         XCTAssertTrue(app.staticTexts["Step 3 of 5"].waitForExistence(timeout: 5))
         app.buttons["Previous step"].tap()
         XCTAssertTrue(app.staticTexts["Step 2 of 5"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Output"].isSelected)
         app.buttons["Command"].tap()
+        XCTAssertTrue(app.buttons["Command"].isSelected)
         XCTAssertTrue(app.buttons["Copy"].isHittable)
         app.buttons["Call"].tap()
         app.buttons["Output"].tap()
