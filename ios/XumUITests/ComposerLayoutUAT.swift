@@ -1,5 +1,6 @@
 import XCTest
 
+@MainActor
 final class ComposerLayoutUAT: XCTestCase {
     private func demoApp(arguments: [String] = []) -> XCUIApplication {
         continueAfterFailure = false

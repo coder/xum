@@ -3,6 +3,7 @@ import XCTest
 /// The workspace menu's "Configure goal" item (issue #8533): it sits next to "Configure
 /// heartbeat" in the chat's More menu and opens Workspace info on the Goal section, the same
 /// request path as the /goal command. Runs on the built-in demo from a fresh install.
+@MainActor
 final class GoalMenuUAT: XCTestCase {
     private var app: XCUIApplication!
     private var step = 0
@@ -10,7 +11,7 @@ final class GoalMenuUAT: XCTestCase {
     /// each step lands there (the env reaches the test runner process, not the app).
     private let shots = ProcessInfo.processInfo.environment["XUM_DEMO_SHOTS"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         if let shots { try FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true) }

@@ -1,14 +1,15 @@
 import XCTest
 
+@MainActor
 final class IpadPanelUAT: XCTestCase {
     private var app: XCUIApplication!
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .landscapeLeft
     }
 
-    override func tearDownWithError() throws {
+    override func tearDown() async throws {
         XCUIDevice.shared.orientation = .portrait
     }
 

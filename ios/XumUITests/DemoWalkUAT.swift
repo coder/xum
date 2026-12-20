@@ -5,12 +5,13 @@ import XCTest
 /// needs no server. Run it from a fresh install; with
 /// `TEST_RUNNER_XUM_DEMO_SHOTS=<directory>` on the xcodebuild command line it also writes a
 /// screenshot and the visible text of each step there.
+@MainActor
 final class DemoWalkUAT: XCTestCase {
     private var app: XCUIApplication!
     private var step = 0
     private let shots = ProcessInfo.processInfo.environment["XUM_DEMO_SHOTS"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         continueAfterFailure = true
         XCUIDevice.shared.orientation = .portrait
         if let shots { try FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true) }
@@ -233,7 +234,7 @@ final class DemoWalkUAT: XCTestCase {
         record("inbox")
 
         openTab("Settings")
-        wait(for: "Providers")
+        wait(for: "Notifications")
         record("settings")
         for page in ["Notifications", "Appearance", "Terminal & editor", "Behavior", "Agents", "Heartbeats", "Instructions", "Providers", "Models",
                      "MCP", "Plugins", "Runtimes", "Sandbox & limits", "Project trust", "Secrets", "Experiments", "Backup"] {
@@ -243,6 +244,18 @@ final class DemoWalkUAT: XCTestCase {
             XCTAssertTrue(opened, "\(page) did not open")
             usleep(1_500_000)
             record("settings-" + page.lowercased().replacingOccurrences(of: " & ", with: "-").replacingOccurrences(of: " ", with: "-"))
+            if opened, page == "Providers" {
+                // A sign-in that would open a browser is refused in plain words.
+                if let copilot = settingsRow("GitHub Copilot") {
+                    copilot.tap()
+                    tap("Login with GitHub")
+                    wait(for: "Not available in the demo.", timeout: 10)
+                    record("settings-provider-login-refused")
+                    app.navigationBars.buttons["Providers"].tap()
+                } else {
+                    XCTFail("Providers has no GitHub Copilot row")
+                }
+            }
             if opened { app.navigationBars.buttons["Settings"].tap() }
             usleep(400_000)
         }
@@ -266,19 +279,6 @@ final class DemoWalkUAT: XCTestCase {
         } else {
             XCTFail("Experiments has no Agent Memory switch")
         }
-
-        // A sign-in that would open a browser is refused in plain words.
-        settingsRow("Providers")?.tap()
-        if let copilot = settingsRow("GitHub Copilot") {
-            copilot.tap()
-            tap("Login with GitHub")
-            wait(for: "Not available in the demo.", timeout: 10)
-            record("settings-provider-login-refused")
-            app.navigationBars.buttons["Providers"].tap()
-        } else {
-            XCTFail("Providers has no GitHub Copilot row")
-        }
-        app.navigationBars.buttons["Settings"].tap()
 
         openTab("Workspaces")
         XCTAssertTrue(serverMenu.waitForExistence(timeout: 8))
