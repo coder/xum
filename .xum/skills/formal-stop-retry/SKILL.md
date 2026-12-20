@@ -45,7 +45,7 @@ Read the diff of the functions below, not only the file list. The model needs an
 | `StopBegins` (timeout) | `taskService.ts` `failAgentTaskForHardTimeout`: `clearQueue`, `abandonAutoRetry` |
 | `TurnAbandons` | `interruptWorkspaceTurn`: `WorkspaceService.abandonAutoRetry`, which also reaches a session still in its startup recovery (`transientStartupRecoverySessions`). Only the model pins that lookup: `turn` fails without it, no repro test does |
 | `TurnStopReleases` | `interruptWorkspaceTurn`: `releaseStopLatch` in the method-level `finally` |
-| `TimeoutFails` | `failAgentTaskTerminally`: `sampleLiveExecution`, then `beginWorkspaceStop` and the task cleanup, or nothing for an idle task |
+| `TimeoutFails` | `failAgentTaskTerminally`: `hasLiveTaskExecution`, then `beginWorkspaceStop` and the task cleanup, or nothing for an idle task |
 | `TaskCleanupAbandons` | `taskStopLatch.ts` `runWorkspaceStopCleanup` and `retirePendingWork` (`clearQueue`, `abandonAutoRetry` through `src/node/services/taskWorkspaceSeam.ts`); AgentSession's `abandonAutoRetry` counts `autoRetryStops` |
 | `StopAbortsStream` | `agentSession.ts` `interruptStream` (`streamManager.stopStream`); `aiService.stopStream` in `runWorkspaceStopCleanup`, `interruptWorkspaceTurn` and `failAgentTaskForHardTimeout` |
 | `StopJoinsPolicy` | `agentSession.ts` `interruptStream`: `interruptedPolicy` from `turnCoordinator.ts` `captureInterruptSettlement` |
