@@ -23,6 +23,12 @@ struct DemoArtifactTests {
         guard case .text(let html) = try await info.read(report) else { Issue.record("Missing HTML preview"); return }
         #expect(!html.isEmpty && report.size == html.utf8.count)
         #expect(!html.lowercased().contains("<script") && !html.contains("://"))
+        let shared = try await info.shareFile(for: report)
+        defer { ShareFile.remove(shared) }
+        #expect(try Data(contentsOf: shared) == Data(html.utf8))
+        let chunk = try await client.call("artifacts/read", ["workspaceId": .string(id), "path": .string(report.path), "maxBytes": 16, "downloadChunk": 1])
+        #expect(chunk["data"]?["downloadOffset"]?.int == 16)
+        #expect(chunk["data"]?["content"]?.string == Data(html.utf8)[16..<32].base64EncodedString())
         await info.load()
         #expect(info.entries.first == report)
         let capped = try await client.call("artifacts/read", ["workspaceId": .string(id), "path": .string(report.path), "maxBytes": 16])

@@ -49,6 +49,40 @@ describe("artifactRuntimeStore", () => {
     if (mtimeSec != null) await fs.utimes(absPath, mtimeSec, mtimeSec);
   }
 
+  test("download reads return raw ranges on both hosts and runtimes, never an oversized preview", async () => {
+    const bytes = Buffer.alloc(11 * 1024 * 1024 + 37);
+    bytes.writeUInt32LE(0xff003301);
+    bytes.fill(0xfe, bytes.length - 100);
+    const name = "nested/test build.apk";
+    await write(name, bytes, 1000);
+    const cap = 10 * 1024 * 1024;
+    const reads = [
+      (downloadChunk?: number) => readArtifactFromDir(artifactsDir, name, cap, { downloadChunk }),
+      (downloadChunk?: number) =>
+        readArtifactOnRuntime(runtime, artifactsDir, name, cap, undefined, { downloadChunk }),
+    ];
+    for (const read of reads) {
+      expect(await read()).toMatchObject({ success: true, data: { status: "too_large" } });
+      let offset = 0;
+      for (let i = 0; offset < bytes.length; i++) {
+        const result = await read(i);
+        if (!result.success || result.data.status !== "ok")
+          throw new Error("missing download chunk");
+        expect(result.data).toMatchObject({
+          encoding: "base64",
+          downloadOffset: offset,
+          size: bytes.length,
+          modifiedMs: 1000000,
+        });
+        const part = Buffer.from(result.data.content, "base64");
+        expect(part.length).toBeGreaterThan(0);
+        expect(part.length).toBeLessThanOrEqual(cap);
+        expect(part.equals(bytes.subarray(offset, offset + part.length))).toBe(true);
+        offset += part.length;
+      }
+    }
+  });
+
   describe("listing", () => {
     test("matches the host listing, odd names included", async () => {
       await write("old.md", "# old", 1_000);
