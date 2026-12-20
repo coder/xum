@@ -23,9 +23,10 @@ final class StreamingTextReveal {
 
     func update(_ text: String, now: TimeInterval) {
         defer { target = text }
-        guard text.utf8.starts(with: target.utf8),
+        // A single unfinished Markdown block can require parsing the entire part on each frame.
+        // For large parts, show ChatStore's batches directly instead of multiplying that work.
+        guard text.utf8.count <= 8 * 1024, text.utf8.starts(with: target.utf8),
               let start = String.Index(text.utf8.index(text.startIndex, offsetBy: visible.utf8.count), within: text) else {
-            // A rewind or replacement supersedes the pending output.
             visible = text
             pending = ""
             backlog = 0

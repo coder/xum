@@ -52,6 +52,18 @@ struct StreamingTextTests {
         #expect((1...48).contains(reveal.visible.count - snapped))
     }
 
+    @Test func oversizedBlockReturnsToBatchedUpdatesWithoutDrainingOnFrames() {
+        let reveal = StreamingTextReveal("", now: 0)
+        reveal.update("Still typing a paragraph", now: 0.1)
+        #expect(!reveal.caughtUp)
+        let paragraph = "Still typing a paragraph" + String(repeating: "x", count: 21_000)
+        reveal.update(paragraph, now: 0.2)
+        #expect(reveal.caughtUp)
+        reveal.update(paragraph + " more", now: 0.25)
+        #expect(reveal.caughtUp)
+        #expect(reveal.visible == paragraph + " more")
+    }
+
     @Test func wholeGraphemesAndNoBankedIdleTime() {
         let reveal = StreamingTextReveal("", now: 0)
         reveal.advance(by: 20)
