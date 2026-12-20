@@ -868,7 +868,7 @@ struct ChatView: View {
                 } else if let value = shown[id] {
                     AnyView(messageRow(value, store: store))
                 } else if let group = groups[id] {
-                    AnyView(activityRow(group))
+                    AnyView(activityRow(group, replayVersion: store.replayVersion))
                 } else if let extra = extras[id] {
                     AnyView(extraRow(extra, store: store))
                 } else {
@@ -969,7 +969,7 @@ struct ChatView: View {
         selectedToolId = tool.id
     }
 
-    private func activityRow(_ row: ActivityGroupRow) -> some View {
+    private func activityRow(_ row: ActivityGroupRow, replayVersion: Int) -> some View {
         ActivityGroupView(row: row, toggleGroup: {
             activityExpansion.groups[row.group.id] = !row.expanded
         }, toggleEvent: { id in
@@ -981,7 +981,7 @@ struct ChatView: View {
                         switch element.kind {
                         case .reasoning(let text, let live):
                             ThinkingBlock(text: text, startedAt: message.reasoningStartedAt, endedAt: message.reasoningEndedAt,
-                                          isStreaming: live, inActivity: true)
+                                          isStreaming: live, replayVersion: replayVersion, inActivity: true)
                         case .tools(let tools):
                             ToolGroupCard(tools: tools, revealedTool: row.revealedTool,
                                           activityCompact: compact, bashSummaryMode: row.bashSummaryMode, onTap: inspectTool)
@@ -998,7 +998,7 @@ struct ChatView: View {
         if case .request(let command, _)? = m.compaction {
             CompactionRequestMarker(command: command)
         } else if case .summary(let source)? = m.compaction {
-            CompactionCard(message: m, source: source)
+            CompactionCard(message: m, source: source, replayVersion: store.replayVersion)
         } else if let special = m.special {
             SpecialMessageView(special: special, message: m)
         } else if m.role == .user {
@@ -1140,9 +1140,17 @@ struct ChatView: View {
                                          revealedTool: ToolRevealRequest?, store: ChatStore) -> some View {
         switch el.kind {
         case .text(let text):
-            if showSource { MarkdownSourceView(text: text) } else { AssistantTextView(text: text) }
+            if showSource {
+                MarkdownSourceView(text: text)
+            } else {
+                let live = m.isStreaming && el.id == m.parts.last?.id
+                StreamingText(text: text, liveReplayVersion: live ? store.replayVersion : nil) {
+                    AssistantTextView(text: $0)
+                }
+            }
         case .reasoning(let text, let live):
-            ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt, isStreaming: live)
+            ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt,
+                          isStreaming: live, replayVersion: store.replayVersion)
         case .tools(let tools):
             ToolGroupCard(tools: tools, revealedTool: revealedTool,
                           isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode, onTap: inspectTool)
