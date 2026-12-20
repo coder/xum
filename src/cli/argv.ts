@@ -124,7 +124,7 @@ export const WORKSPACE_COMMANDS: Record<string, string> = {
   ps: "List active workspaces",
   logs: "Read workspace messages or a request result",
   send: "Send a message to a workspace",
-  stop: "Stop work in a workspace and its descendants",
+  stop: "Stop work in a workspace",
   rm: "Remove a workspace",
 };
 

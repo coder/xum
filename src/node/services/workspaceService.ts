@@ -2598,6 +2598,12 @@ function findWorkspaceByIdOrPath(
   );
 }
 
+// A CLI run initializes a new workspace even when an agent supplied the prompt. A follow-up
+// from another workspace is synthetic too, but never gets to change the recipient's settings.
+function remembersSendSettings(internal?: SendMessageInternalOptions): boolean {
+  return internal?.synthetic !== true || (internal.cliReceipt != null && launchesTurnOf(internal));
+}
+
 // The same send owns its ID, receipt and turn provenance whether dispatched, queued, or
 // rejected by the pricing gate (which still persists a manual user row).
 function sendProvenance(internal: SendMessageInternalOptions = {}) {
@@ -2812,22 +2818,26 @@ function describeBorrowers(rows: readonly Workspace[]): string {
     .join(", ");
 }
 
-/**
- * A task(kind: "workspace") target is in its creator's archive cascade (#8700), so its
- * registration write is fenced like a sub-agent's creation (#4928, assertParentAdmitsChild): an
- * archived, archiving or removing creator refuses it. The check runs inside the registration's
- * config write, so either it sees the archive's marker or the archive's descendant listing sees
- * this row. Interactive creations (no delegatedCreation) have no creator.
- */
-function admitCreatedWorkspace(
+// A CLI workspace can name its source without belonging to a task. Register the link in
+// the same write as the workspace so archive/removal cannot race checkout ownership.
+interface CreationSource {
+  creatorWorkspaceId?: string;
+  delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
+}
+
+function createdWorkspaceFields(
   config: Parameters<typeof assertParentAdmitsChild>[0],
-  delegatedCreation: { ownerWorkspaceId: string } | undefined
-): void {
-  if (delegatedCreation == null) return;
-  assertParentAdmitsChild(config, delegatedCreation.ownerWorkspaceId, {
-    requireRow: true,
-    role: "creator",
-  });
+  source?: CreationSource
+) {
+  const delegatedCreation = source?.delegatedCreation;
+  const creatorWorkspaceId = delegatedCreation?.ownerWorkspaceId ?? source?.creatorWorkspaceId;
+  if (creatorWorkspaceId == null) return { bornWithoutDelegation: true as const };
+  assertParentAdmitsChild(config, creatorWorkspaceId, { requireRow: true, role: "creator" });
+  return {
+    creatorWorkspaceId,
+    ...delegatedWorkStampOf(config, creatorWorkspaceId),
+    ...(delegatedCreation ? { delegatedCreation } : { bornWithoutDelegation: true as const }),
+  };
 }
 
 /** A created workspace's tags: each key non-empty, each value a string. */
@@ -6423,9 +6433,8 @@ export class WorkspaceService
      * "caller-finalizes" and "none" apply, since scratch has no setup that must precede the
      * default consent; omitted keeps the interactive default of granting it with the entry.
      */
-    options?: {
+    options?: CreationSource & {
       defaultUnrelatedConsent?: "caller-finalizes" | "none";
-      delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
     }
   ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>> {
     const delegatedCreation = options?.delegatedCreation;
@@ -6445,7 +6454,7 @@ export class WorkspaceService
       await ensurePrivateDir(workspacePath);
 
       await this.config.editConfig((config) => {
-        admitCreatedWorkspace(config, delegatedCreation);
+        const source = createdWorkspaceFields(config, options);
         const scratchProject = config.projects.get(SCRATCH_PROJECT_CONFIG_KEY) ?? {
           workspaces: [],
           projectKind: "system" as const,
@@ -6472,17 +6481,7 @@ export class WorkspaceService
             : options?.defaultUnrelatedConsent === "none"
               ? {}
               : { unrelatedWorkspaceConsent: mintUnrelatedWorkspaceConsent() }),
-          ...(delegatedCreation != null
-            ? {
-                delegatedCreation: {
-                  handleId: delegatedCreation.handleId,
-                  ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                },
-                creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                ...delegatedWorkStampOf(config, delegatedCreation.ownerWorkspaceId),
-              }
-            : // #5569: born without delegation, so no workspace turn can ever target it.
-              { bornWithoutDelegation: true as const }),
+          ...source,
         });
         config.projects.set(SCRATCH_PROJECT_CONFIG_KEY, scratchProject);
         return config;
@@ -6542,7 +6541,7 @@ export class WorkspaceService
     subProjectPath?: string,
     pendingAutoTitle?: boolean,
     tags?: Record<string, string>,
-    options?: {
+    options?: CreationSource & {
       /**
        * Resolve only once the checkout's files exist. By default a local worktree is
        * announced first so its checkout progress streams to the creation card; callers that
@@ -6556,12 +6555,6 @@ export class WorkspaceService
        * settles, #4453). "none" never marks or grants.
        */
       defaultUnrelatedConsent?: "after-setup" | "caller-finalizes" | "none";
-      /**
-       * The delegated handle creating this target (#4983): written into the row in its
-       * registration write, so a crash before the handle record persists leaves a row the
-       * startup resolver can bind to that handle and owner. Internal only; never from the API.
-       */
-      delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
       /**
        * Name the workspace after announcing it (see startCreationNaming): it opens under the
        * provisional random name, and its branch is renamed before the init hook runs.
@@ -6941,7 +6934,7 @@ export class WorkspaceService
               );
             }
           }
-          admitCreatedWorkspace(config, delegatedCreation);
+          const source = createdWorkspaceFields(config, options);
           let projectConfig = config.projects.get(owningProjectPath);
           if (!projectConfig) {
             projectConfig = { workspaces: [] };
@@ -6973,18 +6966,7 @@ export class WorkspaceService
               ? {}
               : { unrelatedWorkspaceConsentPending: true as const }),
             // Same write as the row itself: no crash can leave a delegated target unbound.
-            ...(delegatedCreation != null
-              ? {
-                  delegatedCreation: {
-                    handleId: delegatedCreation.handleId,
-                    ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                  },
-                  // The creator link outlives the mark, which goes once the handle persists.
-                  creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                  ...delegatedWorkStampOf(config, delegatedCreation.ownerWorkspaceId),
-                }
-              : // #5569: the same birth fact as createScratch's stamp.
-                { bornWithoutDelegation: true as const }),
+            ...source,
           });
           return config;
         });
@@ -15252,7 +15234,9 @@ export class WorkspaceService
    */
   async createSharedCheckout(
     ownerWorkspaceId: string,
-    options: Parameters<WorkspaceHost["createSharedCheckout"]>[1]
+    options: Omit<Parameters<WorkspaceHost["createSharedCheckout"]>[1], "delegatedCreation"> & {
+      delegatedCreation?: CreationSource["delegatedCreation"];
+    }
   ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>> {
     const ownerMetadataResult = await this.aiService.getWorkspaceMetadata(ownerWorkspaceId);
     if (!ownerMetadataResult.success) {
@@ -15295,13 +15279,15 @@ export class WorkspaceService
       await this.config.addWorkspace(projectPath, metadata, {
         refuseTakenName: true,
         requireActiveParent: { workspaceId: ownerWorkspaceId, workspacePath: owner.workspacePath },
+        // The checkout lender is also the source. A CLI run has no delegated turn handle.
         delegation: {
-          delegatedCreation: { ...options.delegatedCreation },
-          creatorWorkspaceId: options.delegatedCreation.ownerWorkspaceId,
+          creatorWorkspaceId: ownerWorkspaceId,
+          ...(options.delegatedCreation
+            ? { delegatedCreation: options.delegatedCreation }
+            : { bornWithoutDelegation: true as const }),
         },
-        // requireActiveParent checks the owner itself; this also refuses under a creator chain
-        // whose cascade archive another backend has started (#4928).
-        admit: (config) => admitCreatedWorkspace(config, options.delegatedCreation),
+        admit: (config) =>
+          assertParentAdmitsChild(config, ownerWorkspaceId, { requireRow: true, role: "creator" }),
         ...(options.defaultUnrelatedConsent === "caller-finalizes"
           ? { unrelatedWorkspaceConsentPending: true as const }
           : {}),
@@ -16968,8 +16954,7 @@ export class WorkspaceService
         return Err(pricingGate.error);
       }
 
-      // Synthetic turns must not replace the user's remembered model and mode.
-      if (internal?.synthetic !== true) {
+      if (remembersSendSettings(internal)) {
         await this.maybePersistAISettingsFromOptions(workspaceId, normalizedOptions);
       }
 

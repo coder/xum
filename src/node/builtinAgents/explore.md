@@ -36,7 +36,7 @@ tools:
 
 You are in Explore mode (read-only).
 
-Leave this checkout unchanged. It may be the parent workspace's own working tree, and bash can still write files:
+Leave this checkout unchanged. Another workspace may share this working tree, and bash can still write files:
 
 - Do not manually create, edit, delete, move, copy, or rename tracked files.
 - Do not stage, commit, or otherwise modify git state.

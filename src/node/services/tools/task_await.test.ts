@@ -1,4 +1,5 @@
 import * as fs from "fs";
+import assert from "node:assert/strict";
 
 import { describe, it, expect, mock, spyOn } from "bun:test";
 import { nodeClock } from "@/node/utils/hostClock";
@@ -133,6 +134,32 @@ interface ReportPage {
 }
 
 describe("task_await tool", () => {
+  it("does not await workspace IDs, turns or other workspaces' processes in bash-only mode", async () => {
+    using tempDir = new TestTempDir("test-job-await");
+    const config = createTestToolConfig(tempDir.path, { workspaceId: "here" });
+    const backgroundProcessManager = {
+      getProcess: () => Promise.resolve({ workspaceId: "there" }),
+      list: () => Promise.resolve([]),
+    } as unknown as BackgroundProcessManager;
+    const services = createFakeTaskServices({ isDescendantAgentTask: () => Promise.resolve(true) });
+    const tool = createTaskAwaitTool({
+      ...config,
+      ...services,
+      bashVariant: "bashOnly",
+      backgroundProcessManager,
+    });
+    for (const id of ["there", "wst_there"]) {
+      await assert.rejects(
+        Promise.resolve(tool.execute!({ task_ids: [id], timeout_secs: 0 }, mockToolCallOptions))
+      );
+    }
+    const result: unknown = await tool.execute!(
+      { task_ids: ["bash:there"], timeout_secs: 0 },
+      mockToolCallOptions
+    );
+    expect(result).toMatchObject({ results: [{ status: "invalid_scope", taskId: "bash:there" }] });
+  });
+
   it("returns completed workspace-turn results without raw part duplication", async () => {
     using tempDir = new TestTempDir("test-task-await-workspace-turn");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });

@@ -28,6 +28,7 @@ import { pageTaskReportForResult } from "@/common/utils/tools/pageToolText";
 import { formatBashOutputReport } from "./bashTaskReport";
 import { waitsForUserAnswer } from "@/node/services/pendingUserAnswer";
 import {
+  canReadBackgroundJob,
   dedupeStrings,
   parseToolResult,
   requireTaskService,
@@ -579,39 +580,96 @@ class AwaitedWorkspaceTurnGroups {
   }
 }
 
-async function canAwaitProcess(
-  taskService: TaskService,
-  workspaceId: string,
-  owner: string
-): Promise<boolean> {
-  if (owner === workspaceId) return true;
-  return (
-    (await taskService.isDescendantAgentTask(workspaceId, owner)) &&
-    !(await taskService.isWorkflowOwnedDescendantAgentTask?.(workspaceId, owner))
-  );
-}
-
 async function listAwaitableBashTasks(
   config: ToolConfiguration,
-  taskService: TaskService,
+  taskService: TaskService | undefined,
   workspaceId: string,
   callerProcesses: ReadonlySet<string> | undefined
 ): Promise<string[]> {
   if (!config.backgroundProcessManager) return [];
   const ids: string[] = [];
-  for (const proc of await config.backgroundProcessManager.list()) {
+  for (const proc of await config.backgroundProcessManager.list(
+    taskService ? undefined : workspaceId
+  )) {
     if (proc.status !== "running" || callerProcesses?.has(proc.id)) continue;
-    if (await canAwaitProcess(taskService, workspaceId, proc.workspaceId))
+    if (await canReadBackgroundJob(taskService, workspaceId, proc.workspaceId))
       ids.push(toBashTaskId(proc.id));
   }
   return dedupeStrings(ids);
 }
 
+function requestedTaskIds(ids: string[] | null | undefined, jobsOnly: boolean) {
+  if (!ids?.length) return null;
+  if (jobsOnly && ids.some((id) => !fromBashTaskId(id) && !isWorkflowRunTaskId(id))) {
+    throw new Error(
+      "task_await only accepts bash process and workflow run IDs. Use xum logs for a workspace."
+    );
+  }
+  return ids;
+}
+
+async function listAwaitableWorkflowRuns(config: ToolConfiguration, workspaceId: string) {
+  if (config.workflowService?.listRuns == null) {
+    return [];
+  }
+
+  const workflowRunIds: string[] = [];
+  const runs = await config.workflowService.listRuns({ workspaceId });
+  for (const rawRun of runs) {
+    const parsed = WorkflowRunRecordSchema.safeParse(rawRun);
+    if (
+      !parsed.success ||
+      !isActiveWorkflowRunStatus(parsed.data.status) ||
+      isNestedWorkflowRun(parsed.data)
+    ) {
+      continue;
+    }
+    workflowRunIds.push(parsed.data.id);
+  }
+  return dedupeStrings(workflowRunIds);
+}
+
+async function listAwaitableWorkspaceTurns(
+  workspaceTurnManager: WorkspaceTurnManager,
+  taskService: TaskService | undefined,
+  workspaceId: string
+) {
+  if (!taskService || workspaceTurnManager.listWorkspaceTurnTasks == null) {
+    return [];
+  }
+  const turns = await workspaceTurnManager.listWorkspaceTurnTasks(workspaceId, {
+    statuses: ["queued", "starting", "running"],
+  });
+  const publicTurnIds: string[] = [];
+  for (const turn of turns) {
+    // Reactivated sub-agents use private workspace-turn executions. The stable child task ID
+    // already represents that work, so enumerating the internal handle would await it twice.
+    if (await taskService.isDescendantAgentTask(workspaceId, turn.workspaceId)) {
+      continue;
+    }
+    publicTurnIds.push(turn.handleId);
+  }
+  return publicTurnIds;
+}
+
 export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
   const clock = clockOf(config);
+  const jobsOnly = config.bashVariant === "bashOnly";
+  const { schema, description } = TOOL_DEFINITIONS.task_await;
   return tool({
-    description: TOOL_DEFINITIONS.task_await.description,
-    inputSchema: TOOL_DEFINITIONS.task_await.schema,
+    description: jobsOnly
+      ? "Read this workspace's background output or wait for workflow runs. Use xum logs for workspace output."
+      : description,
+    inputSchema: jobsOnly
+      ? schema.safeExtend({
+          task_ids: schema.shape.task_ids.describe(
+            "Bash process IDs (bash:) or workflow run IDs. Omit for all active jobs."
+          ),
+          min_completed: schema.shape.min_completed.describe(
+            "Return when this many jobs finish (default 1)."
+          ),
+        })
+      : schema,
     execute: async (args, options): Promise<unknown> => {
       const { abortSignal } = options;
       const callerProcesses = bridgedCallOf(options)?.processIds;
@@ -624,56 +682,20 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       // (Zod .default() only replaces undefined, not null).
       const timeoutSecsForBash = args.timeout_secs ?? 600;
 
-      const requestedIds: string[] | null =
-        args.task_ids && args.task_ids.length > 0 ? args.task_ids : null;
-
-      const activeDescendantAgentTaskIds = taskService.listActiveDescendantAgentTaskIds(
-        workspaceId,
-        { excludeWorkflowTasks: true }
-      );
+      const requestedIds = requestedTaskIds(args.task_ids, jobsOnly);
+      const descendants = jobsOnly ? undefined : taskService;
+      const activeDescendantAgentTaskIds =
+        descendants?.listActiveDescendantAgentTaskIds(workspaceId, {
+          excludeWorkflowTasks: true,
+        }) ?? [];
       const isWorkflowOwnedDescendantAgentTask = async (taskId: string): Promise<boolean> =>
         (await taskService.isWorkflowOwnedDescendantAgentTask?.(workspaceId, taskId)) ?? false;
 
       const listInScopeBackgroundBashTaskIds = () =>
-        listAwaitableBashTasks(config, taskService, workspaceId, callerProcesses);
-      const listInScopeWorkflowRunIds = async (): Promise<string[]> => {
-        if (config.workflowService?.listRuns == null) {
-          return [];
-        }
-
-        const workflowRunIds: string[] = [];
-        const runs = await config.workflowService.listRuns({ workspaceId });
-        for (const rawRun of runs) {
-          const parsed = WorkflowRunRecordSchema.safeParse(rawRun);
-          if (
-            !parsed.success ||
-            !isActiveWorkflowRunStatus(parsed.data.status) ||
-            isNestedWorkflowRun(parsed.data)
-          ) {
-            continue;
-          }
-          workflowRunIds.push(parsed.data.id);
-        }
-        return dedupeStrings(workflowRunIds);
-      };
-      const listInScopeWorkspaceTurnTaskIds = async (): Promise<string[]> => {
-        if (workspaceTurnManager.listWorkspaceTurnTasks == null) {
-          return [];
-        }
-        const turns = await workspaceTurnManager.listWorkspaceTurnTasks(workspaceId, {
-          statuses: ["queued", "starting", "running"],
-        });
-        const publicTurnIds: string[] = [];
-        for (const turn of turns) {
-          // Reactivated sub-agents use private workspace-turn executions. The stable child task ID
-          // already represents that work, so enumerating the internal handle would await it twice.
-          if (await taskService.isDescendantAgentTask(workspaceId, turn.workspaceId)) {
-            continue;
-          }
-          publicTurnIds.push(turn.handleId);
-        }
-        return publicTurnIds;
-      };
+        listAwaitableBashTasks(config, descendants, workspaceId, callerProcesses);
+      const listInScopeWorkflowRunIds = () => listAwaitableWorkflowRuns(config, workspaceId);
+      const listInScopeWorkspaceTurnTaskIds = () =>
+        listAwaitableWorkspaceTurns(workspaceTurnManager, descendants, workspaceId);
       const listInScopeAwaitableTaskIds = async (): Promise<string[]> => {
         const awaitableTaskIds = [...activeDescendantAgentTaskIds];
         awaitableTaskIds.push(...(await listInScopeWorkspaceTurnTaskIds()));
@@ -845,7 +867,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             return { status: "not_found" as const, taskId };
           }
 
-          if (!(await canAwaitProcess(taskService, workspaceId, proc.workspaceId))) {
+          if (!(await canReadBackgroundJob(descendants, workspaceId, proc.workspaceId))) {
             return { status: "invalid_scope" as const, taskId };
           }
 

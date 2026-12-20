@@ -34,13 +34,19 @@ function refusalOf(parsed: ParsedToolInput, key: string): string {
 
 describe("bridgedTools", () => {
   test("workspace commands replace task creation, messaging and removal, not background jobs", () => {
+    const flatOnly = [
+      "task",
+      "task_send_message",
+      "task_remove",
+      "task_retitle",
+      "task_apply_git_patch",
+      "task_workspace_lifecycle",
+    ];
     const tools = Object.fromEntries(
-      ["task", "task_send_message", "task_remove", "task_list", "task_stop", "task_await"].map(
-        (name) => [name, local()]
-      )
+      [...flatOnly, "task_list", "task_stop", "task_await"].map((name) => [name, local()])
     );
     expect(bridgedToolNames(tools)).toEqual(["task_await", "task_list", "task_stop"]);
-    for (const name of ["task", "task_send_message", "task_remove"]) {
+    for (const name of flatOnly) {
       expect(bridgedTool(tools, name)).toBeUndefined();
     }
   });

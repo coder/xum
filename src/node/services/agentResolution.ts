@@ -44,14 +44,33 @@ import { resolveAgentInheritanceChain } from "@/node/services/agentDefinitions/r
 import { resolveAgentAiSettingsChain } from "@/node/services/agentDefinitions/resolveNodeAgentAiSettings";
 import { resolveToolPolicyForAgent } from "@/node/services/agentDefinitions/resolveToolPolicy";
 import { log } from "./log";
+import { bashOnlyAgentTraits } from "./toolMode";
 import { getTaskDepthFromConfig } from "./taskUtils";
 import { createAssistantMessageId } from "./utils/messageIds";
 import { isCompactionRequestMetadata } from "./contextManagement/compactionRequests";
 import type { MuxMessage } from "@/common/types/message";
 import { createErrorEvent } from "./utils/sendMessageError";
 
+function disableTaskToolsForDepth(
+  atLimit: boolean,
+  opts: ResolveAgentOptions,
+  chain: AgentResolutionResult["agentInheritanceChain"]
+): boolean {
+  if (!atLimit) return false;
+  if (!opts.bashOnlyWorkspace) return true;
+  const traits = bashOnlyAgentTraits(chain, Boolean(opts.metadata.parentWorkspaceId));
+  return (
+    traits.desktop ||
+    traits.planLike ||
+    traits.agentDisablesBash ||
+    applyToolPolicyToNames(["bash"], opts.callerToolPolicy).length === 0
+  );
+}
+
 /** Options for agent resolution. */
 export interface ResolveAgentOptions {
+  /** Task depth must not disable background job tools on a bash-only turn. */
+  bashOnlyWorkspace?: boolean;
   workspaceId: string;
   metadata: WorkspaceMetadata;
   runtime: Runtime;
@@ -622,7 +641,11 @@ export async function resolveAgentForStream(
   // --- Task nesting depth enforcement ---
   const taskSettings = cfg.taskSettings ?? DEFAULT_TASK_SETTINGS;
   const taskDepth = getTaskDepthFromConfig(cfg, workspaceId);
-  const shouldDisableTaskToolsForDepth = taskDepth >= taskSettings.maxTaskNestingDepth;
+  const shouldDisableTaskToolsForDepth = disableTaskToolsForDepth(
+    taskDepth >= taskSettings.maxTaskNestingDepth,
+    opts,
+    agentsForInheritance
+  );
 
   // --- Tool policy composition ---
   // Agent policy establishes baseline (deny-all + enable whitelist + runtime restrictions).

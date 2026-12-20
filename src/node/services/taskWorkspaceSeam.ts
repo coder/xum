@@ -90,8 +90,6 @@ export interface ResolvedWorkspaceAiSettings {
 export type WorkspaceLifecycleResult = z.infer<typeof TaskWorkspaceLifecycleToolTargetResultSchema>;
 
 export interface TaskCreateArgs {
-  /** Direct CLI creation only. The parent is a scheduler owner, not necessarily the sender. */
-  cli?: { requestId: string; senderWorkspaceId?: string; assertActive?: () => void };
   parentWorkspaceId: string;
   kind: TaskKind;
   /** Preferred identifier (matches agent definition id). */
@@ -406,7 +404,9 @@ export type TurnAcceptanceOrigin = "manual" | "automatic";
 
 export interface CliSendReceipt {
   requestId: string;
-  /** Task guidance settles with the task. Ordinary sends follow their own engine turn. */
+  /** Wait inside the accepted preparation, where a Stop or disposal can still cancel startup. */
+  beforeStart?: (signal: AbortSignal) => Promise<void>;
+  /** Legacy task guidance settles with the task. New sends follow their own engine turn. */
   onDispatch?: (handle: TurnStreamHandle) => Promise<void>;
 }
 

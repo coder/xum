@@ -31,6 +31,9 @@ const NOT_BRIDGED: ReadonlySet<string> = new Set([
   "task",
   "task_send_message",
   "task_remove",
+  "task_retitle",
+  "task_apply_git_patch",
+  "task_workspace_lifecycle",
   // bash runs `xum tool`; it cannot invoke itself through the bridge.
   "bash",
   // Flat-mode features: plan mode and tool search (the bridge serves every tool, and activating

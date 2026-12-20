@@ -6722,23 +6722,10 @@ export class AgentSession {
     const startPreparedStream = async (
       startup: PreparationAttempt
     ): Promise<AgentSessionResult<void>> => {
-      if (
-        !this.coordinator.isCurrentTurn(preparedTurn) ||
-        preparedTurnAbortController.signal.aborted
-      ) {
-        await this.settlePreparationFailure(
-          startup,
-          createUnknownSendMessageError("Accepted stream startup was canceled before it began.")
-        );
-        return Ok(undefined);
-      }
-      // Background processes are workspace-scoped, not context-scoped. Compaction must preserve
-      // processes, monitors, and queued wakes so a waiting agent is not stranded.
-      // Note: Follow-up content for compaction is now stored on the summary message
-      // and dispatched via dispatchPendingFollowUp() after compaction completes.
-      // This provides crash safety - the follow-up survives app restarts.
-
-      if (this.coordinator.disposed || preparedTurnAbortController.signal.aborted) {
+      const { signal } = preparedTurnAbortController;
+      const beforeStart = startup.cliReceipt?.beforeStart;
+      if (beforeStart) await this.awaitCliStart(startup, preparedTurnAbortController, beforeStart);
+      if (!this.coordinator.isCurrentTurn(preparedTurn) || signal.aborted) {
         await this.settlePreparationFailure(
           startup,
           createUnknownSendMessageError("Accepted stream startup was canceled before streaming.")
@@ -6755,7 +6742,7 @@ export class AgentSession {
         undefined,
         undefined,
         agentInitiated,
-        preparedTurnAbortController.signal,
+        signal,
         goalKind,
         internal?.goalId,
         taskTurnKind,
@@ -6764,7 +6751,7 @@ export class AgentSession {
         contextRollover,
         requestAssemblySnapshot
       );
-      if (streamResult.success && preparedTurnAbortController.signal.aborted) {
+      if (streamResult.success && signal.aborted) {
         await this.settlePreparationFailure(
           startup,
           createUnknownSendMessageError("Accepted stream startup was canceled during preparation.")
@@ -8572,6 +8559,26 @@ export class AgentSession {
     };
   }
 
+  // Before there is a stream for Stop to interrupt, a CLI turn may be awaiting capacity.
+  private pendingCliStart?: AbortController;
+
+  private async awaitCliStart(
+    attempt: PreparationAttempt,
+    controller: AbortController,
+    start: NonNullable<CliSendReceipt["beforeStart"]>
+  ) {
+    if (attempt.compactionAdmissionStale()) {
+      controller.abort();
+      return;
+    }
+    this.pendingCliStart = controller;
+    try {
+      await start(AbortSignal.any([controller.signal, this.closingSignal]));
+    } finally {
+      if (this.pendingCliStart === controller) this.pendingCliStart = undefined;
+    }
+  }
+
   private pendingStopCompletion?: AbortController;
 
   async cancelCompaction(
@@ -8586,6 +8593,7 @@ export class AgentSession {
   ): Promise<Result<void>> {
     this.pendingStopCompletion?.abort();
     this.compactionStopGeneration++;
+    this.pendingCliStart?.abort();
     this.pendingResumeIntent?.abort();
     this.coordinator.abandonCompaction();
     this.contextController.reset("user-interrupt");
@@ -11777,6 +11785,12 @@ export class AgentSession {
       context.options = { ...context.options, serviceTier };
     }
     return { accepted: true };
+  }
+
+  // A receipt publishes the answer before terminal policy releases the turn. A remove
+  // immediately after a wait can join that cleanup, but must never wait out a running model.
+  async waitForTerminalCleanup(signal: AbortSignal): Promise<void> {
+    if (this.coordinator.phase === "completing") await this.waitForIdle(signal);
   }
 
   isPreparingTurn(): boolean {
