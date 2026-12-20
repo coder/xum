@@ -286,7 +286,10 @@ final class ChatStore {
     @ObservationIgnored private var rowPositions: [String: Int]?
     @ObservationIgnored private var keepsRowPositions = false
     private var holdsRowUpdates: Bool { !caughtUp && !replayFailed }
+    /// The same live part can return with more text on reconnect. Do not animate the replay.
+    private(set) var replayVersion = 0
     private func publishReplay() {
+        replayVersion &+= 1
         withMutation(keyPath: \.rows) {}
         structureVersion &+= 1
     }

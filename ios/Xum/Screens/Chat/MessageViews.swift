@@ -174,6 +174,7 @@ struct ThinkingBlock: View {
     let startedAt: Date?
     let endedAt: Date?
     let isStreaming: Bool
+    let replayVersion: Int
     var inActivity = false
 
     @State private var expanded = false
@@ -186,7 +187,7 @@ struct ThinkingBlock: View {
                 if isStreaming {
                     // Live reasoning shows only its newest lines in a fixed-height window, so the
                     // block does not grow past the screen while it is still being written.
-                    Text(text)
+                    StreamingText(text: text, liveReplayVersion: replayVersion) { Text($0) }
                         .textStyle(.callout)
                         .foregroundStyle(XumColor.contentSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -354,6 +355,7 @@ struct CompactionRequestMarker: View {
 struct CompactionCard: View {
     let message: ChatMessage
     let source: String
+    let replayVersion: Int
 
     @State private var expanded = false
     @Environment(\.transcriptLayoutIntent) private var layoutIntent
@@ -393,11 +395,11 @@ struct CompactionCard: View {
                 .textStyle(.caption)
                 .foregroundStyle(XumColor.contentSecondary)
             if !message.text.isEmpty {
-                Group {
+                StreamingText(text: message.text, liveReplayVersion: message.isStreaming ? replayVersion : nil) { text in
                     if expanded {
-                        AssistantTextView(text: message.text)
+                        AssistantTextView(text: text)
                     } else {
-                        Text(message.text)
+                        Text(text)
                             .textStyle(.callout)
                             .foregroundStyle(XumColor.contentPrimary)
                             .lineLimit(4)
