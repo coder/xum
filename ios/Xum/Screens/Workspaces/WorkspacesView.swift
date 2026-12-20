@@ -399,8 +399,8 @@ private struct WorkspaceListRow: View {
             }
         }
             .accessibilityLabel(rowView.accessibilityText)
-            .hoverEffect(.highlight)
             .modifier(WorkspaceRow.Chrome(sidebar: sidebar, selected: selected, minHeight: tree != nil ? 48 : w.isScratch ? 52 : 62))
+            .hoverEffect(.highlight)
             .modifier(TreeSeparator(inTree: tree != nil, hasChildren: tree == nil && disclosure?.expanded == true, endsTree: endsTree))
             .workspaceSwipeActions(w, unread: selected ? nil : unread)
             .contextMenu {
