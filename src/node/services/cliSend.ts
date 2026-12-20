@@ -1,5 +1,6 @@
 import { ORPCError } from "@orpc/server";
 import { createHash } from "node:crypto";
+import type { CliConcurrency } from "./cliConcurrency";
 import { MINTED_SEND_ID_PREFIX } from "@/common/orpc/schemas/stream";
 import type {
   CliOrigin,
@@ -104,6 +105,7 @@ function cliPayload(message: string, peer: CliPeer | undefined) {
       synthetic: true,
       skipAutoResumeReset: true,
       preTurnMessages: peer.preTurnMessages,
+      honorRecipientHold: true,
       workspaceTurnContinuation: peer.muxMetadata.type === "workspace-turn-task",
     },
   };
@@ -164,15 +166,24 @@ function cliTurnOutcome(
 function cliReceiptCallbacks(
   identity: CliIdentity,
   callbacks: CliCallbacks,
+  concurrency: CliConcurrency,
   stopped: () => boolean
 ): Pick<
   SendMessageInternalOptions,
   "assertSubmissionActive" | "onCanceled" | "onAcceptedPreStreamFailure" | "cliReceipt"
 > {
+  let release: (() => void) | undefined;
+  const finish = async (outcome: CliOutcome) => {
+    try {
+      await callbacks.finish(outcome);
+    } finally {
+      release?.();
+    }
+  };
   return {
     assertSubmissionActive: () => callbacks.assertActive?.(),
     onCanceled: (reason) =>
-      callbacks.finish({
+      finish({
         ...identity,
         state:
           reason === TASK_REPORTED_QUEUED_SEND_UNSENT_MESSAGE ||
@@ -182,17 +193,26 @@ function cliReceiptCallbacks(
         error: reason,
       }),
     onAcceptedPreStreamFailure: (error) =>
-      callbacks.finish({
+      finish({
         ...identity,
         state: stopped() ? "stopped" : "failed",
         error: formatSendMessageError(error).message,
       }),
     cliReceipt: {
       requestId: identity.requestId,
+      beforeStart: async (signal) => {
+        release = await concurrency.acquire(identity.workspaceId, signal);
+        if (!signal.aborted) await callbacks.started(identity.workspaceId);
+      },
       onDispatch: async (handle) => {
-        await callbacks.dispatched?.(identity.workspaceId, handle.messageId);
-        const outcome = await handle.completion;
-        return callbacks.finish(cliTurnOutcome(identity, outcome, stopped));
+        try {
+          await callbacks.dispatched?.(identity.workspaceId, handle.messageId);
+        } finally {
+          // A failed receipt write doesn't stop the model. Keep its slot until the actual
+          // engine outcome, then still try to publish that outcome to the waiting caller.
+          const outcome = await handle.completion.finally(release);
+          await callbacks.finish(cliTurnOutcome(identity, outcome, stopped));
+        }
       },
     },
   };
@@ -205,7 +225,8 @@ export async function sendCliMessage(
   },
   input: CliSendInput & { initialSettings?: InitialSettings },
   origin: CliOrigin,
-  callbacks: CliCallbacks
+  callbacks: CliCallbacks,
+  concurrency: CliConcurrency
 ): Promise<"queued" | "running"> {
   const { workspaceId, requestId, message, initialSettings } = input;
   const identity = { workspaceId, requestId };
@@ -234,10 +255,11 @@ export async function sendCliMessage(
     {
       ...cliSendOptions(initialSettings, defaults),
       muxMetadata: payload.muxMetadata,
-      queueDispatchMode: "turn-end",
+      // WorkspaceService checks the recipient's hold setting at the actual enqueue point.
+      queueDispatchMode: peer ? "tool-end" : "turn-end",
     },
     {
-      ...cliReceiptCallbacks(identity, callbacks, stopped),
+      ...cliReceiptCallbacks(identity, callbacks, concurrency, stopped),
       sendIdentities: [
         {
           id: cliSendId(requestId, origin),
@@ -248,14 +270,14 @@ export async function sendCliMessage(
       // trigger, alongside the peer payload for a workspace caller.
       skipOnSendCompaction: true,
       startStreamInBackground: true,
+      launchesTurn: initialSettings != null,
       ...payload.internal,
-      onAccepted: async () => {
-        await callbacks.started(workspaceId);
+      onAccepted: () => {
         accepted = true;
       },
     }
   );
   if (!result.success)
     throw new ORPCError("BAD_REQUEST", { message: formatSendMessageError(result.error).message });
-  return accepted ? "running" : "queued";
+  return accepted && !concurrency.isQueued(workspaceId) ? "running" : "queued";
 }

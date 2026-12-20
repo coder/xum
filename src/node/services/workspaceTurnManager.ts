@@ -544,13 +544,6 @@ function runtimeConfigsShareAgentHost(a: RuntimeConfig, b: RuntimeConfig): boole
 }
 
 export interface WorkspaceTurnCreateArgs {
-  /** Reactivation only. A receipt follows the exact handle that takes this prompt. */
-  cli?: {
-    requestId: string;
-    manual: boolean;
-    assertActive?: () => void;
-    preTurnMessages?: MuxMessage[];
-  };
   ownerWorkspaceId: string;
   prompt: string;
   title: string;
@@ -663,14 +656,11 @@ export interface WorkspaceTurnCreateArgs {
  * carry the prompt without its ids and summarize away the payload rows it triggers.
  */
 function workspaceTurnSendFields(
-  args: Pick<WorkspaceTurnCreateArgs, "sendIdentities" | "followsPayloadRows" | "cli">
+  args: Pick<WorkspaceTurnCreateArgs, "sendIdentities" | "followsPayloadRows">
 ): SendMessageInternalOptions {
-  const manual = args.cli?.manual === true;
-  const preTurnMessages = args.cli?.preTurnMessages;
   return {
-    acceptanceOrigin: manual ? "manual" : "automatic",
-    agentInitiated: !manual,
-    ...(preTurnMessages ? { preTurnMessages } : {}),
+    acceptanceOrigin: "automatic",
+    agentInitiated: true,
     ...(args.sendIdentities != null ? { sendIdentities: args.sendIdentities } : {}),
     ...(args.sendIdentities != null || args.followsPayloadRows === true
       ? { skipOnSendCompaction: true as const }
@@ -679,11 +669,10 @@ function workspaceTurnSendFields(
 }
 
 function workspaceTurnDeliveryFields(
-  args: Pick<WorkspaceTurnCreateArgs, "cli" | "attentionPolicy">,
+  args: Pick<WorkspaceTurnCreateArgs, "attentionPolicy">,
   agentValidationError: string | undefined
-): Pick<WorkspaceTurnTaskHandleRecord, "cliReceiptOnly" | "attentionPolicy"> {
+): Pick<WorkspaceTurnTaskHandleRecord, "attentionPolicy"> {
   return {
-    ...(args.cli ? { cliReceiptOnly: true } : {}),
     // A synchronous validation failure returns directly to the caller. Persisting a terminal
     // wake for it would notify the caller twice when settleWorkspaceTurn reads this record.
     ...(args.attentionPolicy != null && agentValidationError == null
@@ -692,7 +681,7 @@ function workspaceTurnDeliveryFields(
   };
 }
 
-/** A CLI reactivation owns its handle's destination even on a child that reports to a parent. */
+/** A pre-upgrade CLI reactivation owns its handle's destination even on a child that reports to a parent. */
 function isCliReceiptOnlyTurn(
   record: WorkspaceTurnTaskHandleRecord,
   child: ReturnType<typeof findWorkspaceEntry>
@@ -3415,11 +3404,7 @@ export class WorkspaceTurnManager {
               targetWorkspaceId,
               handleId,
               record.status,
-              true,
-              undefined,
-              undefined,
-              undefined,
-              args.cli
+              true
             );
           }
           return "persisted" as const;
@@ -8793,8 +8778,7 @@ export class WorkspaceTurnManager {
     /** Acceptance of a reawakening: commit these AI settings atomically with the claim. */
     agentTaskAi?: AgentTaskTurnAi,
     /** See updateAgentTaskExecutionState. */
-    publishedHandle?: WorkspaceTurnTaskHandleRecord,
-    cli?: WorkspaceTurnCreateArgs["cli"]
+    publishedHandle?: WorkspaceTurnTaskHandleRecord
   ): Promise<boolean> {
     assert(
       agentTaskAi == null || status === "running",
@@ -8832,15 +8816,6 @@ export class WorkspaceTurnManager {
             return;
           }
           claimedActiveMirror = true;
-          if (cli) {
-            cli.assertActive?.();
-            workspace.taskCli = {
-              receiptOnly: workspace.taskCli?.receiptOnly ?? false,
-              executionId: handleId,
-              requestIds: [cli.requestId],
-              manual: cli.manual,
-            };
-          }
           workspace.taskExecutionId = handleId;
           workspace.taskExecutionStatus = status;
           // Cross-process/independent writes can land between the desktop gate's admission check

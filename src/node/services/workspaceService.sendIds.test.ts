@@ -1,3 +1,4 @@
+import { CliConcurrency } from "./cliConcurrency";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as fsPromises from "fs/promises";
 import * as path from "path";
@@ -196,6 +197,8 @@ describe("idempotent sends (real host)", () => {
       });
       await policy;
     };
+    const concurrency = new CliConcurrency(() => 1);
+    const recordDispatch = mock(() => Promise.resolve());
     const sendCli = async (requestId: string, origin: CliOrigin = { kind: "person" }) => {
       const input = { workspaceId, requestId, message: `message ${requestId}` };
       const dispatched = Promise.withResolvers<string>();
@@ -233,14 +236,20 @@ describe("idempotent sends (real host)", () => {
           });
         },
       };
-      const state = await sendCliMessage({ workspaceService, config, taskService }, input, origin, {
-        started: () => Promise.resolve(),
-        dispatched(_id, messageId) {
-          dispatched.resolve(messageId);
-          return Promise.resolve();
+      const state = await sendCliMessage(
+        { workspaceService, config, taskService },
+        input,
+        origin,
+        {
+          started: () => Promise.resolve(),
+          dispatched(_id, messageId) {
+            dispatched.resolve(messageId);
+            return recordDispatch();
+          },
+          finish,
         },
-        finish,
-      });
+        concurrency
+      );
       return {
         input,
         origin,
@@ -254,6 +263,8 @@ describe("idempotent sends (real host)", () => {
       workspaceService,
       session,
       sendCli,
+      concurrency,
+      recordDispatch,
       host,
       endStream,
       startPlan,
@@ -306,6 +317,20 @@ describe("idempotent sends (real host)", () => {
     );
     expect(await readCliAnswer(fixture, first.input, first.origin, "assistant-2")).toBeUndefined();
     expect(await readCliAnswer(fixture, next.input, next.origin)).toBeUndefined();
+  });
+
+  test("a failed dispatch record does not free a running turn's slot or lose its answer", async () => {
+    const h = await createStack();
+    h.recordDispatch.mockRejectedValueOnce(new Error("dispatch record unavailable"));
+    const cli = await h.sendCli("running");
+    await cli.dispatched;
+    const next = h.concurrency.acquire("next", new AbortController().signal);
+    expect(h.concurrency.isQueued("next")).toBe(true);
+    await h.endStream("answer");
+    expect(await cli.finished).toMatchObject({ state: "completed", answer: "answer" });
+    const release = await next;
+    expect(release).toBeDefined();
+    release?.();
   });
 
   test("CLI required-tool completion returns its own answer live and after recovery", async () => {
@@ -395,6 +420,28 @@ describe("idempotent sends (real host)", () => {
     expect(await cli.finished).toMatchObject({ state: "failed", requestId: "rejected" });
     expect(h.session.getHeldInputs()).toEqual([]);
   });
+
+  test.each(["tool-end", "turn-end"] as const)(
+    "a busy recipient applies its %s setting to CLI messages",
+    async (mode) => {
+      const h = await createStack();
+      await h.startBusyTurn("busy");
+      expect(await h.workspaceService.setAgentMessageDispatchMode(workspaceId, mode)).toEqual(
+        Ok(undefined)
+      );
+      const cli = await h.sendCli("peer", {
+        kind: "workspace",
+        workspaceId: "elsewhere",
+        generation: "one",
+      });
+      expect(cli.state).toBe("queued");
+      expect(h.session.hasQueuedMessages("tool-end")).toBe(mode === "tool-end");
+      await h.endStream();
+      await cli.dispatched;
+      await h.endStream("reply");
+      expect(await cli.finished).toMatchObject({ state: "completed", answer: "reply" });
+    }
+  );
 
   test("workspace CLI bytes only reach a synthetic assistant payload, with an origin-scoped trigger ID", async () => {
     const h = await createStack();

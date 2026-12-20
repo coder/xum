@@ -301,6 +301,7 @@ import { applyCapabilityGrants } from "@/common/utils/tools/capabilityGrants";
 import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
 import {
   bashOnlyWorkspaceInputOf,
+  isBashOnlyWorkspace,
   supportsWorkspaceCli,
   hasNoInteractiveUser,
   isDesktopAgentChain,
@@ -1104,13 +1105,7 @@ function systemPromptToolsetOf(
     commonXumTools,
     creatorReachable:
       creatorMessagingAllowed &&
-      (bridged === undefined
-        ? toolUsable("task_send_message", tools.task_send_message !== undefined, activeToolPolicy)
-        : toolUsable(
-            "task_send_message",
-            bridged.task_send_message !== undefined,
-            activeToolPolicy
-          )),
+      toolUsable("task_send_message", tools.task_send_message !== undefined, activeToolPolicy),
     structuredResultRequired:
       bridged === undefined
         ? toolUsable("agent_report", tools.agent_report !== undefined, activeToolPolicy)
@@ -1185,12 +1180,18 @@ function workspaceTurnHandleIdOf(
  * creator.
  */
 function isCreatorMessagingAllowed(
+  toolMode: ToolMode,
   metadata: WorkspaceMetadata,
   isSubagentWorkspace: boolean,
   cfg: ReturnType<Config["loadConfigOrDefault"]>,
   config: Pick<Config, "getLegacyTaskVariantGroup">
 ): boolean {
-  if (!isSubagentWorkspace || metadata.workflowTask != null || metadata.bestOf != null) {
+  if (
+    toolMode !== "flat" ||
+    !isSubagentWorkspace ||
+    metadata.workflowTask != null ||
+    metadata.bestOf != null
+  ) {
     return false;
   }
   return !buildMessagingIsolation(cfg, (id) => config.getLegacyTaskVariantGroup(id)).has(
@@ -2724,8 +2725,16 @@ export class TurnRequestBuilder {
     // A send that launches no turn runs with at most its launch's tools (launchToolPolicy.ts).
     const { launchRecords } = this.dependencies;
     const turnLaunch = readTurnLaunch(launchRecords, messages, turnUserRowId, cfg, workspaceId);
+    const workspaceTools = bashOnlyWorkspaceInputOf({
+      experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
+      metadata,
+      runtime,
+      workspacePath,
+      bridgeAvailable: this.dependencies.bindings.xumToolBridge?.available === true,
+    });
     const resolveAgentForStreamStartedAt = this.hostClock.nowMs();
     const agentResult = await resolveAgentForStream({
+      bashOnlyWorkspace: isBashOnlyWorkspace(workspaceTools),
       workspaceId,
       metadata,
       runtime,
@@ -2788,13 +2797,6 @@ export class TurnRequestBuilder {
       latestUserMessage
     );
     const delegatedWork = runsDelegatedWork(metadata, muxMetadata, opts.turnOrigin, cfg);
-    const workspaceTools = bashOnlyWorkspaceInputOf({
-      experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
-      metadata,
-      runtime,
-      workspacePath,
-      bridgeAvailable: this.dependencies.bindings.xumToolBridge?.available === true,
-    });
     const turnToolMode = resolveTurnToolMode({
       workspace: workspaceTools,
       agentId: effectiveAgentId,
@@ -3181,6 +3183,7 @@ export class TurnRequestBuilder {
     // Rebuild after policy application so guidance only describes available tools.
     const buildStreamSystemContextStartedAt = this.hostClock.nowMs();
     const creatorMessagingAllowed = isCreatorMessagingAllowed(
+      toolMode,
       metadata,
       isSubagentWorkspace,
       cfg,

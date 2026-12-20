@@ -5843,7 +5843,10 @@ export class Config {
        * A delegated creation's mark and creator link (#4983), written only on a new row in its
        * registration write, as create() writes them.
        */
-      delegation?: Required<Pick<Workspace, "delegatedCreation" | "creatorWorkspaceId">>;
+      delegation?: { creatorWorkspaceId: string } & (
+        | { delegatedCreation: NonNullable<Workspace["delegatedCreation"]> }
+        | { bornWithoutDelegation: true }
+      );
       /**
        * Runs inside the registration write, before the row lands: a throw refuses the
        * registration. A created workspace passes its creator admission (#4928) here, so another

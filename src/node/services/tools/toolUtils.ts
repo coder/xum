@@ -25,6 +25,20 @@ export function requireTaskService(config: ToolConfiguration, toolName: string):
   return config.taskService;
 }
 
+// Only the flat tools supply a task service for reading a descendant's process.
+export async function canReadBackgroundJob(
+  taskService: TaskService | undefined,
+  workspaceId: string,
+  owner: string
+): Promise<boolean> {
+  if (owner === workspaceId) return true;
+  if (!taskService) return false;
+  return (
+    (await taskService.isDescendantAgentTask(workspaceId, owner)) &&
+    !(await taskService.isWorkflowOwnedDescendantAgentTask?.(workspaceId, owner))
+  );
+}
+
 export function requireWorkspaceTurnManager(
   config: ToolConfiguration,
   toolName: string

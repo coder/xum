@@ -110,7 +110,8 @@ async function stopBashTask(
 
   const inScope =
     proc.workspaceId === workspaceId ||
-    (await taskService.isDescendantAgentTask(workspaceId, proc.workspaceId));
+    (config.bashVariant !== "bashOnly" &&
+      (await taskService.isDescendantAgentTask(workspaceId, proc.workspaceId)));
   if (!inScope) {
     return { status: "invalid_scope" as const, taskId };
   }
@@ -174,14 +175,35 @@ async function stopWatcherTask(
     : { status: "not_found" as const, taskId };
 }
 
+async function stopWorkspaceTurn(config: ToolConfiguration, workspaceId: string, taskId: string) {
+  const interruptResult = await requireWorkspaceTurnManager(
+    config,
+    "task_stop"
+  ).interruptWorkspaceTurn(workspaceId, taskId);
+  if (!interruptResult.success) {
+    const msg = interruptResult.error;
+    if (/not found/i.test(msg) || /scope/i.test(msg)) {
+      return { status: "invalid_scope" as const, taskId };
+    }
+    return { status: "error" as const, taskId, error: msg };
+  }
+  return {
+    status: "stopped" as const,
+    taskId,
+    note: "Workspace turn stopped. The workspace is preserved for future messages.",
+  };
+}
+
 export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
-    description: TOOL_DEFINITIONS.task_stop.description,
+    description:
+      config.bashVariant === "bashOnly"
+        ? "Stop background processes (bash:), durable monitors (watch:) or workflow runs. Use xum stop for a workspace."
+        : TOOL_DEFINITIONS.task_stop.description,
     inputSchema: TOOL_DEFINITIONS.task_stop.schema,
     execute: async (args, { abortSignal }): Promise<unknown> => {
       const workspaceId = requireWorkspaceId(config, "task_stop");
       const taskService = requireTaskService(config, "task_stop");
-      const workspaceTurnManager = requireWorkspaceTurnManager(config, "task_stop");
 
       const uniqueTaskIds = dedupeStrings(args.task_ids);
 
@@ -201,25 +223,6 @@ export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
                 return await interruptWorkflowRun(config, workspaceId, taskId);
               }
 
-              if (isWorkspaceTurnTaskId(taskId)) {
-                const interruptResult = await workspaceTurnManager.interruptWorkspaceTurn(
-                  workspaceId,
-                  taskId
-                );
-                if (!interruptResult.success) {
-                  const msg = interruptResult.error;
-                  if (/not found/i.test(msg) || /scope/i.test(msg)) {
-                    return { status: "invalid_scope" as const, taskId };
-                  }
-                  return { status: "error" as const, taskId, error: msg };
-                }
-                return {
-                  status: "stopped" as const,
-                  taskId,
-                  note: "Workspace turn stopped. The workspace is preserved for future messages.",
-                };
-              }
-
               const maybeProcessId = fromBashTaskId(taskId);
               if (taskId.startsWith("bash:") && !maybeProcessId) {
                 return { status: "error" as const, taskId, error: "Invalid bash taskId." };
@@ -234,6 +237,10 @@ export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
                 return await stopWatcherTask(config, workspaceId, taskId, watcherName);
               }
 
+              if (config.bashVariant === "bashOnly")
+                return { status: "invalid_scope" as const, taskId };
+              if (isWorkspaceTurnTaskId(taskId))
+                return await stopWorkspaceTurn(config, workspaceId, taskId);
               return agentTaskStopStatus(
                 taskId,
                 await taskService.stopDescendantAgentTask(workspaceId, taskId)
