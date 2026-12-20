@@ -5,7 +5,13 @@ import Observation
 @Observable
 final class WorkspaceListStore {
     private(set) var projects: [Project] = [] { didSet { syncRows() } }
-    private(set) var workspaces: [Workspace] = [] { didSet { syncRows() } }
+    private(set) var workspaces: [Workspace] = [] {
+        didSet {
+            workspaceIds = Set(workspaces.map(\.id))
+            syncRows()
+        }
+    }
+    private(set) var workspaceIds: Set<String> = []
     private(set) var activity: [String: WorkspaceActivity] = [:] { didSet { rowsChanged() } }
     private(set) var attention: [String: Attention] = [:] { didSet { rowsChanged() } }
     /// `+N −N` against the trunk, computed client side like the web GitStatusStore.
@@ -975,8 +981,7 @@ final class WorkspaceListStore {
         kept.update(children, activity: activity)
         if kept != retention { retention = kept }
         if children != listChildren { listChildren = children }
-        let ids = Set(workspaces.map(\.id))
-        rowStates = rowStates.filter { ids.contains($0.key) || activity[$0.key] != nil }
+        rowStates = rowStates.filter { workspaceIds.contains($0.key) || activity[$0.key] != nil }
         for (id, state) in rowStates { fill(state, id) }
     }
 
