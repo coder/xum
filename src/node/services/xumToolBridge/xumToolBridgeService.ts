@@ -29,11 +29,11 @@ import {
   type StartedWork,
 } from "./bridgeCallLog";
 import { bridgedCallContext } from "./bridgedCall";
-import { BridgedHolders } from "./bridgedHolders";
 import { BRIDGED_OPEN_WORK_MAX, BridgedOpenWork } from "./bridgedOpenWork";
 import {
   bridgedTool,
   bridgedToolDescription,
+  bridgedToolKey,
   bridgedToolNames,
   callBridgedTool,
   describeBridgedTool,
@@ -50,7 +50,6 @@ export type BridgeOp = (request: {
   /** Null when this process keeps no side log (tests). */
   sideLog: BridgeCallLog | null;
   openWork: BridgedOpenWork;
-  holders: BridgedHolders;
   /** True once Xum began to stop: a call it cuts then is left open in the side log. */
   stopping: () => boolean;
   /** Prints a line on the CLI's stderr now, if it asked for notices (bridgedCall.ts). */
@@ -100,7 +99,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
     const tools = call.turnTools();
     const rows: BridgedToolSummary[] = bridgedToolNames(tools).map((name) => ({
       name,
-      summary: summaryOf(bridgedToolDescription(tools[name])),
+      summary: summaryOf(bridgedToolDescription(name, tools[bridgedToolKey(name)])),
     }));
     return Promise.resolve(rows);
   },
@@ -108,7 +107,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
     const { name, tool } = requestedTool(call, input);
     return describeBridgedTool(name, tool);
   },
-  call: async ({ call, input, signal, sideLog, openWork, holders, stopping, notice }) => {
+  call: async ({ call, input, signal, sideLog, openWork, stopping, notice }) => {
     const { name, tool } = requestedTool(call, input);
     if (call.resultTake.closed) refuseAfterResult(name);
     const request = input as Partial<BridgedToolCallRequest>;
@@ -131,7 +130,6 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
     const live = liveRecord(key, parsed.value, [...call.processIds][0] ?? null);
     const workflow = name === "workflow_run" || name === "workflow_resume";
     const release = workflow ? takeOpenWork(openWork, call.workspaceId, name) : undefined;
-    const holds = holders.open();
     // The slots stay taken until the tool settles: by then what it started reported or was stopped.
     try {
       if (workflow) {
@@ -139,7 +137,6 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         call.emitLive({ ...live });
       }
       const started = async (work: StartedWork) => {
-        if (work.kind === "tasks") holds.add(work.taskIds);
         live.work = work;
         await sideLog?.spawned(key, work);
         call.emitLive({ ...live });
@@ -154,11 +151,6 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         toolCallId: key.callId,
         context: bridgedCallContext({
           started,
-          delivered: async () => {
-            await sideLog?.delivered(key);
-          },
-          isHeld: (taskId) => holders.isHeld(taskId),
-          answered: holds.drop,
           bashCall: { messageId: key.messageId, toolCallId: key.parentToolCallId },
           processIds: call.processIds,
           notice,
@@ -178,14 +170,12 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
       );
       // A foreground-only call that ends after bash gave its result had no effect: refused, no row.
       if (taken === undefined) refuseAfterResult(name);
-      // A call Xum's own stop cut keeps no end row: the next start finds it open and tells its
-      // workspace which children lost the call that held their output (lostBridgedHolders.ts).
+      // A call Xum's own stop cut keeps no end row, as after a crash.
       if (signal.aborted && stopping()) return answer;
       await sideLog?.end(key, { input: parsed.value, ...ended });
       call.emitLive({ ...record });
       return withAttachedMedia(answer, attachedPlaces(record, taken ?? []));
     } finally {
-      holds.release();
       release?.();
     }
   },
@@ -340,7 +330,6 @@ export class XumToolBridgeService {
   private readonly ops: ReadonlyMap<string, BridgeOp>;
   readonly sideLog: BridgeCallLog | null;
   private readonly openWork = new BridgedOpenWork();
-  private readonly holders = new BridgedHolders();
   private stopping = false;
 
   constructor(private readonly options: XumToolBridgeServiceOptions) {
@@ -387,7 +376,7 @@ export class XumToolBridgeService {
 
   /**
    * Xum began to stop: the calls it cuts from now on (their CLI dies with the shell that ran it)
-   * stay open in the side log, as after a crash, and their children's holders count as lost.
+   * stay open in the side log, as after a crash.
    */
   beginShutdown(): void {
     this.stopping = true;
@@ -470,7 +459,6 @@ export class XumToolBridgeService {
         signal,
         sideLog: this.sideLog,
         openWork: this.openWork,
-        holders: this.holders,
         stopping: () => this.stopping,
         notice: request.notice,
       });

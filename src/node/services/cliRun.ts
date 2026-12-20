@@ -93,7 +93,7 @@ async function createRunWorkspace(
   assertActive: () => void
 ) {
   const { workspaceService, config } = services;
-  const options = { creatorWorkspaceId: input.parentId, defaultUnrelatedConsent: "none" as const };
+  const options = { sourceWorkspaceId: input.parentId, defaultUnrelatedConsent: "none" as const };
   if (source?.kind === "scratch") {
     assertActive();
     return workspaceService.createScratch(input.title, undefined, options);

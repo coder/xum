@@ -2385,9 +2385,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       const commandTools = [...system.matchAll(/`xum tool ([a-z_]+)[^`]*`/g)]
         .map((match) => match[1])
         .filter((name) => name !== "list");
-      expect([...new Set(commandTools)].sort()).toEqual(
-        on ? ["agent_skill_read", "task_list"] : []
-      );
+      expect([...new Set(commandTools)].sort()).toEqual(on ? ["agent_skill_read", "job_list"] : []);
     }
   );
 

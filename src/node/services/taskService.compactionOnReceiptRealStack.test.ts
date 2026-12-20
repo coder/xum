@@ -3,14 +3,11 @@ import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-
 import { MockLanguageModelV3 } from "ai/test";
 import type { MuxMessage } from "@/common/types/message";
 import { Ok } from "@/common/types/result";
-import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import type { HistoryService } from "@/node/services/historyService";
 import type {
   ProviderModelFactory,
   ResolveAndCreateModelResult,
 } from "@/node/services/providerModelFactory";
-import { createTaskSendMessageTool } from "@/node/services/tools/task_send_message";
-import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
 import {
   cleanupTestEnvironment,
   createTestEnvironment,
@@ -128,32 +125,8 @@ function textOf(message: MuxMessage): string {
   return message.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
 }
 
-/**
- * `xum tool task_send_message --wait` from a bash-only parent's bash: a bridged call that waits for
- * the answer (without --wait it returns once the message is delivered).
- */
-function sendLikeXumTool(env: TestEnvironment, parentId: string, taskId: string) {
-  const tool = createTaskSendMessageTool({
-    workspaceId: parentId,
-    bashVariant: "bashOnly",
-    taskService: env.services.taskService,
-    workspaceTurnManager: env.services.workspaceTurnManager,
-  } as unknown as ToolConfiguration);
-  if (tool.execute == null) throw new Error("task_send_message has no execute");
-  return tool.execute({ task_id: taskId, message: NEW_JOB, wait: true }, {
-    toolCallId: "bridged-send",
-    messages: [],
-    context: bridgedCallContext({
-      isHeld: () => false,
-      answered: () => undefined,
-      started: () => Promise.resolve(),
-      bashCall: { messageId: "parent-bash-message", toolCallId: "parent-bash-call" },
-    }),
-  } as unknown as Parameters<typeof tool.execute>[1]) as Promise<unknown>;
-}
-
 describe("a message to a sub-agent past its on-send compaction threshold", () => {
-  test("reaches the turn that answers it, runs once, and its blocking send returns the answer", async () => {
+  test("reaches the turn that answers it, runs once, and returns the answer", async () => {
     const env = await createTestEnvironment();
     const repoPath = await createTempGitRepo();
     try {
@@ -175,9 +148,14 @@ describe("a message to a sub-agent past its on-send compaction threshold", () =>
       const childId = created.data.taskId;
       expect(await waitFor(() => taskStatusOf(env, childId) === "reported", 30_000)).toBe(true);
 
-      const sent = await sendLikeXumTool(env, parentId, childId);
-
-      expect(sent).toMatchObject({ status: "reported", reportMarkdown: ANSWER });
+      const sent = await env.services.taskService.sendAgentTreeMessage(parentId, childId, NEW_JOB);
+      if (!sent.success || sent.data.executionTaskId == null)
+        throw new Error("Expected a reactivated turn");
+      const result = await env.services.workspaceTurnManager.waitForWorkspaceTurn(
+        sent.data.executionTaskId,
+        { requestingWorkspaceId: parentId }
+      );
+      expect(result.reportMarkdown).toBe(ANSWER);
       // The message stays in the context its answer was written in: a compaction on receipt that
       // summarized its payload away would leave the trigger naming a result that is gone.
       const epoch = await historyOf(env).getHistoryFromLatestBoundary(childId);

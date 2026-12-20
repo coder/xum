@@ -114,9 +114,9 @@ describe("bash monitor.durable", () => {
       if (!checked.ok) throw new Error(JSON.stringify(checked.issues));
       return tool.execute(checked.value, mockToolCallOptions);
     };
-    const read = await call("task_await", { task_ids: [row.taskId], timeout_secs: 5 });
+    const read = await call("job_await", { job_ids: [row.taskId], timeout_secs: 5 });
     expect(JSON.stringify(read)).toContain("READY");
-    expect(await call("task_stop", { task_ids: ["watch:ci-42"] })).toMatchObject({
+    expect(await call("job_stop", { job_ids: ["watch:ci-42"] })).toMatchObject({
       results: [{ status: "stopped" }],
     });
     expect(await registry.listAll(WS)).toEqual([]);

@@ -1,4 +1,5 @@
 import { tool } from "ai";
+import type { z } from "zod";
 
 import { getErrorMessage } from "@/common/utils/errors";
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
@@ -195,17 +196,23 @@ async function stopWorkspaceTurn(config: ToolConfiguration, workspaceId: string,
 }
 
 export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
-  return tool({
-    description:
-      config.bashVariant === "bashOnly"
-        ? "Stop background processes (bash:), durable monitors (watch:) or workflow runs. Use xum stop for a workspace."
-        : TOOL_DEFINITIONS.task_stop.description,
-    inputSchema: TOOL_DEFINITIONS.task_stop.schema,
+  const jobsOnly = config.bashVariant === "bashOnly";
+  const { schema } = TOOL_DEFINITIONS.task_stop;
+  const inputSchema = jobsOnly
+    ? schema
+        .omit({ task_ids: true })
+        .extend({ job_ids: schema.shape.task_ids.describe("Job IDs from job_list.") })
+    : schema;
+  return tool<z.infer<typeof inputSchema>, unknown, Record<string, unknown>>({
+    description: jobsOnly
+      ? "Stop background processes (bash:), durable monitors (watch:) or workflow runs. Use xum stop for a workspace."
+      : TOOL_DEFINITIONS.task_stop.description,
+    inputSchema,
     execute: async (args, { abortSignal }): Promise<unknown> => {
       const workspaceId = requireWorkspaceId(config, "task_stop");
       const taskService = requireTaskService(config, "task_stop");
 
-      const uniqueTaskIds = dedupeStrings(args.task_ids);
+      const uniqueTaskIds = dedupeStrings("job_ids" in args ? args.job_ids : args.task_ids);
 
       const results = await Promise.all(
         uniqueTaskIds.map(async (taskId) => {
@@ -237,8 +244,7 @@ export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
                 return await stopWatcherTask(config, workspaceId, taskId, watcherName);
               }
 
-              if (config.bashVariant === "bashOnly")
-                return { status: "invalid_scope" as const, taskId };
+              if (jobsOnly) return { status: "invalid_scope" as const, taskId };
               if (isWorkspaceTurnTaskId(taskId))
                 return await stopWorkspaceTurn(config, workspaceId, taskId);
               return agentTaskStopStatus(
@@ -273,7 +279,15 @@ export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
         })
       );
 
-      return parseToolResult(TaskStopToolResultSchema, { results }, "task_stop");
+      const parsed = parseToolResult(TaskStopToolResultSchema, { results }, "task_stop");
+      if (!jobsOnly) return parsed;
+      return {
+        results: parsed.results.map(({ taskId, ...row }) => {
+          if (row.status !== "stopped") return { jobId: taskId, ...row };
+          const { stoppedTaskIds, ...stop } = row;
+          return { jobId: taskId, ...stop, stoppedJobIds: stoppedTaskIds };
+        }),
+      };
     },
   });
 };

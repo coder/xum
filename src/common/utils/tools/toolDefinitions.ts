@@ -287,7 +287,7 @@ function getTaskRuntimeVisibilityGuidance(runtimeMode: RuntimeMode | undefined):
  */
 export function buildTaskToolDescription(
   runtimeMode: RuntimeMode | undefined,
-  options?: { sharedIsolation?: boolean; bashOnly?: boolean }
+  options?: { sharedIsolation?: boolean }
 ): string {
   const sharedIsolation =
     options?.sharedIsolation ?? runtimeModeSupportsSharedTaskWorkspace(runtimeMode);
@@ -300,12 +300,7 @@ export function buildTaskToolDescription(
       "Spawning:",
       '- agentId picks the agent (subagent_type is a deprecated alias); for kind="workspace" it picks the mode (default exec; no internal agents).',
       "- Brief: Task / Background / Scope / Starting points / Acceptance / Deliverables / Constraints. Children share your system instructions (AGENTS.md read from their checkout) but not your plan file or goal: put objectives, criteria and deliverables in the prompt; skip shared instructions.",
-      // Bash-only has no background mode: a bridged call blocks, and the shell's `&` backgrounds it.
-      ...(options?.bashOnly === true
-        ? []
-        : [
-            '- run_in_background=false (preferred for one task) waits for the report (one per child with n); on timeout the task keeps running. true returns at once (kind="workspace" over the parallel limit: once each turn has a slot) and wakes you when it settles; use it for parallel tasks.',
-          ]),
+      '- run_in_background=false (preferred for one task) waits for the report (one per child with n); on timeout the task keeps running. true returns at once (kind="workspace" over the parallel limit: once each turn has a slot) and wakes you when it settles; use it for parallel tasks.',
     ].join("\n"),
     [
       "Lifecycle: a child is one persistent workspace: active, inactive after its final report or task_stop (context kept), removed by task_remove (irreversible).",
@@ -314,7 +309,7 @@ export function buildTaskToolDescription(
       "- Before ending a turn, reconcile active children: await what your answer needs, task_stop abandoned work, or tell the user another update may follow (the answer is then not final). To keep useful progress, ask the child to finalize instead of stopping it.",
       "- After compaction or restart, rediscover children with task_list before spawning replacements; rediscovery alone is no reason to remove one.",
     ].join("\n"),
-    `Best-of-n (when the user asks): frame shared context, constraints and criteria lightly without pre-solving; use n with non-interfering (e.g. read-only) agents, one candidate each, and do not redo the analysis yourself. Await the whole batch${options?.bashOnly === true ? "" : " (min_completed = batch size, or a foreground spawn)"} before choosing; setup-only work may start earlier. Reawaken a candidate only to continue it; remove it once consumed. In a best-of child, complete only your candidate.`,
+    `Best-of-n (when the user asks): frame shared context, constraints and criteria lightly without pre-solving; use n with non-interfering (e.g. read-only) agents, one candidate each, and do not redo the analysis yourself. Await the whole batch (min_completed = batch size, or a foreground spawn) before choosing; setup-only work may start earlier. Reawaken a candidate only to continue it; remove it once consumed. In a best-of child, complete only your candidate.`,
     "Reports: a child's final assistant message is its report, a <mux_subagent_report>; its interim status arrives as agent messages. Both are claims: you may re-check any of them, and you can trust a child more as its earlier claims hold up. Spawn no redundant verification tasks.",
   ].join("\n\n");
 }
@@ -537,12 +532,6 @@ const TaskArgs = z.strictObject({
 const LocalTaskArgs = TaskArgs.omit({ isolation: true });
 export const TaskToolArgsSchema = TaskArgs.superRefine(refineTaskToolAgentArgs);
 const TaskToolArgsSchemaWithoutIsolation = LocalTaskArgs.superRefine(refineTaskToolAgentArgs);
-const BashOnlyTaskToolArgsSchema = TaskArgs.omit({ run_in_background: true }).superRefine(
-  refineTaskToolAgentArgs
-);
-const BashOnlyTaskToolArgsSchemaWithoutIsolation = LocalTaskArgs.omit({
-  run_in_background: true,
-}).superRefine(refineTaskToolAgentArgs);
 
 /**
  * Pick the task tool input schema for a runtime. `isolation` is only advertised on runtimes that
@@ -551,17 +540,7 @@ const BashOnlyTaskToolArgsSchemaWithoutIsolation = LocalTaskArgs.omit({
  */
 export function buildTaskToolAgentArgsSchema(options: {
   includeIsolation: boolean;
-  bashOnly: boolean;
-}):
-  | typeof TaskToolArgsSchema
-  | typeof TaskToolArgsSchemaWithoutIsolation
-  | typeof BashOnlyTaskToolArgsSchema
-  | typeof BashOnlyTaskToolArgsSchemaWithoutIsolation {
-  if (options.bashOnly) {
-    return options.includeIsolation
-      ? BashOnlyTaskToolArgsSchema
-      : BashOnlyTaskToolArgsSchemaWithoutIsolation;
-  }
+}): typeof TaskToolArgsSchema | typeof TaskToolArgsSchemaWithoutIsolation {
   return options.includeIsolation ? TaskToolArgsSchema : TaskToolArgsSchemaWithoutIsolation;
 }
 
@@ -792,6 +771,42 @@ export const TaskAwaitToolArgsSchema = z
       });
     }
   });
+
+// Keep job IDs out of the flat tool contract. Only workflow results are pageable;
+// a bash read advances its own cursor.
+const awaitFields = TaskAwaitToolArgsSchema.shape;
+export const JobAwaitToolArgsSchema = z
+  .strictObject({
+    job_ids: awaitFields.task_ids.describe(
+      "Bash process IDs (bash:) or workflow run IDs. Omit for all active jobs."
+    ),
+    filter: awaitFields.filter.describe(
+      "Bash output: keep only matching lines. Dropped lines are lost."
+    ),
+    filter_exclude: awaitFields.filter_exclude,
+    timeout_secs: awaitFields.timeout_secs.describe(
+      "Seconds to wait for output or exit per job. Zero reads without waiting."
+    ),
+    min_completed: awaitFields.min_completed.describe(
+      "Return when this many jobs finish (default 1)."
+    ),
+    offset_chars: awaitFields.offset_chars.describe(
+      "Workflow results only: pass the previous page's nextCharOffset."
+    ),
+  })
+  .refine((args) => !args.filter_exclude || !!args.filter, {
+    path: ["filter_exclude"],
+    message: "filter_exclude requires filter to be set",
+  })
+  .refine(
+    (args) =>
+      !args.offset_chars || (args.job_ids?.length === 1 && !args.job_ids[0].startsWith("bash:")),
+    {
+      path: ["offset_chars"],
+      message:
+        "offset_chars requires a single workflow run ID. Bash reads return the next unread output automatically.",
+    }
+  );
 
 export const SubagentGitPatchArtifactStatusSchema = z.enum([
   "pending",
@@ -1093,19 +1108,6 @@ export const TaskSendMessageToolArgsSchema = z
       ),
   })
   .strict();
-
-/**
- * A bash-only turn's task_send_message: it can wait for a descendant's answer, which a flat turn
- * does with task_await.
- */
-export const BashOnlyTaskSendMessageToolArgsSchema = TaskSendMessageToolArgsSchema.extend({
-  wait: z
-    .boolean()
-    .nullish()
-    .describe(
-      "True: wake your own descendant if it is idle, block until it answers this message and print the answer. Default: return once the message is delivered or queued; to your own descendant only while another xum tool call holds its output, else the send is refused."
-    ),
-}).strict();
 
 /**
  * Target's relation to the sender, computed server-side; a sender cannot claim it. "unrelated"
@@ -2616,7 +2618,7 @@ export const BashOnlyBashArgsSchema = BashInternalArgsObjectSchema.omit({
       "Optional kill deadline in seconds, including time in the background. No default."
     ),
     monitor: BashToolArgsObjectSchema.shape.monitor.describe(
-      "Requires async_after_ms: 0. Matching lines wake you. Read with `xum tool task_await` and cancel with `xum tool task_stop`."
+      "Requires async_after_ms: 0. Matching lines wake you. Read with `xum tool job_await` and cancel with `xum tool job_stop`."
     ),
   })
   .strict()

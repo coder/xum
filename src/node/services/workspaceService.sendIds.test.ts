@@ -1,4 +1,3 @@
-import { CliConcurrency } from "./cliConcurrency";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as fsPromises from "fs/promises";
 import * as path from "path";
@@ -24,6 +23,7 @@ import {
 import type { StreamStopCause } from "@/common/types/streamStopCause";
 import type { TurnCompletion } from "@/node/services/streamManager";
 import {
+  createTaskServiceStack,
   createTestProject,
   projectWorkspace,
   saveWorkspaces,
@@ -87,7 +87,7 @@ describe("idempotent sends (real host)", () => {
           path: projectPath,
         },
       ],
-      testTaskSettings()
+      testTaskSettings(1)
     );
     const completions: Array<ReturnType<typeof Promise.withResolvers<TurnCompletion>>> = [];
     /** Per stream start, in order: "fail" makes that start fail after the user row is durable. */
@@ -197,7 +197,8 @@ describe("idempotent sends (real host)", () => {
       });
       await policy;
     };
-    const concurrency = new CliConcurrency(() => 1);
+    const { taskService: scheduler } = createTaskServiceStack(config);
+    const { cliSlots } = scheduler;
     const recordDispatch = mock(() => Promise.resolve());
     const sendCli = async (requestId: string, origin: CliOrigin = { kind: "person" }) => {
       const input = { workspaceId, requestId, message: `message ${requestId}` };
@@ -208,6 +209,7 @@ describe("idempotent sends (real host)", () => {
         return Promise.resolve();
       });
       const taskService = {
+        cliSlots,
         prepareCliAgentMessage(sender: string, _target: string, message: string) {
           const { trigger, envelope, relationship, payloadMessageId } = new AgentPeerMessageBroker(
             workspaceService
@@ -236,20 +238,14 @@ describe("idempotent sends (real host)", () => {
           });
         },
       };
-      const state = await sendCliMessage(
-        { workspaceService, config, taskService },
-        input,
-        origin,
-        {
-          started: () => Promise.resolve(),
-          dispatched(_id, messageId) {
-            dispatched.resolve(messageId);
-            return recordDispatch();
-          },
-          finish,
+      const state = await sendCliMessage({ workspaceService, config, taskService }, input, origin, {
+        started: () => Promise.resolve(),
+        dispatched(_id, messageId) {
+          dispatched.resolve(messageId);
+          return recordDispatch();
         },
-        concurrency
-      );
+        finish,
+      });
       return {
         input,
         origin,
@@ -263,7 +259,7 @@ describe("idempotent sends (real host)", () => {
       workspaceService,
       session,
       sendCli,
-      concurrency,
+      cliSlots,
       recordDispatch,
       host,
       endStream,
@@ -279,7 +275,8 @@ describe("idempotent sends (real host)", () => {
   test("CLI dispatch follows its own engine handle through the queue, not the next or a late reply", async () => {
     const h = await createStack();
     const first = await h.sendCli("first");
-    expect(first.state).toBe("running");
+    // Acceptance may precede the shared scheduler's asynchronous capacity check.
+    expect(["queued", "running"]).toContain(first.state);
     expect(await first.dispatched).toBe("assistant-1");
     const next = await h.sendCli("next");
     expect(next.state).toBe("queued");
@@ -324,8 +321,8 @@ describe("idempotent sends (real host)", () => {
     h.recordDispatch.mockRejectedValueOnce(new Error("dispatch record unavailable"));
     const cli = await h.sendCli("running");
     await cli.dispatched;
-    const next = h.concurrency.acquire("next", new AbortController().signal);
-    expect(h.concurrency.isQueued("next")).toBe(true);
+    const next = h.cliSlots.acquireCliSlot("next", new AbortController().signal);
+    expect(h.cliSlots.isCliQueued("next")).toBe(true);
     await h.endStream("answer");
     expect(await cli.finished).toMatchObject({ state: "completed", answer: "answer" });
     const release = await next;

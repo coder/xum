@@ -228,7 +228,7 @@ struct BehaviorSettingsView: View {
             }
             Section {
                 // TasksSection.tsx:877, :881, :887 then the saveConfig autosave.
-                SettingNumberField(title: "Max Parallel Agent Tasks", detail: "Limits concurrent workspace CLI turns and, separately, parallel agent tasks.",
+                SettingNumberField(title: "Max Parallel Agent Tasks", detail: "Limits how many workspace CLI turns and agent tasks can run at once, combined.",
                                    value: tasks.maxParallelAgentTasks, range: TaskSettings.parallelRange) { n in
                     await saveTasks(s, tasks) { $0.maxParallelAgentTasks = n }
                 }

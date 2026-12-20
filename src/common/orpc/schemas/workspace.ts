@@ -295,6 +295,9 @@ export const WorkspaceMetadataSchema = z.object({
     description:
       "If set, this workspace is a child workspace spawned from the parent workspaceId (enables nesting in UI and backend orchestration).",
   }),
+  sourceWorkspaceId: z.string().optional().meta({
+    description: "The source of a CLI run, not a parent or lifecycle owner.",
+  }),
   creatorWorkspaceId: z.string().optional().meta({
     description: CREATOR_WORKSPACE_ID_DESCRIPTION,
   }),

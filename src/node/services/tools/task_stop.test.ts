@@ -33,7 +33,7 @@ describe("task_stop tool", () => {
       taskService,
     });
     const result: unknown = await tool.execute!(
-      { task_ids: ["there", "wst_there", "bash:there", "bash:here"] },
+      { job_ids: ["there", "wst_there", "bash:there", "bash:here"] },
       mockToolCallOptions
     );
     expect(result).toMatchObject({
@@ -41,7 +41,7 @@ describe("task_stop tool", () => {
         { status: "invalid_scope" },
         { status: "invalid_scope" },
         { status: "invalid_scope" },
-        { status: "stopped" },
+        { status: "stopped", jobId: "bash:here" },
       ],
     });
     expect(terminate).toHaveBeenCalledTimes(1);

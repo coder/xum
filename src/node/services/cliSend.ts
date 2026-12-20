@@ -1,6 +1,5 @@
 import { ORPCError } from "@orpc/server";
 import { createHash } from "node:crypto";
-import type { CliConcurrency } from "./cliConcurrency";
 import { MINTED_SEND_ID_PREFIX } from "@/common/orpc/schemas/stream";
 import type {
   CliOrigin,
@@ -166,7 +165,7 @@ function cliTurnOutcome(
 function cliReceiptCallbacks(
   identity: CliIdentity,
   callbacks: CliCallbacks,
-  concurrency: CliConcurrency,
+  slots: CliServices["taskService"]["cliSlots"],
   stopped: () => boolean
 ): Pick<
   SendMessageInternalOptions,
@@ -201,7 +200,7 @@ function cliReceiptCallbacks(
     cliReceipt: {
       requestId: identity.requestId,
       beforeStart: async (signal) => {
-        release = await concurrency.acquire(identity.workspaceId, signal);
+        release = await slots.acquireCliSlot(identity.workspaceId, signal);
         if (!signal.aborted) await callbacks.started(identity.workspaceId);
       },
       onDispatch: async (handle) => {
@@ -221,12 +220,11 @@ function cliReceiptCallbacks(
 /** A busy target retains the receipt callbacks on its sealed queue entry until dispatch or Stop. */
 export async function sendCliMessage(
   services: Pick<CliServices, "config" | "workspaceService"> & {
-    taskService: Pick<CliServices["taskService"], "prepareCliAgentMessage">;
+    taskService: Pick<CliServices["taskService"], "prepareCliAgentMessage" | "cliSlots">;
   },
   input: CliSendInput & { initialSettings?: InitialSettings },
   origin: CliOrigin,
-  callbacks: CliCallbacks,
-  concurrency: CliConcurrency
+  callbacks: CliCallbacks
 ): Promise<"queued" | "running"> {
   const { workspaceId, requestId, message, initialSettings } = input;
   const identity = { workspaceId, requestId };
@@ -259,7 +257,7 @@ export async function sendCliMessage(
       queueDispatchMode: peer ? "tool-end" : "turn-end",
     },
     {
-      ...cliReceiptCallbacks(identity, callbacks, concurrency, stopped),
+      ...cliReceiptCallbacks(identity, callbacks, taskService.cliSlots, stopped),
       sendIdentities: [
         {
           id: cliSendId(requestId, origin),
@@ -279,5 +277,5 @@ export async function sendCliMessage(
   );
   if (!result.success)
     throw new ORPCError("BAD_REQUEST", { message: formatSendMessageError(result.error).message });
-  return accepted && !concurrency.isQueued(workspaceId) ? "running" : "queued";
+  return accepted && !taskService.cliSlots.isCliQueued(workspaceId) ? "running" : "queued";
 }

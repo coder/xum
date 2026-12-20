@@ -2821,7 +2821,7 @@ function describeBorrowers(rows: readonly Workspace[]): string {
 // A CLI workspace can name its source without belonging to a task. Register the link in
 // the same write as the workspace so archive/removal cannot race checkout ownership.
 interface CreationSource {
-  creatorWorkspaceId?: string;
+  sourceWorkspaceId?: string;
   delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
 }
 
@@ -2830,7 +2830,7 @@ function createdWorkspaceFields(
   source?: CreationSource
 ) {
   const delegatedCreation = source?.delegatedCreation;
-  const creatorWorkspaceId = delegatedCreation?.ownerWorkspaceId ?? source?.creatorWorkspaceId;
+  const creatorWorkspaceId = delegatedCreation?.ownerWorkspaceId ?? source?.sourceWorkspaceId;
   if (creatorWorkspaceId == null) return { bornWithoutDelegation: true as const };
   assertParentAdmitsChild(config, creatorWorkspaceId, { requireRow: true, role: "creator" });
   return {

@@ -7,7 +7,7 @@ import { inThreadJsonSchemaChecker } from "@/node/services/jsonSchemaCheck/jsonS
 import { splitBashOnlyTools } from "@/node/services/toolMode";
 import { compactToolInputSchema } from "@/node/services/toolSchemaCompactionMiddleware";
 import { createTestToolConfig, getTestDeps, TestTempDir } from "@/node/services/tools/testHelpers";
-import { bridgedToolNames, describeBridgedTool } from "./bridgedTools";
+import { bridgedToolKey, bridgedToolNames, describeBridgedTool } from "./bridgedTools";
 
 function contract(schema: unknown) {
   return mapToolSubschemas(schema, ({ description: _description, ...rest }) => rest);
@@ -87,7 +87,9 @@ test("bash-only exposes the flat tools and their input contracts, directly or th
   const expected = Object.keys(flat).filter(
     (name) => name !== "propose_plan" && !workspaceCommands.includes(name)
   );
-  expect([...new Set([...Object.keys(modelTools), ...commands])].sort()).toEqual(expected.sort());
+  expect(
+    [...new Set([...Object.keys(modelTools), ...commands.map(bridgedToolKey)])].sort()
+  ).toEqual(expected.sort());
 
   for (const name of expected) {
     const reference = await modelSchema(name, flat[name]);
@@ -113,9 +115,18 @@ test("bash-only exposes the flat tools and their input contracts, directly or th
     const wanted = contract({ ...reference, properties });
     if (modelTools[name])
       expect(contract(await modelSchema(name, modelTools[name])), name).toEqual(wanted);
-    if (commands.includes(name)) {
-      const cli = await describeBridgedTool(name, bridged[name]);
-      expect(contract(cli.inputSchema), name).toEqual(wanted);
+    const command = commands.find((candidate) => bridgedToolKey(candidate) === name);
+    if (command != null) {
+      const cli = await describeBridgedTool(command, bridged[name]);
+      if (command === "job_await" || command === "job_stop") {
+        properties.job_ids = properties.task_ids;
+        delete properties.task_ids;
+        if (reference.required)
+          reference.required = reference.required.map((key) =>
+            key === "task_ids" ? "job_ids" : key
+          );
+      }
+      expect(contract(cli.inputSchema), command).toEqual(contract({ ...reference, properties }));
     }
   }
 });

@@ -54,9 +54,23 @@ xum rm --yes "$id"             # Remove the workspace; does not force dirty file
 
 Connected `run` and `send` print a request ID on stderr before submitting. `--json` returns one receipt. Pressing Ctrl-C disconnects the reader without stopping the work. Use `xum logs --request <request-id>` to check the outcome or add `-f` to wait. If the outcome is unknown, inspect the chat before deciding whether to submit new work.
 
-`run` waits by default. `send` returns on acceptance unless you add `--wait`. Waiting only affects the caller: no automatic report or wake goes to the source workspace. Each request gets its own answer, including follow-ups to an idle chat. When **Max Parallel Agent Tasks** is reached, new CLI turns wait for a slot. A foreground command waiting for an answer lends its slot. **Max Task Nesting Depth** does not apply.
+`run` waits by default. `send` returns on acceptance unless you add `--wait`. Waiting only affects the caller: no automatic report or wake goes to the source workspace. Each request gets its own answer, including follow-ups to an idle chat. CLI turns and flat-mode agent tasks share **Max Parallel Agent Tasks**. When they reach that limit, new CLI turns wait for a slot. A foreground command waiting for an answer lends its slot. **Max Task Nesting Depth** does not apply.
 
 Agents with workspace CLI access in unsandboxed Local and Worktree shells can list, read and message workspaces across this instance. They do not need a shared tag, related workspace or flat-tool messaging consent. Agent messages carry the authenticated sender's ID and are untrusted, not user instructions. They wake an idle chat under its own settings. A busy chat receives them at the next step unless it holds them until turn end. This access does not grant approvals, trust changes or access to server administration. To work against another installation, set `XUM_ROOT` explicitly. Xum does not reuse the original workspace connection there.
+
+A source records where a workspace came from, not who owns it. Archiving the source does not archive a workspace started with `xum run`. If they share a checkout, Xum still protects it while another workspace is using it.
+
+### Background jobs in bash-only mode
+
+Inside a bash-only agent turn, use the job commands for this workspace's processes, durable watchers and workflow runs. Use `xum ls`, `xum logs` and `xum stop` for workspaces instead. A detached workspace is not a job.
+
+```bash
+xum tool job_list
+xum tool job_await --job_ids 'bash:<id>' --timeout_secs 0  # Read unread output without waiting
+xum tool job_stop --job_ids 'watch:<name>'                 # Cancel the watcher, including restarts
+```
+
+Use the `jobId` from `job_list`. For a durable watcher, read the current run's `bash:` ID and stop the `watch:` ID. Flat-mode agents still use `task_list`, `task_await` and `task_stop`.
 
 ### Standalone runs
 

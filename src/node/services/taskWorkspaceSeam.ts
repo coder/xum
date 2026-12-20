@@ -143,22 +143,10 @@ export interface TaskCreateArgs {
    */
   attentionPolicy?: BackgroundWorkAttentionPolicy;
   /**
-   * The spawning turn ran bash-only (toolMode.ts): an agent whose own policy disables bash is
-   * refused (design 12). A plan-like agent is not: it runs flat in its own workspace.
-   */
-  spawnedFromBashOnly?: boolean;
-  /**
    * Direct create only (createMany takes its own): once aborted, the create refuses at its gate,
    * before it counts, forks or writes a row. A create past the gate finishes as before.
    */
   abortSignal?: AbortSignal;
-  /**
-   * Runs once the task's row is durable, before its first turn can run, and is awaited (a
-   * rejection is logged). A bridged call records the child it holds here (bash-only,
-   * lostHolders.ts): the first send's preparation takes seconds after the row is written, and a
-   * stop or crash in them must find the child in the call's side log.
-   */
-  onPersisted?: (taskId: string) => Promise<void>;
 }
 
 export function formatSubagentReportUserMessage(params: {

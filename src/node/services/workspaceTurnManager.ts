@@ -1,3 +1,4 @@
+import { creatorClaimOf } from "@/common/utils/creatorTree";
 import type { ServiceTier } from "@/common/config/schemas/providersConfig";
 import { knownFinalMessageRefFields } from "@/common/types/workspaceTurn";
 import * as fsPromises from "node:fs/promises";
@@ -1069,6 +1070,8 @@ function changedSlotWaits(
  * woken call that another creation beats to its slot keeps its place.
  */
 interface ParallelSlotTicket {
+  /** A CLI turn has a workspace already, so ps can show its wait before the model starts. */
+  cliWorkspaceId?: string;
   /** Set while the call waits: resolves that wait. */
   wake?: () => void;
   /** Whether the call has waited, so it hears its place in line. */
@@ -1774,11 +1777,11 @@ export class WorkspaceTurnManager {
   /** Best-of creates not settled yet (beginWorkspaceTurnGroupCreate), by workspaceTurnGroupKey. */
   private readonly pendingGroupCreateCounts = new Map<string, number>();
   /**
-   * This backend's createWorkspaceTurnWhenSlotFree calls, oldest first, from their first try to
-   * their last. Nothing of a waiting call is persisted or provisioned yet, so a restart only ends
-   * its tool call.
+   * The common line for CLI and delegated turns. Delegation waits before creation; CLI
+   * waits at the head of the recipient's message queue, before starting inference.
    */
   private readonly parallelSlotLine: ParallelSlotTicket[] = [];
+  private readonly cliSlots = new Map<string, ParallelSlotTicket>();
   /**
    * How often waiting calls recheck capacity while any wait. A slot another backend frees sends
    * this backend no signal, so its waiters would otherwise wait for an unrelated local event.
@@ -2626,6 +2629,58 @@ export class WorkspaceTurnManager {
     }
   }
 
+  isCliQueued(workspaceId: string): boolean {
+    return this.parallelSlotLine.some((ticket) => ticket.cliWorkspaceId === workspaceId);
+  }
+
+  /** Use the same admission lock and queue as a delegated turn, not a second parallelism pool. */
+  async acquireCliSlot(
+    workspaceId: string,
+    signal: AbortSignal
+  ): Promise<(() => void) | undefined> {
+    const ticket: ParallelSlotTicket = {
+      cliWorkspaceId: workspaceId,
+      waited: false,
+      placed: () => undefined,
+    };
+    this.parallelSlotLine.push(ticket);
+    try {
+      while (!signal.aborted) {
+        if (await this.tryCliSlot(workspaceId, ticket, signal)) {
+          return () => {
+            if (this.cliSlots.get(workspaceId) !== ticket) return;
+            this.cliSlots.delete(workspaceId);
+            this.taskHost.scheduleMaybeStartQueuedTasks();
+          };
+        }
+        if (!(await this.waitForParallelSlot(ticket, signal)).success) break;
+      }
+      return undefined;
+    } finally {
+      this.leaveParallelSlotLine(ticket);
+    }
+  }
+
+  private async tryCliSlot(workspaceId: string, ticket: ParallelSlotTicket, signal: AbortSignal) {
+    await using _lock = await this.taskHost.acquireTaskCreationLock();
+    if (signal.aborted || this.cliSlots.has(workspaceId)) return false;
+    const cfg = this.config.loadConfigOrDefault();
+    const { count, countedWorkspaceIds } = await this.activeWorkspaceSlots();
+    if (signal.aborted) return false;
+    // A CLI message can continue a flat task or a delegated turn. Waiting behind the
+    // recipient's own slot would deadlock at parallelism one; reuse that reservation.
+    if (!countedWorkspaceIds.has(workspaceId) && !this.taskHoldsParallelSlot(workspaceId, cfg)) {
+      const limit = (cfg.taskSettings ?? DEFAULT_TASK_SETTINGS).maxParallelAgentTasks;
+      if (
+        count + this.taskHost.countActiveAgentTasks(cfg) + this.parallelSlotLine.indexOf(ticket) >=
+        limit
+      )
+        return false;
+    }
+    this.cliSlots.set(workspaceId, ticket);
+    return true;
+  }
+
   private async createWorkspaceTurnInLine(
     turnArgs: WorkspaceTurnCreateArgs,
     place: {
@@ -2687,20 +2742,33 @@ export class WorkspaceTurnManager {
    * touching foreground-await state, which every concurrent count reads.
    */
   private async ownerHoldsParallelSlot(ownerWorkspaceId: string): Promise<boolean> {
-    const owner = findWorkspaceEntry(this.config.loadConfigOrDefault(), ownerWorkspaceId);
-    const ownerAsTask = owner?.workspace.parentWorkspaceId != null ? [owner.workspace] : [];
-    const countsAsTask =
-      countActiveAgentTasks(ownerAsTask, {
-        isStreaming: (workspaceId) => this.aiService.isStreaming(workspaceId),
-        isForegroundAwaiting: (workspaceId) => this.taskHost.isForegroundAwaiting(workspaceId),
-      }) > 0;
-    if (countsAsTask) return true;
+    if (this.taskHoldsParallelSlot(ownerWorkspaceId, this.config.loadConfigOrDefault()))
+      return true;
+    if (
+      this.cliSlots.has(ownerWorkspaceId) &&
+      !this.taskHost.isForegroundAwaiting(ownerWorkspaceId)
+    )
+      return true;
     const ownerTurns = (
       await this.taskHandleStore.listAllWorkspaceTurns({
         statuses: COUNTED_WORKSPACE_TURN_STATUSES,
       })
     ).filter((record) => record.workspaceId === ownerWorkspaceId);
-    return (await this.countActiveWorkspaceTurns(ownerTurns)) > 0;
+    return (await this.activeWorkspaceSlots(ownerTurns)).countedWorkspaceIds.has(ownerWorkspaceId);
+  }
+
+  private taskHoldsParallelSlot(
+    workspaceId: string,
+    cfg: ReturnType<Config["loadConfigOrDefault"]>
+  ) {
+    const row = findWorkspaceEntry(cfg, workspaceId)?.workspace;
+    return (
+      row?.parentWorkspaceId != null &&
+      countActiveAgentTasks([row], {
+        isStreaming: (id) => this.aiService.isStreaming(id),
+        isForegroundAwaiting: (id) => this.taskHost.isForegroundAwaiting(id),
+      }) > 0
+    );
   }
 
   /**
@@ -3826,7 +3894,7 @@ export class WorkspaceTurnManager {
       return;
     }
     // A best-of candidate's wake is the group's: only a call that returned the whole group (the
-    // group's task_await, its bash-only call) retires it. A task_await of a held group shows the
+    // group's task_await) retires it. A task_await of a held group shows the
     // candidate as running and returned nothing of it.
     if (
       params.returnedWholeGroup !== true &&
@@ -5605,7 +5673,7 @@ export class WorkspaceTurnManager {
    */
   async interruptCreatorTurnsForArchive(workspaceId: string): Promise<void> {
     const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
-    const creatorId = row?.creatorWorkspaceId;
+    const creatorId = row && creatorClaimOf(row);
     if (row == null || row.parentWorkspaceId != null || creatorId == null) return;
     const turns = await this.listWorkspaceTurnTasks(creatorId, {
       statuses: ["queued", "starting", "running"],
@@ -6977,6 +7045,10 @@ export class WorkspaceTurnManager {
   async countActiveWorkspaceTurns(
     records?: readonly WorkspaceTurnTaskHandleRecord[]
   ): Promise<number> {
+    return (await this.activeWorkspaceSlots(records)).count;
+  }
+
+  private async activeWorkspaceSlots(records?: readonly WorkspaceTurnTaskHandleRecord[]) {
     const candidateWorkspaceTurns =
       records ??
       (await this.taskHandleStore.listAllWorkspaceTurns({
@@ -7009,7 +7081,20 @@ export class WorkspaceTurnManager {
       count += 1;
       countedWorkspaceIds.add(record.workspaceId);
     }
-    return count;
+    if (this.cliSlots.size > 0) {
+      const cfg = this.config.loadConfigOrDefault();
+      for (const id of this.cliSlots.keys()) {
+        if (
+          countedWorkspaceIds.has(id) ||
+          this.taskHost.isForegroundAwaiting(id) ||
+          this.taskHoldsParallelSlot(id, cfg)
+        )
+          continue;
+        countedWorkspaceIds.add(id);
+        count++;
+      }
+    }
+    return { count, countedWorkspaceIds };
   }
 
   async listActiveWorkspaceTurnTaskIdsForOwner(ownerWorkspaceId: string): Promise<string[]> {

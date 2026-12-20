@@ -1,3 +1,4 @@
+import { shellQuote } from "@/common/utils/shell";
 import { randomUUID } from "node:crypto";
 import { existsSync, type Dirent, type Stats } from "node:fs";
 import { execFile } from "node:child_process";
@@ -875,9 +876,11 @@ function formatCappedReadNote(
 ): string {
   const filterArgs = formatFilterArgs(filter, filterExclude);
   const call =
-    toolName === "task_await"
-      ? `task_await(task_ids: ["bash:${processId}"], timeout_secs: 0${filterArgs})`
-      : `${toolName}(process_id: "${processId}", timeout_secs: 0${filterArgs})`;
+    toolName === "job_await"
+      ? `xum tool job_await --json ${shellQuote(JSON.stringify({ job_ids: [`bash:${processId}`], timeout_secs: 0, filter, filter_exclude: filterExclude }))}`
+      : toolName === "task_await"
+        ? `task_await(task_ids: ["bash:${processId}"], timeout_secs: 0${filterArgs})`
+        : `${toolName}(process_id: "${processId}", timeout_secs: 0${filterArgs})`;
   // Says how the parts join, so line-oriented output (JSONL) can be rebuilt exactly.
   const join = continuesLine ? "continues the current line" : "starts a new line";
   return (
@@ -3108,7 +3111,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     filter: string | undefined,
     noteToolName: string | undefined
   ): Disposable {
-    if (filter && noteToolName !== "task_await") {
+    if (filter && noteToolName !== "task_await" && noteToolName !== "job_await") {
       return { [Symbol.dispose]: () => undefined };
     }
     let resolve!: () => void;

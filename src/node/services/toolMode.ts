@@ -164,18 +164,6 @@ export function bashOnlyAgentTraits(
 }
 
 /**
- * Why a bash-only turn cannot spawn this agent, or null. A plan-like or desktop child is
- * allowed: it runs flat in its own workspace.
- */
-export function bashOnlySpawnRefusal(
-  agentId: string,
-  chain: readonly AgentLikeForPolicy[]
-): string | null {
-  const traits = bashOnlyAgentTraits(chain, true);
-  return traits.planLike || traits.desktop ? null : bashOnlyAgentRefusal({ ...traits, agentId });
-}
-
-/**
  * The tools a bash-only model calls itself; the bridge serves every other tool of the turn.
  * attach_file stays direct so the model can look at an image it rendered (bridged too); each
  * computer action must be its own step the user can stop (the desktop tools are neither: their

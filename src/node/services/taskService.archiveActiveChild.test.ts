@@ -313,26 +313,6 @@ describe("archiving a sub-agent that still runs", () => {
     });
   });
 
-  // `xum tool task_send_message --wait` (bash-only): the parent's bash call holds the child's
-  // next report.
-  test("a bash-only call that holds the child's next report is released with interrupted", async () => {
-    const s = await setUp((projectPath) => [subAgent(projectPath, CHILD, PARENT)]);
-    s.startStream(CHILD);
-
-    const hold = s.taskService.holdNextAgentReport(CHILD, PARENT);
-    expect(await s.workspaceService.archive(CHILD)).toEqual(Ok({ kind: "archived" }));
-
-    expect(
-      await within(
-        hold.report.then(
-          () => "reported",
-          (error: unknown) => (error instanceof Error ? error.message : String(error))
-        ),
-        STILL_WAITING
-      )
-    ).toBe("Task interrupted");
-  });
-
   // A bash-only child's turn that ends while its own job runs is no report (BASH_ONLY_REPORT_HOLD):
   // the job's end resumes it. An archive ends the job, and the resume it cannot run releases the
   // report the child already wrote. That resume waits for the child's event lock, so it can come

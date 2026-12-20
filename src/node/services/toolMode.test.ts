@@ -6,7 +6,6 @@ import {
   bashOnlyAgentRefusal,
   bashOnlyAgentTraits,
   bashOnlyModelTools,
-  bashOnlySpawnRefusal,
   resolveToolMode,
   resolveTurnToolMode,
   splitBashOnlyTools,
@@ -89,11 +88,6 @@ describe("bashOnlyAgentTraits", () => {
     expect(bashOnlyAgentTraits([desktopAgent, execAgent], true).desktop).toBe(true);
     expect(bashOnlyAgentTraits([{}, desktopAgent, execAgent], false).desktop).toBe(true);
     expect(bashOnlyAgentTraits([execAgent], false).desktop).toBe(false);
-  });
-
-  it("lets a bash-only turn spawn a desktop child, which runs flat in its own workspace", () => {
-    expect(bashOnlySpawnRefusal("desktop", [desktopAgent, execAgent])).toBeNull();
-    expect(bashOnlySpawnRefusal("exec", [execAgent])).toBeNull();
   });
 });
 
