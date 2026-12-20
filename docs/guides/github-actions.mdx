@@ -36,6 +36,8 @@ Here's a minimal example that runs Xum in a GitHub Action:
 
 This is the exact workflow used live in the Xum repo (see [`.github/workflows/auto-cleanup.yml`](https://github.com/coder/mux/blob/main/.github/workflows/auto-cleanup.yml)). When run, it identifies low-risk cleanup opportunities and maintains a refactor PR with improvements.
 
+This job starts on a fresh GitHub-hosted runner without a Xum server, so plain `xum run` runs privately. On a runner that might already have a server, use `--standalone` to guarantee a private run.
+
 The prompt is stored in a separate file ([`.github/prompts/auto-cleanup.md`](https://github.com/coder/mux/blob/main/.github/prompts/auto-cleanup.md)) and piped via stdin, keeping the workflow file clean and the prompt easy to iterate on.
 
 Xum's repo uses a workflow-specific repository secret (`AUTO_CLEANUP_ANTHROPIC_API_KEY`) for this job so auto-cleanup spend stays isolated from terminal-bench, while the runtime environment still uses the standard `ANTHROPIC_API_KEY` name.
@@ -117,7 +119,7 @@ jobs:
           # npm installs the published package with its npm-shrinkwrap.json, the dependency tree
           # that CI tested; bunx would resolve every dependency afresh and run it with these keys.
           npm install --prefix "$RUNNER_TEMP/xum" --ignore-scripts --no-audit --no-fund @coder/xum@next
-          "$RUNNER_TEMP/xum/node_modules/.bin/xum" run --standalone \
+          "$RUNNER_TEMP/xum/node_modules/.bin/xum" run \
             --model anthropic:claude-opus-5-5 \
             --thinking xhigh \
             < .github/prompts/auto-cleanup.md
