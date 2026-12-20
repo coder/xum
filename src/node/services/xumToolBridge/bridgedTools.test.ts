@@ -45,8 +45,12 @@ describe("bridgedTools", () => {
     const tools = Object.fromEntries(
       [...flatOnly, "task_list", "task_stop", "task_await"].map((name) => [name, local()])
     );
-    expect(bridgedToolNames(tools)).toEqual(["task_await", "task_list", "task_stop"]);
-    for (const name of flatOnly) {
+    expect(bridgedToolNames(tools)).toEqual(["job_await", "job_list", "job_stop"]);
+    expect(tools.task_list === bridgedTool(tools, "job_list")).toBe(true);
+    expect(tools.task_await === bridgedTool(tools, "job_await")).toBe(true);
+    expect(tools.task_stop === bridgedTool(tools, "job_stop")).toBe(true);
+    expect(bridgedTool({}, "job_stop")).toBeUndefined();
+    for (const name of Object.keys(tools)) {
       expect(bridgedTool(tools, name)).toBeUndefined();
     }
   });

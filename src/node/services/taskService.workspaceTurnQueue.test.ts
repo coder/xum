@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as path from "node:path";
 import type { Config } from "@/node/config";
@@ -199,6 +200,89 @@ describe("workspace turns over maxParallelAgentTasks", () => {
       return cfg;
     });
   }
+
+  test("CLI and delegated turns wait in the same line and release capacity in both directions", async () => {
+    const { parentId, taskService, manager, startTurn, createdTitles } = await setUp(1);
+    const acquire = (id: string) => manager.acquireCliSlot(id, new AbortController().signal);
+    const release = await acquire("starter");
+    assert(release);
+    const flat = startTurn("First");
+    const cli = acquire("second");
+    await taskService.maybeStartQueuedTasks();
+    expect(createdTitles()).toEqual([]);
+    release();
+    const first = await flat;
+    expect(manager.isCliQueued("second")).toBe(true);
+    await endTurn(taskService, parentId, first);
+    const done = await cli;
+    assert(done);
+    const later = startTurn("Later");
+    await taskService.maybeStartQueuedTasks();
+    expect(createdTitles()).toEqual(["First"]);
+    done();
+    await endTurn(taskService, parentId, await later);
+    expect(await manager.countActiveWorkspaceTurns()).toBe(0);
+  });
+
+  test("a CLI continuation reuses a flat task slot and a blocked caller can lend it only once", async () => {
+    const { config, parentId, taskService, manager } = await setUp(1);
+    await setForeignTaskStatus(config, parentId, "running");
+    const acquire = (id: string) => manager.acquireCliSlot(id, new AbortController().signal);
+    const earlier = acquire("earlier");
+    const owner = await acquire("foreign-task");
+    assert(owner);
+    expect(
+      taskService.countActiveAgentTasks(config.loadConfigOrDefault()) +
+        (await manager.countActiveWorkspaceTurns())
+    ).toBe(1);
+    expect(manager.isCliQueued("earlier")).toBe(true);
+    const later = acquire("later");
+    const firstWait = taskService.startForegroundAwait("foreign-task");
+    const lastWait = taskService.startForegroundAwait("foreign-task");
+    await taskService.maybeStartQueuedTasks();
+    const first = await earlier;
+    assert(first);
+    expect(manager.isCliQueued("later")).toBe(true);
+    firstWait();
+    first();
+    const second = await later;
+    assert(second);
+    lastWait();
+    const detached = acquire("detached");
+    second();
+    await taskService.maybeStartQueuedTasks();
+    expect(manager.isCliQueued("detached")).toBe(true);
+    await setForeignTaskStatus(config, parentId, "reported");
+    owner();
+    const release = await detached;
+    assert(release);
+    release();
+    await taskService.maybeStartQueuedTasks();
+  });
+
+  test("canceling a CLI waiter and releasing an older ticket cannot free its replacement", async () => {
+    const { manager, taskService } = await setUp(1);
+    const controller = new AbortController();
+    const acquire = (id: string) => manager.acquireCliSlot(id, new AbortController().signal);
+    const first = await acquire("same");
+    assert(first);
+    const canceled = manager.acquireCliSlot("same", controller.signal);
+    controller.abort();
+    expect(await canceled).toBeUndefined();
+    const replacement = acquire("same");
+    first();
+    const release = await replacement;
+    assert(release);
+    const last = acquire("other");
+    first();
+    await taskService.maybeStartQueuedTasks();
+    expect(manager.isCliQueued("other")).toBe(true);
+    release();
+    const done = await last;
+    assert(done);
+    done();
+    await taskService.maybeStartQueuedTasks();
+  });
 
   test("a call over the limit creates nothing while it waits, then starts its turn", async () => {
     const { parentId, taskService, manager, startTurn, sentPrompts, createdTitles, settle } =

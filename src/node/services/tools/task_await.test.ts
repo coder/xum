@@ -150,14 +150,14 @@ describe("task_await tool", () => {
     });
     for (const id of ["there", "wst_there"]) {
       await assert.rejects(
-        Promise.resolve(tool.execute!({ task_ids: [id], timeout_secs: 0 }, mockToolCallOptions))
+        Promise.resolve(tool.execute!({ job_ids: [id], timeout_secs: 0 }, mockToolCallOptions))
       );
     }
     const result: unknown = await tool.execute!(
-      { task_ids: ["bash:there"], timeout_secs: 0 },
+      { job_ids: ["bash:there"], timeout_secs: 0 },
       mockToolCallOptions
     );
-    expect(result).toMatchObject({ results: [{ status: "invalid_scope", taskId: "bash:there" }] });
+    expect(result).toMatchObject({ results: [{ status: "invalid_scope", jobId: "bash:there" }] });
   });
 
   it("returns completed workspace-turn results without raw part duplication", async () => {
@@ -1961,8 +1961,6 @@ describe("task_await tool", () => {
         processIds: new Set([caller.id]),
         bashCall: { toolCallId: "bash", messageId: "message" },
         started: () => Promise.resolve(),
-        isHeld: () => false,
-        answered: () => undefined,
       }),
     };
     expect(await tool.execute!({}, options)).toEqual({ results: [] });

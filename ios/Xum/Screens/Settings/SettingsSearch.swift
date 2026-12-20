@@ -411,7 +411,7 @@ private let settingDefinitions: [SettingDefinition] = [
     SettingDefinition(section: .behavior, label: "Default new-workspace agent",
                       description: "New chats start with this agent.", keywords: ["exec", "plan", "new chat"], anchor: .defaultAgent),
     SettingDefinition(section: .behavior, label: "Max Parallel Agent Tasks",
-                      description: "Limits concurrent workspace CLI turns and, separately, parallel agent tasks.", keywords: ["concurrency", "sub-agents", "parallel"], anchor: .parallelAgentTasks),
+                      description: "Limits how many workspace CLI turns and agent tasks can run at once, combined.", keywords: ["concurrency", "sub-agents", "parallel"], anchor: .parallelAgentTasks),
     SettingDefinition(section: .behavior, label: "Max Task Nesting Depth",
                       description: "Limits nested agent tasks. It does not limit workspace CLI runs.", keywords: ["sub-agents", "depth", "nested"], anchor: .taskNestingDepth),
     SettingDefinition(section: .behavior, id: "plan-implement-replaces", label: "Plan: Implement replaces conversation with plan",

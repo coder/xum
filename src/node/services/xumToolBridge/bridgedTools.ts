@@ -25,6 +25,19 @@ import { compactToolInputSchema } from "@/node/services/toolSchemaCompactionMidd
 import { modelFacingToolOutput } from "@/node/utils/messages/stripWorkflowRunRecordsFromModelMessages";
 import { BRIDGED_OPEN_WORK_MAX } from "./bridgedOpenWork";
 
+// Policy and hooks use the registered names. Only the CLI sees the job vocabulary;
+// a denied tool must stay denied when addressed by its command name.
+const JOB_COMMANDS = new Map([
+  ["task_list", "job_list"],
+  ["task_await", "job_await"],
+  ["task_stop", "job_stop"],
+]);
+const JOB_TOOLS = new Map([...JOB_COMMANDS].map(([key, command]) => [command, key]));
+
+export function bridgedToolKey(command: string): string {
+  return JOB_TOOLS.get(command) ?? command;
+}
+
 const NOT_BRIDGED: ReadonlySet<string> = new Set([
   // The workspace CLI handles these. Listing, awaiting and stopping also serve background
   // shells, durable watchers and workflows, which are not workspaces.
@@ -67,8 +80,10 @@ export function bridgedTool(
   tools: Readonly<Record<string, Tool>>,
   name: string
 ): BridgedTool | undefined {
-  if (!Object.hasOwn(tools, name) || NOT_BRIDGED.has(name)) return undefined;
-  const tool = tools[name];
+  if (NOT_BRIDGED.has(name) || JOB_COMMANDS.has(name)) return undefined;
+  const key = bridgedToolKey(name);
+  if (!Object.hasOwn(tools, key)) return undefined;
+  const tool = tools[key];
   // Provider tools run at the provider or take provider-defined input: the bridge cannot run them.
   return tool.type !== "provider" && hasExecute(tool) ? tool : undefined;
 }
@@ -80,6 +95,8 @@ export function bridgedTool(
  */
 export function bridgedToolNames(tools: Readonly<Record<string, Tool>>): string[] {
   return Object.keys(tools)
+    .filter((name) => !JOB_TOOLS.has(name))
+    .map((name) => JOB_COMMANDS.get(name) ?? name)
     .filter((name) => {
       const tool = bridgedTool(tools, name);
       return tool !== undefined && !isRefusedForTurn(tool);
@@ -95,8 +112,14 @@ function mcpServerInputSchema(tool: Tool): Record<string, unknown> | undefined {
   return getMCPServerInputSchema(unsanitizedTool(tool) as Tool);
 }
 
-export function bridgedToolDescription(tool: Tool): string {
-  return typeof tool.description === "string" ? tool.description : "";
+export function bridgedToolDescription(name: string, tool: Tool): string {
+  const description = typeof tool.description === "string" ? tool.description : "";
+  if (name !== "workflow_run" && name !== "workflow_resume") return description;
+  // These built-in descriptions also point at the commands to recover a run.
+  return description.replace(
+    /\btask_(?:list|await|stop)\b/g,
+    (key) => JOB_COMMANDS.get(key) ?? key
+  );
 }
 
 const WORKFLOW_NOTE = `Through \`xum tool\` it blocks until the run ends: it prints \`run_id\`, \`status\` and the result, and exits 1 unless the run completed. Killing the command interrupts the run. An open run counts as one of the ${BRIDGED_OPEN_WORK_MAX} workflow runs that bridged calls in one workspace keep open at most.`;
@@ -114,13 +137,17 @@ export async function describeBridgedTool(
   const note = BLOCKING_NOTES[name];
   const description =
     note !== undefined
-      ? `${bridgedToolDescription(tool)}\n\n${note}`
-      : bridgedToolDescription(tool);
+      ? `${bridgedToolDescription(name, tool)}\n\n${note}`
+      : bridgedToolDescription(name, tool);
   const declared = mcpServerInputSchema(tool);
   if (declared !== undefined) return { name, description, inputSchema: declared };
   // As the model reads a built-in tool's schema: without the keywords zod adds.
   const inputSchema = compactToolInputSchema(
-    { name, inputSchema: asSchemaObject(await extractToolJsonSchema(tool)), strict: tool.strict },
+    {
+      name: bridgedToolKey(name),
+      inputSchema: asSchemaObject(await extractToolJsonSchema(tool)),
+      strict: tool.strict,
+    },
     { anthropicWire: true }
   );
   return { name, description, inputSchema: asSchemaObject(inputSchema) };

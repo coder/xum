@@ -182,8 +182,6 @@ describe("workflow_resume tool", () => {
             context: bridgedCallContext({
               started,
               bashCall,
-              isHeld: () => false,
-              answered: () => undefined,
             }),
           }
         )

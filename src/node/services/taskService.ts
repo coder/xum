@@ -413,7 +413,6 @@ import {
 } from "@/node/services/xumToolBridge/lostHolders";
 import type { BridgeCallRecord } from "@/common/types/stream";
 import { isPlainObject } from "@/common/utils/isPlainObject";
-import { bashOnlySpawnRefusal } from "@/node/services/toolMode";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import {
   collectReferencedTaskIdsFromTaskToolOutput,
@@ -972,7 +971,7 @@ export interface AgentTaskTimestamps {
   reportedAt?: string;
 }
 
-type RpcTaskCreateArgs = Omit<TaskCreateArgs, "thinkingLevel" | "abortSignal" | "onPersisted"> & {
+type RpcTaskCreateArgs = Omit<TaskCreateArgs, "thinkingLevel" | "abortSignal"> & {
   thinkingLevel?: string;
 };
 
@@ -6578,6 +6577,10 @@ export class TaskService implements AgentTaskIntegration {
     return this.workspaceTurnManager;
   }
 
+  get cliSlots(): Pick<WorkspaceTurnManager, "acquireCliSlot" | "isCliQueued"> {
+    return this.getWorkspaceTurnManager();
+  }
+
   async acquireTaskCreationLock(): Promise<AsyncDisposable> {
     return await this.mutex.acquire();
   }
@@ -9036,10 +9039,6 @@ export class TaskService implements AgentTaskIntegration {
         const hint = await this.describeRunnableAgents(reservation);
         return Err(`Task.createMany: agentId is disabled (${agentId}). ${hint}`);
       }
-      const bashOnlyRefusal = await this.bashOnlySpawnRefusal(reservation);
-      if (bashOnlyRefusal != null) {
-        return Err(`Task.createMany: ${bashOnlyRefusal}`);
-      }
       skipInitHook = frontmatter.subagent?.skip_init_hook === true;
       definitionSource = definition.source;
       frontmatterJson = JSON.stringify(frontmatter);
@@ -11369,38 +11368,6 @@ export class TaskService implements AgentTaskIntegration {
     }
   }
 
-  /**
-   * Bash-only (design 12): why the spawning bash-only turn cannot run this agent as a child, or
-   * null. Reads the agent's chain only for a bash-only spawn.
-   */
-  private async bashOnlySpawnRefusal(
-    target: Pick<
-      TaskCreatePlacement,
-      "args" | "agentId" | "runtime" | "parentWorkspacePath" | "projectPluginsTrusted"
-    > & { readonly parentWorkspaceId: string }
-  ): Promise<string | null> {
-    if (target.args.spawnedFromBashOnly !== true) return null;
-    const readOptions = {
-      projectPluginsTrusted: target.projectPluginsTrusted,
-      runtimeFactory: nodeRuntimeFactory,
-    };
-    const agentDefinition = await readAgentDefinition(
-      target.runtime,
-      target.parentWorkspacePath,
-      target.agentId,
-      readOptions
-    );
-    const chain = await resolveAgentInheritanceChain({
-      runtime: target.runtime,
-      workspacePath: target.parentWorkspacePath,
-      agentId: agentDefinition.id,
-      agentDefinition,
-      workspaceId: target.parentWorkspaceId,
-      ...readOptions,
-    });
-    return bashOnlySpawnRefusal(agentDefinition.id, chain);
-  }
-
   /** Refuses an agent that is unknown, disabled or not runnable as a sub-agent. */
   private async checkTaskAgentRunnable(
     placement: TaskCreatePlacement,
@@ -11428,10 +11395,6 @@ export class TaskService implements AgentTaskIntegration {
       ) {
         const hint = await this.describeRunnableTaskAgents(placement);
         return Err(`Task.create: agentId is disabled (${agentId}). ${hint}`);
-      }
-      const bashOnlyRefusal = await this.bashOnlySpawnRefusal(placement);
-      if (bashOnlyRefusal != null) {
-        return Err(`Task.create: ${bashOnlyRefusal}`);
       }
       skipInitHook = frontmatter.subagent?.skip_init_hook === true;
     } catch (error) {
@@ -11652,7 +11615,6 @@ export class TaskService implements AgentTaskIntegration {
       receiptEligible: true,
       inheritedReport: null,
     });
-    await this.announcePersistedTask(plan);
     if (checkout.sourceRuntimeConfigUpdate != null) {
       // Ensure UI gets the updated runtimeConfig for the parent workspace.
       await this.emitWorkspaceMetadata(parentWorkspaceId);
@@ -12338,7 +12300,6 @@ export class TaskService implements AgentTaskIntegration {
     } catch (error) {
       return Err(getErrorMessage(error));
     }
-    await this.announcePersistedTask(plan);
 
     // Emit metadata update so the UI sees the workspace immediately.
     await this.emitWorkspaceMetadata(taskId);
@@ -12362,18 +12323,6 @@ export class TaskService implements AgentTaskIntegration {
       thinkingLevel: plan.childAiSettings.thinkingLevel,
       desktopOwnerWorkspaceId: plan.taskDesktopOwnerWorkspaceId ?? taskId,
     });
-  }
-
-  /** TaskCreateArgs.onPersisted, once the task's row is durable. Never throws. */
-  private async announcePersistedTask(plan: TaskCreatePlan): Promise<void> {
-    try {
-      await plan.args.onPersisted?.(plan.taskId);
-    } catch (error) {
-      log.warn("[task] the create's onPersisted failed", {
-        taskId: plan.taskId,
-        error: getErrorMessage(error),
-      });
-    }
   }
 
   /** The queued branch's config edit: appends the queued task's row under its parent's project. */
@@ -18521,49 +18470,6 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * The next report of descendant `taskId`, held for `xum tool task_send_message --wait`
-   * (bash-only experiment). Unlike waitForAgentReport it skips any report the task gave before,
-   * so the caller takes the hold before the message that starts the report's turn. A waiter held
-   * at report time takes the report alone: no report row and no wake reach the requester's chat.
-   * A stop or termination of the task rejects the hold; `release` ends it without a report.
-   */
-  holdNextAgentReport(
-    taskId: string,
-    requestingWorkspaceId: string
-  ): { report: Promise<AgentTaskReport>; release: () => void } {
-    assert(taskId.length > 0, "holdNextAgentReport: taskId must be non-empty");
-    const settle = Promise.withResolvers<AgentTaskReport>();
-    const stopBlockingRequester = this.startForegroundAwait(requestingWorkspaceId);
-    let held = true;
-    const waiter: PendingTaskWaiter = {
-      taskId,
-      requestingWorkspaceId,
-      backgroundOnMessageQueued: false,
-      resolve: (report) => {
-        waiter.cleanup();
-        settle.resolve(report);
-      },
-      reject: (error) => {
-        waiter.cleanup();
-        settle.reject(error);
-      },
-      cleanup: () => {
-        if (!held) return;
-        held = false;
-        this.waiters.removePendingWaiter(taskId, waiter);
-        stopBlockingRequester();
-      },
-    };
-    this.waiters.addPendingWaiter(taskId, waiter);
-    // A released hold rejects a promise its caller no longer awaits.
-    settle.promise.catch(() => undefined);
-    return {
-      report: settle.promise,
-      release: () => waiter.reject(new Error("The report hold was released")),
-    };
-  }
-
-  /**
    * The wait once no report is cached. Sync up to the step it returns, so a task that is not
    * interrupted registers its waiter in the caller's own tick (see maybeStartQueuedTasks).
    */
@@ -20772,7 +20678,7 @@ export class TaskService implements AgentTaskIntegration {
   /** The creator whose store keeps a parentless turn target's patch, when that patch is pending. */
   private async pendingTurnPatchOwner(workspaceId: string): Promise<string | undefined> {
     const target = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
-    const owner = target?.parentWorkspaceId == null ? target?.creatorWorkspaceId : undefined;
+    const owner = target && target.parentWorkspaceId == null ? creatorClaimOf(target) : undefined;
     if (owner == null) return undefined;
     const patch = await readSubagentGitPatchArtifact(
       path.join(this.config.sessionsDir, owner),
@@ -23509,9 +23415,8 @@ export class TaskService implements AgentTaskIntegration {
 
   /**
    * Whether the child waits on its own sub-agents or workspace turns, which its report waits for
-   * first (holdChildForNonblockingWork). A hold armed before they started (a job that runs
-   * `xum tool task … > report.md &` ends the turn before its child exists) yields to them at each
-   * cap: its job prints nothing until the child reports, and the child's own holds have caps.
+   * first (holdChildForNonblockingWork). A hold armed before they started yields to them at
+   * each cap: the child's own holds have caps.
    */
   private async awaitsOtherWork(workspaceId: string): Promise<boolean> {
     try {

@@ -1539,8 +1539,13 @@ async function backgroundStartedOutput(
         error: `Durable watcher "${plan.watcher}" could not be saved, so its run was stopped. Try again.`,
       };
     }
+    const watcherId = toWatcherTaskId(plan.watcher);
+    const stop =
+      config.bashVariant === "bashOnly"
+        ? `job ID ${watcherId}; xum tool job_stop --job_ids ${shellQuote(watcherId)}`
+        : `task ID ${watcherId}; task_stop`;
     return {
-      output: `${started}\nDurable watcher "${plan.watcher}" saved (task ID ${toWatcherTaskId(plan.watcher)}; task_stop ends it). Matching lines will wake this workspace; Xum restarts the script after an exit or a Xum restart.`,
+      output: `${started}\nDurable watcher "${plan.watcher}" saved (${stop} ends it). Matching lines will wake this workspace; Xum restarts the script after an exit or a Xum restart.`,
     };
   }
   return {

@@ -160,7 +160,7 @@ import {
   removeStatusPageAgentGuidance,
   type CommonXumTool,
 } from "./systemMessage";
-import { bridgedToolNames } from "./xumToolBridge/bridgedTools";
+import { bridgedToolKey, bridgedToolNames } from "./xumToolBridge/bridgedTools";
 import { createAssistantMessageId } from "./utils/messageIds";
 import { createErrorEvent, formatSendMessageError } from "./utils/sendMessageError";
 
@@ -1125,9 +1125,14 @@ function expectedCommonXumTools(
 ): readonly CommonXumTool[] {
   if (toolMode !== "bashOnly") return [];
   const registered = COMMON_XUM_TOOLS.filter((name) => name !== "memory" || memoryToolEligible);
-  return commonXumToolsOf(
-    applyBoundedToolPolicyToNames(registered, activeToolPolicy.policy, activeToolPolicy.bound)
+  const allowed = new Set(
+    applyBoundedToolPolicyToNames(
+      registered.map(bridgedToolKey),
+      activeToolPolicy.policy,
+      activeToolPolicy.bound
+    )
   );
+  return registered.filter((name) => allowed.has(bridgedToolKey(name)));
 }
 
 /**

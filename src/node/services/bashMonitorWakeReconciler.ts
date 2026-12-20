@@ -40,7 +40,8 @@ const BASH_MONITOR_OUTPUT_NOT_COPIED = "Xum does not copy process output into th
 const BASH_MONITOR_WAKE_LEAD = "This is a condition-driven wake-up. Continue from this event.";
 
 /** Only for a wake that names a read: a lost or unreadable task has no output to return. */
-export const BASH_MONITOR_READ_RETURNS_OUTPUT = "A task_await read returns it as a tool result.";
+export const BASH_MONITOR_READ_RETURNS_OUTPUT =
+  "A read returns it as a tool result. In bash-only mode use `xum tool job_await --job_ids 'bash:<id>' --timeout_secs 0` instead of task_await, repeating --job_ids for each ID.";
 
 /**
  * Every read shares one cursor per process, filtered reads and reads from other workspaces
@@ -48,7 +49,7 @@ export const BASH_MONITOR_READ_RETURNS_OUTPUT = "A task_await read returns it as
  * that happened to the matched output, so every wake that names a read says it, true either way.
  */
 export const BASH_MONITOR_EARLIER_READ_NOTE =
-  "If an earlier read (a filtered read or a read from another workspace) already moved past the matched output, task_await cannot return it.";
+  "If an earlier read (a filtered read or a read from another workspace) already moved past the matched output, a later read cannot return it.";
 
 /** Lines of the log an exit wake tells the model to read: the end, where a failure usually is. */
 const EXIT_WAKE_TAIL_LINES = 50;
@@ -422,7 +423,9 @@ function sectionParts(signal: DerivedSignal): {
 } {
   if (signal.watcher != null) {
     // A retired watcher run (max_events or runtime failure) is ending once this wake is accepted.
-    const listed = signal.retired ? "" : " (task_list lists it)";
+    const listed = signal.retired
+      ? ""
+      : " (listed by task_list or, in bash-only mode, `xum tool job_list`)";
     return {
       head: `Durable watcher${listed}`,
       monitorLine: "",

@@ -565,11 +565,17 @@ export const createTaskListTool: ToolFactory = (config: ToolConfiguration) => {
         const statuses = args.statuses?.length ? args.statuses : DEFAULT_STATUSES;
         const workflows = await listWorkflowJobs(config, workspaceId, statuses);
         const jobs = await listBackgroundJobs(config, workspaceId, statuses);
-        return parseToolResult(
-          TaskListToolResultSchema,
-          { tasks: [...workflows, ...jobs] },
-          "task_list"
-        );
+        return {
+          jobs: [...workflows, ...jobs].map(
+            ({ taskId, status, title, createdAt, workflowProgress }) => ({
+              jobId: taskId,
+              status,
+              title,
+              createdAt,
+              workflowProgress,
+            })
+          ),
+        };
       },
     });
   }

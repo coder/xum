@@ -478,7 +478,7 @@ export const SETTING_DEFINITIONS = {
   "max-parallel-tasks": {
     section: "behavior",
     label: "Max Parallel Agent Tasks",
-    description: "Limits concurrent workspace CLI turns and, separately, parallel agent tasks.",
+    description: "Limits how many workspace CLI turns and agent tasks can run at once, combined.",
     keywords: ["concurrency", "sub-agents", "parallel"],
   },
   "max-nesting-depth": {

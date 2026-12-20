@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import { test, expect, spyOn } from "bun:test";
 import { connectWorkspaceCli, type WorkspaceConnection } from "@/cli/workspaceClient";
 import type { CliReceipt } from "@/common/orpc/schemas/workspaceCli";
+import { listCheckoutBorrowers } from "@/node/config/sharedTaskCheckouts";
 import { createConfigStores } from "@/node/config";
 import { ServiceContainer } from "@/node/services/serviceContainer";
 import {
@@ -230,6 +231,7 @@ test("a source is provenance, not a task or a sender, even past the flat depth l
     expect(row.parentWorkspaceId).toBeUndefined();
     expect(row.taskStatus).toBeUndefined();
     expect(row.taskCli).toBeUndefined();
+    expect(services.taskService.listArchiveCascadeDescendants(source.workspaceId)).toEqual([]);
     expect(row.delegatedCreation).toBeUndefined();
     expect(row.unrelatedWorkspaceConsent).toBeUndefined();
     const peer = await connectWorkspaceCli(
@@ -253,6 +255,14 @@ test("a source is provenance, not a task or a sender, even past the flat depth l
     expect(await messages(parentId)).toMatchObject([
       { fromWorkspaceId: workspaceId, text: send.message },
     ]);
+    // A source can be archived without taking the workspace (or its CLI access) with it.
+    const archive = await services.workspaceService.archive(source.workspaceId);
+    assert(archive.success);
+    const remaining = await peer.client.list({});
+    expect(remaining.find((item) => item.workspaceId === workspaceId)?.parentId).toBe(
+      source.workspaceId
+    );
+    expect(remaining.some((item) => item.workspaceId === source.workspaceId)).toBe(false);
   });
 }, 60000);
 
@@ -262,7 +272,7 @@ test("Stop cancels an accepted run waiting for capacity without dispatching it",
       ...cfg,
       taskSettings: { maxParallelAgentTasks: 1, maxTaskNestingDepth: 1 },
     }));
-    const release = await services.workspaceCli.concurrency.acquire(
+    const release = await services.taskService.cliSlots.acquireCliSlot(
       parentId,
       new AbortController().signal
     );
@@ -287,7 +297,7 @@ test("Stop cancels an accepted run waiting for capacity without dispatching it",
         { signal: AbortSignal.timeout(10000) }
       );
       expect((await Array.fromAsync(events)).at(-1)?.state).toBe("stopped");
-      expect(services.workspaceCli.concurrency.isQueued(workspaceId)).toBe(false);
+      expect(services.taskService.cliSlots.isCliQueued(workspaceId)).toBe(false);
     } finally {
       release();
     }
@@ -321,7 +331,8 @@ test("a run from scratch gets an independent scratch directory without a task", 
     const target = await services.aiService.getWorkspaceMetadata(run.workspaceId);
     assert(target.success);
     expect(target.data.kind).toBe("scratch");
-    expect(target.data.creatorWorkspaceId).toBe(parentId);
+    expect(target.data.sourceWorkspaceId).toBe(parentId);
+    expect(target.data.creatorWorkspaceId).toBeUndefined();
     expect(target.data.parentWorkspaceId).toBeUndefined();
     expect(services.config.findWorkspace(run.workspaceId)?.workspacePath).not.toBe(
       services.config.findWorkspace(parentId)?.workspacePath
@@ -352,6 +363,11 @@ test("a shared workspace can be removed without removing its source checkout", a
       expect(services.config.findWorkspace(run.workspaceId)?.workspacePath).toBe(
         owner.workspacePath
       );
+      expect(services.taskService.listArchiveCascadeDescendants(source.workspaceId)).toEqual([]);
+      const { projects } = services.config.loadConfigOrDefault();
+      expect(listCheckoutBorrowers(projects, source.workspaceId).map((row) => row.id)).toEqual([
+        run.workspaceId,
+      ]);
       await person.client.remove({ workspaceId: run.workspaceId, confirmed: true });
       expect(await Bun.file(`${owner.workspacePath}/.git`).exists()).toBe(true);
       await waitForRun(
@@ -467,8 +483,8 @@ for (const cause of ["background", "disconnect", "revoke"]) {
     const host = new WorkspaceCliHost(services.toORPCContext(), tools);
     const controller = new AbortController();
     const released = Promise.withResolvers<void>();
-    const start = host.concurrency.startForegroundAwait.bind(host.concurrency);
-    const monitor = spyOn(host.concurrency, "startForegroundAwait").mockImplementation((id) => {
+    const start = services.taskService.startForegroundAwait.bind(services.taskService);
+    const monitor = spyOn(services.taskService, "startForegroundAwait").mockImplementation((id) => {
       const release = start(id);
       return () => {
         release();
@@ -498,12 +514,12 @@ for (const cause of ["background", "disconnect", "revoke"]) {
         { signal: controller.signal }
       );
       expect(await stream.next()).toMatchObject({ done: false, value: { state: "queued" } });
-      expect(host.concurrency.isForegroundAwaiting(parentId)).toBe(true);
+      expect(services.taskService.isForegroundAwaiting(parentId)).toBe(true);
       if (cause === "background") grant.bindProcess("background");
       else if (cause === "disconnect") controller.abort();
       else await stores.config.removeWorkspace(parentId);
       await released.promise;
-      expect(host.concurrency.isForegroundAwaiting(parentId)).toBe(false);
+      expect(services.taskService.isForegroundAwaiting(parentId)).toBe(false);
       expect((await host.receipts.status(requestId)).state).toBe("queued");
       if (cause === "background") {
         await host.receipts.finish({ requestId, workspaceId, state: "completed", answer: "ok" });

@@ -105,7 +105,9 @@ describe("task_list tool", () => {
       bashVariant: "bashOnly",
       backgroundProcessManager,
     });
-    expect(taskIds(await tool.execute!({}, mockToolCallOptions))).toEqual(["bash:here"]);
+    expect(await tool.execute!({}, mockToolCallOptions)).toMatchObject({
+      jobs: [{ jobId: "bash:here" }],
+    });
   });
 
   it("uses default statuses when none are provided", async () => {

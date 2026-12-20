@@ -20,7 +20,6 @@ import { findWorkspaceEntry } from "@/node/services/taskUtils";
 import type { CliReceipts, CliServices } from "@/node/services/cliReceipts";
 import { sendCliMessage } from "@/node/services/cliSend";
 import { createCliWorkspace } from "@/node/services/cliRun";
-import type { CliConcurrency } from "@/node/services/cliConcurrency";
 import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import { createReplayBufferedStreamMessageRelay } from "@/node/services/replayBufferedStreamMessageRelay";
 import { subscriptionIterable } from "./streamBridge";
@@ -33,7 +32,6 @@ export interface WorkspaceCliContext {
   tools: XumToolBridgeService;
   services: CliServices;
   receipts: CliReceipts;
-  concurrency: CliConcurrency;
   assertActive: () => void;
   accessSignal: AbortSignal;
   expiresAt?: number;
@@ -77,8 +75,7 @@ async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
             initialSettings,
           },
           origin,
-          callbacks,
-          context.concurrency
+          callbacks
         );
         return { workspaceId, state };
       } catch (error) {
@@ -102,14 +99,19 @@ function lendForegroundSlot(
   traceId: string | undefined,
   lifetime: AbortSignal
 ) {
-  const { origin, concurrency, tools } = context;
+  const {
+    origin,
+    services: { taskService },
+    tools,
+  } = context;
   if (origin.kind !== "workspace" || !traceId) return false;
   const foreground = tools.foregroundLifetime(origin.workspaceId, traceId);
   if (!foreground || foreground.aborted || lifetime.aborted) return false;
   const end = AbortSignal.any([lifetime, foreground]);
-  end.addEventListener("abort", concurrency.startForegroundAwait(origin.workspaceId), {
+  end.addEventListener("abort", taskService.startForegroundAwait(origin.workspaceId), {
     once: true,
   });
+  taskService.scheduleMaybeStartQueuedTasks();
   return true;
 }
 
@@ -233,7 +235,7 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
       context.assertActive();
       return rows.flatMap((row) => {
         const busy = isWorkspaceActivityBusy(activity?.[row.id]);
-        const status = context.concurrency.isQueued(row.id)
+        const status = context.services.taskService.cliSlots.isCliQueued(row.id)
           ? "queued"
           : busy
             ? "running"
@@ -249,7 +251,7 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
             name: row.name,
             title: row.title,
             projectPath: row.projectPath,
-            parentId: row.creatorWorkspaceId ?? row.parentWorkspaceId,
+            parentId: row.sourceWorkspaceId ?? row.creatorWorkspaceId ?? row.parentWorkspaceId,
             status,
           },
         ];
@@ -269,13 +271,7 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
         origin,
         async (callbacks) => {
           activeTarget(context, input.workspaceId);
-          const state = await sendCliMessage(
-            services,
-            input,
-            origin,
-            callbacks,
-            context.concurrency
-          );
+          const state = await sendCliMessage(services, input, origin, callbacks);
           return { state, workspaceId: input.workspaceId };
         },
         assertActive

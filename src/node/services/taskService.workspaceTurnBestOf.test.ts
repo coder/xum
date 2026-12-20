@@ -1,12 +1,11 @@
 // Best-of for task(kind: "workspace") (unification PR 5). A best-of call creates n workspaces, one
 // candidate turn each. Their results are held until every candidate settled, and they reach the
-// creator once per group: in the foreground call, in task_await, in a background call's wake and in
-// a bash-only call. The group is keyed by the creator, which owns the candidates' handle records;
+// creator once per group: in the foreground call, in task_await or in a background call's wake.
+// The group is keyed by the creator, which owns the candidates' handle records;
 // sub-agent groups keep their parent key and are held on their own.
 import * as path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
 
 import { createMuxMessage } from "@/common/types/message";
 import { Err, Ok } from "@/common/types/result";
@@ -50,7 +49,6 @@ import {
   createMockAIService,
   createWorkspaceServiceForTest,
 } from "@/node/services/workspaceService.testHarness";
-import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import { upsertSubagentGitPatchArtifact } from "@/node/services/subagentGitPatchArtifacts";
 
@@ -157,7 +155,6 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
     workspaceTurnManager: manager,
   };
   const taskTool = createTaskTool(toolConfig);
-  const bashOnlyTaskTool = createTaskTool({ ...toolConfig, bashVariant: "bashOnly" });
   const awaitTool = createTaskAwaitTool(toolConfig);
 
   /** The candidates' handle records, in candidate order. */
@@ -248,26 +245,6 @@ async function setUp(options: { rows?: (projectPath: string) => WorkspaceConfigE
         ...mockToolCallOptions,
         toolCallId,
         abortSignal: new AbortController().signal,
-      }) as Promise<Record<string, unknown>>,
-    /**
-     * A `xum tool task` call of a bash-only creator; aborting `cli` ends its CLI process. `started`
-     * runs once the call created its turns, before it waits on them.
-     */
-    runBridgedTask: (
-      args: Record<string, unknown>,
-      cli: AbortController,
-      started: () => Promise<void> = () => Promise.resolve()
-    ) =>
-      bashOnlyTaskTool.execute!(args, {
-        toolCallId: "xumtool-1",
-        messages: [],
-        abortSignal: cli.signal,
-        context: bridgedCallContext({
-          isHeld: () => false,
-          answered: () => undefined,
-          bashCall: { messageId: "msg-bash", toolCallId: "bash-1" },
-          started,
-        }),
       }) as Promise<Record<string, unknown>>,
     taskAwait: async (taskIds: string[], timeoutSecs: number, abortSignal?: AbortSignal) =>
       (
@@ -533,46 +510,6 @@ describe("a best-of 3 of workspace turns", () => {
     await flushTerminalAttentionDrains(s.taskService);
     expect(s.wakes()).toHaveLength(1);
   });
-
-  test("a bash-only creator's call returns one grouped result and leaves no wake", async () => {
-    const s = await setUp();
-    const call = s.runBridgedTask(BEST_OF_3, new AbortController());
-    const [first, second, third] = await createdCandidates(s, 3, call);
-
-    await s.finish(first, "answer 0");
-    await s.finish(second, "answer 1");
-    expect(await isPending(call)).toBe(true);
-    await s.finish(third, "answer 2");
-
-    expect(await call).toMatchObject({
-      status: "completed",
-      taskIds: [first.handleId, second.handleId, third.handleId],
-      reports: [
-        { taskId: first.handleId, reportMarkdown: "answer 0" },
-        { taskId: second.handleId, reportMarkdown: "answer 1" },
-        { taskId: third.handleId, reportMarkdown: "answer 2" },
-      ],
-    });
-    s.taskService.scheduleTerminalAttentionDrain(s.creator);
-    await flushTerminalAttentionDrains(s.taskService);
-    expect(s.wakes()).toEqual([]);
-  });
-
-  test("a bash-only call whose CLI ends interrupts every candidate and leaves no wake", async () => {
-    const s = await setUp();
-    const cli = new AbortController();
-    const call = s.runBridgedTask(BEST_OF_3, cli);
-    const records = await createdCandidates(s, 3, call);
-    await s.finish(records[0], "answer 0");
-
-    cli.abort();
-    await Promise.resolve(expect(call).rejects.toThrow("Interrupted"));
-    const statuses = (await s.candidates()).map((record) => record.status);
-    expect(statuses).toEqual(["completed", "interrupted", "interrupted"]);
-    s.taskService.scheduleTerminalAttentionDrain(s.creator);
-    await flushTerminalAttentionDrains(s.taskService);
-    expect(s.wakes()).toEqual([]);
-  });
 });
 
 /** Each result's task and report, in task order: launch order is not slot order. */
@@ -647,30 +584,6 @@ describe("a best-of group over the parallel limit", () => {
       expect(s.wakes()).toHaveLength(background ? 1 : 0);
     }
   );
-});
-
-describe("a bash-only best-of with an interrupted candidate", () => {
-  test("returns the other candidate's whole report and names no task_await", async () => {
-    const s = await setUp();
-    const call = s.runBridgedTask({ ...BEST_OF_3, n: 2 }, new AbortController());
-    const [archived, kept] = await createdCandidates(s, 2, call);
-    expect(await s.workspaceService.archive(archived.workspaceId)).toEqual(
-      Ok({ kind: "archived" })
-    );
-    const longReport = "x".repeat(TOOL_TEXT_PAGE_MAX_CHARS + 1_000);
-    await s.finish(kept, longReport);
-
-    const result = await call;
-    expect(result.tasks).toMatchObject([
-      { taskId: archived.handleId, status: "interrupted" },
-      { taskId: kept.handleId, status: "completed" },
-    ]);
-    const reports = result.reports as Array<Record<string, unknown>>;
-    expect(reports).toHaveLength(1);
-    expect(reports[0].reportMarkdown).toBe(longReport);
-    expect(reports[0].nextCharOffset).toBeUndefined();
-    expect(String(result.note)).not.toContain("task_await");
-  });
 });
 
 describe("a disposable best-of", () => {
@@ -778,9 +691,9 @@ const LONE = { kind: "workspace", prompt: "Find the bug", title: "Bug hunt" };
 
 /**
  * Who waits for the archived turn: the creator's foreground call, its task_await on a background
- * call, its bash-only call (held until the turn settles), or nobody, so the turn wakes it.
+ * call, or nobody, so the turn wakes it.
  */
-type ArchiveWaiter = "foreground call" | "task_await" | "bash-only call" | "background wake";
+type ArchiveWaiter = "foreground call" | "task_await" | "background wake";
 
 /**
  * The archived turn's place: a lone target, a candidate whose sibling still runs (the archive does
@@ -788,12 +701,7 @@ type ArchiveWaiter = "foreground call" | "task_await" | "bash-only call" | "back
  */
 type ArchiveShape = "lone target" | "candidate beside a running sibling" | "last running candidate";
 
-const ARCHIVE_WAITERS: ArchiveWaiter[] = [
-  "foreground call",
-  "task_await",
-  "bash-only call",
-  "background wake",
-];
+const ARCHIVE_WAITERS: ArchiveWaiter[] = ["foreground call", "task_await", "background wake"];
 const ARCHIVE_SHAPES: ArchiveShape[] = [
   "lone target",
   "candidate beside a running sibling",
@@ -818,11 +726,8 @@ describe("archiving a running created workspace", () => {
       const count = shape === "lone target" ? 1 : 2;
       let call: Promise<unknown> | undefined;
       let records: WorkspaceTurnTaskHandleRecord[];
-      if (waiter === "foreground call" || waiter === "bash-only call") {
-        call =
-          waiter === "foreground call"
-            ? s.runTask(args)
-            : s.runBridgedTask(args, new AbortController());
+      if (waiter === "foreground call") {
+        call = s.runTask(args);
         records = await createdCandidates(s, count, call);
       } else {
         await s.runTask({ ...args, run_in_background: true });
@@ -967,115 +872,6 @@ function holdLastCreate(s: Harness, fails = false) {
 }
 
 describe("each settled turn reaches its creator once, whatever the order", () => {
-  // A bash-only call prints its turns' results itself, so no wake may name them. Here each turn
-  // settles before the call waits on it (the call stops in `started`), and a drain runs while the
-  // call records the wakes as delivered (it stops in that consumption).
-  test.each(
-    ARCHIVE_SHAPES.flatMap((shape) =>
-      ([true, false] as const).map((streaming) => ({ shape, streaming }))
-    )
-  )(
-    "a bash-only call of a $shape wakes nobody when its turns settle before it waits (streaming: $streaming)",
-    async ({ shape, streaming }) => {
-      const s = await setUp();
-      const beforeWaiting = gate();
-      const recording = gate();
-      const consume = s.manager.markWorkspaceTurnTerminalAttentionConsumed.bind(s.manager);
-      spyOn(s.manager, "markWorkspaceTurnTerminalAttentionConsumed").mockImplementation(
-        async (params) => {
-          await recording.pass();
-          await consume(params);
-        }
-      );
-      const args = shape === "lone target" ? LONE : { ...BEST_OF_3, n: 2 };
-      const call = s.runBridgedTask(args, new AbortController(), beforeWaiting.pass);
-      await beforeWaiting.reached;
-      const [archived, sibling] = await s.candidates();
-      if (streaming) s.startStream(archived.workspaceId);
-      if (shape === "last running candidate") await s.finish(sibling, "the kept answer");
-      expect(await s.workspaceService.archive(archived.workspaceId)).toEqual(
-        Ok({ kind: "archived" })
-      );
-      await flushTerminalAttentionDrains(s.taskService);
-      expect(s.wakes()).toEqual([]);
-
-      beforeWaiting.open();
-      if (shape === "candidate beside a running sibling") {
-        await s.finish(sibling, "the kept answer");
-      }
-      await recording.reached;
-      s.taskService.scheduleTerminalAttentionDrain(s.creator);
-      await flushTerminalAttentionDrains(s.taskService);
-      expect(s.wakes()).toEqual([]);
-
-      recording.open();
-      const settled = await call.then(
-        (value) => ({ value }),
-        (error: unknown) => ({ error })
-      );
-      if (shape === "lone target") {
-        expect(String((settled as { error: unknown }).error)).toContain("interrupted");
-      } else {
-        expect(settled).toMatchObject({
-          value: {
-            tasks: [
-              { taskId: archived.handleId, status: "interrupted" },
-              { taskId: sibling.handleId, status: "completed" },
-            ],
-            reports: [{ taskId: sibling.handleId, reportMarkdown: "the kept answer" }],
-          },
-        });
-      }
-      s.taskService.scheduleTerminalAttentionDrain(s.creator);
-      await flushTerminalAttentionDrains(s.taskService);
-      expect(s.wakes()).toEqual([]);
-    }
-  );
-
-  // A drain read the call's wakes as pending before the call recorded them delivered, and decides
-  // only after the call let go of them: the reread right before its send finds them delivered.
-  test("a drain that read a bash-only call's wakes before the call recorded them sends none", async () => {
-    const s = await setUp();
-    const beforeWaiting = gate();
-    const call = s.runBridgedTask(
-      { ...BEST_OF_3, n: 2 },
-      new AbortController(),
-      beforeWaiting.pass
-    );
-    await beforeWaiting.reached;
-    const [archived, sibling] = await s.candidates();
-    await s.finish(sibling, "the kept answer");
-    expect(await s.workspaceService.archive(archived.workspaceId)).toEqual(
-      Ok({ kind: "archived" })
-    );
-    await flushTerminalAttentionDrains(s.taskService);
-    expect(s.wakes()).toEqual([]);
-
-    const listPending = s.terminalAttentionStore.listPending.bind(s.terminalAttentionStore);
-    const reading = gate();
-    let stopNextRead = true;
-    spyOn(s.terminalAttentionStore, "listPending").mockImplementation(async (ownerWorkspaceId) => {
-      const pending = await listPending(ownerWorkspaceId);
-      if (stopNextRead && ownerWorkspaceId === s.creator) {
-        stopNextRead = false;
-        await reading.pass();
-      }
-      return pending;
-    });
-    s.taskService.scheduleTerminalAttentionDrain(s.creator);
-    await reading.reached;
-    beforeWaiting.open();
-    expect(await call).toMatchObject({
-      tasks: [
-        { taskId: archived.handleId, status: "interrupted" },
-        { taskId: sibling.handleId, status: "completed" },
-      ],
-    });
-    reading.open();
-    await flushTerminalAttentionDrains(s.taskService);
-    expect(s.wakes()).toEqual([]);
-  });
-
   // The live finding: every candidate was terminal, but the last one's wake was not written yet
   // when a drain read the pending wakes. That drain must hold the group, so the one wake names all.
   test("a background group's one wake names every candidate when the last one's wake is written late", async () => {
@@ -1253,44 +1049,34 @@ describe("each settled turn reaches its creator once, whatever the order", () =>
     }
   );
 
-  // The shapes that print their own result wait only once every create settled, so a candidate
-  // that settles while a sibling's create runs reaches the call's one result and no wake.
-  test.each([
-    ["foreground", false],
-    ["bash-only", true],
-  ] as const)(
-    "a %s call returns its group once when a candidate settles while a sibling's create runs",
-    async (_shape, bashOnly) => {
-      const s = await setUp();
-      const lastCreate = holdLastCreate(s);
-      const call = bashOnly
-        ? s.runBridgedTask(BEST_OF_3, new AbortController())
-        : s.runTask(BEST_OF_3);
-      await lastCreate.othersCreated();
-      const [first, second] = await s.candidates();
-      await s.finish(first, "answer 0");
-      await s.finish(second, "answer 1");
-      expect(s.wakes()).toEqual([]);
-      expect(await isPending(call)).toBe(true);
+  test("a foreground call returns its group once when a candidate settles while a sibling's create runs", async () => {
+    const s = await setUp();
+    const lastCreate = holdLastCreate(s);
+    const call = s.runTask(BEST_OF_3);
+    await lastCreate.othersCreated();
+    const [first, second] = await s.candidates();
+    await s.finish(first, "answer 0");
+    await s.finish(second, "answer 1");
+    expect(s.wakes()).toEqual([]);
+    expect(await isPending(call)).toBe(true);
 
-      lastCreate.open();
-      const third = (await createdCandidates(s, 3, call))[2];
-      expect(await isPending(call)).toBe(true);
-      await s.finish(third, "answer 2");
-      expect(await call).toMatchObject({
-        status: "completed",
-        taskIds: [first.handleId, second.handleId, third.handleId],
-        reports: [
-          { taskId: first.handleId, reportMarkdown: "answer 0" },
-          { taskId: second.handleId, reportMarkdown: "answer 1" },
-          { taskId: third.handleId, reportMarkdown: "answer 2" },
-        ],
-      });
-      s.taskService.scheduleTerminalAttentionDrain(s.creator);
-      await flushTerminalAttentionDrains(s.taskService);
-      expect(s.wakes()).toEqual([]);
-    }
-  );
+    lastCreate.open();
+    const third = (await createdCandidates(s, 3, call))[2];
+    expect(await isPending(call)).toBe(true);
+    await s.finish(third, "answer 2");
+    expect(await call).toMatchObject({
+      status: "completed",
+      taskIds: [first.handleId, second.handleId, third.handleId],
+      reports: [
+        { taskId: first.handleId, reportMarkdown: "answer 0" },
+        { taskId: second.handleId, reportMarkdown: "answer 1" },
+        { taskId: third.handleId, reportMarkdown: "answer 2" },
+      ],
+    });
+    s.taskService.scheduleTerminalAttentionDrain(s.creator);
+    await flushTerminalAttentionDrains(s.taskService);
+    expect(s.wakes()).toEqual([]);
+  });
 
   // One drain decides a group once: it checked one candidate while the archive still held the
   // other's wake, and the archive let go before it checked the second. Deciding each wake on its

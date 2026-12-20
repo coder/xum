@@ -10,7 +10,7 @@ description: Prefer shell watchers over heartbeats for conditions. Use before an
 Check the `bash` arguments you have:
 
 - **One-off wait:** use a plain `monitor` and `timeout_secs` with `run_in_background: true`. Without a monitor, flat background bash never wakes you.
-- **Bash-only:** in the examples use `command` for `script`, `description` for `display_name`, and `async_after_ms: 0` for `run_in_background: true`. Without a monitor, follow the tool's exit-wake guidance. Read and stop from a separate bash call: `xum tool task_await --task_ids bash:<id> --timeout_secs 0`, `xum tool task_stop --task_ids watch:<name>`. Keep `xum tool` out of durable scripts: restarted runs have no turn's bridge.
+- **Bash-only:** in the examples use `command` for `script`, `description` for `display_name`, and `async_after_ms: 0` for `run_in_background: true`. Without a monitor, follow the tool's exit-wake guidance. Read and stop from a separate bash call: `xum tool job_await --job_ids 'bash:<id>' --timeout_secs 0`, `xum tool job_stop --job_ids 'watch:<name>'`. Keep `xum tool` out of durable scripts: restarted runs have no turn's bridge.
 - **Must survive Xum restarts:** add `monitor.durable`, omit `timeout_secs` and set `expires_in_hours` inside `durable`. A durable watcher retries even successful exits.
 
 ## Monitor contract

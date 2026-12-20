@@ -139,6 +139,7 @@ import { stripTrailingSlashes } from "@/node/utils/pathUtils";
 import { isProviderAutoRouteEligible } from "@/node/utils/providerRequirements";
 import { getContainerName as getDockerContainerName } from "@/node/runtime/DockerRuntime";
 import { deriveProjectHierarchy } from "@/common/utils/subProjects";
+import { isSourceOnly } from "@/common/utils/creatorTree";
 import { backfillCreatorWorkspaceIds, relinkCreatedWorkspaces } from "./creatorWorkspaceIds";
 import {
   delegatedRegistrationFields,
@@ -1985,9 +1986,16 @@ export const CONFIG_TREE_FIELDS = [
   "taskExecutionStatus",
 ] as const satisfies readonly ConfigTreeField[];
 
+function workspaceOrigin(row: Workspace) {
+  return isSourceOnly(row)
+    ? { sourceWorkspaceId: row.creatorWorkspaceId, creatorWorkspaceId: undefined }
+    : { creatorWorkspaceId: row.creatorWorkspaceId, sourceWorkspaceId: undefined };
+}
+
 /** Sets each CONFIG_TREE_FIELDS value of `metadata` to the config row's, absent included. */
 function takeTreeFieldsFromConfig(metadata: WorkspaceMetadata, row: Workspace): void {
   for (const key of CONFIG_TREE_FIELDS) Object.assign(metadata, { [key]: row[key] });
+  Object.assign(metadata, workspaceOrigin(row));
 }
 
 /** Marks a build degraded; `fallbackId` names an entry built from its config row alone. */
@@ -5303,7 +5311,7 @@ export class Config {
                     }
                   : undefined),
               parentWorkspaceId: workspace.parentWorkspaceId,
-              creatorWorkspaceId: workspace.creatorWorkspaceId,
+              ...workspaceOrigin(workspace),
               agentType: workspace.agentType,
               agentId: workspace.agentId,
               tags: workspace.tags,
@@ -5616,7 +5624,7 @@ export class Config {
                     }
                   : undefined),
               parentWorkspaceId: workspace.parentWorkspaceId,
-              creatorWorkspaceId: workspace.creatorWorkspaceId,
+              ...workspaceOrigin(workspace),
               agentType: workspace.agentType,
               agentId: workspace.agentId,
               tags: workspace.tags,
@@ -5702,7 +5710,7 @@ export class Config {
                   }
                 : undefined),
             parentWorkspaceId: workspace.parentWorkspaceId,
-            creatorWorkspaceId: workspace.creatorWorkspaceId,
+            ...workspaceOrigin(workspace),
             agentType: workspace.agentType,
             agentId: workspace.agentId,
             tags: workspace.tags,
