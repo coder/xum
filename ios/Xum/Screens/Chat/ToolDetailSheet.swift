@@ -24,7 +24,10 @@ struct ToolDetailSheet: View {
     }
     private var index: Int { list.firstIndex { $0.id == current.id } ?? 0 }
     private var tabs: [StepTab] { StepTab.tabs(for: current.name) }
-    private var tab: StepTab { pickedTab.flatMap { tabs.contains($0) ? $0 : nil } ?? tabs[0] }
+    private var tab: StepTab {
+        let preferred = pickedTab ?? .output
+        return tabs.contains(preferred) ? preferred : tabs[0]
+    }
 
     var body: some View {
         VStack(spacing: 0) {

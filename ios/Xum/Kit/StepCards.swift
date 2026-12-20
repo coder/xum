@@ -80,7 +80,7 @@ enum StepWindow {
     }
 }
 
-/// Step detail tabs (docs/02 §9); the first is the one the detail opens on.
+/// Step detail tabs in display order (docs/02 §9).
 enum StepTab: String, CaseIterable {
     case output = "Output"
     case command = "Command"
@@ -91,7 +91,7 @@ enum StepTab: String, CaseIterable {
 
     static func tabs(for name: String) -> [StepTab] {
         switch StepKind.of(name) {
-        case .command: [.output, .command, .call]
+        case .command: [.command, .output, .call]
         case .edit: [.diff, .file, .call]
         case .read: [.file, .call]
         case .other: [.result, .call]
