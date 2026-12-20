@@ -358,7 +358,6 @@ nonisolated struct PRStackInfo: Equatable, Sendable {
 @MainActor
 @Observable
 final class PRBadgeStore {
-    typealias Call = @MainActor (String, JSONValue?) async throws -> JSONValue
 
     /// PR status TTL (STATUS_CACHE_TTL_MS), the error retry delay, the stack TTL, and the
     /// executeBash timeouts the web hands repoRootBashOptions.
@@ -386,7 +385,7 @@ final class PRBadgeStore {
     /// Why the last PR probe failed ("Failed to run gh CLI", ...). Retried after 5s.
     private(set) var lastError: String?
 
-    @ObservationIgnored private let call: Call
+    @ObservationIgnored private let call: RPCCall
     @ObservationIgnored private var inFlight: Task<Bool, Never>?
     @ObservationIgnored private var prFetchedAt: Date?
     @ObservationIgnored private var prErroredAt: Date?
@@ -400,14 +399,14 @@ final class PRBadgeStore {
     /// Injectable for tests.
     @ObservationIgnored var now: () -> Date = { Date() }
 
-    init(workspaceId: String, runtimeKind: RuntimeKind = .local, call: @escaping Call) {
+    init(workspaceId: String, runtimeKind: RuntimeKind = .local, call: @escaping RPCCall) {
         self.workspaceId = workspaceId
         self.runtimeKind = runtimeKind
         self.call = call
     }
 
     convenience init(workspaceId: String, runtimeKind: RuntimeKind = .local, client: APIClient) {
-        self.init(workspaceId: workspaceId, runtimeKind: runtimeKind, call: { try await client.call($0, $1) })
+        self.init(workspaceId: workspaceId, runtimeKind: runtimeKind, call: client.call)
     }
 
     private var ws: JSONValue { ["workspaceId": .string(workspaceId)] }
@@ -510,12 +509,10 @@ final class PRBadgeStore {
     /// since stopped; the next successful route call re-opens the gate.
     @discardableResult
     private func refreshRuntimeStatus() async -> String? {
-        guard let r = try? await call("workspace/getRuntimeStatuses",
-                                      ["workspaceIds": .array([.string(workspaceId)])]) else {
+        guard let map = try? await WorkspaceActions.runtimeStatuses([workspaceId], call: call) else {
             runtimeStatus = nil
             return nil
         }
-        let map = r["data"]?.object ?? r.object ?? [:]
         if let status = map[workspaceId]?.string {
             runtimeStatus = status
         } else if map[workspaceId] != nil {

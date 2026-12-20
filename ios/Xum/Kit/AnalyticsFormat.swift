@@ -1,39 +1,24 @@
 import Foundation
+import Synchronization
 
 /// Number and bucket formatting for the analytics dashboard, mirroring
 /// src/browser/features/Analytics/analyticsUtils.ts and TimingChart.tsx. Money and compact
 /// numbers pin en-US exactly like the web's Intl constructors; threshold-based copy branches match
 /// the web's helpers so both surfaces read the same numbers.
 nonisolated enum AnalyticsFormat {
-    private static let usdFormatter: NumberFormatter = {
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US")
-        formatter.numberStyle = .currency
-        return formatter
-    }()
-
-    private static let fractionFormatter: NumberFormatter = {
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US")
-        formatter.numberStyle = .decimal
-        return formatter
-    }()
+    private static let us = Locale(identifier: "en_US")
 
     static func usd(_ value: Double) -> String {
         guard value.isFinite else { return "$0.00" }
-        return usdFormatter.string(from: NSNumber(value: value)) ?? "$0.00"
+        return value.formatted(.currency(code: "USD").locale(us))
     }
 
     /// Axis ticks: $1 and above render as plain USD; below $1 the tick keeps two digits past the
     /// first non-zero one (analyticsUtils.ts formatUsdAxisTick).
     static func usdAxisTick(_ value: Double) -> String {
         guard value.isFinite, value != 0, abs(value) < 1 else { return usd(value) }
-        let magnitude = abs(value)
-        let digits = min(20, max(2, Int(ceil(-log10(magnitude))) + 2))
-        let formatter = fractionFormatter
-        formatter.maximumFractionDigits = digits
-        formatter.minimumFractionDigits = 2
-        return "$" + (formatter.string(from: NSNumber(value: value)) ?? usd(value))
+        let digits = min(20, Int(ceil(-log10(abs(value)))) + 2)
+        return "$" + value.formatted(.number.locale(us).precision(.fractionLength(2...digits)))
     }
 
     /// Ratios <= 1 are fractions; larger values are assumed already percents
@@ -44,7 +29,7 @@ nonisolated enum AnalyticsFormat {
     }
 
     /// Intl "compact" notation, en-US, one fraction digit (analyticsUtils.ts formatCompactNumber):
-/// thousands get K, millions M, billions B; smaller numbers render plain.
+    /// thousands get K, millions M, billions B; smaller numbers render plain.
     static func compact(_ value: Double) -> String {
         guard value.isFinite else { return "0" }
         let magnitude = abs(value)
@@ -99,42 +84,45 @@ nonisolated enum AnalyticsFormat {
     }
 
     private static let timeComponentPattern = try! NSRegularExpression(pattern: "(?:^|[ T])[0-9]{2}:[0-9]{2}")
+    // Keep only the last locale for each fixed pattern. Never reconfigure an in-use formatter.
+    private static let bucketFormatters = Mutex<[String: DateFormatter]>([:])
 
     private static func utcFormatter(_ format: String, locale: Locale) -> DateFormatter {
-        let formatter = DateFormatter()
-        formatter.locale = locale
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = format
-        return formatter
+        bucketFormatters.withLock { cache in
+            if let formatter = cache[format], formatter.locale == locale { return formatter }
+            let formatter = DateFormatter()
+            formatter.locale = locale
+            formatter.timeZone = .gmt
+            formatter.dateFormat = format
+            cache[format] = formatter
+            return formatter
+        }
     }
 
-    /// Hour buckets render their wall time ("Feb 23, 2:05 PM"); date-only buckets render their
-    /// calendar day ("Feb 1", UTC-pinned); anything unparsable renders raw
-    /// (analyticsUtils.ts formatBucketLabel).
+    /// Buckets contain wall time, not instants. Localizing a label must not shift the day or hour.
     static func bucketLabel(_ bucket: String, locale: Locale) -> String {
-        let calendarDay = { (date: Date) in utcFormatter("MMM d", locale: locale).string(from: date) }
+        let day = utcFormatter("MMM d", locale: locale)
         if timeComponentPattern.firstMatch(in: bucket, range: NSRange(bucket.startIndex..., in: bucket)) != nil {
-            for format in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm"] {
-                if let date = utcFormatter(format, locale: locale).date(from: bucket) {
-                    return calendarDay(date) + ", " + utcFormatter("h:mm a", locale: locale).string(from: date)
+            let stamp = bucket.replacingOccurrences(of: "T", with: " ")
+            for format in ["yyyy-MM-dd HH:mm", "yyyy-MM-dd HH:mm:ss"] {
+                if let date = utcFormatter(format, locale: locale).date(from: stamp) {
+                    return day.string(from: date) + ", " + utcFormatter("h:mm a", locale: locale).string(from: date)
                 }
             }
             return bucket
         }
         guard let date = utcFormatter("yyyy-MM-dd", locale: locale).date(from: bucket) else { return bucket }
-        return calendarDay(date)
+        return day.string(from: date)
     }
 
-    /// Weekly buckets render as a start-end range spanning the bucket's 7 days
-    /// (analyticsUtils.ts formatBucketTooltipLabel).
+    /// Weekly buckets render as a start-end range spanning the bucket's 7 days.
     static func bucketTooltipLabel(_ bucket: String, granularity: AnalyticsGranularity, locale: Locale) -> String {
         guard granularity == .week,
               let start = utcFormatter("yyyy-MM-dd", locale: locale).date(from: bucket) else {
             return bucketLabel(bucket, locale: locale)
         }
-        let end = start.addingTimeInterval(6 * 86_400)
-        return utcFormatter("MMM d", locale: locale).string(from: start)
-            + " – " + utcFormatter("MMM d", locale: locale).string(from: end)
+        let day = utcFormatter("MMM d", locale: locale)
+        return day.string(from: start) + " – " + day.string(from: start.addingTimeInterval(6 * 86_400))
     }
 
     private static func oneDecimal(_ value: Double) -> String {

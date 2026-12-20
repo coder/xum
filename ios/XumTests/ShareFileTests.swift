@@ -37,28 +37,18 @@ struct ShareFileTests {
     /// The menu's Share builds the file from the artifact the preview just read: the entry's own
     /// name (with its extension's type) and the read text.
     @Test func theStoreBuildsTheShareFileFromTheReadArtifact() async throws {
-        let server = Server([
-            "artifacts/list": #"{"success":true,"data":{"available":true,"entries":[]}}"#,
+        let server = ArtifactShelfTests.Server([
             "artifacts/read": #"{"success":true,"data":{"status":"ok","content":"<!doctype html><html><body><h1>Build Report</h1></body></html>","encoding":"utf8"}}"#,
         ])
         let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { try await server.reply($0) })
-        let store = WorkspaceInfoStore(workspaceId: "w", client: client)
+        let store = WorkspaceInfoStore(workspaceId: "w", client: client).artifacts
         let entry = ArtifactEntry(path: "report.html", kind: "html", size: 64, modified: nil)
         _ = try await store.read(entry)
+        var pinned = entry
+        pinned.source = .pinned
+        #expect(store.shareFile(for: pinned) == nil)
         let url = try #require(store.shareFile(for: entry))
         #expect(url.lastPathComponent == "report.html")
         #expect(try String(contentsOf: url, encoding: .utf8) == html)
-    }
-
-    private struct Server {
-        let replies: [String: String]
-
-        init(_ replies: [String: String]) { self.replies = replies }
-
-        func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
-            let procedure = String((req.url?.path() ?? "").split(separator: "/api/").last ?? "")
-            let json = replies[procedure] ?? #"{"success":true}"#
-            return (Data(json.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-        }
     }
 }

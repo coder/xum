@@ -2,14 +2,6 @@ import Foundation
 import Testing
 @testable import Xum
 
-/// A fake network: `handler` answers by URL and request, nil means nothing listens there.
-nonisolated func fakeNet(_ handler: @escaping @Sendable (URLRequest) -> (Int, String)?) -> HTTPTransport {
-    HTTPTransport { req in
-        guard let (code, body) = handler(req) else { throw URLError(.cannotConnectToHost) }
-        return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
-    }
-}
-
 nonisolated let xumVersion = #"{"git_describe":"v0.32.3-2-gabc","git_commit":"abc","mode":"server"}"#
 
 /// A Xum server at `base` that accepts `token` (nil: auth off) and may offer GitHub.
@@ -187,6 +179,17 @@ struct ServerSaveTests {
         let out = try sent(store, rec.id)
         #expect(out.host == a.url.host())
         #expect(out.credential)
+    }
+
+    @Test(arguments: [false, true])
+    func sessionsDecodeCurrentDeviceAndSkipRowsWithoutIDs(wrapped: Bool) async throws {
+        let rows = #"[{"label":"Missing ID"},{"id":"s","isCurrent":true,"lastUsedAtMs":1500}]"#
+        let client = APIClient(baseURL: a.url, credential: nil, transport: fakeNet { _ in
+            (200, wrapped ? #"{"sessions":\#(rows)}"# : rows)
+        })
+        let sessions = try await client.serverSessions()
+        #expect(sessions.map(\.id) == ["s"])
+        #expect(sessions.first(where: \.isCurrent)?.lastUsedAt == Date(timeIntervalSince1970: 1.5))
     }
 
     @Test func signOutKeepsACredentialStoredWhileTheRevokeWasInFlight() async throws {
@@ -433,6 +436,7 @@ struct AddressInputTests {
         ("devbox.tail4e2c.ts.net:3000", ["https://devbox.tail4e2c.ts.net:3000/", "http://devbox.tail4e2c.ts.net:3000/"], nil as String?),
         ("https://xum.example.com/", ["https://xum.example.com/"], nil),
         ("http://192.168.1.20:3000/mux", ["http://192.168.1.20:3000/mux/"], nil),
+        ("http://10.0.0.2:3000/proxy/?token=a%2Bb%2Fc", ["http://10.0.0.2:3000/proxy/"], "a+b/c"),
         ("HTTP://Host.Example:3000/?token=abc#x", ["http://host.example:3000/"], "abc"),
         ("100.100.16.68:3000", ["https://100.100.16.68:3000/", "http://100.100.16.68:3000/"], nil),
     ])
@@ -450,7 +454,11 @@ struct AddressInputTests {
     @Test(arguments: [
         ("https://192.168.1.20:3000", true),
         ("http://127.0.0.1:3000", true),
+        ("http://localhost:3000", true),
         ("http://[::1]:3000", true),
+        ("http://[fd7a:115c:a1e0::1]:3000", false),
+        ("http://devbox.tail4e2c.ts.net:3000", false),
+        ("http://devbox.local:3000", false),
         ("http://100.100.16.68:3000", false),
         ("http://192.168.1.20:3000", false),
         ("http://127.attacker.example:3000", false),

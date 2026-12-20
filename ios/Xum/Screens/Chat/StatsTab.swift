@@ -4,18 +4,16 @@ struct StatsTab: View {
     let store: WorkspaceInfoStore
     let chat: ChatStore?
     let workspace: Workspace?
-    let serverName: String?
     let onCompact: (() -> Void)?
     let composerModel: String?
     let onOpenSideChat: ((Workspace) -> Void)?
     /// Opens the branch picker (the web BranchSelector's surface in Workspace Info).
-    var onBranches: (() -> Void)?
+    let onBranches: () -> Void
 
     @Environment(AppModel.self) private var model
     @State private var closeSideChatError: String?
 
     private var contextModel: String? { store.contextModel ?? chat?.lastModel }
-    /// The web's context display model: the streaming one, else the composer's.
     /// The model whose tokenizer counts the breakdown: the last request's, else the composer's.
     private var breakdownModel: String? { contextModel ?? composerModel }
     private var thresholdModel: String? { (chat?.isStreaming == true ? chat?.lastModel : nil) ?? composerModel ?? contextModel }
@@ -37,6 +35,7 @@ struct StatsTab: View {
             if let state = store.postCompaction, !state.isEmpty {
                 InfoSection(title: "Kept after compaction") {
                     PostCompactionCard(store: store, state: state)
+                        .disabled(store.updatingExclusions)
                 }
             }
             if let b = store.contextBreakdown, !b.files.isEmpty {
@@ -48,18 +47,16 @@ struct StatsTab: View {
                     }
                 }
             }
-            if store.contextBreakdownLoading && store.contextBreakdown == nil || store.contextBreakdown?.consumers.isEmpty == false {
+            if let b = store.contextBreakdown, !b.consumers.isEmpty {
                 InfoSection(title: "Consumers") {
-                    if let b = store.contextBreakdown, !b.consumers.isEmpty {
-                        ForEach(Array(b.consumers.enumerated()), id: \.element.name) { i, c in
-                            if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 14) }
-                            ShareRow(label: c.name, tokens: c.tokens, share: c.percentage / 100,
-                                     fixedShare: c.fixedTokens.flatMap { f in c.variableTokens.map { _ in b.totalTokens > 0 ? Double(f) / Double(b.totalTokens) : 0 } })
-                        }
-                    } else {
-                        ProgressView().frame(maxWidth: .infinity).padding(20)
+                    ForEach(Array(b.consumers.enumerated()), id: \.element.name) { i, c in
+                        if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 14) }
+                        ShareRow(label: c.name, tokens: c.tokens, share: c.percentage / 100,
+                                 fixedShare: c.fixedTokens.flatMap { f in c.variableTokens.map { _ in b.totalTokens > 0 ? Double(f) / Double(b.totalTokens) : 0 } })
                     }
                 }
+            } else if store.contextBreakdownLoading && store.contextBreakdown == nil {
+                InfoSection(title: "Consumers") { ProgressView().frame(maxWidth: .infinity).padding(20) }
             }
             InfoSection(title: "Cost this session", trailing: store.usage.isEmpty ? nil : InfoFormat.cost(store.totalCost),
                         trailingColor: XumColor.contentPrimary) {
@@ -105,8 +102,7 @@ struct StatsTab: View {
         .onChange(of: chat?.isStreaming) { _, streaming in
             guard streaming == false else { return }
             Task {
-                await store.loadUsage()
-                await store.loadPostCompaction()
+                await store.loadStats()
                 if let breakdownModel { await store.loadContextBreakdown(model: breakdownModel) }
             }
         }
@@ -120,7 +116,7 @@ struct StatsTab: View {
                     Divider().overlay(XumColor.border).padding(.leading, 14)
                 }
                 InfoRow(label: "Runs on", value: RunsOn.label(workspace.runtime), secondaryLabel: true, mono: false)
-                if let serverName {
+                if let serverName = model.servers.current?.name {
                     Divider().overlay(XumColor.border).padding(.leading, 14)
                     InfoRow(label: "Server", value: serverName, secondaryLabel: true, mono: false)
                 }
@@ -140,9 +136,7 @@ struct StatsTab: View {
         if store.branchIsGit == false {
             InfoRow(label: "Branch", value: workspace.name, secondaryLabel: true)
         } else {
-            Button {
-                onBranches?()
-            } label: {
+            Button(action: onBranches) {
                 HStack(spacing: 0) {
                     InfoRow(label: "Branch", value: store.branch ?? workspace.name, secondaryLabel: true)
                     Image(systemName: "chevron.right")
@@ -300,7 +294,6 @@ private struct ShareRow: View {
 private struct PostCompactionCard: View {
     let store: WorkspaceInfoStore
     let state: PostCompactionState
-    @State private var busy = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -316,7 +309,6 @@ private struct PostCompactionCard: View {
                     Spacer(minLength: 12)
                     Button(included == 0 ? "Include all" : "Exclude all") { toggle(items, included > 0) }
                         .buttonStyle(CardChipStyle(kind: .secondary))
-                        .disabled(busy)
                 }
                 .padding(.horizontal, 14)
                 .frame(minHeight: 50)
@@ -336,9 +328,9 @@ private struct PostCompactionCard: View {
     /// File names, with the parent folder when two tracked files share a name (as the web does).
     private var names: [String] {
         let last = state.trackedFilePaths.map { ($0 as NSString).lastPathComponent }
+        let groups = Dictionary(grouping: last, by: { $0 })
         return zip(state.trackedFilePaths, last).map { path, name in
-            let parts = path.split(separator: "/")
-            return last.filter { $0 == name }.count > 1 && parts.count > 1 ? parts.suffix(2).joined(separator: "/") : name
+            groups[name]?.count == 1 ? name : path.split(separator: "/").suffix(2).joined(separator: "/")
         }
     }
 
@@ -364,18 +356,13 @@ private struct PostCompactionCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(busy)
         .accessibilityLabel(title)
         .accessibilityValue(excluded ? "Excluded" : "Included")
         .accessibilityHint(excluded ? "Include in context" : "Exclude from context")
     }
 
     private func toggle(_ items: [String], _ excluded: Bool) {
-        busy = true
-        Task {
-            await store.setExcluded(items, excluded)
-            busy = false
-        }
+        Task { await store.setExcluded(items, excluded) }
     }
 }
 
@@ -425,7 +412,6 @@ private struct ModelUsageRow: View {
 private struct InfoRow: View {
     let label: String
     let value: String
-    var detail: String?
     var secondaryLabel = false
     var mono = true
 
@@ -433,7 +419,6 @@ private struct InfoRow: View {
         HStack(alignment: .firstTextBaseline) {
             Text(label).textStyle(.callout, size: 15).foregroundStyle(secondaryLabel ? XumColor.contentSecondary : XumColor.contentPrimary)
             Spacer(minLength: 12)
-            if let detail { Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary) }
             Text(value)
                 .font(mono ? XumTextStyle.code.font(size: 14) : XumTextStyle.callout.font(size: 15))
                 .foregroundStyle(XumColor.contentPrimary)

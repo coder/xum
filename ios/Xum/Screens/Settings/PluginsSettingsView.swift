@@ -259,9 +259,7 @@ struct PluginDetailView: View {
                 ContentUnavailableView("Plugin removed", systemImage: "puzzlepiece.extension")
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
         .navigationTitle(plugins.item(id)?.name ?? "Plugin")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -499,9 +497,7 @@ struct PluginHooksView: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
         .navigationTitle("Hooks")
         .navigationBarTitleDisplayMode(.inline)
         .task { await hooks.load(model.serverSettings) }
@@ -639,9 +635,7 @@ struct PluginComponentsView: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
         .navigationTitle("Manage components")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(components.busy)
@@ -800,9 +794,7 @@ struct AddPluginView: View {
                 sourceForm(s)
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
         .navigationTitle("Add plugin")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -1263,6 +1255,8 @@ private struct PluginSkillsCliSections: View {
 /// OpenAI `interface` metadata as plain text; links are https only and open in the browser.
 private struct PluginInterfaceDetails: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var scale
+    @State private var logo: UIImage?
     let info: PluginInterface
 
     var body: some View {
@@ -1290,12 +1284,12 @@ private struct PluginInterfaceDetails: View {
                 }
             }
         }
-    }
-
-    private var logo: UIImage? {
-        guard let url = info.logoDataURL(dark: colorScheme == .dark), let comma = url.firstIndex(of: ","),
-              let data = Data(base64Encoded: String(url[url.index(after: comma)...])) else { return nil }
-        return UIImage(data: data)
+        .task(id: info.logoDataURL(dark: colorScheme == .dark)) {
+            logo = nil
+            guard let url = info.logoDataURL(dark: colorScheme == .dark) else { return }
+            let image = await DataImageCache.image(url, maxPixel: Int(32 * scale))
+            if !Task.isCancelled { logo = image }
+        }
     }
 }
 
@@ -1387,85 +1381,5 @@ private enum PluginText {
             if run.1 { part.font = XumTextStyle.code.font(size: 13) }
             out += part
         }
-    }
-}
-
-/// A full review text: monospace, untruncated, selectable, and scrollable past a few hundred
-/// points. UITextView keeps a long definition cheap to lay out and lets the user read all of it.
-struct ReviewTextBox: UIViewRepresentable {
-    let text: String
-    var maxHeight: CGFloat = 280
-
-    func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
-        view.isEditable = false
-        view.isSelectable = true
-        view.isScrollEnabled = true
-        view.dataDetectorTypes = []
-        view.backgroundColor = UIColor(XumColor.surfacePrimary)
-        view.textColor = UIColor(XumColor.contentPrimary)
-        view.font = UIFont(name: XumFonts.Face.codeRegular.rawValue, size: 12) ?? .monospacedSystemFont(ofSize: 12, weight: .regular)
-        view.textContainerInset = UIEdgeInsets(top: 6, left: 4, bottom: 6, right: 4)
-        view.layer.cornerRadius = 6
-        view.layer.borderWidth = 1
-        view.layer.borderColor = UIColor(XumColor.border).cgColor
-        view.text = text
-        return view
-    }
-
-    func updateUIView(_ view: UITextView, context: Context) {
-        if view.text != text { view.text = text }
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
-        let width = proposal.width ?? 320
-        let fit = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        return CGSize(width: width, height: min(fit.height, maxHeight))
-    }
-}
-
-/// Lays its children out left to right and wraps them onto new lines, like the web's flex-wrap rows.
-struct FlowLayout: Layout {
-    var spacing: CGFloat = 6
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let rows = arrange(width: proposal.width ?? .infinity, subviews)
-        return CGSize(width: rows.map(\.width).max() ?? 0, height: rows.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, rows.count - 1)))
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var y = bounds.minY
-        for row in arrange(width: bounds.width, subviews) {
-            var x = bounds.minX
-            for index in row.items {
-                let size = subviews[index].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-                subviews[index].place(at: CGPoint(x: x, y: y + (row.height - size.height) / 2), proposal: ProposedViewSize(width: min(size.width, bounds.width), height: size.height))
-                x += min(size.width, bounds.width) + spacing
-            }
-            y += row.height + spacing
-        }
-    }
-
-    private struct Row {
-        var items: [Int] = []
-        var width: CGFloat = 0
-        var height: CGFloat = 0
-    }
-
-    private func arrange(width: CGFloat, _ subviews: Subviews) -> [Row] {
-        var rows: [Row] = [Row()]
-        for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(ProposedViewSize(width: width.isFinite ? width : nil, height: nil))
-            let itemWidth = min(size.width, width)
-            if !rows[rows.count - 1].items.isEmpty, rows[rows.count - 1].width + spacing + itemWidth > width {
-                rows.append(Row())
-            }
-            var row = rows[rows.count - 1]
-            row.width += (row.items.isEmpty ? 0 : spacing) + itemWidth
-            row.height = max(row.height, size.height)
-            row.items.append(index)
-            rows[rows.count - 1] = row
-        }
-        return rows.filter { !$0.items.isEmpty }
     }
 }

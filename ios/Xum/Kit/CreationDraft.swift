@@ -9,13 +9,12 @@ import Observation
 /// reply never carries them (`CREATION_DRAFT_CONTENT_FIELDS`).
 @Observable
 final class CreationDraftStore {
-    typealias Call = (String, JSONValue?) async throws -> JSONValue
 
     /// Per-install id: generated once per server and kept in UserDefaults, since it becomes the
     /// record's file name on the backend (`DRAFT_ID_PATTERN`). The draft is independent of the
     /// project: changing the picker is an ordinary update of the same draft.
     let draftId: String
-    private var call: Call
+    private var call: RPCCall
 
     private(set) var text = ""
     private(set) var attachments: [DraftAttachment] = []
@@ -45,13 +44,13 @@ final class CreationDraftStore {
         return id
     }
 
-    init(draftId: String, call: @escaping Call) {
+    init(draftId: String, call: @escaping RPCCall) {
         self.draftId = draftId
         self.call = call
     }
 
     convenience init(draftId: String, client: APIClient) {
-        self.init(draftId: draftId, call: { try await client.call($0, $1) })
+        self.init(draftId: draftId, call: client.call)
     }
 
     /// Reconnects the store's calls to a fresh client (a re-authenticated credential or a changed
@@ -59,7 +58,7 @@ final class CreationDraftStore {
     /// does not keep an expired token or an obsolete endpoint until the app restarts. Local
     /// content and pending edits stay.
     func setClient(_ client: APIClient) {
-        call = { try await client.call($0, $1) }
+        call = client.call
     }
 
     private var scope: JSONValue { ["kind": "creation", "draftId": .string(draftId)] }

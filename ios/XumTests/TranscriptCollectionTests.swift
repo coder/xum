@@ -3,34 +3,31 @@ import Testing
 import UIKit
 @testable import Xum
 
-/// The heights rows laid out at, by row ID.
-@MainActor
-private final class LaidOutHeights {
-    var byID: [String: CGFloat] = [:]
-}
-
 /// The real transcript collection view in a window of the iPhone Duo cover display's size,
 /// where the gap was reported.
 @MainActor
 private final class HostedTranscript {
     let controller = TranscriptViewController()
-    let laidOut = LaidOutHeights()
+    private(set) var laidOut: [String: CGFloat] = [:]
     private let window: UIWindow
 
-    init(texts: [String], width: CGFloat = 466) {
+    convenience init(texts: [String], width: CGFloat = 466) {
+        self.init(rows: texts.indices.map { TranscriptRow(id: "\($0)", value: texts[$0]) }, width: width)
+    }
+
+    init(rows: [TranscriptRow], width: CGFloat = 466) {
         // SwiftUI updates hosted cells only in a window of a connected scene.
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first!
         window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: width, height: 678)
-        let laidOut = laidOut
-        controller.content = { id in
-            AnyView(AssistantTextView(text: texts[Int(id)!])
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { laidOut.byID[id] = $0 })
+        controller.setContent { [weak self] row in
+            AssistantTextView(text: row.value.base as! String)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { self?.laidOut[row.id] = $0 }
         }
         controller.bottomSafeArea = 105
         window.rootViewController = controller
         window.isHidden = false
-        controller.apply(texts.indices.map { TranscriptRow(id: "\($0)", value: texts[$0]) })
+        controller.apply(rows)
     }
 
     func cellHeight(_ row: Int) -> CGFloat? {
@@ -70,7 +67,7 @@ struct TranscriptCollectionTests {
         defer { host.close() }
         try await Task.sleep(for: .seconds(0.6))
         let cell = try #require(host.cellHeight(0))
-        let laidOut = try #require(host.laidOut.byID["0"])
+        let laidOut = try #require(host.laidOut["0"])
         #expect(abs(cell - laidOut) < 0.5, "cell \(cell) pt, row laid out at \(laidOut) pt")
     }
 
@@ -99,20 +96,13 @@ struct TranscriptCollectionTests {
     }
 
     @Test func pendingRevealFiresWhenSnapshotLaterIncludesRow() async throws {
-        let initial = (5..<25).map { "Row \($0): " + String(repeating: "lorem ipsum dolor sit amet ", count: 8) }
-        var texts = Dictionary(uniqueKeysWithValues: (5..<25).map { ("\($0)", initial[$0 - 5]) })
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first!
-        let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: 466, height: 678)
-        let controller = TranscriptViewController()
-        controller.content = { id in AnyView(AssistantTextView(text: texts[id] ?? "")) }
-        controller.bottomSafeArea = 105
-        window.rootViewController = controller
-        window.isHidden = false
-        defer { window.isHidden = true }
-
-        let initialRows = (5..<25).map { TranscriptRow(id: "\($0)", value: texts["\($0)"]!) }
-        controller.apply(initialRows)
+        let rows = (0..<25).map { i in
+            let text = i < 5 ? "older history text " : "lorem ipsum dolor sit amet "
+            return TranscriptRow(id: "\(i)", value: "Row \(i): " + String(repeating: text, count: 8))
+        }
+        let host = HostedTranscript(rows: Array(rows.dropFirst(5)))
+        defer { host.close() }
+        let controller = host.controller
         try await Task.sleep(for: .seconds(0.4))
 
         let cv = try #require(controller.view as? UICollectionView)
@@ -123,9 +113,7 @@ struct TranscriptCollectionTests {
         controller.revealRow("0", animated: false)
 
         // Now apply the older page containing row "0".
-        for i in 0..<5 { texts["\(i)"] = "Row \(i): " + String(repeating: "older history text ", count: 8) }
-        let expandedRows = (0..<25).map { TranscriptRow(id: "\($0)", value: texts["\($0)"]!) }
-        controller.apply(expandedRows)
+        controller.apply(rows)
         try await Task.sleep(for: .seconds(0.3))
 
         let visibleIDs = cv.indexPathsForVisibleItems.map(\.item)
@@ -145,14 +133,12 @@ struct TranscriptCollectionTests {
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 466, height: 678)
         let controller = TranscriptViewController()
-        controller.content = { _ in
-            AnyView(
-                VStack(alignment: .leading, spacing: 12) {
-                    AssistantTextView(text: topSpacer)
-                    ToolGroupCard(tools: [targetTool], revealedTool: ToolRevealRequest(toolId: "tc-target", nonce: 1), isLatestTurn: false)
-                    AssistantTextView(text: bottomFiller)
-                }
-            )
+        controller.setContent { _ in
+            VStack(alignment: .leading, spacing: 12) {
+                AssistantTextView(text: topSpacer)
+                ToolGroupCard(tools: [targetTool], revealedTool: ToolRevealRequest(toolId: "tc-target", nonce: 1), isLatestTurn: false)
+                AssistantTextView(text: bottomFiller)
+            }
         }
         controller.bottomSafeArea = 105
         window.rootViewController = controller
@@ -213,22 +199,21 @@ struct TranscriptCollectionTests {
         var currentRevealedTool: ToolRevealRequest? = nil
         var reportedToolFrame: CGRect? = nil
 
-        controller.content = { id in
-            let idx = Int(id) ?? 0
+        controller.setContent { row in
+            let idx = Int(row.id) ?? 0
             if idx == targetRowIndex {
                 let req = currentRevealedTool
-                return AnyView(
-                    VStack(alignment: .leading, spacing: 10) {
-                        AssistantTextView(text: "Before tool\n\n" + tallProse)
-                        ToolGroupCard(tools: [targetTool], revealedTool: req, isLatestTurn: false)
-                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TranscriptRowSpace.name)) } action: { frame in
-                                reportedToolFrame = frame
-                            }
-                        AssistantTextView(text: "Directory listing:\n- README.md\n- package.json\n- src\n\n" + tallProse)
-                    }
-                )
+                VStack(alignment: .leading, spacing: 10) {
+                    AssistantTextView(text: "Before tool\n\n" + tallProse)
+                    ToolGroupCard(tools: [targetTool], revealedTool: req, isLatestTurn: false)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TranscriptRowSpace.name)) } action: { frame in
+                            reportedToolFrame = frame
+                        }
+                    AssistantTextView(text: "Directory listing:\n- README.md\n- package.json\n- src\n\n" + tallProse)
+                }
+            } else {
+                AssistantTextView(text: "Turn \(idx)\n\n" + tallProse)
             }
-            return AnyView(AssistantTextView(text: "Turn \(idx)\n\n" + tallProse))
         }
         controller.topSafeArea = 100
         controller.bottomSafeArea = 110
@@ -304,31 +289,26 @@ struct TranscriptCollectionTests {
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 402, height: 678)
         let controller = TranscriptViewController()
-        var expandTool = false
-        controller.content = { _ in
-            let expand = expandTool
-            return AnyView(
-                VStack(alignment: .leading, spacing: 10) {
-                    AssistantTextView(text: topFiller)
-                    ToolGroupCard(tools: [targetTool, otherTool],
-                                  revealedTool: expand ? ToolRevealRequest(toolId: "tc-expire", nonce: 1) : nil,
-                                  isLatestTurn: false)
-                    AssistantTextView(text: bottomFiller)
-                }
-            )
+        controller.setContent { row in
+            let expand = row.value.base as? Bool == true
+            VStack(alignment: .leading, spacing: 10) {
+                AssistantTextView(text: topFiller)
+                ToolGroupCard(tools: [targetTool, otherTool],
+                              revealedTool: expand ? ToolRevealRequest(toolId: "tc-expire", nonce: 1) : nil,
+                              isLatestTurn: false)
+                AssistantTextView(text: bottomFiller)
+            }
         }
         controller.bottomSafeArea = 100
         window.rootViewController = controller
         window.isHidden = false
         defer { window.isHidden = true }
 
-        controller.apply([TranscriptRow(id: "m1", value: "v-collapsed")])
+        controller.apply([TranscriptRow(id: "m1", value: false)])
         try await Task.sleep(for: .seconds(0.4))
 
         let cv = try #require(controller.view as? UICollectionView)
-        let prevTimeout = TranscriptViewController.toolRevealTimeout
-        TranscriptViewController.toolRevealTimeout = 0.05
-        defer { TranscriptViewController.toolRevealTimeout = prevTimeout }
+        controller.toolRevealTimeout = 0.05
 
         // Reveal while card is collapsed: centers the tall cell (~1200pt, far from the tool at ~30pt),
         // arms activeReveal for tc-expire with 50ms expiry, and no tool frame arrives yet.
@@ -339,8 +319,7 @@ struct TranscriptCollectionTests {
 
         // Expand the card AFTER expiry: toolFrameReporter reports tc-expire near y~30pt,
         // which would jump offset to ~0 if activeReveal had not expired.
-        expandTool = true
-        controller.apply([TranscriptRow(id: "m1", value: "v-expanded")])
+        controller.apply([TranscriptRow(id: "m1", value: true)])
         try await Task.sleep(for: .seconds(0.4))
         // The card grows above the viewport by its two rows, which can push the offset down; a
         // surprise scroll would pull it up toward the tool instead.

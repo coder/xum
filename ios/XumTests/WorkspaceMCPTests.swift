@@ -112,7 +112,7 @@ struct WorkspaceMCPTests {
     @Test func overridesRoundTripThroughTheDemoAndAStaleSaveIsRefused() async throws {
         let client = demoClient()
         let id = "4b1e9a70c2"
-        let call: WorkspaceMCPEditor.Call = { try await client.call($0, $1) }
+        let call: RPCCall = client.call
         let editor = WorkspaceMCPEditor(workspaceId: id, projectPath: "", call: call)
         await editor.load()
         let docs = try #require(editor.servers.first { $0.name == "docs" })

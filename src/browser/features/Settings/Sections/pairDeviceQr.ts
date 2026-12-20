@@ -1,6 +1,6 @@
 import type { ApiServerStatus } from "@/common/orpc/types";
 
-/** Same link as `xum server` and ios/Xum/Kit/ConnectionLink.swift, including proxy paths. */
+/** Same link as `xum server` and ios/Xum/Kit/ServerAddressInput.swift, including proxy paths. */
 export function buildConnectionLink(baseUrl: string, token: string): string {
   return `${baseUrl.replace(/\/$/, "")}/?token=${encodeURIComponent(token)}`;
 }

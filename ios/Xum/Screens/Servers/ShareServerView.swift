@@ -9,7 +9,6 @@ struct ShareServerView: View {
     @Environment(AppModel.self) private var model
     let serverID: String
     @State private var addressURL: URL?
-    @State private var includeToken = false
     @State private var token: String?
     @State private var serverToken: String?
     @State private var authError: String?
@@ -25,7 +24,7 @@ struct ShareServerView: View {
                             .textStyle(.callout)
                             .foregroundStyle(XumColor.contentSecondary)
                             .multilineTextAlignment(.center)
-                        QRCodeImage(text: shared)
+                        QRCodeImage(text: shared).equatable()
                             .frame(width: 220, height: 220)
                             .accessibilityLabel("QR code for the address of \(server.name)")
                     }
@@ -40,7 +39,7 @@ struct ShareServerView: View {
                     }
                     .pickerStyle(.menu)
                 }
-                if availableToken(server) != nil {
+                if availableToken != nil {
                     Section {
                         Toggle(isOn: tokenBinding) {
                             Label {
@@ -57,7 +56,7 @@ struct ShareServerView: View {
                         if let authError {
                             Text(authError).foregroundStyle(XumColor.destructive)
                         } else {
-                            Text(includeToken
+                            Text(token != nil
                                  ? "On, anyone who sees it can run commands on \(server.name) until the server's token changes."
                                  : "Off, this code holds no secret.")
                         }
@@ -82,10 +81,7 @@ struct ShareServerView: View {
             .navigationTitle("Add on Another Device")
             .navigationBarTitleDisplayMode(.inline)
             .task { await loadServerToken(server) }
-            .onDisappear {
-                includeToken = false
-                token = nil
-            }
+            .onDisappear { token = nil }
         }
     }
 
@@ -94,20 +90,20 @@ struct ShareServerView: View {
     }
 
     private var tokenBinding: Binding<Bool> {
-        Binding(get: { includeToken }, set: { on in
-            if on { authorize() } else { includeToken = false; token = nil }
+        Binding(get: { token != nil }, set: { on in
+            if on { authorize() } else { token = nil }
         })
     }
 
     /// The token this phone signed in with, else the one the server reports.
-    private func availableToken(_ server: ServerRecord) -> String? {
+    private var availableToken: String? {
         if case .token(let t)? = model.servers.credential(for: serverID) { return t }
         return serverToken
     }
 
     private func sharedText(_ server: ServerRecord) -> String {
         let url = addressURL ?? model.servers.url(for: server)
-        guard includeToken, let token, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+        guard let token, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url.absoluteString
         }
         comps.queryItems = [URLQueryItem(name: "token", value: token)]
@@ -123,8 +119,7 @@ struct ShareServerView: View {
         context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Include the access token for \(server.name)") { ok, _ in
             Task { @MainActor in
                 if ok {
-                    token = availableToken(server)
-                    includeToken = token != nil
+                    token = availableToken
                 } else {
                     authError = "\(auth.notConfirmed) The code holds no secret."
                 }
@@ -133,14 +128,14 @@ struct ShareServerView: View {
     }
 
     private func loadServerToken(_ server: ServerRecord) async {
-        guard model.servers.credential(for: serverID) != nil || server.credentialKind == .none else { return }
-        // Web: src/browser/features/Settings/Sections/ExperimentsSection.tsx:370 (server.getApiServerStatus).
-        serverToken = try? await model.servers.client(for: server).call("server/getApiServerStatus")["token"]?.string
+        guard server.credentialKind != .token, server.credentialKind == .none || model.servers.credential(for: serverID) != nil else { return }
+        serverToken = try? await model.servers.client(for: server).apiServerStatus().token
     }
 }
 
 /// A crisp QR code: the CoreImage output is scaled without smoothing.
-struct QRCodeImage: View {
+private struct QRCodeImage: View, Equatable {
+    private static let context = CIContext()
     let text: String
 
     var body: some View {
@@ -159,7 +154,7 @@ struct QRCodeImage: View {
         filter.message = Data(text.utf8)
         filter.correctionLevel = "M"
         guard let output = filter.outputImage,
-              let cg = CIContext().createCGImage(output, from: output.extent) else { return nil }
+              let cg = context.createCGImage(output, from: output.extent) else { return nil }
         return UIImage(cgImage: cg)
     }
 }

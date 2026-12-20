@@ -82,14 +82,13 @@ enum AppTab: Hashable { case workspaces, inbox, settings, search }
 final class AppModel {
     let servers: ServerStore
     /// The current server's `config.getConfig`, shared by the Settings pages.
-    @ObservationIgnored private(set) lazy var serverSettings = ServerSettingsStore(call: { [weak self] procedure, body in
+    @ObservationIgnored private(set) lazy var serverSettings = ServerSettingsStore(callRaw: { [weak self] procedure, body in
         guard let client = self?.servers.currentClient else { throw APIError.rejected("No server") }
-        return try await client.call(procedure, body)
-    }, callResult: { [weak self] procedure, body in
-        guard let client = self?.servers.currentClient else { throw APIError.rejected("No server") }
-        return try await WorkspaceActions(client: client).callResult(procedure, body)
+        return try await client.callRaw(procedure, body)
     }, currentServerID: { [weak self] in self?.servers.currentID }, onProvidersLoaded: { [weak self] in self?.providersChanged($0) })
     private(set) var list: WorkspaceListStore?
+    @ObservationIgnored private(set) var composerChoices = ComposerChoiceMemory()
+    let artifactWrites = ArtifactStateWrites()
     private var chatStores: [String: ChatStore] = [:]
     /// The new-chat composer's creation draft, per server: each server holds its own record, and
     /// a switch shows only the current one's (a draft on server A never shows for server B).
@@ -155,14 +154,7 @@ final class AppModel {
     var modelChoices: [String] { serverModels.isEmpty ? ModelName.builtIn : serverModels }
     /// The current server's `providers.getConfig` from the last catalog load.
     private(set) var providersConfig: JSONValue?
-    /// The current server's `config.getConfig` from the last catalog load.
-    private var loadedConfig: JSONValue?
-    /// The current server's config: Settings edit the shared copy, so it is the newer one once
-    /// loaded for this server, and a change there applies at once (new chats, the composer).
-    var serverConfig: JSONValue? {
-        if serverSettings.loadedServerID == servers.currentID, let c = serverSettings.config { return c }
-        return loadedConfig
-    }
+    var serverConfig: JSONValue? { serverSettings.config }
     private var hiddenModels: [String] { serverConfig.map(ModelSettings.hiddenModels) ?? [] }
     private var appearancePreferences: JSONValue? { serverConfig?["userPreferences"]?["appearance"] }
     var bashSummaryMode: BashSummaryMode { BashSummaryMode(preference: appearancePreferences?["bashCollapsedSummaryMode"]?.string) }
@@ -170,8 +162,7 @@ final class AppModel {
     /// The web sidebar's list preferences from the current server's config.
     var listPreferences: ListPreferences { ListPreferences(config: serverConfig) }
 
-    /// Keeps the list on `listPreferences`, whichever copy of the config changed: the connect
-    /// load, a Settings edit or a change made elsewhere (`followConfig`).
+    /// Local preference edits and remote config updates both feed the sidebar.
     private func trackListPreferences() {
         let prefs = withObservationTracking { listPreferences } onChange: { [weak self] in
             Task { @MainActor in self?.trackListPreferences() }
@@ -189,90 +180,55 @@ final class AppModel {
         NotifyPreferences.autoEnable(serverConfig, scope)
     }
 
-    /// Sends a preferences patch, optimistically applied like Settings writes. The snapshot must
-    /// be loaded for this server first: before Settings ever opened, `serverConfig` ignores the
-    /// patched snapshot and the bell would keep its old value until the next config reload.
-    /// The write is for the server seen here: a switch during the load must not redirect it.
-    private func sendNotifyPatch(_ patch: JSONValue, from workspaceId: String) async {
-        let serverID = servers.currentID
-        if serverSettings.loadedServerID != serverID {
-            await serverSettings.load(serverID: serverID)
-        }
-        guard servers.currentID == serverID else { return }
-        await serverSettings.send(SettingsCalls.preferences(patch), from: .chat(workspaceId)) { c in
-            c = c.mergePatched(with: ["userPreferences": patch])
-        }
-    }
-
     func setNotifyOnResponse(_ workspaceId: String, _ enabled: Bool) async {
-        await sendNotifyPatch(NotifyPreferences.setWorkspacePatch(workspaceId, enabled), from: workspaceId)
+        await serverSettings.patchPreferences(NotifyPreferences.setWorkspacePatch(workspaceId, enabled), from: .chat(workspaceId))
     }
 
     /// `workspaceId` is the chat whose bell made the change, where a failure shows.
     func setNotifyAutoEnable(_ scope: String, _ enabled: Bool, from workspaceId: String) async {
-        await sendNotifyPatch(NotifyPreferences.setAutoEnablePatch(scope, enabled), from: workspaceId)
+        await serverSettings.patchPreferences(NotifyPreferences.setAutoEnablePatch(scope, enabled), from: .chat(workspaceId))
     }
 
-    /// The analytics sheet's `ui.analytics*` filter writes (its range, time-zone mode and timing
-    /// metric), which the web dashboard shares. The snapshot must be loaded for this server first
-    /// — before Settings ever opened, `serverConfig` ignores the patched snapshot — the same rule
-    /// as the bell's writes. The sheet is not a Settings page, so a failure is not its error.
     func setAnalyticsPreference(_ key: String, _ value: JSONValue) async {
-        let serverID = servers.currentID
-        if serverSettings.loadedServerID != serverID {
-            await serverSettings.load(serverID: serverID)
-        }
-        guard servers.currentID == serverID else { return }
         await serverSettings.setPreference(["ui", key], value, from: .sheet)
     }
 
-    @ObservationIgnored private var configTask: Task<Void, Never>?
-    @ObservationIgnored private var providersTask: Task<Void, Never>?
+    @ObservationIgnored private var configTasks: [Task<Void, Never>] = []
 
-    /// AppConfigStore: each `config.onConfigChanged` re-reads the config, so a preference changed
-    /// on the web or another device shows here without reopening Settings. A (re)opened stream
-    /// re-reads it too, for changes made while it was down.
-    private func followConfig(_ c: APIClient, serverID: String?) {
-        configTask?.cancel()
-        let retry = configRetryDelay
-        configTask = Task { [weak self] in
-            while !Task.isCancelled {
-                do {
-                    for try await _ in c.subscribe("config/onConfigChanged", nil, opened: { await self?.reloadConfig(c, serverID: serverID) }) {
-                        await self?.reloadConfig(c, serverID: serverID)
-                    }
-                } catch {}
-                try? await Task.sleep(for: retry)
-            }
-        }
+    /// Both feeds emit only future changes. Also refresh on open to cover a disconnected gap.
+    private func watchConfig(_ client: APIClient, _ procedure: String, reload: @escaping @MainActor @Sendable () async -> Void) {
+        configTasks.append(Task {
+            await resilientSubscribe(procedure, retry: .seconds(3), limit: .seconds(3), open: {
+                client.subscribe($0, opened: reload)
+            }) { _ in await reload() }
+        })
     }
 
-    @ObservationIgnored var configRetryDelay: Duration = .seconds(3)
-
-    func reloadConfig(_ c: APIClient, serverID: String?) async {
-        guard let config = try? await c.call("config/getConfig"), servers.currentID == serverID else { return }
-        loadedConfig = config
-        serverSettings.applyRemote(config, serverID: serverID)
-    }
     /// The composer's picker, as the web's: hidden models only behind "Show all models".
     var composerModels: [String] { modelChoices.filter { !hiddenModels.contains($0) } }
     var composerHiddenModels: [String] { modelChoices.filter { hiddenModels.contains($0) } }
+
+    /// What /model accepts stays picked, as on the web, though the catalog misses it: an explicit
+    /// gateway ID (openrouter:...) or a custom model saved on a provider that only a gateway routes.
+    func offersModel(_ m: String) -> Bool {
+        if modelChoices.contains(m) || ModelIdentity.explicitGatewayPrefix(m) != nil { return true }
+        let provider = ModelName.provider(m)
+        let id = String(m.dropFirst(provider.count + 1))
+        return providersConfig?[provider]?["models"]?.array?.contains { ModelIdentity.modelEntryId($0) == id } == true
+    }
 
     /// A server with only local or custom models must not get a fixed Anthropic default: its
     /// first send would be refused. The server's own default wins, else its first usable model.
     /// Returns false when the server could not be asked (worth retrying).
     @discardableResult
     func loadModels() async -> Bool {
-        guard let c = servers.currentClient else { return true }
-        let serverID = servers.currentID
-        // Both or neither: without the server's default, the previous server's could stay picked.
-        guard let providers = try? await c.call("providers/getConfig"),
-              let config = try? await c.call("config/getConfig") else { return false }
-        let serverDefault = config["defaultModel"]?.string
+        guard let serverID = servers.currentID else { return true }
+        guard let providers = try? await serverSettings.perform(ProviderCalls.getConfig) else { return false }
+        if serverConfig == nil { await serverSettings.load(serverID: serverID, reportFailure: false) }
         // A switch while these calls ran started a newer load for the new server.
-        guard servers.currentID == serverID else { return true }
-        loadedConfig = config
-        applyCatalog(providers, serverDefault: serverDefault, adoptServerDefault: true)
+        guard !Task.isCancelled, servers.currentID == serverID else { return true }
+        guard let config = serverConfig else { return false }
+        applyCatalog(providers, serverDefault: config["defaultModel"]?.string, adoptServerDefault: true)
         return true
     }
 
@@ -310,7 +266,6 @@ final class AppModel {
     /// A brief outage at connect must not leave the previous server's default and the built-in
     /// catalog in place: retry with backoff until the server answers (or another server is picked).
     private func startLoadingModels() {
-        modelsTask?.cancel()
         modelsTask = Task { [weak self] in
             var delay: UInt64 = 1
             while let self, !Task.isCancelled, !(await self.loadModels()) {
@@ -318,30 +273,6 @@ final class AppModel {
                 delay = min(delay * 2, 30)
             }
         }
-    }
-    /// The web keeps its providers catalog fresh with a live `providers.onConfigChanged`
-    /// subscription (ProvidersConfigStore.runConfigChangedSubscription), so a wire format or
-    /// model change made elsewhere reaches a chat that is already open (#8502). A reopened
-    /// stream re-reads too (the route emits only future changes), for changes missed while
-    /// the stream was down.
-    private func followProviders(_ c: APIClient, serverID: String?) {
-        providersTask?.cancel()
-        let retry = configRetryDelay
-        providersTask = Task { [weak self] in
-            while !Task.isCancelled {
-                do {
-                    for try await _ in c.subscribe("providers/onConfigChanged", nil, opened: { await self?.reloadProviders(c, serverID: serverID) }) {
-                        await self?.reloadProviders(c, serverID: serverID)
-                    }
-                } catch {}
-                try? await Task.sleep(for: retry)
-            }
-        }
-    }
-
-    func reloadProviders(_ c: APIClient, serverID: String?) async {
-        guard let providers = try? await c.call("providers/getConfig"), servers.currentID == serverID else { return }
-        providersChanged(providers)
     }
 
     /// The Settings default agent new chats start on.
@@ -621,10 +552,18 @@ final class AppModel {
 
     func connectCurrent() {
         list?.stop()
-        configTask?.cancel()
-        providersTask?.cancel()
+        configTasks.forEach { $0.cancel() }
+        configTasks.removeAll()
+        modelsTask?.cancel()
+        serverSettings.reset()
+        serverModels = []
+        providersConfig = nil
+        modelsLoaded = false
         chatStores.forEach { close($0.value, of: $0.key) }
         chatStores = [:]
+        // The same workspace ID on another server must not inherit a pending model pick.
+        if chatsServerID != servers.currentID || servers.currentClient == nil { composerChoices = ComposerChoiceMemory() }
+        chatsServerID = servers.currentID
         chatOrder = []
         path = []
         selectedWorkspaceId = nil
@@ -642,18 +581,21 @@ final class AppModel {
         l.isOnScreen = { [weak self] id in UIApplication.shared.applicationState == .active && self?.visibleChatId == id }
         // An open chat whose workspace is gone would keep offering sends the server refuses.
         l.onRemoved = { [weak self] id in
+            self?.composerChoices.picks[id] = nil
             self?.path.removeAll { $0 == id }
             if self?.selectedWorkspaceId == id { self?.selectedWorkspaceId = nil }
         }
         list = l
         l.start()
-        serverModels = []
-        providersConfig = nil
-        loadedConfig = nil
-        modelsLoaded = false
         startLoadingModels()
-        followConfig(c, serverID: serverId)
-        followProviders(c, serverID: serverId)
+        watchConfig(c, "config/onConfigChanged") { [weak self] in
+            await self?.serverSettings.load(serverID: serverId, reportFailure: false)
+        }
+        watchConfig(c, "providers/onConfigChanged") { [weak self] in
+            guard let self, servers.currentID == serverId,
+                  let providers = try? await serverSettings.perform(ProviderCalls.getConfig), !Task.isCancelled else { return }
+            providersChanged(providers)
+        }
         l.preferences = listPreferences
         l.workspaceNotify = { [weak self] in self?.notifyOnResponse($0) == true }
     }
@@ -821,6 +763,7 @@ final class AppModel {
         let wasCurrent = id == servers.currentID
         let wasDemo = servers.server(id)?.isDemo == true
         let deployment = servers.server(id)?.coder?.deployment
+        creationDrafts[id] = nil
         servers.remove(id)
         // The last server reached through a deployment: offer to sign out of it too.
         if let deployment, !servers.usesCoder(deployment), servers.coderAccounts.account(for: deployment) != nil {
@@ -870,7 +813,6 @@ final class AppModel {
         guard let c = servers.currentClient else { return nil }
         let s = ChatStore(workspaceId: workspaceId, client: c)
         chatStores[workspaceId] = s
-        chatsServerID = servers.currentID
         if let u = unsavedDrafts[workspaceId], u.serverID == servers.currentID {
             unsavedDrafts[workspaceId] = nil
             s.draft.carryOver(u.draft)
@@ -924,9 +866,9 @@ final class AppModel {
             throw APIError.rejected("The server changed before the side chat opened.")
         }
         list.upsert(w)
-        if var pick = ComposerChoiceMemory.picks[parentId] {
+        if var pick = composerChoices.picks[parentId] {
             pick.sent = nil
-            ComposerChoiceMemory.picks[w.id] = pick
+            composerChoices.picks[w.id] = pick
         }
         return w
     }
@@ -946,8 +888,8 @@ final class AppModel {
         if self.list === list {
             chatOrder.removeAll { $0 == w.id }
             chatStores.removeValue(forKey: w.id)?.close()
+            composerChoices.picks[w.id] = nil
         }
-        ComposerChoiceMemory.picks[w.id] = nil
     }
 
     /// The side chat tab's close on the web: throws the server's refusal, which the caller shows.
@@ -1024,15 +966,14 @@ final class AppModel {
 
     /// Creates a workspace and starts sending its first message; returns the new ID.
     /// `runtimeConfig` nil is a worktree under the server's default directory.
-    func createWorkspace(projectPath: String, runtimeConfig: JSONValue?, trunk: String?, message: String,
-                         model: String, agentId: String, thinking: ThinkingLevel, selection: [String: JSONValue] = [:],
-                         attachments: [DraftAttachment] = []) async throws -> String {
+    func createWorkspace(projectPath: String, runtimeConfig: JSONValue?, trunk: String?, send: FirstSend.Request) async throws -> String {
+        let message = send.message
         guard let c = servers.currentClient else { throw APIError.unauthorized }
         let serverID = servers.currentID
         let tappedAt = Date()
         var body: [String: JSONValue] = ["projectPath": .string(projectPath)]
         if let trunk { body["trunkBranch"] = .string(trunk) }
-        let naming: JSONValue = ["message": .string(message), "candidates": [.string(model)]]
+        let naming: JSONValue = ["message": .string(message), "candidates": [.string(send.model)]]
         if let runtimeConfig {
             // Only a local worktree is renamed after it opens, so the rest are named first
             // (useCreationWorkspace), falling back to a name made from the message.
@@ -1054,7 +995,7 @@ final class AppModel {
         if servers.currentID == serverID, NotifyPreferences.autoEnable(serverConfig, projectPath) {
             await setNotifyOnResponse(id, true)
         }
-        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt, attachments: attachments)
+        startFirstSend(c, serverID, id, send, tappedAt: tappedAt)
         return id
     }
 
@@ -1102,14 +1043,11 @@ final class AppModel {
     /// chat, which puts it in the workspace's draft (the web's transferDraftToWorkspace).
     /// `serverID` is the server `c` belongs to, read before the create call: a switch while it
     /// ran would otherwise tag an unsent message with the other server.
-    private func startFirstSend(_ c: APIClient, _ serverID: String?, _ id: String, _ message: String, model: String, agentId: String, thinking: ThinkingLevel,
-                                selection: [String: JSONValue], tappedAt: Date, attachments: [DraftAttachment] = []) {
-        // `selection`: the reasoning, speed and Auto options (AgentDefaults.Selection.sendOptions).
-        let opts = selection.merging(["model": .string(model), "agentId": .string(agentId), "thinkingLevel": .string(thinking.rawValue)]) { _, new in new }
+    private func startFirstSend(_ c: APIClient, _ serverID: String?, _ id: String, _ send: FirstSend.Request, tappedAt: Date) {
         let sendId = UUID().uuidString.lowercased()
-        sendingFirstMessages[id] = SendingFirstMessage(sendId: sendId, text: message, serverID: serverID, tappedAt: tappedAt)
+        sendingFirstMessages[id] = SendingFirstMessage(sendId: sendId, text: send.message, serverID: serverID, tappedAt: tappedAt)
         Task {
-            let unsent = await FirstSend.run({ try await c.call($0, $1) }, workspaceId: id, message: message, options: opts, attachments: attachments, sendId: sendId)
+            let unsent = await FirstSend.run(c.call, workspaceId: id, message: send.message, options: send.options, attachments: send.attachments, sendId: sendId)
             sendingFirstMessages[id] = nil
             if chatsServerID == serverID { chatStores[id]?.endFirstSend(sendId, accepted: unsent == nil) }
             if let unsent {
@@ -1119,29 +1057,27 @@ final class AppModel {
         Task { await list?.refresh() }
     }
 
-    func fork(_ sourceId: String, message: String, model: String, agentId: String, thinking: ThinkingLevel,
-              selection: [String: JSONValue] = [:]) async throws -> String {
+    func fork(_ sourceId: String, send: FirstSend.Request) async throws -> String {
         guard let c = servers.currentClient else { throw APIError.unauthorized }
         let serverID = servers.currentID
         let tappedAt = Date()
         let res = try await c.call("workspace/fork", ["sourceWorkspaceId": .string(sourceId), "pendingAutoTitle": true])
         guard let id = res["metadata"]?["id"]?.string else { throw APIError.http(0, res["error"]?.string ?? "Could not fork") }
-        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
+        startFirstSend(c, serverID, id, send, tappedAt: tappedAt)
         return id
     }
 
     /// /new (createNewWorkspace): a workspace from the project's recommended trunk, opened, with
     /// the start message sent in it. Only a local default (with or without a worktree) applies; any
     /// other default needs choices /new cannot ask for.
-    func createFromTrunk(projectPath: String, message: String?, model: String, agentId: String, thinking: ThinkingLevel,
-                         selection: [String: JSONValue] = [:]) async throws {
+    func createFromTrunk(projectPath: String, send: FirstSend.Request?) async throws {
         guard let c = servers.currentClient, let list else { throw APIError.unauthorized }
         let serverID = servers.currentID
         let config = serverConfig
         let tappedAt = Date()
         let branches = try await c.call("projects/listBranches", ["projectPath": .string(projectPath)])
         var body: [String: JSONValue] = ["projectPath": .string(projectPath), "trunkBranch": .string(branches["recommendedTrunk"]?.string ?? "main"),
-                                         "pendingAutoTitle": .bool(message != nil)]
+                                         "pendingAutoTitle": .bool(send != nil)]
         // A failed lookup must not read as "no default": creating anyway could leave the project's runtime.
         let projects = try await c.call("projects/list", nil)
         let project = projects.array?.first { $0[0]?.string == projectPath }?[1]
@@ -1160,20 +1096,18 @@ final class AppModel {
         guard let id = res["metadata"]?["id"]?.string else { throw APIError.http(0, res["error"]?.string ?? "Failed to create workspace") }
         guard servers.currentID == serverID, self.list === list else { return }
         open(id)
-        if let message {
-            startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
+        if let send {
+            startFirstSend(c, serverID, id, send, tappedAt: tappedAt)
         } else {
             Task { await list.refresh() }
         }
     }
 
-    func createScratch(projectPath: String?, message: String, model: String, agentId: String, thinking: ThinkingLevel,
-                       selection: [String: JSONValue] = [:]) async throws -> String {
+    func createScratch(send: FirstSend.Request) async throws -> String {
         guard let c = servers.currentClient else { throw APIError.unauthorized }
         let serverID = servers.currentID
         let tappedAt = Date()
-        _ = projectPath
-        let res = try await c.call("workspace/createScratch", ["title": .string(String(message.prefix(48)))])
+        let res = try await c.call("workspace/createScratch", ["title": .string(String(send.message.prefix(48)))])
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create chat")
         }
@@ -1182,7 +1116,7 @@ final class AppModel {
         if servers.currentID == serverID, NotifyPreferences.autoEnable(serverConfig, NotifyPreferences.scratchScope) {
             await setNotifyOnResponse(id, true)
         }
-        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
+        startFirstSend(c, serverID, id, send, tappedAt: tappedAt)
         return id
     }
 }

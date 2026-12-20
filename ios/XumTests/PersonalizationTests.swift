@@ -116,10 +116,7 @@ struct LaunchBehaviorModelTests {
         let secrets = MemorySecrets()
         secrets.items["a"] = "token"
         let backend = LaunchBackend()
-        let net = HTTPTransport { req in
-            let (code, body) = backend.answer(req)
-            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
-        }
+        let net = fakeNet { backend.answer($0) }
         let defaults = UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!
         defaults.set("a", forKey: "xum.currentServer")
         defaults.set("saved", forKey: "xum.lastWorkspace.a")

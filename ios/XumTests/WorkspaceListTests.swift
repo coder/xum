@@ -14,6 +14,15 @@ struct WorkspaceListTests {
 
     // MARK: Pins and sections
 
+    @Test func pinTimestampsRoundTripTheSortingMillisecond() {
+        let ms = 1_797_094_200_123.0
+        let stamp = XumTimestamp.string(Date(timeIntervalSince1970: ms / 1000))
+        #expect(stamp == "2026-12-12T16:50:00.123Z")
+        #expect(Workspace.ms(stamp) == ms)
+        #expect(Workspace.ms("2026-12-12T16:50:00Z") == ms - 123)
+        #expect(Workspace.ms("invalid") == 0)
+    }
+
     @Test func aPinnedRowIsMarkedExceptOnTheFlatListsAvatarRows() {
         let pinned = Workspace(json: workspaceJSON("p", pinnedAt: "2026-12-01T00:00:00.000Z"))!
         let row = WorkspaceRow(workspace: pinned, activity: nil, attention: nil, selected: false)
@@ -28,7 +37,7 @@ struct WorkspaceListTests {
         let defaults = UserDefaults(suiteName: "test.\(UUID().uuidString)")!
         func list(_ serverID: String) -> WorkspaceListStore {
             let s = WorkspaceListStore(client: APIClient(baseURL: URL(string: "http://10.0.0.1:3000")!, token: "t"), serverID: serverID, defaults: defaults)
-            [workspaceJSON("new", createdAt: ISO8601DateFormatter.xum.string(from: Date())),
+            [workspaceJSON("new", createdAt: XumTimestamp.string(Date())),
              workspaceJSON("old", createdAt: "2020-01-01T00:00:00.000Z"),
              workspaceJSON("other", project: "/p/other", createdAt: "2020-01-01T00:00:00.000Z")]
                 .compactMap(Workspace.init(json:)).forEach(s.upsert)

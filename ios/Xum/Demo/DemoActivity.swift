@@ -5,9 +5,9 @@ nonisolated extension DemoState {
     func checkoutRun(_ id: String) -> JSONValue? {
         guard let runId = fixtures.activity[id]?["activeWorkflowRunIds"]?[0], let current = activity[id] else { return nil }
         let running = current["activeWorkflowRunIds"]?[0] == runId
-        let start = JSONValue.string(ISO8601DateFormatter.xum.string(from: openedAt.addingTimeInterval(-90)))
-        let check = JSONValue.string(ISO8601DateFormatter.xum.string(from: openedAt.addingTimeInterval(-60)))
-        let updated = JSONValue.string(ISO8601DateFormatter.xum.string(from: checkoutUpdatedAt ?? openedAt))
+        let start = JSONValue.string(XumTimestamp.string(openedAt.addingTimeInterval(-90)))
+        let check = JSONValue.string(XumTimestamp.string(openedAt.addingTimeInterval(-60)))
+        let updated = JSONValue.string(XumTimestamp.string(checkoutUpdatedAt ?? openedAt))
         return [
             "id": runId, "workspaceId": .string(id), "status": running ? "running" : "interrupted",
             "createdAt": start, "updatedAt": updated,

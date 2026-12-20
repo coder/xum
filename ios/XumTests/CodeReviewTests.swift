@@ -181,7 +181,7 @@ struct CodeReviewTests {
         let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
                           call: { try await server.call($0, $1) })
         let note = ReviewNote.data(filePath: "a.txt", lines: [ReviewDiffLine(raw: "+x", oldLine: nil, newLine: 2)], note: "why?")
-        let taken = try await s.send("please check\n", reviews: [note], model: "anthropic:claude-sonnet-5-5", agentId: "exec", thinking: nil)
+        let taken = try await s.send("please check\n", reviews: [note], options: ["model": "anthropic:claude-sonnet-5-5", "agentId": "exec"])
         for _ in 0..<20 { await Task.yield() }
         #expect(taken)
         let sent = try #require(server.bodies("workspace/sendMessage").first)
@@ -209,7 +209,7 @@ struct CodeReviewTests {
         #expect(s.editing?.reviews == [note, other])
         s.removeEditReview(at: 1)
 
-        let send = Task { try await s.send("please check", reviews: s.editing?.reviews ?? [], model: "m", agentId: "exec", thinking: nil) }
+        let send = Task { try await s.send("please check", reviews: s.editing?.reviews ?? [], options: ["model": "m", "agentId": "exec"]) }
         for _ in 0..<40 { await Task.yield() }
         server.finishSend()
         _ = try await send.value

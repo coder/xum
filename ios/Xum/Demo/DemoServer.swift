@@ -580,7 +580,7 @@ nonisolated struct DemoState: Sendable {
     /// The rate-limit chat's watchers, one per badge, timed from now so the rows read the same
     /// whenever the demo opens.
     static func demoWatchers(now: Date) -> [String: [JSONValue]] {
-        func iso(_ secondsFromNow: Double) -> JSONValue { .string(ISO8601DateFormatter.xum.string(from: now.addingTimeInterval(secondsFromNow))) }
+        func iso(_ secondsFromNow: Double) -> JSONValue { .string(XumTimestamp.string(now.addingTimeInterval(secondsFromNow))) }
         func row(_ name: String, running: Bool, failures: Double, nextRun: Double?, expires: Double?) -> JSONValue {
             ["name": .string(name), "taskId": .string("watch:\(name)"), "processId": .string(name), "createdAt": iso(-3600),
              "running": .bool(running), "failures": .number(failures),
@@ -598,7 +598,7 @@ nonisolated struct DemoState: Sendable {
     /// Archived unless unarchived later (src/common/utils/archive.ts).
     static func isArchived(_ workspace: JSONValue) -> Bool {
         func ms(_ key: String) -> Double? {
-            workspace[key]?.string.flatMap { ISO8601DateFormatter.xum.date(from: $0) }?.timeIntervalSince1970
+            workspace[key]?.string.flatMap(XumTimestamp.parseFractional)?.timeIntervalSince1970
         }
         guard let archived = ms("archivedAt") else { return false }
         return ms("unarchivedAt").map { archived > $0 } ?? true

@@ -149,7 +149,10 @@ enum DataImageCache {
     private static let cache = NSCache<NSString, UIImage>()
 
     static func image(_ part: FilePart, maxPixel: Int) async -> UIImage? {
-        let url = part.url
+        await image(part.url, maxPixel: maxPixel)
+    }
+
+    static func image(_ url: String, maxPixel: Int) async -> UIImage? {
         // The whole content's digest: a key from the length and the tail let two images share
         // pixels. Hashed off the main thread, once per load (a view's task), not per render.
         let key = "\(await Task.detached(priority: .userInitiated) { digest(url) }.value)|\(maxPixel)" as NSString

@@ -228,16 +228,13 @@ struct ServerDetailView: View {
     private func loadServerFacts(_ server: ServerRecord) async {
         guard model.servers.status[serverID]?.isConnected == true else { return }
         let client = model.servers.client(for: server)
-        // Web: src/browser/features/Settings/Sections/ExperimentsSection.tsx:370 (server.getApiServerStatus).
-        if let urls = try? await client.call("server/getApiServerStatus")["networkBaseUrls"]?.array {
-            let reported = urls.compactMap { $0.string.flatMap(URL.init(string:)).flatMap { ServerAddress.parse($0.absoluteString) } }
-            model.servers.addReported(reported, to: serverID)
+        if let urls = try? await client.apiServerStatus().networkBaseURLs {
+            model.servers.addReported(urls, to: serverID)
         }
         if server.credentialKind == .token {
             offersGitHub = await ServerProbe.offersGitHub(at: model.servers.url(for: server), transport: model.servers.transport(for: server)) == true
         }
-        // Web: src/browser/features/Settings/Sections/ServerAccessSection.tsx:99 (serverAuth.listSessions).
-        if server.credentialKind == .githubSession, let sessions = try? await client.call("serverAuth/listSessions").array {
+        if server.credentialKind == .githubSession, let sessions = try? await client.serverSessions() {
             sessionCount = sessions.count
         }
     }

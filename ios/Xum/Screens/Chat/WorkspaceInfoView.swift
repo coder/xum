@@ -1,7 +1,4 @@
-import PDFKit
 import SwiftUI
-import UIKit
-import WebKit
 
 /// Workspace info (docs/02 §10, H8): the desktop right sidebar on the phone. A full-height
 /// sheet on compact width; the chat's side column on the Duo's inner display. The header stays put while the
@@ -27,11 +24,8 @@ struct WorkspaceInfoView: View {
     var onOpenChildWorkspace: ((String) -> Void)?
     /// Reopens one of this chat's side chats over it; the Side chats list hides without it.
     var onOpenSideChat: ((Workspace) -> Void)?
-    @State private var shelfError: String?
     /// A bare `/goal complete` opens the Goal tab's completion summary editor.
     @State private var goalCompleteRequested = false
-    /// The artifact file the Share row presents.
-    @State private var shareItem: ShareItem?
     /// The artifact detail's full-screen cover (the ellipsis menu's Full Screen, the plan
     /// card's "Show the whole plan").
     @State private var artifactFullScreen = false
@@ -70,7 +64,7 @@ struct WorkspaceInfoView: View {
 
         var title: String {
             switch self {
-            case .artifact(let e): (e.path as NSString).lastPathComponent
+            case .artifact(let e): e.filename
             case .file(let f): f.shownName
             case .branches: "Branch"
             case .memory(let f): f.name
@@ -85,13 +79,11 @@ struct WorkspaceInfoView: View {
         MemoryFileView(file: f, workspaceId: store.workspaceId,
                        changed: { await store.loadMemory() },
                        inNavigationStack: false,
-                       onDeleted: { withAnimation(.easeOut(duration: 0.2)) { detail = nil } })
+                       onDeleted: closeDetail)
     }
 
     /// The Memory tab shows only while the memory experiment is on, as the web right sidebar does.
-    private var tabs: [Tab] { Self.visibleTabs(memoryOn: memoryOn) }
-
-    private var memoryOn: Bool { model.serverConfig?["experiments"]?[Experiment.memory]?.bool == true }
+    private var tabs: [Tab] { Self.visibleTabs(memoryOn: model.serverConfig?["experiments"]?[Experiment.memory]?.bool == true) }
 
     static func visibleTabs(memoryOn: Bool) -> [Tab] {
         Tab.allCases.filter { $0 != .memory || memoryOn }
@@ -109,7 +101,7 @@ struct WorkspaceInfoView: View {
             if let detail {
                 Group {
                     switch detail {
-                    case .artifact(let e): ArtifactPreview(store: store, entry: e, fullScreen: $artifactFullScreen)
+                    case .artifact(let e): ArtifactPreview(store: store.artifacts, entry: e, fullScreen: $artifactFullScreen)
                     case .file(let f): FileDiffView(store: store, file: f)
                     case .branches: BranchPickerView(store: store, workspaceName: workspace?.displayName ?? "Workspace",
                                                      onDone: closeDetail)
@@ -130,10 +122,9 @@ struct WorkspaceInfoView: View {
                     ScrollView {
                         Group {
                             switch effective {
-                            case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
-                                                  serverName: model.servers.current?.name, onCompact: onCompact,
+                            case .stats: StatsTab(store: store, chat: chat, workspace: workspace, onCompact: onCompact,
                                                   composerModel: composerModel, onOpenSideChat: onOpenSideChat) { open(.branches) }
-                            case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
+                            case .artifacts: ArtifactsTab(store: store.artifacts) { open(.artifact($0)) }
                             case .changes: ChangesTab(store: store) { open(.file($0)) }
                             case .timeline: EmptyView()
                             case .workflows: WorkflowsTab(store: store.workflows)
@@ -169,7 +160,7 @@ struct WorkspaceInfoView: View {
     private var header: some View {
         HStack(spacing: 8) {
             if detail != nil {
-                roundButton("chevron.left", label: "Back") { withAnimation(.easeOut(duration: 0.2)) { detail = nil } }
+                roundButton("chevron.left", label: "Back", action: closeDetail)
             } else {
                 roundButton("xmark", label: "Close", action: onClose)
             }
@@ -186,9 +177,12 @@ struct WorkspaceInfoView: View {
             }
             Spacer(minLength: 8)
             if case .artifact(let entry)? = detail {
-                artifactMenu(entry)
+                ArtifactMenu(store: store.artifacts, entry: entry, fullScreen: $artifactFullScreen, onUnpinned: closeDetail)
             } else if detail == nil {
-                if let workspace, !WorkspaceAction.groups(workspace, surface: .info).isEmpty { moreMenu }
+                if let workspace, !WorkspaceAction.groups(workspace, surface: .info).isEmpty {
+                    Menu { WorkspaceActionItems(workspace: workspace, surface: .info) } label: { InfoHeaderIcon(icon: "ellipsis") }
+                        .accessibilityLabel("More: copy workspace name, fork, archive")
+                }
             } else {
                 Color.clear.frame(width: 44, height: 44)
             }
@@ -238,94 +232,11 @@ struct WorkspaceInfoView: View {
         .accessibilityValue(current.rawValue)
     }
 
-    /// Share, and the web toolbar's shelf actions: pin a workspace artifact, unpin a shelf copy.
-    /// Share cannot be a ShareLink here: a ShareLink inside a Menu presents nothing (iOS 27.2,
-    /// #8555), so the row builds the artifact's file and the sheet below presents it.
-    private func artifactMenu(_ entry: ArtifactEntry) -> some View {
-        Menu {
-            Button { artifactFullScreen = true } label: { Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") }
-            if store.lastReadText != nil {
-                Button { presentShare(entry) } label: { Label("Share", systemImage: "square.and.arrow.up") }
-            }
-            switch entry.source {
-            case .workspace:
-                if store.projectShelfAvailable {
-                    Button { shelfAction { try await store.pinToShelf(entry.path, scope: "project") } } label: { Label("Pin to project shelf", systemImage: "pin") }
-                }
-                Button { shelfAction { try await store.pinToShelf(entry.path, scope: "global") } } label: { Label("Pin to global shelf", systemImage: "pin") }
-            case .shelf:
-                Button(role: .destructive) {
-                    shelfAction {
-                        try await store.unpinShelf(entry)
-                        withAnimation(.easeOut(duration: 0.2)) { detail = nil }
-                    }
-                } label: { Label("Unpin from shelf", systemImage: "pin.slash") }
-            case .pinned:
-                EmptyView()
-            }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(XumColor.contentPrimary)
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
-                .glassCircle()
-        }
-        .accessibilityLabel("Artifact actions")
-        .sheet(item: $shareItem) { item in ShareSheet(url: item.url) }
-        .alert("Could not update the shelf", isPresented: Binding(get: { shelfError != nil }, set: { if !$0 { shelfError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(shelfError ?? "")
-        }
-    }
-
-    private func presentShare(_ entry: ArtifactEntry) {
-        guard let url = store.shareFile(for: entry) else { return }
-        shareItem = ShareItem(url: url)
-    }
-
-    private func shelfAction(_ action: @escaping () async throws -> Void) {
-        Task {
-            do { try await action() } catch { shelfError = error.localizedDescription }
-        }
-    }
-
-    /// The artifact file a Share tap presents.
-    struct ShareItem: Identifiable {
-        let url: URL
-        var id: String { url.absoluteString }
-    }
-
-    /// The list's own rows (WorkspaceActionItems), so names, icons and confirmations match.
-    private var moreMenu: some View {
-        Menu {
-            if let workspace {
-                WorkspaceActionItems(workspace: workspace, surface: .info)
-            }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(XumColor.contentPrimary)
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
-                .glassCircle()
-        }
-        .accessibilityLabel("More: copy workspace name, fork, archive")
-    }
-
     private func roundButton(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(XumColor.contentPrimary)
-        .glassCircle()
-        .hoverEffect(.highlight)
-        .accessibilityLabel(label)
+        Button(action: action) { InfoHeaderIcon(icon: icon) }
+            .buttonStyle(.plain)
+            .hoverEffect(.highlight)
+            .accessibilityLabel(label)
     }
 
     private func refresh() async {
@@ -336,14 +247,10 @@ struct WorkspaceInfoView: View {
     /// Reloads the tab on screen: a selection that left the menu refreshes the Stats fallback it shows.
     static func refresh(_ tab: Tab, visible: [Tab], store: WorkspaceInfoStore, consolidationOn: Bool) async {
         switch effectiveTab(tab, visible: visible) {
-        case .stats:
-            await store.loadUsage()
-            await store.loadPostCompaction()
-        case .artifacts: await store.loadArtifacts()
+        case .stats: await store.loadStats()
+        case .artifacts: await store.artifacts.load()
         case .changes: await store.loadChanges()
-        case .timeline: break
-        // The tab follows workflows.subscribe, whose next snapshot or change refreshes it.
-        case .workflows: break
+        case .timeline, .workflows: break // These tabs follow their own streams.
         // The goal comes from the activity stream; the board reloads with it.
         case .goal: await store.goals.loadBoard()
         case .memory:
@@ -377,7 +284,7 @@ struct InfoSection<Content: View>: View {
     }
 }
 
-private struct EmptyNote: View {
+struct EmptyNote: View {
     let icon: String
     let text: String
 
@@ -392,968 +299,15 @@ private struct EmptyNote: View {
     }
 }
 
-enum InfoFormat {
-    static func tokens(_ n: Int) -> String {
-        if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
-        if n >= 10_000 { return "\(n / 1000)k" }
-        if n >= 1000 { return String(format: "%.1fk", Double(n) / 1000) }
-        return "\(n)"
-    }
-
-    static func cost(_ c: Double) -> String {
-        if c == 0 { return "$0.00" }
-        if c < 0.01 { return "<$0.01" }
-        return String(format: "$%.2f", c)
-    }
-
-    static func bytes(_ n: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file) }
-}
-
-// MARK: - Artifacts
-
-private struct ArtifactsTab: View {
-    let store: WorkspaceInfoStore
-    let onOpen: (ArtifactEntry) -> Void
+struct InfoHeaderIcon: View {
+    let icon: String
 
     var body: some View {
-        VStack(spacing: 0) {
-            // The web picker's groups: pinned checkout files, the artifacts, then the shelf.
-            if store.artifactsLoaded, !store.pinnedFiles.isEmpty {
-                InfoSection(title: "Pinned files") { rows(store.pinnedFiles) }
-            }
-            if !store.artifactsLoaded {
-                ProgressView().frame(maxWidth: .infinity).padding(40)
-            } else if let reason = store.artifactsUnavailable {
-                EmptyNote(icon: "doc.richtext", text: reason)
-            } else if store.artifacts.isEmpty {
-                EmptyNote(icon: "doc.richtext", text: "No artifacts yet. Files the agent writes to $XUM_SCRATCH_DIR/artifacts show up here.")
-            } else {
-                InfoSection(title: "\(store.artifacts.count) \(store.artifacts.count == 1 ? "file" : "files")") { rows(store.artifacts) }
-            }
-            if store.artifactsLoaded, !store.shelfEntries.isEmpty {
-                InfoSection(title: "Shelf") { rows(store.shelfEntries) }
-            }
-        }
-        // The agent may write more while the panel is open (desktop polls every 3 s too).
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
-                if Task.isCancelled { break }
-                await store.loadArtifacts()
-            }
-        }
-    }
-
-    private func rows(_ entries: [ArtifactEntry]) -> some View {
-        ForEach(Array(entries.enumerated()), id: \.element.id) { i, entry in
-            if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 52) }
-            Button { onOpen(entry) } label: { ArtifactRow(entry: entry) }
-                .buttonStyle(.plain)
-        }
-    }
-}
-
-private struct ArtifactRow: View {
-    let entry: ArtifactEntry
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: ArtifactKind.icon(entry.kind))
-                .font(.system(size: 15))
-                .foregroundStyle(XumColor.contentPrimary)
-                .frame(width: 26)
-            VStack(alignment: .leading, spacing: 2) {
-                Text((entry.path as NSString).lastPathComponent).textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
-                Text(subtitle).textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
-            }
-            Spacer(minLength: 8)
-            Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
-        }
-        .padding(.horizontal, 14)
-        .frame(minHeight: 52)
-        .contentShape(Rectangle())
-    }
-
-    private var subtitle: String {
-        let when = entry.modified?.formatted(.relative(presentation: .named))
-        if case .shelf(let scope, _, _, let byAgent) = entry.source {
-            return [scope, "pinned by \(byAgent ? "agent" : "you")", when].compactMap { $0 }.joined(separator: " · ")
-        }
-        let dir = (entry.path as NSString).deletingLastPathComponent
-        return [dir.isEmpty ? nil : dir, entry.size.map(InfoFormat.bytes) ?? "missing", when].compactMap { $0 }.joined(separator: " · ")
-    }
-}
-
-enum ArtifactKind {
-    static func icon(_ kind: String) -> String {
-        switch kind {
-        case "markdown": "doc.text"
-        case "json": "curlybraces"
-        case "image": "photo"
-        case "html": "globe"
-        case "svg": "scribble.variable"
-        case "csv": "tablecells"
-        case "mermaid": "point.3.connected.trianglepath.dotted"
-        case "diff": "plusminus"
-        case "pdf": "doc.richtext"
-        case "canvas": "rectangle.on.rectangle"
-        default: "doc.plaintext"
-        }
-    }
-}
-
-private struct ArtifactPreview: View {
-    let store: WorkspaceInfoStore
-    let entry: ArtifactEntry
-    /// The Full Screen cover, presented here where the loaded page and its bridge live.
-    @Binding var fullScreen: Bool
-
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var content: ArtifactContent?
-    @State private var error: String?
-    @State private var pdf: PDFDocument?
-    /// `window.xum` for this page: workspace HTML artifacts only, as on the web (pinned files
-    /// and shelf copies are read-only).
-    @State private var interactions: ArtifactInteractions?
-    @State private var initialState: JSONValue?
-    @State private var showRawJSON = false
-    /// The page's one WKWebView, shared with the full-screen cover.
-    @State private var webViewBox = ArtifactWebViewBox()
-    /// False while the cover hosts the page's WebView; the inline preview shows a placeholder
-    /// until it returns.
-    @State private var webVisible = true
-
-    private var interactive: Bool { entry.source == .workspace && entry.kind == "html" }
-
-    var body: some View {
-        Group {
-            previewBody(hostsWebView: webVisible)
-        }
-        .background(XumColor.surfacePrimary)
-        .task { await load() }
-        .fullScreenCover(isPresented: $fullScreen, onDismiss: { webVisible = true }) {
-            fullScreenCover
-        }
-        .onChange(of: fullScreen) { _, presented in
-            if presented { webVisible = false }
-        }
-    }
-
-    /// The inline preview and the cover show the same body in every state: loading, error,
-    /// or content (for an HTML page, the page's WebView when this host owns it).
-    @ViewBuilder private func previewBody(hostsWebView: Bool) -> some View {
-        if let error {
-            EmptyNote(icon: "exclamationmark.triangle", text: error)
-        } else if let content {
-            rendered(content, hostsWebView: hostsWebView)
-        } else {
-            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    /// "Show the whole plan" for artifacts: the same preview over the whole screen, with a
-    /// Done button; for an HTML page it is the very WebView the inline preview hosted.
-    private var fullScreenCover: some View {
-        NavigationStack {
-            previewBody(hostsWebView: true)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(XumColor.surfacePrimary.ignoresSafeArea())
-                .navigationTitle((entry.path as NSString).lastPathComponent)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) { Button("Done") { fullScreen = false } }
-                }
-        }
-    }
-
-    private func load() async {
-        // Loading runs once: a re-run while the page's WebView is alive would replace the
-        // interactions its bridge reads, stranding a pending send. A cancelled read (the
-        // cover taking the preview offscreen mid-load) is not an error; reappearing retries.
-        guard content == nil, error == nil else { return }
-        do {
-            // The page gets its persisted state before its first script runs.
-            async let state = interactive ? store.artifactState(entry.path) : nil
-            let read = try await store.read(entry)
-            initialState = await state
-            if interactive {
-                interactions = ArtifactInteractions { [store, path = entry.path] text, data in
-                    try await store.sendInteraction(path, text: text, data: data)
-                }
-            }
-            content = read
-        } catch is CancellationError {
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-
-    private var bridge: ArtifactBridge.Host? {
-        guard let interactions else { return nil }
-        return ArtifactBridge.Host(initialState: initialState, theme: colorScheme == .dark ? "dark" : "light") { [store, path = entry.path] message in
-            switch message {
-            case .send(let text, let data): interactions.request(text: text, data: data)
-            case .setState(let state): store.setArtifactState(path, state)
-            }
-        }
-    }
-
-    @ViewBuilder private func rendered(_ c: ArtifactContent, hostsWebView: Bool) -> some View {
-        switch c {
-        case .tooLarge(let size):
-            EmptyNote(icon: "doc", text: "\(entry.path) is \(InfoFormat.bytes(size)), too large to preview here.")
-        case .binary:
-            EmptyNote(icon: "doc", text: "\(entry.path) is a binary file.")
-        case .image(let data):
-            if entry.kind == "pdf", let doc = PDFDocument(data: data) {
-                PDFKitView(document: doc)
-            } else if let image = UIImage(data: data) {
-                ScrollView([.horizontal, .vertical]) {
-                    Image(uiImage: image).resizable().scaledToFit().containerRelativeFrame(.horizontal)
-                }
-            } else {
-                EmptyNote(icon: "photo", text: "This image could not be decoded.")
-            }
-        case .text(let text):
-            switch entry.kind {
-            case "markdown":
-                ScrollView { AssistantTextView(text: text).padding(16).frame(maxWidth: .infinity, alignment: .leading) }
-            case "html", "svg", "canvas":
-                // The cover hosts the page's WebView; the inline preview holds a placeholder
-                // until the cover is gone, so the page is never mounted twice.
-                if hostsWebView {
-                    webViewPage(text)
-                } else {
-                    Color.clear
-                }
-            case "csv":
-                if let table = ArtifactTable.delimited(text, path: entry.path) { DataTableView(table: table) } else { EmptyNote(icon: "tablecells", text: "This file is empty.") }
-            case "json":
-                if let table = ArtifactTable.json(text), !showRawJSON {
-                    DataTableView(table: table).safeAreaInset(edge: .top, spacing: 0) { jsonModePicker }
-                } else {
-                    ScrollView { mono(JSONValue.parse(Data(text.utf8))?.prettyString ?? text) }
-                        .safeAreaInset(edge: .top, spacing: 0) { if ArtifactTable.json(text) != nil { jsonModePicker } }
-                }
-            default:
-                ScrollView { mono(text) }
-            }
-        }
-    }
-
-    /// The page's WebView with its send strip, in the inline preview and in the cover alike.
-    private func webViewPage(_ text: String) -> some View {
-        SandboxedWebView(html: entry.kind == "svg" ? svgPage(text) : text, bridge: bridge, box: webViewBox)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if let interactions, interactions.pending != nil { ArtifactSendStrip(interactions: interactions) }
-            }
-    }
-
-    /// The web JSON viewer's Table and Raw modes, for a file with the table hint.
-    private var jsonModePicker: some View {
-        Picker("View", selection: $showRawJSON) {
-            Text("Table").tag(false)
-            Text("Raw").tag(true)
-        }
-        .pickerStyle(.segmented)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(XumColor.surfacePrimary)
-    }
-
-    private func mono(_ text: String) -> some View {
-        ScrollView(.horizontal) {
-            Text(text).font(.geistMono(12.5)).foregroundStyle(XumColor.contentPrimary).textSelection(.enabled).padding(16)
-        }
-    }
-
-    private func svgPage(_ svg: String) -> String {
-        "<!doctype html><meta name=viewport content='width=device-width'><style>body{margin:0;display:flex;justify-content:center}svg{max-width:100%;height:auto}</style>" + svg
-    }
-}
-
-/// The web's DataTable: plain cells, with a note when rows or columns were cut.
-private struct DataTableView: View {
-    let table: ArtifactTable
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                if table.totalRows > table.rows.count {
-                    note("Showing first \(table.rows.count) of \(table.totalRows) rows")
-                }
-                if table.totalColumns > ArtifactTable.maxColumns {
-                    note("Showing first \(ArtifactTable.maxColumns) of \(table.totalColumns) columns")
-                }
-                MarkdownTableView(table: table.markdown, plainCells: true).font(.system(size: 13))
-            }
-            .padding(16)
-        }
-    }
-
-    private func note(_ text: String) -> some View {
-        Text(text).textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary).monospacedDigit()
-    }
-}
-
-/// The web's ArtifactSendStrip: the message a page asked to send, outside the page so its
-/// script cannot tap Send. Send arms after `ArtifactInteractions.armDelay`.
-private struct ArtifactSendStrip: View {
-    let interactions: ArtifactInteractions
-
-    var body: some View {
-        if let pending = interactions.pending {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("The artifact wants to send this message:").textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary)
-                ScrollView {
-                    Text(pending.text).textStyle(.callout, size: 15).foregroundStyle(XumColor.contentPrimary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 96)
-                .fixedSize(horizontal: false, vertical: true)
-                if let data = pending.data {
-                    Text(Self.compact(data)).font(.geistMono(11)).foregroundStyle(XumColor.contentSecondary).lineLimit(3)
-                }
-                if let error = interactions.error {
-                    Text(error).textStyle(.caption, size: 12).foregroundStyle(XumColor.destructive)
-                }
-                HStack(spacing: 8) {
-                    Spacer()
-                    Button("Dismiss") { interactions.dismiss() }
-                        .buttonStyle(OutlineActionButtonStyle(border: XumColor.border, minHeight: 36))
-                        .disabled(interactions.sending)
-                    Button { Task { await interactions.confirm() } } label: { Label("Send", systemImage: "paperplane") }
-                        .buttonStyle(PrimaryActionButtonStyle())
-                        .disabled(!interactions.armed || interactions.sending)
-                }
-            }
-            .padding(12)
-            .background(XumColor.surfaceSecondary)
-            .overlay(alignment: .top) { Divider().overlay(XumColor.border) }
-            .task(id: pending.id) {
-                try? await Task.sleep(for: ArtifactInteractions.armDelay)
-                if !Task.isCancelled { interactions.arm(pending.id) }
-            }
-        }
-    }
-
-    private static func compact(_ value: JSONValue) -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? ""
-    }
-}
-
-private struct PDFKitView: UIViewRepresentable {
-    let document: PDFDocument
-    func makeUIView(context: Context) -> PDFView {
-        let v = PDFView()
-        v.autoScales = true
-        v.document = document
-        return v
-    }
-    func updateUIView(_ v: PDFView, context: Context) {}
-}
-
-/// HTML/SVG artifacts are agent-written, so they render with no network access (every http(s)
-/// load is blocked by a content rule, as the desktop's CSP does) and cannot navigate away.
-struct SandboxedWebView: UIViewRepresentable {
-    let html: String
-    /// `window.xum` (ArtifactBridge); nil leaves the page without it.
-    var bridge: ArtifactBridge.Host?
-    /// The artifact preview's holder: re-adopts the same WKWebView instead of loading a fresh
-    /// page, so the inline preview and the full-screen cover keep one page running.
-    var box: ArtifactWebViewBox?
-
-    private static let blockNetwork = #"[{"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}}]"#
-
-    /// SECURITY AUDIT: content rules do not cover WebRTC, whose ICE traffic (STUN/TURN) can reach
-    /// any host, so every RTC global is deleted before any artifact script runs, in every frame
-    /// (WebKit runs it in a script-made about:blank frame too; ArtifactSandboxTests checks both),
-    /// as the desktop artifact bridge does. `frame-src`/`child-src 'none'` matches the desktop's
-    /// frame policy as a second layer; CSP policies intersect, so the artifact cannot loosen it.
-    static let noWebRTC = """
-    (() => { for (const k of Object.getOwnPropertyNames(window)) { if (/^(webkit)?RTC/.test(k)) { try { delete window[k]; } catch (e) {} } } })();
-    """
-    static let noFramesPolicy = #"<meta http-equiv="Content-Security-Policy" content="frame-src 'none'; child-src 'none'">"#
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIView(context: Context) -> WKWebView {
-        let view = box?.acquire { Self.load(html, delegate: context.coordinator, bridge: bridge) }
-            ?? Self.load(html, delegate: context.coordinator, bridge: bridge)
-        view.navigationDelegate = context.coordinator
-        return view
-    }
-
-    /// Builds the locked-down view and loads `html` once the network rule is in place.
-    static func load(_ html: String, delegate: WKNavigationDelegate, bridge: ArtifactBridge.Host? = nil) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.userContentController.addUserScript(WKUserScript(source: noWebRTC, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        if let bridge {
-            config.userContentController.addUserScript(WKUserScript(source: ArtifactBridge.script(state: bridge.initialState, theme: bridge.theme),
-                                                                    injectionTime: .atDocumentStart, forMainFrameOnly: true))
-            config.userContentController.add(BridgeHandler(bridge), name: ArtifactBridge.handlerName)
-        }
-        let view = WKWebView(frame: .zero, configuration: config)
-        view.navigationDelegate = delegate
-        view.isOpaque = false
-        WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "xum-artifact-offline", encodedContentRuleList: blockNetwork) { list, _ in
-            // Never load the page without the rule: an error leaves the view empty.
-            guard let list else { return }
-            config.userContentController.add(list)
-            view.loadHTMLString(withPolicy(html), baseURL: nil)
-        }
-        return view
-    }
-
-    /// The policy goes after a doctype, never before it: text ahead of the doctype would put the
-    /// page in quirks mode.
-    static func withPolicy(_ html: String) -> String {
-        let lead = html.prefix(while: \.isWhitespace)
-        let rest = html.dropFirst(lead.count)
-        guard rest.lowercased().hasPrefix("<!doctype"), let end = rest.firstIndex(of: ">") else { return noFramesPolicy + html }
-        return String(rest[...end]) + noFramesPolicy + String(rest[rest.index(after: end)...])
-    }
-
-    func updateUIView(_ v: WKWebView, context: Context) {}
-
-    /// SECURITY AUDIT: the handler is reachable from every frame of the page, so only the main
-    /// frame's posts count (the desktop accepts only the document it built); every send still
-    /// waits for the user's tap (ArtifactInteractions).
-    private final class BridgeHandler: NSObject, WKScriptMessageHandler {
-        let host: ArtifactBridge.Host
-        /// The page can post to the handler directly, past the shim's throttle, so the rate is
-        /// enforced here, before any parsing, malformed posts included (the web's frameDocumentChannel).
-        private var limiter = ArtifactBridge.RateLimiter()
-        init(_ host: ArtifactBridge.Host) { self.host = host }
-
-        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.frameInfo.isMainFrame, limiter.allow(), let parsed = ArtifactBridge.message(message.body) else { return }
-            host.onMessage(parsed)
-        }
-    }
-
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-            action.navigationType == .other ? .allow : .cancel
-        }
-    }
-}
-
-/// One WKWebView per artifact page, held across the inline preview and the full-screen cover:
-/// the next host re-adopts the held view, so the page never reloads and keeps its state,
-/// scroll, sandbox rules and bridge. Only one host owns it at a time.
-@MainActor
-final class ArtifactWebViewBox {
-    private var view: WKWebView?
-
-    /// The held view, re-adopted for the calling host (or built once, through `build`).
-    func acquire(build: () -> WKWebView) -> WKWebView {
-        if let view {
-            view.removeFromSuperview()
-            return view
-        }
-        let view = build()
-        self.view = view
-        return view
-    }
-}
-
-// MARK: - Changes
-
-private struct ChangesTab: View {
-    let store: WorkspaceInfoStore
-    let onOpen: (ChangedFile) -> Void
-
-    var body: some View {
-        if !store.changesLoaded {
-            ProgressView().frame(maxWidth: .infinity).padding(40)
-        } else {
-            ReviewBaseBar(store: store)
-            if let error = store.preferenceError {
-                Label(error, systemImage: "exclamationmark.triangle")
-                    .textStyle(.caption)
-                    .foregroundStyle(XumColor.destructive)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-            }
-            if let error = store.changesError {
-                EmptyNote(icon: "exclamationmark.triangle", text: error)
-            } else if store.changes.isEmpty {
-                EmptyNote(icon: "checkmark.circle", text: "No changes against the base branch.")
-            } else {
-                let added = store.changes.reduce(0) { $0 + $1.added }
-                let removed = store.changes.reduce(0) { $0 + $1.removed }
-                InfoSection(title: "\(store.changes.count) \(store.changes.count == 1 ? "file" : "files") · +\(added) −\(removed)", trailing: store.changesBase.map { "vs \($0)" }) {
-                    ForEach(Array(store.changes.enumerated()), id: \.element.id) { i, f in
-                        if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 14) }
-                        Button { onOpen(f) } label: { ChangeRow(file: f, notes: store.reviewState.openNotes(for: f.path).count) }.buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// The desktop Review panel's base picker and uncommitted filter (ReviewControls.tsx).
-private struct ReviewBaseBar: View {
-    let store: WorkspaceInfoStore
-    @State private var customBase: String?
-
-    var body: some View {
-        let base = store.diffBase ?? WorkspaceInfoStore.fallbackBase
-        HStack(spacing: 10) {
-            Menu {
-                ForEach(store.availableBases, id: \.self) { b in
-                    Button { Task { await store.setDiffBase(b) } } label: {
-                        if b == base { Label(b, systemImage: "checkmark") } else { Text(b) }
-                    }
-                }
-                Button { customBase = base } label: { Label("Other base…", systemImage: "pencil") }
-                if store.projectPath != nil, store.projectBase != base {
-                    Divider()
-                    Button { Task { await store.makeProjectDefault() } } label: { Label("Set as project default", systemImage: "star") }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Text("Base").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
-                    Text(base).textStyle(.code, size: 13).foregroundStyle(XumColor.contentPrimary).lineLimit(1).truncationMode(.middle)
-                    if store.projectBase == base { Image(systemName: "star.fill").font(.system(size: 10)).foregroundStyle(XumColor.contentSecondary) }
-                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
-                }
-                .padding(.horizontal, 12)
-                .frame(minHeight: 36)
-                .background(XumColor.surfaceSecondary, in: Capsule())
-            }
-            .accessibilityLabel("Diff base \(base)")
-            .task { await store.loadBaseSuggestions() }
-            Spacer(minLength: 8)
-            Toggle("Uncommitted", isOn: Binding(get: { store.includeUncommitted }, set: { on in Task { await store.setIncludeUncommitted(on) } }))
-                .toggleStyle(.button)
-                .textStyle(.caption)
-                .tint(XumColor.highlightSky)
-        }
-        .padding(.top, 10)
-        .alert("Diff base", isPresented: Binding(get: { customBase != nil }, set: { if !$0 { customBase = nil } })) {
-            TextField("Branch, tag or commit", text: Binding(get: { customBase ?? "" }, set: { customBase = $0 }))
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("Cancel", role: .cancel) {}
-            Button("Use") { if let b = customBase { Task { await store.setDiffBase(b) } } }
-        }
-    }
-}
-
-private struct ChangeRow: View {
-    let file: ChangedFile
-    var notes = 0
-
-    var body: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(file.shownName).textStyle(.code, size: 14).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
-                let dir = file.shownFolder
-                if !dir.isEmpty || file.untracked {
-                    Text([dir.isEmpty ? nil : dir, file.untracked ? "new" : nil].compactMap { $0 }.joined(separator: " · "))
-                        .textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.head)
-                }
-            }
-            Spacer(minLength: 8)
-            if notes > 0 {
-                Label("\(notes)", systemImage: "text.bubble").labelStyle(.titleAndIcon).textStyle(.caption, size: 12)
-                    .foregroundStyle(XumColor.highlightSky).accessibilityLabel("\(notes) review notes")
-            }
-            if file.binary {
-                Text("binary").textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary)
-            } else {
-                DiffStatText(additions: file.added, deletions: file.removed)
-            }
-            Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
-        }
-        .padding(.horizontal, 14)
-        .frame(minHeight: 50)
-        .contentShape(Rectangle())
-    }
-}
-
-/// One file's hunks, as the desktop Review panel shows them: tap a line, then another in the same
-/// hunk, to select a range and comment on it; a hunk's check marks it read and folds it.
-private struct FileDiffView: View {
-    let store: WorkspaceInfoStore
-    let file: ChangedFile
-
-    @State private var hunks: [ReviewDiffHunk]?
-    @State private var error: String?
-    @State private var selection: (hunk: String, anchor: Int, end: Int)?
-    @State private var draft: String?
-    @State private var saveError: String?
-    @State private var changeError: String?
-    /// Read hunks opened again on this screen.
-    @State private var unfolded: Set<String> = []
-
-    private var reviews: ReviewStateStore { store.reviewState }
-
-    var body: some View {
-        Group {
-            if let error {
-                EmptyNote(icon: "exclamationmark.triangle", text: error)
-            } else if let hunks {
-                ScrollView([.vertical, .horizontal]) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        if hunks.isEmpty { Text(file.binary ? "(binary file)" : "(no textual changes)").textStyle(.code, size: 12.5).padding(12) }
-                        ForEach(hunks) { hunk in
-                            // One lazy item per hunk: rows keyed by their offset alone repeat
-                            // across hunks, and the lazy stack then dropped a later hunk's rows.
-                            VStack(alignment: .leading, spacing: 0) {
-                                let read = reviews.readHunks.contains(hunk.id)
-                                header(hunk, read: read)
-                                if !read || unfolded.contains(hunk.id) {
-                                    let anchored = ReviewDiff.noteAnchors(hunk.lines, notes: reviews.notes(for: file.path))
-                                    ForEach(Array(hunk.lines.enumerated()), id: \.offset) { i, line in
-                                        row(line, selected: selected(hunk.id, i))
-                                            .onTapGesture { tap(hunk.id, i) }
-                                        ForEach(anchored[i] ?? []) { note in noteRow(note) }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(.vertical, 8)
-                }
-            } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .background(XumColor.surfacePrimary)
-        .safeAreaInset(edge: .bottom) { if let selection { selectionBar(selection) } }
-        .alert("Comment", isPresented: Binding(get: { draft != nil }, set: { if !$0 { draft = nil; saveError = nil } })) {
-            TextField("Note for the agent", text: Binding(get: { draft ?? "" }, set: { draft = $0 }), axis: .vertical)
-            Button("Cancel", role: .cancel) {}
-            Button("Add to message") { addNote() }
-        } message: {
-            Text(saveError.map { "The note was not saved: \($0)" } ?? "The note goes into your next message with the selected lines.")
-        }
-        .alert("Change not saved", isPresented: Binding(get: { changeError != nil }, set: { if !$0 { changeError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(changeError ?? "")
-        }
-        .task {
-            do {
-                hunks = ReviewDiff.parse(try await store.diff(file), path: file.path)
-            } catch { self.error = error.localizedDescription }
-        }
-    }
-
-    private func selected(_ hunk: String, _ i: Int) -> Bool {
-        guard let s = selection, s.hunk == hunk else { return false }
-        return (min(s.anchor, s.end)...max(s.anchor, s.end)).contains(i)
-    }
-
-    /// The first tap picks a line; a second in the same hunk extends to it; a tap on the only
-    /// selected line clears it.
-    private func tap(_ hunk: String, _ i: Int) {
-        if let s = selection, s.hunk == hunk {
-            selection = s.anchor == i && s.end == i ? nil : (hunk, s.anchor, i)
-        } else {
-            selection = (hunk, i, i)
-        }
-    }
-
-    private func addNote() {
-        guard let s = selection, let note = draft?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty,
-              let hunk = hunks?.first(where: { $0.id == s.hunk }) else { return }
-        let lines = Array(hunk.lines[min(s.anchor, s.end)...max(s.anchor, s.end)])
-        Task {
-            if await reviews.add(ReviewNote.data(filePath: file.path, lines: lines, note: note)) {
-                saveError = nil
-                if selection?.hunk == s.hunk { selection = nil }
-            } else {
-                // Reopen the form with the typed note, so a dropped connection loses nothing.
-                saveError = reviews.error ?? "Unknown error"
-                draft = note
-            }
-        }
-    }
-
-    private func header(_ hunk: ReviewDiffHunk, read: Bool) -> some View {
-        HStack(spacing: 8) {
-            Button { change { await reviews.setRead(hunk.id, !read) } } label: {
-                Image(systemName: read ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 15))
-                    .foregroundStyle(read ? XumColor.success : XumColor.contentSecondary)
-                    .frame(width: 32, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(read ? "Mark hunk unread" : "Mark hunk read")
-            Text(hunk.header).textStyle(.code, size: 12.5).foregroundStyle(XumColor.highlightSky).lineLimit(1)
-            if read {
-                Button(unfolded.contains(hunk.id) ? "Fold" : "Show") {
-                    if unfolded.contains(hunk.id) { unfolded.remove(hunk.id) } else { unfolded.insert(hunk.id) }
-                }
-                .textStyle(.caption, size: 12)
-            }
-        }
-        .padding(.horizontal, 6)
-        .frame(minWidth: 600, minHeight: 32, alignment: .leading)
-        .background(XumColor.surfaceSecondary)
-    }
-
-    private func row(_ line: ReviewDiffLine, selected: Bool) -> some View {
-        let add = line.indicator == "+", del = line.indicator == "-"
-        return HStack(spacing: 0) {
-            Text(line.oldLine.map(String.init) ?? "").frame(width: 34, alignment: .trailing)
-            Text(line.newLine.map(String.init) ?? "").frame(width: 34, alignment: .trailing)
-            Text(Syntax.highlight(line.raw, path: file.path)).padding(.leading, 8)
-        }
-        .textStyle(.code, size: 12.5)
-        .foregroundStyle(XumColor.contentPrimary)
-        .padding(.trailing, 12)
-        .frame(minWidth: 600, minHeight: 20, alignment: .leading)
-        .background(selected ? XumColor.surfaceSky : add ? XumColor.surfaceGitAdded : del ? XumColor.surfaceGitDeleted : Color.clear)
-        .contentShape(Rectangle())
-    }
-
-    private func change(_ write: @escaping () async -> Bool) {
-        Task { if await !write() { changeError = reviews.error ?? "Unknown error" } }
-    }
-
-    private func noteRow(_ note: ReviewNote) -> some View {
-        // Stacked so the status stays on screen: the rows are wider than the phone and scroll sideways.
-        VStack(alignment: .leading, spacing: 0) {
-            ReviewNoteChip(data: note.data, maxWidth: 300)
-            Menu {
-                switch note.status {
-                case .attached:
-                    Button { change { await reviews.setStatus([note.id], .pending) } } label: { Label("Detach from message", systemImage: "arrow.uturn.left") }
-                    Button { change { await reviews.setStatus([note.id], .checked) } } label: { Label("Mark as done", systemImage: "checkmark") }
-                case .pending:
-                    Button { change { await reviews.setStatus([note.id], .attached) } } label: { Label("Attach to message", systemImage: "paperclip") }
-                    Button { change { await reviews.setStatus([note.id], .checked) } } label: { Label("Mark as done", systemImage: "checkmark") }
-                case .checked:
-                    Button { change { await reviews.setStatus([note.id], .pending) } } label: { Label("Mark as not done", systemImage: "arrow.uturn.left") }
-                }
-                Button(role: .destructive) { change { await reviews.delete(note.id) } } label: { Label("Delete", systemImage: "trash") }
-            } label: {
-                Text(note.status == .attached ? "In message" : note.status == .checked ? "Done" : "Not attached")
-                    .textStyle(.caption, size: 12)
-                    .foregroundStyle(note.status == .attached ? XumColor.highlightSky : note.status == .checked ? XumColor.success : XumColor.contentSecondary)
-                    .frame(minHeight: 32)
-            }
-        }
-        .padding(.leading, 12)
-        .padding(.vertical, 4)
-    }
-
-    private func selectionBar(_ s: (hunk: String, anchor: Int, end: Int)) -> some View {
-        let count = abs(s.end - s.anchor) + 1
-        return HStack(spacing: 10) {
-            Text(count == 1 ? "1 line" : "\(count) lines").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
-            Spacer()
-            Button("Clear") { selection = nil }.buttonStyle(OutlineActionButtonStyle(border: XumColor.border, minHeight: 36))
-            Button { draft = "" } label: { Label("Comment", systemImage: "text.bubble") }.buttonStyle(PrimaryActionButtonStyle())
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(XumColor.surfacePrimary)
-    }
-}
-
-// MARK: - Branch picker
-
-/// The web BranchSelector as a pushed page: a search field, expandable remotes and a tap-to-checkout
-/// list running the same git commands through `workspace/executeBash`. Outside a git repo it shows
-/// plain text only. A failed checkout keeps the page open with git's own error; a success closes it
-/// (the web closes the popover) with the branch row already showing the new branch.
-private struct BranchPickerView: View {
-    let store: WorkspaceInfoStore
-    let workspaceName: String
-    var onDone: () -> Void
-
-    @State private var search = ""
-    @State private var expanded: Set<String> = []
-
-    private var needle: String { search.lowercased() }
-    /// One match rule for headers and rows: an empty search matches every branch.
-    private var branchMatches: (String) -> Bool { WorkspaceInfoStore.matchesBranchFilter(needle) }
-    private var filteredLocals: [String] { store.localBranches.filter(branchMatches) }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            searchField
-            if store.branchIsGit == false {
-                EmptyNote(icon: "arrow.triangle.branch", text: "\(workspaceName) is not a git repository.")
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        remotesSection
-                        localSection
-                        if let error = store.checkoutError {
-                            Text(error)
-                                .textStyle(.caption)
-                                .foregroundStyle(XumColor.destructive)
-                        }
-                    }
-                    .padding(.bottom, 24)
-                }
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(XumColor.surfacePrimary)
-        .task { await store.openBranchPicker() }
-    }
-
-    private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 14))
-                .foregroundStyle(XumColor.contentSecondary)
-            TextField("Search branches", text: $search)
-                .font(XumTextStyle.code.font(size: 14))
-                .foregroundStyle(XumColor.contentPrimary)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-            if store.branchesLoading || store.isSwitchingBranch {
-                ProgressView().controlSize(.small)
-            }
-        }
-        .padding(.horizontal, 12)
-        .frame(minHeight: 44)
-        .card(radius: 12)
-    }
-
-    /// Remotes as expandable groups, their branch lists lazy-loaded the web's way; fetched remotes
-    /// with no match for the search hide themselves.
-    @ViewBuilder private var remotesSection: some View {
-        ForEach(store.remotes, id: \.self) { remote in
-            let fetched = store.remotesFetched(remote)
-            let matches = (store.remoteBranches[remote] ?? []).filter(branchMatches)
-            if !fetched || !matches.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    Button {
-                        toggle(remote)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .rotationEffect(.degrees(expanded.contains(remote) ? 90 : 0))
-                            Image(systemName: "globe").font(.system(size: 13))
-                            Text(remote).font(XumTextStyle.code.font(size: 13))
-                            Spacer(minLength: 0)
-                        }
-                        .foregroundStyle(XumColor.contentPrimary)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 40)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    if expanded.contains(remote) {
-                        Group {
-                            if store.remoteBranches[remote] == nil {
-                                HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }.padding(.vertical, 8)
-                            } else if matches.isEmpty {
-                                Text("No branches").textStyle(.caption).foregroundStyle(XumColor.contentSecondary).padding(.leading, 24)
-                            } else {
-                                ForEach(matches, id: \.self) { ref in
-                                    branchRow(shortName(ref, in: remote), checked: WorkspaceInfoStore.shortRemoteBranch(ref) == store.branch) {
-                                        checkout(ref, isRemote: true)
-                                    }
-                                }
-                                if store.remoteTruncated[remote] == true && needle.isEmpty {
-                                    moreNote
-                                }
-                            }
-                        }
-                        .padding(.leading, 16)
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private var localSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if store.branchesLoading && store.localBranches.count <= 1 {
-                HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }.padding(.vertical, 12)
-            } else if let error = store.branchError, store.localBranches.isEmpty {
-                // A probe that cannot tell is not an empty repository: say why instead.
-                Text(error)
-                    .textStyle(.caption)
-                    .foregroundStyle(XumColor.destructive)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-            } else if filteredLocals.isEmpty {
-                Text("No matching branches")
-                    .textStyle(.caption)
-                    .foregroundStyle(XumColor.contentSecondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-            } else {
-                ForEach(filteredLocals, id: \.self) { name in
-                    branchRow(name, checked: name == store.branch) { checkout(name, isRemote: false) }
-                }
-                if store.localBranchesTruncated && needle.isEmpty { moreNote }
-            }
-        }
-    }
-
-    private var moreNote: some View {
-        Text("+more branches (use search)")
-            .textStyle(.caption)
-            .italic()
-            .foregroundStyle(XumColor.contentSecondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-    }
-
-    private func branchRow(_ name: String, checked: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(XumColor.contentPrimary)
-                    .opacity(checked ? 1 : 0)
-                    .frame(width: 14)
-                Text(name)
-                    .font(XumTextStyle.code.font(size: 13))
-                    .foregroundStyle(XumColor.contentPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 40)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(store.isSwitchingBranch)
-        .accessibilityLabel(checked ? "\(name), current branch" : name)
-    }
-
-    /// A remote row shows the web's display name (`<branch>` for `origin/<branch>`).
-    private func shortName(_ ref: String, in remote: String) -> String {
-        ref.hasPrefix("\(remote)/") ? String(ref.dropFirst(remote.count + 1)) : ref
-    }
-
-    private func toggle(_ remote: String) {
-        if expanded.contains(remote) {
-            expanded.remove(remote)
-        } else {
-            expanded.insert(remote)
-            Task { await store.loadRemoteBranches(remote) }
-        }
-    }
-
-    private func checkout(_ row: String, isRemote: Bool) {
-        Task {
-            await store.checkoutBranch(row, isRemote: isRemote)
-            if store.checkoutError == nil { onDone() }
-        }
+        Image(systemName: icon)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(XumColor.contentPrimary)
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
+            .glassCircle()
     }
 }

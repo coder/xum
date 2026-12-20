@@ -221,24 +221,6 @@ private struct DreamField: View {
     }
 }
 
-struct MemoryFile: Identifiable, Hashable {
-    var id: String { path }
-    let path: String
-    let scope: String
-    let description: String
-    let pinned: Bool
-
-    var name: String { MemoryCalls.scopeRelativeName(path) }
-
-    init?(json: JSONValue) {
-        guard let path = json["path"]?.string else { return nil }
-        self.path = path
-        scope = json["scope"]?.string ?? ""
-        description = json["description"]?.string ?? ""
-        pinned = json["pinned"]?.bool ?? false
-    }
-}
-
 /// One memory file: read, edit with the sha precondition, pin, delete after a confirmation.
 /// Settings opens it in a navigation stack (nil workspaceId); the Workspace Info panel pushes it
 /// without one (the chat's workspaceId), where the Save button renders in the list instead.
@@ -304,9 +286,7 @@ struct MemoryFileView: View {
                 ProgressView().frame(maxWidth: .infinity)
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
         .navigationTitle(file.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

@@ -24,7 +24,7 @@ struct SendingRowTests {
 
     private func send(_ s: ChatStore, _ text: String, attachments: [DraftAttachment] = []) -> Task<Void, Error> {
         s.draft.setText(text)
-        return Task { try await s.send(text, attachments: attachments, model: "m", agentId: "exec", thinking: nil) }
+        return Task { try await s.send(text, attachments: attachments, options: ["model": "m", "agentId": "exec"]) }
     }
 
     /// What the transcript lists, in order.

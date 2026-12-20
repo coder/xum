@@ -224,7 +224,7 @@ extension DemoServer {
     nonisolated static let home = "/home/demo"
     nonisolated private static let workspaceNotFound = Reply.failure("Workspace not found")
 
-    nonisolated private static func nowISO() -> String { ISO8601DateFormatter.xum.string(from: Date()) }
+    nonisolated private static func nowISO() -> String { XumTimestamp.string(Date()) }
 
     nonisolated private static func workspaceId() -> String {
         String((0..<10).map { _ in "0123456789abcdef".randomElement() ?? "0" })
@@ -246,7 +246,7 @@ extension DemoServer {
             title += title.isEmpty ? String(word) : " \(word)"
         }
         title = title.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
-        return title.isEmpty ? "New chat" : title.prefix(1).uppercased() + title.dropFirst()
+        return title.isEmpty ? "New chat" : title.capitalizingFirst
     }
 
     func workspaceReply(_ procedure: String, _ body: JSONValue?) -> Reply? {

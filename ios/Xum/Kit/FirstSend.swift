@@ -3,7 +3,18 @@ import Foundation
 /// The web creation flow's first send (AppModel.startFirstSend): no draft entry, but a client send
 /// id, so a failure that is not the server's own refusal can be looked up.
 enum FirstSend {
-    typealias Call = (String, JSONValue?) async throws -> JSONValue
+    struct Request {
+        let message: String
+        let model: String
+        let agentId: String
+        let thinking: ThinkingLevel
+        var selection: [String: JSONValue] = [:]
+        var attachments: [DraftAttachment] = []
+
+        var options: [String: JSONValue] {
+            selection.merging(["model": .string(model), "agentId": .string(agentId), "thinkingLevel": .string(thinking.rawValue)]) { _, new in new }
+        }
+    }
 
     /// Why the first message did not send, with what goes back to the chat for the workspace's
     /// draft to restore: the typed text (without the staged-files notice) and the attachments
@@ -56,7 +67,7 @@ enum FirstSend {
     /// in place). Provider attachments need no staging: they ride the send as file parts. The
     /// workspace composer reuses this to stage the pending files a first send's failure handed
     /// back to it.
-    static func stage(_ call: Call, workspaceId id: String, _ attachments: [DraftAttachment])
+    static func stage(_ call: RPCCall, workspaceId id: String, _ attachments: [DraftAttachment])
     async -> (staged: [DraftAttachment], failures: [(filename: String, error: String)]) {
         var staged: [DraftAttachment] = []
         var failures: [(filename: String, error: String)] = []
@@ -82,7 +93,7 @@ enum FirstSend {
 
     /// Why the first message did not send, with its text for the chat to restore through its own
     /// draft (a write from here would race the open chat's writes); nil when it went in.
-    static func run(_ call: Call, workspaceId id: String, message: String, options: [String: JSONValue],
+    static func run(_ call: RPCCall, workspaceId id: String, message: String, options: [String: JSONValue],
                     attachments: [DraftAttachment] = [],
                     sendId: String = UUID().uuidString.lowercased(),
                     lookupDelay: @escaping (Int) -> Duration = { .seconds(1 << $0) }) async -> Unsent? {

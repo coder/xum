@@ -15,7 +15,7 @@ final class CallRecorder {
         return replies[procedure] ?? .null
     }
 
-    var actions: WorkspaceActions { WorkspaceActions(call: { try await self.call($0, $1) }) }
+    var actions: WorkspaceActions { WorkspaceActions(callRaw: call) }
     func bodies(_ procedure: String) -> [JSONValue] { calls.filter { $0.procedure == procedure }.compactMap(\.body) }
 }
 

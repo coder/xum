@@ -287,6 +287,24 @@ final class CoderAccounts {
         }
     }
 
+    func workspace(_ id: String, on deployment: URL) async throws(CoderClient.Failure) -> CoderWorkspace {
+        try await withClient(deployment) { c throws(CoderClient.Failure) in try await c.workspace(id) }
+    }
+
+    /// The picker needs all agents connected; a saved server waits only for its own app.
+    func startWorkspace(_ id: String, on deployment: URL, poll: Duration, timeout: Duration,
+                        onStarted: () -> Void = {}, ready: ([CoderWorkspace.Agent]) -> Bool) async throws(CoderClient.Failure) {
+        try await withClient(deployment) { c throws(CoderClient.Failure) in try await c.start(id) }
+        onStarted()
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline, !Task.isCancelled {
+            do { try await Task.sleep(for: poll) } catch { return }
+            guard let w = try? await workspace(id, on: deployment) else { continue }
+            if w.state == .failed || w.state == .stopped { return }
+            if w.state == .running, ready(w.agents) { return }
+        }
+    }
+
     /// Reads the deployment's wildcard app host and keeps it on the account.
     func appHost(_ deployment: URL) async throws(CoderClient.Failure) -> String {
         let host = try await withClient(deployment) { c throws(CoderClient.Failure) in try await c.appHost() }

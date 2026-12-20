@@ -6,14 +6,17 @@ import Testing
 /// a calendar date in the selected zone becomes a UTC-midnight `from`, `to` stays open, and the
 /// month preset always uses UTC calendar bounds (AI Gateway budgets run on the UTC month).
 struct AnalyticsDateRangeTests {
-    /// 2026-12-12T15:30:00Z.
+    /// 2026-12-12T16:50:00Z.
     private let now = Date(timeIntervalSince1970: 1_797_094_200)
 
     private func utcDate(_ s: String) -> Date {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ssXXX"
-        f.timeZone = TimeZone(identifier: "UTC")
-        return f.date(from: s)!
+        try! Date(s, strategy: .iso8601)
+    }
+
+    @Test func daylightSavingDoesNotShiftTheUTCMidnightBoundary() {
+        // Still March 8 in California, after the spring-forward transition.
+        let range = AnalyticsDateRange.compute(.days7, timeZone: "America/Los_Angeles", now: utcDate("2026-03-09T06:00:00Z"))
+        #expect(range.from == utcDate("2026-03-02T00:00:00Z"))
     }
 
     @Test func presetBoundariesFollowTheZoneCalendarDay() {
@@ -25,7 +28,7 @@ struct AnalyticsDateRangeTests {
     }
 
     @Test func theZonePicksTheCalendarDayNotTheUTCOne() {
-        // 15:30Z is still Dec 12 in Los Angeles but already Dec 13 in Tokyo.
+        // 16:50Z is still Dec 12 in Los Angeles but already Dec 13 in Tokyo.
         let la = AnalyticsDateRange.compute(.days7, timeZone: "America/Los_Angeles", now: now)
         #expect(la.from == utcDate("2026-12-06T00:00:00Z"))
         #expect(la.filterTimeZone == "America/Los_Angeles")

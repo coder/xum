@@ -132,15 +132,6 @@ extension Array where Element == ServerRecord {
     }
 }
 
-/// The pre-v2 status, kept read-only so screens written against it still build.
-enum ServerReachability: Equatable, Sendable {
-    case unknown
-    case checking
-    case online(latencyMs: Int, version: String)
-    case unauthorized
-    case offline(since: Date)
-}
-
 /// Saved servers (JSON in Application Support; secrets only in Keychain), the current one, and
 /// what the last probe of each found.
 @Observable
@@ -165,18 +156,6 @@ final class ServerStore {
     struct MovedAddress: Equatable, Sendable {
         var oldPort: Int?
         var newPort: Int?
-    }
-
-    var reachability: [String: ServerReachability] {
-        status.mapValues { s in
-            switch s {
-            case .checking: .checking
-            case .connected(let ms, let v, _): .online(latencyMs: ms, version: v)
-            case .signInNeeded, .coderSignInNeeded: .unauthorized
-            case .offline(let since, _): .offline(since: since)
-            case .workspaceStopped, .workspaceStarting: .unknown
-            }
-        }
     }
 
     private let fileURL: URL
@@ -232,11 +211,9 @@ final class ServerStore {
     /// `nil` for a server without auth, and when the Keychain item is gone: a restored backup or a
     /// new device does not carry this-device-only items.
     func credential(for id: String) -> ServerCredential? {
-        guard let rec = server(id), !rec.isDemo, let secret = secrets.secret(for: id) else { return nil }
+        guard let rec = server(id), rec.credentialKind != .none, !rec.isDemo, let secret = secrets.secret(for: id) else { return nil }
         return ServerCredential(kind: rec.credentialKind, secret: secret)
     }
-
-    func credentialKind(for id: String) -> CredentialKind { server(id)?.credentialKind ?? .none }
 
     /// The address calls go to: the one that last answered, else the first, skipping plain HTTP
     /// the user has not allowed (docs/01 §10) unless no other address is left.
@@ -377,7 +354,7 @@ final class ServerStore {
     }
 
     private func setNoAuth(at i: Int) {
-        guard servers[i].credentialKind != .none || secrets.secret(for: servers[i].id) != nil else { return }
+        guard !servers[i].isDemo, servers[i].credentialKind != .none || secrets.secret(for: servers[i].id) != nil else { return }
         secrets.delete(servers[i].id)
         servers[i].credentialKind = .none
         servers[i].credentialHint = nil
@@ -554,7 +531,7 @@ final class ServerStore {
     /// (the server itself is down) or Coder could not tell.
     private func workspaceStatus(_ link: CoderLink) async -> ServerStatus? {
         do {
-            let w = try await coderAccounts.withClient(link.deployment) { c throws(CoderClient.Failure) in try await c.workspace(link.workspaceID) }
+            let w = try await coderAccounts.workspace(link.workspaceID, on: link.deployment)
             switch w.state {
             case .starting: return .workspaceStarting
             case .stopping, .stopped, .failed: return .workspaceStopped
@@ -569,7 +546,7 @@ final class ServerStore {
 
     /// The Xum token in the workspace app's URL (the `coder/xum` module puts it there).
     func xumToken(_ link: CoderLink) async -> String? {
-        let w = try? await coderAccounts.withClient(link.deployment) { c throws(CoderClient.Failure) in try await c.workspace(link.workspaceID) }
+        let w = try? await coderAccounts.workspace(link.workspaceID, on: link.deployment)
         let app = w?.agents.first { $0.name == link.agentName }?.apps.first { $0.slug == link.appSlug }
         return app.flatMap { CoderAppURL.xumToken(fromAppURL: $0.url) }
     }
@@ -578,20 +555,14 @@ final class ServerStore {
     /// `timeout`) and probes it.
     func startWorkspace(_ id: String, poll: Duration = .seconds(3), timeout: Duration = .seconds(600)) async throws(CoderClient.Failure) {
         guard let link = server(id)?.coder else { return }
-        try await coderAccounts.withClient(link.deployment) { c throws(CoderClient.Failure) in try await c.start(link.workspaceID) }
-        let before = status[id]
-        status[id] = .workspaceStarting
-        onProbe?(id, before, false)
-        let clock = ContinuousClock()
-        let deadline = clock.now + timeout
-        while clock.now < deadline, !Task.isCancelled {
-            try? await Task.sleep(for: poll)
-            guard let w = try? await coderAccounts.withClient(link.deployment, { c throws(CoderClient.Failure) in try await c.workspace(link.workspaceID) })
-            else { continue }
-            if w.state == .failed || w.state == .stopped { break }
-            let agent = w.agents.first { $0.name == link.agentName }
+        try await coderAccounts.startWorkspace(link.workspaceID, on: link.deployment, poll: poll, timeout: timeout) {
+            let before = status[id]
+            status[id] = .workspaceStarting
+            onProbe?(id, before, false)
+        } ready: { agents in
+            let agent = agents.first { $0.name == link.agentName }
             let health = agent?.apps.first { $0.slug == link.appSlug }?.health ?? ""
-            if w.state == .running, agent?.status == "connected", ["healthy", "disabled", ""].contains(health) { break }
+            return agent?.status == "connected" && ["healthy", "disabled", ""].contains(health)
         }
         await refresh(id)
     }
@@ -639,9 +610,6 @@ final class ServerStore {
             for s in servers { g.addTask { await self.refresh(s.id) } }
         }
     }
-
-    /// Kept for screens that still call it by record.
-    func refreshReachability(_ server: ServerRecord) async { await refresh(server.id) }
 
     private func persist() {
         if let d = try? JSONEncoder().encode(servers) { try? d.write(to: fileURL, options: .atomic) }

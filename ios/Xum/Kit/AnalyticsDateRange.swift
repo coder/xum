@@ -27,6 +27,12 @@ struct AnalyticsDateRange: Equatable, Sendable {
     /// The zone whose calendar dates `from` and `to` bound (dateRange.ts).
     var filterTimeZone: String
 
+    private static let utc: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        return calendar
+    }()
+
     static func compute(_ range: AnalyticsTimeRange, timeZone: String, now: Date) -> AnalyticsDateRange {
         switch range {
         case .days7:
@@ -38,11 +44,7 @@ struct AnalyticsDateRange: Equatable, Sendable {
         case .monthUTC:
             // AI Gateway budgets run on the UTC calendar month, so this range covers UTC dates
             // from the 1st in both time zone modes; only the spend chart's buckets follow the zone.
-            var utc = Calendar(identifier: .gregorian)
-            utc.timeZone = TimeZone(identifier: "UTC") ?? .gmt
-            let monthStart = utc.date(from: DateComponents(
-                timeZone: utc.timeZone, year: utc.component(.year, from: now),
-                month: utc.component(.month, from: now), day: 1))
+            let monthStart = utc.dateInterval(of: .month, for: now)?.start
             return AnalyticsDateRange(from: monthStart, to: nil, granularity: .day, filterTimeZone: "UTC")
         case .all:
             return AnalyticsDateRange(from: nil, to: nil, granularity: .week, filterTimeZone: timeZone)
@@ -52,28 +54,12 @@ struct AnalyticsDateRange: Equatable, Sendable {
     /// `from` is midnight UTC of the calendar day `days` before `now` in `timeZone` — the zone's
     /// calendar day, not the UTC one (dateRange.ts daysAgoInTimeZone).
     private static func daysAgo(_ days: Int, timeZone: String, granularity: AnalyticsGranularity, now: Date) -> AnalyticsDateRange {
-        guard let today = utcMidnight(dateKey(now, timeZone: timeZone)) else {
-            return AnalyticsDateRange(from: nil, to: nil, granularity: granularity, filterTimeZone: timeZone)
-        }
+        var local = utc
+        local.timeZone = TimeZone(identifier: timeZone) ?? .gmt
+        let today = utc.date(from: local.dateComponents([.year, .month, .day], from: now))
         return AnalyticsDateRange(
-            from: today.addingTimeInterval(TimeInterval(-days * 86_400)), to: nil,
+            from: today?.addingTimeInterval(TimeInterval(-days * 86_400)), to: nil,
             granularity: granularity, filterTimeZone: timeZone)
-    }
-
-    private static func dateKey(_ date: Date, timeZone: String) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: timeZone) ?? .gmt
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
-    }
-
-    private static func utcMidnight(_ key: String) -> Date? {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.date(from: key)
     }
 }
 
@@ -88,11 +74,7 @@ enum AnalyticsTimeFilter {
 
     /// The UTC calendar date of the boundary as a DuckDB DATE literal (sqlTimeFilter.ts).
     private static func literal(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = "yyyy-MM-dd"
-        return "DATE '\(formatter.string(from: date))'"
+        "DATE '\(date.formatted(.iso8601.year().month().day()))'"
     }
 
     /// Builds the predicate for the dashboard's active date range; no bounds substitutes a

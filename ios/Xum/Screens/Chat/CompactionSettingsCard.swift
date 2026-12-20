@@ -72,7 +72,7 @@ struct CompactionSettingsCard: View {
                 .padding(.vertical, 12)
         }
         .task {
-            if settings.loadedServerID != app.servers.currentID { await settings.load(serverID: app.servers.currentID) }
+            if settings.config == nil { await settings.load(serverID: app.servers.currentID) }
         }
         .task(id: projectPath) {
             guard let projectPath else { idle = nil; return }

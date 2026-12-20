@@ -288,12 +288,7 @@ final class AnalyticsStore {
 
     /// ISO wire format for date bounds (z.coerce.date inputs).
     private static func wire(_ date: Date?) -> JSONValue {
-        guard let date else { return .null }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
-        return .string(formatter.string(from: date))
+        date.map { .string($0.ISO8601Format()) } ?? .null
     }
 
     /// Success replaces the section. A failure shows the error in place of the data (the web renders

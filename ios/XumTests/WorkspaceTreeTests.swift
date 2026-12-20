@@ -221,6 +221,12 @@ struct WorkspaceTreeTests {
         #expect(d["done"] == nil)
     }
 
+    @Test func queuedOnlySummariesDistinguishWorkflowAndAgentCounts() {
+        let delegated = DelegatedActivity(queuedCount: 2, workflowQueuedCount: 1)
+        #expect(delegated.text == "Workflow queued · 2 sub-agents queued")
+        #expect(SubAgentsSummary(queuedSubAgentCount: 1).text(ownRunIds: []) == "1 sub-agent queued")
+    }
+
     private func runs(_ ids: [String]) -> WorkspaceActivity {
         WorkspaceActivity(json: ["recency": .number(0), "streaming": .bool(false), "activeWorkflowRunIds": .array(ids.map { .string($0) })])
     }

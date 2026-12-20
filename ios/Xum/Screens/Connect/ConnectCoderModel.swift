@@ -205,19 +205,12 @@ final class ConnectCoderModel {
         startingWorkspace = w.id
         defer { startingWorkspace = nil }
         do {
-            try await accounts.withClient(deployment) { c throws(CoderClient.Failure) in try await c.start(w.id) }
+            try await accounts.startWorkspace(w.id, on: deployment, poll: poll, timeout: timeout) { agents in
+                !agents.isEmpty && agents.allSatisfy { $0.status == "connected" }
+            }
         } catch {
             self.error = error.localizedDescription
             return
-        }
-        let clock = ContinuousClock()
-        let deadline = clock.now + timeout
-        while clock.now < deadline, !Task.isCancelled {
-            try? await Task.sleep(for: poll)
-            guard let now = try? await accounts.withClient(deployment, { c throws(CoderClient.Failure) in try await c.workspace(w.id) })
-            else { continue }
-            if now.state == .failed || now.state == .stopped { break }
-            if now.state == .running, !now.agents.isEmpty, now.agents.allSatisfy({ $0.status == "connected" }) { break }
         }
         await loadWorkspaces()
     }

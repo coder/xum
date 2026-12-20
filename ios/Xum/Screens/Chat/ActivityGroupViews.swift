@@ -241,15 +241,3 @@ struct ResultLabel: View {
         }
     }
 }
-
-extension ToolMeta {
-    static func activityTitle(_ tool: ToolCall, mode: BashSummaryMode) -> String {
-        if tool.name == "bash" {
-            switch BashCollapsedSummary.of(tool, mode: mode) {
-            case .intent(let title), .intentCommand(let title, _): return title
-            case .command: break
-            }
-        }
-        return ToolHeadline.of(tool)?.title ?? summary(tool)
-    }
-}
