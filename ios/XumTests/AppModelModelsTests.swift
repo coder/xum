@@ -43,6 +43,28 @@ struct AppModelModelsTests {
         return AppModel(servers: store)
     }
 
+    @Test func reconnectUsesTheSameServersNewDefault() async {
+        let config = Reply(Self.aConfig)
+        let m = model(aConfig: config)
+        #expect(await m.loadModels())
+        config.body = #"{"defaultModel":"anthropic:custom"}"#
+        m.connectCurrent()
+        #expect(await m.loadModels())
+        #expect(m.defaultModel == "anthropic:custom")
+    }
+
+    @Test func failedCustomModelSaveKeepsTheCommandForRetry() async throws {
+        let m = model()
+        #expect(await m.loadModels())
+        let session = try #require(ChatViewModel(workspaceId: "w", model: m))
+        defer { session.store.close() }
+        let typed = "/model anthropic:custom"
+        session.store.draft.setText(typed)
+        #expect(await !session.prepareModelSelection("anthropic:custom", typed: typed, model: m))
+        #expect(session.store.draft.text == typed)
+        #expect(session.store.lastError != nil)
+    }
+
     @Test func serverWithoutModelsDoesNotKeepThePreviousServersDefault() async {
         let m = model()
         #expect(await m.loadModels())
@@ -92,6 +114,13 @@ struct AppModelModelsTests {
         #expect(AgentChoices.resolveDefaultAgent("auto") == "exec")
         #expect(AgentChoices.resolveDefaultAgent("  ") == "exec")
         #expect(AgentChoices.resolveDefaultAgent("Review") == "review")
+    }
+
+    @Test func switchingServersDropsUnsentPicksForTheSameWorkspaceID() {
+        let m = model()
+        m.composerChoices.picks["w"] = .init(agent: "plan", model: "m", thinking: .medium)
+        m.switchServer("b")
+        #expect(m.composerChoices.picks["w"] == nil)
     }
 
     /// A change in Settings reaches the next new chat without reconnecting.

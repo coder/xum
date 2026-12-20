@@ -66,7 +66,7 @@ struct ModelOneShotTests {
                           call: { try await server.call($0, $1) })
         let typed = "/opus+0 review it"
         let o = try #require(oneShot(typed))
-        try await s.send(typed, attachments: [], model: sonnet, agentId: "exec", thinking: .medium, oneShot: o)
+        try await s.send(typed, options: ["model": .string(sonnet), "agentId": "exec", "thinkingLevel": "medium"], oneShot: o)
         for _ in 0..<20 { await Task.yield() }
         let sent = try #require(server.bodies("workspace/sendMessage").first)
         #expect(sent["message"]?.string == "review it")
@@ -87,7 +87,7 @@ struct ModelOneShotTests {
         let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
                           call: { try await server.call($0, $1) })
         let o = try #require(oneShot("/+high hi"))
-        try await s.send("/+high hi", attachments: [], model: sonnet, agentId: "exec", thinking: .low, oneShot: o)
+        try await s.send("/+high hi", options: ["model": .string(sonnet), "agentId": "exec", "thinkingLevel": "low"], oneShot: o)
         for _ in 0..<20 { await Task.yield() }
         let options = try #require(server.bodies("workspace/sendMessage").first?["options"])
         #expect(options["model"]?.string == sonnet)
@@ -105,7 +105,8 @@ struct ModelOneShotTests {
                           call: { try await server.call($0, $1) })
         let selection = AgentDefaults.Selection(reasoningMode: "pro", autoModel: true, autoThinking: true).sendOptions(autoRouting: true)
         let o = try #require(oneShot("/+high hi"))
-        try await s.send("/+high hi", attachments: [], model: sonnet, agentId: "exec", thinking: .low, oneShot: o, selection: selection)
+        let selected = selection.merging(["model": .string(sonnet), "agentId": "exec", "thinkingLevel": "low"]) { _, new in new }
+        try await s.send("/+high hi", options: selected, oneShot: o)
         for _ in 0..<20 { await Task.yield() }
         let options = try #require(server.bodies("workspace/sendMessage").first?["options"])
         #expect(options["model"]?.string == sonnet)

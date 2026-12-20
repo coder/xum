@@ -589,23 +589,12 @@ struct AnalyticsView: View {
             AxisMarks { value in
                 AxisValueLabel() {
                     if let raw = value.as(String.self) {
-                        Text(Self.providerLabel(raw))
+                        Text(raw.isEmpty ? "Unknown" : ProviderDefinitions.displayName(raw))
                     }
                 }
             }
         }
         .frame(height: 288)
-    }
-
-    private static func providerLabel(_ raw: String) -> String {
-        switch raw {
-        case "anthropic": "Anthropic"
-        case "openai": "OpenAI"
-        case "google": "Google"
-        case "google-vertex": "Google Vertex AI"
-        case "xai": "xAI"
-        default: raw.isEmpty ? "Unknown" : raw
-        }
     }
 
     // MARK: Agent cost

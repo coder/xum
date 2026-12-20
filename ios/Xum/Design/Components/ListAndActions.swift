@@ -1,6 +1,12 @@
 import SwiftUI
 
 extension View {
+    func surfaceList() -> some View {
+        listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(XumColor.surfacePrimary.ignoresSafeArea())
+    }
+
     /// A grouped row on the surface color with the `k-row` padding (docs/09).
     func surfaceListRow(minHeight: CGFloat = XumMetrics.rowMinHeight, background: Color = XumColor.surfaceSecondary) -> some View {
         let verticalInset: CGFloat = 10

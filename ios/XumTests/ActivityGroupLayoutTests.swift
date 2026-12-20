@@ -64,7 +64,7 @@ struct ActivityGroupLayoutTests {
             }
             let group = try #require(TranscriptItem.build(messages).first?.activity)
             let value = ActivityGroupRow(group: group, expanded: true, openEvents: [])
-            controller.content = { _ in AnyView(Color.clear.frame(height: CGFloat(group.events.count) * 64)) }
+            controller.setContent { _ in Color.clear.frame(height: CGFloat(group.events.count) * 64) }
             controller.apply([TranscriptRow(id: group.id, value: value)])
             view.layoutIfNeeded()
         }
@@ -97,7 +97,7 @@ struct ActivityGroupLayoutTests {
         let group = try #require(TranscriptItem.build([wake]).first?.activity)
         var intent: TranscriptLayoutIntent?
         func render(height: CGFloat) {
-            controller.content = { _ in AnyView(CaptureIntent { intent = $0 }.frame(height: height)) }
+            controller.setContent { _ in CaptureIntent { intent = $0 }.frame(height: height) }
             let value = ActivityGroupRow(group: group, expanded: true, openEvents: height > 420 ? [wake.id] : [])
             controller.apply([TranscriptRow(id: group.id, value: value)])
             view.layoutIfNeeded()

@@ -88,8 +88,8 @@ nonisolated struct DemoFixtures: Sendable {
         case .object(let o):
             return .object(Dictionary(uniqueKeysWithValues: o.map { key, value in
                 if msKeys.contains(key), let n = value.double { return (key, .number((n + ms).rounded())) }
-                if isoKeys.contains(key), let s = value.string, let d = ISO8601DateFormatter.xum.date(from: s) {
-                    return (key, .string(ISO8601DateFormatter.xum.string(from: d.addingTimeInterval(ms / 1000))))
+                if isoKeys.contains(key), let s = value.string, let d = XumTimestamp.parseFractional(s) {
+                    return (key, .string(XumTimestamp.string(d.addingTimeInterval(ms / 1000))))
                 }
                 return (key, shifted(value, by: ms))
             }))

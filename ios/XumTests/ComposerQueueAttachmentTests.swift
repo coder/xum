@@ -129,7 +129,7 @@ struct ComposerQueueAttachmentTests {
         let image = DraftAttachment(filePart: png)
         let staged = DraftAttachment(kind: .staged(stagedPath: "/ws/.xum/attachments/notes.zip", sizeBytes: 2048),
                                      mediaType: "application/zip", filename: "notes.zip")
-        try await s.send("look", attachments: [image, staged], model: "m", agentId: "exec", thinking: nil)
+        try await s.send("look", attachments: [image, staged], options: ["model": "m", "agentId": "exec"])
         await settle()
         let begun = try #require(server.bodies("drafts/beginSend").first)
         #expect(begun["pendingSend"]?["attachmentIds"] == .array([.string(image.id), .string(staged.id)]))
@@ -151,7 +151,7 @@ struct ComposerQueueAttachmentTests {
     @Test func onlyAfterTurnSendsADispatchMode() async throws {
         let server = FakeServer()
         let s = store(server)
-        try await s.send("later", model: "m", agentId: "exec", thinking: nil, dispatch: .turnEnd)
+        try await s.send("later", options: ["model": "m", "agentId": "exec"], dispatch: .turnEnd)
         await settle()
         let sent = try #require(server.bodies("workspace/sendMessage").first)
         #expect(sent["options"]?["queueDispatchMode"] == "turn-end")

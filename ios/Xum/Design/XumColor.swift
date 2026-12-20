@@ -118,7 +118,6 @@ nonisolated enum XumMetrics {
     static let rowMinHeight: CGFloat = 56
     static let tileSize: CGFloat = 36
     static let listTileSize: CGFloat = 28
-    static let avatarSize: CGFloat = 36
     static let statusGlyph: CGFloat = 20
     static let statusDot: CGFloat = 9
     static let sendButton: CGFloat = 44

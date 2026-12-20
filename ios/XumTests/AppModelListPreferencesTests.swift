@@ -28,10 +28,7 @@ struct AppModelListPreferencesTests {
         try? Data(Self.one.utf8).write(to: file)
         let secrets = MemorySecrets()
         secrets.items["a"] = "token"
-        let net = HTTPTransport { req in
-            let (code, body) = backend.answer(req)
-            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
-        }
+        let net = fakeNet { backend.answer($0) }
         let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
                                 transport: net, routeClients: true)
         store.currentID = "a"
@@ -65,8 +62,7 @@ struct AppModelListPreferencesTests {
         #expect(m.list?.preferences.flat == false)
 
         backend.setFlat(true)
-        let client = try #require(m.servers.currentClient)
-        await m.reloadConfig(client, serverID: "a")
+        await m.serverSettings.load(serverID: "a", reportFailure: false)
         await wait { m.list?.preferences.flat == true }
         #expect(m.list?.preferences.flat == true)
         #expect(m.serverSettings.preference(["ui", "sidebarFlatMode"])?.bool == true)

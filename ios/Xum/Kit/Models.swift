@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 enum RuntimeKind: String, Sendable, CaseIterable {
     case worktree, local, ssh, docker, devcontainer, coder, unknown
@@ -67,7 +68,7 @@ struct Workspace: Identifiable, Hashable, Sendable {
         parentWorkspaceId = json["parentWorkspaceId"]?.string ?? json["sideChatParentWorkspaceId"]?.string
         isSideChat = json["sideChatParentWorkspaceId"]?.string != nil
         creatorWorkspaceId = json["creatorWorkspaceId"]?.string
-        createdAt = json["createdAt"]?.string.flatMap { ISO8601DateFormatter.xum.date(from: $0) }
+        createdAt = json["createdAt"]?.string.flatMap(XumTimestamp.parseFractional)
         pinnedAt = json["pinnedAt"]?.string
         archivedAt = json["archivedAt"]?.string
         unarchivedAt = json["unarchivedAt"]?.string
@@ -102,9 +103,7 @@ struct Workspace: Identifiable, Hashable, Sendable {
 
     /// Epoch ms of an ISO timestamp, 0 when it does not parse (the web's Date.parse fallback).
     static func ms(_ iso: String?) -> Double {
-        guard let iso else { return 0 }
-        let d = ISO8601DateFormatter.xum.date(from: iso) ?? ISO8601DateFormatter.xumWhole.date(from: iso)
-        return d.map { $0.timeIntervalSince1970 * 1000 } ?? 0
+        iso.flatMap(XumTimestamp.parse).map { $0.timeIntervalSince1970 * 1000 } ?? 0
     }
 
     /// The metadata fields the PR/stack badge's checkout depends on, the web's
@@ -209,17 +208,21 @@ struct Project: Identifiable, Hashable, Sendable {
     var name: String
 }
 
-extension ISO8601DateFormatter {
-    nonisolated(unsafe) static let xum: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-    nonisolated(unsafe) static let xumWhole: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
+// ISO8601FormatStyle truncates some exact millisecond pin times to the previous millisecond.
+nonisolated enum XumTimestamp {
+    private static let fractional = Mutex({
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }())
+    private static let whole = Mutex(ISO8601DateFormatter())
+
+    static func string(_ date: Date) -> String { fractional.withLock { $0.string(from: date) } }
+    static func parseFractional(_ text: String) -> Date? { fractional.withLock { $0.date(from: text) } }
+
+    static func parse(_ text: String) -> Date? {
+        parseFractional(text) ?? whole.withLock { $0.date(from: text) }
+    }
 }
 
 enum RelativeTime {
@@ -251,6 +254,16 @@ enum RelativeTime {
 /// `formatModelDisplayName` / `formatCompactModelDisplayName`
 /// (src/common/utils/ai/modelDisplay.ts).
 nonisolated enum ModelName {
+    private static let tier = try! NSRegularExpression(pattern: #"^gpt-\d+(?:\.\d+)?-(sol|terra|luna|astra)(?:-\d{8}|-\d{4}-\d{2}-\d{2})?$"#)
+    private static let version = try! NSRegularExpression(pattern: #"^\d+(?:\.\d+)?$"#)
+    private static let letterVersion = try! NSRegularExpression(pattern: #"^[a-z]\d+(?:\.\d+)?$"#)
+    private static let year = try! NSRegularExpression(pattern: #"^\d{4,}$"#)
+    private static let digits = try! NSRegularExpression(pattern: #"^\d+$"#)
+    private static let digitRun = try! NSRegularExpression(pattern: #"\d+\.?\d*"#)
+    private static let dateSuffix = try! NSRegularExpression(pattern: #"-\d{8}$"#)
+    private static let datedVersionSuffix = try! NSRegularExpression(pattern: #"-\d{8}-v\d+$"#)
+    private static let versionSuffix = try! NSRegularExpression(pattern: #"-v\d+$"#)
+
     static func display(_ id: String?) -> String {
         guard let id, !id.isEmpty else { return "Model" }
         return formatName(modelPart(id))
@@ -262,9 +275,8 @@ nonisolated enum ModelName {
         guard let id, !id.isEmpty else { return "Model" }
         let model = modelPart(id)
         let lower = model.lowercased()
-        let tierPattern = #"^gpt-\d+(?:\.\d+)?-(sol|terra|luna|astra)(?:-\d{8}|-\d{4}-\d{2}-\d{2})?$"#
-        if let m = match(tierPattern, in: lower), let r = Range(m.range(at: 1), in: lower) {
-            return capitalize(String(lower[r]))
+        if let m = match(tier, in: lower), let r = Range(m.range(at: 1), in: lower) {
+            return String(lower[r]).capitalizingFirst
         }
         return formatName(model)
     }
@@ -289,25 +301,21 @@ nonisolated enum ModelName {
         let lower = modelName.lowercased()
 
         if lower.hasPrefix("claude-") {
-            let stripped = lower.dropFirst("claude-".count)
-                .replacingOccurrences(of: #"-\d{8}$"#, with: "", options: .regularExpression)
+            let stripped = removing(dateSuffix, from: String(lower.dropFirst("claude-".count)))
             let parts = splitParts(stripped)
             let tiers = ["sonnet", "opus", "haiku", "fable", "mythos"]
             // claude-{tier}-{major}-{minor}, e.g. "claude-sonnet-4-5" -> "Sonnet 4.5"
-            if parts.count >= 3, let tier = parts.first, tiers.contains(tier) {
-                return "\(capitalize(tier)) \(parts[1...].joined(separator: "."))"
+            if parts.count >= 2, let tier = parts.first, tiers.contains(tier) {
+                return "\(tier.capitalizingFirst) \(parts[1...].joined(separator: "."))"
             }
             // claude-{major}[-{minor}]-{tier}, e.g. "claude-3-5-sonnet" -> "Sonnet 3.5"
             if parts.count >= 2, let idx = parts.firstIndex(where: { tiers.contains($0) }), idx > 0 {
-                return "\(capitalize(parts[idx])) \(parts[..<idx].joined(separator: "."))"
-            }
-            if parts.count == 2, let tier = parts.first, tiers.contains(tier) {
-                return "\(capitalize(tier)) \(parts[1])"
+                return "\(parts[idx].capitalizingFirst) \(parts[..<idx].joined(separator: "."))"
             }
         }
 
         if lower.hasPrefix("glm-") {
-            let parts = splitParts(String(lower.dropFirst("glm-".count))).map(capitalize)
+            let parts = splitParts(String(lower.dropFirst("glm-".count))).map(\.capitalizingFirst)
             return "GLM \(parts.joined(separator: " "))"
         }
 
@@ -322,12 +330,12 @@ nonisolated enum ModelName {
                     var qualifierSource = Array(parts[(codexIdx + 1)...])
                     if qualifierSource.first == version { qualifierSource.removeFirst() }
                     // A trailing date stamp starts at a 4+ digit year segment.
-                    let qualifierParts = qualifierSource.prefix { match(#"^\d{4,}$"#, in: $0) == nil }
-                    let qualifiers = qualifierParts.map(capitalize).joined(separator: " ")
+                    let qualifierParts = qualifierSource.prefix { match(year, in: $0) == nil }
+                    let qualifiers = qualifierParts.map(\.capitalizingFirst).joined(separator: " ")
                     return qualifiers.isEmpty ? "Codex \(version)" : "Codex \(qualifiers) \(version)"
                 }
                 let base = "GPT-\(parts[1])"
-                let rest = parts[2...].map(capitalize).joined(separator: " ")
+                let rest = parts[2...].map(\.capitalizingFirst).joined(separator: " ")
                 return rest.isEmpty ? base : "\(base) \(rest)"
             }
         }
@@ -336,10 +344,10 @@ nonisolated enum ModelName {
             var versionParts: [String] = []
             var nameParts: [String] = []
             for part in splitParts(String(lower.dropFirst("gemini-".count))) {
-                if versionParts.count < 2, match(#"^\d+$"#, in: part) != nil {
+                if versionParts.count < 2, match(digits, in: part) != nil {
                     versionParts.append(part)
                 } else {
-                    nameParts.append(capitalize(part))
+                    nameParts.append(part.capitalizingFirst)
                 }
             }
             let version = versionParts.joined(separator: ".")
@@ -351,7 +359,7 @@ nonisolated enum ModelName {
 
         if lower.hasPrefix("deepseek-"), !modelName.contains(":") {
             let formatted = splitParts(String(lower.dropFirst("deepseek-".count))).map { part in
-                match(#"^[a-z]\d+(?:\.\d+)?$"#, in: part) != nil ? part.uppercased() : capitalize(part)
+                match(letterVersion, in: part) != nil ? part.uppercased() : part.capitalizingFirst
             }.joined(separator: " ")
             return formatted.isEmpty ? "DeepSeek" : "DeepSeek \(formatted)"
         }
@@ -363,10 +371,10 @@ nonisolated enum ModelName {
             if colonParts[0].lowercased().hasPrefix("deepseek-") {
                 return "\(formatName(colonParts[0])) (\(size))"
             }
-            return "\(digitSplitLabel(colonParts[0]).trimmingCharacters(in: .whitespaces)) (\(size))"
+            return "\(digitSplitLabel(colonParts[0])) (\(size))"
         }
 
-        return splitParts(modelName).map(capitalize).joined(separator: " ")
+        return splitParts(modelName).map(\.capitalizingFirst).joined(separator: " ")
     }
 
     static func provider(_ id: String) -> String { id.split(separator: ":").first.map(String.init) ?? "" }
@@ -428,16 +436,14 @@ nonisolated enum ModelName {
         s.split(separator: separator, omittingEmptySubsequences: false).map(String.init)
     }
 
-    private static func match(_ pattern: String, in s: String) -> NSTextCheckingResult? {
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
-        return re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s))
+    private static func match(_ pattern: NSRegularExpression, in s: String) -> NSTextCheckingResult? {
+        pattern.firstMatch(in: s, range: NSRange(s.startIndex..., in: s))
     }
 
-    private static func isVersion(_ s: String) -> Bool { match(#"^\d+(?:\.\d+)?$"#, in: s) != nil }
+    private static func isVersion(_ s: String) -> Bool { match(version, in: s) != nil }
 
-    private static func capitalize(_ s: String) -> String {
-        guard let first = s.first else { return s }
-        return String(first).uppercased() + s.dropFirst()
+    private static func removing(_ suffix: NSRegularExpression, from s: String) -> String {
+        suffix.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
     }
 
     /// The model name after a gateway-scoped "vendor/" prefix
@@ -464,33 +470,14 @@ nonisolated enum ModelName {
         guard isVendor || (isRegionPrefix && knownVendors.contains(second)) else { return nil }
         let raw = dotParts[dotParts.count - 1]
         let withoutVersion = splitParts(raw, separator: ":").first ?? raw
-        return withoutVersion
-            .replacingOccurrences(of: #"-\d{8}-v\d+$"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"-v\d+$"#, with: "", options: .regularExpression)
+        let undated = removing(datedVersionSuffix, from: withoutVersion)
+        return removing(versionSuffix, from: undated)
     }
 
-    /// The web's digit-run split: each digit run becomes its own element so the
-    /// label keeps the version spacing ("llama3.2" -> "Llama 3.2").
+    /// Space each digit run as on the web ("llama3.2" -> "Llama 3.2").
     private static func digitSplitLabel(_ baseName: String) -> String {
-        var parts: [String] = []
-        if let re = try? NSRegularExpression(pattern: #"\d+\.?\d*"#) {
-            let ns = baseName as NSString
-            var last = 0
-            for m in re.matches(in: baseName, range: NSRange(location: 0, length: ns.length)) {
-                if m.range.location > last {
-                    parts.append(ns.substring(with: NSRange(location: last, length: m.range.location - last)))
-                }
-                parts.append(ns.substring(with: m.range))
-                last = m.range.location + m.range.length
-            }
-            if last < ns.length { parts.append(ns.substring(from: last)) }
-        } else {
-            parts = [baseName]
-        }
-        return parts.enumerated().map { idx, part in
-            if idx == 0 { return capitalize(part) }
-            return match(#"^\d+\.?\d*$"#, in: part) != nil ? " \(part)" : part
-        }.joined()
+        digitRun.stringByReplacingMatches(in: baseName, range: NSRange(baseName.startIndex..., in: baseName), withTemplate: " $0")
+            .capitalizingFirst.trimmingCharacters(in: .whitespaces)
     }
 }
 

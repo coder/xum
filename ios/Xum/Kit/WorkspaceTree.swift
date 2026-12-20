@@ -327,6 +327,14 @@ enum WorkspaceTree {
     }
 }
 
+private nonisolated func subAgentText(active: Int, queued: Int) -> String? {
+    let count = active > 0 ? active : queued
+    guard count > 0 else { return nil }
+    let agents = "\(count) sub-agent\(count == 1 ? "" : "s")"
+    guard active > 0 else { return "\(agents) queued" }
+    return "\(agents) active" + (queued > 0 ? " · \(queued) queued" : "")
+}
+
 /// Active and queued descendants of a row (workspaceFiltering.ts WorkspaceDelegatedActivity).
 struct DelegatedActivity: Hashable, Sendable {
     var activeCount = 0
@@ -336,17 +344,10 @@ struct DelegatedActivity: Hashable, Sendable {
 
     /// AgentListItem.tsx formatDelegatedActivityText.
     var text: String? {
-        func agents(_ n: Int, _ label: String) -> String { "\(n) sub-agent\(n == 1 ? "" : "s") \(label)" }
-        var parts: [String] = []
-        if activeCount > 0 {
-            if workflowActiveCount > 0 { parts.append("Workflow running") }
-            parts.append(agents(activeCount, "active"))
-            if queuedCount > 0 { parts.append("\(queuedCount) queued") }
-        } else if queuedCount > 0 {
-            if workflowQueuedCount > 0 { parts.append("Workflow queued") }
-            parts.append(agents(queuedCount, "queued"))
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        guard let agents = subAgentText(active: activeCount, queued: queuedCount) else { return nil }
+        let workflow = activeCount > 0 ? workflowActiveCount : workflowQueuedCount
+        guard workflow > 0 else { return agents }
+        return (activeCount > 0 ? "Workflow running · " : "Workflow queued · ") + agents
     }
 }
 
@@ -455,7 +456,6 @@ struct SubAgentsSummary: Hashable, Sendable {
     func text(ownRunIds: [String]) -> String? {
         let gap = ownRunIds.filter { !workflowRunIds.contains($0) }
         let runningRuns = runningWorkflowRunCount + gap.count
-        func agents(_ n: Int, _ label: String) -> String { "\(n) sub-agent\(n == 1 ? "" : "s") \(label)" }
         var workflowText: String?
         if runningRuns > 0 || queuedWorkflowRunCount > 0 {
             let running = runningRuns > 0
@@ -463,23 +463,17 @@ struct SubAgentsSummary: Hashable, Sendable {
             let runCount = running ? runningRuns : queuedWorkflowRunCount
             // Gap runs have no worker to name them; iOS keeps no run names past their workers.
             let name = running && runningWorkflowRunCount == 0 ? nil : workflowName
+            let queued = running && queuedWorkflowAgentCount > 0 ? " · \(queuedWorkflowAgentCount) queued" : ""
             if running, runCount == 1, runningWorkflowAgentCount == 1, let step = runningWorkflowStepTitle {
-                let queued = queuedWorkflowAgentCount > 0 ? " · \(queuedWorkflowAgentCount) queued" : ""
                 workflowText = "\(name ?? "Workflow") · \(step)\(queued)"
             } else {
                 let base = runCount == 1 ? "\(name ?? "Workflow") \(verb)" : "\(runCount) workflows \(verb)"
                 let n = running ? runningWorkflowAgentCount : queuedWorkflowAgentCount
                 let agentSuffix = n > 0 ? " (\(n) agent\(n == 1 ? "" : "s"))" : ""
-                let queued = running && queuedWorkflowAgentCount > 0 ? " · \(queuedWorkflowAgentCount) queued" : ""
                 workflowText = base + agentSuffix + queued
             }
         }
-        var subText: String?
-        if runningSubAgentCount > 0 {
-            subText = agents(runningSubAgentCount, "active") + (queuedSubAgentCount > 0 ? " · \(queuedSubAgentCount) queued" : "")
-        } else if queuedSubAgentCount > 0 {
-            subText = agents(queuedSubAgentCount, "queued")
-        }
+        let subText = subAgentText(active: runningSubAgentCount, queued: queuedSubAgentCount)
         switch (workflowText, subText) {
         case let (w?, s?): return runningSubAgentCount > 0 && runningRuns == 0 ? "\(s) · \(w)" : "\(w) · \(s)"
         case let (w, s): return w ?? s

@@ -1,3 +1,4 @@
+import Synchronization
 import XCTest
 
 /// End-to-end smoke of the fixed flows, driven by the scratch smoke runner: mock server A behind
@@ -9,10 +10,10 @@ final class SmokeUAT: UATCase {
     var control: String? { Self.env["XUM_UAT_CONTROL_URL"].flatMap { $0.isEmpty ? nil : $0 } }
     static let serverBName = "UAT real"
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         // Only ios/scripts/uat-smoke.sh seeds the smoke workspaces; it also sets the control URL.
         guard control != nil else { throw XCTSkip("run through ios/scripts/uat-smoke.sh") }
-        try super.setUpWithError()
+        try await super.setUp()
     }
 
     // MARK: Helpers
@@ -35,12 +36,13 @@ final class SmokeUAT: UATCase {
     func get(_ path: String) -> String {
         guard let base = control, let url = URL(string: base + path) else { return "no control url" }
         let sem = DispatchSemaphore(value: 0)
-        var out = "no reply"
+        let reply = Mutex("no reply")
         URLSession.shared.dataTask(with: url) { d, _, e in
-            out = d.flatMap { String(data: $0, encoding: .utf8) } ?? "error \(e?.localizedDescription ?? "")"
+            reply.withLock { $0 = d.flatMap { String(data: $0, encoding: .utf8) } ?? "error \(e?.localizedDescription ?? "")" }
             sem.signal()
         }.resume()
         _ = sem.wait(timeout: .now() + 20)
+        let out = reply.withLock { $0 }
         event("control \(path): \(out)")
         return out
     }

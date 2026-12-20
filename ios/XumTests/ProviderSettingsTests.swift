@@ -4,6 +4,44 @@ import Testing
 /// Providers page rules, ported from ProvidersSection.tsx, sessionHeader.ts and customProviders.ts.
 @MainActor
 struct ProviderSettingsTests {
+    @Test func writeAwaitsReconciliationAndDropsAnOlderRead() async throws {
+        let held = HeldCalls()
+        let fresh: JSONValue = ["openai": ["isEnabled": false]]
+        var published: [JSONValue] = []
+        let store = ServerSettingsStore(callRaw: { procedure, body in
+            if procedure != ProviderCalls.getConfig.procedure { return .null }
+            if held.sent.isEmpty { return try await held.call(procedure, body) }
+            return fresh
+        }, onProvidersLoaded: { published.append($0) })
+        let model = ProvidersModel()
+        let previous = Task { await model.load(store) }
+        try await held.waitFor(server: "A", "providers/getConfig")
+        try #require(!held.pending.isEmpty)
+        let ok = await model.write(ProviderCalls.setEnabled("openai", false), store)
+        #expect(ok)
+        #expect(model.providers == fresh)
+        try await held.answer(server: "A", "providers/getConfig", ["openai": ["isEnabled": true]])
+        await previous.value
+        #expect(model.providers == fresh)
+        #expect(published == [fresh])
+    }
+
+    @Test func rejectedProviderEditReconcilesAndKeepsTheError() async {
+        let saved: JSONValue = ["openai": ["isEnabled": true, "isConfigured": true]]
+        var firstRead = true
+        let store = ServerSettingsStore(callRaw: { procedure, _ in
+            guard procedure == ProviderCalls.getConfig.procedure else { throw APIError.rejected("denied") }
+            defer { firstRead = false }
+            return firstRead ? ["openai": ["isEnabled": true]] : saved
+        })
+        let model = ProvidersModel()
+        await model.load(store)
+        let ok = await model.write(ProviderCalls.setEnabled("openai", false), provider: "openai", patch: ["isEnabled": false], store)
+        #expect(!ok)
+        #expect(model.providers == saved)
+        #expect(model.actionError != nil)
+    }
+
     @Test func customAndBuiltInProvidersEditDifferentFields() {
         let custom: JSONValue = ["isCustom": true, "providerType": "openai-compatible", "baseUrl": "https://x"]
         #expect(ProviderSettings.fields("mine", custom).map(\.key) == ["displayName", "apiKey", "apiKeyFile", "baseUrl", "sessionHeader"])

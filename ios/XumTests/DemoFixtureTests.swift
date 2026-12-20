@@ -84,7 +84,7 @@ struct DemoFixtureTests {
             #expect(store.messages.flatMap(\.tools).allSatisfy { $0.state == .done })
             #expect(store.pendingQuestion == nil && !store.isStreaming && store.lastError == nil)
         }
-        let tools = fixtures.chats.values.joined().flatMap { ChatStore.parseParts($0["parts"]?.array ?? [], messageId: "m") }
+        let tools = fixtures.chats.values.joined().flatMap { ChatReplay.parseTimedParts($0["parts"]?.array ?? [], messageId: "m").parts }
         #expect(tools.contains { if case .reasoning = $0 { true } else { false } })
         #expect(tools.contains { if case .tool(let t) = $0 { t.name == "bash" } else { false } })
     }

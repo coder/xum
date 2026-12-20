@@ -654,7 +654,7 @@ enum PluginCalls {
     /// Optional fields are trimmed and sent as null when empty (`optionalField`).
     static func preview(input: String, ref: String, subpath: String, method: PluginInstallMethod?) -> SettingsCall {
         SettingsCall("agentPlugins/preview", [
-            "input": .string(input.trimmingCharacters(in: .whitespacesAndNewlines)),
+            "input": .string(input.trimmed),
             "ref": .optional(PluginSettings.optionalField(ref)),
             "subpath": .optional(PluginSettings.optionalField(subpath)),
             "method": method?.json ?? .null,
@@ -786,7 +786,7 @@ struct PluginUpdateReviewQueue {
 enum PluginSettings {
     /// `optionalField`: trimmed text, or nil when empty.
     static func optionalField(_ value: String) -> String? {
-        let t = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = value.trimmed
         return t.isEmpty ? nil : t
     }
 
@@ -876,9 +876,9 @@ enum PluginSettings {
     /// The timeout the call runs with (the runner caps it); a capped one also names what it declares.
     static func describeTimeout(_ declared: Double?) -> String {
         let seconds = min(declared ?? hookDefaultTimeoutSeconds, hookMaxTimeoutSeconds)
-        guard let declared else { return "default timeout \(jsNumber(seconds))s" }
-        if declared == seconds { return "timeout \(jsNumber(seconds))s" }
-        return "timeout \(jsNumber(seconds))s (declares \(declared > 1e9 ? "over 10^9" : jsNumber(declared))s, capped)"
+        guard let declared else { return "default timeout \(JSONValue.jsNumber(seconds))s" }
+        if declared == seconds { return "timeout \(JSONValue.jsNumber(seconds))s" }
+        return "timeout \(JSONValue.jsNumber(seconds))s (declares \(declared > 1e9 ? "over 10^9" : JSONValue.jsNumber(declared))s, capped)"
     }
 
     /// `hookStatusNote`: why a hook never runs, or nil for a hook that can.
@@ -946,85 +946,8 @@ enum PluginSettings {
 
     /// `formatPluginHookInput`: pretty-printed while small, compact JSON otherwise.
     static func formatHookInput(_ input: JSONValue) -> String {
-        let compact = jsonStringify(input, indent: nil)
-        return compact.utf16.count <= 2048 ? jsonStringify(input, indent: "  ") : compact
-    }
-
-    /// `JSON.stringify` for a parsed value. Object keys come out sorted: the parsed tree does not
-    /// keep the server's key order.
-    static func jsonStringify(_ value: JSONValue, indent: String?, depth: Int = 0) -> String {
-        switch value {
-        case .null: return "null"
-        case .bool(let b): return b ? "true" : "false"
-        case .number(let n): return jsNumber(n)
-        case .string(let s): return jsQuote(s)
-        case .array(let a):
-            if a.isEmpty { return "[]" }
-            let items = a.map { jsonStringify($0, indent: indent, depth: depth + 1) }
-            guard let indent else { return "[" + items.joined(separator: ",") + "]" }
-            let inner = String(repeating: indent, count: depth + 1)
-            return "[\n" + items.map { inner + $0 }.joined(separator: ",\n") + "\n" + String(repeating: indent, count: depth) + "]"
-        case .object(let o):
-            if o.isEmpty { return "{}" }
-            let keys = o.keys.sorted()
-            guard let indent else {
-                return "{" + keys.map { jsQuote($0) + ":" + jsonStringify(o[$0]!, indent: nil, depth: depth + 1) }.joined(separator: ",") + "}"
-            }
-            let inner = String(repeating: indent, count: depth + 1)
-            let fields = keys.map { inner + jsQuote($0) + ": " + jsonStringify(o[$0]!, indent: indent, depth: depth + 1) }
-            return "{\n" + fields.joined(separator: ",\n") + "\n" + String(repeating: indent, count: depth) + "}"
-        }
-    }
-
-    /// JavaScript's Number to String, from Swift's shortest round-trip digits.
-    static func jsNumber(_ d: Double) -> String {
-        guard d.isFinite else { return "null" }
-        if d == 0 { return "0" }
-        let parts = "\(abs(d))".lowercased().split(separator: "e", maxSplits: 1)
-        let mantissa = String(parts[0])
-        let exponent = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
-        let dot = mantissa.firstIndex(of: ".")
-        let whole = dot.map { String(mantissa[..<$0]) } ?? mantissa
-        let fraction = dot.map { String(mantissa[mantissa.index(after: $0)...]) } ?? ""
-        var digits = whole + fraction
-        var point = whole.count + exponent
-        while digits.count > 1, digits.hasPrefix("0") {
-            digits.removeFirst()
-            point -= 1
-        }
-        while digits.count > 1, digits.hasSuffix("0") { digits.removeLast() }
-        let k = digits.count
-        let s: String
-        if k <= point, point <= 21 {
-            s = digits + String(repeating: "0", count: point - k)
-        } else if point > 0, point <= 21 {
-            s = String(digits.prefix(point)) + "." + String(digits.dropFirst(point))
-        } else if point > -6, point <= 0 {
-            s = "0." + String(repeating: "0", count: -point) + digits
-        } else {
-            let e = point - 1
-            let rest = digits.dropFirst()
-            s = String(digits.prefix(1)) + (rest.isEmpty ? "" : "." + rest) + "e" + (e < 0 ? "-" : "+") + String(abs(e))
-        }
-        return d < 0 ? "-" + s : s
-    }
-
-    static func jsQuote(_ s: String) -> String {
-        var out = "\""
-        for u in s.unicodeScalars {
-            switch u {
-            case "\"": out += "\\\""
-            case "\\": out += "\\\\"
-            case "\u{08}": out += "\\b"
-            case "\u{0C}": out += "\\f"
-            case "\n": out += "\\n"
-            case "\r": out += "\\r"
-            case "\t": out += "\\t"
-            default:
-                if u.value < 0x20 { out += String(format: "\\u%04x", u.value) } else { out.unicodeScalars.append(u) }
-            }
-        }
-        return out + "\""
+        let compact = input.jsStringify()
+        return compact.utf16.count <= 2048 ? input.jsStringify(pretty: true) : compact
     }
 
     // MARK: Review text (src/common/utils/agentPluginReviewText.ts)
@@ -1103,7 +1026,7 @@ enum PluginSettings {
 
     /// Why the Skills CLI cannot install `input`, or nil when it can.
     static func skillsCliSourceProblem(_ input: String) -> String? {
-        let source = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = input.trimmed
         if let problem = sourceShapeProblem(source) { return problem }
         return matches(source, "^[A-Za-z0-9@_+=:,./-]+$") ? nil : skillsCliUnsafeCharacterProblem
     }
@@ -1121,8 +1044,8 @@ enum PluginSettings {
     /// `offersSkillsCli`: the CLI gets only the source text, so a branch or folder in the other
     /// fields would install other skills than the preview showed.
     static func offersSkillsCli(input: String, ref: String, subpath: String, skills: [String]) -> Bool {
-        !skills.isEmpty && ref.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && subpath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && skillsCliSourceProblem(input) == nil
+        !skills.isEmpty && ref.trimmed.isEmpty
+            && subpath.trimmed.isEmpty && skillsCliSourceProblem(input) == nil
     }
 
     // MARK: Marketplace (PluginMarketplaceListing.tsx)

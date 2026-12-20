@@ -4,6 +4,9 @@ import UIKit
 /// One transcript row: what its view shows. A row whose value changes is reconfigured; the
 /// others keep their cells.
 struct TranscriptRow: Equatable {
+    /// The older-messages button's row, which never anchors the reader's place.
+    static let olderID = "transcript.older"
+
     var id: String
     var value: AnyHashable
     /// The streaming answer, which grows only at its end.
@@ -65,10 +68,7 @@ struct TranscriptToolFrameModifier: ViewModifier {
 /// The chat transcript: a collection view whose cells host the SwiftUI rows, scrolled by
 /// `TranscriptScroller` from real frames. The rows scroll under the bars and the composer; the
 /// content is inset by the safe area they leave.
-struct TranscriptCollection: UIViewControllerRepresentable {
-    /// The older-messages button's row, which never anchors the reader's place.
-    static let olderID = "transcript.older"
-
+struct TranscriptCollection<Content: View>: UIViewControllerRepresentable {
     let rows: [TranscriptRow]
     let controller: TranscriptController
     /// The SwiftUI safe area's top and bottom (the composer and the keyboard included); UIKit
@@ -79,7 +79,7 @@ struct TranscriptCollection: UIViewControllerRepresentable {
     let onTap: () -> Void
     var onJumpToEndChange: (Bool) -> Void = { _ in }
     var onUserDrag: () -> Void = {}
-    let content: (String) -> AnyView
+    @ViewBuilder let content: (TranscriptRow) -> Content
 
     func makeUIViewController(context: Context) -> TranscriptViewController {
         let viewController = TranscriptViewController()
@@ -89,7 +89,7 @@ struct TranscriptCollection: UIViewControllerRepresentable {
 
     func updateUIViewController(_ viewController: TranscriptViewController, context: Context) {
         controller.viewController = viewController
-        viewController.content = content
+        viewController.setContent(content)
         viewController.onTap = onTap
         viewController.onJumpToEndChange = onJumpToEndChange
         viewController.onUserDrag = onUserDrag
@@ -150,7 +150,7 @@ nonisolated enum DragKeyboardDismiss {
 }
 
 final class TranscriptViewController: UIViewController, UICollectionViewDelegate, TranscriptViewport {
-    var content: (String) -> AnyView = { _ in AnyView(EmptyView()) }
+    private var configureCell: (UICollectionViewCell, TranscriptRow) -> Void = { _, _ in }
     var onTap: () -> Void = {}
     var onJumpToEndChange: (Bool) -> Void = { _ in }
     var onUserDrag: () -> Void = {}
@@ -190,7 +190,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     private var programmaticScrollDeadline: CFTimeInterval = 0
     private static let programmaticScrollTimeout: CFTimeInterval = 1
     /// Upper bound on waiting for a revealed cell/tool to mount and report its geometry.
-    static var toolRevealTimeout: CFTimeInterval = 1.5
+    var toolRevealTimeout: CFTimeInterval = 1.5
     /// This drag already checked out the keyboard, so it ends editing at most once.
     private var dragDismissed = false
     /// From a snapshot apply until the next layout pass corrects the offset, frames already
@@ -236,26 +236,11 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
 
         let registration = UICollectionView.CellRegistration<UICollectionViewCell, String> { [weak self] cell, _, id in
             cell.backgroundConfiguration = .clear()
-            guard let self else { return }
-            cell.contentConfiguration = UIHostingConfiguration {
-                // A reused cell must not carry another row's view state.
-                self.content(id).id(id)
-                    // The cell is sized to the row's ideal height, but offered that height the
-                    // same row could lay out shorter (markdown lists with long inline code), and
-                    // the difference showed as a blank band under the last row.
-                    .fixedSize(horizontal: false, vertical: true)
-                    // A row whose content changed size draws in its old height for a frame
-                    // before the cell resizes; centered, it shifted by half the change.
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .coordinateSpace(name: TranscriptRowSpace.name)
-                    .environment(\.transcriptLayoutIntent, TranscriptLayoutIntent { [weak self] revealEnd in
-                        self?.userToggled(id, revealEnd: revealEnd)
-                    })
-                    .environment(\.transcriptToolFrameReporter, TranscriptToolFrameReporter { [weak self] toolCallId, frame in
-                        self?.recordToolFrame(rowId: id, toolCallId: toolCallId, frameInRow: frame)
-                    })
+            guard let self, let row = self.rows[id] else {
+                cell.contentConfiguration = nil
+                return
             }
-            .margins(.all, 0)
+            self.configureCell(cell, row)
         }
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collectionView, indexPath, id in
             collectionView.dequeueConfiguredReusableCell(using: registration, for: indexPath, item: id)
@@ -294,6 +279,31 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
 
     // MARK: Content
 
+    func setContent<Content: View>(@ViewBuilder _ content: @escaping (TranscriptRow) -> Content) {
+        configureCell = { [weak self] cell, row in
+            let id = row.id
+            cell.contentConfiguration = UIHostingConfiguration {
+                // A reused cell must not carry another row's view state.
+                content(row).id(id)
+                    // The cell is sized to the row's ideal height, but offered that height the
+                    // same row could lay out shorter (markdown lists with long inline code), and
+                    // the difference showed as a blank band under the last row.
+                    .fixedSize(horizontal: false, vertical: true)
+                    // A row whose content changed size draws in its old height for a frame
+                    // before the cell resizes; centered, it shifted by half the change.
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .coordinateSpace(name: TranscriptRowSpace.name)
+                    .environment(\.transcriptLayoutIntent, TranscriptLayoutIntent { [weak self] revealEnd in
+                        self?.userToggled(id, revealEnd: revealEnd)
+                    })
+                    .environment(\.transcriptToolFrameReporter, TranscriptToolFrameReporter { [weak self] toolCallId, frame in
+                        self?.recordToolFrame(rowId: id, toolCallId: toolCallId, frameInRow: frame)
+                    })
+            }
+            .margins(.all, 0)
+        }
+    }
+
     func apply(_ newRows: [TranscriptRow]) {
         var byID: [String: TranscriptRow] = [:]
         var ids: [String] = []
@@ -314,8 +324,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         scroller.liveRows = Set(byID.values.filter(\.isLive).map(\.id))
         guard ids != itemIDs || !changed.isEmpty else { return }
         if ids != itemIDs {
-            let live = Set(ids)
-            toolFramesInRow = toolFramesInRow.filter { live.contains($0.key) }
+            toolFramesInRow = toolFramesInRow.filter { byID[$0.key] != nil }
         }
         var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
         snapshot.appendSections([0])
@@ -505,7 +514,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         isAnimatingToEnd = false
         isScrollingToTop = false
         isAnimatingReveal = false
-        let deadline = CACurrentMediaTime() + Self.toolRevealTimeout
+        let deadline = CACurrentMediaTime() + toolRevealTimeout
         activeReveal = (id, toolCallId, animated, deadline)
         // Stop any in-flight deceleration before scrolling to the target.
         collectionView.setContentOffset(collectionView.contentOffset, animated: false)
@@ -682,7 +691,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     func laidOutItems() -> [(id: String, frame: CGRect)] {
         collectionView.indexPathsForVisibleItems
             .compactMap { indexPath -> (id: String, frame: CGRect)? in
-                guard let id = dataSource.itemIdentifier(for: indexPath), id != TranscriptCollection.olderID,
+                guard let id = dataSource.itemIdentifier(for: indexPath), id != TranscriptRow.olderID,
                       let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame else { return nil }
                 return (id, frame)
             }

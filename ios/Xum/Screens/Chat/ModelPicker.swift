@@ -228,7 +228,7 @@ struct ModelPicker: View {
             HStack(spacing: 10) {
                 Text(ModelName.display(id)).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(isSheet ? 2 : 1)
                 if showProvider {
-                    Text(ModelCatalog.providerName(ModelName.provider(id)))
+                    Text(ProviderDefinitions.displayName(ModelName.provider(id)))
                         .textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
                 }
                 Spacer(minLength: 8)

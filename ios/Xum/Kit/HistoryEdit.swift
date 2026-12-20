@@ -48,7 +48,7 @@ nonisolated enum HistoryEdit {
             let role = row["role"]?.string ?? ""
             let parts = isUnsettledAssistant(row)
                 ? "<unsettled>"
-                : stableStringify(.array((row["parts"]?.array ?? []).map(withoutTimestamp)))
+                : JSONValue.array((row["parts"]?.array ?? []).map(withoutTimestamp)).jsStringify()
             return (seq, id, "\(seq)|\(id)|\(role)|\(parts);")
         }
         .sorted { $0.seq != $1.seq ? $0.seq < $1.seq : $0.id < $1.id }
@@ -91,91 +91,6 @@ nonisolated enum HistoryEdit {
         guard var o = part.object else { return part }
         o.removeValue(forKey: "timestamp")
         return .object(o)
-    }
-
-    // MARK: - JavaScript's JSON text
-
-    /// stableStringify: `JSON.stringify` with each object's members in sorted name order. As in
-    /// JavaScript, array-index names ("0", "10") still come first, in numeric order.
-    static func stableStringify(_ value: JSONValue) -> String {
-        switch value {
-        case .null: "null"
-        case .bool(let b): b ? "true" : "false"
-        case .number(let n): jsNumber(n)
-        case .string(let s): quote(s)
-        case .array(let a): "[" + a.map(stableStringify).joined(separator: ",") + "]"
-        case .object(let o):
-            "{" + memberOrder(o.keys).map { quote($0) + ":" + stableStringify(o[$0]!) }.joined(separator: ",") + "}"
-        }
-    }
-
-    private static func memberOrder(_ keys: Dictionary<String, JSONValue>.Keys) -> [String] {
-        let indexed = keys.compactMap { k in arrayIndex(k).map { (k, $0) } }.sorted { $0.1 < $1.1 }.map(\.0)
-        let named = keys.filter { arrayIndex($0) == nil }.sorted { $0.utf16.lexicographicallyPrecedes($1.utf16) }
-        return indexed + named
-    }
-
-    /// A canonical array index (0 through 2^32 - 2), which JavaScript orders before other names.
-    private static func arrayIndex(_ key: String) -> UInt64? {
-        guard !key.isEmpty, key.count <= 10, key.allSatisfy(\.isASCII), key.allSatisfy(\.isNumber),
-              key == "0" || !key.hasPrefix("0"), let n = UInt64(key), n < 4_294_967_295 else { return nil }
-        return n
-    }
-
-    private static func quote(_ s: String) -> String {
-        var out = "\""
-        for unit in s.unicodeScalars {
-            switch unit {
-            case "\"": out += "\\\""
-            case "\\": out += "\\\\"
-            case "\u{08}": out += "\\b"
-            case "\u{0C}": out += "\\f"
-            case "\n": out += "\\n"
-            case "\r": out += "\\r"
-            case "\t": out += "\\t"
-            case _ where unit.value < 0x20:
-                let hex = String(unit.value, radix: 16)
-                out += "\\u" + String(repeating: "0", count: 4 - hex.count) + hex
-            default: out.unicodeScalars.append(unit)
-            }
-        }
-        return out + "\""
-    }
-
-    /// Number.prototype.toString for a finite double, from Swift's shortest round-trip digits.
-    static func jsNumber(_ value: Double) -> String {
-        guard value.isFinite else { return "null" }
-        if value == 0 { return "0" }
-        let negative = value < 0
-        let text = "\(abs(value))"
-        let parts = text.split(separator: "e", maxSplits: 1)
-        let mantissa = String(parts[0])
-        let exponent = parts.count > 1 ? Int(parts[1])! : 0
-        let pieces = mantissa.split(separator: ".", omittingEmptySubsequences: false)
-        let whole = String(pieces[0]), fraction = pieces.count > 1 ? String(pieces[1]) : ""
-        var digits = whole + fraction
-        // n: where the decimal point sits relative to the first significant digit.
-        var n = whole.count + exponent
-        while digits.hasPrefix("0") {
-            digits.removeFirst()
-            n -= 1
-        }
-        while digits.hasSuffix("0") { digits.removeLast() }
-        let k = digits.count
-        let body: String
-        if k <= n, n <= 21 {
-            body = digits + String(repeating: "0", count: n - k)
-        } else if 0 < n, n <= 21 {
-            body = String(digits.prefix(n)) + "." + String(digits.dropFirst(n))
-        } else if -6 < n, n <= 0 {
-            body = "0." + String(repeating: "0", count: -n) + digits
-        } else {
-            let e = n - 1
-            let sign = e < 0 ? "-" : "+"
-            let lead = k == 1 ? digits : String(digits.prefix(1)) + "." + String(digits.dropFirst())
-            body = lead + "e" + sign + String(abs(e))
-        }
-        return negative ? "-" + body : body
     }
 }
 

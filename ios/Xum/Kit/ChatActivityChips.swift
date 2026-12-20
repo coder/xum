@@ -388,12 +388,8 @@ struct Watcher: Hashable, Identifiable, Sendable {
         running = json["running"]?.bool ?? false
         stopping = json["stopping"]?.bool ?? false
         failures = Int(json["failures"]?.double ?? 0)
-        nextRunAt = Self.date(json["nextRunAt"])
-        expiresAt = Self.date(json["expiresAt"])
-    }
-
-    private static func date(_ v: JSONValue?) -> Date? {
-        v?.string.flatMap { ISO8601DateFormatter.xum.date(from: $0) ?? ISO8601DateFormatter.xumWhole.date(from: $0) }
+        nextRunAt = json["nextRunAt"]?.string.flatMap(XumTimestamp.parse)
+        expiresAt = json["expiresAt"]?.string.flatMap(XumTimestamp.parse)
     }
 
     var badge: WatcherBadge {

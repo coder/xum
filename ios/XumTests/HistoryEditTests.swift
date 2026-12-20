@@ -6,6 +6,7 @@ import Testing
 /// buildHistoryEditPrecondition (src/common/utils/history/editTruncation.ts) run on the same rows.
 @MainActor
 struct HistoryEditTests {
+    private let sendOptions: [String: JSONValue] = ["model": "m", "agentId": "exec"]
     private static let rowsJSON = #"""
     [
      {"id": "u0", "role": "user", "parts": [{"type": "text", "text": "first"}], "metadata": {"historySequence": 0}},
@@ -42,10 +43,11 @@ struct HistoryEditTests {
 
     @Test func numbersAndKeysPrintAsJavaScriptPrintsThem() {
         let cases: [(Double, String)] = [(1e21, "1e+21"), (1e-7, "1e-7"), (1e16, "10000000000000000"), (0.5, "0.5"), (-3, "-3"),
-                                         (123456789.125, "123456789.125"), (0, "0"), (1e-6, "0.000001"), (2.5e-8, "2.5e-8"), (1.5e300, "1.5e+300")]
-        for (value, js) in cases { #expect(HistoryEdit.jsNumber(value) == js) }
+                                         (123456789.125, "123456789.125"), (0, "0"), (1e-6, "0.000001"), (2.5e-8, "2.5e-8"), (1.5e300, "1.5e+300"),
+                                         (0.1 + 0.2, "0.30000000000000004"), (100, "100"), (-2.5, "-2.5"), (123_456_789_012, "123456789012")]
+        for (value, js) in cases { #expect(JSONValue.jsNumber(value) == js) }
         let object: JSONValue = ["b": 1, "a": 2, "10": 3, "9": 4, "Z": 5, "é": 6, "01": 7]
-        #expect(HistoryEdit.stableStringify(object) == #"{"9":4,"10":3,"01":7,"Z":5,"a":2,"b":1,"é":6}"#)
+        #expect(object.jsStringify() == #"{"9":4,"10":3,"01":7,"Z":5,"a":2,"b":1,"é":6}"#)
     }
 
     // MARK: - The edit in the chat
@@ -94,7 +96,7 @@ struct HistoryEditTests {
         #expect(s.draft.visibleAttachments.map(\.filename) == ["a.png"])
 
         s.draft.setText("rewritten")
-        let send = Task { try await s.send(s.draft.text, attachments: s.draft.visibleAttachments, model: "m", agentId: "exec", thinking: nil) }
+        let send = Task { try await s.send(s.draft.text, attachments: s.draft.visibleAttachments, options: sendOptions) }
         await settle()
         #expect(s.draft.text.isEmpty)
         server.finishSend()
@@ -116,7 +118,7 @@ struct HistoryEditTests {
         let s = await store(server)
         s.beginEdit(try message(s, "u0"))
         s.draft.setText("again")
-        let send = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        let send = Task { try await s.send(s.draft.text, options: sendOptions) }
         await settle()
         server.finishSend()
         try await send.value
@@ -126,7 +128,7 @@ struct HistoryEditTests {
         #expect(s.notSent?.reason == HistoryEdit.historyChanged)
 
         // No unfenced send while the fence is gone.
-        try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil)
+        try await s.send(s.draft.text, options: sendOptions)
         #expect(server.bodies("workspace/sendMessage").count == 1)
 
         // The re-read transcript holds a new row: the fence covers it.
@@ -137,7 +139,7 @@ struct HistoryEditTests {
         #expect(s.editing?.precondition?["newestMessageId"] == "u9")
 
         server.failures = [:]
-        let resend = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        let resend = Task { try await s.send(s.draft.text, options: sendOptions) }
         await settle()
         server.finishSend()
         try await resend.value
@@ -153,7 +155,7 @@ struct HistoryEditTests {
         s.draft.setText("before")
         s.beginEdit(try message(s, "u1"))
         s.draft.setText("my edit")
-        let send = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        let send = Task { try await s.send(s.draft.text, options: sendOptions) }
         await settle()
         server.finishSend()
         try await send.value
@@ -223,13 +225,13 @@ struct HistoryEditTests {
         s.draft.setText("rewritten")
         final class Took { var taken = false }
         let took = Took()
-        let edit = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil, taken: { took.taken = true }) }
+        let edit = Task { try await s.send(s.draft.text, options: sendOptions, taken: { took.taken = true }) }
         await settle()
         // Taken while its request still waits for the turn's end: the composer can send again.
         #expect(s.editing == nil && took.taken)
 
         s.draft.setText("follow-up")
-        let followUp = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        let followUp = Task { try await s.send(s.draft.text, options: sendOptions) }
         await settle()
         server.finishSend()
         try await edit.value
@@ -245,7 +247,7 @@ struct HistoryEditTests {
         let s = await store(server)
         s.beginEdit(try message(s, "u0"))
         s.draft.setText("again")
-        let send = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        let send = Task { try await s.send(s.draft.text, options: sendOptions) }
         await settle()
         server.finishSend()
         try await send.value
@@ -269,7 +271,7 @@ struct HistoryEditTests {
         s.draft.setText("before")
         s.beginEdit(try message(s, "u0"))
         s.draft.setText("rewritten")
-        let send = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        let send = Task { try await s.send(s.draft.text, options: sendOptions) }
         await settle()
         let sendId = try #require(server.bodies("workspace/sendMessage").first?["options"]?["sendId"]?.string)
         server.statuses[sendId] = "accepted"
@@ -284,7 +286,7 @@ struct HistoryEditTests {
         let s = await store(server)
         s.beginEdit(try message(s, "u1"))
         s.draft.setAttachments([])
-        let send = Task { try await s.send(s.draft.text, attachments: s.draft.visibleAttachments, model: "m", agentId: "exec", thinking: nil) }
+        let send = Task { try await s.send(s.draft.text, attachments: s.draft.visibleAttachments, options: sendOptions) }
         await settle()
         server.finishSend()
         try await send.value
@@ -297,7 +299,7 @@ struct HistoryEditTests {
         let s = await store(server)
         s.beginEdit(try message(s, "u0"))
         #expect(s.editing?.crossesBoundary == false)
-        let send = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        let send = Task { try await s.send(s.draft.text, options: sendOptions) }
         await settle()
         server.finishSend()
         try await send.value
@@ -328,7 +330,7 @@ struct HistoryEditTests {
         server.failures["workspace/sendMessage"] = APIError.rejected("history-changed")
         let s = await store(server)
         s.beginEdit(try message(s, "u0"))
-        let send = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        let send = Task { try await s.send(s.draft.text, options: sendOptions) }
         await settle()
         server.finishSend()
         try await send.value

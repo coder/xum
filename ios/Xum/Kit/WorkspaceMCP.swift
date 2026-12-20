@@ -75,7 +75,6 @@ struct WorkspaceMCPOverrides: Equatable {
 @MainActor
 @Observable
 final class WorkspaceMCPEditor {
-    typealias Call = @MainActor (String, JSONValue?) async throws -> JSONValue
 
     let workspaceId: String
     let projectPath: String
@@ -91,9 +90,9 @@ final class WorkspaceMCPEditor {
     private(set) var tools: [String: [String]] = [:]
     private(set) var fetching: Set<String> = []
 
-    @ObservationIgnored private let call: Call
+    @ObservationIgnored private let call: RPCCall
 
-    init(workspaceId: String, projectPath: String, call: @escaping Call) {
+    init(workspaceId: String, projectPath: String, call: @escaping RPCCall) {
         self.workspaceId = workspaceId
         self.projectPath = projectPath
         self.call = call

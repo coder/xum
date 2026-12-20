@@ -27,11 +27,8 @@ extension AppModel {
     /// Server menu subtitle: the counts for the current server, else the status label.
     func menuLine(for id: String) -> String {
         let status = servers.shownStatus(id)
-        if status.isConnected, let counts = countsLine(for: id), counts != "nothing running" { return counts }
-        if status.isConnected, let counts = countsLine(for: id) {
-            return servers.server(id)?.isDemo == true ? counts : "\(status.label) · \(counts)"
-        }
-        return status.label
+        guard status.isConnected, let counts = countsLine(for: id) else { return status.label }
+        return counts == "nothing running" && !inDemo ? "\(status.label) · \(counts)" : counts
     }
 }
 
@@ -43,7 +40,7 @@ struct StatusMark: View {
     var body: some View {
         Group {
             switch status {
-            case .checking:
+            case .checking, .workspaceStarting:
                 ProgressView().controlSize(.mini).frame(width: size + 4, height: size + 4)
             case .connected(_, _, let degraded):
                 Circle().fill(degraded ? XumColor.warning : XumColor.success).frame(width: size, height: size)
@@ -53,8 +50,6 @@ struct StatusMark: View {
                 Circle().strokeBorder(XumColor.destructive, lineWidth: 1.5).frame(width: size + 1, height: size + 1)
             case .workspaceStopped:
                 Image(systemName: "stop.circle").font(.system(size: size + 3, weight: .semibold)).foregroundStyle(XumColor.warning)
-            case .workspaceStarting:
-                ProgressView().controlSize(.mini).frame(width: size + 4, height: size + 4)
             }
         }
         .accessibilityElement()

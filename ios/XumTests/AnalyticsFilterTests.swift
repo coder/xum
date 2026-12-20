@@ -46,17 +46,14 @@ nonisolated private final class AnalyticsConfigBackend: @unchecked Sendable {
 }
 
 /// The analytics sheet's writes reach the server's shared preferences even when Settings never
-/// opened on it (AppModel.serverConfig ignores a snapshot whose loadedServerID does not match).
+/// opened on it.
 @MainActor
 private func analyticsModel(_ answer: @escaping @Sendable (URLRequest) -> (Int, String)) -> AppModel {
     let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
     try? Data(#"[{"id":"a","name":"A","baseURL":"http://a.test/","tokenLast4":"oken","addedAt":786000000}]"#.utf8).write(to: file)
     let secrets = MemorySecrets()
     secrets.items["a"] = "token"
-    let net = HTTPTransport { req in
-        let (code, body) = answer(req)
-        return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
-    }
+    let net = fakeNet { answer($0) }
     let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
                             transport: net, routeClients: true)
     store.currentID = "a"
@@ -68,14 +65,14 @@ struct AppModelAnalyticsPreferenceTests {
     @Test func aFilterWriteTakesEffectBeforeSettingsOpened() async {
         let backend = AnalyticsConfigBackend()
         let m = analyticsModel(backend.answer)
-        #expect(m.serverSettings.loadedServerID != m.servers.currentID)
+        #expect(m.serverConfig == nil)
 
         await m.setAnalyticsPreference("analyticsTimeRange", .string("90d"))
         let patch = backend.recorded().compactMap { $0 }.last
         #expect(patch?["ui"]?["analyticsTimeRange"] == .string("90d"))
         #expect(AnalyticsPreferences.timeRange(m.serverConfig) == .days90,
                 "the write lands in the config the sheet reads, with no Settings round-trip")
-        #expect(m.serverSettings.loadedServerID == m.servers.currentID)
+        #expect(m.serverConfig != nil)
     }
 }
 
@@ -97,10 +94,7 @@ private func refusingAnalyticsModel() -> AppModel {
     try? Data(#"[{"id":"a","name":"A","baseURL":"http://a.test/","tokenLast4":"oken","addedAt":786000000}]"#.utf8).write(to: file)
     let secrets = MemorySecrets()
     secrets.items["a"] = "token"
-    let net = HTTPTransport { req in
-        let (code, body) = RefusingAnalyticsBackend().answer(req)
-        return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
-    }
+    let net = fakeNet { RefusingAnalyticsBackend().answer($0) }
     let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
                             transport: net, routeClients: true)
     store.currentID = "a"

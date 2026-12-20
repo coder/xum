@@ -3,7 +3,7 @@ import Foundation
 /// Ports of the web's model identity and route resolution, over `providers.getConfig` and the
 /// `routePriority`/`routeOverrides` of `config.getConfig`. Each function names the TypeScript one
 /// it mirrors; where the two disagree, the web is the reference.
-nonisolated enum ProviderKind: Sendable { case direct, gateway, local }
+nonisolated enum ProviderKind: Sendable { case direct, gateway, local, custom }
 
 nonisolated struct ProviderDefinition: Sendable {
     let displayName: String
@@ -42,6 +42,8 @@ nonisolated enum ProviderDefinitions {
             "ollama": ProviderDefinition(displayName: "Ollama", kind: .local),
         ]
     }()
+
+    static func displayName(_ provider: String) -> String { all[provider]?.displayName ?? provider }
 
     static var gateways: [String] { order.filter { all[$0]?.kind == .gateway } }
 
@@ -373,7 +375,7 @@ nonisolated struct ProviderRouting {
         let p = Self.parse(model)
         var routes: [AvailableRoute] = ProviderDefinitions.gateways.compactMap { g in
             guard let id = resolveGatewayModelId(g, p.origin, p.originModelId), isGatewayModelAccessible(g, id) else { return nil }
-            return AvailableRoute(route: g, displayName: ProviderDefinitions.all[g]?.displayName ?? g, isConfigured: isConfigured(g))
+            return AvailableRoute(route: g, displayName: ProviderDefinitions.displayName(g), isConfigured: isConfigured(g))
         }
         if let def = ProviderDefinitions.all[p.origin], def.kind != .gateway || isGatewayModelAccessible(p.origin, p.originModelId) {
             routes.append(AvailableRoute(route: "direct", displayName: "Direct (\(def.displayName))", isConfigured: isConfigured(p.origin)))

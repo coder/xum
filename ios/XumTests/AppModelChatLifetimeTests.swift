@@ -85,10 +85,7 @@ struct AppModelChatLifetimeTests {
         let secrets = MemorySecrets()
         secrets.items["a"] = "token"
         secrets.items["b"] = "token"
-        let net = HTTPTransport { req in
-            let (code, body) = await backend.answer(req)
-            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
-        }
+        let net = fakeNet { await backend.answer($0) }
         let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
                                 transport: net, routeClients: true)
         store.currentID = "a"
@@ -186,10 +183,9 @@ struct AppModelChatLifetimeTests {
     @Test func aSideChatGoneElsewhereClosesItsLocalTracesWithoutARemove() async throws {
         let backend = Backend()
         let m = model(backend)
-        ComposerChoiceMemory.picks["w1"] = ComposerChoiceMemory.Choice(agent: "exec", model: nil, thinking: .medium)
-        defer { ComposerChoiceMemory.picks = [:] }
+        m.composerChoices.picks["w1"] = ComposerChoiceMemory.Choice(agent: "exec", model: nil, thinking: .medium)
         let side = try await m.openSideChat(from: "w1")
-        #expect(ComposerChoiceMemory.picks["side1"] != nil)
+        #expect(m.composerChoices.picks["side1"] != nil)
         let opened = try #require(m.chatStore("side1"))
         // The server dropped it, as the web's tab close does: a metadata event without one.
         m.list?.applyMetadata(["type": "update", "workspaceId": "side1"])
@@ -197,7 +193,7 @@ struct AppModelChatLifetimeTests {
 
         m.sideChatDropped(side)
         #expect(backend.removeRequests.isEmpty)
-        #expect(ComposerChoiceMemory.picks["side1"] == nil)
+        #expect(m.composerChoices.picks["side1"] == nil)
         #expect(m.chatStore("side1") !== opened)
     }
 
@@ -217,26 +213,26 @@ struct AppModelChatLifetimeTests {
         let backend = Backend()
         let m = model(backend)
         backend.setDefaultIsolation(["project": "local", "workspace": "none"])
-        try await m.createFromTrunk(projectPath: "/p/app", message: nil, model: "anthropic:claude-opus-4-5", agentId: "exec", thinking: .medium)
+        try await m.createFromTrunk(projectPath: "/p/app", send: nil)
         #expect(backend.createRequests.last?["runtimeConfig"] == ["type": "local"])
         #expect(m.path == ["new1"])
 
         backend.setDefaultIsolation(["project": "local", "workspace": "docker"])
         await #expect(throws: APIError.self) {
-            try await m.createFromTrunk(projectPath: "/p/app", message: nil, model: "anthropic:claude-opus-4-5", agentId: "exec", thinking: .medium)
+            try await m.createFromTrunk(projectPath: "/p/app", send: nil)
         }
         #expect(backend.createRequests.count == 1)
 
         // An inherited default is unknown until the server's config loads.
         backend.setDefaultIsolation(.null)
         await #expect(throws: APIError.self) {
-            try await m.createFromTrunk(projectPath: "/p/app", message: nil, model: "anthropic:claude-opus-4-5", agentId: "exec", thinking: .medium)
+            try await m.createFromTrunk(projectPath: "/p/app", send: nil)
         }
         #expect(backend.createRequests.count == 1)
 
         backend.setProjectsDown(true)
         await #expect(throws: APIError.self) {
-            try await m.createFromTrunk(projectPath: "/p/app", message: nil, model: "anthropic:claude-opus-4-5", agentId: "exec", thinking: .medium)
+            try await m.createFromTrunk(projectPath: "/p/app", send: nil)
         }
         #expect(backend.createRequests.count == 1)
     }

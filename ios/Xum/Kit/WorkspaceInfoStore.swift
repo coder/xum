@@ -1,176 +1,5 @@
 import Foundation
 import Observation
-import UniformTypeIdentifiers
-
-/// Token and cost totals of one model (`workspace.getSessionUsage` byModel entry).
-struct ModelUsage: Identifiable, Hashable, Sendable {
-    struct Bucket: Hashable, Sendable { var tokens: Int; var cost: Double? }
-    var id: String { model }
-    var model: String
-    var input: Bucket
-    var cached: Bucket
-    var cacheCreate: Bucket
-    var output: Bucket
-    var reasoning: Bucket
-    var hasUnknownCosts: Bool
-
-    var buckets: [(String, Bucket)] {
-        [("Input", input), ("Cached", cached), ("Cache write", cacheCreate), ("Output", output), ("Reasoning", reasoning)]
-    }
-    var totalTokens: Int { buckets.reduce(0) { $0 + $1.1.tokens } }
-    var cost: Double { buckets.reduce(0) { $0 + ($1.1.cost ?? 0) } }
-
-    mutating func add(_ o: ModelUsage) {
-        func sum(_ a: Bucket, _ b: Bucket) -> Bucket {
-            Bucket(tokens: a.tokens + b.tokens, cost: a.cost == nil && b.cost == nil ? nil : (a.cost ?? 0) + (b.cost ?? 0))
-        }
-        input = sum(input, o.input)
-        cached = sum(cached, o.cached)
-        cacheCreate = sum(cacheCreate, o.cacheCreate)
-        output = sum(output, o.output)
-        reasoning = sum(reasoning, o.reasoning)
-        hasUnknownCosts = hasUnknownCosts || o.hasUnknownCosts
-    }
-
-    init(model: String, json j: JSONValue) {
-        func bucket(_ k: String) -> Bucket { Bucket(tokens: j[k]?["tokens"]?.int ?? 0, cost: j[k]?["cost_usd"]?.double) }
-        self.model = model
-        input = bucket("input")
-        cached = bucket("cached")
-        cacheCreate = bucket("cacheCreate")
-        output = bucket("output")
-        reasoning = bucket("reasoning")
-        hasUnknownCosts = j["hasUnknownCosts"]?.bool ?? false
-    }
-
-    /// A running turn's usage (a `usage-delta`'s cumulative usage, split as readUsageTokens
-    /// splits it), unpriced: iOS has no price table.
-    init(model: String, streamUsage u: JSONValue, providerMetadata meta: JSONValue?) {
-        let cached = u["cachedInputTokens"]?.int ?? u["inputTokenDetails"]?["cacheReadTokens"]?.int ?? 0
-        let write = meta?["anthropic"]?["cacheCreationInputTokens"]?.int ?? u["inputTokenDetails"]?["cacheWriteTokens"]?.int ?? 0
-        let reasoning = u["reasoningTokens"]?.int ?? u["outputTokenDetails"]?["reasoningTokens"]?.int
-            ?? meta?["openai"]?["reasoningTokens"]?.int ?? 0
-        let output = u["outputTokens"]?.int ?? 0
-        self.model = model
-        input = Bucket(tokens: max(0, (u["inputTokens"]?.int ?? 0) - cached - write), cost: nil)
-        self.cached = Bucket(tokens: cached, cost: nil)
-        cacheCreate = Bucket(tokens: write, cost: nil)
-        self.output = Bucket(tokens: output >= reasoning ? output - reasoning : output, cost: nil)
-        self.reasoning = Bucket(tokens: reasoning, cost: nil)
-        hasUnknownCosts = true
-    }
-}
-
-/// What fills the context (`tokenizer.calculateStats`): token consumers and the files the file
-/// tools read, each a share of `totalTokens`.
-struct ContextBreakdown: Hashable, Sendable {
-    struct Consumer: Hashable, Sendable {
-        var name: String
-        var tokens: Int
-        var percentage: Double
-        /// Tool definitions versus the calls themselves, when the server splits them.
-        var fixedTokens: Int?
-        var variableTokens: Int?
-    }
-    struct File: Hashable, Sendable { var path: String; var tokens: Int }
-
-    var consumers: [Consumer]
-    var files: [File]
-    var totalTokens: Int
-
-    init(json j: JSONValue) {
-        consumers = (j["consumers"]?.array ?? []).compactMap { c in
-            guard let name = c["name"]?.string else { return nil }
-            return Consumer(name: name, tokens: c["tokens"]?.int ?? 0, percentage: c["percentage"]?.double ?? 0,
-                            fixedTokens: c["fixedTokens"]?.int, variableTokens: c["variableTokens"]?.int)
-        }
-        files = (j["topFilePaths"]?.array ?? []).compactMap { f in
-            f["path"]?.string.map { File(path: $0, tokens: f["tokens"]?.int ?? 0) }
-        }
-        totalTokens = j["totalTokens"]?.int ?? 0
-    }
-
-    var isEmpty: Bool { totalTokens == 0 }
-}
-
-/// What compaction attaches to the next message (`workspace.getPostCompactionState`): the plan
-/// and the tracked file diffs, minus the items the user excluded (`plan`, `file:<path>`).
-struct PostCompactionState: Hashable, Sendable {
-    static let planItem = "plan"
-    static func fileItem(_ path: String) -> String { "file:" + path }
-
-    var planPath: String?
-    var trackedFilePaths: [String]
-    var excluded: Set<String>
-
-    init(json j: JSONValue) {
-        planPath = j["planPath"]?.string
-        trackedFilePaths = (j["trackedFilePaths"]?.array ?? []).compactMap(\.string)
-        excluded = Set((j["excludedItems"]?.array ?? []).compactMap(\.string))
-    }
-
-    var isEmpty: Bool { planPath == nil && trackedFilePaths.isEmpty }
-}
-
-/// Prompt-cache health of the session (cacheHealth.ts getCacheHealth over the session buckets).
-struct CacheHealth: Hashable, Sendable {
-    /// Cache reads over all prompt tokens; nil without prompt tokens.
-    var readRatio: Double?
-    var writeTokens: Int
-    /// What the cache writes cost; nil when a bucket that wrote to the cache is unpriced.
-    var rewriteCost: Double?
-
-    /// nil when no bucket touched a prompt cache: most providers report none, and a 0% read
-    /// share would be noise (getSessionCacheHealth).
-    init?(parts: [ModelUsage]) {
-        guard parts.contains(where: { $0.cached.tokens + $0.cacheCreate.tokens > 0 }) else { return nil }
-        var uncached = 0, read = 0, write = 0
-        var cost: Double? = 0
-        for p in parts {
-            uncached += p.input.tokens
-            read += p.cached.tokens
-            write += p.cacheCreate.tokens
-            guard p.cacheCreate.tokens > 0 else { continue }
-            let c = p.hasUnknownCosts ? nil : p.cacheCreate.cost
-            cost = cost.flatMap { total in c.map { total + $0 } }
-        }
-        let prompt = uncached + read + write
-        readRatio = prompt > 0 ? Double(read) / Double(prompt) : nil
-        writeTokens = write
-        rewriteCost = cost
-    }
-}
-
-/// A file the Artifacts tab lists: a workspace artifact, a pinned checkout file, or a read-only
-/// shelf copy (the web's selection scopes "artifact", "pinned" and "shelf").
-struct ArtifactEntry: Identifiable, Hashable, Sendable {
-    enum Source: Hashable, Sendable {
-        case workspace
-        case pinned
-        case shelf(scope: String, name: String, pinnedAtMs: Double, pinnedByAgent: Bool)
-    }
-
-    var id: String {
-        switch source {
-        case .workspace: "a\u{0}" + path
-        case .pinned: "p\u{0}" + path
-        case .shelf(let scope, let name, _, _): "s\u{0}\(scope)\u{0}\(name)"
-        }
-    }
-    var path: String
-    var kind: String
-    /// nil for a pinned file that is missing right now.
-    var size: Int?
-    var modified: Date?
-    var source: Source = .workspace
-}
-
-enum ArtifactContent: Sendable {
-    case text(String)
-    case image(Data)
-    case tooLarge(Int)
-    case binary
-}
 
 struct ChangedFile: Identifiable, Hashable, Sendable {
     var id: String { path }
@@ -189,12 +18,32 @@ struct ChangedFile: Identifiable, Hashable, Sendable {
     var shownFolder: String { ReviewNote.oneLine((path as NSString).deletingLastPathComponent) }
 }
 
-/// The right-sidebar data of one workspace (desktop's Costs, Stats, Artifacts and Review tabs),
-/// loaded on demand while the info panel is visible.
+/// One workspace's sidebar. Tabs load on demand while the info panel is visible.
 @Observable
 final class WorkspaceInfoStore {
     let workspaceId: String
     private let client: APIClient
+
+    nonisolated static let artifactsDisabled = "Artifacts are disabled"
+    let artifacts: ArtifactStore
+    let workflows: WorkflowRunsStore
+    let reviewState: ReviewStateStore
+    let goals: GoalStore
+
+    init(workspaceId: String, client: APIClient, defaults: UserDefaults = .standard,
+         artifactWrites: ArtifactStateWrites = ArtifactStateWrites()) {
+        self.workspaceId = workspaceId
+        self.client = client
+        self.defaults = defaults
+        artifacts = ArtifactStore(workspaceId: workspaceId, client: client, writes: artifactWrites)
+        workflows = WorkflowRunsStore(workspaceId: workspaceId, client: client)
+        reviewState = ReviewStateStore(workspaceId: workspaceId, client: client)
+        goals = GoalStore(workspaceId: workspaceId, client: client)
+    }
+
+    private var ws: JSONValue { ["workspaceId": .string(workspaceId)] }
+
+    // MARK: - Stats
 
     private(set) var usage: [ModelUsage] = []
     private(set) var contextModel: String?
@@ -237,45 +86,13 @@ final class WorkspaceInfoStore {
     private var contextBreakdownRun = 0
     private(set) var postCompaction: PostCompactionState?
     private(set) var postCompactionError: String?
+    private(set) var updatingExclusions = false
 
-    private(set) var artifacts: [ArtifactEntry] = []
-    /// Set when the server cannot list artifacts (experiment off, runtime without a scratch dir).
-    private(set) var artifactsUnavailable: String?
-    private(set) var artifactsLoaded = false
-    private(set) var pinnedFiles: [ArtifactEntry] = []
-    /// The project shelf, then the global shelf.
-    private(set) var shelfEntries: [ArtifactEntry] = []
-    /// False in multi-project workspaces, which have no project shelf.
-    private(set) var projectShelfAvailable = false
-
-    private(set) var changes: [ChangedFile] = []
-    private(set) var changesBase: String?
-    private(set) var changesError: String?
-    private(set) var changesLoaded = false
-
-    enum TimelineErrorKind: Equatable, Sendable { case subscription, pagination }
-    private(set) var timelineEvents: [TimelineEvent] = []
-    private(set) var timelineNextCursor: Int?
-    private(set) var timelineHasOlder = false
-    private(set) var timelineInitialized = false
-    private(set) var timelineLoadingOlder = false
-    private(set) var timelineError: String?
-    private(set) var timelineErrorKind: TimelineErrorKind?
-
-    let workflows: WorkflowRunsStore
-    let reviewState: ReviewStateStore
-    let goals: GoalStore
-
-    init(workspaceId: String, client: APIClient, defaults: UserDefaults = .standard) {
-        self.workspaceId = workspaceId
-        self.client = client
-        self.defaults = defaults
-        workflows = WorkflowRunsStore(workspaceId: workspaceId, client: client)
-        reviewState = ReviewStateStore(workspaceId: workspaceId, client: client)
-        goals = GoalStore(workspaceId: workspaceId, client: client)
+    func loadStats() async {
+        async let totals: Void = loadUsage()
+        await loadPostCompaction()
+        await totals
     }
-
-    private var ws: JSONValue { ["workspaceId": .string(workspaceId)] }
 
     var totalCost: Double { usage.reduce(0) { $0 + $1.cost } }
     var hasUnknownCosts: Bool { usage.contains(where: \.hasUnknownCosts) }
@@ -327,9 +144,12 @@ final class WorkspaceInfoStore {
         postCompaction = PostCompactionState(json: r)
     }
 
-    /// Sets each item to `excluded` in turn (the web's toggle-all loop). An item changes on
-    /// screen only once the server took it; a refusal leaves it and says why.
+    /// The server reads and rewrites one exclusions.json per item. Parallel calls can lose
+    /// earlier changes, so commit each success in order and stop at the first refusal.
     func setExcluded(_ items: [String], _ excluded: Bool) async {
+        guard !updatingExclusions else { return }
+        updatingExclusions = true
+        defer { updatingExclusions = false }
         postCompactionError = nil
         for item in items where postCompaction?.excluded.contains(item) != excluded {
             do {
@@ -346,16 +166,8 @@ final class WorkspaceInfoStore {
     /// Follows the timing snapshot stream until the calling task is cancelled, reconnecting
     /// with backoff when it drops.
     func followTiming() async {
-        var backoff: UInt64 = 1
-        while !Task.isCancelled {
-            do {
-                for try await ev in client.subscribe("workspace/stats/subscribe", ws) {
-                    backoff = 1
-                    timing = WorkspaceStats(json: ev)
-                }
-            } catch {}
-            try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
-            backoff = min(backoff * 2, 15)
+        await resilientSubscribe("workspace/stats/subscribe", open: { client.subscribe($0, ws) }) { event in
+            timing = WorkspaceStats(json: event)
         }
     }
 
@@ -372,166 +184,12 @@ final class WorkspaceInfoStore {
         }
     }
 
-    nonisolated static let artifactsDisabled = "Artifacts are disabled"
-
-    func loadArtifacts() async {
-        async let pinned: Void = loadPinned()
-        async let shelf: Void = loadShelf()
-        let disabled = await loadArtifactList()
-        _ = await (pinned, shelf)
-        // A disabled experiment invalidates even the cached shelf. Wait for both parallel reads
-        // so a response that started before the toggle cannot put those rows back.
-        if disabled {
-            artifacts = []
-            shelfEntries = []
-            pinnedFiles = []
-            projectShelfAvailable = false
-        }
-    }
-
-    private func loadArtifactList() async -> Bool {
-        defer { artifactsLoaded = true }
-        do {
-            let r = try await client.call("artifacts/list", ws)
-            if r["data"]?["available"]?.bool == false {
-                artifactsUnavailable = r["data"]?["reason"]?.string ?? "Artifacts are not available"
-            } else {
-                artifactsUnavailable = nil
-                artifacts = (r["data"]?["entries"]?.array ?? []).compactMap { e in
-                    guard let p = e["path"]?.string else { return nil }
-                    return ArtifactEntry(path: p, kind: e["kind"]?.string ?? "text", size: e["size"]?.int ?? 0,
-                                         modified: Date(timeIntervalSince1970: (e["modifiedMs"]?.double ?? 0) / 1000))
-                }
-            }
-        } catch {
-            let message = APIError.plainMessage(error) ?? error.localizedDescription
-            if message == Self.artifactsDisabled {
-                artifactsUnavailable = "Artifacts are turned off on this server. Turn on the Artifacts experiment in Xum's Settings → Experiments."
-                return true
-            }
-            artifactsUnavailable = message
-        }
-        return false
-    }
-
-    /// A failed listing keeps the files already listed, as the web does, so an open one stays.
-    private func loadPinned() async {
-        guard let d = try? await client.call("artifacts/listPinned", ws)["data"] else { return }
-        pinnedFiles = (d["files"]?.array ?? []).compactMap { f in
-            guard let p = f["path"]?.string else { return nil }
-            return ArtifactEntry(path: p, kind: f["kind"]?.string ?? "text", size: f["size"]?.int,
-                                 modified: f["modifiedMs"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }, source: .pinned)
-        }
-    }
-
-    private func loadShelf() async {
-        guard let d = try? await client.call("artifacts/listShelf", ws)["data"] else { return }
-        let project = d["project"]
-        projectShelfAvailable = project?["available"]?.bool == true
-        shelfEntries = ((project?["entries"]?.array ?? []) + (d["global"]?.array ?? [])).compactMap { e in
-            guard let scope = e["scope"]?.string, let name = e["name"]?.string, let file = e["file"]?.string,
-                  let pinnedAt = e["pinnedAtMs"]?.double else { return nil }
-            return ArtifactEntry(path: file, kind: e["kind"]?.string ?? "text", size: e["size"]?.int,
-                                 modified: Date(timeIntervalSince1970: pinnedAt / 1000),
-                                 source: .shelf(scope: scope, name: name, pinnedAtMs: pinnedAt, pinnedByAgent: e["pinnedBy"]?.string == "agent"))
-        }
-    }
-
-    /// Text of the last artifact read, for the preview's share button.
-    private(set) var lastReadText: String?
-
-    /// The artifact as a real named file for the share sheet (#8555): the entry's own name with
-    /// its extension's type, over the text the preview read. nil while there is no text to share.
-    func shareFile(for entry: ArtifactEntry) -> URL? {
-        guard let text = lastReadText else { return nil }
-        let name = (entry.path as NSString).lastPathComponent
-        let type = UTType(filenameExtension: (name as NSString).pathExtension) ?? .plainText
-        return ShareFile.make(data: Data(text.utf8), name: name, type: type)
-    }
-
-    func read(_ entry: ArtifactEntry) async throws -> ArtifactContent {
-        lastReadText = nil
-        let r: JSONValue
-        switch entry.source {
-        case .workspace: r = try await client.call("artifacts/read", ["workspaceId": .string(workspaceId), "path": .string(entry.path)])
-        case .pinned: r = try await client.call("artifacts/readPinned", ["workspaceId": .string(workspaceId), "path": .string(entry.path)])
-        case .shelf(let scope, let name, _, _):
-            r = try await client.call("artifacts/readShelf", ["workspaceId": .string(workspaceId), "scope": .string(scope), "name": .string(name)])
-        }
-        guard let d = r["data"] else { throw APIError.decoding }
-        switch d["status"]?.string {
-        case "too_large": return .tooLarge(d["size"]?.int ?? 0)
-        case "binary": return .binary
-        default:
-            let content = d["content"]?.string ?? ""
-            if d["encoding"]?.string == "base64" { return .image(Data(base64Encoded: content) ?? Data()) }
-            lastReadText = content
-            return .text(content)
-        }
-    }
-
-    /// Copies the artifact's current bytes to the project or global shelf.
-    func pinToShelf(_ path: String, scope: String) async throws {
-        _ = try await client.call("artifacts/pinToShelf", ["workspaceId": .string(workspaceId), "path": .string(path), "scope": .string(scope)])
-        await loadShelf()
-    }
-
-    /// `expectedPinnedAtMs` keeps an entry that was pinned again since it was listed.
-    func unpinShelf(_ entry: ArtifactEntry) async throws {
-        guard case .shelf(let scope, let name, let pinnedAt, _) = entry.source else { return }
-        _ = try await client.call("artifacts/unpinShelf", ["workspaceId": .string(workspaceId), "scope": .string(scope),
-                                                            "name": .string(name), "expectedPinnedAtMs": .number(pinnedAt)])
-        await loadShelf()
-    }
-
-    // MARK: - Artifact interactions (window.xum)
-
-    /// One `setState` queue per artifact: one write in flight, a newer state replaces the queued
-    /// one, so writes cannot land out of order. Static, as the web keeps it at module scope: a
-    /// reopened preview (a new store too) must read only after the earlier writes landed.
-    private final class StateWrites {
-        var queued: JSONValue?
-        var running: Task<Void, Never>?
-    }
-    private static var stateWrites: [String: StateWrites] = [:]
-
-    /// Keyed by server too: two servers can hold the same workspace ID and path.
-    private func stateKey(_ path: String) -> String { [client.baseURL.absoluteString, workspaceId, path].joined(separator: "\u{0}") }
-
-    func setArtifactState(_ path: String, _ state: JSONValue) {
-        let key = stateKey(path)
-        let writes = Self.stateWrites[key] ?? StateWrites()
-        Self.stateWrites[key] = writes
-        writes.queued = state
-        guard writes.running == nil else { return }
-        let body: JSONValue = ["workspaceId": .string(workspaceId), "path": .string(path)]
-        writes.running = Task { [client] in
-            while let next = writes.queued {
-                writes.queued = nil
-                var request = body
-                if case .object(var o) = request { o["state"] = next; request = .object(o) }
-                // Best effort, as on the web: the page keeps its own copy.
-                _ = try? await client.call("artifacts/setState", request)
-            }
-            writes.running = nil
-            Self.stateWrites[key] = nil
-        }
-    }
-
-    /// The persisted `window.xum.state` (nil when none or the read failed).
-    func artifactState(_ path: String) async -> JSONValue? {
-        await Self.stateWrites[stateKey(path)]?.running?.value
-        let state = try? await client.call("artifacts/getState", ["workspaceId": .string(workspaceId), "path": .string(path)])["data"]?["state"]
-        return state?.isNull == true ? nil : state
-    }
-
-    func sendInteraction(_ path: String, text: String, data: JSONValue?) async throws {
-        var body: [String: JSONValue] = ["workspaceId": .string(workspaceId), "path": .string(path), "text": .string(text)]
-        if let data { body["data"] = data }
-        _ = try await client.call("artifacts/sendInteraction", .object(body))
-    }
-
     // MARK: - Changes (git, through executeBash like the desktop Review tab)
+
+    private(set) var changes: [ChangedFile] = []
+    private(set) var changesBase: String?
+    private(set) var changesError: String?
+    private(set) var changesLoaded = false
 
     /// Diff base (sets `$b`): the merge base with the project's review base when one is set (the
     /// desktop Review panel's `defaultBaseByProject`), else with origin's default branch
@@ -768,26 +426,8 @@ final class WorkspaceInfoStore {
 
     // MARK: - Branches (git, like the desktop BranchSelector)
 
-    /// The web caps what the selector shows: 100 local branches (one extra fetched to detect
-    /// truncation) and 50 per remote (+1 truncation probe, +2 for the `<remote>` and
-    /// `<remote>/HEAD` pseudo-refs the UI hides).
-    static let maxLocalBranches = 100
-    static let maxRemoteBranches = 50
-
-    /// The web's buildCheckoutCommand: `git checkout <target> --` as argv, so a branch name stays
-    /// an opaque argument, never shell text. A leading hyphen stays an option to git even after
-    /// `--` (a fetched remote can fabricate a ref like `origin/-f`, which would force-checkout),
-    /// so such a target is refused instead of executed.
-    static func checkoutArgs(_ target: String) -> [String]? {
-        guard !target.hasPrefix("-") else { return nil }
-        return ["checkout", target, "--"]
-    }
-
-    /// The web's buildRemoteBranchListCommand: the remote name is a single argv element that git
-    /// parses as a ref namespace.
-    static func remoteBranchArgs(_ remote: String, max: Int) -> [String] {
-        ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "--count=\(max + 3)", "refs/remotes/\(remote)"]
-    }
+    private static let maxLocalBranches = 100
+    private static let maxRemoteBranches = 50
 
     /// A remote row checks out its short name: git's dwim then creates the local branch.
     nonisolated static func shortRemoteBranch(_ ref: String) -> String {
@@ -807,24 +447,15 @@ final class WorkspaceInfoStore {
     private(set) var branchesLoading = false
     private(set) var isSwitchingBranch = false
     private(set) var checkoutError: String?
-    /// The probe could not tell (a transient runtime/IPC failure, the web's `repoState` unknown):
-    /// the picker shows this instead of an empty repository. A definitive non-git answer is not
-    /// an error.
     private(set) var branchError: String?
-    /// Remotes whose branch list was fetched while this picker stayed open; a reopened picker
-    /// clears it (the web resets its remote state when the popover closes).
     private var fetchedRemotes: Set<String> = []
 
-    /// A search needle matches a branch the picker's one way: an empty search matches every
-    /// branch (the web filters with `contains("")`, which Foundation answers false for), any
-    /// other one is a case-insensitive substring.
+    /// Unlike the web filter, Foundation's contains("") is false.
     nonisolated static func matchesBranchFilter(_ needle: String) -> (String) -> Bool {
         let lowered = needle.lowercased()
         return lowered.isEmpty ? { _ in true } : { $0.lowercased().contains(lowered) }
     }
 
-    /// The picker opens on this: a fresh remote state, a search reset of any stale error,
-    /// then the same commands the web runs.
     func openBranchPicker() async {
         fetchedRemotes = []
         remoteBranches = [:]
@@ -833,45 +464,38 @@ final class WorkspaceInfoStore {
         await loadBranches()
     }
 
-    func remotesFetched(_ remote: String) -> Bool { fetchedRemotes.contains(remote) }
-
-    /// One executeBash round trip with git's own success, output and error kept apart. nil is the
-    /// runtime/IPC layer failing (a thrown call), the web's `result.success` false. A response
-    /// without a `success` field is also a failure: only git's own answer says the command ran.
-    private func bashRaw(_ body: [String: JSONValue]) async -> (ok: Bool, output: String, error: String, transport: String?)? {
-        let r: JSONValue
-        do { r = try await client.call("workspace/executeBash", .object(body)) } catch {
-            return (ok: false, output: "", error: "", transport: APIError.plainMessage(error) ?? error.localizedDescription)
+    /// Keep git's own errors separate from a runtime failure: only git can tell us this
+    /// isn't a repository. Missing `success` is not a successful command.
+    private func branchCommand(_ script: String = "", args: [String]? = nil, timeout: Double = 5) async
+        -> (ok: Bool, output: String, error: String, transport: String?) {
+        var body: [String: JSONValue] = ["workspaceId": .string(workspaceId), "script": .string(script)]
+        if let args {
+            body["command"] = "git"
+            body["args"] = .array(args.map(JSONValue.string))
+            body["options"] = ["timeout_secs": .number(timeout)]
+        } else {
+            body["options"] = ["timeout_secs": .number(timeout), "cwdMode": "repo-root"]
         }
-        let result = r["data"] ?? r
-        return (result["success"]?.bool == true, result["output"]?.string ?? "", result["error"]?.string ?? "", nil)
+        do {
+            let r = try await client.call("workspace/executeBash", .object(body))
+            let result = r["data"] ?? r
+            return (result["success"]?.bool == true, result["output"]?.string ?? "", result["error"]?.string ?? "", nil)
+        } catch {
+            return (false, "", "", APIError.plainMessage(error) ?? error.localizedDescription)
+        }
     }
 
-    private func scriptBody(_ script: String, timeout: Double) -> [String: JSONValue] {
-        ["workspaceId": .string(workspaceId), "script": .string(script),
-         "options": .object(["timeout_secs": .number(timeout), "cwdMode": .string("repo-root")])]
+    private func branchLines(_ output: String) -> [String] {
+        output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
-    private func argvBody(_ command: String, _ args: [String], timeout: Double) -> [String: JSONValue] {
-        ["workspaceId": .string(workspaceId), "script": .string(""), "command": .string(command),
-         "args": .array(args.map(JSONValue.string)), "options": .object(["timeout_secs": .number(timeout)])]
-    }
-
-    /// Explicit opens may wake a stopped runtime, so the probe distinguishes a definitive "not a
-    /// git repository" from a transient failure (the web's repoState unknown keeps the old state).
-    /// Waking is deliberate and matches the web BranchSelector, whose fetchLocalBranches runs on
-    /// the popover's open with no runtime check: a stopped devcontainer starts (executeBash calls
-    /// ensureReady) because the user asked for its branches, so this asks no
-    /// `workspace/getRuntimeStatuses` first. Only the picker's open runs these commands: opening
-    /// Workspace Info itself must not wake the runtime, so the Branch row shows the workspace's
-    /// metadata name until then, like the web's overview row.
+    /// executeBash wakes a stopped runtime. Like the web, probe only on an explicit picker open,
+    /// never on a Stats refresh, and keep the last good list on transient failures.
     func loadBranches() async {
         branchesLoading = true
         defer { branchesLoading = false }
-        guard let probe = await bashRaw(scriptBody("git rev-parse --is-inside-work-tree", timeout: 5)) else { return }
+        let probe = await branchCommand("git rev-parse --is-inside-work-tree")
         if let transport = probe.transport {
-            // The probe's answer is unknown, not that the workspace has no branches: keep the
-            // old lists and say why, like the web keeps its state on a failed probe.
             branchError = "Could not check the repository" + (transport.isEmpty ? "." : ": \(transport)")
             return
         }
@@ -888,78 +512,51 @@ final class WorkspaceInfoStore {
         } else {
             return
         }
-        async let current = bashRaw(scriptBody("git branch --show-current 2>/dev/null", timeout: 5))
-        async let locals = bashRaw(scriptBody("git branch --sort=-committerdate --format='%(refname:short)' 2>/dev/null | head -\(Self.maxLocalBranches + 1)", timeout: 5))
-        async let remoteList = bashRaw(scriptBody("git remote 2>/dev/null", timeout: 5))
+        async let current = branchCommand("git branch --show-current 2>/dev/null")
+        async let locals = branchCommand("git branch --sort=-committerdate --format='%(refname:short)' 2>/dev/null | head -\(Self.maxLocalBranches + 1)")
+        async let remoteList = branchCommand("git remote 2>/dev/null")
         let (c, l, rs) = await (current, locals, remoteList)
-
-        if let c, c.ok { setCurrentBranch(c.output) }
-        if let l, l.ok {
-            let list = l.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            var display = list
-            if let b = branch, !list.contains(b) { display.insert(b, at: 0) }
-            localBranchesTruncated = display.count > Self.maxLocalBranches
-            localBranches = localBranchesTruncated ? Array(display.prefix(Self.maxLocalBranches)) : display
+        if c.ok { branch = branchLines(c.output).first }
+        if l.ok {
+            var list = branchLines(l.output)
+            if let branch, !list.contains(branch) { list.insert(branch, at: 0) }
+            localBranchesTruncated = list.count > Self.maxLocalBranches
+            localBranches = Array(list.prefix(Self.maxLocalBranches))
         }
-        if let rs, rs.ok {
-            remotes = rs.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        }
-    }
-
-    private func setCurrentBranch(_ raw: String) {
-        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        branch = name.isEmpty ? nil : name
+        if rs.ok { remotes = branchLines(rs.output) }
     }
 
     func loadRemoteBranches(_ remote: String) async {
-        guard !fetchedRemotes.contains(remote) else { return }
-        fetchedRemotes.insert(remote)
-        guard let r = await bashRaw(argvBody("git", Self.remoteBranchArgs(remote, max: Self.maxRemoteBranches), timeout: 5)), r.ok else {
-            remoteBranches[remote] = []
-            remoteTruncated[remote] = false
-            return
-        }
-        let list = r.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && $0 != remote && $0 != "\(remote)/HEAD" }
-        let truncated = list.count > Self.maxRemoteBranches
-        remoteTruncated[remote] = truncated
-        remoteBranches[remote] = truncated ? Array(list.prefix(Self.maxRemoteBranches)) : list
+        guard fetchedRemotes.insert(remote).inserted else { return }
+        // Fetch one extra to detect truncation, plus the two pseudo-refs the picker hides.
+        let result = await branchCommand(args: ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)",
+                                                "--count=\(Self.maxRemoteBranches + 3)", "refs/remotes/\(remote)"])
+        let list = result.ok ? branchLines(result.output).filter { $0 != remote && $0 != "\(remote)/HEAD" } : []
+        remoteTruncated[remote] = list.count > Self.maxRemoteBranches
+        remoteBranches[remote] = Array(list.prefix(Self.maxRemoteBranches))
     }
 
-    /// The web's switchBranch: an equal target no-ops, a remote row drops its remote prefix, a
-    /// failure shows git's own text, and a success optimistically shows the new branch, then
-    /// refreshes the branch list and the loaded Changes tab.
     func checkoutBranch(_ target: String, isRemote: Bool = false) async {
-        let checkoutTarget = isRemote ? Self.shortRemoteBranch(target) : target
-        if checkoutTarget == branch { return }
-        guard let checkoutArgv = Self.checkoutArgs(checkoutTarget) else {
-            checkoutError = "Checkout failed"
-            return
-        }
+        let name = isRemote ? Self.shortRemoteBranch(target) : target
+        guard name != branch else { return }
+        // Even with argv, a remote can fabricate origin/-f and force checkout.
+        guard !name.hasPrefix("-") else { checkoutError = "Checkout failed"; return }
         isSwitchingBranch = true
         checkoutError = nil
         defer { isSwitchingBranch = false }
-        let r = await bashRaw(argvBody("git", checkoutArgv, timeout: 30))
-        if let r, r.ok {
-            branch = checkoutTarget
-            async let branches: Void = loadBranches()
-            if changesLoaded { await loadChanges() }
-            await branches
+        let r = await branchCommand(args: ["checkout", name, "--"], timeout: 30)
+        if r.ok {
+            branch = name
+        } else if let transport = r.transport {
+            checkoutError = "Checkout failed" + (transport.isEmpty ? "." : ": \(transport)")
         } else {
-            if let r {
-                if let transport = r.transport {
-                    checkoutError = "Checkout failed" + (transport.isEmpty ? "." : ": \(transport)")
-                } else {
-                    let text = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                    checkoutError = !text.isEmpty ? text : (r.error.isEmpty ? "Checkout failed" : r.error)
-                }
-            } else {
-                checkoutError = "Checkout failed"
-            }
-            // The checkout failed, so the shown branch may be stale: re-read it (the web
-            // invalidates its git status for the same reason).
-            await loadBranches()
+            let text = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            checkoutError = !text.isEmpty ? text : (r.error.isEmpty ? "Checkout failed" : r.error)
         }
+        // Even a failed checkout can leave the displayed branch stale.
+        async let branches: Void = loadBranches()
+        if r.ok && changesLoaded { await loadChanges() }
+        await branches
     }
 
     // MARK: - Memory (web RightSidebar MemoryTab; the chat's workspace resolves all four scopes)
@@ -987,64 +584,11 @@ final class WorkspaceInfoStore {
         memoriesLoaded = true
     }
 
-    /// One persisted consolidation ("dream") record for a scope
-    /// (`memory/consolidationStatus`, MemoryConsolidationRecordSchema).
-    struct ConsolidationRecord {
-        var lastRunAt: Date
-        var trigger: String
-        var summary: String
-        /// Applied edits that touched this scope, as the web's countScopeChanges counts them: an op
-        /// whose path or newPath is in the scope (a rename counts at either end).
-        var changes: Int
-        /// Why the run ended before finishing (cost ceiling, timeout), as the web's
-        /// formatRunCostParts appends it, so a stopped run does not read like a completed one.
-        var note: String?
-        /// What the run's steps cost; absent in older records.
-        var spentUsd: Double?
-
-        init?(json j: JSONValue?, scope: String) {
-            guard let j, !j.isNull else { return nil }
-            lastRunAt = Date(timeIntervalSince1970: (j["lastRunAt"]?.double ?? 0) / 1000)
-            trigger = j["trigger"]?.string ?? ""
-            summary = j["summary"]?.string ?? ""
-            note = j["note"]?.string
-            spentUsd = j["spentUsd"]?.double
-            let prefix = "/memories/\(scope)/"
-            changes = (j["ops"]?.array ?? []).filter { op in
-                op["applied"]?.bool == true && ((op["path"]?.string ?? "").hasPrefix(prefix)
-                    || (op["newPath"]?.string ?? "").hasPrefix(prefix))
-            }.count
-        }
-    }
-
     private(set) var workspaceConsolidation: ConsolidationRecord?
     private(set) var projectConsolidation: ConsolidationRecord?
     private(set) var globalConsolidation: ConsolidationRecord?
     /// False in multi-project workspaces, which have no project memory (as the web shows "unavailable").
     private(set) var projectConsolidationAvailable = true
-
-    /// The workspace's newest transcript harvest (`latestHarvestRecord`, MemoryHarvestRecordSchema).
-    struct HarvestRecord {
-        var status: String
-        var acceptedCandidates: Int
-        var skippedCandidates: Int
-        /// Records written before the analyzer have no `ops`: their counts are inbox candidates, not edits.
-        var hasOps: Bool
-        var spentUsd: Double?
-        var note: String?
-        var error: String?
-
-        init?(json j: JSONValue?) {
-            guard let j, !j.isNull, let status = j["status"]?.string else { return nil }
-            self.status = status
-            acceptedCandidates = j["acceptedCandidates"]?.int ?? 0
-            skippedCandidates = j["skippedCandidates"]?.int ?? 0
-            hasOps = j["ops"]?.array != nil
-            spentUsd = j["spentUsd"]?.double
-            note = j["note"]?.string
-            error = j["error"]?.string
-        }
-    }
 
     private(set) var latestHarvest: HarvestRecord?
 
@@ -1063,6 +607,15 @@ final class WorkspaceInfoStore {
     }
 
     // MARK: - Timeline (`workspace/timeline/*`)
+
+    enum TimelineErrorKind: Equatable, Sendable { case subscription, pagination }
+    private(set) var timelineEvents: [TimelineEvent] = []
+    private(set) var timelineNextCursor: Int?
+    private(set) var timelineHasOlder = false
+    private(set) var timelineInitialized = false
+    private(set) var timelineLoadingOlder = false
+    private(set) var timelineError: String?
+    private(set) var timelineErrorKind: TimelineErrorKind?
 
     /// Follows `workspace/timeline/subscribe` until cancelled. Matches WorkspaceStore.ts:
     /// snapshot establishes pagination and clears errors; live appends merge newest-first;
