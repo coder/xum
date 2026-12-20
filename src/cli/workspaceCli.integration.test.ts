@@ -1,3 +1,4 @@
+import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
 import { createMuxMessage } from "@/common/types/message";
 import assert from "node:assert/strict";
 import { WorkspaceCliHost } from "@/node/orpc/workspaceCliHost";
@@ -182,6 +183,51 @@ test("a no-auth server accepts local top-level runs and rejects unknown agents b
     },
     { noAuth: true, git: true }
   );
+}, 45000);
+
+test("a top-level run keeps its agent and model for the next send", async () => {
+  await withServer(async ({ person, projectPath, services }) => {
+    const wait = async ({ requestId }: CliReceipt) => {
+      const events = await person.client.follow(
+        { requestId },
+        { signal: AbortSignal.timeout(15000) }
+      );
+      expect((await Array.fromAsync(events)).at(-1)?.state).toBe("completed");
+    };
+    const run = await person.client.run({
+      requestId: randomUUID(),
+      dir: projectPath,
+      runtime: "local",
+      agentId: "plan",
+      model: "sonnet",
+      thinking: "medium",
+      message: "[mock:list-languages] First turn",
+    });
+    await wait(run);
+    const { workspaceId } = run;
+    const workspace = services.config.findRegisteredWorkspace(
+      workspaceId,
+      services.config.loadConfigOrDefault()
+    )?.workspace;
+    const settings = { model: normalizeModelInput("sonnet").model, thinkingLevel: "medium" };
+    expect(workspace).toMatchObject({ agentId: "plan", aiSettingsByAgent: { plan: settings } });
+    await wait(
+      await person.client.send({
+        workspaceId,
+        requestId: randomUUID(),
+        message: "[mock:list-languages] Follow up",
+      })
+    );
+    const history = await services.toORPCContext().historyService.getLastMessages(workspaceId, 10);
+    assert(history.success);
+    const turns = history.data.filter((row) => row.role === "user");
+    expect(turns).toHaveLength(2);
+    expect(turns[1].metadata?.retrySendOptions).toMatchObject({
+      agentId: "plan",
+      ...settings,
+      skipAiSettingsPersistence: true,
+    });
+  });
 }, 45000);
 
 test("a restarted host returns unknown for unproven work and gone for a removed workspace", async () => {

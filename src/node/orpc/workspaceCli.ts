@@ -132,7 +132,12 @@ async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
       try {
         const state = await sendCliMessage(
           services,
-          { ...input, workspaceId, model },
+          {
+            workspaceId,
+            requestId: input.requestId,
+            message: input.message,
+            initialSettings: { agentId: input.agentId, model, thinking: input.thinking },
+          },
           origin,
           callbacks
         );

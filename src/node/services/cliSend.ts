@@ -109,13 +109,19 @@ function cliPayload(message: string, peer: CliPeer | undefined) {
   };
 }
 
-function cliModelSettings(
-  input: Pick<CliRunInput, "model" | "thinking">,
+type InitialSettings = Pick<CliRunInput, "agentId" | "model" | "thinking">;
+
+function cliSendOptions(
+  input: InitialSettings | undefined,
   defaults: SendMessageOptions
-) {
+): SendMessageOptions {
+  // A run establishes the workspace selection. A follow-up only borrows it, like a heartbeat.
+  if (!input) return defaults;
   const model = input.model ?? defaults.model;
   const thinking = input.thinking != null ? parseThinkingInput(input.thinking) : undefined;
   return {
+    ...defaults,
+    skipAiSettingsPersistence: false,
     model,
     thinkingLevel:
       thinking != null ? resolveThinkingInput(thinking, model) : defaults.thinkingLevel,
@@ -197,11 +203,11 @@ export async function sendCliMessage(
   services: Pick<CliServices, "config" | "workspaceService"> & {
     taskService: Pick<CliServices["taskService"], "prepareCliAgentMessage">;
   },
-  input: CliSendInput & Pick<CliRunInput, "model" | "agentId" | "thinking">,
+  input: CliSendInput & { initialSettings?: InitialSettings },
   origin: CliOrigin,
   callbacks: CliCallbacks
 ): Promise<"queued" | "running"> {
-  const { workspaceId, requestId, message } = input;
+  const { workspaceId, requestId, message, initialSettings } = input;
   const identity = { workspaceId, requestId };
   const { workspaceService, taskService, config } = services;
   // Include the settings/envelope awaits in the Stop fence, before WorkspaceService takes over.
@@ -211,10 +217,9 @@ export async function sendCliMessage(
     .getOrCreateSession(workspaceId)
     .captureCompactionAdmission("automatic");
   const defaults = await workspaceService.getDefaultSendOptions(workspaceId, {
-    agentId: input.agentId,
+    agentId: initialSettings?.agentId,
     defaultModel: config.loadConfigOrDefault().defaultModel,
   });
-  const settings = cliModelSettings(input, defaults);
   const peer =
     origin.kind === "workspace"
       ? await taskService.prepareCliAgentMessage(origin.workspaceId, workspaceId, message)
@@ -227,8 +232,7 @@ export async function sendCliMessage(
     workspaceId,
     payload.trigger,
     {
-      ...defaults,
-      ...settings,
+      ...cliSendOptions(initialSettings, defaults),
       muxMetadata: payload.muxMetadata,
       queueDispatchMode: "turn-end",
     },
