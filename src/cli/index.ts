@@ -28,6 +28,7 @@ import { Command } from "commander";
 import { VERSION } from "../version";
 import {
   CLI_GLOBAL_FLAGS,
+  WORKSPACE_COMMANDS,
   detectCliEnvironment,
   getParseOptions,
   getSubcommand,
@@ -47,9 +48,14 @@ async function bootstrapCli(): Promise<void> {
     // One stderr line on a Node older than xum server supports (#6968) or affected by
     // CVE-2026-111497. It never exits.
     warnIfUnsupportedNode();
-    // `xum tool` only talks to its bash call's bridge and runs once per bridged tool call, so it
-    // skips the home migration; the process that serves the bridge already ran it.
-    if (getSubcommand(process.argv, detectCliEnvironment()) !== "tool") {
+    // Workspace shells inherit a root distinct from XUM_ROOT. Never migrate an
+    // unrelated default home before resolving the caller's workspace binding.
+    const command = getSubcommand();
+    if (
+      command !== "tool" &&
+      !(command && Object.hasOwn(WORKSPACE_COMMANDS, command)) &&
+      !(command === "run" && (process.env.XUM_WORKSPACE_ROOT || process.env.XUM_WORKSPACE_SANDBOX))
+    ) {
       const transition = await initializeXumHomeTransition();
       cleanupObsoleteXumBinArtifacts(transition.activePath);
     }
@@ -64,14 +70,14 @@ interface CliModule {
 }
 
 /** Runs a subcommand module's main() and exits with its code. */
-function runMain(cli: CliModule): void {
+function runMain(cli: CliModule, flushTimeoutMs?: number): void {
   trackStdioWrites();
   void cli
     .main()
-    .then(exitAfterStdoutFlush)
+    .then((code) => exitAfterStdoutFlush(code, flushTimeoutMs))
     .catch((error: unknown) => {
       console.error(error instanceof Error ? error.message : String(error));
-      process.exit(1);
+      exitAfterStdoutFlush(1);
     });
 }
 
@@ -92,9 +98,13 @@ function startCli(): void {
       console.error("It is not bundled in Electron.");
       process.exit(1);
     }
-    process.argv.splice(env.firstArgIndex, 1); // Remove "run" since run.ts defines .name("xum run")
+    process.argv.splice(env.firstArgIndex, 1); // Remove "run" since runCommand.ts defines .name("xum run")
+    // Standalone NDJSON can include megabytes of attached images. Allow a long flush.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require("./run");
+    runMain(require("./runCommand") as CliModule, 30_000);
+  } else if (subcommand && Object.hasOwn(WORKSPACE_COMMANDS, subcommand)) {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    runMain(require("./workspaceCommands") as CliModule);
   } else if (subcommand === "workflow" || subcommand === "wf") {
     if (!isCommandAvailable("workflow", env)) {
       console.error("The 'workflow' command is only available via the CLI (bun xum workflow).");
@@ -177,7 +187,10 @@ function startCli(): void {
     // Register subcommand stubs for help display (actual implementations are above)
     // `run` is only available via bun/node CLI, not bundled in Electron
     if (isCommandAvailable("run", env)) {
-      program.command("run").description("Run a one-off agent task");
+      program.command("run").description("Run an agent in a new workspace or with --standalone");
+    }
+    for (const [name, description] of Object.entries(WORKSPACE_COMMANDS)) {
+      program.command(name).description(description);
     }
     if (isCommandAvailable("workflow", env)) {
       program

@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 import * as fsPromises from "fs/promises";
 import * as path from "path";
 
+import type { CliOrigin, CliReceipt } from "@/common/orpc/schemas/workspaceCli";
+import { cliSendId, readCliAnswer, sendCliMessage } from "./cliSend";
+import { AgentPeerMessageBroker } from "./agentPeerMessageBroker";
+import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import { Err, Ok } from "@/common/types/result";
 import { runSessionTerminalPolicy } from "@/node/services/agentSession.testHarness";
 import type { WorkspaceService } from "@/node/services/workspaceService";
@@ -171,14 +175,14 @@ describe("idempotent sends (real host)", () => {
       await until(() => streaming, "the first turn to stream");
     };
     /** End the current stream normally (event first, then the completion), as StreamManager does. */
-    const endStream = async () => {
+    const endStream = async (text = "done") => {
       const index = completions.length - 1;
       const event = {
         type: "stream-end" as const,
         workspaceId,
         messageId: `assistant-${index + 1}`,
         metadata: { model, finishReason: "stop" },
-        parts: [{ type: "text" as const, text: "done" }],
+        parts: [{ type: "text" as const, text }],
       };
       streaming = false;
       const policy = runSessionTerminalPolicy(session, host.aiEmitter, event);
@@ -191,9 +195,65 @@ describe("idempotent sends (real host)", () => {
       });
       await policy;
     };
+    const sendCli = async (requestId: string, origin: CliOrigin = { kind: "person" }) => {
+      const input = { workspaceId, requestId, message: `message ${requestId}` };
+      const dispatched = Promise.withResolvers<string>();
+      const finished = Promise.withResolvers<CliReceipt>();
+      const finish = mock((receipt: CliReceipt) => {
+        finished.resolve(receipt);
+        return Promise.resolve();
+      });
+      const taskService = {
+        prepareCliAgentMessage(sender: string, _target: string, message: string) {
+          const { trigger, envelope, relationship, payloadMessageId } = new AgentPeerMessageBroker(
+            workspaceService
+          ).preparePeerMessage({
+            senderWorkspaceId: sender,
+            relation: "target_unrelated",
+            message,
+          });
+          const attribution = {
+            type: "agent-peer-message" as const,
+            fromWorkspaceId: sender,
+            relationship,
+          };
+          const peerTriggerMeta = { ...attribution, payloadMessageId };
+          return Promise.resolve({
+            trigger,
+            peerTriggerMeta,
+            muxMetadata: peerTriggerMeta,
+            preTurnMessages: [
+              createMuxMessage(payloadMessageId, "assistant", envelope, {
+                synthetic: true,
+                uiVisible: true,
+                muxMetadata: attribution,
+              }),
+            ],
+          });
+        },
+      };
+      const state = await sendCliMessage({ workspaceService, config, taskService }, input, origin, {
+        started: () => Promise.resolve(),
+        dispatched(_id, messageId) {
+          dispatched.resolve(messageId);
+          return Promise.resolve();
+        },
+        finish,
+      });
+      return {
+        input,
+        origin,
+        state,
+        dispatched: dispatched.promise,
+        finished: finished.promise,
+        finish,
+      };
+    };
     return {
       workspaceService,
       session,
+      sendCli,
+      host,
       endStream,
       startPlan,
       streamCalls: () => streamCalls,
@@ -203,6 +263,125 @@ describe("idempotent sends (real host)", () => {
       startBusyTurn,
     };
   }
+
+  test("CLI dispatch follows its own engine handle through the queue, not the next or a late reply", async () => {
+    const h = await createStack();
+    const first = await h.sendCli("first");
+    expect(first.state).toBe("running");
+    expect(await first.dispatched).toBe("assistant-1");
+    const next = await h.sendCli("next");
+    expect(next.state).toBe("queued");
+    const nextId = cliSendId("next", next.origin);
+    expect(h.session.getPendingSendIds().has(nextId)).toBe(true);
+    await h.endStream("older answer");
+    expect(await first.finished).toMatchObject({ state: "completed", answer: "older answer" });
+    expect(await next.dispatched).toBe("assistant-2");
+    h.host.aiEmitter.emit("stream-end", {
+      type: "stream-end",
+      workspaceId,
+      messageId: "assistant-1",
+      metadata: { model },
+      parts: [{ type: "text", text: "late answer" }],
+    });
+    expect(next.finish).not.toHaveBeenCalled();
+    expect(await h.userRows()).toEqual([
+      { text: "message first", sendIds: [cliSendId("first", first.origin)] },
+      { text: "message next", sendIds: [nextId] },
+    ]);
+    await h.endStream("newer answer");
+    expect(await next.finished).toMatchObject({
+      requestId: "next",
+      state: "completed",
+      answer: "newer answer",
+    });
+    expect(next.finish).toHaveBeenCalledTimes(1);
+    const saved = await fixture.historyService.appendToHistory(
+      workspaceId,
+      createMuxMessage("assistant-2", "assistant", "newer answer")
+    );
+    expect(saved.success).toBe(true);
+    expect(await readCliAnswer(fixture, next.input, next.origin, "assistant-2")).toBe(
+      "newer answer"
+    );
+    expect(await readCliAnswer(fixture, first.input, first.origin, "assistant-2")).toBeUndefined();
+    expect(await readCliAnswer(fixture, next.input, next.origin)).toBeUndefined();
+  });
+
+  test("a CLI send survives composer edit, then Stop cancels it without holding it as a draft", async () => {
+    const h = await createStack();
+    await h.startBusyTurn("busy");
+    const cli = await h.sendCli("queued");
+    expect(await h.workspaceService.sendMessage(workspaceId, "edit me", sendOptions)).toEqual(
+      Ok(undefined)
+    );
+    expect(h.workspaceService.clearQueue(workspaceId, { composerOnly: true }).success).toBe(true);
+    expect(h.session.getPendingSendIds()).toEqual(new Set([cliSendId("queued", cli.origin)]));
+    expect(await h.workspaceService.sendMessage(workspaceId, "keep me", sendOptions)).toEqual(
+      Ok(undefined)
+    );
+    expect((await h.workspaceService.interruptStream(workspaceId)).success).toBe(true);
+    expect(await cli.finished).toMatchObject({ state: "stopped" });
+    expect(cli.finish).toHaveBeenCalledTimes(1);
+    expect(h.session.getHeldInputs().map((input) => input.send.message)).toEqual(["keep me"]);
+    expect(
+      h.host
+        .chatEvents(workspaceId)
+        .filter((event) => event.type === "restore-to-input")
+        .map((event) => event.text)
+    ).toEqual(["keep me"]);
+  });
+
+  test("composer Send now runs the draft ahead of the CLI request without withdrawing it", async () => {
+    const h = await createStack();
+    await h.startBusyTurn("busy");
+    const cli = await h.sendCli("later");
+    expect(await h.workspaceService.sendMessage(workspaceId, "send now", sendOptions)).toEqual(
+      Ok(undefined)
+    );
+    expect(
+      (await h.workspaceService.interruptStream(workspaceId, { sendQueuedImmediately: true }))
+        .success
+    ).toBe(true);
+    await h.until(() => h.streamCalls() === 2, "the visible draft to run");
+    expect((await h.userRows()).map((row) => row.text)).toEqual(["busy", "send now"]);
+    await h.endStream();
+    expect(await Promise.race([cli.dispatched, cli.finished])).toBe("assistant-3");
+    await h.endStream("answer");
+    expect(await cli.finished).toMatchObject({ state: "completed", answer: "answer" });
+  });
+
+  test("queued CLI preparation failure settles its own receipt", async () => {
+    const h = await createStack();
+    await h.startBusyTurn("busy");
+    const cli = await h.sendCli("rejected");
+    h.startPlan.push("fail");
+    await h.endStream();
+    expect(await cli.finished).toMatchObject({ state: "failed", requestId: "rejected" });
+    expect(h.session.getHeldInputs()).toEqual([]);
+  });
+
+  test("workspace CLI bytes only reach a synthetic assistant payload, with an origin-scoped trigger ID", async () => {
+    const h = await createStack();
+    await h.startBusyTurn("busy");
+    const origin = { kind: "workspace" as const, workspaceId: "elsewhere", generation: "one" };
+    const cli = await h.sendCli("from-agent", origin);
+    await h.endStream();
+    await cli.dispatched;
+    const rows = await fixture.historyService.getHistoryFromLatestBoundary(workspaceId);
+    if (!rows.success) throw new Error(rows.error);
+    const payload = rows.data.flatMap((row) => getAuthenticAgentPeerPayload(row)?.envelope ?? []);
+    expect(payload).toMatchObject([{ message: cli.input.message, from: origin.workspaceId }]);
+    const trigger = rows.data.at(-1);
+    const sendId = cliSendId(cli.input.requestId, origin);
+    expect(trigger).toMatchObject({
+      role: "user",
+      metadata: { synthetic: true, sendIds: [sendId] },
+    });
+    expect(JSON.stringify(trigger?.parts)).not.toContain(cli.input.message);
+    expect(sendId).not.toBe(cliSendId(cli.input.requestId, { ...origin, generation: "two" }));
+    await h.endStream("reply to peer");
+    expect(await cli.finished).toMatchObject({ state: "completed", answer: "reply to peer" });
+  });
 
   // A held input re-sent is a new manual send: its turn is a launch, so the automatic sends after
   // it run within its agent's tools, not the previous launch's (launchToolPolicy.ts).

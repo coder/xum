@@ -16,7 +16,7 @@ import {
 } from "@/common/types/message";
 import { ArtifactInteractionMetadataSchema } from "@/common/orpc/schemas/stream";
 import type { ReviewNoteData } from "@/common/types/review";
-import type { TurnAcceptanceOrigin, TurnAdmissionToken } from "./taskWorkspaceSeam";
+import type { CliSendReceipt, TurnAcceptanceOrigin, TurnAdmissionToken } from "./taskWorkspaceSeam";
 import type { SendIdentity } from "./sendIds";
 
 /**
@@ -218,6 +218,7 @@ interface QueuedMessageInternalOptions {
    * still governs: the user's visible "wait for turn end" choice is never pulled forward.
    */
   promoteAheadOfHiddenTurnEnd?: boolean;
+  cliReceipt?: CliSendReceipt;
   onAccepted?: () => Promise<void> | void;
   onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;
   onCanceled?: (reason: string) => Promise<void> | void;
@@ -328,6 +329,10 @@ function metadataWithBatchedReviews(entry: QueueEntry): unknown {
   return { ...meta, reviews: [...reviewsOf(meta), ...entry.batchedReviews] };
 }
 
+function belongsToComposer(entry: QueueEntry): boolean {
+  return entry.userAuthored && entry.cliReceipt == null;
+}
+
 /**
  * One dispatchable unit in the queue. Plain follow-up messages batch into a single
  * entry (joined text, accumulated file parts); "special" sends (compaction requests,
@@ -372,7 +377,7 @@ interface QueueEntry {
    * Later messages queue as a new entry behind them instead.
    */
   sealed: boolean;
-  /** User-originated entries are the only ones exposed to/restored into the composer. */
+  /** Determines manual admission and policy, independently of who owns the draft. */
   userAuthored: boolean;
   /** True only for a report that continues an existing workspace turn. */
   workspaceTurnContinuation: boolean;
@@ -395,6 +400,7 @@ interface QueueEntry {
    */
   lastAddedAtMs: number;
   onCanceled?: (reason: string) => Promise<void> | void;
+  cliReceipt?: CliSendReceipt;
   onAccepted?: () => Promise<void> | void;
   onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;
   cancelState?: { canceledBeforeAcceptance: boolean };
@@ -463,6 +469,23 @@ export class MessageQueue {
   constructor(deps: MessageQueueDeps = {}) {
     this.newEntryId = deps.newEntryId ?? (() => randomUUID());
     this.now = deps.now ?? (() => Date.now());
+  }
+
+  /** Send now interrupts the active turn, not independent requests waiting behind it. Snapshot
+   * only live entries before that interrupt; never revive a request a previous Stop withdrew. */
+  captureReceiptedQueue() {
+    const live = this.entries.filter(
+      (entry) => entry.cliReceipt != null && isEntryDispatchable(entry)
+    );
+    return (isStale: () => boolean, capture: CompactionReplacementCapture) => {
+      for (const entry of live) {
+        for (const add of entry.acceptanceOrigins) {
+          add.compactionAdmissionStale = isStale;
+          add.readCompactionAdmission = () =>
+            Promise.resolve({ success: true, data: { ...capture } });
+        }
+      }
+    };
   }
 
   /** Carry queued work across only its own durably committed context reset. */
@@ -698,8 +721,11 @@ export class MessageQueue {
           const peerTrigger = getValidAgentPeerTriggerMeta(metadata.agentPeerMessageTrigger);
           entry.muxMetadata =
             peerTrigger != null ? { type: "agent-peer-message", ...peerTrigger } : undefined;
-          entry.onCanceled = undefined;
-          entry.onAcceptedPreStreamFailure = undefined;
+          // A sender's receipt survives the downgrade; it does not settle the delegated owner.
+          if (entry.cliReceipt == null) {
+            entry.onCanceled = undefined;
+            entry.onAcceptedPreStreamFailure = undefined;
+          }
         }
       } else {
         priorCorrelation ??= metadata;
@@ -715,7 +741,7 @@ export class MessageQueue {
     const visibleEntries: QueueEntry[] = [];
     const hiddenEntries: QueueEntry[] = [];
     for (const entry of this.entries) {
-      if (entry.userAuthored) {
+      if (belongsToComposer(entry)) {
         entry.dispatchMode = mode;
         visibleEntries.push(entry);
       } else {
@@ -833,6 +859,7 @@ export class MessageQueue {
     // internal callbacks correlate to exactly one dispatch, and display metadata
     // must not leak onto batched follow-ups.
     const incomingIsSealed =
+      internal?.cliReceipt != null ||
       internal?.sealed === true ||
       overlapsQueuedSendIds ||
       // A keyed add owns its entry, so prefix removal takes exactly the keyed send.
@@ -896,6 +923,7 @@ export class MessageQueue {
         taskTurnKind: internal?.taskTurnKind,
         // Each of these seals its add, so only the add that creates an entry carries one.
         onCanceled: internal?.onCanceled,
+        cliReceipt: internal?.cliReceipt,
         onAccepted: internal?.onAccepted,
         onAcceptedPreStreamFailure: internal?.onAcceptedPreStreamFailure,
         cancelSignal: internal?.cancelSignal,
@@ -1006,7 +1034,7 @@ export class MessageQueue {
    * but must not appear in or restore over the user's composer.
    */
   private getVisibleEntries(): QueueEntry[] {
-    return this.entries.filter((entry) => entry.userAuthored);
+    return this.entries.filter(belongsToComposer);
   }
 
   /** The entry's artifact-send metadata (Artifacts M5b); entries carrying it are sealed sends. */
@@ -1162,7 +1190,7 @@ export class MessageQueue {
   private restorableEntries(entries: readonly QueueEntry[]): QueueEntry[] {
     return entries.filter(
       (entry) =>
-        entry.userAuthored &&
+        belongsToComposer(entry) &&
         this.getAcceptanceOrigin(entry) === "manual" &&
         !entry.cancelSignal?.aborted &&
         entry.admissionStale?.() !== true &&
@@ -1195,6 +1223,14 @@ export class MessageQueue {
    */
   getClearCallbacks(): QueueClearCallbacks[] {
     return clearCallbacksOfEntries(this.entries);
+  }
+
+  /** Editing the visible card withdraws only the sends whose text the composer gets back. */
+  clearComposer(): QueueClearCallbacks[] {
+    const removed = this.getVisibleEntries();
+    this.entries = this.entries.filter((entry) => !belongsToComposer(entry));
+    for (const entry of removed) entry.turnAdmission?.onDisposed("canceled-before-admission");
+    return clearCallbacksOfEntries(removed);
   }
 
   /**
@@ -1257,7 +1293,7 @@ export class MessageQueue {
    * Returns false when no user-authored entry is pending.
    */
   prioritizeNextUserEntry(): boolean {
-    const index = this.entries.findIndex((entry) => entry.userAuthored);
+    const index = this.entries.findIndex(belongsToComposer);
     if (index === -1) {
       return false;
     }
@@ -1326,7 +1362,7 @@ export class MessageQueue {
     // Same selection as a Stop restore minus the staleness probe (that probe is what refused it):
     // only the user's own manual input is held; automatic and synthetic sends are just refused.
     if (
-      !entry.userAuthored ||
+      !belongsToComposer(entry) ||
       this.getAcceptanceOrigin(entry) !== "manual" ||
       entry.cancelSignal?.aborted === true
     ) {
@@ -1461,6 +1497,7 @@ export class MessageQueue {
       ...(entry.onCanceled != null ? { onCanceled: entry.onCanceled } : {}),
       ...(entry.cancelState != null ? { cancelState: entry.cancelState } : {}),
       ...(entry.cancelSignal != null ? { cancelSignal: entry.cancelSignal } : {}),
+      ...(entry.cliReceipt != null ? { cliReceipt: entry.cliReceipt } : {}),
       ...(entry.onAccepted != null ? { onAccepted: entry.onAccepted } : {}),
       ...(entry.onAcceptedPreStreamFailure != null
         ? { onAcceptedPreStreamFailure: entry.onAcceptedPreStreamFailure }

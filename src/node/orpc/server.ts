@@ -1189,7 +1189,11 @@ export async function createOrpcServer({
 
   // Version endpoint
   app.get("/version", (_req, res) => {
-    res.json({ ...VERSION, mode: "server" });
+    res.json({
+      ...VERSION,
+      mode: "server",
+      workspaceCliInstanceId: context.workspaceCli?.bindings.instanceId,
+    });
   });
 
   function getRequestIpAddress(
@@ -1655,6 +1659,13 @@ export async function createOrpcServer({
   const orpcHandler = new RPCHandler(orpcRouter, {
     interceptors: [onError(onOrpcError)],
   });
+
+  const workspaceCli = context.workspaceCli;
+  if (workspaceCli) {
+    app.use("/orpc/workspaceCli", async (req, res) => {
+      await workspaceCli.handle(req, res, getDirectAppProxyHandlerPrefix(req, "/orpc"), authToken);
+    });
+  }
 
   // Mount ORPC handler on /orpc and all subpaths
   app.use("/orpc", async (req, res, next) => {

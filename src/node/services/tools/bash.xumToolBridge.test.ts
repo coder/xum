@@ -1,3 +1,4 @@
+import { serveTestTools } from "@/node/services/xumToolBridge/workspaceTool.testHarness";
 import { afterEach, describe, expect, it } from "bun:test";
 import { existsSync } from "fs";
 import * as fs from "fs/promises";
@@ -46,6 +47,8 @@ function setup(options: { bridge: boolean; tools?: Record<string, Tool> }) {
     },
   });
   cleanups.push(() => bridge.stop());
+  const endpoint = serveTestTools(bridge, path.join(dir.path, "home"));
+  cleanups.push(() => endpoint.close());
   const manager = new BackgroundProcessManager(path.join(dir.path, "bg"));
   cleanups.push(async () => {
     await manager.terminateAll();
@@ -92,7 +95,7 @@ async function runBash(config: ToolConfiguration, script: string): Promise<BashT
 
 describe("bash with the xum tool bridge", () => {
   for (const variant of ["flat", "bashOnly"] as const) {
-    it(`gives a ${variant} call its own token and the xum shim, and no instance API token`, async () => {
+    it(`gives a ${variant} call its own trace and the xum shim, and no instance API token`, async () => {
       const { workspaceId, config } = setup({ bridge: true });
       config.bashVariant = variant;
       // tool_env runs first and may rewrite PATH; the shim still comes first.
@@ -114,7 +117,7 @@ describe("bash with the xum tool bridge", () => {
       });
     });
 
-    it(`gives a ${variant} call the agent sandbox confines no token, and no instance API token`, async () => {
+    it(`gives a ${variant} call the agent sandbox confines no binding or trace, and no instance API token`, async () => {
       const { config } = setup({ bridge: true });
       config.bashVariant = variant;
       // As on macOS with the sandbox on; exec here runs unsandboxed, so the probe can report.
@@ -131,9 +134,9 @@ describe("bash with the xum tool bridge", () => {
       config.runtime.agentSandboxPolicy = () => policy;
       const result = await runBash(
         config,
-        'echo "url=${XUM_TOOL_URL-unset} token=${XUM_TOOL_TOKEN-unset} api=${XUM_SERVER_AUTH_TOKEN-unset}"'
+        'echo "trace=${XUM_TOOL_CALL_ID+set} binding=${XUM_SERVER_AUTH_TOKEN_FILE+set} api=${XUM_SERVER_AUTH_TOKEN+set}"'
       );
-      expect(result.success ? result.output : result).toBe("url=unset token=unset api=unset");
+      expect(result.success ? result.output : result).toBe("trace= binding= api=");
     });
   }
 

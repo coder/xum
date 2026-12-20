@@ -1,7 +1,7 @@
 /**
  * How a tool knows it runs for `xum tool` (bash-only experiment): the bridge passes a BridgedCall
  * in the tool options' `context`. A bridged call blocks until it has a result, and the CLI process
- * owns its lifetime: the call's abort signal fires when that process dies or its token is revoked,
+ * owns its lifetime: the call's abort signal fires when that process dies or its bash call is revoked,
  * and the tool then stops what it started. Hooks and the other tool wrappers pass the options
  * through unchanged, so the tool sees the context the bridge set.
  */

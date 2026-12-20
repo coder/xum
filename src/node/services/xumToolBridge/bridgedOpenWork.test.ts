@@ -1,17 +1,15 @@
 /**
  * The cap on the work bridged calls keep open per caller workspace (bridgedOpenWork.ts), through
  * the bridge's `call` operation. The stand-ins wait for their report or their call's abort, the
- * signal the bridge fires when the CLI process dies or its token is revoked.
+ * signal the bridge fires when the CLI process dies or its trace is revoked.
  */
 import { describe, expect, test } from "bun:test";
 import { tool, type Tool } from "ai";
 import { z } from "zod";
 import { BridgedHolders } from "./bridgedHolders";
 import { BRIDGED_OPEN_WORK_MAX, BridgedOpenWork } from "./bridgedOpenWork";
-import { BashCallResultTake, type BridgeCall } from "./tokenRegistry";
+import { BashCallResultTake, type BridgeCall } from "./workspaceTraces";
 import { BRIDGE_OPS, BridgeRefusal } from "./xumToolBridgeService";
-
-const HALF = BRIDGED_OPEN_WORK_MAX / 2;
 
 type Resolvers<T> = ReturnType<typeof Promise.withResolvers<T>>;
 
@@ -34,15 +32,6 @@ function setup() {
     return await Promise.race([signalFor(reports, name).promise, aborted]);
   };
   const tools: Record<string, Tool> = {
-    task: tool({
-      description: "Spawns sub-agents and waits for their reports.",
-      inputSchema: z.object({ prompt: z.string(), n: z.number().nullish() }),
-      execute: async ({ prompt }, options) => ({
-        status: "completed",
-        taskId: `task-${prompt}`,
-        reportMarkdown: await blockOn(prompt, options.abortSignal),
-      }),
-    }),
     workflow_run: tool({
       description: "Runs a workflow and waits for it.",
       inputSchema: z.object({ script_path: z.string() }),
@@ -116,65 +105,29 @@ function setup() {
 }
 
 describe("the open work of bridged calls", () => {
-  test("a call past the cap is refused before it starts anything, in its workspace only", async () => {
-    const { call, started, refusalOf, finish } = setup();
-    const first = call("ws-a", "task", { prompt: "a", n: BRIDGED_OPEN_WORK_MAX - 1 });
-    // Without `n`, a task starts one child: the cap is full.
-    const second = call("ws-a", "task", { prompt: "b" });
-    await Promise.all([started("a"), started("b")]);
-
-    const refused = await refusalOf("ws-a", "workflow_run", { script_path: "c.js" }, "c.js");
-    expect(refused).toBeInstanceOf(BridgeRefusal);
-    expect(refused).toMatchObject({ status: 429 });
-    expect((refused as BridgeRefusal).message).toContain(
-      `at most ${BRIDGED_OPEN_WORK_MAX} children`
-    );
-
-    expect(await refusalOf("ws-a", "workflow_resume", { run_id: "wfr_1" }, "wfr_1")).toMatchObject({
-      status: 429,
-    });
-
-    // A call that starts nothing, and another workspace's calls, hold none of these slots.
-    expect(await call("ws-a", "remember", { title: "hi" })).toMatchObject({ isError: false });
-    const other = call("ws-b", "task", { prompt: "d", n: BRIDGED_OPEN_WORK_MAX });
-    await started("d");
-
-    for (const name of ["a", "b", "d"]) finish(name);
-    await Promise.all([first, second, other]);
-  });
-
-  test("a call frees its slots when it settles, and only its own", async () => {
-    const { call, started, refusalOf, finish } = setup();
-    const first = call("ws-a", "task", { prompt: "a", n: HALF });
-    const second = call("ws-a", "workflow_run", { script_path: "b.js" });
-    const third = call("ws-a", "task", { prompt: "c", n: HALF - 1 });
-    await Promise.all([started("a"), started("b.js"), started("c")]);
-    expect(await refusalOf("ws-a", "task", { prompt: "d" }, "d")).toBeInstanceOf(BridgeRefusal);
-
-    finish("a");
-    await first;
-    const fourth = call("ws-a", "task", { prompt: "d", n: HALF });
-    await started("d");
-    // The workflow run and the third call still hold theirs.
-    expect(await refusalOf("ws-a", "task", { prompt: "e" }, "e")).toBeInstanceOf(BridgeRefusal);
-
-    for (const name of ["b.js", "c", "d"]) finish(name);
-    await Promise.all([second, third, fourth]);
-  });
-
-  test("a call frees its slots when it aborts", async () => {
-    const { call, started, refusalOf, finish } = setup();
-    const cli = new AbortController();
-    const first = call("ws-a", "task", { prompt: "a", n: BRIDGED_OPEN_WORK_MAX }, cli.signal);
-    await started("a");
-    expect(await refusalOf("ws-a", "task", { prompt: "b" }, "b")).toBeInstanceOf(BridgeRefusal);
-
-    cli.abort();
-    expect(await first).toMatchObject({ isError: true });
-    const second = call("ws-a", "task", { prompt: "b", n: BRIDGED_OPEN_WORK_MAX });
-    await started("b");
-
-    finish("b");
-    expect(await second).toMatchObject({ isError: false });
-  });
+  test.each([true, false])(
+    "workflow slots free on completion or abort (abort: %s)",
+    async (abort) => {
+      const { call, started, refusalOf, finish } = setup();
+      const cli = new AbortController();
+      const ids = Array.from({ length: BRIDGED_OPEN_WORK_MAX }, (_, i) => `${i}.js`);
+      const runs = ids.map((script_path, i) =>
+        call("ws-a", "workflow_run", { script_path }, i === 0 ? cli.signal : undefined)
+      );
+      await Promise.all(ids.map(started));
+      const pastCap = () => refusalOf("ws-a", "workflow_resume", { run_id: "wfr_1" }, "wfr_1");
+      expect(await pastCap()).toBeInstanceOf(BridgeRefusal);
+      expect(await call("ws-a", "remember", { title: "hi" })).toMatchObject({ isError: false });
+      const other = call("ws-b", "workflow_run", { script_path: "other.js" });
+      await started("other.js");
+      if (abort) cli.abort();
+      else finish(ids[0]);
+      expect(await runs[0]).toMatchObject({ isError: abort });
+      const resumed = call("ws-a", "workflow_resume", { run_id: "wfr_2" });
+      await started("wfr_2");
+      expect(await pastCap()).toMatchObject({ status: 429 });
+      for (const name of [...ids, "other.js", "wfr_2"]) finish(name);
+      await Promise.all([...runs, resumed, other]);
+    }
+  );
 });

@@ -434,8 +434,9 @@ export class ServerService {
     const server = await createOrpcServer(serverOptions);
     const networkBaseUrls = computeNetworkBaseUrls({ bindHost, port: server.port });
 
-    // Acquire the lockfile - clean up server if this fails
+    // Discovery is a publication: never advertise an endpoint before winning root ownership.
     try {
+      await options.context.workspaceCli?.attach(server.baseUrl);
       await lockfile.acquire(server.baseUrl, options.authToken, {
         bindHost,
         port: server.port,

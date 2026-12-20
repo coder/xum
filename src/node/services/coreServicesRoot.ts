@@ -9,6 +9,7 @@
  * last step (see the dispose order in `ServiceContainer` and the DI contract in
  * `di/appRuntime.ts`).
  */
+import { WorkspaceCliHost } from "@/node/orpc/workspaceCliHost";
 import type { Scope } from "effect";
 import type { CoreServices, CoreServicesOptions } from "@/node/services/coreServices";
 import { AppFiberScopeTag } from "@/node/services/di/appFiberScope";
@@ -18,6 +19,7 @@ import type { CoreRootTags } from "@/node/services/di/tags";
 import { installBrotliResponseGuard } from "@/node/utils/network/brotliResponseGuard";
 
 export interface CoreServicesRoot extends CoreServices {
+  readonly workspaceCli: WorkspaceCliHost;
   /** The runtime that owns the graph; composition roots only (DI contract). */
   readonly runtime: AppRuntime<CoreRootTags>;
   /** Supervised fiber scope (`di/appFiberScope.ts`); closed first during cleanup. */
@@ -33,8 +35,13 @@ export function createCoreServices(opts: CoreServicesOptions): CoreServicesRoot 
   // ServiceContainer installs the same guard for desktop, `xum server` and ACP.
   installBrotliResponseGuard();
   const runtime = makeAppRuntime(CoreRootLive(opts));
+  const services = coreServicesFromContext(runtime.context);
   return {
-    ...coreServicesFromContext(runtime.context),
+    ...services,
+    workspaceCli: new WorkspaceCliHost(
+      { ...services, config: opts.config },
+      services.xumToolBridge
+    ),
     runtime,
     appFiberScope: runtime.get(AppFiberScopeTag),
   };

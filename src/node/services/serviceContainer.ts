@@ -18,6 +18,7 @@ import {
   STARTUP_HOUSEKEEPING_JOIN_TIMEOUT_MS,
   STARTUP_STEP_TIMEOUT_MS,
 } from "@/constants/terminationTimeouts";
+import { WorkspaceCliHost } from "@/node/orpc/workspaceCliHost";
 import type { CoreServices } from "@/node/services/coreServices";
 import type { DesktopWindowManager } from "@/desktop/desktopWindowManager";
 import type { ComputerUseService } from "@/node/services/computerUse/computerUseService";
@@ -303,6 +304,7 @@ export class ServiceContainer {
   public readonly heartbeatService: HeartbeatService;
   public readonly agentStatusService: AgentStatusService;
   public readonly bashAiProxy: BashAiProxyService;
+  public readonly workspaceCli: WorkspaceCliHost;
   public readonly xumToolBridge: XumToolBridgeService;
   // Shared between initializeCore() and runStartupHousekeeping() so the completion log still
   // reports every step and the total wall time from the start of core init.
@@ -423,6 +425,18 @@ export class ServiceContainer {
     this.agentStatusService = get(AgentStatus);
     this.bashAiProxy = get(BashAiProxy);
     this.xumToolBridge = get(XumToolBridge);
+    this.workspaceCli = new WorkspaceCliHost(
+      {
+        config: this.config,
+        historyService: this.historyService,
+        workspaceService: this.workspaceService,
+        aiService: this.aiService,
+        initStateManager: this.initStateManager,
+        taskService: this.taskService,
+      },
+      this.xumToolBridge,
+      this.serverService
+    );
     assert(
       new Set(this.startupCoreSteps.map((step) => step.name)).size === this.startupCoreSteps.length,
       "startupCoreSteps names must be unique (they key stepDurationsMs)"
@@ -774,6 +788,7 @@ export class ServiceContainer {
       // The runtime's built service context, consumed by Effect-native oRPC
       // handlers (`yield* MemoryMeta`; see src/node/orpc/effectContext.ts).
       "effect/context": this.runtime.context,
+      workspaceCli: this.workspaceCli,
       workflowRuntimeFactory: this.workflowRuntimeFactory,
       config: this.config,
       sessionLocator: this.sessionLocator,
@@ -863,6 +878,7 @@ export class ServiceContainer {
     this.idleCompactionService.stop();
     await this.browserBridgeServer.stop();
     await this.bashAiProxy.stop();
+    await this.workspaceCli.stop();
     await this.xumToolBridge.stop();
     this.browserSessionStateHub.dispose();
     this.browserBridgeTokenManager.dispose();
@@ -1069,6 +1085,7 @@ export class ServiceContainer {
       this.backgroundProcessManager.terminateAll()
     );
     // After the processes end (a clean shutdown closes the bridge last).
+    await shutdownStep("workspaceCli.stop", () => this.workspaceCli.stop());
     await shutdownStep("xumToolBridge.stop", () => this.xumToolBridge.stop());
     await shutdownStep("timelineService.flush", () => this.timelineService.flush());
     // The policy is process-wide: a later container in this process starts durable.

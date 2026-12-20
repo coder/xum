@@ -279,6 +279,7 @@ async function disposeWorkflowResources(input: {
       ...(services
         ? [
             // After the processes end, so none keeps the bridge into teardown.
+            { name: "workspaceCli.stop", run: () => services.workspaceCli.stop() },
             { name: "xumToolBridge.stop", run: () => services.xumToolBridge.stop() },
             { name: "appRuntime.dispose", run: () => disposeAppRuntime(services.runtime.managed) },
           ]

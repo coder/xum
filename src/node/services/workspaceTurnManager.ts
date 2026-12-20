@@ -525,6 +525,13 @@ function runtimeConfigsShareAgentHost(a: RuntimeConfig, b: RuntimeConfig): boole
 }
 
 export interface WorkspaceTurnCreateArgs {
+  /** Reactivation only. A receipt follows the exact handle that takes this prompt. */
+  cli?: {
+    requestId: string;
+    manual: boolean;
+    assertActive?: () => void;
+    preTurnMessages?: MuxMessage[];
+  };
   ownerWorkspaceId: string;
   prompt: string;
   title: string;
@@ -1176,7 +1183,7 @@ function isOwnerFollowUpSupersededWorkspaceTurnInterrupt(
  * the canceller already knows the outcome. Only notification decisions consult
  * the owner-follow-up sub-flavor.
  */
-function isSupersededWorkspaceTurnInterrupt(
+export function isSupersededWorkspaceTurnInterrupt(
   record: Pick<WorkspaceTurnTaskHandleRecord, "status" | "error">
 ): boolean {
   return (
@@ -1204,9 +1211,9 @@ function withoutAttentionPolicy(
  * clean and stays downgrade-safe with no schema change.
  */
 export function workspaceTurnTerminalAttentionSuppressed(
-  record: Pick<WorkspaceTurnTaskHandleRecord, "status" | "error">
+  record: Pick<WorkspaceTurnTaskHandleRecord, "status" | "error" | "cliReceiptOnly">
 ): boolean {
-  return isOwnerFollowUpSupersededWorkspaceTurnInterrupt(record);
+  return record.cliReceiptOnly === true || isOwnerFollowUpSupersededWorkspaceTurnInterrupt(record);
 }
 
 /**
@@ -3271,6 +3278,7 @@ export class WorkspaceTurnManager {
       handleId,
       ownerWorkspaceId,
       workspaceId: targetWorkspaceId,
+      ...(args.cli ? { cliReceiptOnly: true } : {}),
       turnId,
       status: queuedForExistingWorkspace ? "queued" : "running",
       createdAt,
@@ -3358,7 +3366,11 @@ export class WorkspaceTurnManager {
               targetWorkspaceId,
               handleId,
               record.status,
-              true
+              true,
+              undefined,
+              undefined,
+              undefined,
+              args.cli
             );
           }
           return "persisted" as const;
@@ -3571,13 +3583,14 @@ export class WorkspaceTurnManager {
           : {}),
       },
       {
-        acceptanceOrigin: "automatic",
+        acceptanceOrigin: args.cli?.manual ? "manual" : "automatic",
         // The delegated turn runs with the agent its creator chose; the target's own automatic
         // sends that follow it run within that agent's tools (launchToolPolicy.ts).
         launchesTurn: true,
         startStreamInBackground: true,
         requireIdle: !queuedForExistingWorkspace,
         ...workspaceTurnSendFields(args),
+        ...(args.cli?.preTurnMessages ? { preTurnMessages: args.cli.preTurnMessages } : {}),
         onCanceled: async (reason) => {
           const current = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
           if (
@@ -3626,7 +3639,7 @@ export class WorkspaceTurnManager {
             waiterSettlement: { status: "error", error: new Error(error) },
           });
         },
-        agentInitiated: true,
+        agentInitiated: !args.cli?.manual,
       }
     );
 
@@ -3998,7 +4011,11 @@ export class WorkspaceTurnManager {
       return false;
     }
     const childEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
-    if (ownerFollowUpSupersedeSkipsDirectParent(record, childEntry?.workspace.parentWorkspaceId)) {
+    if (
+      record.cliReceiptOnly ||
+      childEntry?.workspace.taskCli?.receiptOnly ||
+      ownerFollowUpSupersedeSkipsDirectParent(record, childEntry?.workspace.parentWorkspaceId)
+    ) {
       return false;
     }
     return (
@@ -4561,7 +4578,10 @@ export class WorkspaceTurnManager {
         // A silent late turn settles quietly too: its end tells its owner (the child's parent)
         // nothing, neither a wake nor a report row. Only the messages the child sent its creator
         // with task_send_message reached the parent.
+        const cli = findWorkspaceEntry(this.config.loadConfigOrDefault(), current.workspaceId)
+          ?.workspace.taskCli;
         const suppressedQuietSettlement =
+          cli?.receiptOnly === true ||
           workspaceTurnTerminalAttentionSuppressed(params.next) ||
           this.silentLateHandleIds.has(params.record.handleId);
         const shouldNotify =
@@ -4620,6 +4640,8 @@ export class WorkspaceTurnManager {
         await this.startOwnerPatchGeneration(nextRecord);
         await using _publishing = this.deferTurnOwnerLockRelease(nextRecord.handleId);
         await this.taskHandleStore.upsertWorkspaceTurn(nextRecord);
+        if (cli?.executionId === nextRecord.handleId)
+          await this.taskHost.settleCliTaskTurn?.(nextRecord);
         await this.updateAgentTaskExecutionState(
           nextRecord.workspaceId,
           nextRecord.handleId,
@@ -5457,6 +5479,7 @@ export class WorkspaceTurnManager {
         const record = published.data.next;
         const next = record;
         interruptedRecord = next;
+        await this.taskHost.settleCliTaskTurn?.(next);
         // Persist the execution mirror terminal within the same settlement boundary as the
         // handle transition, so config readers (peer admission, task_list) never observe an
         // interrupted handle with a still-running mirror.
@@ -6997,6 +7020,10 @@ export class WorkspaceTurnManager {
   async listActiveWorkspaceTurnTaskIdsForOwner(ownerWorkspaceId: string): Promise<string[]> {
     const records = await this.taskHandleStore.listWorkspaceTurns(ownerWorkspaceId);
     const taskIds: string[] = [];
+    const config = this.config.loadConfigOrDefault();
+    const reportsToOwner = (record: WorkspaceTurnTaskHandleRecord) =>
+      !record.cliReceiptOnly &&
+      !findWorkspaceEntry(config, record.workspaceId)?.workspace.taskCli?.receiptOnly;
     for (const record of records) {
       if (isActiveWorkspaceTurnTaskStatus(record.status)) {
         if (
@@ -7005,7 +7032,7 @@ export class WorkspaceTurnManager {
         ) {
           continue;
         }
-        taskIds.push(record.handleId);
+        if (reportsToOwner(record)) taskIds.push(record.handleId);
         continue;
       }
       // A stale settled handle whose child is actively retrying the same turn is live
@@ -7020,7 +7047,7 @@ export class WorkspaceTurnManager {
           repairFromHistory: false,
         });
         if (latest != null && isActiveWorkspaceTurnTaskStatus(latest.status)) {
-          taskIds.push(latest.handleId);
+          if (reportsToOwner(latest)) taskIds.push(latest.handleId);
         }
       }
     }
@@ -8764,7 +8791,8 @@ export class WorkspaceTurnManager {
     /** Acceptance of a reawakening: commit these AI settings atomically with the claim. */
     agentTaskAi?: AgentTaskTurnAi,
     /** See updateAgentTaskExecutionState. */
-    publishedHandle?: WorkspaceTurnTaskHandleRecord
+    publishedHandle?: WorkspaceTurnTaskHandleRecord,
+    cli?: WorkspaceTurnCreateArgs["cli"]
   ): Promise<boolean> {
     assert(
       agentTaskAi == null || status === "running",
@@ -8808,6 +8836,15 @@ export class WorkspaceTurnManager {
               return;
           }
           claimedActiveMirror = true;
+          if (cli) {
+            cli.assertActive?.();
+            workspace.taskCli = {
+              receiptOnly: workspace.taskCli?.receiptOnly ?? false,
+              executionId: handleId,
+              requestIds: [cli.requestId],
+              manual: cli.manual,
+            };
+          }
           workspace.taskExecutionId = handleId;
           workspace.taskExecutionStatus = status;
           // Cross-process/independent writes can land between the desktop gate's admission check

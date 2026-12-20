@@ -119,6 +119,15 @@ export function isElectronLaunchArg(
   return subcommand === "." || subcommand?.startsWith("-") === true;
 }
 
+export const WORKSPACE_COMMANDS: Record<string, string> = {
+  ls: "List workspaces",
+  ps: "List active workspaces",
+  logs: "Read workspace messages or a request result",
+  send: "Send a message to a workspace",
+  stop: "Stop work in a workspace and its descendants",
+  rm: "Remove a workspace",
+};
+
 /**
  * Check if a command is available in the current environment.
  * - "run" requires bun/node - it's not bundled in Electron.

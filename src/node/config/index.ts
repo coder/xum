@@ -109,6 +109,7 @@ import {
   DelegatedCreationMarkSchema,
   PendingArchiveSchema,
   PendingRemovalSchema,
+  WorkspaceConfigSchema,
 } from "@/common/schemas/project";
 import { sanitizeLaunchToolPolicy } from "@/common/utils/tools/launchToolPolicyRecord";
 import {
@@ -960,6 +961,13 @@ function normalizePersistedWorkspace(
   const hasBestOf = Object.hasOwn(persisted, "bestOf");
   // Children read experiments from ExperimentsService; a spawn-time snapshot must not linger.
   const hasLegacyTaskExperiments = Object.hasOwn(persisted, "taskExperiments");
+  const hasMalformedCliGeneration =
+    persisted.workspaceCliGeneration != null &&
+    !WorkspaceConfigSchema.shape.workspaceCliGeneration.safeParse(persisted.workspaceCliGeneration)
+      .success;
+  const hasMalformedTaskCli =
+    persisted.taskCli !== undefined &&
+    !WorkspaceConfigSchema.shape.taskCli.safeParse(persisted.taskCli).success;
   const hasMalformedTaskAttemptId =
     persisted.taskAttemptId !== undefined && !isTaskAttemptId(persisted.taskAttemptId);
   // A malformed removal marker (hand edit, corruption) is dropped rather than kept: every task
@@ -999,6 +1007,8 @@ function normalizePersistedWorkspace(
     !hasLegacyWorkflowSchedule &&
     !hasBestOf &&
     !hasLegacyTaskExperiments &&
+    !hasMalformedCliGeneration &&
+    !hasMalformedTaskCli &&
     !hasMalformedTaskAttemptId &&
     !hasMalformedPendingRemoval &&
     !hasMalformedPendingArchive &&
@@ -1013,6 +1023,8 @@ function normalizePersistedWorkspace(
   const nextWorkspace = { ...persisted };
   delete nextWorkspace.workflowSchedule;
   delete nextWorkspace.taskExperiments;
+  if (hasMalformedCliGeneration) nextWorkspace.workspaceCliGeneration = null;
+  if (hasMalformedTaskCli) delete nextWorkspace.taskCli;
   if (hasMalformedPendingRemoval) delete nextWorkspace.pendingRemoval;
   if (hasMalformedPendingArchive) delete nextWorkspace.pendingArchive;
   if (hasMalformedTaskAttemptId) healMalformedTaskAttemptId(nextWorkspace);
@@ -4824,6 +4836,12 @@ export class Config {
     }
   }
 
+  /** Indexed row for hot read-only checks. Only a durable id may authorize a workspace. */
+  findRegisteredWorkspace(workspaceId: string, snapshot: ProjectsConfig) {
+    this.ensureWorkspaceIndex(snapshot);
+    return this.workspaceIndex.get(workspaceId);
+  }
+
   /**
    * This installation's identity (installationIdentity.ts), created on first use under this
    * config's root. Rejects with InstallationIdentityError when the file is unusable.
@@ -4885,8 +4903,7 @@ export class Config {
   } | null {
     const config = this.loadConfigOrDefault({ throwOnError: options?.throwOnError });
 
-    this.ensureWorkspaceIndex(config);
-    const indexed = this.workspaceIndex.get(workspaceId);
+    const indexed = this.findRegisteredWorkspace(workspaceId, config);
     if (indexed) {
       const { projectPath, workspace } = indexed;
       const attributionProjectPath = workspace.projects?.[0]?.projectPath ?? projectPath;
@@ -5939,6 +5956,10 @@ export class Config {
         const existing = project.workspaces[existingIndex];
         project.workspaces[existingIndex] = {
           ...workspaceEntry,
+          // A stale metadata write must not undo archive or revive a retired CLI binding.
+          archivedAt: existing.archivedAt,
+          unarchivedAt: existing.unarchivedAt,
+          workspaceCliGeneration: existing.workspaceCliGeneration,
           taskAttemptId: existing.taskAttemptId,
           taskAttemptUnproven: existing.taskAttemptUnproven,
           // Backend-owned (CREATOR_WORKSPACE_ID_DESCRIPTION): kept from the row, so a metadata
@@ -5949,6 +5970,7 @@ export class Config {
           inheritedMessagingIsolation: existing.inheritedMessagingIsolation,
           // Server-owned, not part of WorkspaceMetadata (see TaskLaunchStart in taskService).
           taskPromptSendId: existing.taskPromptSendId,
+          taskCli: existing.taskCli,
           taskAttemptRetiredBy: existing.taskAttemptRetiredBy,
           taskTerminalFailure: existing.taskTerminalFailure,
           taskReservationTombstones: existing.taskReservationTombstones,

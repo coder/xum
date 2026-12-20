@@ -1997,7 +1997,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
   // bash-only experiment: with it on, the model gets bash and attach_file, and the `xum tool`
   // bridge serves the turn's whole toolset, keyed by the turn's assistant message.
   it.each([true, false])(
-    "gives bash the xum tool bridge only with bash-only on (%s)",
+    "provides workspace access in both modes but only publishes turn tools in bash-only (%s)",
     async (on) => {
       using xumHome = new DisposableTempDir("ai-service-xum-tool-bridge");
       const metadata = createLocalWorkspaceMetadata("xum-tool-bridge", xumHome.path);
@@ -2040,9 +2040,10 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
 
       expect(result.success).toBe(true);
       const toolConfig = harness.getToolsForModelSpy.mock.calls[0]?.[1];
-      expect(toolConfig?.xumToolBridge !== undefined).toBe(on);
+      expect(toolConfig?.xumToolBridge).toBeDefined();
       expect(toolConfig?.bashVariant).toBe(on ? "bashOnly" : "flat");
-      expect(turns.length).toBe(on ? 1 : 0);
+      expect(turns).toHaveLength(1);
+      if (!on) expect(published).toEqual([{}]);
       const stream = harness.startStreamCalls[0];
       expect(Object.keys(stream?.tools ?? {}).sort()).toEqual(
         on ? ["attach_file", "bash"] : ["attach_file", "bash", "file_read"]
@@ -2503,9 +2504,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     }
     expect(creator).toContain("creator-ws");
     if (row.bashOnly) {
-      expect(creator).toContain(
-        "`xum tool task_send_message --task_id creator-ws --message <text>`"
-      );
+      expect(creator).toContain("`xum send creator-ws <text>`");
     } else {
       expect(creator).toContain("task_send_message");
       expect(creator).not.toContain("xum tool");

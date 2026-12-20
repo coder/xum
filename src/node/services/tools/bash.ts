@@ -1350,21 +1350,18 @@ const NO_BASH_BRIDGE: BashBridgeExec = {
   takeResultCalls: () => [],
 };
 
-/**
- * The `xum tool` bridge of one bash call: its own token and the shim. Without a bridge bash runs
- * as it always did. With one, the call never gets the instance API token, even when no token
- * could be minted for it. A call the agent sandbox confines gets no token: every process it
- * starts (a repository's test script included) would hold the token and could call MCP and Xum
- * tools that the sandbox exists to keep from it.
- */
+/** A confined command must not receive workspace access. Even when the workspace CLI is
+ * unavailable, never give a bridged call the instance API token. */
 async function openBashBridge(
   bridge: BashCallBridge | undefined,
   toolCallId: string | undefined,
-  sandboxed: boolean
+  sandboxed: boolean,
+  startsInBackground: boolean
 ): Promise<BashBridgeExec> {
   if (bridge === undefined) return NO_BASH_BRIDGE;
   const unset = { unsetHostEnv: SERVER_AUTH_TOKEN_ENV_NAMES };
-  const grant = toolCallId && !sandboxed ? await bridge.openCall(toolCallId) : null;
+  const grant =
+    toolCallId && !sandboxed ? await bridge.openCall(toolCallId, startsInBackground) : null;
   if (grant === null) return { ...NO_BASH_BRIDGE, execOptions: unset };
   return {
     env: grant.env,
@@ -1704,10 +1701,12 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         });
       }
 
+      const startsInBackground = bashStartsInBackground(args);
       const bridge = await openBashBridge(
         config.xumToolBridge,
         toolCallId,
-        confinedBySandbox(config, approval)
+        confinedBySandbox(config, approval),
+        startsInBackground
       );
       // Each result from here on is the one the model gets, at the foreground end or the move to
       // the background: it takes the `xum tool` calls that ended so far (bashResultCalls.ts).
@@ -1720,7 +1719,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         ...bridge.env,
       };
 
-      if (bashStartsInBackground(args)) {
+      if (startsInBackground) {
         if (!config.workspaceId || !config.backgroundProcessManager || !config.runtime) {
           return withResult({
             success: false,

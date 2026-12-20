@@ -2584,6 +2584,15 @@ function messagingTagRootRefusal(
   return null;
 }
 
+// Older readers infer archive state from strict timestamp order. Preserve that order even
+// when two writes land in one clock tick or the system clock moved backwards.
+function nextArchiveTimestamp(previous: string | undefined): string {
+  const prior = previous === undefined ? NaN : Date.parse(previous);
+  return new Date(
+    Number.isFinite(prior) ? Math.max(Date.now(), prior + 1) : Date.now()
+  ).toISOString();
+}
+
 /**
  * Applies a tag write to a fresh entry. Re-mints the revocation generation only on a
  * real change (mirroring consent's repeat-on rule): a clear/re-tag cycle must fence
@@ -13009,8 +13018,8 @@ export class WorkspaceService
             projectConfig.workspaces.find((w) => w.id === workspaceId) ??
             projectConfig.workspaces.find((w) => w.path === workspacePath);
           if (workspaceEntry) {
-            // Just set archivedAt - archived state is derived from archivedAt > unarchivedAt.
-            workspaceEntry.archivedAt = new Date().toISOString();
+            workspaceEntry.archivedAt = nextArchiveTimestamp(workspaceEntry.unarchivedAt);
+            workspaceEntry.workspaceCliGeneration = null;
             // This archive's sub-agent fence (#4928, claimPendingArchive) ends with it.
             if (workspaceEntry.pendingArchive?.instanceId === this.removalInstanceId) {
               delete workspaceEntry.pendingArchive;
@@ -13194,6 +13203,7 @@ export class WorkspaceService
           projectConfig?.workspaces.find((w) => w.id === workspaceId) ??
           projectConfig?.workspaces.find((w) => w.path === workspacePath);
         if (workspaceEntry?.unarchivedAt === persistedUnarchivedAt) {
+          workspaceEntry.workspaceCliGeneration = null;
           if (previousUnarchivedAt === undefined) {
             delete workspaceEntry.unarchivedAt;
           } else {
@@ -13419,10 +13429,9 @@ export class WorkspaceService
               workspaceEntry.unarchivedAt
             );
             if (wasArchived) {
-              // Just set unarchivedAt - archived state is derived from archivedAt > unarchivedAt.
-              // This also bumps workspace to top of recency.
               previousUnarchivedAt = workspaceEntry.unarchivedAt;
-              persistedUnarchivedAt = new Date().toISOString();
+              persistedUnarchivedAt = nextArchiveTimestamp(workspaceEntry.archivedAt);
+              workspaceEntry.workspaceCliGeneration = crypto.randomUUID();
               workspaceEntry.unarchivedAt = persistedUnarchivedAt;
               // Records archived before archive-time settlement must reappear as interrupted,
               // never as a competing active desktop controller.
@@ -16879,10 +16888,12 @@ export class WorkspaceService
         // Dropping callbacks on a superseded correlation protects the delegated-turn OWNER
         // (its onCanceled settles the owner's handle, which the superseded entry no longer
         // represents).
+        // A CLI send's callbacks settle the sender's receipt, not the delegated owner.
+        const keepCallbacks = preserveCorrelation || internal?.cliReceipt != null;
         return {
           options: preserveCorrelation ? sendOptions : stripWorkspaceTurnCorrelation(sendOptions),
-          onCanceled: preserveCorrelation ? internal?.onCanceled : undefined,
-          onAcceptedPreStreamFailure: preserveCorrelation
+          onCanceled: keepCallbacks ? internal?.onCanceled : undefined,
+          onAcceptedPreStreamFailure: keepCallbacks
             ? internal?.onAcceptedPreStreamFailure
             : undefined,
         };
@@ -16906,9 +16917,11 @@ export class WorkspaceService
           // settles) so a completing goal-scoped follow-up cannot be admitted
           // ahead of the user's intervention while the fallback persists the
           // rejected row and applies goal safety.
+          internal?.assertSubmissionActive?.();
           return await session.sendMessage(message, normalizedOptions, {
             acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
             sendIdentities: internal?.sendIdentities,
+            cliReceipt: internal?.cliReceipt,
             readCompactionAdmission,
             synthetic: internal?.synthetic,
             agentInitiated: internal?.agentInitiated,
@@ -17129,6 +17142,7 @@ export class WorkspaceService
         // we must not cancel foreground waits. Use the queue's effective dispatch mode
         // (not incoming options) because MessageQueue makes tool-end sticky.
         const continuationSendState = getContinuationSendState();
+        internal?.assertSubmissionActive?.();
         sessionInvisiblePreflight.release();
         const effectiveQueueDispatchMode = session.queueMessage(
           message,
@@ -17136,6 +17150,7 @@ export class WorkspaceService
           {
             acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
             sendIdentities: internal?.sendIdentities,
+            cliReceipt: internal?.cliReceipt,
             ...(internal?.resendsHeldInput === true ? { sealed: true } : {}),
             readCompactionAdmission,
             synthetic: internal?.synthetic,
@@ -17314,9 +17329,11 @@ export class WorkspaceService
       // cancelBeforeAcceptance yield observable as idle, letting follow-up
       // recovery admit an exec turn ahead of the accepted manual send. Refusal
       // paths never fire the callback; the scoped disposal releases on return.
+      internal?.assertSubmissionActive?.();
       const result = await session.sendMessage(message, continuationSendState.options, {
         acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
         sendIdentities: internal?.sendIdentities,
+        cliReceipt: internal?.cliReceipt,
         readCompactionAdmission,
         onTurnAdmissionCommitted: () => sessionInvisiblePreflight.release(),
         onContextWindowRollover: () => {
@@ -18284,14 +18301,14 @@ export class WorkspaceService
 
   clearQueue(
     workspaceId: string,
-    options?: { cancelReason?: string; preserveUserInput?: boolean }
+    options?: { cancelReason?: string; preserveUserInput?: boolean; composerOnly?: boolean }
   ): Result<void> {
     try {
       const session = this.sessions.get(workspaceId.trim());
       // Stop cascades revoke execution, not the user's input: queued manual sends are handed back
       // (held input + composer restore, as the workspace's own Stop does) instead of discarded.
       if (options?.preserveUserInput === true) session?.restoreQueueToInput();
-      else session?.clearQueue(options?.cancelReason);
+      else session?.clearQueue(options?.cancelReason, options?.composerOnly);
       return Ok(undefined);
     } catch (error) {
       const errorMessage = getErrorMessage(error);
@@ -22495,11 +22512,17 @@ export class WorkspaceService
    * interactions): the workspace's selected agent and its resolved model, without persisting AI
    * settings. Same resolution as heartbeats.
    */
-  async getDefaultSendOptions(workspaceId: string): Promise<SendMessageOptions> {
-    return (await this.buildHeartbeatSendOptions(workspaceId)).sendOptions;
+  async getDefaultSendOptions(
+    workspaceId: string,
+    defaults?: { agentId?: string; defaultModel?: string }
+  ): Promise<SendMessageOptions> {
+    return (await this.buildHeartbeatSendOptions(workspaceId, defaults)).sendOptions;
   }
 
-  private async buildHeartbeatSendOptions(workspaceId: string): Promise<{
+  private async buildHeartbeatSendOptions(
+    workspaceId: string,
+    defaults?: { agentId?: string; defaultModel?: string }
+  ): Promise<{
     sendOptions: SendMessageOptions;
     heartbeatMessage: string | undefined;
     contextMode: HeartbeatContextMode;
@@ -22521,7 +22544,7 @@ export class WorkspaceService
 
     const activity = await this.extensionMetadata.getSnapshot(workspaceId);
 
-    const rawAgentId = workspaceEntry?.agentId;
+    const rawAgentId = defaults?.agentId ?? workspaceEntry?.agentId;
     const agentId = normalizeAgentId(rawAgentId, WORKSPACE_DEFAULTS.agentId);
     const agentSettings = workspaceEntry?.aiSettingsByAgent?.[agentId];
 
@@ -22554,7 +22577,7 @@ export class WorkspaceService
           thinkingLevel: coerceThinkingLevel(activity?.lastThinkingLevel),
         },
       ],
-      defaultModel: WORKSPACE_DEFAULTS.model,
+      defaultModel: defaults?.defaultModel ?? WORKSPACE_DEFAULTS.model,
       definitionContext: await this.getAgentDefinitionContext(workspaceId, config),
     });
 

@@ -81,6 +81,7 @@ import type { StreamMessageOptions, StreamTurnOrigin } from "@/node/services/tur
 import { processWakeAnswer, streamContinuationMuxMetadata } from "@/node/config/delegatedWork";
 import type { HistoryService } from "@/node/services/historyService";
 import type {
+  CliSendReceipt,
   QueueCutReceipt,
   TurnAcceptanceOrigin,
   TurnAdmissionToken,
@@ -1282,6 +1283,7 @@ function canReuseMemoryContext(
 }
 
 interface SendMessageInternalOptions {
+  cliReceipt?: CliSendReceipt;
   /**
    * Idempotent sends: the ids this send carries (WorkspaceService assigns one per manual send at
    * entry; a queued batch or a held Retry carries every add's; an automatic send carries only
@@ -1470,6 +1472,7 @@ export interface CompactionStopAdmission {
 // Enqueueing creates no preparation attempt. Once dispatched, Promise success alone cannot
 // distinguish cancellation, a background transfer, and delivery to terminal policy.
 interface PreparationAttempt {
+  cliReceipt?: CliSendReceipt;
   intent: "send" | "resume";
   acceptanceOrigin: TurnAcceptanceOrigin;
   compactionAdmissionStale: () => boolean;
@@ -4826,6 +4829,7 @@ export class AgentSession {
       queued: internal?.turnReservation != null,
       failureNotified: false,
       onFailure: internal?.onAcceptedPreStreamFailure,
+      cliReceipt: internal?.cliReceipt,
       releaseManualPreflight,
       sendIdentities: internal?.sendIdentities,
     };
@@ -8682,6 +8686,7 @@ export class AgentSession {
     soft?: boolean;
     abandonPartial?: boolean;
     preserveCompactionIntent?: boolean;
+    sendQueuedImmediately?: boolean;
     onCompactionCanceled?: (capture: CompactionReplacementCapture) => void;
     onCompactionSettled?: () => void;
     deferCompactionSettlement?: (
@@ -8694,11 +8699,17 @@ export class AgentSession {
     const initiallySettled = Promise.withResolvers<Result<void>>();
     let physicallyStopped = false;
     let settledCapture: CompactionReplacementCapture | undefined;
+    const preserveQueue = options?.sendQueuedImmediately
+      ? this.messageQueue.captureReceiptedQueue()
+      : undefined;
     const cancellation =
       options?.soft || options?.preserveCompactionIntent
         ? undefined
         : this.cancelCompaction(false, settled.promise, {
-            onCaptured: options?.onCompactionCanceled,
+            onCaptured: (capture) => {
+              preserveQueue?.(() => generation !== this.compactionStopGeneration, capture);
+              options?.onCompactionCanceled?.(capture);
+            },
             onInitialSettlement: () => initiallySettled.resolve(Ok(undefined)),
             onSettled: (capture) => {
               settledCapture = capture;
@@ -9564,9 +9575,25 @@ export class AgentSession {
         )
           this.releasePreparationEdit(preparation);
       }
-      this.coordinator.consumeCompletion(operation, streamResult.data).catch((error: unknown) => {
-        log.error("Failed to consume turn completion", { error: getErrorMessage(error) });
+      // A raw workspace event can be late, or belong to a retry. Hand the sender only the
+      // engine promise for this preparation, and join its bookkeeping before terminal policy.
+      const handle = streamResult.data;
+      const receipt = preparation?.cliReceipt?.onDispatch?.(handle).catch((error: unknown) => {
+        log.error("Send receipt failed", {
+          requestId: preparation.cliReceipt?.requestId,
+          workspaceId: this.workspaceId,
+          error: getErrorMessage(error),
+        });
       });
+      const completion =
+        receipt == null
+          ? handle.completion
+          : Promise.all([handle.completion, receipt]).then(([result]) => result);
+      this.coordinator
+        .consumeCompletion(operation, { messageId: handle.messageId, completion })
+        .catch((error: unknown) => {
+          log.error("Failed to consume turn completion", { error: getErrorMessage(error) });
+        });
       completionTransferred = true;
       return Ok(undefined);
     } finally {
@@ -11781,6 +11808,7 @@ export class AgentSession {
     message: string,
     options?: SendMessageOptions & { fileParts?: FilePart[] },
     internal?: {
+      cliReceipt?: CliSendReceipt;
       /** The send ids the queued entry keeps; see MessageQueue sendIdentities. */
       sendIdentities?: SendIdentity[];
       /** Never batch this send with other queued input (a held Retry: its ids stay together). */
@@ -11862,11 +11890,13 @@ export class AgentSession {
     return nextDispatchableMode ?? null;
   }
 
-  clearQueue(cancelReason = "Queued message cleared before dispatch."): void {
+  clearQueue(cancelReason = "Queued message cleared before dispatch.", composerOnly = false): void {
     this.assertNotDisposed("clearQueue");
     using _execution = this.coordinator.enterExecution();
-    const callbackSets = this.messageQueue.getClearCallbacks();
-    this.messageQueue.clear();
+    const callbackSets = composerOnly
+      ? this.messageQueue.clearComposer()
+      : this.messageQueue.getClearCallbacks();
+    if (!composerOnly) this.messageQueue.clear();
     this.emitQueuedMessageChanged();
     for (const callbacks of callbackSets) {
       this.notifyQueuedMessageCleared(callbacks, cancelReason);
@@ -12881,6 +12911,7 @@ export class AgentSession {
       };
       attempt.acceptanceOrigin = internal?.acceptanceOrigin ?? "manual";
       attempt.onFailure = internal?.onAcceptedPreStreamFailure;
+      attempt.cliReceipt = internal?.cliReceipt;
       this.dispatchingQueuedEntry = true;
       this.dispatchingQueuedEntryMuxMetadata = options?.muxMetadata;
       this.preparingWorkspaceTurnMetadata = getWorkspaceTurnMuxMetadata(options?.muxMetadata);
