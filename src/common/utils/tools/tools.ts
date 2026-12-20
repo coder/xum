@@ -591,6 +591,21 @@ function markReadSkillSurfaced(
   }
 }
 
+function workspaceTaskTools(
+  config: ToolConfiguration,
+  wrap: (tool: Tool) => Tool
+): Record<string, Tool> {
+  if (config.bashVariant === "bashOnly") return {};
+  return {
+    task: wrap(createTaskTool(config)),
+    task_apply_git_patch: wrap(createTaskApplyGitPatchTool(config)),
+    task_send_message: wrap(createTaskSendMessageTool(config)),
+    task_retitle: wrap(createTaskRetitleTool(config)),
+    task_remove: wrap(createTaskRemoveTool(config)),
+    task_workspace_lifecycle: wrap(createTaskWorkspaceLifecycleTool(config)),
+  };
+}
+
 /** The slice of an AI SDK tool this wrapper reads and replaces (no `any` casts). */
 interface ExecutableTool {
   execute?: (args: unknown, options: unknown) => unknown;
@@ -1175,15 +1190,11 @@ export async function getToolsForModel(
     // miscalculations. Its TOOL_DEFINITIONS entry and renderers stay so older
     // transcripts containing it still render.
 
-    // Sub-agent task orchestration (child workspaces)
-    task: wrap(createTaskTool(config)),
+    // In bash-only mode workspace operations are CLI commands, never model tools (even
+    // for a custom agent that requires a task tool). The shared tools serve only jobs.
+    ...workspaceTaskTools(config, wrap),
     task_await: wrap(createTaskAwaitTool(config)),
-    task_apply_git_patch: wrap(createTaskApplyGitPatchTool(config)),
-    task_send_message: wrap(createTaskSendMessageTool(config)),
-    task_retitle: wrap(createTaskRetitleTool(config)),
     task_stop: wrap(createTaskStopTool(config)),
-    task_remove: wrap(createTaskRemoveTool(config)),
-    task_workspace_lifecycle: wrap(createTaskWorkspaceLifecycleTool(config)),
     task_list: wrap(createTaskListTool(config)),
 
     // Bash execution (foreground/background). Manage background output via task_await/task_list/task_terminate.

@@ -14,6 +14,7 @@ import { TaskListToolResultSchema, TOOL_DEFINITIONS } from "@/common/utils/tools
 import { isWorkspaceArchived } from "@/common/utils/archive";
 
 import { isNestedWorkflowRun } from "@/common/types/workflow";
+import type { BackgroundProcess } from "@/node/services/backgroundProcessManager";
 import type { TaskService, TaskTreeAgentsResult } from "@/node/services/taskService";
 import type { AgentTaskStatus } from "@/node/services/taskWorkspaceSeam";
 import type { Workspace as WorkspaceConfigEntry } from "@/node/config";
@@ -27,6 +28,7 @@ import {
 import { buildWorkflowProgressSummary } from "./workflowProgress";
 import { toBashTaskId } from "./taskId";
 import {
+  canReadBackgroundJob,
   parseToolResult,
   requireTaskService,
   requireWorkspaceId,
@@ -470,7 +472,107 @@ async function listWatcherTasks(
     .filter((row) => statuses.includes(row.status));
 }
 
+async function listWorkflowJobs(
+  config: ToolConfiguration,
+  workspaceId: string,
+  statuses: readonly string[]
+) {
+  const tasks: TaskListToolSuccessResult["tasks"] = [];
+  // Workflow runs are workspace-scoped (not parent/child workspaces), so they surface as
+  // depth-1 entries. interrupted/failed runs stay listable here because they are the
+  // resumable ones (workflow_resume).
+  if (config.workflowService?.listRuns != null) {
+    const runs = await config.workflowService.listRuns({ workspaceId });
+    for (const rawRun of runs) {
+      const parsed = WorkflowRunRecordSchema.safeParse(rawRun);
+      if (
+        !parsed.success ||
+        !statuses.includes(parsed.data.status) ||
+        isNestedWorkflowRun(parsed.data)
+      ) {
+        continue;
+      }
+      const workflowProgress = buildWorkflowProgressSummary(parsed.data);
+      tasks.push({
+        taskId: parsed.data.id,
+        status: parsed.data.status,
+        parentWorkspaceId: workspaceId,
+        title: parsed.data.workflow.name,
+        createdAt: parsed.data.createdAt,
+        ...(workflowProgress != null ? { workflowProgress } : {}),
+        depth: 1,
+      });
+    }
+  }
+
+  return tasks;
+}
+
+function backgroundJobRow(
+  proc: BackgroundProcess,
+  depths: ReadonlyMap<string, number>
+): TaskListToolSuccessResult["tasks"][number] {
+  return {
+    taskId: toBashTaskId(proc.id),
+    status: proc.status === "running" ? "running" : "reported",
+    parentWorkspaceId: proc.workspaceId,
+    title: proc.displayName ?? proc.id,
+    createdAt: new Date(proc.startTime).toISOString(),
+    depth: (depths.get(proc.workspaceId) ?? 0) + 1,
+  };
+}
+
+async function listBackgroundJobs(
+  config: ToolConfiguration,
+  workspaceId: string,
+  statuses: readonly string[],
+  {
+    taskService,
+    depths = new Map(),
+    archiveLookup = null,
+  }: {
+    taskService?: TaskService;
+    depths?: ReadonlyMap<string, number>;
+    archiveLookup?: WorkspaceArchiveLookup | null;
+  } = {}
+) {
+  const tasks: TaskListToolSuccessResult["tasks"] = [];
+  const processes =
+    (await config.backgroundProcessManager?.list(taskService ? undefined : workspaceId)) ?? [];
+  for (const proc of processes) {
+    if (!(await canReadBackgroundJob(taskService, workspaceId, proc.workspaceId))) continue;
+    if (shouldHideArchivedBackgroundProcess(proc, archiveLookup)) continue;
+    const row = backgroundJobRow(proc, depths);
+    if (statuses.includes(row.status)) tasks.push(row);
+  }
+  tasks.push(...(await listWatcherTasks(config, workspaceId, statuses)));
+  return tasks;
+}
+
 export const createTaskListTool: ToolFactory = (config: ToolConfiguration) => {
+  if (config.bashVariant === "bashOnly") {
+    const { schema } = TOOL_DEFINITIONS.task_list;
+    return tool({
+      description:
+        "List this workspace's background processes, durable monitors and workflow runs. Use xum ls for workspaces.",
+      inputSchema: schema.pick({ statuses: true }).extend({
+        statuses: schema.shape.statuses.describe(
+          "Defaults to unfinished jobs. Include reported for finished processes."
+        ),
+      }),
+      execute: async (args) => {
+        const workspaceId = requireWorkspaceId(config, "task_list");
+        const statuses = args.statuses?.length ? args.statuses : DEFAULT_STATUSES;
+        const workflows = await listWorkflowJobs(config, workspaceId, statuses);
+        const jobs = await listBackgroundJobs(config, workspaceId, statuses);
+        return parseToolResult(
+          TaskListToolResultSchema,
+          { tasks: [...workflows, ...jobs] },
+          "task_list"
+        );
+      },
+    });
+  }
   return tool({
     description: TOOL_DEFINITIONS.task_list.description,
     inputSchema: TOOL_DEFINITIONS.task_list.schema,
@@ -574,32 +676,7 @@ export const createTaskListTool: ToolFactory = (config: ToolConfiguration) => {
         tasks.push({ ...publicTask, status });
       }
 
-      // Workflow runs are workspace-scoped (not parent/child workspaces), so they surface as
-      // depth-1 entries. interrupted/failed runs stay listable here because they are the
-      // resumable ones (workflow_resume).
-      if (config.workflowService?.listRuns != null) {
-        const runs = await config.workflowService.listRuns({ workspaceId });
-        for (const rawRun of runs) {
-          const parsed = WorkflowRunRecordSchema.safeParse(rawRun);
-          if (
-            !parsed.success ||
-            !statuses.includes(parsed.data.status) ||
-            isNestedWorkflowRun(parsed.data)
-          ) {
-            continue;
-          }
-          const workflowProgress = buildWorkflowProgressSummary(parsed.data);
-          tasks.push({
-            taskId: parsed.data.id,
-            status: parsed.data.status,
-            parentWorkspaceId: workspaceId,
-            title: parsed.data.workflow.name,
-            createdAt: parsed.data.createdAt,
-            ...(workflowProgress != null ? { workflowProgress } : {}),
-            depth: 1,
-          });
-        }
-      }
+      tasks.push(...(await listWorkflowJobs(config, workspaceId, statuses)));
 
       if (workspaceTurnStatuses.length > 0 && workspaceTurnManager.listWorkspaceTurnTasks != null) {
         const storeStatuses = workspaceTurnStatuses.map((status) =>
@@ -631,46 +708,13 @@ export const createTaskListTool: ToolFactory = (config: ToolConfiguration) => {
         }
       }
 
-      if (config.backgroundProcessManager) {
-        const depthByWorkspaceId = new Map<string, number>();
-        depthByWorkspaceId.set(workspaceId, 0);
-        for (const t of allAgentTasks) {
-          depthByWorkspaceId.set(t.taskId, t.depth);
-        }
-
-        const processes = await config.backgroundProcessManager.list();
-        for (const proc of processes) {
-          const inScope =
-            proc.workspaceId === workspaceId ||
-            (await taskService.isDescendantAgentTask(workspaceId, proc.workspaceId));
-          if (!inScope) continue;
-
-          if (
-            proc.workspaceId !== workspaceId &&
-            (await taskService.isWorkflowOwnedDescendantAgentTask(workspaceId, proc.workspaceId))
-          ) {
-            continue;
-          }
-
-          if (shouldHideArchivedBackgroundProcess(proc, archiveLookup)) {
-            continue;
-          }
-          const status = proc.status === "running" ? "running" : "reported";
-          if (!statuses.includes(status)) continue;
-
-          const parentDepth = depthByWorkspaceId.get(proc.workspaceId) ?? 0;
-          tasks.push({
-            taskId: toBashTaskId(proc.id),
-            status,
-            parentWorkspaceId: proc.workspaceId,
-            title: proc.displayName ?? proc.id,
-            createdAt: new Date(proc.startTime).toISOString(),
-            depth: parentDepth + 1,
-          });
-        }
-      }
-
-      tasks.push(...(await listWatcherTasks(config, workspaceId, statuses)));
+      tasks.push(
+        ...(await listBackgroundJobs(config, workspaceId, statuses, {
+          taskService,
+          depths: new Map(allAgentTasks.map((task) => [task.taskId, task.depth])),
+          archiveLookup,
+        }))
+      );
 
       return parseToolResult(
         TaskListToolResultSchema,

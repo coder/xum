@@ -4,6 +4,7 @@ import type { ToolExecutionOptions } from "ai";
 
 import { createTaskStopTool } from "./task_stop";
 import { TestTempDir, createFakeWorkspaceTurnManager, createTestToolConfig } from "./testHelpers";
+import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import type { TaskService } from "@/node/services/taskService";
 import { Err, Ok, type Result } from "@/common/types/result";
 
@@ -14,6 +15,39 @@ const mockToolCallOptions: ToolExecutionOptions<unknown> = {
 };
 
 describe("task_stop tool", () => {
+  it("stops only local jobs, not workspaces, turns or other workspaces' processes in bash-only mode", async () => {
+    using tempDir = new TestTempDir("test-job-stop");
+    const config = createTestToolConfig(tempDir.path, { workspaceId: "here" });
+    const terminate = mock(() => Promise.resolve(Ok(undefined)));
+    const backgroundProcessManager = {
+      getProcess: (workspaceId: string) => Promise.resolve({ workspaceId }),
+      terminate,
+    } as unknown as BackgroundProcessManager;
+    const taskService = {
+      isDescendantAgentTask: () => Promise.resolve(true),
+    } as unknown as TaskService;
+    const tool = createTaskStopTool({
+      ...config,
+      bashVariant: "bashOnly",
+      backgroundProcessManager,
+      taskService,
+    });
+    const result: unknown = await tool.execute!(
+      { task_ids: ["there", "wst_there", "bash:there", "bash:here"] },
+      mockToolCallOptions
+    );
+    expect(result).toMatchObject({
+      results: [
+        { status: "invalid_scope" },
+        { status: "invalid_scope" },
+        { status: "invalid_scope" },
+        { status: "stopped" },
+      ],
+    });
+    expect(terminate).toHaveBeenCalledTimes(1);
+    expect(terminate).toHaveBeenCalledWith("here", { monitorDisposition: "discard" });
+  });
+
   it("returns not_found when the task does not exist", async () => {
     using tempDir = new TestTempDir("test-task-terminate-not-found");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "root-workspace" });

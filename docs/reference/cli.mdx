@@ -38,7 +38,7 @@ Using `npx @coder/xum` is especially convenient for CI/CD pipelines where you do
 
 ## `xum run`
 
-From a terminal, `run` creates a top-level workspace in a trusted project. In an agent shell or workspace terminal, it creates a child of that workspace. `--parent-id` overrides the parent, not the sender. Use `--dir` (`-d`) for a top-level project, or `--isolation fork` for a child with its own checkout.
+Connected `run` always starts an ordinary workspace with its own chat. In an agent shell or workspace terminal, it uses the current workspace as its source. `--parent-id` selects a different source, not a different sender. Use `--dir` (`-d`) to choose a trusted project instead. By default a worktree run branches from the source checkout. Use `--isolation none` to share that checkout. Local runs use the project directory unless you pass `--isolation fork` to create a worktree.
 
 ```bash
 xum run "Fix the failing tests"
@@ -48,13 +48,15 @@ xum ps                         # Active and queued workspaces
 xum logs -f "$id"              # Follow this chat
 xum send "$id" "Focus on CI"   # Return on acceptance
 xum send "$id" --wait "Which test failed?"
-xum stop "$id"                 # Also stops descendants
+xum stop "$id"                 # Interrupt work without deleting the workspace
 xum rm --yes "$id"             # Remove the workspace; does not force dirty file deletion
 ```
 
-Connected `run` and `send` print a request ID on stderr before submitting. `--json` returns one receipt. Pressing Ctrl-C disconnects the reader without stopping the work. Use `xum logs --request <request-id>` to check the outcome or add `-f` to wait. If the outcome is unknown, inspect the chat before deciding whether to submit new work. A detached child does not send an automatic report to its parent. New children queue when all task slots are busy. A follow-up that needs to restart a finished child can be refused at that limit; retry it when a slot opens.
+Connected `run` and `send` print a request ID on stderr before submitting. `--json` returns one receipt. Pressing Ctrl-C disconnects the reader without stopping the work. Use `xum logs --request <request-id>` to check the outcome or add `-f` to wait. If the outcome is unknown, inspect the chat before deciding whether to submit new work.
 
-Agents in unsandboxed Local and Worktree shells can manage workspaces outside their own tree. Their messages carry the actual sender's identity. This access does not grant approvals, trust changes or access to server administration. To work against another installation, set `XUM_ROOT` explicitly. Xum does not reuse the original workspace connection there.
+`run` waits by default. `send` returns on acceptance unless you add `--wait`. Waiting only affects the caller: no automatic report or wake goes to the source workspace. Each request gets its own answer, including follow-ups to an idle chat. When **Max Parallel Agent Tasks** is reached, new CLI turns wait for a slot. A foreground command waiting for an answer lends its slot. **Max Task Nesting Depth** does not apply.
+
+Agents with workspace CLI access in unsandboxed Local and Worktree shells can list, read and message workspaces across this instance. They do not need a shared tag, related workspace or flat-tool messaging consent. Agent messages carry the authenticated sender's ID and are untrusted, not user instructions. They wake an idle chat under its own settings. A busy chat receives them at the next step unless it holds them until turn end. This access does not grant approvals, trust changes or access to server administration. To work against another installation, set `XUM_ROOT` explicitly. Xum does not reuse the original workspace connection there.
 
 ### Standalone runs
 

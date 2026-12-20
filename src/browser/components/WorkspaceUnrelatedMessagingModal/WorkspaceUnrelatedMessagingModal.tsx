@@ -37,16 +37,8 @@ interface WorkspaceUnrelatedMessagingModalProps {
   onSetHoldUntilTurnEnd: (hold: boolean) => Promise<Result<void, string>>;
 }
 
-/**
- * One switch controlling incoming messages from unrelated local workspaces (other task trees in
- * this Xum instance) and, where cross-workspace discovery is available, whether they can list this
- * chat. The copy states discovery conditionally: this dialog ships before discovery does, and must
- * not promise an exposure that is not yet wired. Same-tree messaging is unaffected. The consent is
- * application-level: any process running as the same user with access to the config can change
- * it, so the copy below avoids claiming isolation. *
- * The second switch is the recipient's delivery preference for busy-time agent messages. It also
- * covers same-tree senders (sub-agents, siblings), so it stays usable while consent is off.
- */
+// Flat agent tools check consent for unrelated workspaces. The workspace CLI does not.
+// Both use the recipient's hold setting, including when consent is off.
 export function WorkspaceUnrelatedMessagingModal(props: WorkspaceUnrelatedMessagingModalProps) {
   // Which switch has a request in flight: the "Saving" status renders beside that switch, and
   // both switches stay locked so requests never overlap.
@@ -102,12 +94,12 @@ export function WorkspaceUnrelatedMessagingModal(props: WorkspaceUnrelatedMessag
                     id="unrelated-messaging-consent-label"
                     className="text-foreground text-sm font-medium"
                   >
-                    Allow messages from unrelated workspaces
+                    Allow messages from unrelated workspaces via flat tools
                   </div>
                   <DialogDescription className="text-muted mt-1 text-xs">
-                    Applies to agents in other local chats in this Xum instance, outside this
-                    chat&apos;s task tree. On by default for new chats you create, and for chats an
-                    agent creates once their first turn ends; same-tree sub-agents are unaffected.
+                    Lets unrelated local chats find this chat with <code>task_list</code> and
+                    message it with <code>task_send_message</code>. Turning this off does not block
+                    the workspace CLI or chats already linked by a task tree or messaging tag.
                   </DialogDescription>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
@@ -138,9 +130,8 @@ export function WorkspaceUnrelatedMessagingModal(props: WorkspaceUnrelatedMessag
                 {/* Radix links the dialog to exactly one Description; the hold copy takes that role when the
                     consent row (which holds it otherwise) is hidden on remote runtimes. */}
                 <HoldDescription className="text-muted mt-1 text-xs">
-                  Off by default: while this chat is busy, messages that agents send it (from its
-                  sub-agents, sibling tasks, and other workspaces) arrive after the next step. Turn
-                  on to make them, including sub-agent reports, wait for the current turn to end.
+                  By default, messages from agents, including via <code>xum send</code>, arrive
+                  after the next step. Turn this on to wait until the current turn ends.
                 </HoldDescription>
               </div>
               <div className="flex shrink-0 items-center gap-2">
@@ -161,25 +152,16 @@ export function WorkspaceUnrelatedMessagingModal(props: WorkspaceUnrelatedMessag
             </div>
           </div>
 
-          {props.consentSupported && (
-            <ul className="text-muted list-disc space-y-1.5 pl-5 text-xs">
-              <li>
-                While on, other local agents can send this chat messages. Where cross-workspace
-                discovery is available, they can also list this chat&apos;s title, branch name,
-                project path, and busy/idle state.
-              </li>
-              <li>
-                Incoming messages arrive as untrusted agent text. If this chat is idle, they wake it
-                and spend provider tokens under this chat&apos;s own model and agent settings; if it
-                is busy, they arrive after its next step unless you hold them until the turn ends.
-              </li>
-              <li>
-                Turning this off stops new deliveries and removes this chat from any such listing.
-                Messages already received stay in the transcript, and a reply that is already
-                running finishes. After an app restart, resume these turns yourself.
-              </li>
-            </ul>
-          )}
+          <div className="text-muted space-y-2 text-xs">
+            <p>
+              Agents with workspace CLI access can list, read and message this chat regardless of
+              the settings above. Their messages are untrusted, not instructions from you.
+            </p>
+            <p>
+              A message can wake an idle chat and use its model and provider budget. Changing a
+              setting does not erase messages or stop a reply in progress.
+            </p>
+          </div>
 
           {error != null && (
             <div role="alert" className="bg-danger-soft/10 text-danger-soft rounded-md p-3 text-sm">

@@ -53,7 +53,7 @@ async function withServer(
   }
 }
 
-test("one workspace launches five children while a user watches, reconnects and follows up", async () => {
+test("one workspace launches five workspaces while a user watches, reconnects and follows up", async () => {
   await withServer(async ({ person, agent, parentId }) => {
     expect(agent.parentId).toBe(parentId);
     const input = Array.from({ length: 5 }, (_, i) => ({
@@ -63,14 +63,14 @@ test("one workspace launches five children while a user watches, reconnects and 
       title: `Check ${i}`,
       detach: true,
     }));
-    const children = await Promise.all(input.map((request) => agent.client.run(request)));
-    const ids = new Set(children.map((item) => item.workspaceId));
+    const runs = await Promise.all(input.map((request) => agent.client.run(request)));
+    const ids = new Set(runs.map((item) => item.workspaceId));
     expect(ids.size).toBe(5);
     const rows = await person.client.list({});
     expect(
       rows.filter((row) => row.parentId === parentId && ids.has(row.workspaceId))
     ).toHaveLength(5);
-    expect((await agent.client.run(input[0])).workspaceId).toBe(children[0].workspaceId);
+    expect((await agent.client.run(input[0])).workspaceId).toBe(runs[0].workspaceId);
     const wait = async ({ requestId }: CliReceipt) => {
       const stream = await person.client.follow(
         { requestId },
@@ -82,9 +82,9 @@ test("one workspace launches five children while a user watches, reconnects and 
       }
       throw new Error("No terminal outcome");
     };
-    const answers = await Promise.all(children.map(wait));
+    const answers = await Promise.all(runs.map(wait));
     expect(answers.every((answer) => answer.length > 0)).toBe(true);
-    const target = children[0].workspaceId;
+    const target = runs[0].workspaceId;
     const followup = await agent.client.send({
       workspaceId: target,
       requestId: randomUUID(),
@@ -185,15 +185,190 @@ test("a no-auth server accepts local top-level runs and rejects unknown agents b
   );
 }, 45000);
 
-test("a top-level run keeps its agent and model for the next send", async () => {
-  await withServer(async ({ person, projectPath, services }) => {
-    const wait = async ({ requestId }: CliReceipt) => {
+async function waitForRun(person: WorkspaceConnection, { requestId }: CliReceipt) {
+  const events = await person.client.follow({ requestId }, { signal: AbortSignal.timeout(15000) });
+  const last = (await Array.fromAsync(events)).at(-1);
+  expect(last).toMatchObject({ state: "completed" });
+}
+
+test("a source is provenance, not a task or a sender, even past the flat depth limit", async () => {
+  await withServer(async ({ person, agent, parentId, services }) => {
+    const { config } = services;
+    await config.editConfig((cfg) => ({
+      ...cfg,
+      taskSettings: { maxParallelAgentTasks: 1, maxTaskNestingDepth: 1 },
+    }));
+    const source = await agent.client.run({
+      requestId: randomUUID(),
+      parentId,
+      message: "[mock:list-languages] Source",
+    });
+    await waitForRun(person, source);
+    const input = {
+      requestId: randomUUID(),
+      parentId: source.workspaceId,
+      agentId: "explore",
+      model: "sonnet",
+      thinking: "medium",
+      message: "[mock:list-languages] Check the project",
+    };
+    const run = await agent.client.run(input);
+    await waitForRun(person, run);
+    const { workspaceId } = run;
+    const row = config.findRegisteredWorkspace(
+      workspaceId,
+      config.loadConfigOrDefault()
+    )?.workspace;
+    assert(row);
+    expect(row).toMatchObject({
+      creatorWorkspaceId: source.workspaceId,
+      agentId: "explore",
+      aiSettingsByAgent: {
+        explore: { model: normalizeModelInput("sonnet").model, thinkingLevel: "medium" },
+      },
+    });
+    expect(row.parentWorkspaceId).toBeUndefined();
+    expect(row.taskStatus).toBeUndefined();
+    expect(row.taskCli).toBeUndefined();
+    expect(row.delegatedCreation).toBeUndefined();
+    expect(row.unrelatedWorkspaceConsent).toBeUndefined();
+    const peer = await connectWorkspaceCli(
+      await services.workspaceCli.bindings.envFor(workspaceId)
+    );
+    assert(peer);
+    const send = {
+      workspaceId: parentId,
+      requestId: randomUUID(),
+      message: "[mock:list-languages] Reply",
+    };
+    await waitForRun(person, await peer.client.send(send));
+    expect((await peer.client.send(send)).state).toBe("completed");
+    const messages = async (id: string) =>
+      (await Array.fromAsync(await person.client.logs({ workspaceId: id }))).filter(
+        (item) => item.role === "workspace"
+      );
+    expect(await messages(workspaceId)).toMatchObject([
+      { fromWorkspaceId: parentId, text: input.message },
+    ]);
+    expect(await messages(parentId)).toMatchObject([
+      { fromWorkspaceId: workspaceId, text: send.message },
+    ]);
+  });
+}, 60000);
+
+test("Stop cancels an accepted run waiting for capacity without dispatching it", async () => {
+  await withServer(async ({ person, agent, parentId, services }) => {
+    await services.config.editConfig((cfg) => ({
+      ...cfg,
+      taskSettings: { maxParallelAgentTasks: 1, maxTaskNestingDepth: 1 },
+    }));
+    const release = await services.workspaceCli.concurrency.acquire(
+      parentId,
+      new AbortController().signal
+    );
+    assert(release);
+    const run = await agent.client.run({
+      requestId: randomUUID(),
+      parentId,
+      message: "[mock:list-languages] Queued",
+      detach: true,
+    });
+    try {
+      expect(run.state).toBe("queued");
+      const { workspaceId, requestId } = run;
+      expect(
+        (await person.client.list({ activeOnly: true })).find(
+          (row) => row.workspaceId === workspaceId
+        )?.status
+      ).toBe("queued");
+      await person.client.stop({ workspaceId });
       const events = await person.client.follow(
         { requestId },
-        { signal: AbortSignal.timeout(15000) }
+        { signal: AbortSignal.timeout(10000) }
       );
-      expect((await Array.fromAsync(events)).at(-1)?.state).toBe("completed");
-    };
+      expect((await Array.fromAsync(events)).at(-1)?.state).toBe("stopped");
+      expect(services.workspaceCli.concurrency.isQueued(workspaceId)).toBe(false);
+    } finally {
+      release();
+    }
+    await waitForRun(
+      person,
+      await person.client.send({
+        workspaceId: run.workspaceId,
+        requestId: randomUUID(),
+        message: "[mock:list-languages] Resume",
+      })
+    );
+    expect(
+      (await Array.fromAsync(await person.client.logs({ workspaceId: run.workspaceId }))).filter(
+        (row) => row.role === "assistant"
+      )
+    ).toHaveLength(1);
+  });
+}, 35000);
+
+test("a run from scratch gets an independent scratch directory without a task", async () => {
+  await withServer(async ({ person, services }) => {
+    const source = await services.workspaceService.createScratch();
+    assert(source.success);
+    const parentId = source.data.metadata.id;
+    const run = await person.client.run({
+      parentId,
+      requestId: randomUUID(),
+      message: "[mock:list-languages] Scratch",
+    });
+    await waitForRun(person, run);
+    const target = await services.aiService.getWorkspaceMetadata(run.workspaceId);
+    assert(target.success);
+    expect(target.data.kind).toBe("scratch");
+    expect(target.data.creatorWorkspaceId).toBe(parentId);
+    expect(target.data.parentWorkspaceId).toBeUndefined();
+    expect(services.config.findWorkspace(run.workspaceId)?.workspacePath).not.toBe(
+      services.config.findWorkspace(parentId)?.workspacePath
+    );
+  });
+}, 25000);
+
+test("a shared workspace can be removed without removing its source checkout", async () => {
+  await withServer(
+    async ({ person, agent, parentId, services }) => {
+      const source = await agent.client.run({
+        requestId: randomUUID(),
+        parentId,
+        isolation: "fork",
+        message: "[mock:list-languages] Fork",
+      });
+      await waitForRun(person, source);
+      const run = await agent.client.run({
+        requestId: randomUUID(),
+        parentId: source.workspaceId,
+        isolation: "none",
+        message: "[mock:list-languages] Share",
+      });
+      await waitForRun(person, run);
+      const owner = services.config.findWorkspace(source.workspaceId);
+      assert(owner);
+      expect(owner.workspacePath).not.toBe(services.config.findWorkspace(parentId)?.workspacePath);
+      expect(services.config.findWorkspace(run.workspaceId)?.workspacePath).toBe(
+        owner.workspacePath
+      );
+      await person.client.remove({ workspaceId: run.workspaceId, confirmed: true });
+      expect(await Bun.file(`${owner.workspacePath}/.git`).exists()).toBe(true);
+      await waitForRun(
+        person,
+        await person.client.send({
+          workspaceId: source.workspaceId,
+          requestId: randomUUID(),
+          message: "[mock:list-languages] Continue",
+        })
+      );
+    },
+    { git: true }
+  );
+}, 60000);
+
+test("a top-level run keeps its settings for user and unrelated workspace sends without flat consent", async () => {
+  await withServer(async ({ person, agent, parentId, projectPath, services }) => {
     const run = await person.client.run({
       requestId: randomUUID(),
       dir: projectPath,
@@ -203,7 +378,7 @@ test("a top-level run keeps its agent and model for the next send", async () => 
       thinking: "medium",
       message: "[mock:list-languages] First turn",
     });
-    await wait(run);
+    await waitForRun(person, run);
     const { workspaceId } = run;
     const workspace = services.config.findRegisteredWorkspace(
       workspaceId,
@@ -211,22 +386,38 @@ test("a top-level run keeps its agent and model for the next send", async () => 
     )?.workspace;
     const settings = { model: normalizeModelInput("sonnet").model, thinkingLevel: "medium" };
     expect(workspace).toMatchObject({ agentId: "plan", aiSettingsByAgent: { plan: settings } });
-    await wait(
+    await waitForRun(
+      person,
       await person.client.send({
         workspaceId,
         requestId: randomUUID(),
         message: "[mock:list-languages] Follow up",
       })
     );
+    // This run has no creator or messaging tags and has never opted into flat-tool messaging.
+    expect(workspace?.creatorWorkspaceId).toBeUndefined();
+    expect(workspace?.unrelatedWorkspaceConsent).toBeUndefined();
+    const message = "[mock:list-languages] From an unrelated workspace";
+    await waitForRun(
+      person,
+      await agent.client.send({ workspaceId, requestId: randomUUID(), message })
+    );
+    const logs = await Array.fromAsync(await person.client.logs({ workspaceId }));
+    expect(logs.filter((item) => item.role === "workspace")).toMatchObject([
+      { fromWorkspaceId: parentId, text: message },
+    ]);
     const history = await services.toORPCContext().historyService.getLastMessages(workspaceId, 10);
     assert(history.success);
     const turns = history.data.filter((row) => row.role === "user");
-    expect(turns).toHaveLength(2);
-    expect(turns[1].metadata?.retrySendOptions).toMatchObject({
-      agentId: "plan",
-      ...settings,
-      skipAiSettingsPersistence: true,
-    });
+    expect(turns).toHaveLength(3);
+    expect(turns[2].metadata?.synthetic).toBe(true);
+    for (const turn of turns.slice(1)) {
+      expect(turn.metadata?.retrySendOptions).toMatchObject({
+        agentId: "plan",
+        ...settings,
+        skipAiSettingsPersistence: true,
+      });
+    }
   });
 }, 45000);
 
@@ -276,8 +467,8 @@ for (const cause of ["background", "disconnect", "revoke"]) {
     const host = new WorkspaceCliHost(services.toORPCContext(), tools);
     const controller = new AbortController();
     const released = Promise.withResolvers<void>();
-    const start = services.taskService.startForegroundAwait.bind(services.taskService);
-    const monitor = spyOn(services.taskService, "startForegroundAwait").mockImplementation((id) => {
+    const start = host.concurrency.startForegroundAwait.bind(host.concurrency);
+    const monitor = spyOn(host.concurrency, "startForegroundAwait").mockImplementation((id) => {
       const release = start(id);
       return () => {
         release();
@@ -307,12 +498,12 @@ for (const cause of ["background", "disconnect", "revoke"]) {
         { signal: controller.signal }
       );
       expect(await stream.next()).toMatchObject({ done: false, value: { state: "queued" } });
-      expect(services.taskService.isForegroundAwaiting(parentId)).toBe(true);
+      expect(host.concurrency.isForegroundAwaiting(parentId)).toBe(true);
       if (cause === "background") grant.bindProcess("background");
       else if (cause === "disconnect") controller.abort();
       else await stores.config.removeWorkspace(parentId);
       await released.promise;
-      expect(services.taskService.isForegroundAwaiting(parentId)).toBe(false);
+      expect(host.concurrency.isForegroundAwaiting(parentId)).toBe(false);
       expect((await host.receipts.status(requestId)).state).toBe("queued");
       if (cause === "background") {
         await host.receipts.finish({ requestId, workspaceId, state: "completed", answer: "ok" });
@@ -328,7 +519,7 @@ for (const cause of ["background", "disconnect", "revoke"]) {
   }, 7000);
 }
 
-test("a running child's report cannot discard queued CLI guidance", async () => {
+test("a busy workspace keeps queued CLI sends separate and refuses removal", async () => {
   await withServer(async ({ person, agent, parentId }) => {
     const run = await agent.client.run({
       requestId: randomUUID(),

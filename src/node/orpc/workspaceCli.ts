@@ -13,17 +13,14 @@ import {
   type CliRunInput,
 } from "@/common/orpc/schemas/workspaceCli";
 import type { OnChatEvent } from "@/common/orpc/types";
-import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
 import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import { isWorkspaceActivityBusy } from "@/common/utils/workspaceActivity";
 import { isWorkspaceArchived } from "@/common/utils/archive";
-import { listAgentDefinitions } from "@/node/services/agentDefinitions/agentDefinitionsService";
-import { detectDefaultTrunkBranch } from "@/node/git";
-import { isProjectTrusted } from "@/node/utils/projectTrust";
 import { findWorkspaceEntry } from "@/node/services/taskUtils";
 import type { CliReceipts, CliServices } from "@/node/services/cliReceipts";
 import { sendCliMessage } from "@/node/services/cliSend";
-import { createCliTask, sendCliTaskMessage } from "@/node/services/cliTask";
+import { createCliWorkspace } from "@/node/services/cliRun";
+import type { CliConcurrency } from "@/node/services/cliConcurrency";
 import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import { createReplayBufferedStreamMessageRelay } from "@/node/services/replayBufferedStreamMessageRelay";
 import { subscriptionIterable } from "./streamBridge";
@@ -36,6 +33,7 @@ export interface WorkspaceCliContext {
   tools: XumToolBridgeService;
   services: CliServices;
   receipts: CliReceipts;
+  concurrency: CliConcurrency;
   assertActive: () => void;
   accessSignal: AbortSignal;
   expiresAt?: number;
@@ -55,61 +53,6 @@ function activeTarget(context: WorkspaceCliContext, id: string) {
   return row;
 }
 
-function topLevelModel(input: CliRunInput) {
-  if (input.model == null) return undefined;
-  const { model } = normalizeModelInput(input.model);
-  if (!model)
-    throw new ORPCError("BAD_REQUEST", {
-      message: 'Invalid model. Expected "provider:model-id" or a known alias.',
-    });
-  return model;
-}
-
-async function topLevelProject(services: CliServices, input: CliRunInput) {
-  if (!input.dir || input.isolation != null)
-    throw new ORPCError("BAD_REQUEST", {
-      message: "Top-level runs require a project directory and cannot use --isolation",
-    });
-  if (!isProjectTrusted(services.config, input.dir))
-    throw new ORPCError("FORBIDDEN", { message: "Choose a trusted Xum project with --dir." });
-  if (input.agentId) {
-    const agents = await listAgentDefinitions(services, { projectPath: input.dir });
-    if (!agents.some((agent) => agent.id === input.agentId && agent.uiSelectable))
-      throw new ORPCError("BAD_REQUEST", {
-        message: "Choose an enabled, selectable workspace agent.",
-      });
-  }
-  return input.dir;
-}
-
-async function createTopLevelWorkspace(context: WorkspaceCliContext, input: CliRunInput) {
-  const { services, assertActive } = context;
-  const dir = await topLevelProject(services, input);
-  const project = services.config.loadConfigOrDefault().projects.get(dir);
-  const trunk =
-    input.runtime === "local"
-      ? undefined
-      : await detectDefaultTrunkBranch(project?.parentProjectPath ?? dir).catch(() => {
-          throw new ORPCError("BAD_REQUEST", {
-            message: "No usable Git branch. Choose a checked-out project or use --runtime local.",
-          });
-        });
-  assertActive();
-  const result = await services.workspaceService.create(
-    dir,
-    undefined,
-    trunk,
-    input.title,
-    input.runtime === "local" ? { type: "local" } : undefined,
-    undefined,
-    undefined,
-    undefined,
-    { awaitMaterialization: true, defaultUnrelatedConsent: "none" }
-  );
-  if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
-  return result.data.metadata.id;
-}
-
 async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
   const { services, origin, receipts, assertActive } = context;
   if (input.detach && !context.persistent)
@@ -118,17 +61,12 @@ async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
     { kind: "run", input },
     origin,
     async (callbacks) => {
-      if (input.parentId != null) {
-        if (input.dir != null || input.runtime != null)
-          throw new ORPCError("BAD_REQUEST", {
-            message:
-              "Child workspaces inherit their project. Use --isolation instead of --dir or --runtime.",
-          });
-        activeTarget(context, input.parentId);
-        return createCliTask(services, { ...input, parentId: input.parentId }, origin, callbacks);
-      }
-      const model = topLevelModel(input);
-      const workspaceId = await createTopLevelWorkspace(context, input);
+      if (input.parentId) activeTarget(context, input.parentId);
+      const { workspaceId, initialSettings } = await createCliWorkspace(
+        services,
+        input,
+        assertActive
+      );
       try {
         const state = await sendCliMessage(
           services,
@@ -136,10 +74,11 @@ async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
             workspaceId,
             requestId: input.requestId,
             message: input.message,
-            initialSettings: { agentId: input.agentId, model, thinking: input.thinking },
+            initialSettings,
           },
           origin,
-          callbacks
+          callbacks,
+          context.concurrency
         );
         return { workspaceId, state };
       } catch (error) {
@@ -156,19 +95,19 @@ async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
   );
 }
 
-// Only a live foreground bash can lend its task slot. The trace is not a part of the
+// Only a live foreground bash can lend its model slot. The trace is not a part of the
 // request identity: reconnecting, detaching or watching the receipt cannot change the work.
 function lendForegroundSlot(
   context: WorkspaceCliContext,
   traceId: string | undefined,
   lifetime: AbortSignal
 ) {
-  const { origin, services, tools } = context;
+  const { origin, concurrency, tools } = context;
   if (origin.kind !== "workspace" || !traceId) return false;
   const foreground = tools.foregroundLifetime(origin.workspaceId, traceId);
   if (!foreground || foreground.aborted || lifetime.aborted) return false;
   const end = AbortSignal.any([lifetime, foreground]);
-  end.addEventListener("abort", services.taskService.startForegroundAwait(origin.workspaceId), {
+  end.addEventListener("abort", concurrency.startForegroundAwait(origin.workspaceId), {
     once: true,
   });
   return true;
@@ -190,15 +129,13 @@ async function* follow(
     for await (const receipt of context.receipts.follow(input.requestId, lifetime)) {
       context.assertActive();
       // A passive observer (including logs -f) must not free a scheduler slot.
-      // A real foreground bash waiting for a queued child otherwise deadlocks at parallelism 1.
+      // A real foreground bash waiting for another workspace otherwise deadlocks at parallelism 1.
       if (
         !waiting &&
         (receipt.state === "queued" || receipt.state === "running") &&
         lendForegroundSlot(context, input.traceId, lifetime)
       ) {
         waiting = true;
-        await context.services.taskService.maybeStartQueuedTasks();
-        context.assertActive();
       }
       yield receipt;
     }
@@ -296,7 +233,11 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
       context.assertActive();
       return rows.flatMap((row) => {
         const busy = isWorkspaceActivityBusy(activity?.[row.id]);
-        const status = busy ? "running" : (row.taskStatus ?? "idle");
+        const status = context.concurrency.isQueued(row.id)
+          ? "queued"
+          : busy
+            ? "running"
+            : (row.taskStatus ?? "idle");
         if (
           input.activeOnly &&
           !["running", "starting", "queued", "awaiting_report"].includes(status)
@@ -308,7 +249,7 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
             name: row.name,
             title: row.title,
             projectPath: row.projectPath,
-            parentId: row.parentWorkspaceId,
+            parentId: row.creatorWorkspaceId ?? row.parentWorkspaceId,
             status,
           },
         ];
@@ -321,30 +262,21 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
   send: cli
     .input(CliSendSchema.extend({ traceId: z.string().optional() }))
     .output(CliReceiptSchema)
-    .handler(({ context, input: { traceId, ...input }, signal }) => {
+    .handler(({ context, input: { traceId: _traceId, ...input } }) => {
       const { services, origin, receipts, assertActive } = context;
       return receipts.submit(
         { kind: "send", input },
         origin,
         async (callbacks) => {
-          const target = activeTarget(context, input.workspaceId);
-          // A reactivation claims a slot before returning its receipt, before follow can lend it.
-          const admission = new AbortController();
-          if (target.taskStatus === "reported" || target.taskStatus === "interrupted") {
-            lendForegroundSlot(
-              context,
-              traceId,
-              AbortSignal.any([admission.signal, context.accessSignal, ...(signal ? [signal] : [])])
-            );
-          }
-          try {
-            const state =
-              (await sendCliTaskMessage(services, input, origin, callbacks)) ??
-              (await sendCliMessage(services, input, origin, callbacks));
-            return { state, workspaceId: input.workspaceId };
-          } finally {
-            admission.abort();
-          }
+          activeTarget(context, input.workspaceId);
+          const state = await sendCliMessage(
+            services,
+            input,
+            origin,
+            callbacks,
+            context.concurrency
+          );
+          return { state, workspaceId: input.workspaceId };
         },
         assertActive
       );
@@ -388,10 +320,24 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
     .handler(async ({ context, input }) => {
       const row = activeTarget(context, input.workspaceId);
       const { taskService, workspaceService } = context.services;
+      if (!row.parentWorkspaceId && workspaceService.isBusyForMessage(input.workspaceId)) {
+        await workspaceService
+          .getOrCreateSession(input.workspaceId)
+          .waitForTerminalCleanup(context.accessSignal);
+      }
       // --yes confirms the named workspace, never unseen dirty files or descendants.
       const result = row.parentWorkspaceId
         ? await taskService.removeSubagentForUser(input.workspaceId, { summary: null, paths: [] })
-        : await workspaceService.remove(input.workspaceId);
+        : await workspaceService.remove(input.workspaceId, false, {
+            beforeRemove: () => {
+              context.assertActive();
+              if (workspaceService.isBusyForMessage(input.workspaceId))
+                throw new ORPCError("BAD_REQUEST", {
+                  message: "Stop the workspace before removing it.",
+                });
+              return Promise.resolve(true);
+            },
+          });
       if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
       return { ok: true as const };
     }),

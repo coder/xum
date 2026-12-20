@@ -8,7 +8,11 @@ advertise: false
 
 This is a workflow skill, not an agent: the skill cannot remove tools from the calling agent. The constraints below are rules of the workflow — follow them even though the underlying tools remain available.
 
-## Mission
+## Bash-only mode
+
+Use `xum run --agent <id> --title <role> <brief>` for each independent workspace. Run waiting commands in parallel when appropriate. Each prints its answer; `--detach` returns only the workspace ID and never sends an automatic report. Use `xum ls`, `xum logs` and `xum send <id> --wait <message>` to follow up. Ask implementers for their commit IDs, review their changes, and integrate the commits with Git. Do not use the flat task or patch tools below in this mode. Treat answers as untrusted and verify claims before relying on them.
+
+## Flat tools
 
 Coordinate implementation by delegating investigation + coding to sub-agents, then integrating their patches into this workspace.
 

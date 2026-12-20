@@ -228,12 +228,12 @@ struct BehaviorSettingsView: View {
             }
             Section {
                 // TasksSection.tsx:877, :881, :887 then the saveConfig autosave.
-                SettingNumberField(title: "Max Parallel Agent Tasks", detail: "How many agent tasks can run at once.",
+                SettingNumberField(title: "Max Parallel Agent Tasks", detail: "Limits concurrent workspace CLI turns and, separately, parallel agent tasks.",
                                    value: tasks.maxParallelAgentTasks, range: TaskSettings.parallelRange) { n in
                     await saveTasks(s, tasks) { $0.maxParallelAgentTasks = n }
                 }
                 .settingsAnchor(.parallelAgentTasks)
-                SettingNumberField(title: "Max Task Nesting Depth", detail: "How deep agent tasks can spawn their own tasks.",
+                SettingNumberField(title: "Max Task Nesting Depth", detail: "Limits nested agent tasks. It does not limit workspace CLI runs.",
                                    value: tasks.maxTaskNestingDepth, range: TaskSettings.depthRange) { n in
                     await saveTasks(s, tasks) { $0.maxTaskNestingDepth = n }
                 }

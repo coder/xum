@@ -1,6 +1,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import { RPCHandler } from "@orpc/server/node";
+import { DEFAULT_TASK_SETTINGS } from "@/common/types/tasks";
+import { CliConcurrency } from "@/node/services/cliConcurrency";
 import { WorkspaceBindings } from "@/node/services/workspaceBindings";
 import { CliReceipts, type CliServices, type CliRequestRecord } from "@/node/services/cliReceipts";
 import { readCliAnswer } from "@/node/services/cliSend";
@@ -38,6 +40,7 @@ async function recover(services: CliServices, row: CliRequestRecord) {
 export class WorkspaceCliHost {
   readonly bindings: WorkspaceBindings;
   readonly receipts: CliReceipts;
+  readonly concurrency: CliConcurrency;
   private readonly handler = new RPCHandler({ workspaceCli: workspaceCliRouter });
   private readonly endpoints = new AsyncMutex();
   private readonly toolHandoffs: ToolHandoffs = new Map();
@@ -49,6 +52,11 @@ export class WorkspaceCliHost {
     private readonly tools: XumToolBridgeService,
     private readonly serverService?: ServerService
   ) {
+    this.concurrency = new CliConcurrency(
+      () =>
+        (services.config.loadConfigOrDefault().taskSettings ?? DEFAULT_TASK_SETTINGS)
+          .maxParallelAgentTasks
+    );
     this.bindings = new WorkspaceBindings(services.config);
     this.receipts = new CliReceipts(services.config.rootDir, (row) => recover(services, row));
     services.taskService.setCliReceiptCallbacks({
@@ -163,6 +171,7 @@ export class WorkspaceCliHost {
           services: this.services,
           tools: this.tools,
           receipts: this.receipts,
+          concurrency: this.concurrency,
           serverService: this.serverService,
           persistent: this.serverService != null,
         },

@@ -889,17 +889,6 @@ export interface BuildPlanInstructionsOptions {
   toolMode?: PromptToolMode;
 }
 
-/** A bash-only agent's `xum tool list` leaves out the task tools, so naming them adds nothing. */
-function taskDepthInstruction(
-  taskDepth: number,
-  maxTaskNestingDepth: number,
-  toolMode: PromptToolMode | undefined
-): string {
-  const limit = `Task delegation is disabled in this workspace (taskDepth=${taskDepth}, maxTaskNestingDepth=${maxTaskNestingDepth}).`;
-  if (toolMode === "bashOnly") return limit;
-  return `${limit} Do not call task/task_await/task_list/task_stop/task_remove.`;
-}
-
 /** Result of plan instructions assembly. */
 export interface PlanInstructionsResult {
   /** System instructions with plan-mode/nesting directives merged in. */
@@ -980,15 +969,11 @@ export async function buildPlanInstructions(
     }
   }
 
-  if (shouldDisableTaskToolsForDepth) {
-    const nestingInstruction = taskDepthInstruction(
-      taskDepth,
-      taskSettings.maxTaskNestingDepth,
-      opts.toolMode
-    );
-    effectiveAdditionalInstructions = effectiveAdditionalInstructions
-      ? `${effectiveAdditionalInstructions}\n\n${nestingInstruction}`
-      : nestingInstruction;
+  if (shouldDisableTaskToolsForDepth && opts.toolMode !== "bashOnly") {
+    const nestingInstruction = `Task delegation is disabled in this workspace (taskDepth=${taskDepth}, maxTaskNestingDepth=${taskSettings.maxTaskNestingDepth}). Do not call task/task_await/task_list/task_stop/task_remove.`;
+    effectiveAdditionalInstructions = [effectiveAdditionalInstructions, nestingInstruction]
+      .filter(Boolean)
+      .join("\n\n");
   }
 
   // Read plan content for agent transition (plan-like → exec).
@@ -1371,18 +1356,6 @@ export function buildContextWindowSection(ids: ContextWindowIds): string {
   ].join("\n");
 }
 
-// The built-in exec sub-agent prompt's task tool list (exec.md). A bash-only agent finds those
-// tools in `xum tool list`, so its prompt says only that it can delegate.
-const EXEC_TASK_TOOLS_BULLET =
-  "- You may call task/task_await/task_list/task_send_message/task_retitle/task_stop/task_remove to manage delegated children when available.\n  Delegation is limited by Max Task Nesting Depth (Settings → Behavior → Tasks).";
-
-/** A sub-agent append prompt for a bash-only turn, naming its tools as `xum tool` commands. */
-function bashOnlySubagentPrompt(prompt: string): string {
-  return prompt
-    .replace(EXEC_TASK_TOOLS_BULLET, "- You can delegate to sub-agents.")
-    .replaceAll("`task_send_message`", promptToolName("bashOnly", "task_send_message"));
-}
-
 /**
  * The agent's own prompt sections: its body, a sub-agent's append prompt, and the checkpoint
  * guidance when memory and the token budget are on.
@@ -1396,13 +1369,7 @@ function buildAgentPromptSections(input: {
   toolMode: PromptToolMode;
 }): string[] {
   const sections = [input.resolvedBody];
-  if (input.subagentAppendPrompt) {
-    sections.push(
-      input.toolMode === "bashOnly"
-        ? bashOnlySubagentPrompt(input.subagentAppendPrompt)
-        : input.subagentAppendPrompt
-    );
-  }
+  if (input.subagentAppendPrompt) sections.push(input.subagentAppendPrompt);
   if (input.memory !== "off" && input.tokenBudgetEnabled === true) {
     sections.push(buildContextWindowGuidance(input.toolMode));
   }
@@ -1487,6 +1454,7 @@ export async function buildStreamSystemContext(
     agentDiscoveryRuntime,
     agentDiscoveryPath,
     isSubagentWorkspace,
+    toolMode = "flat",
     effectiveAdditionalInstructions,
     planFilePath,
     modelString,
@@ -1516,6 +1484,8 @@ export async function buildStreamSystemContext(
     runtimeFactory: opts.runtimeFactory,
   });
 
+  // Only flat tasks use a role-specific prompt or need the list of agents for the task tool.
+  const taskRole = toolMode === "bashOnly" ? undefined : isSubagentWorkspace ? "task" : "caller";
   // The agent body, subagent frontmatter, subagent discovery, skill discovery,
   // and instruction files are independent reads. On SSH runtimes each is a
   // chain of remote round-trips, so run them concurrently instead of paying
@@ -1535,7 +1505,7 @@ export async function buildStreamSystemContext(
       agentDefinition.id,
       agentResolveOptions
     ),
-    isSubagentWorkspace
+    taskRole === "task"
       ? resolveAgentFrontmatter(
           agentDiscoveryRuntime,
           agentDiscoveryPath,
@@ -1558,7 +1528,7 @@ export async function buildStreamSystemContext(
     //
     // NOTE: discoverAgentDefinitions returns disabled agents too, so Settings can surface them.
     // For tool descriptions (task tool), filter to agents that are effectively enabled.
-    isSubagentWorkspace
+    taskRole !== "caller"
       ? undefined
       : discoverAvailableSubagentsForToolContext({
           runtime: agentDiscoveryRuntime,
@@ -1590,13 +1560,12 @@ export async function buildStreamSystemContext(
       ),
   ]);
 
-  const toolMode = opts.toolMode ?? "flat";
   // The post-policy system-context rebuild passes memoryToolAvailable false when tool
   // policy removes the memory tool.
   const memory = resolveMemorySetting(opts.memoryToolAvailable, opts.workspaceMemoryWritable);
   const agentSystemPromptSections = buildAgentPromptSections({
     resolvedBody,
-    subagentAppendPrompt: isSubagentWorkspace ? subagentAppendPrompt : undefined,
+    subagentAppendPrompt,
     memory,
     tokenBudgetEnabled: opts.tokenBudgetEnabled,
     toolMode,

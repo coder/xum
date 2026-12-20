@@ -75,7 +75,14 @@ test("bash-only exposes the flat tools and their input contracts, directly or th
     "tool_catalog_search",
   ]);
   // Plan agents run flat. Workspace operations use the shared CLI rather than xum tool.
-  const workspaceCommands = ["task", "task_send_message", "task_remove"];
+  const workspaceCommands = [
+    "task",
+    "task_send_message",
+    "task_remove",
+    "task_workspace_lifecycle",
+    "task_retitle",
+    "task_apply_git_patch",
+  ];
   for (const name of workspaceCommands) expect(flat[name]).toBeDefined();
   const expected = Object.keys(flat).filter(
     (name) => name !== "propose_plan" && !workspaceCommands.includes(name)
@@ -87,6 +94,11 @@ test("bash-only exposes the flat tools and their input contracts, directly or th
     const properties = { ...reference.properties };
     // The shell handles backgrounding for blocking CLI calls.
     if (["workflow_run", "workflow_resume"].includes(name)) delete properties.run_in_background;
+    // No tree/instance listing or pagination: all workspace discovery goes through xum ls.
+    if (name === "task_list") {
+      for (const key of ["scope", "query", "limit", "offset", "includeArchived"])
+        delete properties[key];
+    }
     if (name === "bash") {
       properties.command = properties.script;
       properties.description = properties.display_name;

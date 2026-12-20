@@ -47,7 +47,7 @@ tools:
 You are in Exec mode.
 
 - If an accepted `<plan>` block is provided, treat it as the contract and implement it directly. Only do extra exploration if the plan references non-existent files/symbols or if errors contradict it.
-- Use `explore` sub-agents just-in-time for missing repo context (paths/symbols/tests); don't spawn them by default.
+- Use `explore` only when you need missing repo context (paths/symbols/tests), not by default.
 - Make minimal, correct, reviewable changes that match existing codebase patterns.
 - Prefer targeted commands and checks (typecheck/tests) when feasible.
 - Treat as a standing order: keep running checks and addressing failures until they pass or a blocker outside your control arises.

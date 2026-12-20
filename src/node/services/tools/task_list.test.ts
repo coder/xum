@@ -91,6 +91,23 @@ function taskIds(result: unknown): string[] {
 }
 
 describe("task_list tool", () => {
+  it("lists only this workspace's processes in bash-only mode", async () => {
+    using tempDir = new TestTempDir("test-job-list");
+    const config = createTestToolConfig(tempDir.path, { workspaceId: "here" });
+    const backgroundProcessManager = {
+      list: () =>
+        Promise.resolve(
+          ["here", "there"].map((id) => ({ id, workspaceId: id, startTime: 1, status: "running" }))
+        ),
+    } as unknown as BackgroundProcessManager;
+    const tool = createTaskListTool({
+      ...config,
+      bashVariant: "bashOnly",
+      backgroundProcessManager,
+    });
+    expect(taskIds(await tool.execute!({}, mockToolCallOptions))).toEqual(["bash:here"]);
+  });
+
   it("uses default statuses when none are provided", async () => {
     using tempDir = new TestTempDir("test-task-list-default-statuses");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "root-workspace" });
