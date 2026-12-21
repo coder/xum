@@ -155,6 +155,8 @@ final class AppModel {
     /// The current server's built-in models. The server can be newer than this app build, so the
     /// compiled list only stands in until it answers, or when it has no catalog route.
     private(set) var builtInModels = ModelName.builtIn
+    /// Held because stream callbacks run in detached tasks, which do not see a task-local.
+    private let modelInfo = ModelInfo.shared
     /// What the server uses while its config names no default model.
     private var builtInDefault = AppModel.initialDefaultModel
     /// The current server's `providers.getConfig` from the last catalog load.
@@ -247,7 +249,7 @@ final class AppModel {
         guard !entries.isEmpty else { return }
         builtInModels = ModelName.ordered(serverBuiltIns: entries.map(\.id))
         builtInDefault = page.defaultModel ?? Self.initialDefaultModel
-        ModelInfo.shared.merge(entries)
+        modelInfo.merge(entries)
     }
 
     /// Settings re-read `providers.getConfig` (after a provider or custom-model write): the
@@ -578,6 +580,7 @@ final class AppModel {
         serverModels = []
         builtInModels = ModelName.builtIn
         builtInDefault = Self.initialDefaultModel
+        modelInfo.resetAliases()
         providersConfig = nil
         modelsLoaded = false
         chatStores.forEach { close($0.value, of: $0.key) }

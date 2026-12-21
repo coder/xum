@@ -108,6 +108,10 @@ struct AppModelProvidersFollowTests {
 
     /// #3832, #3843: a server update can add built-in models that this app build was not compiled with.
     @Test func aServerUpdateShowsItsNewBuiltInModelsAfterReconnecting() async throws {
+        try await ModelInfo.$shared.withValue(ModelInfo()) { try await updateShowsNewBuiltIns() }
+    }
+
+    private func updateShowsNewBuiltIns() async throws {
         let backend = ProvidersBackend()
         backend.setProviders(#"{"anthropic":{"isConfigured":true}}"#)
         backend.setBuiltIns([("anthropic:claude-opus-5-6", 1_000_000, ""), ("anthropic:claude-haiku-5-5", 1_000_000, "")])
@@ -132,6 +136,10 @@ struct AppModelProvidersFollowTests {
     }
 
     @Test func aServerWithoutAConfiguredDefaultUsesItsBuiltInOne() async {
+        await ModelInfo.$shared.withValue(ModelInfo()) { await builtInDefault() }
+    }
+
+    private func builtInDefault() async {
         let backend = ProvidersBackend()
         backend.setProviders(#"{"anthropic":{"isConfigured":true}}"#)
         backend.setBuiltIns([("anthropic:claude-nova-9", 2_000_000, ""), ("anthropic:claude-opus-5-6", 1_000_000, "")],
