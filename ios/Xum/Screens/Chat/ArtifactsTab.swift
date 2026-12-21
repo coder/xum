@@ -101,18 +101,21 @@ struct ArtifactMenu: View {
     let onUnpinned: () -> Void
     @State private var shelfError: String?
     @State private var shareItem: ShareItem?
+    @State private var preparingShare = false
+    @State private var shareError: String?
 
     /// Share, and the web toolbar's shelf actions: pin a workspace artifact, unpin a shelf copy.
     /// Share cannot be a ShareLink here: a ShareLink inside a Menu presents nothing (iOS 27.2,
     /// #8555), so the row builds the artifact's file and the sheet below presents it.
     var body: some View {
         Menu {
-            Button { fullScreen = true } label: { Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") }
-            if store.shareable?.entry == entry {
-                Button {
-                    shareItem = store.shareFile(for: entry).map { ShareItem(url: $0) }
-                } label: { Label("Share", systemImage: "square.and.arrow.up") }
+            if preparingShare {
+                Button("Cancel Download", systemImage: "xmark") { preparingShare = false }
+            } else if store.canShare(entry) {
+                Button("Share", systemImage: "square.and.arrow.up") { preparingShare = true }
             }
+            Button { fullScreen = true } label: { Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") }
+                .disabled(preparingShare)
             switch entry.source {
             case .workspace:
                 if store.projectShelfAvailable {
@@ -129,9 +132,26 @@ struct ArtifactMenu: View {
             case .pinned:
                 EmptyView()
             }
-        } label: { InfoHeaderIcon(icon: "ellipsis") }
-        .accessibilityLabel("Artifact actions")
+        } label: {
+            if preparingShare { ProgressView().frame(width: 44, height: 44) }
+            else { InfoHeaderIcon(icon: "ellipsis") }
+        }
+        .accessibilityLabel(preparingShare ? "Downloading artifact" : "Artifact actions")
+        .task(id: preparingShare) {
+            guard preparingShare else { return }
+            do {
+                shareItem = ShareItem(url: try await store.shareFile(for: entry))
+            } catch {
+                if !Task.isCancelled, !APIClient.isCancellation(error) { shareError = error.localizedDescription }
+            }
+            if !Task.isCancelled { preparingShare = false }
+        }
         .sheet(item: $shareItem) { item in ShareSheet(url: item.url) }
+        .alert("Could not share file", isPresented: Binding(get: { shareError != nil }, set: { if !$0 { shareError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(shareError ?? "")
+        }
         .alert("Could not update the shelf", isPresented: Binding(get: { shelfError != nil }, set: { if !$0 { shelfError = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {

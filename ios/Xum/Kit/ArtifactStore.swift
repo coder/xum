@@ -132,37 +132,115 @@ final class ArtifactStore {
         }
     }
 
-    /// The header can switch entries before the next preview finishes reading.
-    private(set) var shareable: (entry: ArtifactEntry, text: String)?
+    /// A preview can have the original bytes (including images and PDFs) or just metadata.
+    /// The latter needs a fresh, lossless read only when the user taps Share.
+    private enum ShareSource {
+        case text(String)
+        case bytes(Data)
+        case download(size: Int, modifiedMs: Double)
+    }
+    private var shareable: (entry: ArtifactEntry, source: ShareSource)?
 
-    /// The artifact as a real named file for the share sheet (#8555): the entry's own name with
-    /// its extension's type, over the text the preview read. nil while there is no text to share.
-    func shareFile(for entry: ArtifactEntry) -> URL? {
-        guard let shareable, shareable.entry == entry else { return nil }
-        let type = UTType(filenameExtension: (entry.filename as NSString).pathExtension) ?? .plainText
-        return ShareFile.make(data: Data(shareable.text.utf8), name: entry.filename, type: type)
+    func canShare(_ entry: ArtifactEntry) -> Bool { shareable?.entry == entry }
+
+    private func fetch(_ entry: ArtifactEntry, chunk: Int? = nil) async throws -> JSONValue {
+        let route: String
+        var body: [String: JSONValue] = ["workspaceId": .string(workspaceId)]
+        switch entry.source {
+        case .workspace, .pinned:
+            route = entry.source == .workspace ? "artifacts/read" : "artifacts/readPinned"
+            body["path"] = .string(entry.path)
+        case .shelf(let scope, let name, _, _):
+            route = "artifacts/readShelf"
+            body["scope"] = .string(scope)
+            body["name"] = .string(name)
+        }
+        if let chunk { body["downloadChunk"] = .number(Double(chunk)) }
+        let reply = try await client.call(route, .object(body))
+        try Task.checkCancellation()
+        guard let data = reply["data"] else { throw APIError.decoding }
+        return data
     }
 
     func read(_ entry: ArtifactEntry) async throws -> ArtifactContent {
         shareable = nil
-        let r: JSONValue
-        switch entry.source {
-        case .workspace, .pinned:
-            let route = entry.source == .workspace ? "artifacts/read" : "artifacts/readPinned"
-            r = try await client.call(route, ["workspaceId": .string(workspaceId), "path": .string(entry.path)])
-        case .shelf(let scope, let name, _, _):
-            r = try await client.call("artifacts/readShelf", ["workspaceId": .string(workspaceId), "scope": .string(scope), "name": .string(name)])
+        let data = try await fetch(entry)
+        let size = data["size"]?.int
+        let preview: ArtifactContent
+        var source: ShareSource?
+        switch data["status"]?.string {
+        case "too_large": preview = .tooLarge(size ?? 0)
+        case "binary": preview = .binary
+        case "ok":
+            guard let content = data["content"]?.string else { throw APIError.decoding }
+            if data["encoding"]?.string == "base64" {
+                guard let decoded = Data(base64Encoded: content) else { throw APIError.decoding }
+                source = .bytes(decoded)
+                preview = .image(decoded)
+            } else {
+                // Older servers lack `lossless`. Only a replacement character is ambiguous.
+                if data["lossless"]?.bool ?? !content.unicodeScalars.contains("\u{fffd}") { source = .text(content) }
+                preview = .text(content)
+            }
+        default: throw APIError.decoding
         }
-        guard let d = r["data"] else { throw APIError.decoding }
-        switch d["status"]?.string {
-        case "too_large": return .tooLarge(d["size"]?.int ?? 0)
-        case "binary": return .binary
-        default:
-            let content = d["content"]?.string ?? ""
-            if d["encoding"]?.string == "base64" { return .image(Data(base64Encoded: content) ?? Data()) }
-            if !Task.isCancelled { shareable = (entry, content) }
-            return .text(content)
+        if let source {
+            shareable = (entry, source)
+        } else if let size, size >= 0, let modifiedMs = data["modifiedMs"]?.double {
+            shareable = (entry, .download(size: size, modifiedMs: modifiedMs))
         }
+        return preview
+    }
+
+    func shareFile(for entry: ArtifactEntry) async throws -> URL {
+        guard let shareable, shareable.entry == entry else { throw CancellationError() }
+        let data: Data
+        let type = UTType(filenameExtension: (entry.filename as NSString).pathExtension)
+        let fallback: UTType
+        switch shareable.source {
+        case .text(let text): (data, fallback) = (Data(text.utf8), .plainText)
+        case .bytes(let bytes): (data, fallback) = (bytes, .data)
+        case .download: (data, fallback) = (Data(), .data)
+        }
+        guard let url = ShareFile.make(data: data, name: entry.filename, type: type ?? fallback) else {
+            throw APIError.rejected("Could not create a temporary file.")
+        }
+        do {
+            if case .download(let size, let modifiedMs) = shareable.source {
+                try await download(entry, to: url, size: size, modifiedMs: modifiedMs)
+            }
+            try Task.checkCancellation()
+            return url
+        } catch {
+            ShareFile.remove(url)
+            throw error
+        }
+    }
+
+    @concurrent private func download(_ entry: ArtifactEntry, to url: URL, size: Int, modifiedMs: Double) async throws {
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        var offset = 0
+        var index = 0
+        repeat {
+            try Task.checkCancellation()
+            let part = try await fetch(entry, chunk: index)
+            guard let start = part["downloadOffset"]?.int else {
+                throw APIError.rejected("Update the Xum server to download files that can’t be previewed.")
+            }
+            guard part["size"]?.int == size, part["modifiedMs"]?.double == modifiedMs else {
+                throw APIError.rejected("The file changed during download. Reopen it and try again.")
+            }
+            guard part["status"]?.string == "ok", part["encoding"]?.string == "base64",
+                  let content = part["content"]?.string, let bytes = Data(base64Encoded: content) else { throw APIError.decoding }
+            // The server chooses the range size. Each reply must advance from exactly the last byte written.
+            guard start == offset, bytes.count <= size - offset, !bytes.isEmpty || size == 0 else {
+                throw APIError.rejected("The download was incomplete. Try sharing the file again.")
+            }
+            try file.write(contentsOf: bytes)
+            offset += bytes.count
+            index += 1
+        } while offset < size
     }
 
     /// Copies the artifact's current bytes to the project or global shelf.

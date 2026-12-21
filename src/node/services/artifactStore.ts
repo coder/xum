@@ -283,7 +283,7 @@ export type { ArtifactReadOutcome };
  * `bytes` holds at most maxBytes; a file that grew past the cap while read is `too_large`.
  */
 export type ArtifactBytesOutcome =
-  | { status: "ok"; bytes: Buffer; modifiedMs: number }
+  | { status: "ok"; bytes: Buffer; modifiedMs: number; download?: { offset: number; size: number } }
   | { status: "too_large"; size: number; modifiedMs: number }
   | { status: "missing" }
   | { status: "invalid"; error: string };
@@ -298,6 +298,7 @@ export interface ArtifactWriteOptions {
 }
 
 export interface ArtifactReadOptions extends ArtifactDirAccessOptions {
+  downloadChunk?: number | null;
   /** Allow hidden path segments (pinned workspace files). */
   allowHidden?: boolean;
   /**
@@ -307,6 +308,39 @@ export interface ArtifactReadOptions extends ArtifactDirAccessOptions {
   requireArtifactsBasename?: boolean;
   /** Shape the result as this kind instead of the extension's (the `artifact` tool's override). */
   kind?: ArtifactKind;
+}
+
+/** Use fixed-size ranges so both positional host reads and POSIX dd can seek directly. */
+export function downloadRange(chunk: number, maxBytes: number) {
+  const length = Math.min(maxBytes, 4 * 1024 * 1024);
+  const offset = chunk * length;
+  assert(
+    Number.isSafeInteger(chunk) && chunk >= 0 && Number.isSafeInteger(offset),
+    "invalid download chunk"
+  );
+  return { offset, length };
+}
+
+const DOWNLOAD_CHANGED = "The file changed during download. Reopen it and try again.";
+
+export function downloadBytes(
+  bytes: Buffer,
+  size: number,
+  modifiedMs: number,
+  offset: number,
+  length: number
+): ArtifactBytesOutcome {
+  if (
+    offset > size ||
+    (offset === size && size !== 0) ||
+    bytes.length !== Math.min(length, size - offset)
+  ) {
+    return {
+      status: "invalid",
+      error: DOWNLOAD_CHANGED,
+    };
+  }
+  return { status: "ok", bytes, modifiedMs, download: { offset, size } };
 }
 
 /** Shape a bytes outcome into the read route's result (shared by host and runtime reads). */
@@ -329,7 +363,14 @@ export function toArtifactReadOutcome(
     case "ok":
       return {
         success: true,
-        data: buildArtifactReadResult(relPath, outcome.bytes, outcome.modifiedMs, maxBytes, kind),
+        data: buildArtifactReadResult(
+          relPath,
+          outcome.bytes,
+          outcome.modifiedMs,
+          maxBytes,
+          kind,
+          outcome.download
+        ),
       };
   }
 }
@@ -407,25 +448,49 @@ export async function readArtifactBytesFromDir(
     ) {
       return notFound;
     }
-    if (stat.size > maxBytes) {
-      return { status: "too_large", size: stat.size, modifiedMs: stat.mtimeMs };
-    }
-
-    // Read at most maxBytes + 1 so a file that grew after fstat is still caught.
-    const chunks: Buffer[] = [];
-    let total = 0;
-    while (total <= maxBytes) {
-      const chunk = Buffer.alloc(Math.min(READ_CHUNK_BYTES, maxBytes + 1 - total));
-      const { bytesRead } = await handle.read(chunk, 0, chunk.length, total);
-      if (bytesRead === 0) break;
-      chunks.push(chunk.subarray(0, bytesRead));
-      total += bytesRead;
-    }
-    if (total > maxBytes) return { status: "too_large", size: total, modifiedMs: stat.mtimeMs };
-    return { status: "ok", bytes: Buffer.concat(chunks, total), modifiedMs: stat.mtimeMs };
+    return await readOpenedArtifact(handle, stat, maxBytes, options?.downloadChunk);
   } finally {
     await handle.close();
   }
+}
+
+async function readOpenedArtifact(
+  handle: fs.FileHandle,
+  stat: Stats,
+  maxBytes: number,
+  chunk?: number | null
+): Promise<ArtifactBytesOutcome> {
+  if (chunk != null) {
+    const { offset, length } = downloadRange(chunk, maxBytes);
+    const bytes = await readBytesAt(handle, offset, length);
+    const after = await handle.stat();
+    if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) {
+      return { status: "invalid", error: DOWNLOAD_CHANGED };
+    }
+    return downloadBytes(bytes, stat.size, stat.mtimeMs, offset, length);
+  }
+  if (stat.size > maxBytes) {
+    return { status: "too_large", size: stat.size, modifiedMs: stat.mtimeMs };
+  }
+  // Probe one byte past the preview cap to catch a file that grew after fstat.
+  const bytes = await readBytesAt(handle, 0, maxBytes + 1);
+  if (bytes.length > maxBytes) {
+    return { status: "too_large", size: bytes.length, modifiedMs: stat.mtimeMs };
+  }
+  return { status: "ok", bytes, modifiedMs: stat.mtimeMs };
+}
+
+async function readBytesAt(handle: fs.FileHandle, offset: number, limit: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (total < limit) {
+    const chunk = Buffer.alloc(Math.min(READ_CHUNK_BYTES, limit - total));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset + total);
+    if (bytesRead === 0) break;
+    chunks.push(chunk.subarray(0, bytesRead));
+    total += bytesRead;
+  }
+  return Buffer.concat(chunks, total);
 }
 
 /**
@@ -662,16 +727,18 @@ export function buildArtifactReadResult(
   bytes: Buffer,
   modifiedMs: number,
   maxBytes: number,
-  kind: ArtifactKind = getArtifactKind(relPath)
+  kind: ArtifactKind = getArtifactKind(relPath),
+  download?: { offset: number; size: number }
 ): ArtifactReadResult {
   if (bytes.length > maxBytes) {
     return tooLargeArtifactResult(relPath, bytes.length, modifiedMs, maxBytes, kind);
   }
   const meta = { path: relPath, kind, size: bytes.length, modifiedMs };
-  if (isBinaryArtifactKind(kind)) {
+  if (download || isBinaryArtifactKind(kind)) {
     return {
       status: "ok",
       ...meta,
+      ...(download && { downloadOffset: download.offset, size: download.size }),
       encoding: "base64",
       content: bytes.toString("base64"),
       lossless: true,

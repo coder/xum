@@ -5,6 +5,13 @@ import UniformTypeIdentifiers
 /// directory, so the user can save a real file to Files or open it in another app (the web's
 /// artifact Download) instead of pasting raw text.
 enum ShareFile {
+    nonisolated static func remove(_ url: URL) {
+        let directory = url.deletingLastPathComponent()
+        guard UUID(uuidString: directory.lastPathComponent) != nil,
+              directory.deletingLastPathComponent().standardizedFileURL == FileManager.default.temporaryDirectory.standardizedFileURL else { return }
+        try? FileManager.default.removeItem(at: directory)
+    }
+
     /// Writes `data` under `name` (a bare file name; one without an extension takes `type`'s
     /// preferred one) and returns the file's URL, or nil when the name or the write is unusable.
     static func make(data: Data, name: String, type: UTType) -> URL? {

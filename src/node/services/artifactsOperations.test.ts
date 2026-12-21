@@ -144,6 +144,19 @@ describe("artifacts operations", () => {
     expect(read.success && "content" in read.data).toBe(false);
   });
 
+  test("a download can recover binary bytes without changing preview behavior", async () => {
+    await writeArtifact("app.apk", "a\0b");
+    const context = createContext({ enabled: true });
+    const input = { workspaceId: "ws-art", path: "app.apk" };
+    expect(await readArtifact(context, input)).toMatchObject({ data: { status: "binary" } });
+    expect(await readArtifact(context, { ...input, downloadChunk: 1, maxBytes: 2 })).toMatchObject({
+      data: { downloadOffset: 2, size: 3, content: Buffer.from("b").toString("base64") },
+    });
+    expect(await readArtifact(context, { ...input, downloadChunk: 2, maxBytes: 2 })).toMatchObject({
+      success: false,
+    });
+  });
+
   test("lists the paths that have a publish record", async () => {
     await writeArtifact("live.md", "# Live");
     await writeArtifact("published.md", "# Published");
@@ -230,6 +243,19 @@ describe("artifacts operations", () => {
       expect(read).toMatchObject({
         success: true,
         data: { status: "ok", kind: "mermaid", content: "graph TD; A-->B" },
+      });
+      const chunk = await readArtifact(context, {
+        workspaceId: "ws-art",
+        path: "flow.txt",
+        downloadChunk: 1,
+        maxBytes: 6,
+      });
+      expect(chunk).toMatchObject({
+        data: {
+          kind: "mermaid",
+          downloadOffset: 6,
+          content: Buffer.from("TD; A-").toString("base64"),
+        },
       });
     } finally {
       createRuntime.mockRestore();
