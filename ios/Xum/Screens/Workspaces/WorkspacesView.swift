@@ -7,10 +7,23 @@ struct WorkspacesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.inSidebar) private var sidebar
     @State private var filter: WorkspaceFilter = .all
+    @State private var editingPins: [Workspace]?
     @State private var filterWidth: CGFloat = .infinity
     @State private var hasHardwareKeyboard = false
 
     var body: some View {
+        Group {
+            if let editingPins, let list = model.list {
+                PinnedChatEditor(list: list, pins: editingPins, sidebar: sidebar) { self.editingPins = nil }
+            } else {
+                workspaces
+            }
+        }
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .onChange(of: model.list.map(ObjectIdentifier.init)) { editingPins = nil }
+    }
+
+    private var workspaces: some View {
         Group {
             if let list = model.list {
                 if list.loaded {
@@ -38,7 +51,6 @@ struct WorkspacesView: View {
                 EmptyStateView("No server", systemImage: "server.rack")
             }
         }
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Workspaces")
         .listTabTitle()
         .toolbar { ListToolbar() }
@@ -228,16 +240,22 @@ struct WorkspacesView: View {
     }
 
     private func rootRows(_ rows: [Workspace], list: WorkspaceListStore) -> some View {
-        ForEach(rows.enumerated(), id: \.element.id) { index, w in
-            rootRow(w, list: list, pinnedMoves: WorkspaceAction.pinnedMoves(in: rows, at: index))
+        // Only the visible pins in this section move. Hidden pins keep their server slots.
+        let pins = rows.filter(\.isPinned)
+        return ForEach(rows) { w in
+            rootRow(w, list: list, editChatOrder: w.isPinned && pins.count > 1 ? {
+                // Keep the implicitly selected first iPad chat open even if its pin moves.
+                if sidebar { model.selectedWorkspaceId = model.shownWorkspaceId }
+                editingPins = pins
+            } : nil)
         }
     }
 
-    @ViewBuilder private func rootRow(_ w: Workspace, list: WorkspaceListStore, pinnedMoves: [WorkspaceAction] = []) -> some View {
+    @ViewBuilder private func rootRow(_ w: Workspace, list: WorkspaceListStore, editChatOrder: (() -> Void)? = nil) -> some View {
         let expanded = list.isExpanded(w.id)
         WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil,
                          disclosure: expanded.map { e in (e, { list.toggleExpanded(w.id, showing: e) }) },
-                         badge: rowBadge(w, list: list), pinnedMoves: pinnedMoves)
+                         badge: rowBadge(w, list: list), editChatOrder: editChatOrder)
         if expanded == true {
             let rows = list.treeRows(w.id)
             ForEach(rows) { row in
@@ -364,6 +382,69 @@ struct WorkspacesView: View {
     }
 }
 
+/// Keep the drag order local until Done. Metadata events must not move rows under a grab handle.
+private struct PinnedChatEditor: View {
+    @Environment(AppModel.self) private var model
+    let list: WorkspaceListStore
+    let pins: [Workspace]
+    let sidebar: Bool
+    let done: () -> Void
+    @State private var draft: [Workspace]?
+    @State private var saving = false
+    @State private var error: String?
+
+    var body: some View {
+        let rows = draft ?? pins
+        List {
+            ForEach(rows) { w in
+                let state = list.rowState(w.id)
+                let selected = sidebar && model.shownWorkspaceId == w.id
+                WorkspaceRow(workspace: w, activity: state.activity, attention: state.attention,
+                             selected: selected, diff: state.diff, delegated: state.delegated,
+                             sidebar: sidebar, unread: !selected && state.unread, badge: list.badge(w))
+                    .modifier(WorkspaceRow.Chrome(sidebar: sidebar, selected: selected, minHeight: 62))
+            }
+            .onMove { from, to in
+                var next = rows
+                next.move(fromOffsets: from, toOffset: to)
+                draft = next
+            }
+        }
+        .environment(\.editMode, .constant(.active))
+        .modifier(SidebarAwareListStyle(sidebar: sidebar))
+        .scrollContentBackground(.hidden)
+        .contentMargins(.top, sidebar ? 0 : 12, for: .scrollContent)
+        .disabled(saving)
+        .navigationTitle("Edit chat order")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done", systemImage: "checkmark", action: finish)
+                    .labelStyle(.iconOnly)
+                    .keyboardShortcut("e", modifiers: [.command, .option, .shift])
+                    .disabled(saving)
+            }
+        }
+        .alert("Could not save chat order", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("Retry", action: finish)
+            Button("Discard changes", role: .cancel, action: done)
+        } message: { Text(error ?? "") }
+    }
+
+    private func finish() {
+        guard !saving else { return }
+        guard let ids = draft?.map(\.id), ids != pins.map(\.id) else { return done() }
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                try await list.reorderPinned(ids)
+                if model.list === list { done() }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
 /// A list row that observes only its own `WorkspaceRowState`.
 private struct WorkspaceListRow: View {
     @Environment(AppModel.self) private var model
@@ -379,7 +460,7 @@ private struct WorkspaceListRow: View {
     var endsTree = false
     /// The flat list's project avatar.
     var badge: ProjectBadge?
-    var pinnedMoves: [WorkspaceAction] = []
+    var editChatOrder: (() -> Void)?
 
     var body: some View {
         let w = workspace
@@ -412,20 +493,15 @@ private struct WorkspaceListRow: View {
             .workspaceSwipeActions(w, unread: selected ? nil : unread)
             .contextMenu {
                 WorkspaceActionItems(workspace: w, groups: WorkspaceAction.groups(w, unread: selected ? nil : unread,
-                    runtimeStatus: model.list?.runtimeStatuses[w.id], pinnedMoves: pinnedMoves))
+                    runtimeStatus: model.list?.runtimeStatuses[w.id]), editChatOrder: editChatOrder)
             }
             .background {
-                // Shift extends the sidebar’s previous/next shortcuts to move the selected pin.
-                if selected {
-                    ForEach(pinnedMoves, id: \.self) { move in
-                        if let key = move.pinMoveKey {
-                            WorkspaceActionButton(action: move, workspace: w)
-                                .keyboardShortcut(key, modifiers: [.command, .option, .shift])
-                                .frame(width: 0, height: 0)
-                                .opacity(0)
-                                .accessibilityHidden(true)
-                        }
-                    }
+                if selected, let editChatOrder {
+                    Button("Edit chat order", action: editChatOrder)
+                        .keyboardShortcut("e", modifiers: [.command, .option, .shift])
+                        .frame(width: 0, height: 0)
+                        .opacity(0)
+                        .accessibilityHidden(true)
                 }
             }
             .opacity(dimmed ? 0.5 : 1)

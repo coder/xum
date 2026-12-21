@@ -4,8 +4,7 @@ import UIKit
 /// Every workspace action, defined once: swipe actions, the row context menu, the chat "..."
 /// menu and workspace info draw their labels, symbols, order and roles from here.
 enum WorkspaceAction: Hashable {
-    case togglePinned, movePinnedUp(before: String), movePinnedDown(after: String)
-    case rename, generateTitle, configureMCP, configureHeartbeat, configureGoal, fork, stopRuntime, markUnread, markRead, copyName, archive, delete
+    case togglePinned, rename, generateTitle, configureMCP, configureHeartbeat, configureGoal, fork, stopRuntime, markUnread, markRead, copyName, archive, delete
 
     /// The web's row labels (WorkspaceActionsMenuContent.tsx ACTION_ROWS, UNPIN_ROW): one noun for
     /// every kind of workspace. Mark read, Copy workspace name and Delete workspace are the phone's
@@ -13,8 +12,6 @@ enum WorkspaceAction: Hashable {
     func label(_ w: Workspace) -> String {
         switch self {
         case .togglePinned: w.isPinned ? "Unpin workspace" : "Pin workspace"
-        case .movePinnedUp: "Move up"
-        case .movePinnedDown: "Move down"
         case .rename: "Edit workspace title"
         case .generateTitle: "Generate new title"
         case .configureMCP: "Configure MCP servers"
@@ -37,8 +34,6 @@ enum WorkspaceAction: Hashable {
     func icon(_ w: Workspace) -> String {
         switch self {
         case .togglePinned: w.isPinned ? "pin.slash" : "pin"
-        case .movePinnedUp: "arrow.up"
-        case .movePinnedDown: "arrow.down"
         case .rename: "pencil"
         case .generateTitle: "sparkles"
         case .configureMCP: "server.rack"
@@ -57,23 +52,6 @@ enum WorkspaceAction: Hashable {
 
     var role: ButtonRole? { self == .archive || self == .delete ? .destructive : nil }
 
-    /// Use the rendered section, not every pin on the server: a filtered list can skip neighbors.
-    static func pinnedMoves(in rows: [Workspace], at index: Int) -> [WorkspaceAction] {
-        guard rows[index].isPinned else { return [] }
-        var moves: [WorkspaceAction] = []
-        if index > 0, rows[index - 1].isPinned { moves.append(.movePinnedUp(before: rows[index - 1].id)) }
-        if index + 1 < rows.count, rows[index + 1].isPinned { moves.append(.movePinnedDown(after: rows[index + 1].id)) }
-        return moves
-    }
-
-    var pinMoveKey: KeyEquivalent? {
-        switch self {
-        case .movePinnedUp: .upArrow
-        case .movePinnedDown: .downArrow
-        default: nil
-        }
-    }
-
     enum Surface { case list, chat, info }
 
     /// workspaceActionItems.ts getWorkspaceActionGroups, sidebar order, for every menu: pin actions,
@@ -85,10 +63,9 @@ enum WorkspaceAction: Hashable {
     /// "No goal is set" note, so it has nothing to configure. `runtimeStatus` is the workspace's
     /// last probed `getRuntimeStatuses` answer: a running devcontainer gets the web's Stop
     /// container row before Archive (WorkspaceMenuBar.tsx isDevcontainerRuntime).
-    static func groups(_ w: Workspace, unread: Bool?, configureGoal: Bool = false, runtimeStatus: String? = nil,
-                       pinnedMoves: [WorkspaceAction] = []) -> [[WorkspaceAction]] {
+    static func groups(_ w: Workspace, unread: Bool?, configureGoal: Bool = false, runtimeStatus: String? = nil) -> [[WorkspaceAction]] {
         [
-            w.isPinnable ? [.togglePinned] + pinnedMoves : [],
+            w.isPinnable ? [.togglePinned] : [],
             [.rename, .generateTitle],
             [.configureMCP] + (w.canConfigureHeartbeat ? [.configureHeartbeat] : [])
                 + (configureGoal && w.canConfigureGoal ? [.configureGoal] : []),
@@ -162,8 +139,6 @@ extension AppModel {
         case .markRead: list.markRead(w.id)
         case .copyName: UIPasteboard.general.string = w.displayName
         case .togglePinned: run { try await list.setPinned(w.id, !w.isPinned) }
-        case .movePinnedUp(let previous): run { try await list.movePinned(w.id, before: previous) }
-        case .movePinnedDown(let next): run { try await list.movePinned(next, before: w.id) }
         case .generateTitle: run { try await list.regenerateTitle(w.id) }
         case .fork: run { try await self.forkAndOpen(w.id) }
         case .stopRuntime: Task { await stopRuntime(w) }
@@ -279,10 +254,12 @@ struct WorkspaceActionItems: View {
     @Environment(AppModel.self) private var model
     let workspace: Workspace
     let groups: [[WorkspaceAction]]
+    let editChatOrder: (() -> Void)?
 
-    init(workspace: Workspace, groups: [[WorkspaceAction]]) {
+    init(workspace: Workspace, groups: [[WorkspaceAction]], editChatOrder: (() -> Void)? = nil) {
         self.workspace = workspace
         self.groups = groups
+        self.editChatOrder = editChatOrder
     }
 
     /// The menu for one surface: `.chat` for the open chat, `.list` with the row's unread state.
@@ -296,6 +273,9 @@ struct WorkspaceActionItems: View {
             if i > 0 { Divider() }
             ForEach(group, id: \.self) { action in
                 WorkspaceActionButton(action: action, workspace: workspace)
+                if action == .togglePinned, let editChatOrder {
+                    Button("Edit chat order", systemImage: "line.3.horizontal", action: editChatOrder)
+                }
             }
         }
     }
@@ -303,15 +283,12 @@ struct WorkspaceActionItems: View {
 
 /// One action as a button: the same label, symbol and role on every surface.
 struct WorkspaceActionButton: View {
-    @Environment(\.inSidebar) private var sidebar
     @Environment(AppModel.self) private var model
     let action: WorkspaceAction
     let workspace: Workspace
 
     var body: some View {
         Button(role: action.role) {
-            // The iPad initially shows the first row implicitly. Moving it must not switch chats.
-            if sidebar, action.pinMoveKey != nil { model.selectedWorkspaceId = model.shownWorkspaceId }
             model.perform(action, on: workspace)
         } label: {
             Label(action.label(workspace), systemImage: action.icon(workspace))
