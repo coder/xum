@@ -75,9 +75,11 @@ struct Workspace: Identifiable, Hashable, Sendable {
         raw = json
     }
 
-    /// The row the list nests this one under. A sub-agent from an older server has no creator,
-    /// so it falls back to its parent.
+    /// The delegated creator. A sub-agent from an older server falls back to its parent.
     var treeParentId: String? { creatorWorkspaceId ?? parentWorkspaceId }
+
+    /// CLI runs nest in the sidebar without becoming tasks owned by their source.
+    var sidebarParentId: String? { treeParentId ?? raw["sourceWorkspaceId"]?.string }
 
     /// src/common/utils/archive.ts isWorkspaceArchived: archived unless unarchived later.
     var isArchived: Bool {

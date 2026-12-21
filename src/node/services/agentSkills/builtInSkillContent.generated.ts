@@ -9296,7 +9296,7 @@ export const BUILTIN_SKILL_FILES: Record<string, Record<string, string>> = {
       "",
       "To work against another installation, set `XUM_ROOT` explicitly. Xum does not reuse the original workspace connection there.",
       "",
-      "A source records where a workspace came from, not who owns it. Archiving the source does not archive a workspace started with `xum run`. If they share a checkout, Xum still protects it while another workspace is using it.",
+      "The sidebar groups `xum run` workspaces under their source, even after they finish. The source does not own them. If you archive the source, its runs stay in the sidebar as top-level workspaces. If they share a checkout, Xum still protects it while another workspace is using it.",
       "",
       "### Background jobs in bash-only mode",
       "",

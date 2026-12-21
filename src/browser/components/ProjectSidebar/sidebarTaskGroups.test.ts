@@ -234,15 +234,18 @@ describe("computeSidebarTaskGroups", () => {
     expect(result.groupsByStorageKey.size).toBe(0);
   });
 
-  test("excludes members that created a workspace, which nests under them", () => {
-    const member = workflowChild("member", "wfr_alpha");
-    const target = { ...createWorkspace("target"), creatorWorkspaceId: "member" };
-    const rows = [parent, member, target];
+  test.each(["creatorWorkspaceId", "sourceWorkspaceId"] as const)(
+    "keeps a member with a nested workspace visible (%s)",
+    (link) => {
+      const member = workflowChild("member", "wfr_alpha");
+      const target = { ...createWorkspace("target"), [link]: "member" };
+      const rows = [parent, member, target];
 
-    const result = computeSidebarTaskGroups({ rows, allRows: rows });
+      const result = computeSidebarTaskGroups({ rows, allRows: rows });
 
-    expect(result.groupsByStorageKey.size).toBe(0);
-  });
+      expect(result.groupsByStorageKey.size).toBe(0);
+    }
+  );
 
   test("workflow groups display only active members from the visible sidebar rows", () => {
     const done = workflowChild("done", "wfr_alpha", {

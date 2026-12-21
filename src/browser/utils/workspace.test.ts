@@ -19,6 +19,12 @@ function createWorkspaceMeta(
 }
 
 describe("getWorkspaceSidebarKey", () => {
+  test("updates nesting when a source changes without reordering the rows", () => {
+    const first = createWorkspaceMeta({ sourceWorkspaceId: "source" });
+    const second = createWorkspaceMeta({ sourceWorkspaceId: "other" });
+    expect(getWorkspaceSidebarKey(first)).not.toBe(getWorkspaceSidebarKey(second));
+  });
+
   test("changes when taskStatus changes", () => {
     const running = createWorkspaceMeta({ taskStatus: "running" });
     const reported = createWorkspaceMeta({ taskStatus: "reported" });

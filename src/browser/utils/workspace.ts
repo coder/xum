@@ -21,6 +21,8 @@ export function getWorkspaceSidebarKey(meta: FrontendWorkspaceMetadata): string 
     heartbeatEnabledKey, // Heartbeat icon replaces the seen-state archive affordance in the sidebar.
     meta.pinnedAt ?? "", // Pin icon + pinned-first ordering; pinning may not change row order
     meta.parentWorkspaceId ?? "", // Nested sidebar indentation/order
+    meta.creatorWorkspaceId ?? "",
+    meta.sourceWorkspaceId ?? "",
     meta.taskStatus ?? "", // Task lifecycle label/state for sub-agent rows
     meta.agentType ?? "", // Agent preset badge/label (future)
     meta.subProjectPath ?? "", // Sub-project grouping and cwd context for sidebar organization

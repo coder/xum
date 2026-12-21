@@ -96,7 +96,7 @@ enum WorkspaceTree {
         let rows = all.filter { !$0.isSideChat && !$0.isArchived }
         let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var childIds: Set<String> = []
-        for w in rows { if let p = w.treeParentId { childIds.insert(p) } }
+        for w in rows { if let p = w.sidebarParentId { childIds.insert(p) } }
         let nested = creatorRoots(all)
 
         // filterVisibleAgentRows: a sub-agent shows only while it is queued or working. A created
@@ -112,11 +112,11 @@ enum WorkspaceTree {
         // (flattenWorkspaceTree drops orphans).
         var kids: [String: [Workspace]] = [:]
         for w in visible {
-            var parent = w.treeParentId
+            var parent = w.sidebarParentId
             var seen: Set<String> = [w.id]
             while let p = parent, !visibleIds.contains(p), !rootIds.contains(p) {
                 guard seen.insert(p).inserted, let up = byId[p] else { parent = nil; break }
-                parent = up.treeParentId
+                parent = up.sidebarParentId
             }
             if let p = parent { kids[p, default: []].append(w) }
         }
@@ -163,7 +163,7 @@ enum WorkspaceTree {
         return matches.filter { !drawn.contains($0.id) }
     }
 
-    /// Where each created workspace (a creator and no `parentWorkspaceId`) is drawn: the id of the
+    /// Where each created workspace (including a CLI run) is drawn: the id of the
     /// top-level row whose tree holds it. It nests under the first created or user-made workspace up
     /// its creator chain, through hidden sub-agents. It is top level, with no entry, when that chain
     /// leaves the list first (an archived or removed creator) or loops back to it.
@@ -176,12 +176,12 @@ enum WorkspaceTree {
             var anchor: Workspace?
             var cyclic = false
             var seen: Set<String> = [w.id]
-            var next = w.treeParentId
+            var next = w.sidebarParentId
             while let id = next {
                 guard seen.insert(id).inserted else { cyclic = id == w.id; break }
                 guard let up = byId[id] else { break }
                 if anchor == nil, up.parentWorkspaceId == nil { anchor = up }
-                next = up.treeParentId
+                next = up.sidebarParentId
             }
             // The anchor's chain is the rest of this one, without `w`, so the recursion ends.
             let t = cyclic ? w.id : anchor.map(resolve) ?? w.id
