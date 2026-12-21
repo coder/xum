@@ -347,10 +347,10 @@ function foldReasoningDelta(
   const delta = part.text ?? part.delta ?? "";
   const deltaOptions = reasoningProviderOptionsFromMetadata(part.providerMetadata);
 
-  // Metadata-only deltas (Anthropic signature, OpenAI/xAI itemId) attach to
-  // the latest reasoning part without creating a new empty text part. The
-  // sanitized options hold a delta's signature whenever it has one.
-  if (!delta && deltaOptions) {
+  // Claude 5.6 streams empty heartbeats until its thinking summary is ready. They
+  // must not count as output for retries, but an empty delta can carry a signature.
+  if (!delta) {
+    if (!deltaOptions) return [];
     return foldReasoningMetadata(view, deltaOptions.anthropic?.signature, deltaOptions, cursor);
   }
 

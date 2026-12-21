@@ -173,9 +173,6 @@ function getExplicitThinkingPolicy(modelString: string): ThinkingPolicy | null {
     return ["off", "low", "medium", "high", "xhigh", "max"];
   }
 
-  // Mythos-class models (Fable/Mythos) and Opus 5.5 cannot disable thinking — the
-  // API rejects `thinking: { type: "disabled" }` and always thinks (adaptive by
-  // default) — so "off" is not offered and requests for it clamp up to "low".
   if (ALWAYS_ON_FIVE_LEVEL_MODELS.some((matches) => matches(modelString))) {
     return alwaysOnPolicy(modelString);
   }

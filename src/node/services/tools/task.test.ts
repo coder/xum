@@ -1133,7 +1133,7 @@ describe("task tool", () => {
   it("forwards a pstack -fast slug's speed, or an explicit speed, to both task kinds", async () => {
     using tempDir = new TestTempDir("test-task-tool-speed");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
-    const opus = { model: KNOWN_MODELS.OPUS.id, aliases: ["opus"], thinkingLevels: [] };
+    const opus = { model: "anthropic:claude-opus-5-5", aliases: [], thinkingLevels: [] };
 
     for (const [speedArgs, serviceTier] of [
       [{ model: "claude-opus-5-5-xhigh-fast" }, "priority"],
@@ -1250,12 +1250,12 @@ describe("task tool", () => {
         [{ model?: string; thinking?: string; speed?: "standard" | "fast" }, object]
       > = [
         [
-          { model: "claude-opus-5-5-xhigh" },
+          { model: "claude-opus-5-6-xhigh" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh" },
         ],
         // `-fast` asks for Fast mode ("priority"), which the model factory maps per provider.
         [
-          { model: "claude-opus-5-5-xhigh-fast" },
+          { model: "claude-opus-5-6-xhigh-fast" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh", serviceTier: "priority" },
         ],
         [
@@ -1270,16 +1270,16 @@ describe("task tool", () => {
         // A valid provider:model keeps its literal meaning even if it ends in a level.
         [{ model: "openai:gpt-6-high" }, { modelString: "openai:gpt-6-high" }],
         [
-          { model: "claude-opus-5-5-xhigh", thinking: "low" },
+          { model: "claude-opus-5-6-xhigh", thinking: "low" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "low" },
         ],
         // Standard is the value the chat stores for Fast off, so it beats a slug's `-fast`.
         [
-          { model: "claude-opus-5-5-xhigh-fast", speed: "standard" },
+          { model: "claude-opus-5-6-xhigh-fast", speed: "standard" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh", serviceTier: "default" },
         ],
         [
-          { model: "claude-opus-5-5-fast", speed: "standard" },
+          { model: "claude-opus-5-6-fast", speed: "standard" },
           { modelString: KNOWN_MODELS.OPUS.id, serviceTier: "default" },
         ],
         [{ speed: "fast" }, { serviceTier: "priority" }],
@@ -1303,6 +1303,7 @@ describe("task tool", () => {
       });
 
       for (const [model, reason] of [
+        ["claude-opus-5-5-xhigh-fast", /unavailable model/],
         ["grok-4.7-xhigh-fast", /unavailable model/],
         ["nonexistent-model-xhigh", /invalid model/],
       ] as const) {

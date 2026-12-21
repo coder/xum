@@ -160,6 +160,15 @@ describe("Anthropic 1M context classification", () => {
     expect(supports1MContext("anthropic:claude-sonnet-5-5")).toBe(false);
   });
 
+  it.each(["claude-opus-5-6", "claude-sonnet-5-6"])(
+    "%s has native 1M without the beta",
+    (model) => {
+      expect(getAnthropic1MContextMode(`anthropic:${model}`)).toBe("native");
+      expect(getAnthropic1MContextMode(`coder:anthropic/${model}`)).toBe("native");
+      expect(supports1MContext(`anthropic:${model}`)).toBe(false);
+    }
+  );
+
   it("treats Haiku 5.5 as a native 1M model", () => {
     expect(getAnthropic1MContextMode("anthropic:claude-haiku-5-5")).toBe("native");
     expect(supports1MContext("anthropic:claude-haiku-5-5")).toBe(false);

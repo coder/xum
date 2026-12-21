@@ -55,7 +55,8 @@ struct FastModeTests {
         for model in ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5", "claude-opus-5"] {
             #expect(FastMode.provider("anthropic:\(model)", routing: direct) == .anthropic, "\(model)")
         }
-        for model in ["claude-opus-4-8", "claude-opus-4-7", "claude-sonnet-5", "claude-fable-5-1"] {
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-4-8", "claude-opus-4-7",
+                      "claude-sonnet-5", "claude-fable-5-1"] {
             #expect(FastMode.provider("anthropic:\(model)", routing: direct) == nil, "\(model)")
         }
         func with(_ patch: JSONValue) -> FastMode.Provider? {

@@ -14,7 +14,7 @@ struct SlashCommandsRunTests {
     }
 
     @Test func commandsParseAsTheWebParsesThem() {
-        #expect(parse("/model sonnet") == .modelSet("anthropic:claude-sonnet-5-5"))
+        #expect(parse("/model sonnet") == .modelSet("anthropic:claude-sonnet-5-6"))
         #expect(parse("/model openai:gpt-x") == .modelSet("openai:gpt-x"))
         #expect(parse("/model nope") == .invalid(SlashCommands.invalidModelFormat))
         #expect(parse("/plan") == .planShow)
@@ -109,7 +109,7 @@ struct SlashCommandsRunTests {
         #expect(SlashCommands.modelSet("nope:x", providers: providers, providersLoadFailed: false) == .refuse("Unknown provider \"nope\""))
         #expect(SlashCommands.modelSet("nope:x", providers: nil, providersLoadFailed: true)
             == .refuse("Could not verify provider \"nope\": backend unreachable. Please retry."))
-        #expect(SlashCommands.modelSet("anthropic:claude-sonnet-5-5", providers: providers, providersLoadFailed: false) == .apply(save: nil))
+        #expect(SlashCommands.modelSet("anthropic:claude-sonnet-5-6", providers: providers, providersLoadFailed: false) == .apply(save: nil))
         #expect(SlashCommands.modelSet("openai:gpt-b", providers: providers, providersLoadFailed: false) == .apply(save: nil))
         #expect(SlashCommands.modelSet("openai:gpt-c", providers: providers, providersLoadFailed: false)
             == .apply(save: ("openai", ["gpt-a", ["id": "gpt-b"], "gpt-c"])))

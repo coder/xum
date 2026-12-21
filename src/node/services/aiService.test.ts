@@ -4304,7 +4304,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         messages: read.data,
         workspaceId: metadata.id,
         modelString: KNOWN_MODELS.SONNET.id,
-        thinkingLevel: "off",
+        thinkingLevel: "low",
         ...(options.stageCallback === false ? {} : { onTurnStartStage }),
         ...(options.abortController ? { abortSignal: options.abortController.signal } : {}),
         ...(options.activeTurnThinkingOverride
@@ -4410,7 +4410,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       expect(turn.history.filter(isWarning)).toHaveLength(1);
       expect(override).toEqual({ pending: "high", holdBeforeFirstRequest: true });
       const sent = turn.sent!;
-      expect(sent.thinkingLevel).toBe("off");
+      expect(sent.thinkingLevel).toBe("low");
       expect(turn.measured).toEqual([await countRequest(turn, sent.messages)]);
     });
 

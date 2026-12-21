@@ -570,6 +570,8 @@ describe("buildProviderOptions - Anthropic", () => {
 
     test("drops invalidated blocks for prefix-binding models on the direct Anthropic API", () => {
       for (const model of [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
         "claude-haiku-5-5",

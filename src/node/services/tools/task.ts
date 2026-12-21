@@ -58,7 +58,7 @@ import {
   type ParsedThinkingInput,
   type ThinkingLevel,
 } from "@/common/types/thinking";
-import { KNOWN_MODELS } from "@/common/constants/knownModels";
+import { KNOWN_AND_RETIRED_MODEL_IDS } from "@/common/constants/knownModels";
 import type { AvailableModel } from "@/common/types/tools";
 import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
 import { coerceNonEmptyString } from "@/node/services/taskUtils";
@@ -195,7 +195,7 @@ function mapEffortSlug(
   const effort = THINKING_LEVELS.find((level) => level === effortToken);
   const model =
     normalizeModelInput(base).model ??
-    Object.values(KNOWN_MODELS).find((known) => known.providerModelId === base)?.id;
+    KNOWN_AND_RETIRED_MODEL_IDS.find((id) => id.endsWith(`:${base}`));
   return model == null ? null : { model, effort, fast: fastSuffix != null };
 }
 

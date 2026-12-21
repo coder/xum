@@ -145,7 +145,7 @@ final class AppModel {
 
     /// Composer defaults (the server stores per-workspace settings; these seed new chats).
     var defaultModel = AppModel.initialDefaultModel
-    static let initialDefaultModel = "anthropic:claude-opus-5-5"
+    static let initialDefaultModel = "anthropic:claude-opus-5-6"
     /// The current server's usable models (`ModelName.catalog`); the built-ins until it loads.
     private(set) var serverModels: [String] = []
     /// The current server's catalog and default have loaded. Until then `defaultModel` can still be

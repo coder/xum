@@ -15,8 +15,8 @@ Xum ships with curated models kept up to date with the frontier. Use any custom 
 | ---------------------- | ----------------------------- | ------------------------------------------------------------ | ------- |
 | Fable 5.2              | anthropic:claude-fable-5-2    | `fable`                                                      |         |
 | Mythos 5.2             | anthropic:claude-mythos-5-2   | `mythos`                                                     |         |
-| Opus 5.5               | anthropic:claude-opus-5-5     | `opus`                                                       | ✓       |
-| Sonnet 5.5             | anthropic:claude-sonnet-5-5   | `sonnet`                                                     |         |
+| Opus 5.6               | anthropic:claude-opus-5-6     | `opus`                                                       | ✓       |
+| Sonnet 5.6             | anthropic:claude-sonnet-5-6   | `sonnet`                                                     |         |
 | Haiku 5.5              | anthropic:claude-haiku-5-5    | `haiku`                                                      |         |
 | GPT-6.2 Sol            | openai:gpt-6.2-sol            | `gpt`, `sol`                                                 |         |
 | GPT-6 Luna             | openai:gpt-6-luna             | `luna`                                                       |         |
@@ -35,6 +35,8 @@ Xum ships with curated models kept up to date with the frontier. Use any custom 
 | GLM 5.3 Flash          | zai:glm-5.3-flash             | `glm`, `glm-flash`, `glm-5.3-flash`                          |         |
 
 {/* END KNOWN_MODELS_TABLE */}
+
+Opus 5.6 and Sonnet 5.6 always use adaptive thinking. They support **Low** through **Max**. Xum defaults to a minimum of **Medium**. You can lower it in **Settings → Models**. To keep using Opus 5.5 or Sonnet 5.5, select `anthropic:claude-opus-5-5` or `anthropic:claude-sonnet-5-5` instead of the alias.
 
 Xum supports the GPT-6 tiers (GPT-6.2 Sol, GPT-6.3 Astra, and GPT-6 Luna); older OpenAI GPT models are no longer supported. GPT-6.2 Astra, GPT-6.1 Sol, and GPT-6 Astra stay usable as the custom model strings `openai:gpt-6.2-astra`, `openai:gpt-6.1-sol`, and `openai:gpt-6-astra`.
 
