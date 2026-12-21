@@ -64,7 +64,7 @@ Agents with workspace CLI access in unsandboxed Local and Worktree shells can li
 
 To work against another installation, set `XUM_ROOT` explicitly. Xum does not reuse the original workspace connection there.
 
-`xum archive` acts on one idle workspace. It refuses to discard side chats, archive other workspaces, approve the loss of untracked files, or permanently delete a checkout or Coder workspace. Review those cases in the app. If you use snapshots, Xum can remove the checkout until you unarchive. Your settings can also stop a dedicated Coder workspace.
+`xum archive` acts on one idle workspace. It refuses to discard side chats, archive other workspaces, approve the loss of untracked files, or permanently delete a checkout or Coder workspace. Review those cases in the app. If you use snapshots, Xum can remove the checkout until you unarchive. Your settings can also stop a dedicated Coder workspace on archive and restart it on restore. Workspace shells can only archive and restore Local and Worktree workspaces. For other runtimes, use the app or run the CLI outside a workspace shell.
 
 `xum ls --all` marks archived workspaces with the status `archived`, including in `--json` output. Use `xum ls --archived` to find the ID, then `xum unarchive <id>` before reading the chat or sending another message.
 

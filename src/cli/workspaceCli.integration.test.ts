@@ -1,6 +1,7 @@
 import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
 import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import { createMuxMessage } from "@/common/types/message";
+import { Ok } from "@/common/types/result";
 import assert from "node:assert/strict";
 import { WorkspaceCliHost } from "@/node/orpc/workspaceCliHost";
 import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
@@ -337,6 +338,50 @@ test("archive hides a workspace and revokes its binding; unarchive restores the 
       { role: "user", text: "saved question" },
     ]);
     await assert.rejects(agent.client.list({}));
+  });
+}, 15000);
+
+test("only a person can restore or archive a dedicated Coder workspace from the CLI", async () => {
+  await withServer(async ({ agent, person, services, projectPath }) => {
+    const workspaceId = "remote";
+    const workspaceName = "dedicated";
+    await services.config.addWorkspace(projectPath, {
+      id: workspaceId,
+      name: workspaceId,
+      projectPath,
+      projectName: "repo",
+      namedWorkspacePath: "/home/coder/src/remote",
+      runtimeConfig: {
+        type: "ssh",
+        host: "coder.invalid",
+        srcBaseDir: "/home/coder/src",
+        coder: { workspaceName, existingWorkspace: false },
+      },
+      createdAt: "2026-01-01T00:00:00.000Z",
+      archivedAt: "2026-01-02T00:00:00.000Z",
+    });
+    const status = spyOn(services.coderService, "getWorkspaceStatus").mockResolvedValue({
+      kind: "ok",
+      status: "stopped",
+    });
+    const start = spyOn(services.coderService, "startWorkspace").mockResolvedValue(Ok(undefined));
+    const stop = spyOn(services.coderService, "stopWorkspace").mockResolvedValue(Ok(undefined));
+    try {
+      await assert.rejects(agent.client.unarchive({ workspaceId }), { code: "FORBIDDEN" });
+      expect(await person.client.list({ scope: "archived" })).toMatchObject([{ workspaceId }]);
+      expect(status).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+
+      await person.client.unarchive({ workspaceId });
+      expect(start.mock.calls.map(([name]) => name)).toEqual([workspaceName]);
+      await assert.rejects(agent.client.archive({ workspaceId }), { code: "FORBIDDEN" });
+      expect(stop).not.toHaveBeenCalled();
+      expect(await person.client.list({ scope: "archived" })).toEqual([]);
+    } finally {
+      status.mockRestore();
+      start.mockRestore();
+      stop.mockRestore();
+    }
   });
 }, 15000);
 

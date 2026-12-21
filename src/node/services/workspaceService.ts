@@ -492,7 +492,10 @@ import {
   type DeliveredWakeRecord,
   type RetiredExitWake,
 } from "@/node/services/bashMonitorWakeReconciler";
-import type { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
+import type {
+  UnarchiveWorkspaceOptions,
+  WorkspaceLifecycleHooks,
+} from "@/node/services/workspaceLifecycleHooks";
 import {
   DurableWatchers,
   endWatcherOfRun,
@@ -13186,13 +13189,13 @@ export class WorkspaceService
   /**
    * Unarchive a workspace. Restores it to the main sidebar view.
    */
-  async unarchive(workspaceId: string): Promise<Result<void>> {
+  async unarchive(workspaceId: string, options?: UnarchiveWorkspaceOptions): Promise<Result<void>> {
     // Serialize with archive under the same task-tree lifecycle lock: an unarchive admitted
     // while an archive is still running its post-persist cleanup (e.g. worktree deletion after
     // a snapshot) could restore a checkout the archive hook then removes, leaving a visible
     // workspace with a missing checkout.
     return await this.withTaskTreeLifecycleLock(workspaceId, async () =>
-      this.unarchiveUnlocked(workspaceId)
+      this.unarchiveUnlocked(workspaceId, options)
     );
   }
 
@@ -13416,7 +13419,10 @@ export class WorkspaceService
     );
   }
 
-  private async unarchiveUnlocked(workspaceId: string): Promise<Result<void>> {
+  private async unarchiveUnlocked(
+    workspaceId: string,
+    options?: UnarchiveWorkspaceOptions
+  ): Promise<Result<void>> {
     let releaseAdmission: (() => Promise<void>) | undefined;
     try {
       const workspace = this.config.findWorkspace(workspaceId);
@@ -13524,6 +13530,7 @@ export class WorkspaceService
           await this.workspaceLifecycleHooks.runAfterUnarchive({
             workspaceId,
             workspaceMetadata: hookMetadata,
+            forbidCoderWorkspaceStart: options?.forbidCoderWorkspaceStart,
           });
         }
 

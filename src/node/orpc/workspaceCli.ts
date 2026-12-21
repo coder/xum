@@ -51,6 +51,24 @@ function activeTarget(context: WorkspaceCliContext, id: string) {
   return row;
 }
 
+// Workspace shells can organize local runs, but a workspace binding is not permission to
+// start or stop remote compute. Check the resolved runtime, including legacy metadata.
+async function requireLifecycleAccess(context: WorkspaceCliContext, workspaceId: string) {
+  if (context.origin.kind === "person") return;
+  const target = await context.services.config.getWorkspaceMetadataById(workspaceId, {
+    probeCheckouts: false,
+  });
+  context.assertActive();
+  if (!target) throw new ORPCError("NOT_FOUND", { message: "Workspace not found" });
+  const { type } = target.runtimeConfig;
+  if (type !== "local" && type !== "worktree") {
+    throw new ORPCError("FORBIDDEN", {
+      message:
+        "Workspace shells can only archive or restore Local and Worktree workspaces. Use the app for other runtimes.",
+    });
+  }
+}
+
 async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
   const { services, origin, receipts, assertActive } = context;
   if (input.detach && !context.persistent)
@@ -322,12 +340,15 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
     .output(ok)
     .handler(async ({ context, input }) => {
       activeTarget(context, input.workspaceId);
+      await requireLifecycleAccess(context, input.workspaceId);
       // A shell (including an agent's) cannot confirm losing work on the user's behalf.
       const result = await context.services.workspaceService.archive(input.workspaceId, undefined, {
         singleWorkspaceOnly: true,
         refuseLiveUserActivity: true,
         forbidWorktreeCheckoutDeletion: true,
         forbidCoderWorkspaceDeletion: true,
+        coderWorkspaceArchiveBehaviorOverride:
+          context.origin.kind === "person" ? undefined : "keep",
       });
       if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
       if (result.data.kind !== "archived") {
@@ -341,7 +362,10 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
     .input(CliTargetSchema)
     .output(ok)
     .handler(async ({ context, input }) => {
-      const result = await context.services.workspaceService.unarchive(input.workspaceId);
+      await requireLifecycleAccess(context, input.workspaceId);
+      const result = await context.services.workspaceService.unarchive(input.workspaceId, {
+        forbidCoderWorkspaceStart: context.origin.kind !== "person",
+      });
       if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
       return { ok: true as const };
     }),
