@@ -13421,7 +13421,7 @@ export class WorkspaceService
 
   private async unarchiveUnlocked(
     workspaceId: string,
-    options?: UnarchiveWorkspaceOptions
+    { forbidCoderWorkspaceStart }: UnarchiveWorkspaceOptions = {}
   ): Promise<Result<void>> {
     let releaseAdmission: (() => Promise<void>) | undefined;
     try {
@@ -13530,7 +13530,7 @@ export class WorkspaceService
           await this.workspaceLifecycleHooks.runAfterUnarchive({
             workspaceId,
             workspaceMetadata: hookMetadata,
-            forbidCoderWorkspaceStart: options?.forbidCoderWorkspaceStart,
+            forbidCoderWorkspaceStart,
           });
         }
 
