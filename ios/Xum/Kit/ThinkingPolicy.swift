@@ -110,8 +110,7 @@ enum ThinkingPolicy {
         if matches("claude-sonnet-5-5(?:-(?:\\d{8}|\\d{4}-\\d{2}-\\d{2}))?(?![\\w-])", in: bare) {
             return allLevels
         }
-        // Mythos-class models and Opus 5.5, GPT-6 tiers without "none" effort, and
-        // Muse Wonder cannot disable thinking, so "off" is not offered and clamps to low.
+        // Always-on models, including Opus and Sonnet 5.6, clamp "off" to low.
         if anthropicRejectsDisabledThinking(bare)
             || openaiRejectsDisabledReasoning(bare)
             || matches("^muse-wonder-\\d+(?:\\.\\d+)*$", in: bare) {
@@ -164,7 +163,7 @@ enum ThinkingPolicy {
 
     private static func anthropicRejectsDisabledThinking(_ bare: String) -> Bool {
         matches("claude-(?:fable|mythos)-", in: bare)
-            || matches("claude-(?:opus|sonnet)-5-5(?:-(?:\\d{8}|\\d{4}-\\d{2}-\\d{2}))?(?![\\w-])", in: bare)
+            || matches("claude-(?:opus|sonnet)-5-[56](?:-(?:\\d{8}|\\d{4}-\\d{2}-\\d{2}))?(?![\\w-])", in: bare)
     }
 
     private static func anthropicSupportsNativeXhigh(_ bare: String) -> Bool {

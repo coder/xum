@@ -73,33 +73,19 @@ const MODEL_DEFINITIONS = {
     // approximate counting; real usage can run ~1.0-1.3x higher.
     tokenizerOverride: "anthropic/claude-opus-4.5",
   },
-  // Claude Opus 5.5 - released September 22, 2026, successor to Opus 5. $4/M input,
-  // $20/M output, 20% below Opus 5. API id `claude-opus-5-5`; Opus 5 stays usable
-  // as the custom model string `anthropic:claude-opus-5`. Unlike Opus 5, thinking
-  // cannot be disabled (see anthropicRejectsDisabledThinking).
   OPUS: {
     provider: "anthropic",
-    providerModelId: "claude-opus-5-5",
+    providerModelId: "claude-opus-5-6",
     aliases: ["opus"],
     warm: true,
-    // Opus 5.5 uses the newer Opus 4.7+ tokenizer (~30% more tokens for the same text),
-    // which isn't published upstream; reuse Opus 4.5 for approximate counting. Real
-    // usage can run ~1.0-1.3x higher than this estimate (same situation as FABLE above).
+    // Anthropic has not published the tokenizer for Opus or Sonnet 5.6.
     tokenizerOverride: "anthropic/claude-opus-4.5",
   },
-  // Claude Sonnet 5.5 - released September 28, 2026, successor to Sonnet 5 at the same
-  // pricing ($2/M input, $10/M output). API id `claude-sonnet-5-5`; Sonnet 5 stays usable as
-  // the custom model string `anthropic:claude-sonnet-5`. Unlike Sonnet 5, thinking cannot be
-  // disabled: "off" maps to `between_tools` (see anthropicSupportsBetweenToolsThinking). The
-  // bare `sonnet` alias tracks the latest Sonnet tier.
   SONNET: {
     provider: "anthropic",
-    providerModelId: "claude-sonnet-5-5",
+    providerModelId: "claude-sonnet-5-6",
     aliases: ["sonnet"],
     warm: true,
-    // Sonnet 5.5 keeps Sonnet 5's updated tokenizer, which isn't published upstream;
-    // reuse Sonnet 4.5 for approximate counting. Real usage can run ~1.0-1.35x higher than this
-    // estimate depending on content type.
     tokenizerOverride: "anthropic/claude-sonnet-4.5",
   },
   // Claude Haiku 5.5 - released October 7, 2026, successor to Haiku 4.5. Tiered pricing:
@@ -320,7 +306,9 @@ const LEGACY_TOKENIZER_MODEL_OVERRIDES: Record<string, string> = {
   "anthropic:claude-fable-5": "anthropic/claude-opus-4.5",
   "anthropic:claude-mythos-5-1": "anthropic/claude-opus-4.5",
   "anthropic:claude-mythos-5": "anthropic/claude-opus-4.5",
+  "anthropic:claude-opus-5-5": "anthropic/claude-opus-4.5",
   "anthropic:claude-opus-5": "anthropic/claude-opus-4.5",
+  "anthropic:claude-sonnet-5-5": "anthropic/claude-sonnet-4.5",
   "anthropic:claude-sonnet-5": "anthropic/claude-sonnet-4.5",
   "anthropic:claude-haiku-4-5": "anthropic/claude-3.5-haiku",
   "anthropic:claude-opus-4-8": "anthropic/claude-opus-4.5",
@@ -339,6 +327,12 @@ const LEGACY_TOKENIZER_MODEL_OVERRIDES: Record<string, string> = {
 export const RETIRED_KNOWN_MODEL_IDS: readonly string[] = Object.keys(
   LEGACY_TOKENIZER_MODEL_OVERRIDES
 );
+
+// Plugins and task effort slugs can pin a bare model ID after its alias moves on.
+export const KNOWN_AND_RETIRED_MODEL_IDS: readonly string[] = [
+  ...Object.values(KNOWN_MODELS).map((model) => model.id),
+  ...RETIRED_KNOWN_MODEL_IDS,
+];
 
 export const TOKENIZER_MODEL_OVERRIDES: Record<string, string> = {
   ...LEGACY_TOKENIZER_MODEL_OVERRIDES,

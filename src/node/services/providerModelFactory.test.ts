@@ -3245,6 +3245,8 @@ describe("ProviderModelFactory Anthropic Fast mode", () => {
   });
 
   it.each([
+    ["Opus 5.6", {}, "anthropic:claude-opus-5-6", "priority"],
+    ["Sonnet 5.6", {}, "anthropic:claude-sonnet-5-6", "priority"],
     ["unsupported model", {}, "anthropic:claude-opus-4-7", "priority"],
     // Anthropic removes Fast mode from Opus 4.8 on 2026-11-30 and then rejects it.
     ["Opus 4.8", {}, "anthropic:claude-opus-4-8", "priority"],

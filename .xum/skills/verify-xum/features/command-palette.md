@@ -44,8 +44,8 @@ Preconditions:
   `agent-browser wait '[role="option"][aria-selected="true"][aria-label="Change Model…"]'`,
   `agent-browser press Enter` and `agent-browser wait --text "Show all models…"`. The model picker
   opens with the textbox `Search [provider:model-name]`. Run
-  `agent-browser find text "Sonnet 5.5" click --exact`. The composer's combobox reads
-  `Model: Sonnet 5.5`. Capture `command-palette/model`.
+  `agent-browser find text "Sonnet 5.6" click --exact`. The composer's combobox reads
+  `Model: Sonnet 5.6`. Capture `command-palette/model`.
 
 ## Gotchas
 

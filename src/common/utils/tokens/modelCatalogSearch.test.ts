@@ -24,6 +24,15 @@ describe("searchModelCatalog", () => {
     }
   });
 
+  test.each(["opus", "sonnet"])("offers %s 5.6 first and keeps 5.5 addable", (tier) => {
+    const { models } = searchModelCatalog({ query: tier, provider: "anthropic" });
+    expect(models[0]).toMatchObject({ id: `anthropic:claude-${tier}-5-6`, builtIn: true });
+    expect(models.find((entry) => entry.id === `anthropic:claude-${tier}-5-5`)).toMatchObject({
+      builtIn: false,
+      contextWindowTokens: 1_000_000,
+    });
+  });
+
   test("every token must match; provider display names and aliases count", () => {
     const fable = searchModelCatalog({ query: "fable" }).models.map((model) => model.id);
     // Bedrock/Vertex copies use non-Xum provider names and are not addable. Fable 5.1 is

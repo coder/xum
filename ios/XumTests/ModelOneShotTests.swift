@@ -6,8 +6,8 @@ import Testing
 /// ChatInput/prepareMessagePayload.ts).
 @MainActor
 struct ModelOneShotTests {
-    private let sonnet = "anthropic:claude-sonnet-5-5"
-    private let opus = "anthropic:claude-opus-5-5"
+    private let sonnet = "anthropic:claude-sonnet-5-6"
+    private let opus = "anthropic:claude-opus-5-6"
     private let haiku = "anthropic:claude-haiku-5-5"
 
     private func oneShot(_ text: String, skills: [InvocableSkill] = []) -> SlashCommands.OneShot? {

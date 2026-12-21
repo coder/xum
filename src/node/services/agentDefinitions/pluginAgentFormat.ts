@@ -1,4 +1,4 @@
-import { KNOWN_MODELS, MODEL_ABBREVIATIONS } from "@/common/constants/knownModels";
+import { KNOWN_AND_RETIRED_MODEL_IDS, MODEL_ABBREVIATIONS } from "@/common/constants/knownModels";
 import { ThinkingLevelSchema } from "@/common/types/thinking";
 import assert from "@/common/utils/assert";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
@@ -355,8 +355,6 @@ function mapToolLists(raw: Record<string, unknown>): { remove: string[] } | unde
   return remove.length > 0 ? { remove } : undefined;
 }
 
-const KNOWN_MODEL_IDS = new Set<string>(Object.values(KNOWN_MODELS).map((model) => model.id));
-
 /**
  * Claude `model`: alias, bare Claude ID or `inherit`; Cursor `model`: `inherit`
  * or a Cursor ID. Map only what names a known Xum model: anything else
@@ -368,7 +366,7 @@ function mapModel(value: unknown): string | undefined {
   const model = value.trim();
   if (Object.hasOwn(MODEL_ABBREVIATIONS, model)) return model;
   const anthropicId = `anthropic:${model}`;
-  return KNOWN_MODEL_IDS.has(anthropicId) ? anthropicId : undefined;
+  return KNOWN_AND_RETIRED_MODEL_IDS.includes(anthropicId) ? anthropicId : undefined;
 }
 
 /**

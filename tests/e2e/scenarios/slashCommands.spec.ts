@@ -35,22 +35,20 @@ test.describe("slash command flows", () => {
     await ui.projects.openFirstWorkspace();
 
     const modeToggles = page.locator('[data-component="ChatModeToggles"]');
-    // Default model is Opus 5.5 - displayed as formatted name
-    await expect(modeToggles.getByText("Opus 5.5", { exact: true })).toBeVisible();
+    await expect(modeToggles.getByText("Opus 5.6", { exact: true })).toBeVisible();
 
     await ui.chat.sendMessage("/model sonnet");
-    await ui.chat.expectStatusMessageContains("Model changed to anthropic:claude-sonnet-5-5");
-    // Model is displayed as formatted name
-    await expect(modeToggles.getByText("Sonnet 5.5", { exact: true })).toBeVisible();
+    await ui.chat.expectStatusMessageContains("Model changed to anthropic:claude-sonnet-5-6");
+    await expect(modeToggles.getByText("Sonnet 5.6", { exact: true })).toBeVisible();
 
     const timeline = await ui.chat.captureStreamTimeline(async () => {
       await ui.chat.sendMessage(MOCK_SLASH_COMMAND_PROMPTS.MODEL_STATUS);
     });
 
     const streamStart = timeline.events.find((event) => event.type === "stream-start");
-    expect(streamStart?.model).toBe("anthropic:claude-sonnet-5-5");
+    expect(streamStart?.model).toBe("anthropic:claude-sonnet-5-6");
     await ui.chat.expectTranscriptContains(
-      "Claude Sonnet 5.5 is now responding with standard reasoning capacity."
+      "Claude Sonnet 5.6 is now responding with standard reasoning capacity."
     );
   });
 });

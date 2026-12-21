@@ -41,9 +41,9 @@ struct ModelSettingsTests {
     }
 
     @Test func filterMatchesEveryTokenAgainstIdsProviderNamesAndAliases() {
-        let opus = ModelSettings.builtInRows().first { $0.fullId == "anthropic:claude-opus-5-5" }!
+        let opus = ModelSettings.builtInRows().first { $0.fullId == "anthropic:claude-opus-5-6" }!
         #expect(ModelSettings.matches("opus", opus, nil))
-        #expect(ModelSettings.matches("ANTHROPIC 5-5", opus, nil))
+        #expect(ModelSettings.matches("ANTHROPIC 5-6", opus, nil))
         #expect(!ModelSettings.matches("opus gpt", opus, nil))
         let kimi = ModelSettings.builtInRows().first { $0.fullId == "moonshotai:kimi-k3" }!
         #expect(ModelSettings.matches("k3", kimi, nil))

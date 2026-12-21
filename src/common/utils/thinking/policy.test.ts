@@ -473,6 +473,16 @@ describe("getThinkingPolicyForModel", () => {
     ]);
   });
 
+  test.each([
+    "anthropic:claude-opus-5-6",
+    "anthropic:claude-sonnet-5-6",
+    "coder:anthropic/claude-opus-5-6",
+    "bedrock:global.anthropic.claude-sonnet-5-6",
+  ])("%s requires thinking with native xhigh and max", (model) => {
+    expect(getThinkingPolicyForModel(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(resolveEffectiveThinkingLevel(model, "off")).toBe("low");
+  });
+
   test("offers 'off' for Sonnet 5.5 (between_tools) but not for Opus 5.5", () => {
     const allLevels: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh", "max"];
     for (const model of [

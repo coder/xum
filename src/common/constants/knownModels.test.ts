@@ -70,7 +70,9 @@ describe("Known Models Integration", () => {
   // resolving to an approximate tokenizer instead of falling back (with a
   // warning) to the generic per-provider tokenizer.
   test.each([
+    ["anthropic:claude-opus-5-5", "anthropic/claude-opus-4.5"],
     ["anthropic:claude-opus-5", "anthropic/claude-opus-4.5"],
+    ["anthropic:claude-sonnet-5-5", "anthropic/claude-sonnet-4.5"],
     ["anthropic:claude-sonnet-5", "anthropic/claude-sonnet-4.5"],
     ["anthropic:claude-haiku-4-5", "anthropic/claude-3.5-haiku"],
     ["anthropic:claude-fable-5-1", "anthropic/claude-opus-4.5"],

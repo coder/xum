@@ -401,7 +401,7 @@ nonisolated enum ModelName {
     /// Built-in choices, offered for the providers a server has configured: every model in
     /// src/common/constants/knownModels.ts (knownModels.test.ts keeps the two in sync).
     static let builtIn = [
-        "anthropic:claude-opus-5-5", "anthropic:claude-sonnet-5-5", "anthropic:claude-haiku-5-5",
+        "anthropic:claude-opus-5-6", "anthropic:claude-sonnet-5-6", "anthropic:claude-haiku-5-5",
         "anthropic:claude-fable-5-2", "anthropic:claude-mythos-5-2",
         "openai:gpt-6.2-sol", "openai:gpt-6-luna", "openai:gpt-6.3-astra",
         "google:gemini-3.1-pro-preview", "google:gemini-3.8-flash", "google:gemini-4-argon", "google:gemini-4-carbon",
@@ -437,7 +437,7 @@ nonisolated enum ModelName {
         let model = id?.split(separator: ":", maxSplits: 1).last.map(String.init) ?? ""
         // Every built-in, plus retired ones (knownModels.test.ts checks these against models-extra.ts).
         let known: [String: Int] = [
-            "claude-opus-5-5": 1_000_000, "claude-sonnet-5-5": 1_000_000, "claude-haiku-5-5": 1_000_000,
+            "claude-opus-5-6": 1_000_000, "claude-sonnet-5-6": 1_000_000, "claude-haiku-5-5": 1_000_000,
             "claude-fable-5-2": 1_000_000, "claude-mythos-5-2": 1_000_000,
             "gpt-6.2-sol": 922_000, "gpt-6-luna": 922_000, "gpt-6.3-astra": 922_000,
             "gemini-3.1-pro-preview": 1_048_576, "gemini-3.8-flash": 1_048_576, "gemini-4-argon": 1_048_576,
@@ -446,6 +446,7 @@ nonisolated enum ModelName {
             "glm-5.3-flash": 1_048_576,
             // Retired from the built-ins but still in models-extra.ts: chats already on it keep
             // their context ring and compaction threshold instead of falling back to 200K.
+            "claude-opus-5-5": 1_000_000, "claude-sonnet-5-5": 1_000_000,
             "gpt-6.2-astra": 922_000,
         ]
         return known[model]
