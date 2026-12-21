@@ -286,10 +286,10 @@ export const modelsExtra: Record<string, ModelData> = {
   "claude-opus-5-6": {
     max_input_tokens: 1000000,
     max_output_tokens: 128000,
-    input_cost_per_token: 0.000004, // $4 per million input tokens
-    output_cost_per_token: 0.00002, // $20 per million output tokens
-    cache_creation_input_token_cost: 0.000005, // $5 per million tokens (1.25× input)
-    cache_read_input_token_cost: 0.0000002, // $0.20 per million tokens (0.05× input)
+    input_cost_per_token: 0.000004,
+    output_cost_per_token: 0.00002,
+    cache_creation_input_token_cost: 0.000005,
+    cache_read_input_token_cost: 0.0000002,
     litellm_provider: "anthropic",
     mode: "chat",
     supports_function_calling: true,
@@ -408,10 +408,10 @@ export const modelsExtra: Record<string, ModelData> = {
   "claude-sonnet-5-6": {
     max_input_tokens: 1000000,
     max_output_tokens: 128000,
-    input_cost_per_token: 0.000002, // $2 per million input tokens
-    output_cost_per_token: 0.00001, // $10 per million output tokens
-    cache_creation_input_token_cost: 0.0000025, // $2.50 per million tokens (1.25× input)
-    cache_read_input_token_cost: 0.0000001, // $0.10 per million tokens (0.05× input)
+    input_cost_per_token: 0.000002,
+    output_cost_per_token: 0.00001,
+    cache_creation_input_token_cost: 0.0000025,
+    cache_read_input_token_cost: 0.0000001,
     litellm_provider: "anthropic",
     mode: "chat",
     supports_function_calling: true,

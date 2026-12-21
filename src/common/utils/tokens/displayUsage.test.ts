@@ -1132,6 +1132,7 @@ describe("Anthropic Fast mode pricing", () => {
     for (const model of [
       "anthropic:claude-fable-5-2",
       "anthropic:claude-mythos-5-2",
+      "anthropic:claude-opus-5-6",
       "anthropic:claude-opus-5-5",
       "anthropic:claude-opus-4-8",
     ]) {

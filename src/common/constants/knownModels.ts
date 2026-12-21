@@ -328,7 +328,6 @@ export const RETIRED_KNOWN_MODEL_IDS: readonly string[] = Object.keys(
   LEGACY_TOKENIZER_MODEL_OVERRIDES
 );
 
-// Plugins and task effort slugs can pin a bare model ID after its alias moves on.
 export const KNOWN_AND_RETIRED_MODEL_IDS: readonly string[] = [
   ...Object.values(KNOWN_MODELS).map((model) => model.id),
   ...RETIRED_KNOWN_MODEL_IDS,

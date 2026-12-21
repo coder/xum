@@ -10,6 +10,7 @@ import {
   resetAiSelectionIntentForTests,
   setWorkspaceAgentPick,
 } from "xum/browser/utils/aiSelectionIntent";
+import { DEFAULT_MODEL, KNOWN_MODELS } from "xum/common/constants/knownModels";
 import { formatModelDisplayName } from "xum/common/utils/ai/modelDisplay";
 import { getAppConfigStore, getUserPreferences } from "xum/browser/stores/AppConfigStore";
 import { getProvidersConfigStore } from "xum/browser/stores/ProvidersConfigStore";
@@ -20,6 +21,9 @@ import { CUSTOM_EVENTS, createCustomEvent } from "xum/common/constants/events";
 import { App } from "./App";
 import type { UiWorkspace, WebviewToExtensionMessage } from "./protocol";
 import type { VscodeBridge } from "./vscodeBridge";
+
+const OPUS_LABEL = formatModelDisplayName(KNOWN_MODELS.OPUS.providerModelId);
+const SONNET_LABEL = formatModelDisplayName(KNOWN_MODELS.SONNET.providerModelId);
 
 function createBridge(): VscodeBridge {
   return {
@@ -1516,13 +1520,12 @@ describe("vscode webview workspace AI settings", () => {
       },
     });
 
-    // Pick Sonnet 5.5 for Plan from the model dropdown (the list shows every suggested model).
     await act(async () => {
       fireEvent.click(view.getByRole("combobox"));
       await Promise.resolve();
     });
     await act(async () => {
-      fireEvent.click(view.getByText("Sonnet 5.5"));
+      fireEvent.click(view.getByText(SONNET_LABEL));
       await Promise.resolve();
     });
     await bridge.answer("agents.list", AGENT_DESCRIPTORS);
@@ -1579,7 +1582,7 @@ describe("vscode webview workspace AI settings", () => {
       await Promise.resolve();
     });
     await act(async () => {
-      fireEvent.click(view.getByText("Sonnet 5.5"));
+      fireEvent.click(view.getByText(SONNET_LABEL));
       await Promise.resolve();
     });
     // A sub-agent follows its backend settings on every refresh, except a deliberate unsent pick.
@@ -1717,7 +1720,7 @@ describe("vscode webview app and providers config", () => {
     expect(bridge.orpcCalls("providers.getConfig")).toHaveLength(1);
 
     await bridge.answer("config.getConfig", {
-      minThinkingLevelByModel: { "anthropic:claude-opus-5-5": "high" },
+      minThinkingLevelByModel: { [DEFAULT_MODEL]: "high" },
     });
     expect(view.getByText("HIGH")).toBeDefined();
     expect(view.queryByText("MED")).toBeNull();
@@ -1797,7 +1800,7 @@ describe("vscode webview explicit AI-setting persistence", () => {
         agentId: "plan",
         aiSettingsByAgent: {
           plan,
-          exec: { model: "anthropic:claude-opus-5-5", thinkingLevel: "medium" },
+          exec: { model: KNOWN_MODELS.OPUS.id, thinkingLevel: "medium" },
         },
       },
     };
@@ -1888,16 +1891,16 @@ describe("vscode webview explicit AI-setting persistence", () => {
   });
 
   test("persists an explicit model pick until the host's metadata holds it", async () => {
-    // "low" is below Opus 5.5's built-in minimum (MED): the companion thinking level must be sent
+    // "low" is below the built-in minimum (MED): the companion thinking level must be sent
     // (and so persisted) as stored, not raised to a client-side floor.
     const { bridge, view } = await open([
       mainWorkspace({ model: "openai:gpt-5.6-terra", thinkingLevel: "low" }),
     ]);
-    await pickModel(view, "Opus 5.5");
+    await pickModel(view, OPUS_LABEL);
 
     const picked = {
       agentId: "plan",
-      model: "anthropic:claude-opus-5-5",
+      model: KNOWN_MODELS.OPUS.id,
       thinkingLevel: "low",
       skipAiSettingsPersistence: false,
       aiSelectionIntent: { model: true },
@@ -1910,10 +1913,10 @@ describe("vscode webview explicit AI-setting persistence", () => {
 
     await bridge.emit({
       type: "workspaces",
-      workspaces: [mainWorkspace({ model: "anthropic:claude-opus-5-5", thinkingLevel: "low" })],
+      workspaces: [mainWorkspace({ model: KNOWN_MODELS.OPUS.id, thinkingLevel: "low" })],
     });
     const saved = await send(bridge, view);
-    expect(saved.model).toBe("anthropic:claude-opus-5-5");
+    expect(saved.model).toBe(KNOWN_MODELS.OPUS.id);
     expect(saved.skipAiSettingsPersistence).toBe(true);
     expect(saved.aiSelectionIntent).toBeUndefined();
     await reply(bridge, OK);
@@ -1933,12 +1936,12 @@ describe("vscode webview explicit AI-setting persistence", () => {
       await emitBackgroundBashes(bridge, WORKSPACE.id);
     }
     const { bridge, view } = await open([mainWorkspace(TERRA_HIGH)]);
-    await pickModel(view, "Opus 5.5");
+    await pickModel(view, OPUS_LABEL);
 
     await bridge.emit({ type: "connectionStatus", status: { mode: "file" } });
     await reconnect(bridge, "http://x");
     expect(await send(bridge, view)).toMatchObject({
-      model: "anthropic:claude-opus-5-5",
+      model: KNOWN_MODELS.OPUS.id,
       aiSelectionIntent: { model: true },
     });
     await reply(bridge, OK);
@@ -1953,12 +1956,12 @@ describe("vscode webview explicit AI-setting persistence", () => {
 
   test("persists only the last of several rapid picks", async () => {
     const { bridge, view } = await open([mainWorkspace(TERRA_HIGH)]);
-    await pickModel(view, "Sonnet 5.5");
-    await pickModel(view, "Opus 5.5");
+    await pickModel(view, SONNET_LABEL);
+    await pickModel(view, OPUS_LABEL);
 
     const options = await send(bridge, view);
     expect(options).toMatchObject({
-      model: "anthropic:claude-opus-5-5",
+      model: KNOWN_MODELS.OPUS.id,
       skipAiSettingsPersistence: false,
       aiSelectionIntent: { model: true },
     });
@@ -2002,7 +2005,7 @@ describe("vscode webview explicit AI-setting persistence", () => {
 
   test("never persists for a workspace without loaded AI settings", async () => {
     const { bridge, view } = await open([WORKSPACE]);
-    await pickModel(view, "Sonnet 5.5");
+    await pickModel(view, SONNET_LABEL);
 
     const options = await send(bridge, view);
     expect(String(options.model)).toContain("sonnet");
@@ -2024,7 +2027,7 @@ describe("vscode webview explicit AI-setting persistence", () => {
         },
       },
     ]);
-    await pickModel(view, "Sonnet 5.5");
+    await pickModel(view, SONNET_LABEL);
 
     expect(agentPicker(view).disabled).toBe(true);
     const options = await send(bridge, view);
@@ -2040,7 +2043,7 @@ describe("vscode webview explicit AI-setting persistence", () => {
   test("keeps one persisting send per workspace in flight; the next send writes the latest pick", async () => {
     const other = mainWorkspace(TERRA_HIGH, "ws-2");
     const { bridge, view } = await open([mainWorkspace(TERRA_HIGH), other]);
-    await pickModel(view, "Sonnet 5.5");
+    await pickModel(view, SONNET_LABEL);
     const first = await send(bridge, view);
     expect(first.skipAiSettingsPersistence).toBe(false);
 
@@ -2055,9 +2058,9 @@ describe("vscode webview explicit AI-setting persistence", () => {
     // Switching workspaces remounts the composer; the first send is still unresolved.
     await selectById(bridge, other.id);
     await selectById(bridge, WORKSPACE.id);
-    await pickModel(view, "Opus 5.5");
+    await pickModel(view, OPUS_LABEL);
     const overlapping = await send(bridge, view);
-    expect(overlapping.model).toBe("anthropic:claude-opus-5-5");
+    expect(overlapping.model).toBe(KNOWN_MODELS.OPUS.id);
     expect(overlapping.skipAiSettingsPersistence).toBe(true);
     expect(overlapping.aiSelectionIntent).toBeUndefined();
 
@@ -2065,7 +2068,7 @@ describe("vscode webview explicit AI-setting persistence", () => {
     await reply(bridge, OK, 1);
     const next = await send(bridge, view);
     expect(next).toMatchObject({
-      model: "anthropic:claude-opus-5-5",
+      model: KNOWN_MODELS.OPUS.id,
       skipAiSettingsPersistence: false,
       aiSelectionIntent: { model: true },
     });
@@ -2075,13 +2078,13 @@ describe("vscode webview explicit AI-setting persistence", () => {
   test("stops persisting for a workspace after a send ends without a server result", async () => {
     // Own workspace ID: the unknown outcome lasts for this webview session.
     const { bridge, view } = await open([mainWorkspace(TERRA_HIGH, "ws-unknown-outcome")]);
-    await pickModel(view, "Sonnet 5.5");
+    await pickModel(view, SONNET_LABEL);
     const first = await send(bridge, view);
     expect(first.skipAiSettingsPersistence).toBe(false);
     const call = bridge.orpcCalls("workspace.sendMessage")[0];
     await bridge.emit({ type: "orpcResponse", requestId: call.requestId, ok: false, error: "network" });
 
-    await pickModel(view, "Opus 5.5");
+    await pickModel(view, OPUS_LABEL);
     const next = await send(bridge, view);
     expect(next.skipAiSettingsPersistence).toBe(true);
     expect(next.aiSelectionIntent).toBeUndefined();
@@ -2090,7 +2093,7 @@ describe("vscode webview explicit AI-setting persistence", () => {
 
   test("keeps a pick pending after a server-reported send failure", async () => {
     const { bridge, view } = await open([mainWorkspace(TERRA_HIGH)]);
-    await pickModel(view, "Sonnet 5.5");
+    await pickModel(view, SONNET_LABEL);
     const first = await send(bridge, view);
     expect(first.skipAiSettingsPersistence).toBe(false);
     await reply(bridge, { success: false, error: { type: "invalid_model_string", message: "bad model" } });

@@ -173,7 +173,6 @@ function getExplicitThinkingPolicy(modelString: string): ThinkingPolicy | null {
     return ["off", "low", "medium", "high", "xhigh", "max"];
   }
 
-  // Always-on models, including Opus and Sonnet 5.6, clamp "off" to "low".
   if (ALWAYS_ON_FIVE_LEVEL_MODELS.some((matches) => matches(modelString))) {
     return alwaysOnPolicy(modelString);
   }

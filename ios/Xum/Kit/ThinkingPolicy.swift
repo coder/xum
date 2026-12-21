@@ -110,7 +110,6 @@ enum ThinkingPolicy {
         if matches("claude-sonnet-5-5(?:-(?:\\d{8}|\\d{4}-\\d{2}-\\d{2}))?(?![\\w-])", in: bare) {
             return allLevels
         }
-        // Always-on models, including Opus and Sonnet 5.6, clamp "off" to low.
         if anthropicRejectsDisabledThinking(bare)
             || openaiRejectsDisabledReasoning(bare)
             || matches("^muse-wonder-\\d+(?:\\.\\d+)*$", in: bare) {
