@@ -43,7 +43,7 @@ enum SettingsRowAnchor: Hashable {
     case theme, launchBehavior, flatChatList, sidebarAgeGrouping, hideSubAgents
     case fullWidthTranscript, transcriptDensity, collapsedBashSummary
     case terminalFont, terminalFontSize, terminalBadge, editor, sshHost, apiDebugLogs
-    case defaultAgent, parallelAgentTasks, taskNestingDepth, planImplement, compactionStrategy
+    case defaultAgent, parallelAgentTasks, planImplement, compactionStrategy
     case heartbeatTool, heartbeatInterval, heartbeatPrompt, customInstructions
     case globalMemories, dreamCost, dreamEdits, dreamTimeout
     case routePriority, addCustomProvider, bashAiCalls, evaluationCredential
@@ -410,10 +410,8 @@ private let settingDefinitions: [SettingDefinition] = [
     // Behavior
     SettingDefinition(section: .behavior, label: "Default new-workspace agent",
                       description: "New chats start with this agent.", keywords: ["exec", "plan", "new chat"], anchor: .defaultAgent),
-    SettingDefinition(section: .behavior, label: "Max Parallel Agent Tasks",
-                      description: "Limits how many workspace CLI turns and agent tasks can run at once, combined.", keywords: ["concurrency", "sub-agents", "parallel"], anchor: .parallelAgentTasks),
-    SettingDefinition(section: .behavior, label: "Max Task Nesting Depth",
-                      description: "Limits nested agent tasks. It does not limit workspace CLI runs.", keywords: ["sub-agents", "depth", "nested"], anchor: .taskNestingDepth),
+    SettingDefinition(section: .behavior, label: "Max Parallel Agents",
+                      description: "Workspace CLI turns and agent tasks share this limit. New work waits when all slots are in use.", keywords: ["concurrency", "sub-agents", "parallel", "tasks"], anchor: .parallelAgentTasks),
     SettingDefinition(section: .behavior, id: "plan-implement-replaces", label: "Plan: Implement replaces conversation with plan",
                       description: "When enabled, clicking Implement on a plan proposal clears previous messages and shows the plan before switching to Exec.",
                       keywords: ["propose plan", "clear history"], anchor: .planImplement),

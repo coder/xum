@@ -144,7 +144,3 @@ In a workflow, the verifier becomes `agent(prompt, { id, schema, onRefusal: "fai
 2. If step 1 returns `queued`/`running` without a completed report, call `task_await` with the returned `taskId` before attempting any patch apply. If step 1 returns `status: completed` inline, that same `taskId` still requires patch application.
 3. Dry-run apply its patch (`dry_run: true`); then apply for real (`dry_run: false`). If either step fails, follow the conflict playbook above (including `git am --abort` only when a real apply leaves a git-am session in progress).
 4. Only then spawn the dependent task.
-
-## Prerequisites
-
-- **Max Task Nesting Depth must be ≥ 1** (Settings → Behavior → Tasks). Without it, `task` calls will fail and orchestration cannot proceed; surface that as the blocker rather than reverting to direct edits.

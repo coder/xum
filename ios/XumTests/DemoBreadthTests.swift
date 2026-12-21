@@ -293,7 +293,8 @@ struct DemoBreadthTests {
         try await perform(SettingsCalls.preference(["appearance", "theme"], "dark"))
         try await perform(SettingsCalls.toggle(.keepScreenAwake, true))
         try await perform(SettingsCalls.experiment("memory", true))
-        var tasks = TaskSettings()
+        let initialTasks = try await config()["taskSettings"]
+        var tasks = TaskSettings(json: initialTasks)
         tasks.maxParallelAgentTasks = 8
         try await perform(SettingsCalls.taskSettings(tasks))
         try await perform(ModelCalls.setDefault("openai:gpt-6"))
@@ -306,6 +307,7 @@ struct DemoBreadthTests {
         #expect(saved["userPreferences"]?["appearance"]?["theme"]?.string == "dark")
         #expect(saved["keepScreenAwake"]?.bool == true && saved["experiments"]?["memory"]?.bool == true)
         #expect(saved["taskSettings"]?["maxParallelAgentTasks"]?.int == 8)
+        #expect(saved["taskSettings"]?["maxTaskNestingDepth"] == initialTasks?["maxTaskNestingDepth"])
         #expect(saved["defaultModel"]?.string == "openai:gpt-6" && saved["hiddenModels"] == ["anthropic:claude-haiku-5-5"])
         #expect(saved["heartbeatDefaultPrompt"]?.string == "Check in" && saved["heartbeatDefaultIntervalMs"]?.int == 600_000)
         #expect(saved["coderWorkspaceArchiveBehavior"]?.string == "delete" && saved["worktreeArchiveBehavior"]?.string == "snapshot")

@@ -56,8 +56,6 @@ export const Tasks: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
 
-    await canvas.findByText(/Max Parallel Agent Tasks/i);
-    await canvas.findByText(/Max Task Nesting Depth/i);
     await canvas.findByText(/Agent Defaults/i);
     await canvas.findByRole("heading", { name: /UI agents/i });
     await canvas.findByRole("heading", { name: /Sub-agents/i });
@@ -76,27 +74,9 @@ export const Tasks: Story = {
     await waitFor(async () => {
       await expect(canvas.getByLabelText("CPU limit")).toHaveValue(8);
       await expect(canvas.getByLabelText("Memory limit")).toHaveValue(16);
-    });
-
-    await waitFor(() => {
-      // Task settings first, then the CPU and memory limits.
-      const inputs = canvas.queryAllByRole("spinbutton");
-      if (inputs.length !== 4) {
-        throw new Error(`Expected 4 number inputs, got ${inputs.length}`);
-      }
-      const maxParallelAgentTasks = (inputs[0] as HTMLInputElement).value;
-      const maxTaskNestingDepth = (inputs[1] as HTMLInputElement).value;
-
-      if (maxParallelAgentTasks !== "2") {
-        throw new Error(
-          `Expected maxParallelAgentTasks=2, got ${JSON.stringify(maxParallelAgentTasks)}`
-        );
-      }
-      if (maxTaskNestingDepth !== "4") {
-        throw new Error(
-          `Expected maxTaskNestingDepth=4, got ${JSON.stringify(maxTaskNestingDepth)}`
-        );
-      }
+      await expect(canvas.getByRole("spinbutton", { name: "Max Parallel Agents" })).toHaveValue(2);
+      // Only parallelism and the CPU and memory limits remain editable.
+      await expect(canvas.getAllByRole("spinbutton")).toHaveLength(3);
     });
   },
 };
