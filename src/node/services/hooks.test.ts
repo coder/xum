@@ -454,6 +454,24 @@ describe("hooks", () => {
       expect(post.output).toBe("ok=x nul=unset");
     });
 
+    test("project file-edit post hooks can finish a cold install without extending ordinary hooks", async () => {
+      const hookPath = path.join(tempDir, ".xum", "tool_post");
+      await fs.mkdir(path.dirname(hookPath), { recursive: true });
+      await fs.writeFile(hookPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const context = { projectDir: tempDir, workspaceId: "test", toolInput: "{}" };
+      const exec = spyOn(runtime, "exec");
+      try {
+        const budget = async (tool: string) => {
+          await runPostHook(runtime, hookPath, { ...context, tool }, {});
+          return exec.mock.calls.findLast(([, options]) => options.pathEnv)?.[1].timeout;
+        };
+        expect(await budget("bash")).toBe(10);
+        expect(await budget("file_edit_insert")).toBeGreaterThan(10);
+      } finally {
+        exec.mockRestore();
+      }
+    });
+
     test("receives MUX_TOOL_RESULT env var", async () => {
       const hookDir = path.join(tempDir, ".mux");
       const hookPath = path.join(hookDir, "tool_post");

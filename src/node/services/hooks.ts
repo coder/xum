@@ -25,6 +25,7 @@ const TOOL_INPUT_ENV_LIMIT = 8_000;
 const FLATTENED_TOOL_ENV_MAX_VARS = 200;
 const FLATTENED_TOOL_ENV_MAX_ARRAY_LENGTH = 50;
 const DEFAULT_HOOK_PHASE_TIMEOUT_MS = 10_000; // 10 seconds
+const FILE_EDIT_POST_TIMEOUT_MS = 120_000;
 const EXEC_MARKER_PREFIX = "MUX_EXEC_";
 const HOOK_PATH_ENV = "XUM_INTERNAL_HOOK_PATH";
 
@@ -585,7 +586,7 @@ export interface SimpleHookContext {
 
 /** Options for pre/post hook execution */
 export interface SimpleHookOptions {
-  /** Timeout in ms (default: 5 minutes) */
+  /** Override the default execution budget for this hook. */
   timeoutMs?: number;
 }
 
@@ -657,6 +658,18 @@ export async function runPreHook(
   }
 }
 
+function postHookTimeoutMs(context: SimpleHookContext, hookPath: string): number {
+  // Project formatters may need to install dependencies on the first edit in a cold checkout.
+  if (
+    context.tool.startsWith("file_edit_") &&
+    listProjectMetadataRelativePaths(POST_HOOK_FILENAME).some(
+      (relative) => joinPathLike(context.projectDir, relative) === hookPath
+    )
+  )
+    return FILE_EDIT_POST_TIMEOUT_MS;
+  return DEFAULT_HOOK_PHASE_TIMEOUT_MS;
+}
+
 /**
  * Run a post-hook (tool_post) after tool execution.
  * Simple model: spawn hook with result in env/file, wait for exit.
@@ -668,7 +681,7 @@ export async function runPostHook(
   toolResult: unknown,
   options?: SimpleHookOptions
 ): Promise<PostHookResult> {
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_HOOK_PHASE_TIMEOUT_MS;
+  const timeoutMs = options?.timeoutMs ?? postHookTimeoutMs(context, hookPath);
   const resultJson = JSON.stringify(toolResult);
 
   // Prepare tool input (file if large)

@@ -7897,7 +7897,7 @@ export const BUILTIN_SKILL_FILES: Record<string, Record<string, string>> = {
       "",
       '<Accordion title="Timeouts">',
       "",
-      "Hooks must complete within **10 seconds** or they're terminated. Long-running tools (builds, tests) don't count against this—only hook execution time.",
+      "Hooks have **10 seconds** to finish. A project-level `tool_post` following a file edit has **2 minutes** so a formatter can install dependencies in a fresh checkout. Time spent running the tool itself does not count against the hook timeout.",
       "",
       "Keep hooks fast—if you need longer operations, consider running them asynchronously or in the background.",
       "",
