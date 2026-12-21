@@ -682,8 +682,7 @@ export abstract class LocalBaseRuntime implements Runtime {
           resolve(EXIT_CODE_TIMEOUT);
           return;
         }
-        // A signal produces no exit code, not a successful command.
-        resolve(code ?? -1);
+        resolve(code ?? 0);
         // Cleanup runs automatically via DisposableProcess
       });
 

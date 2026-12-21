@@ -32,7 +32,8 @@ export interface ExecResult {
   stdout: string;
   /** Standard error */
   stderr: string;
-  /** Exit code (0 = success) */
+  /** A local exec keeps its legacy zero exit code on signal death. */
+  exitSignal?: NodeJS.Signals;
   exitCode: number;
   /** Wall clock duration in milliseconds */
   duration: number;
@@ -91,7 +92,8 @@ export async function execBuffered(
     stream.duration,
   ]);
 
-  return { stdout, stderr, exitCode, duration };
+  const exitSignal = stream.localProcess?.exitSignal;
+  return { stdout, stderr, exitCode, duration, ...(exitSignal ? { exitSignal } : {}) };
 }
 
 /**

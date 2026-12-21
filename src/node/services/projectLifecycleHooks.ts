@@ -35,7 +35,7 @@ export interface ProjectLifecycleHookResult {
   /** Only kept-worktree cleanup probes for an executable hook before running it. */
   ranProjects: string[];
   /**
-   * Projects whose hook ran and exited non-zero, or whose execution threw. Cleanup callers refuse
+   * Projects whose hook failed, was terminated, or could not be executed. Cleanup callers refuse
    * to report success while this is non-empty; archive and delete log it only.
    */
   failedProjects: string[];
@@ -71,7 +71,11 @@ function lifecycleCommand(hook: "archive" | "delete"): string {
   );
 }
 
-async function cleanupCommand(checkoutPath: string | undefined): Promise<string | null> {
+async function projectHookCommand(
+  hook: ProjectLifecycleHookOptions["hook"],
+  checkoutPath: string | undefined
+): Promise<string | null> {
+  if (hook !== "cleanup") return lifecycleCommand(hook);
   if (!checkoutPath) return null;
   const candidate = await resolveKeptWorktreeHook(checkoutPath, "cleanup");
   if (!candidate) return null;
@@ -119,10 +123,7 @@ export async function runProjectLifecycleHook(
         const env = await secretsToRecord(
           options.secretsStore.getEffectiveSecrets(project.projectPath)
         );
-        const command =
-          options.hook === "cleanup"
-            ? await cleanupCommand(workspacePath)
-            : lifecycleCommand(options.hook);
+        const command = await projectHookCommand(options.hook, workspacePath);
         if (!command) continue;
         const result = await execBuffered(runtime, command, {
           cwd: isMultiProject(metadata)
@@ -145,13 +146,14 @@ export async function runProjectLifecycleHook(
           maxOutputBytes: WORKSPACE_LIFECYCLE_HOOK_MAX_OUTPUT_BYTES,
         });
         if (options.hook === "cleanup") ranProjects.push(project.projectPath);
-        if (result.exitCode !== 0) {
+        if (result.exitCode !== 0 || result.exitSignal) {
           failedProjects.push(project.projectPath);
           log.warn("Project lifecycle hook failed", {
             workspaceId: metadata.id,
             projectPath: project.projectPath,
             hook: options.hook,
             exitCode: result.exitCode,
+            exitSignal: result.exitSignal,
             stderr: result.stderr,
           });
         }
