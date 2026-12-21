@@ -1157,6 +1157,7 @@ const DESCENDANT_WORKSPACE_REMOVE_ERROR =
 const ACTIVE_DESCENDANT_ARCHIVE_ERROR =
   "This workspace has active descendant sub-agents. Stop them before archiving their parent.";
 const MULTI_PROJECT_WORKSPACES_DISABLED_ERROR = "Multi-project workspaces experiment is disabled";
+
 type StructuralMutationGate = Result<() => Promise<void>> & {
   backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
 };
@@ -12004,6 +12005,17 @@ export class WorkspaceService
     return Ok(release);
   }
 
+  private acquireArchiveGate(
+    targets: string | readonly string[],
+    options: ArchiveWorkspaceOptions | undefined
+  ): Promise<StructuralMutationGate> {
+    return this.acquireStructuralMutationGate(
+      targets,
+      ARCHIVE_OWN_ACTIVITY_POLICY,
+      options?.acknowledgedUnknownProcessRecords
+    );
+  }
+
   private async getMutationBackgroundProcessBlockers(
     workspaceId: string,
     targets: ReadonlySet<string>,
@@ -12520,11 +12532,7 @@ export class WorkspaceService
     ];
     let gate: StructuralMutationGate;
     try {
-      gate = await this.acquireStructuralMutationGate(
-        targets,
-        ARCHIVE_OWN_ACTIVITY_POLICY,
-        options?.acknowledgedUnknownProcessRecords
-      );
+      gate = await this.acquireArchiveGate(targets, options);
     } catch (error) {
       return Err(`Failed to archive workspace: ${getErrorMessage(error)}`);
     }
@@ -12946,11 +12954,7 @@ export class WorkspaceService
         )
       ) {
         if (options?.mutationGateHeld !== true) {
-          const gate = await this.acquireStructuralMutationGate(
-            workspaceId,
-            ARCHIVE_OWN_ACTIVITY_POLICY,
-            options?.acknowledgedUnknownProcessRecords
-          );
+          const gate = await this.acquireArchiveGate(workspaceId, options);
           if (!gate.success) return { ...gate, error: `Cannot archive workspace: ${gate.error}` };
           releaseMutationGate = gate.data;
         }

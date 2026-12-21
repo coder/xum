@@ -235,7 +235,7 @@ async function recordGeneration(recordPath: string): Promise<string | undefined>
   const stat = await fsPromises.lstat(recordPath, { bigint: true }).catch(() => undefined);
   if (!stat?.isDirectory() || stat.ino <= 0n || stat.birthtimeNs <= 0n) return;
   return createHash("sha256")
-    .update(`${stat.dev}:${stat.ino}:${stat.birthtimeNs}:${recordPath}`)
+    .update(`${stat.dev}:${stat.ino}:${stat.birthtimeNs}:${nodePath.normalize(recordPath)}`)
     .digest("hex");
 }
 
@@ -2845,18 +2845,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       incompleteLineBuffer: "",
     };
 
-    // Write meta.json with process info
-    const meta: BackgroundProcessMeta = {
-      id: processId,
-      pid,
-      identity: proc.identity,
-      script,
-      startTime,
-      status: "running",
-      displayName: config.displayName,
-    };
     try {
-      await handle.writeMeta(JSON.stringify(meta, null, 2));
+      await this.writeInitialMeta(proc, spawnRecordsAreHostLocal(runtime));
     } catch (error) {
       // The durable spawn record is what lets crash-orphan archive gating see this process
       // after an unclean restart — a process that cannot be recorded must not run (fail
@@ -2875,9 +2865,6 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       };
     }
 
-    if (this.sessions && spawnRecordsAreHostLocal(runtime)) {
-      proc.recordGeneration = await recordGeneration(outputDir);
-    }
     this.processes.set(processId, proc);
 
     this.armSpawnMonitor(proc, config, runtime);
@@ -3001,19 +2988,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       incompleteLineBuffer: "",
     };
 
-    const meta: BackgroundProcessMeta = {
-      id: processId,
-      pid: proc.pid,
-      identity: proc.identity,
-      script,
-      startTime,
-      status: "running",
-      displayName,
-    };
-    // Publish only after the initial write, as spawn() does. A status refresh can observe an
-    // immediate exit and otherwise overwrite just the start of the longer running record.
-    await handle.writeMeta(JSON.stringify(meta, null, 2));
-    if (this.sessions) proc.recordGeneration = await recordGeneration(outputDir);
+    await this.writeInitialMeta(proc, true);
     this.processes.set(processId, proc);
 
     // A migrated handle reads host-local files and an in-memory exit code, so it polls at the
@@ -3065,6 +3040,22 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       }
     }
     return ids;
+  }
+
+  // Publish to the processes map only after this write. A refresh observing an immediate
+  // exit could otherwise overwrite just the start of the longer running record.
+  private async writeInitialMeta(proc: BackgroundProcess, hostLocal: boolean): Promise<void> {
+    const meta: BackgroundProcessMeta = {
+      id: proc.id,
+      pid: proc.pid,
+      identity: proc.identity,
+      script: proc.script,
+      startTime: proc.startTime,
+      status: "running",
+      displayName: proc.displayName,
+    };
+    await proc.handle.writeMeta(JSON.stringify(meta, null, 2));
+    if (this.sessions && hostLocal) proc.recordGeneration = await recordGeneration(proc.outputDir);
   }
 
   /**
@@ -3862,6 +3853,20 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     this.cancelMonitor(proc);
   }
 
+  // Temp cleaners unlink the files but leave a newly modified directory. Only an exact
+  // receipt for an empty host directory can clear it, never partial or live evidence.
+  private emptyRecordExitProbe(workspaceId: string, hostLocal: boolean) {
+    let exits: Set<string> | undefined;
+    return async (recordPath: string): Promise<boolean> => {
+      if (!this.sessions || !hostLocal) return false;
+      exits ??= await this.readExitReceipts(workspaceId);
+      if (exits.size === 0) return false;
+      const key = await recordGeneration(recordPath);
+      if (!key || !exits.has(key)) return false;
+      return (await fsPromises.readdir(recordPath).catch(() => undefined))?.length === 0;
+    };
+  }
+
   private async recordRootBlockers(
     workspaceId: string,
     workspaceDir: string,
@@ -3887,7 +3892,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const trackedNames = new Set(tracked.map((proc) => proc.id));
     const trackedPids = new Set(tracked.map((proc) => proc.pid));
     const blockers: WorkspaceBackgroundProcessBlocker[] = [];
-    let exits: Set<string> | undefined;
+    const verifiedExit = this.emptyRecordExitProbe(workspaceId, pidsAreHostNamespace);
     for (const entry of entries.filter((entry) => entry.isDirectory())) {
       if (skipTrackedNames && trackedNames.has(entry.name)) continue;
       const recordPath = nodePath.join(workspaceDir, entry.name);
@@ -3897,18 +3902,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         trackedPids
       );
       if (activity == null) continue;
-      // Temp cleaners unlink the files but leave a newly modified directory. Only an
-      // exact receipt for an empty directory can clear it, never partial or live evidence.
-      if (this.sessions && pidsAreHostNamespace && activity.state === "unknown") {
-        exits ??= await this.readExitReceipts(workspaceId);
-        const key = exits.size > 0 ? await recordGeneration(recordPath) : undefined;
-        if (
-          key &&
-          exits.has(key) &&
-          (await fsPromises.readdir(recordPath).catch(() => undefined))?.length === 0
-        )
-          continue;
-      }
+      if (activity.state === "unknown" && (await verifiedExit(recordPath))) continue;
       blockers.push({ workspaceId, processId: entry.name, recordPath, ...activity });
     }
     return blockers;

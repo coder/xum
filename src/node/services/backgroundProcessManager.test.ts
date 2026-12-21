@@ -2783,9 +2783,12 @@ describe("BackgroundProcessManager", () => {
         displayName: "exit-wake-canceled",
         exitWake: true,
       });
+      // The short command can settle while the remaining spawns are still starting.
+      const exitedName = "exit-wake-exited";
+      const stopped = stoppedEvent(exitedName);
       const exited = await manager.spawn(runtime, testWorkspaceId, "exit 0", {
         cwd: process.cwd(),
-        displayName: "exit-wake-exited",
+        displayName: exitedName,
         exitWake: true,
       });
       const flat = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
@@ -2821,7 +2824,7 @@ describe("BackgroundProcessManager", () => {
           return true;
         }
       });
-      await stoppedEvent(exited.processId);
+      await stopped;
       const canceledSnapshot = wakeSnapshot(canceled.processId);
       assert(canceledSnapshot != null, "the exit wake is armed");
       manager.cancelExitWake(canceled.processId, canceledSnapshot.createdAt);
