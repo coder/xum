@@ -6,6 +6,7 @@ import * as path from "path";
 
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import { Err, Ok } from "@/common/types/result";
+import { localBgWorkspaceDir } from "@/node/services/backgroundProcessExecutor";
 import { HistoryService } from "@/node/services/historyService";
 import type { TaskService } from "@/node/services/taskService";
 import {
@@ -234,20 +235,75 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     }
   );
 
-  test("a delete-mode archive refuses while the other backend uses a descendant, archiving nothing", async () => {
-    await setArchiveBehavior("delete");
-    leases.push(await workspaceUseLeasesFor(b.config).hold(childId, "terminal"));
-
-    const result = await a.workspaceService.archive(rootId);
-
-    expect(result.success).toBe(false);
-    expect(result.success ? "" : result.error).toContain(childId);
-    expect(result.success ? "" : result.error).toContain("in use by another Xum process");
-    for (const id of allIds) {
-      expect(findWorkspaceInConfig(a.config, id)?.archivedAt).toBeUndefined();
-      expect(await exists(checkouts.get(id)!)).toBe(true);
+  test.each(["keep", "delete", "snapshot"] as const)(
+    "%s archive recovers from stripped sub-agent records only after review of the entire tree",
+    async (behavior) => {
+      await setArchiveBehavior(behavior);
+      const record = async (id: string) => {
+        const dir = localBgWorkspaceDir(id);
+        await fsPromises.mkdir(dir, { recursive: true });
+        return fsPromises.mkdtemp(path.join(dir, "review-"));
+      };
+      const stripped = await record(childId);
+      const unrelated = await record(grandchildId);
+      try {
+        // A temp cleaner unlinks the regular files, but leaves the newly modified directory.
+        for (const file of ["meta.json", "exit_code", "output.log", "process_group"]) {
+          const filePath = path.join(stripped, file);
+          await fsPromises.writeFile(filePath, "");
+          await fsPromises.unlink(filePath);
+        }
+        await fsPromises.mkdir(path.join(unrelated, "okhttp3"));
+        const refused = await a.workspaceService.archive(rootId);
+        if (refused.success) throw new Error("archived without process review");
+        expect(refused.backgroundProcesses).toMatchObject([
+          { workspaceId: childId, state: "unknown", recordPath: stripped },
+          { workspaceId: grandchildId, state: "unknown", recordPath: unrelated },
+        ]);
+        const partial = await a.workspaceService.archive(rootId, undefined, {
+          acknowledgedUnknownProcessRecords: [stripped],
+        });
+        expect(partial).toMatchObject({
+          success: false,
+          backgroundProcesses: [{ recordPath: unrelated }],
+        });
+        for (const id of allIds) {
+          expect(findWorkspaceInConfig(b.config, id)?.archivedAt).toBeUndefined();
+          expect(await exists(checkouts.get(id)!)).toBe(true);
+        }
+        const result = await a.workspaceService.archive(rootId, undefined, {
+          acknowledgedUnknownProcessRecords: [stripped, unrelated],
+        });
+        expect(result).toEqual(Ok({ kind: "archived" }));
+        for (const id of allIds) {
+          expect(findWorkspaceInConfig(b.config, id)?.archivedAt).toBeDefined();
+          expect(await exists(checkouts.get(id)!)).toBe(behavior === "keep");
+        }
+        expect(await fsPromises.readdir(unrelated)).toEqual(["okhttp3"]);
+      } finally {
+        for (const dir of [stripped, unrelated])
+          await fsPromises.rm(dir, { recursive: true, force: true });
+      }
     }
-  });
+  );
+
+  test.each(["keep", "delete"] as const)(
+    "a %s archive refuses while the other backend uses a descendant, archiving nothing",
+    async (behavior) => {
+      await setArchiveBehavior(behavior);
+      leases.push(await workspaceUseLeasesFor(b.config).hold(childId, "terminal"));
+
+      const result = await a.workspaceService.archive(rootId);
+
+      expect(result.success).toBe(false);
+      expect(result.success ? "" : result.error).toContain(childId);
+      expect(result.success ? "" : result.error).toContain("in use by another Xum process");
+      for (const id of allIds) {
+        expect(findWorkspaceInConfig(a.config, id)?.archivedAt).toBeUndefined();
+        expect(await exists(checkouts.get(id)!)).toBe(true);
+      }
+    }
+  );
 
   // Damaged config: root, child and grandchild name each other in a parentWorkspaceId cycle. The
   // creator tree reads a creator cycle as top level, so the archive falls back to the workspace

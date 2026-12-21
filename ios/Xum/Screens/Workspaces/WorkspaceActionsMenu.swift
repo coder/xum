@@ -124,8 +124,15 @@ enum WorkspaceDialog: Identifiable {
     case delete(Workspace)
     /// ForceDeleteModal: the plain removal failed.
     case forceDelete(Workspace, WorkspaceActions.RemoveResult)
-    /// confirmAndRemoveWorkspace: records whose commands may still run.
-    case unknownProcesses(Workspace, WorkspaceActions.RemoveOptions, [WorkspaceActions.RemoveResult.Process], forced: Bool)
+    enum ProcessRecovery {
+        case archive(lossy: JSONValue?)
+        case remove(WorkspaceActions.RemoveOptions)
+
+        var action: String {
+            switch self { case .archive: "archive"; case .remove: "remove" }
+        }
+    }
+    case unknownProcesses(Workspace, ProcessRecovery, [WorkspaceActions.ProcessRecord])
     case notice(title: String, message: String)
 
     var id: String {
@@ -136,7 +143,7 @@ enum WorkspaceDialog: Identifiable {
         case .archive(let w, _, _): "archive-\(w.id)"
         case .delete(let w): "delete-\(w.id)"
         case .forceDelete(let w, _): "force-\(w.id)"
-        case .unknownProcesses(let w, _, _, let forced): "unknown-\(w.id)-\(forced)"
+        case .unknownProcesses(let w, let recovery, _): "unknown-\(w.id)-\(recovery.action)"
         case .notice(let t, let m): "notice-\(t)-\(m)"
         }
     }
@@ -207,12 +214,14 @@ extension AppModel {
     /// performArchive: archive with the acknowledged paths; a new set of untracked files reopens
     /// the confirmation.
     /// `list`: the workspace's server, when the request started before a server switch.
-    func performArchive(_ w: Workspace, acknowledging confirmation: JSONValue? = nil, on list: WorkspaceListStore? = nil) async {
+    func performArchive(_ w: Workspace, acknowledging confirmation: JSONValue? = nil, processRecords: [String]? = nil, on list: WorkspaceListStore? = nil) async {
         guard let list = list ?? self.list else { return }
         list.archiving.insert(w.id)
         defer { list.archiving.remove(w.id) }
         do {
-            switch try await list.actions.archive(w.id, acknowledging: confirmation) {
+            switch try await list.actions.archive(w.id, acknowledging: confirmation, processRecords: processRecords) {
+            case .unknownProcesses(let records):
+                show(.unknownProcesses(w, .archive(lossy: confirmation), records), for: list)
             case .needsConfirmation(let data):
                 show(.archive(w, lossy: data, streaming: confirmation == nil && list.activity[w.id]?.streaming == true), for: list)
             case .archived:
@@ -238,7 +247,7 @@ extension AppModel {
                 if !r.warnings.isEmpty { show(.notice(title: "Deleted with leftovers", message: r.warnings.joined(separator: "\n")), for: list) }
                 await list.refresh()
             } else if options.acknowledgedUnknownProcessRecords == nil, !r.unknownProcesses.isEmpty {
-                show(.unknownProcesses(w, options, r.unknownProcesses, forced: options.force), for: list)
+                show(.unknownProcesses(w, .remove(options), r.unknownProcesses), for: list)
             } else if !options.force {
                 show(.forceDelete(w, r), for: list)
             } else {
@@ -373,18 +382,23 @@ struct WorkspaceDialogs: ViewModifier {
             } message: { pending in
                 Text(Self.forceMessage(pending.1))
             }
-            .alert("Remove workspace with unknown process activity?", isPresented: binding { if case .unknownProcesses = $0 { true } else { false } },
+            .alert("\(unknown?.1.action.capitalized ?? "") workspace with unknown process activity?", isPresented: binding { if case .unknownProcesses = $0 { true } else { false } },
                    presenting: unknown) { pending in
-                Button("Accept risk and remove workspace", role: .destructive) {
-                    var o = pending.1
-                    o.acknowledgedUnknownProcessRecords = pending.2.map(\.recordPath)
-                    Task { await model.delete(pending.0, o) }
+                Button("Accept risk and \(pending.1.action) workspace", role: .destructive) {
+                    let paths = pending.2.map(\.recordPath)
+                    switch pending.1 {
+                    case .archive(let lossy):
+                        Task { await model.performArchive(pending.0, acknowledging: lossy, processRecords: paths) }
+                    case .remove(var options):
+                        options.acknowledgedUnknownProcessRecords = paths
+                        Task { await model.delete(pending.0, options) }
+                    }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { pending in
                 Text("Xum cannot verify whether these background commands stopped.\n\n"
                      + pending.2.map { "\($0.recordPath): \($0.reason)" }.joined(separator: "\n")
-                     + "\n\nCommands can still run. Deleting this workspace can lose data.")
+                     + "\n\nCommands can still run. Continuing can cause data loss.")
             }
             .alert(notice?.0 ?? "", isPresented: binding { if case .notice = $0 { true } else { false } }, presenting: notice) { _ in
                 Button("OK", role: .cancel) {}
@@ -414,8 +428,8 @@ struct WorkspaceDialogs: ViewModifier {
     private var mcp: Workspace? { if case .mcp(let w)? = model.workspaceDialog { w } else { nil } }
     private var deleting: Workspace? { if case .delete(let w)? = model.workspaceDialog { w } else { nil } }
     private var forcing: (Workspace, WorkspaceActions.RemoveResult)? { if case .forceDelete(let w, let r)? = model.workspaceDialog { (w, r) } else { nil } }
-    private var unknown: (Workspace, WorkspaceActions.RemoveOptions, [WorkspaceActions.RemoveResult.Process])? {
-        if case .unknownProcesses(let w, let o, let p, _)? = model.workspaceDialog { (w, o, p) } else { nil }
+    private var unknown: (Workspace, WorkspaceDialog.ProcessRecovery, [WorkspaceActions.ProcessRecord])? {
+        if case .unknownProcesses(let w, let o, let p)? = model.workspaceDialog { (w, o, p) } else { nil }
     }
     private var notice: (String, String)? { if case .notice(let t, let m)? = model.workspaceDialog { (t, m) } else { nil } }
 

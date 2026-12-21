@@ -600,7 +600,7 @@ export const WorkspaceRemoveWarningSchema = z.discriminatedUnion("kind", [
     description: z.string(),
   }),
 ]);
-/** A process record that blocks deletion until exit or explicit recovery. */
+/** A process record that blocks archive or removal until exit or explicit recovery. */
 export const WorkspaceBackgroundProcessBlockerSchema = z.object({
   workspaceId: z.string(),
   processId: z.string(),

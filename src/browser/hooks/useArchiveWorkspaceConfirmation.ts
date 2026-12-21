@@ -1,5 +1,6 @@
 import { useState, type ComponentProps } from "react";
 import type { ConfirmationModal } from "@/browser/components/ConfirmationModal/ConfirmationModal";
+import { processRecordReview } from "@/browser/utils/processRecordReview";
 import type { WorkspaceContext } from "@/browser/contexts/WorkspaceContext";
 import type { ArchiveLossyUntrackedFilesConfirmation } from "@/common/orpc/schemas/api";
 import {
@@ -8,9 +9,13 @@ import {
   type ArchiveConfirmTextInput,
 } from "@/browser/utils/archiveConfirmation";
 
-interface ArchiveConfirmation extends ArchiveConfirmTextInput {
-  workspaceId: string;
-}
+type ArchiveConfirmation = { workspaceId: string } & (
+  | ArchiveConfirmTextInput
+  | {
+      review: NonNullable<ReturnType<typeof processRecordReview>>;
+      lossy?: ArchiveLossyUntrackedFilesConfirmation;
+    }
+);
 
 export interface UseArchiveWorkspaceConfirmationOptions {
   preflightArchiveWorkspace: WorkspaceContext["preflightArchiveWorkspace"];
@@ -68,11 +73,13 @@ export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConf
   const performArchive = async (
     workspaceId: string,
     anchorEl?: HTMLElement,
-    acknowledged?: ArchiveLossyUntrackedFilesConfirmation
+    acknowledged?: ArchiveLossyUntrackedFilesConfirmation,
+    acknowledgedUnknownProcessRecords?: string[]
   ): Promise<void> => {
+    const files = acknowledged ? archiveAcknowledgement(acknowledged) : undefined;
     const result = await options.archiveWorkspace(
       workspaceId,
-      acknowledged ? archiveAcknowledgement(acknowledged) : undefined
+      acknowledgedUnknownProcessRecords ? { ...files, acknowledgedUnknownProcessRecords } : files
     );
     if (result.success && result.data?.kind === "confirm-lossy-untracked-files") {
       setConfirmation({
@@ -86,6 +93,13 @@ export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConf
       return;
     }
     if (result.success) {
+      return;
+    }
+
+    // Retry only once. A new blocker requires a fresh review, never expanded consent.
+    const review = processRecordReview("archive", result.backgroundProcesses);
+    if (review && !acknowledgedUnknownProcessRecords) {
+      setConfirmation({ workspaceId, review, lossy: acknowledged });
       return;
     }
 
@@ -145,12 +159,19 @@ export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConf
 
   const modalProps: ComponentProps<typeof ConfirmationModal> = {
     isOpen: confirmation !== null,
-    ...buildArchiveConfirmText(confirmation),
+    ...(confirmation && "review" in confirmation
+      ? confirmation.review.dialog
+      : buildArchiveConfirmText(confirmation)),
     confirmVariant: "destructive",
     onConfirm: async () => {
       if (!confirmation) return;
       setConfirmation(null);
-      await performArchive(confirmation.workspaceId, undefined, confirmation.lossy);
+      await performArchive(
+        confirmation.workspaceId,
+        undefined,
+        confirmation.lossy,
+        "review" in confirmation ? confirmation.review.paths : undefined
+      );
     },
     onCancel: () => setConfirmation(null),
   };

@@ -75,7 +75,7 @@ export interface WorkspaceMutationGateOptions {
    * instead of leasing: true when any runs in the workspace, in this or any other process.
    */
   hasRunningBackgroundProcesses: (workspaceId: string) => Promise<boolean>;
-  /** Removal reports exact records so the user can acknowledge only unknown activity. */
+  /** Archive and removal report exact records so the user can acknowledge only unknown activity. */
   getBackgroundProcessBlockers?: (
     workspaceId: string
   ) => Promise<WorkspaceBackgroundProcessBlocker[]>;
@@ -240,7 +240,7 @@ export class WorkspaceUseLeases {
         throw new WorkspaceBusyError(
           running
             ? "A workspace has a running background process; stop it and try again."
-            : "Xum cannot verify background activity from old process records; review the records before removal.",
+            : "Xum cannot verify background activity from old process records; review the records before continuing.",
           backgroundProcesses
         );
       }

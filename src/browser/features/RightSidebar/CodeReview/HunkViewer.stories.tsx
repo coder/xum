@@ -92,7 +92,7 @@ function createStubWorkspaceContextValue(): WorkspaceContextValue {
     setWorkspacePinned: () => Promise.resolve({ success: true }),
     reorderPinnedWorkspaces: () => Promise.resolve({ success: true }),
     preflightArchiveWorkspace: () => Promise.resolve({ success: true }),
-    archiveWorkspace: () => Promise.resolve({ success: true }),
+    archiveWorkspace: () => Promise.resolve({ success: true, data: { kind: "archived" } }),
     unarchiveWorkspace: () => Promise.resolve({ success: true }),
     refreshWorkspaceMetadata: () => Promise.resolve(),
     setWorkspaceMetadata: () => undefined,

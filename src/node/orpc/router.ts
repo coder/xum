@@ -2153,7 +2153,11 @@ export const router = (authToken?: string) => {
           context.workspaceService.archive(
             input.workspaceId,
             input.acknowledgedUntrackedPaths ?? undefined,
-            { acknowledgedSubagentUntrackedPaths: input.acknowledgedSubagentUntrackedPaths }
+            {
+              acknowledgedSubagentUntrackedPaths: input.acknowledgedSubagentUntrackedPaths,
+              acknowledgedUnknownProcessRecords:
+                input.acknowledgedUnknownProcessRecords ?? undefined,
+            }
           )
         ),
       unarchive: t
