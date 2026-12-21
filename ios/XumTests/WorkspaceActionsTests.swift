@@ -65,6 +65,40 @@ struct WorkspaceActionsTests {
         #expect(s.sections.first?.allItems.map(\.id) == ["b", "a"])
     }
 
+    @Test func pinMovesOnlyUseTheVisibleNeighborsAndKeepOtherMenuActions() async throws {
+        let server = CallRecorder()
+        let list = store(server, [workspaceJSON("a", pinnedAt: "2026-01-01T00:00:00.000Z"),
+                                  workspaceJSON("hidden", pinnedAt: "2026-01-02T00:00:00.000Z"),
+                                  workspaceJSON("b", pinnedAt: "2026-01-03T00:00:00.000Z"),
+                                  workspaceJSON("c", pinnedAt: "2026-01-04T00:00:00.000Z"), workspaceJSON("recent")])
+        let rows = try #require(list.listSections.first).allItems.filter { $0.id != "hidden" }
+        try #require(rows.map(\.id) == ["a", "b", "c", "recent"])
+        #expect(WorkspaceAction.pinnedMoves(in: rows, at: 0) == [.movePinnedDown(after: "b")])
+        let moves = WorkspaceAction.pinnedMoves(in: rows, at: 1)
+        #expect(moves == [.movePinnedUp(before: "a"), .movePinnedDown(after: "c")])
+        let groups = WorkspaceAction.groups(rows[1], unread: true, pinnedMoves: moves)
+        #expect(groups.first == [.togglePinned] + moves)
+        #expect(groups.joined().contains(.rename))
+        #expect(WorkspaceAction.pinnedMoves(in: rows, at: 2) == [.movePinnedUp(before: "b")])
+        #expect(WorkspaceAction.pinnedMoves(in: rows, at: 3).isEmpty)
+        try await list.movePinned("b", before: "a")
+        #expect(server.bodies("workspace/reorderPinned") == [["workspaceIds": ["b", "a"]]])
+    }
+
+    @Test func aRefusedMoveKeepsTheOrderAndStaleMenuActionsAreIgnored() async throws {
+        let server = CallRecorder()
+        let list = store(server, [workspaceJSON("a", pinnedAt: "2026-01-01T00:00:00.000Z"),
+                                  workspaceJSON("b", pinnedAt: "2026-01-02T00:00:00.000Z")])
+        server.failure = APIError.rejected("Offline")
+        await #expect(throws: APIError.self) { try await list.movePinned("b", before: "a") }
+        #expect(list.listSections.first?.items.map(\.id) == ["a", "b"])
+        #expect(list.pinning.isEmpty)
+        try await list.movePinned("a", before: "b")
+        list.upsert(try #require(Workspace(json: workspaceJSON("b"))))
+        try await list.movePinned("b", before: "a")
+        #expect(server.bodies("workspace/reorderPinned").count == 1)
+    }
+
     @Test func aRefusedPinPutsTheRowBack() async {
         let server = CallRecorder()
         server.failure = APIError.rejected("Sub-agent chats cannot be pinned")

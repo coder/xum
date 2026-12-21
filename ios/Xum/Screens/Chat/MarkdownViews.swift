@@ -14,6 +14,7 @@ struct AssistantTextView: View {
                 MarkdownBlockView(block: block).equatable()
             }
         }
+        .textSelection(.enabled)
         .textStyle(.body)
         .foregroundStyle(XumColor.contentPrimary)
         .frame(maxWidth: .infinity, alignment: .leading)
