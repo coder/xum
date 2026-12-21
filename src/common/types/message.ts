@@ -878,15 +878,16 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
         agentPeerMessageTrigger?: AgentPeerMessageMeta;
       }
     | {
-        // Intra-tree agent peer message (sibling/cousin or descendant→ancestor task_send_message).
-        // The <mux_agent_message> envelope stays in the message text for the model; this metadata
-        // drives the compact transcript card and queue-entry counting without re-parsing it.
+        // Agent-to-agent delivery, including workspace CLI runs and follow-ups. The transcript
+        // shows the sender's card; provider requests replay the payload as a tool result.
         type: "agent-peer-message";
-        /** Sender's tree target id — the reply address for task_send_message. */
+        /** Authenticated reply address, independent of the workspace's source. */
         fromWorkspaceId: string;
         fromTitle?: string;
         /** The sender's relationship to the recipient (mirrors the envelope enum). */
         relationship: AgentMessageRelationship;
+        /** Payload only: an agent started this workspace with `xum run`, not a later send. */
+        workspaceAssignment?: true;
         /** Trigger rows only: history ID of the payload row (see AgentPeerMessageMeta). */
         payloadMessageId?: string;
       }

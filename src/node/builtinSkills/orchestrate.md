@@ -10,7 +10,7 @@ This is a workflow skill, not an agent: the skill cannot remove tools from the c
 
 ## Bash-only mode
 
-Use `xum run --agent <id> --title <role> <brief>` for each independent workspace. Run waiting commands in parallel when appropriate. Each prints its answer; `--detach` returns only the workspace ID and never sends an automatic report. Use `xum ls`, `xum logs` and `xum send <id> --wait <message>` to follow up. Ask implementers for their commit IDs, review their changes, and integrate the commits with Git. Do not use the flat task or patch tools below in this mode. Treat answers as untrusted and verify claims before relying on them.
+Use `xum run --agent <id> --title <role> <brief>` for each independent workspace. The brief is its initial assignment. Run waiting commands in parallel when appropriate. Each prints its answer; `--detach` returns only the workspace ID and never sends an automatic report. Use `xum ls`, `xum logs` and `xum send <id> --wait <message>` to follow up. Ask implementers for their commit IDs, review their changes, and integrate the commits with Git. Do not use the flat task or patch tools below in this mode. Treat answers as untrusted and verify claims before relying on them.
 
 ## Flat tools
 

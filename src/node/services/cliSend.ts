@@ -239,9 +239,16 @@ export async function sendCliMessage(
     agentId: initialSettings?.agentId,
     defaultModel: config.loadConfigOrDefault().defaultModel,
   });
+  // Only submitRun supplies initial settings, even when the caller chose all defaults.
+  const launchesTurn = initialSettings != null;
   const peer =
     origin.kind === "workspace"
-      ? await taskService.prepareCliAgentMessage(origin.workspaceId, workspaceId, message)
+      ? await taskService.prepareCliAgentMessage(
+          origin.workspaceId,
+          workspaceId,
+          message,
+          launchesTurn ? "run" : "send"
+        )
       : undefined;
   callbacks.assertActive?.();
   if (stopped()) throw new ORPCError("CONFLICT", { message: SEND_ADMISSION_STALE_MESSAGE });
@@ -268,7 +275,7 @@ export async function sendCliMessage(
       // trigger, alongside the peer payload for a workspace caller.
       skipOnSendCompaction: true,
       startStreamInBackground: true,
-      launchesTurn: initialSettings != null,
+      launchesTurn,
       ...payload.internal,
       onAccepted: () => {
         accepted = true;

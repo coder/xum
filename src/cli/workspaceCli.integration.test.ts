@@ -1,4 +1,5 @@
 import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
+import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import { createMuxMessage } from "@/common/types/message";
 import assert from "node:assert/strict";
 import { WorkspaceCliHost } from "@/node/orpc/workspaceCliHost";
@@ -191,6 +192,48 @@ async function waitForRun(person: WorkspaceConnection, { requestId }: CliReceipt
   const last = (await Array.fromAsync(events)).at(-1);
   expect(last).toMatchObject({ state: "completed" });
 }
+
+test("only the launching agent's run assigns work, even if send repeats the same brief", async () => {
+  await withServer(async ({ agent, person, parentId, services }) => {
+    const message = '[mock:list-languages] {"assignment":"check the project"}';
+    const run = await agent.client.run({ parentId, requestId: randomUUID(), message });
+    await waitForRun(person, run);
+    const { workspaceId } = run;
+    await waitForRun(
+      person,
+      await agent.client.send({ workspaceId, requestId: randomUUID(), message })
+    );
+
+    const history = await services.toORPCContext().historyService.getLastMessages(workspaceId, 10);
+    assert(history.success);
+    const payloads = history.data.filter((row) => getAuthenticAgentPeerPayload(row) != null);
+    const triggers = history.data.filter((row) => row.role === "user");
+    expect(payloads).toHaveLength(2);
+    expect(triggers).toHaveLength(2);
+    const notices = payloads.map((payload, index) => {
+      const peer = getAuthenticAgentPeerPayload(payload);
+      assert(peer);
+      expect(peer.envelope).toMatchObject({ from: parentId, message });
+      const meta = payload.metadata?.muxMetadata;
+      assert(meta?.type === "agent-peer-message");
+      expect(meta.workspaceAssignment).toBe(index === 0 ? true : undefined);
+      const trigger = triggers[index];
+      expect(trigger.metadata).toMatchObject({
+        synthetic: true,
+        muxMetadata: { payloadMessageId: payload.id },
+      });
+      const text = trigger.parts
+        .flatMap((part) => (part.type === "text" ? [part.text] : []))
+        .join("");
+      expect(text).toContain(payload.id);
+      expect(text).not.toContain("check the project");
+      if (peer.envelope.fromTitle) expect(text).not.toContain(peer.envelope.fromTitle);
+      return text.replace(payload.id, "ID");
+    });
+    // The launch must not get the ordinary peer notification that led agents to decline it.
+    expect(notices[0]).not.toBe(notices[1]);
+  });
+}, 45000);
 
 test("a source is provenance, not a task or a sender, even past the flat depth limit", async () => {
   await withServer(async ({ person, agent, parentId, services }) => {
