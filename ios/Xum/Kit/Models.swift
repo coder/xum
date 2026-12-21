@@ -398,7 +398,7 @@ nonisolated enum ModelName {
 
     static func provider(_ id: String) -> String { id.split(separator: ":").first.map(String.init) ?? "" }
 
-    /// Built-in choices, offered for the providers a server has configured: every model in
+    /// The built-in choices of this app build, used until the server's own arrive: every model in
     /// src/common/constants/knownModels.ts (knownModels.test.ts keeps the two in sync).
     static let builtIn = [
         "anthropic:claude-opus-5-6", "anthropic:claude-sonnet-5-6", "anthropic:claude-haiku-5-5",
@@ -410,9 +410,18 @@ nonisolated enum ModelName {
         "meta:muse-wonder-1.0", "zai:glm-5.3-flash",
     ]
 
+    /// The server's built-ins in this app's order. A model newer than the app leads its provider.
+    static func ordered(serverBuiltIns: [String]) -> [String] {
+        var out = builtIn.filter(serverBuiltIns.contains)
+        for id in serverBuiltIns.reversed() where !builtIn.contains(id) {
+            out.insert(id, at: out.firstIndex { provider($0) == provider(id) } ?? out.endIndex)
+        }
+        return out
+    }
+
     /// The models a server can run, from `providers.getConfig`: the built-ins of each configured,
     /// enabled provider, then each provider's own model list (custom and local providers).
-    static func catalog(providers: JSONValue) -> [String] {
+    static func catalog(providers: JSONValue, builtIn: [String] = builtIn) -> [String] {
         let usable = (providers.object ?? [:]).filter { $0.value["isConfigured"]?.bool == true && $0.value["isEnabled"]?.bool != false }
         // A gateway routes built-ins of providers that are not configured themselves; which ones
         // depends on the server's routing rules, so offer them all (src/common/constants/providers.ts).
@@ -428,12 +437,13 @@ nonisolated enum ModelName {
         return out
     }
 
-    /// Input token limit for the context ring, from `max_input_tokens` in
-    /// src/common/utils/tokens/models-extra.ts; other models fall back to 200K.
+    /// Input token limit for the context ring; unknown models fall back to 200K.
     static func contextWindow(_ id: String?) -> Int { knownContextWindow(id) ?? 200_000 }
 
-    /// The window of a built-in or retired built-in model; nil for one the table does not know.
+    /// The window of a built-in or retired built-in model, from the server or else a copy of
+    /// `max_input_tokens` in src/common/utils/tokens/models-extra.ts; nil for an unknown one.
     static func knownContextWindow(_ id: String?) -> Int? {
+        if let id, let window = ModelInfo.shared.facts.contextWindows[ModelIdentity.normalizeToCanonical(id)] { return window }
         let model = id?.split(separator: ":", maxSplits: 1).last.map(String.init) ?? ""
         // Every built-in, plus retired ones (knownModels.test.ts checks these against models-extra.ts).
         let known: [String: Int] = [

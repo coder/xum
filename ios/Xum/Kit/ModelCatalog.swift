@@ -2,11 +2,10 @@ import Foundation
 
 /// The composer model picker's list and search (docs/02 §5.2).
 enum ModelCatalog {
-    private static let aliasesByModel = Dictionary(grouping: ModelIdentity.aliases, by: \.value).mapValues { $0.map(\.key) }
-
     static func filtered(_ catalog: [String], query: String) -> [String] {
         let terms = query.lowercased().split(whereSeparator: \.isWhitespace)
         guard !terms.isEmpty else { return catalog }
+        let aliasesByModel = Dictionary(grouping: ModelIdentity.aliases, by: \.value).mapValues { $0.map(\.key) }
         return catalog.filter { id in
             let raw = id.lowercased()
             if terms.allSatisfy({ raw.contains($0) }) { return true }

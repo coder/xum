@@ -35,8 +35,8 @@ enum ModelSettings {
     }
 
     /// KNOWN_MODELS in their declared order, with their slash-command aliases.
-    static func builtInRows() -> [Row] {
-        ModelName.builtIn.compactMap { id in
+    static func builtInRows(_ builtIns: [String] = ModelName.builtIn) -> [Row] {
+        builtIns.compactMap { id in
             guard let (provider, modelId) = ModelIdentity.splitColon(id) else { return nil }
             let aliases = ModelIdentity.aliases.filter { $0.value == id }.keys
                 .sorted { ($0.count, $0) < ($1.count, $1) }
@@ -335,21 +335,27 @@ enum ModelSettings {
         let providerModelId: String
         let contextWindowTokens: Int?
         let builtIn: Bool
+        var aliases: [String] = []
+        var thinkingLevels: [String] = []
     }
 
     struct CatalogPage: Equatable {
         var models: [CatalogEntry]
         var total: Int
         var nextOffset: Int?
+        var defaultModel: String?
     }
 
     static func catalogPage(_ v: JSONValue) -> CatalogPage {
         let models = (v["models"]?.array ?? []).compactMap { m -> CatalogEntry? in
             guard let id = m["id"]?.string, let p = m["provider"]?.string, let pm = m["providerModelId"]?.string else { return nil }
             return CatalogEntry(id: id, provider: p, providerModelId: pm, contextWindowTokens: m["contextWindowTokens"]?.int,
-                                builtIn: m["builtIn"]?.bool == true)
+                                builtIn: m["builtIn"]?.bool == true,
+                                aliases: m["aliases"]?.array?.compactMap(\.string) ?? [],
+                                thinkingLevels: m["thinkingLevels"]?.array?.compactMap(\.string) ?? [])
         }
-        return CatalogPage(models: models, total: v["total"]?.int ?? models.count, nextOffset: v["nextOffset"]?.int)
+        return CatalogPage(models: models, total: v["total"]?.int ?? models.count, nextOffset: v["nextOffset"]?.int,
+                           defaultModel: v["defaultModel"]?.string)
     }
 
     enum Discovery: Equatable {
@@ -611,6 +617,9 @@ enum ModelCalls {
     static func discover(_ provider: String) -> SettingsCall {
         SettingsCall("providers/discoverModels", ["provider": .string(provider)])
     }
+
+    /// Servers without the `builtIn` filter list the built-ins first, so one page holds them all.
+    static let builtIns = SettingsCall("providers/searchModelCatalog", ["builtIn": true, "limit": 100])
 
     static func searchCatalog(_ query: String, offset: Int? = nil) -> SettingsCall {
         var body: [String: JSONValue] = ["query": .string(query), "limit": .number(Double(ModelSettings.catalogPageSize))]

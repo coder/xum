@@ -540,7 +540,8 @@ nonisolated enum SlashCommands {
         }
     }
 
-    static func modelSet(_ model: String, providers: JSONValue?, providersLoadFailed: Bool) -> ModelSet {
+    static func modelSet(_ model: String, providers: JSONValue?, providersLoadFailed: Bool,
+                         builtIns: [String] = ModelName.builtIn) -> ModelSet {
         let provider = ModelName.provider(model)
         let modelId = String(model.dropFirst(provider.count + 1))
         let config = providers?[provider]
@@ -548,7 +549,7 @@ nonisolated enum SlashCommands {
             return .refuse(providersLoadFailed ? "Could not verify provider \"\(provider)\": backend unreachable. Please retry."
                                                : "Unknown provider \"\(provider)\"")
         }
-        guard providers != nil, !ModelName.builtIn.contains(ModelIdentity.normalizeToCanonical(model)),
+        guard providers != nil, !builtIns.contains(ModelIdentity.normalizeToCanonical(model)),
               ModelIdentity.explicitGatewayPrefix(model) == nil else { return .apply(save: nil) }
         let existing = config?["models"]?.array ?? []
         if existing.contains(where: { ModelIdentity.modelEntryId($0) == modelId }) { return .apply(save: nil) }

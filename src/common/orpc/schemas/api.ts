@@ -574,6 +574,8 @@ export const ProviderModelDiscoveryResultSchema = z.discriminatedUnion("status",
 export const ModelCatalogSearchInputSchema = z.object({
   query: z.string().optional(),
   provider: z.string().optional(),
+  /** Only the built-in models: the iOS app reads them on every connect. */
+  builtIn: z.literal(true).nullish(),
   offset: z.number().int().min(0).optional(),
   // Omitted limit returns every match; paging is opt-in.
   limit: z.number().int().min(1).max(MAX_RENDERED_MODELS).optional(),
@@ -586,6 +588,9 @@ export const ModelCatalogEntrySchema = z.object({
   providerModelId: z.string(),
   contextWindowTokens: z.number().nullable(),
   builtIn: z.boolean(),
+  /** Built-ins only, for clients that do not ship with this registry (the iOS app). */
+  aliases: z.array(z.string()).optional(),
+  thinkingLevels: z.array(ThinkingLevelSchema).optional(),
 });
 
 export const ModelCatalogSearchResultSchema = z.object({
@@ -593,6 +598,8 @@ export const ModelCatalogSearchResultSchema = z.object({
   /** Match count before paging. */
   total: z.number(),
   nextOffset: z.number().nullable(),
+  /** With `builtIn`: the model used while the config names no default. */
+  defaultModel: z.string().optional(),
 });
 
 export const providers = {

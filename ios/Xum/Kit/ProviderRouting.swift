@@ -56,7 +56,7 @@ nonisolated enum ProviderDefinitions {
 
 nonisolated enum ModelIdentity {
     /// knownModels.ts MODEL_ABBREVIATIONS (each model's `aliases`); iosRoutingMirror.test.ts keeps them in sync.
-    static let aliases: [String: String] = [
+    static let compiledAliases: [String: String] = [
         "fable": "anthropic:claude-fable-5-2", "mythos": "anthropic:claude-mythos-5-2", "opus": "anthropic:claude-opus-5-6",
         "sonnet": "anthropic:claude-sonnet-5-6", "haiku": "anthropic:claude-haiku-5-5",
         "gpt": "openai:gpt-6.2-sol", "sol": "openai:gpt-6.2-sol", "luna": "openai:gpt-6-luna",
@@ -75,6 +75,8 @@ nonisolated enum ModelIdentity {
         "muse": "meta:muse-wonder-1.0", "wonder": "meta:muse-wonder-1.0", "muse-wonder": "meta:muse-wonder-1.0",
         "glm": "zai:glm-5.3-flash", "glm-flash": "zai:glm-5.3-flash", "glm-5.3-flash": "zai:glm-5.3-flash",
     ]
+
+    static var aliases: [String: String] { ModelInfo.shared.facts.aliases }
 
     static func resolveAlias(_ input: String) -> String { aliases[input] ?? input }
 

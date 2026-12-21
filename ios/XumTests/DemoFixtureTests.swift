@@ -44,7 +44,7 @@ struct DemoFixtureTests {
     }
 
     @Test func theServersModelsHoldItsDefault() throws {
-        let catalog = ModelName.catalog(providers: fixtures.providers)
+        let catalog = ModelName.catalog(providers: fixtures.providers, builtIn: fixtures.catalog.filter { $0["builtIn"]?.bool == true }.compactMap { $0["id"]?.string })
         let serverDefault = try #require(fixtures.config["defaultModel"]?.string)
         #expect(catalog.contains(serverDefault))
         #expect(ModelSettings.hiddenModels(fixtures.config).isEmpty)

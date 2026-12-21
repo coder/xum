@@ -81,6 +81,17 @@ struct ChatStoreToolTests {
                 [.image(dataUrl: "data:image/png;base64,aGVsbG8=", mediaType: "image/png", filename: "shot.png")])
     }
 
+    /// #3843: after a model switch the context meter follows the running turn, as the web's does.
+    @Test func contextMeterFollowsTheRunningTurnThenTheSelectedModel() {
+        let s = store()
+        s.apply(["type": "stream-start", "messageId": "a", "model": "astra", "startTime": 0, "historySequence": 1])
+        s.apply(["type": "stream-end", "messageId": "a", "metadata": ["model": "astra"]])
+        #expect(s.contextModel(selected: "opus") == "opus")
+        #expect(s.contextModel(selected: nil) == "astra")
+        s.apply(["type": "stream-start", "messageId": "b", "model": "opus", "startTime": 0, "historySequence": 2])
+        #expect(s.contextModel(selected: "sonnet") == "opus")
+    }
+
     @Test func liveToolEndCarriesAttachmentCards() {
         let s = store()
         s.apply(["type": "stream-start", "messageId": "m", "model": "x", "startTime": 0, "historySequence": 1])

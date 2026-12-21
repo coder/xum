@@ -5,7 +5,7 @@
  * provider model ID.
  */
 
-import { KNOWN_MODELS } from "@/common/constants/knownModels";
+import { DEFAULT_MODEL, KNOWN_MODELS } from "@/common/constants/knownModels";
 import { PROVIDER_DISPLAY_NAMES, isValidProvider } from "@/common/constants/providers";
 import type {
   ModelCatalogEntry,
@@ -13,6 +13,7 @@ import type {
   ModelCatalogSearchResult,
 } from "@/common/orpc/types";
 import { formatModelDisplayName } from "@/common/utils/ai/modelDisplay";
+import { getThinkingPolicyForModel } from "@/common/utils/thinking/policy";
 import { listModelCatalogIds } from "./modelCatalog";
 import modelsData from "./models.json";
 import { PROVIDER_KEY_ALIASES, PROVIDER_KEY_FALLBACKS, getModelStats } from "./modelStats";
@@ -103,6 +104,10 @@ function getCatalogIndex(): IndexedCatalogEntry[] {
         providerModelId,
         contextWindowTokens: maxInputTokens > 0 ? maxInputTokens : null,
         builtIn: builtIn !== undefined,
+        ...(builtIn && {
+          aliases: builtIn.aliases ?? [],
+          thinkingLevels: [...getThinkingPolicyForModel(id)],
+        }),
       },
       fields: [...names, provider, ...displayNames.map((name) => name.toLowerCase())],
       names,
@@ -138,6 +143,7 @@ export function searchModelCatalog(input: ModelCatalogSearchInput): ModelCatalog
   const matches: Array<{ entry: ModelCatalogEntry; rank: number }> = [];
   for (const indexed of getCatalogIndex()) {
     const { entry } = indexed;
+    if (input.builtIn && !entry.builtIn) continue;
     if (input.provider != null && entry.provider !== input.provider) continue;
     if (!matchesModelQueryTokens(tokens, indexed.fields)) continue;
     matches.push({ entry, rank: rankEntry(indexed, tokens) });
@@ -169,5 +175,6 @@ export function searchModelCatalog(input: ModelCatalogSearchInput): ModelCatalog
     models,
     total: matches.length,
     nextOffset: end < matches.length ? end : null,
+    ...(input.builtIn && { defaultModel: DEFAULT_MODEL }),
   };
 }

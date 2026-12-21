@@ -151,7 +151,12 @@ final class AppModel {
     /// The current server's catalog and default have loaded. Until then `defaultModel` can still be
     /// the previous server's, which this one may not route.
     private(set) var modelsLoaded = false
-    var modelChoices: [String] { serverModels.isEmpty ? ModelName.builtIn : serverModels }
+    var modelChoices: [String] { serverModels.isEmpty ? builtInModels : serverModels }
+    /// The current server's built-in models. The server can be newer than this app build, so the
+    /// compiled list only stands in until it answers, or when it has no catalog route.
+    private(set) var builtInModels = ModelName.builtIn
+    /// What the server uses while its config names no default model.
+    private var builtInDefault = AppModel.initialDefaultModel
     /// The current server's `providers.getConfig` from the last catalog load.
     private(set) var providersConfig: JSONValue?
     var serverConfig: JSONValue? { serverSettings.config }
@@ -223,13 +228,26 @@ final class AppModel {
     @discardableResult
     func loadModels() async -> Bool {
         guard let serverID = servers.currentID else { return true }
+        async let builtIns: Void = loadBuiltIns(serverID)
         guard let providers = try? await serverSettings.perform(ProviderCalls.getConfig) else { return false }
+        await builtIns
         if serverConfig == nil { await serverSettings.load(serverID: serverID, reportFailure: false) }
         // A switch while these calls ran started a newer load for the new server.
         guard !Task.isCancelled, servers.currentID == serverID else { return true }
         guard let config = serverConfig else { return false }
         applyCatalog(providers, serverDefault: config["defaultModel"]?.string, adoptServerDefault: true)
         return true
+    }
+
+    private func loadBuiltIns(_ serverID: String?) async {
+        guard let reply = try? await serverSettings.perform(ModelCalls.builtIns),
+              !Task.isCancelled, servers.currentID == serverID else { return }
+        let page = ModelSettings.catalogPage(reply)
+        let entries = page.models.filter(\.builtIn)
+        guard !entries.isEmpty else { return }
+        builtInModels = ModelName.ordered(serverBuiltIns: entries.map(\.id))
+        builtInDefault = page.defaultModel ?? Self.initialDefaultModel
+        ModelInfo.shared.merge(entries)
     }
 
     /// Settings re-read `providers.getConfig` (after a provider or custom-model write): the
@@ -243,19 +261,20 @@ final class AppModel {
 
     private func applyCatalog(_ providers: JSONValue, serverDefault: String?, adoptServerDefault: Bool) {
         providersConfig = providers
-        var models = ModelName.catalog(providers: providers)
+        var models = ModelName.catalog(providers: providers, builtIn: builtInModels)
         // The server's own default is valid by its routing even when this catalog misses it.
         if let d = serverDefault, !d.isEmpty, !models.contains(d) { models.insert(d, at: 0) }
         serverModels = models
         modelsLoaded = true
         // The web falls back to its built-in default too; the previous server's may not exist here.
         guard !models.isEmpty else {
-            defaultModel = Self.initialDefaultModel
+            defaultModel = builtInDefault
             return
         }
         if models.contains(defaultModel), !adoptServerDefault { return }
-        if let d = serverDefault, models.contains(d) {
-            defaultModel = d
+        let preferred = serverDefault ?? builtInDefault
+        if models.contains(preferred) {
+            defaultModel = preferred
         } else if !models.contains(defaultModel) {
             defaultModel = models[0]
         }
@@ -557,6 +576,8 @@ final class AppModel {
         modelsTask?.cancel()
         serverSettings.reset()
         serverModels = []
+        builtInModels = ModelName.builtIn
+        builtInDefault = Self.initialDefaultModel
         providersConfig = nil
         modelsLoaded = false
         chatStores.forEach { close($0.value, of: $0.key) }
@@ -592,7 +613,10 @@ final class AppModel {
             await self?.serverSettings.load(serverID: serverId, reportFailure: false)
         }
         watchConfig(c, "providers/onConfigChanged") { [weak self] in
-            guard let self, servers.currentID == serverId,
+            guard let self, servers.currentID == serverId else { return }
+            // Runs after every reconnect too, when an updated server can have new built-ins.
+            await loadBuiltIns(serverId)
+            guard servers.currentID == serverId,
                   let providers = try? await serverSettings.perform(ProviderCalls.getConfig), !Task.isCancelled else { return }
             providersChanged(providers)
         }
