@@ -35,6 +35,18 @@ struct SlashCommandsRunTests {
         #expect(parse("/vim") == .unavailable("/vim is not available in the iOS app."))
     }
 
+    @Test func idleCleanupRequiresOneWholeIntervalOrOff() {
+        #expect(parse("/idlecleanup 1") == .idleCleanup(hours: 1))
+        #expect(parse("/idlecleanup 720") == .idleCleanup(hours: 720))
+        #expect(parse("/idlecleanup off") == .idleCleanup(hours: nil))
+        for input in ["", "1.5", "2h", "+3", "721", "1 2", "off 1"] {
+            guard case .invalid? = parse("/idlecleanup \(input)") else {
+                Issue.record("Accepted /idlecleanup \(input)")
+                continue
+            }
+        }
+    }
+
     /// /plan open edits the plan in the computer's editor, so the phone refuses it instead of
     /// showing the plan or calling it an unknown command; plain /plan still shows it.
     @Test func planOpenIsRefusedWhilePlanShowsThePlan() {
@@ -57,7 +69,7 @@ struct SlashCommandsRunTests {
     /// SIDE_CHAT_DISALLOWED_COMMAND_KEYS: a side chat cannot start work or change its workspace,
     /// invalid parses included; model picks, one-shots and skills still run there.
     @Test func aSideChatRefusesTheWebsWorkspaceCommands() {
-        for text in ["/clear", "/compact", "/fork x", "/new", "/side", "/btw now", "/plan", "/heartbeat 30", "/idle 2", "/workflow ./w.js", "/goal x", "/dream"] {
+        for text in ["/clear", "/compact", "/fork x", "/new", "/side", "/btw now", "/plan", "/heartbeat 30", "/idle 2", "/idlecleanup 2", "/workflow ./w.js", "/goal x", "/dream"] {
             #expect(SlashCommands.refusedInSideChat(text), "\(text)")
         }
         for text in ["/model sonnet", "/sonnet hi", "/debug-llm-request", "/code-review", "hello /fork"] {
@@ -110,6 +122,12 @@ struct SlashCommandsRunTests {
         await s.setIdle(hours: 12, projectPath: "/p", typed: "/idle 12")
         #expect(server.bodies("projects/idleCompaction/set") == [["projectPath": "/p", "hours": 12]])
         #expect(s.commandNotice?.text == "Idle compaction set to 12 hours")
+        await s.setIdleCleanup(hours: 24, projectPath: "/p", typed: "/idlecleanup 24")
+        await s.setIdleCleanup(hours: nil, projectPath: "/p", typed: "/idlecleanup off")
+        #expect(server.bodies("projects/idleCleanup/set") == [
+            ["projectPath": "/p", "hours": 24, "mode": "idle"],
+            ["projectPath": "/p", "hours": .null, "mode": "manual"],
+        ])
         await s.setHeartbeat(minutes: 30, typed: "/heartbeat 30")
         await s.setHeartbeat(minutes: nil, typed: "/heartbeat off")
         #expect(server.bodies("workspace/heartbeat/set") == [

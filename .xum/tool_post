@@ -12,6 +12,17 @@ format_edited_file() {
   [[ -z "$file" ]] && return 0
 
   case "$file" in
+    *.ts|*.tsx|*.md|*.mdx)
+      [[ -f "$file" ]] || return 0
+      # tool_post does not source tool_env. Provision before invoking either formatter.
+      [[ "${XUM_DISABLE_PROJECT_AUTOMATION:-}" == 1 ]] && return 0
+      "${0%/*}/shims/provision-deps.sh" provision || {
+        echo "Skipping formatting: dependency setup failed" >&2
+        return 0
+      }
+      ;;
+  esac
+  case "$file" in
     *.ts|*.tsx)
       before=$(cat "$file" 2>/dev/null) || return 0
       # 1. Format with prettier

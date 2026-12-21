@@ -139,6 +139,46 @@ struct WorkspaceActions: RPCClient {
         StopResult(json: try await callRaw("workspace/stopRuntime", ["workspaceId": .string(workspaceId)]))
     }
 
+    enum CleanupResult { case ran, skipped }
+
+    func runCleanup(_ workspaceId: String) async throws -> CleanupResult {
+        let reply = try await call("workspace/runCleanup", ["workspaceId": .string(workspaceId)])
+        guard reply["success"]?.bool == true, let ran = reply["data"]?["ran"]?.bool else { throw APIError.decoding }
+        return ran ? .ran : .skipped
+    }
+
+    enum Storage: Equatable {
+        case measured(allocated: Int64?, apparent: Int64?, privateBytes: Int64?, shared: Int64?, reclaimableEstimate: Int64?)
+        case missing, unsupported, unknown(String?)
+
+        init(_ value: JSONValue?) {
+            func bytes(_ key: String) -> Int64? {
+                guard let n = value?[key]?.double, n >= 0 else { return nil }
+                return Int64(exactly: n)
+            }
+            switch value?["status"]?.string {
+            case "ok":
+                self = .measured(allocated: bytes("allocatedBytes"), apparent: bytes("apparentBytes"), privateBytes: bytes("privateBytes"),
+                                 shared: bytes("sharedBytes"), reclaimableEstimate: bytes("reclaimableEstimateBytes"))
+            case "missing": self = .missing
+            case "unsupported": self = .unsupported
+            default: self = .unknown(value?["error"]?.string)
+            }
+        }
+    }
+
+    func storageStatuses(_ workspaces: [Workspace]) async throws -> [String: Storage] {
+        let ids = workspaces.filter(\.hasKeptWorktree).map(\.id)
+        guard !ids.isEmpty else { return [:] }
+        try Task.checkCancellation()
+        let reply = try await call("workspace/getStorageStatuses", ["workspaceIds": .array(ids.map(JSONValue.string))])
+        try Task.checkCancellation()
+        guard let results = reply.object else { throw APIError.decoding }
+        var statuses: [String: Storage] = [:]
+        for id in ids { statuses[id] = Storage(results[id]) }
+        return statuses
+    }
+
     func unarchive(_ workspaceId: String) async throws {
         _ = try await call("workspace/unarchive", ["workspaceId": .string(workspaceId)])
     }

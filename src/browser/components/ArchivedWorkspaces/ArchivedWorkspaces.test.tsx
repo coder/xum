@@ -22,6 +22,7 @@ import * as RuntimeBadgeModule from "@/browser/components/RuntimeBadge/RuntimeBa
 import * as SkeletonModule from "@/browser/components/Skeleton/Skeleton";
 import * as OptimisticBatchLRUModule from "@/browser/hooks/useOptimisticBatchLRU";
 import type { FrontendWorkspaceMetadata, WorkspaceRemoveResult } from "@/common/types/workspace";
+import type { WorkspaceStorageInfo } from "@/common/orpc/schemas/workspace";
 
 import * as AgentContextModule from "@/browser/contexts/AgentContext";
 import * as ThinkingContextModule from "@/browser/contexts/ThinkingContext";
@@ -125,6 +126,15 @@ describe("ArchivedWorkspaces", () => {
   let modalProps: ComponentProps<typeof ForceDeleteModalModule.ForceDeleteModal> | undefined;
   const setSelectedWorkspaceMock = mock(() => undefined);
   const onWorkspacesChangedMock = mock(() => undefined);
+  const getStorageStatusesMock = mock(
+    (
+      ..._args: Parameters<APIClient["workspace"]["getStorageStatuses"]>
+    ): Promise<Record<string, WorkspaceStorageInfo>> => Promise.resolve({})
+  );
+  const runCleanupMock = mock(
+    (): Promise<Result<{ ran: boolean; skipped?: boolean }>> =>
+      Promise.resolve({ success: true, data: { ran: true } })
+  );
 
   beforeEach(() => {
     modalProps = undefined;
@@ -140,6 +150,8 @@ describe("ArchivedWorkspaces", () => {
     removeWorkspaceMock.mockClear();
     setSelectedWorkspaceMock.mockClear();
     onWorkspacesChangedMock.mockClear();
+    getStorageStatusesMock.mockClear();
+    runCleanupMock.mockClear();
     localStorage.clear();
 
     spyOn(APIModule, "useAPI").mockImplementation(() => ({
@@ -948,6 +960,198 @@ describe("ArchivedWorkspaces", () => {
           `Remove local checkout for workspace ${sharedCheckoutWorkspace.name}`
         ) === null
       ).toBe(true);
+    });
+  });
+  describe("storage measurement and cleanup", () => {
+    function stubLiveApiWithStorage() {
+      spyOn(OptimisticBatchLRUModule, "useOptimisticBatchLRU").mockRestore();
+      const api = createTestApiClient({
+        workspace: {
+          deleteWorktree: deleteWorktreeMock,
+          getSessionUsageBatch: getSessionUsageBatchMock,
+          getStorageStatuses: getStorageStatusesMock,
+          runCleanup: runCleanupMock,
+        },
+      });
+      spyOn(APIModule, "useAPI").mockImplementation(() => ({
+        api,
+        status: "connected",
+        error: null,
+        authenticate: () => undefined,
+        retry: () => undefined,
+      }));
+      spyOn(APIModule, "useLiveAPI").mockImplementation(() => api);
+      return api;
+    }
+
+    const kept = createWorkspace({ id: "kept", name: "kept" });
+    function openArchive(workspaces = [kept]) {
+      stubLiveApiWithStorage();
+      const archive = (rows: FrontendWorkspaceMetadata[]) => (
+        <ArchivedWorkspaces
+          projectPath={kept.projectPath}
+          projectName={kept.projectName}
+          workspaces={rows}
+        />
+      );
+      const view = render(archive(workspaces));
+      fireEvent.click(view.getByLabelText("Expand archived workspaces"));
+      return {
+        ...view,
+        setRows: (rows: FrontendWorkspaceMetadata[]) => view.rerender(archive(rows)),
+        measure: () => fireEvent.click(view.getByRole("button", { name: "Measure storage" })),
+        refresh: () => fireEvent.click(view.getByRole("button", { name: "Refresh storage" })),
+      };
+    }
+
+    test("only measures listed checkout owners on request and refreshes the full breakdown", async () => {
+      const view = openArchive([
+        kept,
+        createWorkspace({ id: "shared", taskIsolation: "none" }),
+        createWorkspace({ id: "gone", transcriptOnly: true }),
+        createWorkspace({ id: "folded", parentWorkspaceId: kept.id }),
+      ]);
+      expect(getStorageStatusesMock).not.toHaveBeenCalled();
+      getStorageStatusesMock.mockResolvedValueOnce({
+        kept: {
+          status: "ok",
+          apparentBytes: 2097152,
+          allocatedBytes: 1048576,
+          privateBytes: 262144,
+          sharedBytes: 786432,
+          reclaimableEstimateBytes: 131072,
+          cloneDetection: "apfs",
+        },
+      });
+      view.measure();
+      expect(getStorageStatusesMock.mock.calls[0][0]).toEqual({ workspaceIds: [kept.id] });
+      const region = view.getByRole("region", { name: "Archived workspaces" });
+      await waitFor(() => expect(region.textContent).toContain("2.0MB"));
+      for (const value of ["1.0MB", "256.0KB", "768.0KB", "128.0KB"]) {
+        expect(region.textContent).toContain(value);
+      }
+      getStorageStatusesMock.mockResolvedValueOnce({ kept: { status: "ok", allocatedBytes: 0 } });
+      view.refresh();
+      await waitFor(() => expect(region.textContent).toContain("0B"));
+      expect(region.textContent).not.toContain("128.0KB");
+      expect(region.textContent).toMatch(/unavailable/i);
+    });
+
+    test("reports measurement failures and lets the user retry unsupported or missing results", async () => {
+      getStorageStatusesMock.mockRejectedValueOnce(new Error("scan interrupted"));
+      const view = openArchive();
+      view.measure();
+      await waitFor(() =>
+        expect(view.getByRole("alert").textContent).toContain("scan interrupted")
+      );
+      getStorageStatusesMock.mockResolvedValueOnce({ kept: { status: "unsupported" } });
+      view.refresh();
+      await waitFor(() => expect(view.getByText(/cannot be measured/i)).toBeTruthy());
+      expect(view.queryByRole("alert")).toBeNull();
+      getStorageStatusesMock.mockResolvedValueOnce({});
+      view.refresh();
+      await waitFor(() => expect(view.getByText(/unavailable/i)).toBeTruthy());
+    });
+
+    test("collapsing aborts a scan and late results cannot repopulate a reopened archive", async () => {
+      const scan = Promise.withResolvers<Record<string, WorkspaceStorageInfo>>();
+      getStorageStatusesMock.mockReturnValueOnce(scan.promise);
+      const view = openArchive();
+      view.measure();
+      const signal = getStorageStatusesMock.mock.calls[0][1]?.signal;
+      expect(signal?.aborted).toBe(false);
+      expect(view.getByRole("status").textContent).toMatch(/measuring/i);
+      fireEvent.click(view.getByLabelText("Collapse archived workspaces"));
+      expect(signal?.aborted).toBe(true);
+      fireEvent.click(view.getByLabelText("Expand archived workspaces"));
+      await act(async () => {
+        scan.resolve({ kept: { status: "ok", allocatedBytes: 1048576 } });
+        await scan.promise;
+      });
+      expect(view.queryByText("1.0MB")).toBeNull();
+      expect(getStorageStatusesMock).toHaveBeenCalledTimes(1);
+      view.measure();
+      const nextSignal = getStorageStatusesMock.mock.calls[1][1]?.signal;
+      view.unmount();
+      expect(nextSignal?.aborted).toBe(true);
+    });
+
+    test("a row lost during confirmation cannot clean a stale or folded checkout", async () => {
+      const answer = Promise.withResolvers<boolean>();
+      confirmMock.mockReturnValueOnce(answer.promise);
+      const view = openArchive();
+      fireEvent.click(view.getByLabelText(/Clean generated outputs/));
+      expect(confirmMock).toHaveBeenCalledTimes(1);
+      const parent = createWorkspace({ id: "parent", transcriptOnly: true });
+      view.setRows([parent, { ...kept, parentWorkspaceId: parent.id }]);
+      await act(async () => {
+        answer.resolve(true);
+        await answer.promise;
+      });
+      expect(runCleanupMock).not.toHaveBeenCalled();
+      expect(view.queryByLabelText(/Clean generated outputs/)).toBeNull();
+      expect(view.queryByRole("button", { name: "Measure storage" })).toBeNull();
+    });
+
+    test("cleanup blocks repeat actions and invalidates a size without starting another scan", async () => {
+      confirmMock.mockResolvedValue(true);
+      getStorageStatusesMock.mockResolvedValueOnce({
+        kept: { status: "ok", allocatedBytes: 1048576 },
+      });
+      const cleanupResult = Promise.withResolvers<Result<{ ran: boolean }>>();
+      runCleanupMock.mockReturnValueOnce(cleanupResult.promise);
+      const view = openArchive();
+      view.measure();
+      await waitFor(() => expect(view.getByText("1.0MB")).toBeTruthy());
+      const button = view.getByLabelText(/Clean generated outputs/) as HTMLButtonElement;
+      fireEvent.click(button);
+      await waitFor(() => expect(button.disabled).toBe(true));
+      fireEvent.click(button);
+      expect(runCleanupMock).toHaveBeenCalledTimes(1);
+      cleanupResult.resolve({ success: true, data: { ran: true } });
+      await waitFor(() => expect(button.disabled).toBe(false));
+      expect(view.queryByText("1.0MB")).toBeNull();
+      expect(getStorageStatusesMock).toHaveBeenCalledTimes(1);
+    });
+
+    test("runs the cleanup only after the confirm dialog, and cancelling never calls it", async () => {
+      const view = openArchive();
+      const button = view.getByLabelText(`Clean generated outputs for workspace ${kept.name}`);
+      fireEvent.click(button);
+
+      // The dialog names the trust-relevant fact: the hook is project code.
+      await waitFor(() => expect(confirmMock).toHaveBeenCalledTimes(1));
+      const [dialogOptions] = confirmMock.mock.calls[0] as unknown as [
+        { title: string; description: string },
+      ];
+      expect(dialogOptions.title).toContain("cleanup hook");
+      expect(dialogOptions.description).toContain(".xum/cleanup");
+
+      // Cancelled: no hook ran, and the row is not marked cleaning.
+      expect(runCleanupMock).not.toHaveBeenCalled();
+
+      confirmMock.mockResolvedValue(true);
+      fireEvent.click(button);
+      await waitFor(() => expect(runCleanupMock).toHaveBeenCalledWith({ workspaceId: kept.id }));
+    });
+
+    test("reports when a cleanup finds no hooks to run", async () => {
+      confirmMock.mockResolvedValue(true);
+      runCleanupMock.mockResolvedValueOnce({ success: true, data: { ran: false } });
+      const view = openArchive();
+      fireEvent.click(view.getByLabelText(/Clean generated outputs/));
+      const alert = await waitFor(() => view.getByRole("alert"));
+      expect(alert.textContent).toContain("No .xum/cleanup hooks ran for this workspace");
+    });
+
+    test("shows an error when a cleanup fails", async () => {
+      confirmMock.mockResolvedValue(true);
+      runCleanupMock.mockResolvedValueOnce({ success: false, error: "gate refused" });
+      const view = openArchive();
+      fireEvent.click(view.getByLabelText(/Clean generated outputs/));
+      const alert = await waitFor(() => view.getByRole("alert"));
+      expect(alert.textContent).toContain("Failed to clean workspace");
+      expect(alert.textContent).toContain("gate refused");
     });
   });
 });

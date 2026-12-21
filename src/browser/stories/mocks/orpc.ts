@@ -99,6 +99,7 @@ import type {
   CoderWorkspace,
 } from "@/common/orpc/schemas/coder";
 import type { CoderWorkspaceArchiveBehavior } from "@/common/config/coderArchiveBehavior";
+import { resolveWorktreeCleanupMode } from "@/common/config/worktreeCleanupMode";
 import type { WorktreeArchiveBehavior } from "@/common/config/worktreeArchiveBehavior";
 import {
   normalizeUserPreferences,
@@ -2070,6 +2071,22 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
           return Promise.resolve({ success: true as const, data: undefined });
         },
       },
+      idleCleanup: {
+        get: ({ projectPath }: { projectPath: string }) => {
+          const project = projects.get(projectPath);
+          return Promise.resolve({
+            hours: project?.idleCleanupHours ?? null,
+            mode: resolveWorktreeCleanupMode(project?.worktreeCleanupMode),
+          });
+        },
+        set: (input: Parameters<APIClient["projects"]["idleCleanup"]["set"]>[0]) => {
+          const project = projects.get(input.projectPath);
+          if (!project) return Promise.resolve({ success: false, error: "Project not found" });
+          project.idleCleanupHours = input.hours;
+          project.worktreeCleanupMode = input.mode;
+          return Promise.resolve({ success: true, data: undefined });
+        },
+      },
       idleCompaction: {
         get: (input: { projectPath: string }) =>
           Promise.resolve({ hours: options.idleCompactionHours?.get(input.projectPath) ?? null }),
@@ -2097,6 +2114,8 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
       preflightArchive: () => Promise.resolve({ success: true, data: { kind: "ready" as const } }),
       archive: () => Promise.resolve({ success: true }),
       unarchive: () => Promise.resolve({ success: true }),
+      runCleanup: () => Promise.resolve({ success: true, data: { ran: false, skipped: true } }),
+      getStorageStatuses: () => Promise.resolve({}),
       // Goal mocks: storybook stories don't drive lifecycle, but mounted
       // settings/right-sidebar goal surfaces read current goal state.
       getGoal: () => Promise.resolve({ goal: null }),

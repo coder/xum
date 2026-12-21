@@ -270,6 +270,24 @@ extension DemoServer {
         case "workspace/preflightArchive": return exists ? .success(["kind": "ready"]) : Self.workspaceNotFound
         case "workspace/archive": return edit(id, reply: .success(["kind": "archived"])) { $0.setting("archivedAt", .string(Self.nowISO())) }
         case "workspace/unarchive": return edit(id) { $0.setting("unarchivedAt", .string(Self.nowISO())) }
+        case "workspace/runCleanup":
+            // The demo's fixtures have no .xum/cleanup hooks, so every cleanup skips.
+            guard let workspace = id.flatMap(state.workspace) else { return Self.workspaceNotFound }
+            guard DemoState.isArchived(workspace), Workspace.ownsWorktree(workspace) else {
+                return .failure("Cleanup requires an archived worktree")
+            }
+            return .success(["ran": false, "skipped": true])
+        case "workspace/getStorageStatuses":
+            guard let ids = body?["workspaceIds"]?.array else { return .badRequest }
+            var statuses: [String: JSONValue] = [:]
+            for id in ids.compactMap(\.string) {
+                guard let workspace = state.workspace(id) else { statuses[id] = ["status": "missing"]; continue }
+                statuses[id] = Workspace.ownsWorktree(workspace)
+                    ? ["status": "ok", "allocatedBytes": 48_234_496, "apparentBytes": 50_266_112, "privateBytes": 39_845_888,
+                       "sharedBytes": 8_388_608, "reclaimableEstimateBytes": 39_845_888]
+                    : ["status": "unsupported"]
+            }
+            return .ok(.object(statuses))
         case "workspace/remove": return remove(id)
         case "workspace/clearQueue": return clearQueue(id)
         case "workspace/setQueuedMessageDispatchMode": return exists ? .success(false) : Self.workspaceNotFound

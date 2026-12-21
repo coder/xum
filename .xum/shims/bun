@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+shim_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# Shells and subprocesses can inherit more than one checkout's shims.
+real_bun=""
+while IFS= read -r candidate; do
+  [[ "$candidate" == */.xum/shims/bun || "$candidate" -ef "$0" ]] && continue
+  real_bun="$candidate"
+  break
+done < <(type -ap bun)
+if [[ -z "$real_bun" ]]; then
+  echo "xum bun shim: no real bun found on PATH" >&2
+  exit 127
+fi
+
+if [[ "${XUM_DEPS_PROVISIONING:-}" == 1 || "${XUM_DISABLE_PROJECT_AUTOMATION:-}" == 1 ]]; then
+  exec "$real_bun" "$@"
+fi
+case "${1:-}" in
+  -e | --eval | --eval=* | -p | --print | --print=*) ;;
+  '' | -* | help | pm | info | outdated | audit | completions | upgrade | init | create) exec "$real_bun" "$@" ;;
+esac
+for arg in "$@"; do
+  case "$arg" in
+    --help | -h | --cwd | --cwd=* | --global | -g) exec "$real_bun" "$@" ;;
+  esac
+done
+root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [[ -z "$root" || ! "$root/.xum/shims" -ef "$shim_dir" ]]; then
+  exec "$real_bun" "$@"
+fi
+case "$1" in
+  install | i | add | remove | rm | update | link | unlink | patch | publish)
+    exec "$shim_dir/provision-deps.sh" lock-exec "$real_bun" "$@" ;;
+esac
+"$shim_dir/provision-deps.sh" provision
+exec "$real_bun" "$@"

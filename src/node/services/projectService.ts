@@ -1,4 +1,9 @@
 import { SecretsStore, type Config, type ProjectConfig, type ProjectsConfig } from "@/node/config";
+import {
+  DEFAULT_WORKTREE_CLEANUP_MODE,
+  resolveWorktreeCleanupMode,
+  type WorktreeCleanupMode,
+} from "@/common/config/worktreeCleanupMode";
 import { clearRemoteProjectPluginSnapshots } from "@/node/services/agentPlugins/remoteProjectPlugins";
 import { formatSshEndpoint } from "@/common/utils/ssh/formatSshEndpoint";
 import { SSH_PROTOCOL_SCHEMES } from "@/constants/git";
@@ -2135,6 +2140,54 @@ export class ProjectService {
     } catch (error) {
       const message = getErrorMessage(error);
       return Err(`Failed to set idle compaction hours: ${message}`);
+    }
+  }
+
+  /**
+   * Get the kept-worktree cleanup policy for a project.
+   * `hours` is null when the idle trigger is disabled; `mode` always resolves to a concrete
+   * value (legacy configs without the field read as "manual").
+   */
+  getIdleCleanupPolicy(projectPath: string): { hours: number | null; mode: WorktreeCleanupMode } {
+    try {
+      const config = this.config.loadConfigOrDefault();
+      const project = config.projects.get(projectPath);
+      return {
+        hours: project?.idleCleanupHours ?? null,
+        mode: resolveWorktreeCleanupMode(project?.worktreeCleanupMode),
+      };
+    } catch (error) {
+      log.error("Failed to get idle cleanup policy:", error);
+      return { hours: null, mode: DEFAULT_WORKTREE_CLEANUP_MODE };
+    }
+  }
+
+  /**
+   * Set the kept-worktree cleanup policy for a project.
+   * `hours` null disables the idle trigger; `mode` picks when cleanup runs automatically.
+   */
+  async setIdleCleanupPolicy(
+    projectPath: string,
+    hours: number | null,
+    mode: WorktreeCleanupMode
+  ): Promise<Result<void>> {
+    try {
+      // Mutate inside the serialized editConfig transform, re-finding the project from
+      // FRESH config: persisting a pre-read snapshot loses concurrent config edits.
+      let result: Result<void> = Err(`Project not found: ${projectPath}`);
+      await this.config.editConfig((freshConfig) => {
+        const project = freshConfig.projects.get(projectPath);
+        if (project) {
+          project.idleCleanupHours = hours;
+          project.worktreeCleanupMode = mode;
+          result = Ok(undefined);
+        }
+        return freshConfig;
+      });
+      return result;
+    } catch (error) {
+      const message = getErrorMessage(error);
+      return Err(`Failed to set idle cleanup policy: ${message}`);
     }
   }
 

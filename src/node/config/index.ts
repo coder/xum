@@ -5338,6 +5338,7 @@ export class Config {
               pinnedAt: workspace.pinnedAt,
               projects: workspaceProjects,
               subProjectPath: workspace.subProjectPath,
+              cleanupStatus: workspace.cleanupStatus,
             };
 
             // Migrate missing createdAt to config for next load
@@ -5651,6 +5652,7 @@ export class Config {
               pinnedAt: workspace.pinnedAt,
               projects: workspaceProjects,
               subProjectPath: workspace.subProjectPath,
+              cleanupStatus: workspace.cleanupStatus,
             };
 
             // Save to config for next load

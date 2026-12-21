@@ -1664,6 +1664,14 @@ final class ChatStore: ChatReplay {
         }
     }
 
+    func setIdleCleanup(hours: Int?, projectPath: String, typed: String) async {
+        await runCommand(typed: typed) {
+            let c = try CompactionSettings.setIdleCleanup(projectPath, hours: hours, mode: hours == nil ? .manual : .idle)
+            _ = try await call(c.procedure, c.body)
+            return hours.map { "Idle cleanup set to \($0) hours" } ?? "Idle cleanup disabled"
+        }
+    }
+
     /// /heartbeat: turning it off keeps the saved interval, and the saved message is sent back
     /// so the set does not drop it.
     func setHeartbeat(minutes: Int?, typed: String) async {

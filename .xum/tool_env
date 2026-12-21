@@ -181,13 +181,20 @@ xum_use_pinned_bun() {
 	echo "warning: bun on PATH is not the pinned ${pin} (.tool-versions); run 'mise install bun@${pin}'" >&2
 }
 xum_use_pinned_bun
-unset xum_checkout_root
 
 if [[ -n "${XUM_VENDORED_BIN_DIR:-}" ]]; then
 	export PATH="${XUM_VENDORED_BIN_DIR}:${PATH}"
 elif [[ -d "${HOME}/.xum/bin" ]]; then
 	export PATH="${HOME}/.xum/bin:${PATH}"
 fi
+
+# Use only the checkout whose trusted tool_env was sourced, not the main project's
+# shims or another repository the shell happens to visit.
+if [[ -n "$xum_checkout_root" && "${BASH_SOURCE[0]}" -ef "$xum_checkout_root/.xum/tool_env" &&
+	-x "$xum_checkout_root/.xum/shims/bun" && "${XUM_DISABLE_PROJECT_AUTOMATION:-}" != 1 ]]; then
+	export PATH="$xum_checkout_root/.xum/shims:$PATH"
+fi
+unset xum_checkout_root
 
 run_and_report() {
 	local step_name="${1:-}"

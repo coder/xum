@@ -8,7 +8,27 @@ import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import { log } from "@/node/services/log";
 import * as disposableExec from "@/node/utils/disposableExec";
 import { GIT_NO_HOOKS_ENV } from "@/node/utils/gitNoHooksEnv";
-import { createWorktreeArchiveHook } from "./worktreeLifecycleHooks";
+import {
+  createKeptWorktreeArchiveCleanupHook,
+  createWorktreeArchiveHook,
+} from "./worktreeLifecycleHooks";
+
+describe("createKeptWorktreeArchiveCleanupHook", () => {
+  it("never cleans deleted or snapshotted checkouts, even after a settings flip to keep", async () => {
+    const workspaceMetadata = createWorkspaceMetadata();
+    const cleanupForArchivedWorkspace = mock(() => Promise.resolve());
+    const hook = createKeptWorktreeArchiveCleanupHook({
+      getWorktreeArchiveBehavior: () => "keep",
+      cleanupForArchivedWorkspace,
+    });
+    for (const worktreeArchiveBehavior of ["delete", "snapshot"] as const) {
+      await hook({ workspaceId: workspaceMetadata.id, workspaceMetadata, worktreeArchiveBehavior });
+    }
+    expect(cleanupForArchivedWorkspace).not.toHaveBeenCalled();
+    await hook({ workspaceId: workspaceMetadata.id, workspaceMetadata });
+    expect(cleanupForArchivedWorkspace).toHaveBeenCalledTimes(1);
+  });
+});
 
 // eslint-disable-next-line @typescript-eslint/no-empty-function
 const noop = () => {};

@@ -78,3 +78,26 @@ export function createWorktreeArchiveHook(options: {
     return Ok(undefined);
   };
 }
+
+export function createKeptWorktreeArchiveCleanupHook(options: {
+  getWorktreeArchiveBehavior: () => WorktreeArchiveBehavior;
+  cleanupForArchivedWorkspace: (workspaceId: string, metadata: WorkspaceMetadata) => Promise<void>;
+}): AfterArchiveHook {
+  return async ({
+    workspaceId,
+    deferredCleanup,
+    workspaceMetadata,
+    worktreeArchiveBehavior,
+  }): Promise<Result<void>> => {
+    // Same behavior snapshot the deletion decision used; a kept archive may clean, a delete or
+    // snapshot archive must not touch a checkout that is being removed or captured.
+    const behavior = worktreeArchiveBehavior ?? options.getWorktreeArchiveBehavior();
+    if (shouldDeleteWorktreeOnArchive(behavior)) {
+      return Ok(undefined);
+    }
+    const cleanup = () => options.cleanupForArchivedWorkspace(workspaceId, workspaceMetadata);
+    if (deferredCleanup) deferredCleanup.push(cleanup);
+    else await cleanup();
+    return Ok(undefined);
+  };
+}

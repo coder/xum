@@ -7,6 +7,10 @@ import { z } from "zod";
 import { MCP_ICON_LIMITS } from "../../constants/mcpIcon";
 import { CODER_ARCHIVE_BEHAVIORS } from "@/common/config/coderArchiveBehavior";
 import { WORKTREE_ARCHIVE_BEHAVIORS } from "@/common/config/worktreeArchiveBehavior";
+import {
+  MAX_IDLE_CLEANUP_HOURS,
+  WORKTREE_CLEANUP_MODES,
+} from "@/common/config/worktreeCleanupMode";
 import { HEARTBEAT_MAX_INTERVAL_MS, HEARTBEAT_MIN_INTERVAL_MS } from "@/constants/heartbeat";
 import { DEFAULT_GOAL_DEFAULTS } from "@/constants/goals";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
@@ -157,6 +161,7 @@ import {
   WorkspaceActivitySnapshotSchema,
   WorkspaceGoalDefaultsOverrideSchema,
   WorkspaceHeartbeatSettingsSchema,
+  WorkspaceStorageInfoSchema,
 } from "./workspace";
 import { WorkspaceAgentAISettingsSchema, WorkspaceAISettingsSchema } from "./workspaceAiSettings";
 import {
@@ -1172,6 +1177,23 @@ export const projects = {
       output: ResultSchema(z.void(), z.string()),
     },
   },
+  idleCleanup: {
+    get: {
+      input: z.object({ projectPath: z.string() }),
+      output: z.object({
+        hours: z.number().nullable(),
+        mode: z.enum(WORKTREE_CLEANUP_MODES),
+      }),
+    },
+    set: {
+      input: z.object({
+        projectPath: z.string(),
+        hours: z.number().int().min(1).max(MAX_IDLE_CLEANUP_HOURS).nullable(),
+        mode: z.enum(WORKTREE_CLEANUP_MODES),
+      }),
+      output: ResultSchema(z.void(), z.string()),
+    },
+  },
   subProjects: {
     assignWorkspace: {
       input: z.object({
@@ -2042,6 +2064,17 @@ export const workspace = {
   deleteWorktree: {
     input: z.object({ workspaceId: z.string() }),
     output: ResultSchema(z.void(), z.string()),
+  },
+  runCleanup: {
+    input: z.object({ workspaceId: z.string() }),
+    output: ResultSchema(
+      z.object({ ran: z.boolean(), skipped: z.boolean().optional() }),
+      z.string()
+    ),
+  },
+  getStorageStatuses: {
+    input: z.object({ workspaceIds: z.array(z.string()) }),
+    output: z.record(z.string(), WorkspaceStorageInfoSchema),
   },
   stopRuntime: {
     input: z.object({ workspaceId: z.string() }),

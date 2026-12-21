@@ -1095,7 +1095,7 @@ export abstract class LocalBaseRuntime implements Runtime {
         loggers.stdout.flush();
         loggers.stderr.flush();
 
-        initLogger.logComplete(aborted || abortSignal?.aborted ? EXIT_CODE_ABORTED : (code ?? 0));
+        initLogger.logComplete(aborted || abortSignal?.aborted ? EXIT_CODE_ABORTED : (code ?? -1));
         resolve();
       });
 

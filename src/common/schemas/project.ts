@@ -16,6 +16,7 @@ import {
   UNRELATED_WORKSPACE_CONSENT_DESCRIPTION,
   TaskOutputSchemaFieldSchema,
   WorkflowTaskMetadataSchema,
+  WorkspaceCleanupStatusSchema,
   WorkspaceGoalDefaultsOverrideSchema,
   WorkspaceHeartbeatSettingsSchema,
 } from "@/common/orpc/schemas/workspace";
@@ -26,6 +27,10 @@ import {
 import { OpenAIReasoningModeSchema, ThinkingLevelSchema } from "@/common/types/thinking";
 import { BackgroundWorkAttentionPolicySchema } from "@/common/types/backgroundWorkAttention";
 import { z } from "zod";
+import {
+  MAX_IDLE_CLEANUP_HOURS,
+  WORKTREE_CLEANUP_MODES,
+} from "@/common/config/worktreeCleanupMode";
 import { ServiceTierSchema } from "../config/schemas/providersConfig";
 
 import { RuntimeEnablementIdSchema } from "./ids";
@@ -456,6 +461,11 @@ export const WorkspaceConfigSchema = z.object({
     description:
       "Durable restore metadata captured before archive-time worktree deletion. Present only while an archived snapshot is awaiting restore.",
   }),
+  cleanupStatus: WorkspaceCleanupStatusSchema,
+  workspaceIdleCleanupMarkedAt: z.string().optional().meta({
+    description:
+      "ISO 8601 timestamp of the last idle-cleanup run for this archived kept worktree. Bounds the idle scheduler to one cleanup per idle period (restart-safe).",
+  }),
   projects: z.array(ProjectRefSchema).optional(),
   subProjectPath: z.string().optional().meta({
     description:
@@ -497,6 +507,14 @@ export const ProjectConfigSchema = z.object({
   idleCompactionHours: z.number().min(1).nullable().optional().meta({
     description:
       "Hours of inactivity before auto-compacting workspaces. null/undefined = disabled.",
+  }),
+  idleCleanupHours: z.number().int().min(1).max(MAX_IDLE_CLEANUP_HOURS).nullable().optional().meta({
+    description:
+      "Hours of inactivity before running the project's .xum/cleanup hook on archived kept worktrees. null/undefined = disabled.",
+  }),
+  worktreeCleanupMode: z.enum(WORKTREE_CLEANUP_MODES).nullable().optional().meta({
+    description:
+      'When the project\'s .xum/cleanup hook runs on archived kept worktrees. null/undefined = "manual" (only the explicit action).',
   }),
   runtimeEnablement: RuntimeEnablementOverridesSchema.optional().meta({
     description: "Runtime enablement overrides (store `false` only to keep config.json minimal)",
