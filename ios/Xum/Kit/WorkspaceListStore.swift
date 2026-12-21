@@ -896,14 +896,16 @@ final class WorkspaceListStore {
         }
     }
 
-    /// The metadata stream publishes both new pin times. Leave the rows alone until then so a
-    /// refused move needs no rollback, and a stale menu cannot move an already reordered pair.
-    func movePinned(_ id: String, before otherID: String) async throws {
-        guard let first = workspace(id), let second = workspace(otherID), first.isPinned, second.isPinned,
-              Self.pinnedOrder(second, first), !pinning.contains(id), !pinning.contains(otherID) else { return }
-        pinning.formUnion([id, otherID])
-        defer { pinning.subtract([id, otherID]) }
-        try await actions.reorderPinned([id, otherID])
+    /// A pin may disappear while the user is arranging the others. Never re-pin it or include
+    /// newly arrived chats that were not part of the edit.
+    func reorderPinned(_ ids: [String]) async throws {
+        let live = Set(workspaces.filter(\.isPinned).map(\.id))
+        let order = ids.filter(live.contains)
+        guard order.count > 1 else { return }
+        guard pinning.isDisjoint(with: order) else { throw APIError.rejected("A pin change is still in progress.") }
+        pinning.formUnion(order)
+        defer { pinning.subtract(order) }
+        try await actions.reorderPinned(order)
     }
 
     /// useArchiveWorkspaceConfirmation.requestArchive's preflight; nil while an archive of the

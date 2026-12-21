@@ -61,7 +61,7 @@ struct DemoBreadthTests {
         let second = "9d03f6a1be"
         try await list.actions.setPinned(second, true)
         await demoWait { list.workspace(second)?.isPinned == true }
-        try await list.movePinned(second, before: workspaceId)
+        try await list.reorderPinned([second, workspaceId])
         func pins() -> [String] {
             list.listSections.first { $0.projectPath == project }?.items.filter(\.isPinned).map(\.id) ?? []
         }
