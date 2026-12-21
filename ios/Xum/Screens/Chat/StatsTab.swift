@@ -13,10 +13,10 @@ struct StatsTab: View {
     @Environment(AppModel.self) private var model
     @State private var closeSideChatError: String?
 
-    private var contextModel: String? { store.contextModel ?? chat?.lastModel }
+    /// The model of the context window and the compaction threshold.
+    private var contextModel: String? { chat?.contextModel(selected: composerModel) ?? composerModel ?? store.contextModel }
     /// The model whose tokenizer counts the breakdown: the last request's, else the composer's.
-    private var breakdownModel: String? { contextModel ?? composerModel }
-    private var thresholdModel: String? { (chat?.isStreaming == true ? chat?.lastModel : nil) ?? composerModel ?? contextModel }
+    private var breakdownModel: String? { store.contextModel ?? chat?.lastModel ?? composerModel }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -30,7 +30,7 @@ struct StatsTab: View {
                 }
             }
             InfoSection(title: "Compaction") {
-                CompactionSettingsCard(model: thresholdModel, projectPath: workspace?.projectPath, workspaceId: store.workspaceId)
+                CompactionSettingsCard(model: contextModel, projectPath: workspace?.projectPath, workspaceId: store.workspaceId)
             }
             if let state = store.postCompaction, !state.isEmpty {
                 InfoSection(title: "Kept after compaction") {

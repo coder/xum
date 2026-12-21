@@ -22,7 +22,7 @@ struct ModelsSettingsView: View {
         ServerSettingsPage(title: "Models", load: { await providers.load(model.serverSettings) }) { s in
             let config = providers.providers
             let custom = ModelSettings.customRows(config).filter { ModelSettings.matches(filter, $0, config) }
-            let builtIn = ModelSettings.builtInRows().filter { ModelSettings.matches(filter, $0, config) }
+            let builtIn = ModelSettings.builtInRows(model.builtInModels).filter { ModelSettings.matches(filter, $0, config) }
             let page = ModelSettings.page(custom, customPage)
             Section {
                 HStack(spacing: 8) {
@@ -166,7 +166,7 @@ struct ModelDetailView: View {
     private var s: ServerSettingsStore { model.serverSettings }
 
     private var row: ModelSettings.Row? {
-        let rows = isCustom ? ModelSettings.customRows(providers.providers) : ModelSettings.builtInRows()
+        let rows = isCustom ? ModelSettings.customRows(providers.providers) : ModelSettings.builtInRows(model.builtInModels)
         return rows.first { $0.fullId == fullId }
     }
 

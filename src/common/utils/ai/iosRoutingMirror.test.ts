@@ -32,7 +32,7 @@ describe("iOS routing and reasoning-mode mirrors", () => {
 
   test("model aliases match MODEL_ABBREVIATIONS", () => {
     const pairs = quoted(
-      swiftBlock(routing, /static let aliases: \[String: String\] = \[([\s\S]*?)\n {4}\]/)
+      swiftBlock(routing, /static let compiledAliases: \[String: String\] = \[([\s\S]*?)\n {4}\]/)
     );
     const ios = Object.fromEntries(
       Array.from({ length: pairs.length / 2 }, (_, i) => [pairs[2 * i], pairs[2 * i + 1]])

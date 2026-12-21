@@ -20,7 +20,7 @@ struct AppModelModelsTests {
 
     private static let aConfig = #"{"defaultModel":"openai:gpt-6-luna","hiddenModels":["anthropic:claude-haiku-5-5"],"userPreferences":{"ai":{"globalDefaults":{"agentId":" Plan "}}}}"#
 
-    private func model(_ aProviders: Reply = Reply(), aConfig: Reply = Reply(AppModelModelsTests.aConfig)) -> AppModel {
+    private func model(_ aProviders: Reply = Reply(), aConfig: Reply = Reply(AppModelModelsTests.aConfig), aCatalog: String? = nil) -> AppModel {
         let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
         try? Data(Self.two.utf8).write(to: file)
         let secrets = MemorySecrets()
@@ -30,6 +30,7 @@ struct AppModelModelsTests {
             let url = req.url?.absoluteString ?? ""
             if url == "http://a.test/api/providers/getConfig" { return (200, aProviders.body) }
             if url == "http://b.test/api/providers/getConfig" { return (200, "{}") }
+            if url == "http://a.test/api/providers/searchModelCatalog", let aCatalog { return (200, aCatalog) }
             if url == "http://a.test/api/config/getConfig" {
                 return (200, aConfig.body)
             }
@@ -73,6 +74,19 @@ struct AppModelModelsTests {
         #expect(await m.loadModels())
         #expect(m.modelsLoaded)
         #expect(m.defaultModel != "openai:gpt-6-luna")
+    }
+
+    /// B has no catalog route: `/opus` there must not send the model A gave that alias.
+    @Test func switchingServersDropsThePreviousServersAliases() async {
+        await ModelInfo.$shared.withValue(ModelInfo()) {
+            let m = model(aCatalog: #"{"models":[{"id":"anthropic:claude-opus-9","provider":"anthropic","providerModelId":"claude-opus-9","contextWindowTokens":2000000,"builtIn":true,"aliases":["opus"]}]}"#)
+            #expect(await m.loadModels())
+            #expect(ModelIdentity.normalizeModelInput("opus") == "anthropic:claude-opus-9")
+            m.switchServer("b")
+            #expect(await m.loadModels())
+            #expect(ModelIdentity.normalizeModelInput("opus") == ModelIdentity.compiledAliases["opus"])
+            #expect(ModelName.knownContextWindow("anthropic:claude-opus-9") == 2_000_000)
+        }
     }
 
     @Test func composerLeavesHiddenModelsBehindShowAll() async {

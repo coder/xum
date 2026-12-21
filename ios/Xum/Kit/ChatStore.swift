@@ -838,6 +838,10 @@ final class ChatStore: ChatReplay {
         questionCollapsedOver = QuestionCardExpansion.isExpanded(collapsedOver: questionCollapsedOver, openRowIds: open) ? open : nil
     }
 
+    /// The model the context meter measures against, as the web's: the running turn's, else the one
+    /// the next turn will use. The last finished turn's can be neither after a model switch.
+    func contextModel(selected: String?) -> String? { (isStreaming ? lastModel : nil) ?? selected ?? lastModel }
+
     var lastModel: String? { structuralMessages.last(where: { $0.role == .assistant && $0.model != nil })?.model }
 
     func start() {

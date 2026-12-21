@@ -19,7 +19,12 @@ enum ThinkingPolicy {
 
     /// Levels the model accepts, ordered off, low, medium, high, xhigh, max. Never empty.
     static func allowedLevels(for modelId: String) -> [ThinkingLevel] {
-        explicitPolicy(modelId) ?? defaultPolicy
+        serverLevels(modelId) ?? explicitPolicy(modelId) ?? defaultPolicy
+    }
+
+    private static func serverLevels(_ modelId: String) -> [ThinkingLevel]? {
+        let levels = ModelInfo.shared.facts.thinkingLevels[ModelIdentity.normalizeToCanonical(modelId)]?.compactMap(ThinkingLevel.init)
+        return levels?.isEmpty == false ? levels : nil
     }
 
     /// The level to use when `level` is not allowed for the model: above the model's
@@ -57,7 +62,9 @@ enum ThinkingPolicy {
     }
 
     /// policy.ts hasExplicitThinkingPolicy over an already-resolved metadata model.
-    static func hasExplicitPolicy(_ modelId: String) -> Bool { explicitPolicy(modelId) != nil }
+    static func hasExplicitPolicy(_ modelId: String) -> Bool {
+        explicitPolicy(modelId) != nil || serverLevels(modelId).map { $0 != defaultPolicy } == true
+    }
 
     /// policy.ts getDefaultMinimumThinkingLevel over an already-resolved metadata model.
     static func defaultMinimum(_ modelId: String) -> ThinkingLevel {
@@ -86,7 +93,8 @@ enum ThinkingPolicy {
         let isOpenAI = lower.hasPrefix("openai:")
             || lower.replacingOccurrences(of: "^[a-z0-9_-]+:\\s*", with: "", options: .regularExpression).hasPrefix("openai/")
         let xhigh: Bool
-        if openaiSupportsNativeMaxEffort(bare) {
+        let served = serverLevels(model) ?? []
+        if openaiSupportsNativeMaxEffort(bare) || (served.contains(.xhigh) && served.contains(.max)) {
             xhigh = level == .xhigh
         } else if isOpenAI {
             xhigh = true

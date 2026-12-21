@@ -51,7 +51,8 @@ final class ChatViewModel {
         var providers = try? await settings.perform(ProviderCalls.getConfig)
         guard choices === model.composerChoices else { return false }
         do {
-            switch SlashCommands.modelSet(id, providers: providers, providersLoadFailed: providers == nil) {
+            switch SlashCommands.modelSet(id, providers: providers, providersLoadFailed: providers == nil,
+                                          builtIns: model.builtInModels) {
             case .refuse(let reason): throw APIError.rejected(reason)
             case .apply(let save):
                 if let save {

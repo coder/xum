@@ -5,7 +5,7 @@
  * provider model ID.
  */
 
-import { KNOWN_MODELS } from "@/common/constants/knownModels";
+import { DEFAULT_MODEL, KNOWN_MODELS } from "@/common/constants/knownModels";
 import { PROVIDER_DISPLAY_NAMES, isValidProvider } from "@/common/constants/providers";
 import type {
   ModelCatalogEntry,
@@ -13,6 +13,7 @@ import type {
   ModelCatalogSearchResult,
 } from "@/common/orpc/types";
 import { formatModelDisplayName } from "@/common/utils/ai/modelDisplay";
+import { getThinkingPolicyForModel } from "@/common/utils/thinking/policy";
 import { listModelCatalogIds } from "./modelCatalog";
 import modelsData from "./models.json";
 import { PROVIDER_KEY_ALIASES, PROVIDER_KEY_FALLBACKS, getModelStats } from "./modelStats";
@@ -66,6 +67,18 @@ const BUILT_IN_BY_ID = new Map<string, (typeof KNOWN_MODELS)[keyof typeof KNOWN_
   Object.values(KNOWN_MODELS).map((model) => [model.id, model])
 );
 
+function describeBuiltIn(
+  id: string
+): Pick<ModelCatalogEntry, "builtIn" | "aliases" | "thinkingLevels"> {
+  const model = BUILT_IN_BY_ID.get(id);
+  if (model === undefined) return { builtIn: false };
+  return {
+    builtIn: true,
+    aliases: model.aliases ?? [],
+    thinkingLevels: [...getThinkingPolicyForModel(id)],
+  };
+}
+
 let cachedIndex: IndexedCatalogEntry[] | undefined;
 
 function getCatalogIndex(): IndexedCatalogEntry[] {
@@ -87,9 +100,9 @@ function getCatalogIndex(): IndexedCatalogEntry[] {
       continue;
     }
     seen.add(id);
-    const builtIn = BUILT_IN_BY_ID.get(id);
+    const builtIn = describeBuiltIn(id);
     const maxInputTokens = getModelStats(id)?.max_input_tokens ?? 0;
-    const names = [id, providerModelId, ...(builtIn?.aliases ?? [])].map((name) =>
+    const names = [id, providerModelId, ...(builtIn.aliases ?? [])].map((name) =>
       name.toLowerCase()
     );
     const displayNames = [
@@ -102,7 +115,7 @@ function getCatalogIndex(): IndexedCatalogEntry[] {
         provider,
         providerModelId,
         contextWindowTokens: maxInputTokens > 0 ? maxInputTokens : null,
-        builtIn: builtIn !== undefined,
+        ...builtIn,
       },
       fields: [...names, provider, ...displayNames.map((name) => name.toLowerCase())],
       names,
@@ -129,6 +142,16 @@ function rankEntry(indexed: IndexedCatalogEntry, tokens: string[]): number {
   return rank;
 }
 
+function matchesInput(
+  input: ModelCatalogSearchInput,
+  tokens: string[],
+  { entry, fields }: IndexedCatalogEntry
+): boolean {
+  if (input.builtIn && !entry.builtIn) return false;
+  if (input.provider != null && entry.provider !== input.provider) return false;
+  return matchesModelQueryTokens(tokens, fields);
+}
+
 /**
  * Filters the catalogue by query/provider, ranks it, then pages it.
  * `total` counts every match before paging.
@@ -137,10 +160,8 @@ export function searchModelCatalog(input: ModelCatalogSearchInput): ModelCatalog
   const tokens = tokenizeModelQuery(input.query);
   const matches: Array<{ entry: ModelCatalogEntry; rank: number }> = [];
   for (const indexed of getCatalogIndex()) {
-    const { entry } = indexed;
-    if (input.provider != null && entry.provider !== input.provider) continue;
-    if (!matchesModelQueryTokens(tokens, indexed.fields)) continue;
-    matches.push({ entry, rank: rankEntry(indexed, tokens) });
+    if (!matchesInput(input, tokens, indexed)) continue;
+    matches.push({ entry: indexed.entry, rank: rankEntry(indexed, tokens) });
   }
   // Within a tier, newer-looking versions come first (numeric chunks compare as
   // numbers, so gemini-3.7 precedes gemini-2.5) so older variants sit behind Show more.
@@ -169,5 +190,6 @@ export function searchModelCatalog(input: ModelCatalogSearchInput): ModelCatalog
     models,
     total: matches.length,
     nextOffset: end < matches.length ? end : null,
+    ...(input.builtIn && { defaultModel: DEFAULT_MODEL }),
   };
 }

@@ -1229,7 +1229,7 @@ struct ChatView: View {
                     placeholder: placeholder(store, question: question != nil),
                     isStreaming: store.isStreaming,
                     sending: sideChatOpening,
-                    contextFraction: store.contextTokens.map { min(1, Double($0) / Double(ModelName.contextWindow(store.lastModel ?? modelId))) },
+                    contextFraction: store.contextTokens.map { min(1, Double($0) / Double(ModelName.contextWindow(store.contextModel(selected: modelId)))) },
                     ready: canDispatch(store) || canDefer(store),
                     attachments: store.draft.visibleAttachments,
                     processingAttachments: store.processingAttachments,
