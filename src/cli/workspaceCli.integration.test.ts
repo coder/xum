@@ -299,15 +299,78 @@ test("a source is provenance, not a task or a sender, even past the flat depth l
       { fromWorkspaceId: workspaceId, text: send.message },
     ]);
     // A source can be archived without taking the workspace (or its CLI access) with it.
-    const archive = await services.workspaceService.archive(source.workspaceId);
-    assert(archive.success);
+    await peer.client.archive({ workspaceId: source.workspaceId });
     const remaining = await peer.client.list({});
     expect(remaining.find((item) => item.workspaceId === workspaceId)?.parentId).toBe(
       source.workspaceId
     );
     expect(remaining.some((item) => item.workspaceId === source.workspaceId)).toBe(false);
+    const all = await peer.client.list({ scope: "all" });
+    expect(all.map((item) => item.workspaceId).sort()).toEqual(
+      [parentId, source.workspaceId, workspaceId].sort()
+    );
+    expect(all.find((item) => item.workspaceId === source.workspaceId)?.status).toBe("archived");
   });
 }, 60000);
+
+test("archive hides a workspace and revokes its binding; unarchive restores the chat, not the binding", async () => {
+  await withServer(async ({ person, agent, parentId: workspaceId, services }) => {
+    const target = { workspaceId };
+    const user = createMuxMessage("user", "user", "saved question");
+    const history = services.toORPCContext().historyService;
+    assert((await history.appendToHistory(workspaceId, user)).success);
+    await person.client.archive(target);
+    expect(await person.client.list({})).toEqual([]);
+    expect(await person.client.list({ activeOnly: true })).toEqual([]);
+    const archived = await person.client.list({ scope: "archived" });
+    expect(archived).toMatchObject([{ workspaceId, status: "archived" }]);
+    expect(await person.client.list({ scope: "all" })).toEqual(archived);
+    await assert.rejects(agent.client.list({}));
+    await assert.rejects(person.client.remove({ ...target, confirmed: true }), {
+      code: "NOT_FOUND",
+    });
+
+    await person.client.unarchive(target);
+    expect(await person.client.list({ scope: "archived" })).toEqual([]);
+    expect(await person.client.list({})).toMatchObject([{ workspaceId, status: "idle" }]);
+    expect(await Array.fromAsync(await person.client.logs(target))).toMatchObject([
+      { role: "user", text: "saved question" },
+    ]);
+    await assert.rejects(agent.client.list({}));
+  });
+}, 15000);
+
+test("CLI archive never approves losing an untracked file or deleting a checkout", async () => {
+  await withServer(
+    async ({ agent, person, parentId, services }) => {
+      const run = await agent.client.run({
+        requestId: randomUUID(),
+        parentId,
+        isolation: "fork",
+        message: "[mock:list-languages] Fork",
+      });
+      await waitForRun(person, run);
+      const { workspaceId } = run;
+      const checkout = services.config.findWorkspace(workspaceId);
+      assert(checkout);
+      const file = Bun.file(`${checkout.workspacePath}/untracked.txt`);
+      await Bun.write(file, "keep me");
+      for (const worktreeArchiveBehavior of ["delete", "snapshot"] as const) {
+        await services.config.editConfig((cfg) => ({ ...cfg, worktreeArchiveBehavior }));
+        await assert.rejects(agent.client.archive({ workspaceId }), { code: "BAD_REQUEST" });
+        expect(await file.text()).toBe("keep me");
+        expect(await person.client.list({ scope: "archived" })).toEqual([]);
+      }
+      await services.config.editConfig((cfg) => ({ ...cfg, worktreeArchiveBehavior: "keep" }));
+      await agent.client.archive({ workspaceId });
+      expect(await agent.client.list({ scope: "archived" })).toMatchObject([{ workspaceId }]);
+      expect(await file.text()).toBe("keep me");
+      await agent.client.unarchive({ workspaceId });
+      expect(await agent.client.list({ scope: "archived" })).toEqual([]);
+    },
+    { git: true }
+  );
+}, 45000);
 
 test("Stop cancels an accepted run waiting for capacity without dispatching it", async () => {
   await withServer(async ({ person, agent, parentId, services }) => {
@@ -334,6 +397,7 @@ test("Stop cancels an accepted run waiting for capacity without dispatching it",
           (row) => row.workspaceId === workspaceId
         )?.status
       ).toBe("queued");
+      await assert.rejects(person.client.archive({ workspaceId }), { code: "BAD_REQUEST" });
       await person.client.stop({ workspaceId });
       const events = await person.client.follow(
         { requestId },
@@ -578,7 +642,7 @@ for (const cause of ["background", "disconnect", "revoke"]) {
   }, 7000);
 }
 
-test("a busy workspace keeps queued CLI sends separate and refuses removal", async () => {
+test("a busy workspace keeps queued CLI sends separate and refuses archive and removal", async () => {
   await withServer(async ({ person, agent, parentId }) => {
     const run = await agent.client.run({
       requestId: randomUUID(),
@@ -587,6 +651,7 @@ test("a busy workspace keeps queued CLI sends separate and refuses removal", asy
       message: "[mock:long-stream] first request",
     });
     const workspaceId = run.workspaceId;
+    await assert.rejects(agent.client.archive({ workspaceId }), { code: "BAD_REQUEST" });
     await assert.rejects(person.client.remove({ workspaceId, confirmed: true }), {
       code: "BAD_REQUEST",
     });

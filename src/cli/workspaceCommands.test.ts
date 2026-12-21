@@ -61,6 +61,45 @@ test("ps selects active work and ls includes idle work from the selected root", 
   expect(JSON.parse(all.stdout)).toEqual([workspace, idle]);
 });
 
+test("archive commands and list filters use the selected root and never imply removal", async () => {
+  using root = new DisposableTempDir();
+  const target = z.strictObject({ workspaceId: z.string() });
+  const archived = { ...workspace, workspaceId: "A", status: "archived" };
+  const effects: string[] = [];
+  using server = serve({
+    archive: os.input(target).handler(({ input }) => {
+      effects.push(`archive ${input.workspaceId}`);
+      return { ok: true };
+    }),
+    unarchive: os.input(target).handler(({ input }) => {
+      effects.push(`unarchive ${input.workspaceId}`);
+      return { ok: true };
+    }),
+    list: os.input(z.object({ scope: z.enum(["archived", "all"]) })).handler(({ input }) => {
+      effects.push(`list ${input.scope}`);
+      return input.scope === "archived" ? [archived] : [workspace, archived];
+    }),
+  });
+  await new ServerLockfile(root.path).acquire(server.url.origin, "");
+  for (const args of [
+    ["archive"],
+    ["unarchive"],
+    ["archive", "A", "--yes"],
+    ["ls", "--all", "--archived"],
+    ["ps", "--archived"],
+  ]) {
+    expect((await read(cli(root.path, args))).code).toBe(1);
+  }
+  expect(effects).toEqual([]);
+  expect(await read(cli(root.path, ["archive", "A"]))).toMatchObject({ code: 0, stdout: "A\n" });
+  expect((await read(cli(root.path, ["ls", "--archived", "-q"]))).stdout).toBe("A\n");
+  const all = await read(cli(root.path, ["ls", "--all", "--json"]));
+  expect(JSON.parse(all.stdout)).toEqual([workspace, archived]);
+  const restored = await read(cli(root.path, ["unarchive", "A", "--json"]));
+  expect(JSON.parse(restored.stdout)).toEqual({ ok: true });
+  expect(effects).toEqual(["archive A", "list archived", "list all", "unarchive A"]);
+});
+
 const submission = z.looseObject({ requestId: z.uuid(), message: z.string() });
 const lookup = z.object({ requestId: z.uuid() });
 

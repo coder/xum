@@ -224,22 +224,29 @@ const ok = z.object({ ok: z.literal(true) });
 export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
   tool: workspaceToolProcedure,
   list: cli
-    .input(z.strictObject({ activeOnly: z.boolean().optional() }))
+    .input(
+      z.strictObject({
+        activeOnly: z.boolean().optional(),
+        scope: z.enum(["active", "archived", "all"]).optional(),
+      })
+    )
     .output(z.array(CliWorkspaceSchema))
     .handler(async ({ context, input }) => {
       const { workspaceService } = context.services;
+      const scope = input.scope ?? "active";
       const [rows, activity] = await Promise.all([
-        workspaceService.list("active"),
-        workspaceService.getActivityList(),
+        workspaceService.list(scope),
+        scope === "archived" ? null : workspaceService.getActivityList(),
       ]);
       context.assertActive();
       return rows.flatMap((row) => {
-        const busy = isWorkspaceActivityBusy(activity?.[row.id]);
-        const status = context.services.taskService.cliSlots.isCliQueued(row.id)
-          ? "queued"
-          : busy
-            ? "running"
-            : (row.taskStatus ?? "idle");
+        const status = isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
+          ? "archived"
+          : context.services.taskService.cliSlots.isCliQueued(row.id)
+            ? "queued"
+            : isWorkspaceActivityBusy(activity?.[row.id])
+              ? "running"
+              : (row.taskStatus ?? "idle");
         if (
           input.activeOnly &&
           !["running", "starting", "queued", "awaiting_report"].includes(status)
@@ -307,6 +314,34 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
             disableAutoRetry: true,
             retireBashMonitorAttention: true,
           });
+      if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
+      return { ok: true as const };
+    }),
+  archive: cli
+    .input(CliTargetSchema)
+    .output(ok)
+    .handler(async ({ context, input }) => {
+      activeTarget(context, input.workspaceId);
+      // A shell (including an agent's) cannot confirm losing work on the user's behalf.
+      const result = await context.services.workspaceService.archive(input.workspaceId, undefined, {
+        singleWorkspaceOnly: true,
+        refuseLiveUserActivity: true,
+        forbidWorktreeCheckoutDeletion: true,
+        forbidCoderWorkspaceDeletion: true,
+      });
+      if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
+      if (result.data.kind !== "archived") {
+        throw new ORPCError("BAD_REQUEST", {
+          message: "Archiving would lose untracked files. Review them in the Xum archive dialog.",
+        });
+      }
+      return { ok: true as const };
+    }),
+  unarchive: cli
+    .input(CliTargetSchema)
+    .output(ok)
+    .handler(async ({ context, input }) => {
+      const result = await context.services.workspaceService.unarchive(input.workspaceId);
       if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
       return { ok: true as const };
     }),

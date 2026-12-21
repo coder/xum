@@ -133,6 +133,22 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     await a.config.editConfig((config) => ({ ...config, worktreeArchiveBehavior: behavior }));
   }
 
+  test("a single-workspace archive refuses to archive descendants or discard side chats", async () => {
+    const options = { singleWorkspaceOnly: true };
+    expect((await a.workspaceService.archive(rootId, undefined, options)).success).toBe(false);
+    const side = await b.workspaceService.createSideChat(grandchildId);
+    if (!side.success) throw new Error(side.error);
+    expect((await a.workspaceService.archive(grandchildId, undefined, options)).success).toBe(
+      false
+    );
+    for (const id of [...allIds, side.data.metadata.id]) {
+      const row = findWorkspaceInConfig(b.config, id);
+      assert(row);
+      expect(row.archivedAt).toBeUndefined();
+      expect(row.pendingArchive).toBeUndefined();
+    }
+  });
+
   test("a keep-mode archive archives the whole tree and never deletes a checkout", async () => {
     await setArchiveBehavior("keep");
 
