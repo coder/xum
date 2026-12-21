@@ -132,6 +132,8 @@ export async function submit(
 }
 
 interface WorkspaceOptions extends OutputOptions {
+  archived?: boolean;
+  all?: boolean;
   request?: string;
   follow?: boolean;
   wait?: boolean;
@@ -146,6 +148,11 @@ function workspaceProgram(command: string) {
     .option("--json", "print JSON (one record per line for chat logs)")
     .option("-q, --quiet", "only print results and request IDs");
   switch (command) {
+    case "ls":
+      program
+        .option("--archived", "list only archived workspaces")
+        .option("--all", "include archived workspaces");
+      break;
     case "send":
       program
         .argument("<workspace>")
@@ -153,6 +160,8 @@ function workspaceProgram(command: string) {
         .option("--wait", "wait for this request's answer");
       break;
     case "stop":
+    case "archive":
+    case "unarchive":
       program.argument("<workspace>");
       break;
     case "rm":
@@ -173,6 +182,7 @@ function parseWorkspaceCommand() {
   const program = workspaceProgram(command).parse(args, { from: "user" });
   const options = program.opts<WorkspaceOptions>();
   const [workspaceId, ...message] = program.args;
+  if (options.archived && options.all) throw new Error("Specify either --archived or --all.");
   if (command === "logs" && Boolean(workspaceId) === Boolean(options.request)) {
     throw new Error("Specify either a workspace or --request <id>.");
   }
@@ -233,17 +243,17 @@ function readLogs(
   });
 }
 
-async function stopOrRemove(
+async function mutateWorkspace(
   client: WorkspaceConnection["client"],
-  command: "stop" | "rm",
+  command: "stop" | "archive" | "unarchive" | "rm",
   workspaceId: string,
   options: OutputOptions,
   signal: AbortSignal
 ) {
   const result =
-    command === "stop"
-      ? await client.stop({ workspaceId }, { signal })
-      : await client.remove({ workspaceId, confirmed: true }, { signal });
+    command === "rm"
+      ? await client.remove({ workspaceId, confirmed: true }, { signal })
+      : await client[command]({ workspaceId }, { signal });
   if (options.json) console.log(JSON.stringify(result));
   else if (!options.quiet) console.log(workspaceId);
   return 0;
@@ -259,7 +269,9 @@ export async function main(): Promise<number> {
       case "ls":
       case "ps": {
         const workspaces = await connection.client.list(
-          { activeOnly: command === "ps" },
+          options.archived || options.all
+            ? { scope: options.archived ? "archived" : "all" }
+            : { activeOnly: command === "ps" },
           { signal }
         );
         printWorkspaces(workspaces, options);
@@ -270,8 +282,10 @@ export async function main(): Promise<number> {
           ? readRequest(connection, options.request, options, signal)
           : readLogs(connection, workspaceId, options, signal);
       case "stop":
+      case "archive":
+      case "unarchive":
       case "rm":
-        return stopOrRemove(connection.client, command, workspaceId, options, signal);
+        return mutateWorkspace(connection.client, command, workspaceId, options, signal);
     }
     return 0;
   });

@@ -14238,7 +14238,12 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /** CLI authority is independent of ancestry. Relationship labels still come from the server. */
-  async prepareCliAgentMessage(senderWorkspaceId: string, targetId: string, message: string) {
+  async prepareCliAgentMessage(
+    senderWorkspaceId: string,
+    targetId: string,
+    message: string,
+    command: "run" | "send"
+  ) {
     const cfg = this.config.loadConfigOrDefault();
     const relation =
       this.resolveAgentTreeTargetRelation(cfg, senderWorkspaceId, targetId) ?? "target_unrelated";
@@ -14248,6 +14253,7 @@ export class TaskService implements AgentTaskIntegration {
       senderEntry: findWorkspaceEntry(cfg, senderWorkspaceId),
       relation,
       senderIsCreator: target?.parentWorkspaceId === senderWorkspaceId,
+      workspaceAssignment: command === "run",
       message,
     });
     const turns = this.getWorkspaceTurnManager();
@@ -14282,6 +14288,7 @@ export class TaskService implements AgentTaskIntegration {
     senderEntry: { workspace: Pick<WorkspaceConfigEntry, "title" | "name"> } | null | undefined;
     relation: AgentMessageRouteRelation;
     senderIsCreator?: boolean;
+    workspaceAssignment?: boolean;
     message: string;
   }): PeerSendEnvelope {
     const { senderWorkspaceId, senderEntry, relation, senderIsCreator, message } = params;
@@ -14299,10 +14306,12 @@ export class TaskService implements AgentTaskIntegration {
       senderTitle: rawSenderTitle,
       relation,
       senderIsCreator,
+      workspaceAssignment: params.workspaceAssignment,
       message,
     });
     const muxMetadata: MuxMessageMetadata = {
       type: "agent-peer-message",
+      ...(params.workspaceAssignment ? { workspaceAssignment: true as const } : {}),
       fromWorkspaceId: senderWorkspaceId,
       ...(senderTitle != null ? { fromTitle: senderTitle } : {}),
       relationship,

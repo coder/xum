@@ -51,6 +51,24 @@ function activeTarget(context: WorkspaceCliContext, id: string) {
   return row;
 }
 
+// Workspace shells can organize local runs, but a workspace binding is not permission to
+// start or stop remote compute. Check the resolved runtime, including legacy metadata.
+async function requireLifecycleAccess(context: WorkspaceCliContext, workspaceId: string) {
+  if (context.origin.kind === "person") return;
+  const target = await context.services.config.getWorkspaceMetadataById(workspaceId, {
+    probeCheckouts: false,
+  });
+  context.assertActive();
+  if (!target) throw new ORPCError("NOT_FOUND", { message: "Workspace not found" });
+  const { type } = target.runtimeConfig;
+  if (type !== "local" && type !== "worktree") {
+    throw new ORPCError("FORBIDDEN", {
+      message:
+        "Workspace shells can only archive or restore Local and Worktree workspaces. Use the app for other runtimes.",
+    });
+  }
+}
+
 async function submitRun(context: WorkspaceCliContext, input: CliRunInput) {
   const { services, origin, receipts, assertActive } = context;
   if (input.detach && !context.persistent)
@@ -224,22 +242,29 @@ const ok = z.object({ ok: z.literal(true) });
 export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
   tool: workspaceToolProcedure,
   list: cli
-    .input(z.strictObject({ activeOnly: z.boolean().optional() }))
+    .input(
+      z.strictObject({
+        activeOnly: z.boolean().optional(),
+        scope: z.enum(["active", "archived", "all"]).optional(),
+      })
+    )
     .output(z.array(CliWorkspaceSchema))
     .handler(async ({ context, input }) => {
       const { workspaceService } = context.services;
+      const scope = input.scope ?? "active";
       const [rows, activity] = await Promise.all([
-        workspaceService.list("active"),
-        workspaceService.getActivityList(),
+        workspaceService.list(scope),
+        scope === "archived" ? null : workspaceService.getActivityList(),
       ]);
       context.assertActive();
       return rows.flatMap((row) => {
-        const busy = isWorkspaceActivityBusy(activity?.[row.id]);
-        const status = context.services.taskService.cliSlots.isCliQueued(row.id)
-          ? "queued"
-          : busy
-            ? "running"
-            : (row.taskStatus ?? "idle");
+        const status = isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
+          ? "archived"
+          : context.services.taskService.cliSlots.isCliQueued(row.id)
+            ? "queued"
+            : isWorkspaceActivityBusy(activity?.[row.id])
+              ? "running"
+              : (row.taskStatus ?? "idle");
         if (
           input.activeOnly &&
           !["running", "starting", "queued", "awaiting_report"].includes(status)
@@ -307,6 +332,40 @@ export const workspaceCliRouter = cli.use(inFlightProcedureMiddleware).router({
             disableAutoRetry: true,
             retireBashMonitorAttention: true,
           });
+      if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
+      return { ok: true as const };
+    }),
+  archive: cli
+    .input(CliTargetSchema)
+    .output(ok)
+    .handler(async ({ context, input }) => {
+      activeTarget(context, input.workspaceId);
+      await requireLifecycleAccess(context, input.workspaceId);
+      // A shell (including an agent's) cannot confirm losing work on the user's behalf.
+      const result = await context.services.workspaceService.archive(input.workspaceId, undefined, {
+        singleWorkspaceOnly: true,
+        refuseLiveUserActivity: true,
+        forbidWorktreeCheckoutDeletion: true,
+        forbidCoderWorkspaceDeletion: true,
+        coderWorkspaceArchiveBehaviorOverride:
+          context.origin.kind === "person" ? undefined : "keep",
+      });
+      if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
+      if (result.data.kind !== "archived") {
+        throw new ORPCError("BAD_REQUEST", {
+          message: "Archiving would lose untracked files. Review them in the Xum archive dialog.",
+        });
+      }
+      return { ok: true as const };
+    }),
+  unarchive: cli
+    .input(CliTargetSchema)
+    .output(ok)
+    .handler(async ({ context, input }) => {
+      await requireLifecycleAccess(context, input.workspaceId);
+      const result = await context.services.workspaceService.unarchive(input.workspaceId, {
+        forbidCoderWorkspaceStart: context.origin.kind !== "person",
+      });
       if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
       return { ok: true as const };
     }),

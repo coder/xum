@@ -1746,6 +1746,44 @@ describe("agent message payload rows in built provider requests", () => {
     return { callAt, resultAt, value };
   }
 
+  for (const provider of ["openai", "anthropic"]) {
+    it(`delivers an initial workspace assignment before any prior chat (${provider})`, async () => {
+      const assignment = "Find the failing test.";
+      const payload = createMuxMessage(
+        "family-message-1",
+        "assistant",
+        formatAgentMessageEnvelope({
+          from: "ws-sender",
+          relationship: "unrelated",
+          message: assignment,
+        }),
+        {
+          timestamp: 2000,
+          synthetic: true,
+          muxMetadata: {
+            type: "agent-peer-message",
+            workspaceAssignment: true,
+            fromWorkspaceId: "ws-sender",
+            relationship: "unrelated",
+          },
+        }
+      );
+      const wake = createMuxMessage("trigger-1", "user", "Start the assignment.", {
+        timestamp: 2001,
+        synthetic: true,
+      });
+      const messages = await build([payload, wake], provider, "high");
+      const { callAt, resultAt, value } = locateDelivery(messages);
+      expect(callAt).toBeGreaterThanOrEqual(0);
+      expect(resultAt).toBe(callAt + 1);
+      expect(value).toEqual({ from: "ws-sender", assignment });
+      expect(texts(messages).join("\n")).not.toContain(assignment);
+      expect(messages.at(-1)?.role).toBe("user");
+      if (provider === "anthropic")
+        expect(validateAnthropicCompliance(messages)).toEqual({ valid: true });
+    });
+  }
+
   // Replayed as assistant text, another agent's message reads to the model as text it wrote
   // itself, and the model continues the pattern: a sender waiting for replies writes the next one
   // as its own envelope (GLM, 2026-11-15). As a tool result it is input the model did not write,

@@ -76,6 +76,68 @@ function renderMeta(rows: FrontendWorkspaceMetadata[]) {
   return computeAgentRowRenderMeta(flattened, computeWorkspaceDepthMap(flattened));
 }
 
+describe("workspace CLI runs in the sidebar", () => {
+  it("keeps runs under their source across recency changes, including nested launches", () => {
+    const rows = [
+      workspace("source"),
+      workspace("a", { sourceWorkspaceId: "source" }),
+      workspace("other"),
+      workspace("b", { sourceWorkspaceId: "source" }),
+      workspace("nested", { sourceWorkspaceId: "a" }),
+    ];
+    const recency = { source: 2, a: 4, other: 3, b: 1, nested: 5 };
+    const order = ["other", "source", "a", "nested", "b"];
+    expect(sortedIds(rows, recency)).toEqual(order);
+    const flat = buildSortedWorkspacesFlat(rows, recency);
+    expect(filterVisibleAgentRows(flat).map((row) => row.id)).toEqual(order);
+    const meta = computeAgentRowRenderMeta(flat, computeWorkspaceDepthMap(flat));
+    expect(meta.get("a")).toMatchObject({
+      depth: 1,
+      visibleParentWorkspaceId: "source",
+      connectorPosition: "middle",
+    });
+    expect(meta.get("nested")).toMatchObject({ depth: 2, visibleParentWorkspaceId: "a" });
+    expect(meta.get("b")).toMatchObject({ depth: 1, connectorPosition: "last" });
+    expect(flat.find((row) => row.id === "a")).toBe(rows[1]);
+  });
+
+  it("keeps a run reachable when its source is archived or part of a cycle", () => {
+    const rows = [
+      workspace("run", { sourceWorkspaceId: "gone" }),
+      workspace("child", { sourceWorkspaceId: "run" }),
+      workspace("a", { sourceWorkspaceId: "b" }),
+      created("b", "a"),
+    ];
+    expect(computeWorkspaceDepthMap(buildSortedWorkspacesFlat(rows, {}))).toEqual({
+      run: 0,
+      child: 1,
+      a: 0,
+      b: 0,
+    });
+  });
+
+  it("inherits the visible source's section and age tier through a hidden task", () => {
+    const section = `${PROJECT}/frontend`;
+    const run = workspace("run", { sourceWorkspaceId: "worker" });
+    const rows = excludeSubAgentRows([
+      workspace("root", { subProjectPath: section }),
+      subAgent("worker", "root"),
+      run,
+    ]);
+    expect(renderMeta(rows).get("run")).toMatchObject({
+      depth: 1,
+      visibleParentWorkspaceId: "root",
+    });
+    expect(rows[1].creatorWorkspaceId).toBeUndefined();
+    expect(run.sourceWorkspaceId).toBe("worker");
+    const { bySectionId } = partitionWorkspacesBySection(rows, [{ id: section }]);
+    expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["root", "run"]);
+    const now = Date.now();
+    const { recent } = partitionWorkspacesByAge(rows, { root: now, run: now - 10 * DAY_MS });
+    expect(recent.map((row) => row.id)).toEqual(["root", "run"]);
+  });
+});
+
 describe("the sidebar tree follows the creator", () => {
   it("lists a created workspace directly under its creator, not by its own recency", () => {
     const rows = [workspace("creator"), workspace("other"), created("target", "creator")];

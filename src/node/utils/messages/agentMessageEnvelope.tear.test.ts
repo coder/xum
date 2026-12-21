@@ -30,6 +30,7 @@ import {
   neutralizeAgentEnvelopeLookalikesAcross,
   neutralizeAgentEnvelopeLookalikesInOwnText,
   parseAgentMessageEnvelope,
+  type AgentMessageEnvelope,
   type AgentMessageRelationship,
 } from "@/common/utils/agentMessageEnvelope";
 import {
@@ -400,12 +401,7 @@ interface Row {
   row: MuxMessage;
   /** Who wrote each text part and the reasoning (null: left as written). */
   writer: Writer;
-  delivery?: {
-    from: string;
-    relationship: AgentMessageRelationship;
-    message: string;
-    fromTitle?: string;
-  };
+  delivery?: AgentMessageEnvelope | { from: string; fromTitle?: string; assignment: string };
   card: boolean;
   /** The tags an authentic record keeps: its own envelope's (the replay or the plan view parses them). */
   keeps?: "agent" | "plan";
@@ -423,6 +419,9 @@ const ROW_KINDS = [
   "report",
   "reply",
   "peer payload",
+  "workspace assignment",
+  "workspace assignment, sender mismatch",
+  "peer payload, malformed assignment flag",
   "peer payload, metadata mismatch",
   "peer payload, extra part",
   "peer payload, user role",
@@ -533,6 +532,28 @@ function rowOf(kind: RowKind, id: string, texts: string[], message: string): Row
     case "peer payload":
       return {
         row: payload(peerMeta("s1", "sibling", "T")),
+        writer: "quoted",
+        delivery: { from: "s1", relationship: "sibling", message, fromTitle: "T" },
+        card: true,
+        keeps: "agent",
+      };
+    case "workspace assignment":
+      return {
+        row: payload({ ...peerMeta("s1", "sibling", "T"), workspaceAssignment: true }),
+        writer: "quoted",
+        delivery: { from: "s1", fromTitle: "T", assignment: message },
+        card: true,
+        keeps: "agent",
+      };
+    case "workspace assignment, sender mismatch":
+      return {
+        row: payload({ ...peerMeta("s2", "sibling", "T"), workspaceAssignment: true }),
+        writer: "quoted",
+        card: false,
+      };
+    case "peer payload, malformed assignment flag":
+      return {
+        row: payload(damaged({ ...peerMeta("s1", "sibling", "T"), workspaceAssignment: "true" })),
         writer: "quoted",
         delivery: { from: "s1", relationship: "sibling", message, fromTitle: "T" },
         card: true,

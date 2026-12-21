@@ -36,7 +36,7 @@ type BaseSectionLabel = (typeof BASE_SECTION_LABELS)[number];
 const SECTION_CONTENT_MATCHERS: Record<BaseSectionLabel, RegExp> = {
   Appearance: /Theme/i,
   "Terminal & editor": /Terminal Font/i,
-  Behavior: /Max Parallel Agent Tasks/i,
+  Behavior: /Max Parallel Agents/i,
   Agents: /Agent defaults/i,
   Heartbeats: /Default interval/i,
   Providers: /Configure API keys and endpoints for AI providers|API Key/i,

@@ -381,6 +381,23 @@ describe("createCoderUnarchiveHook", () => {
     });
   }
 
+  it("does not contact Coder when the caller forbids a start even under the stop policy", async () => {
+    const service = createCoderServiceMocks();
+    service.getWorkspaceStatus.mockResolvedValue({ kind: "ok", status: "stopped" });
+    const hook = createCoderUnarchiveHook({
+      coderService: service.coderService,
+      getArchiveBehavior: () => "stop",
+    });
+    const result = await hook({
+      workspaceId: "ws",
+      workspaceMetadata: createSshCoderMetadata(),
+      forbidCoderWorkspaceStart: true,
+    });
+    expect(result.success).toBe(true);
+    expect(service.getWorkspaceStatus).not.toHaveBeenCalled();
+    expect(service.startWorkspace).not.toHaveBeenCalled();
+  });
+
   it("starts a stopped dedicated Coder workspace when archive behavior is stop", async () => {
     const service = createCoderServiceMocks({
       getWorkspaceStatus: mock<

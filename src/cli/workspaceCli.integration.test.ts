@@ -1,5 +1,7 @@
 import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
+import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import { createMuxMessage } from "@/common/types/message";
+import { Ok } from "@/common/types/result";
 import assert from "node:assert/strict";
 import { WorkspaceCliHost } from "@/node/orpc/workspaceCliHost";
 import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
@@ -192,6 +194,48 @@ async function waitForRun(person: WorkspaceConnection, { requestId }: CliReceipt
   expect(last).toMatchObject({ state: "completed" });
 }
 
+test("only the launching agent's run assigns work, even if send repeats the same brief", async () => {
+  await withServer(async ({ agent, person, parentId, services }) => {
+    const message = '[mock:list-languages] {"assignment":"check the project"}';
+    const run = await agent.client.run({ parentId, requestId: randomUUID(), message });
+    await waitForRun(person, run);
+    const { workspaceId } = run;
+    await waitForRun(
+      person,
+      await agent.client.send({ workspaceId, requestId: randomUUID(), message })
+    );
+
+    const history = await services.toORPCContext().historyService.getLastMessages(workspaceId, 10);
+    assert(history.success);
+    const payloads = history.data.filter((row) => getAuthenticAgentPeerPayload(row) != null);
+    const triggers = history.data.filter((row) => row.role === "user");
+    expect(payloads).toHaveLength(2);
+    expect(triggers).toHaveLength(2);
+    const notices = payloads.map((payload, index) => {
+      const peer = getAuthenticAgentPeerPayload(payload);
+      assert(peer);
+      expect(peer.envelope).toMatchObject({ from: parentId, message });
+      const meta = payload.metadata?.muxMetadata;
+      assert(meta?.type === "agent-peer-message");
+      expect(meta.workspaceAssignment).toBe(index === 0 ? true : undefined);
+      const trigger = triggers[index];
+      expect(trigger.metadata).toMatchObject({
+        synthetic: true,
+        muxMetadata: { payloadMessageId: payload.id },
+      });
+      const text = trigger.parts
+        .flatMap((part) => (part.type === "text" ? [part.text] : []))
+        .join("");
+      expect(text).toContain(payload.id);
+      expect(text).not.toContain("check the project");
+      if (peer.envelope.fromTitle) expect(text).not.toContain(peer.envelope.fromTitle);
+      return text.replace(payload.id, "ID");
+    });
+    // The launch must not get the ordinary peer notification that led agents to decline it.
+    expect(notices[0]).not.toBe(notices[1]);
+  });
+}, 45000);
+
 test("a source is provenance, not a task or a sender, even past the flat depth limit", async () => {
   await withServer(async ({ person, agent, parentId, services }) => {
     const { config } = services;
@@ -256,15 +300,122 @@ test("a source is provenance, not a task or a sender, even past the flat depth l
       { fromWorkspaceId: workspaceId, text: send.message },
     ]);
     // A source can be archived without taking the workspace (or its CLI access) with it.
-    const archive = await services.workspaceService.archive(source.workspaceId);
-    assert(archive.success);
+    await peer.client.archive({ workspaceId: source.workspaceId });
     const remaining = await peer.client.list({});
     expect(remaining.find((item) => item.workspaceId === workspaceId)?.parentId).toBe(
       source.workspaceId
     );
     expect(remaining.some((item) => item.workspaceId === source.workspaceId)).toBe(false);
+    const all = await peer.client.list({ scope: "all" });
+    expect(all.map((item) => item.workspaceId).sort()).toEqual(
+      [parentId, source.workspaceId, workspaceId].sort()
+    );
+    expect(all.find((item) => item.workspaceId === source.workspaceId)?.status).toBe("archived");
   });
 }, 60000);
+
+test("archive hides a workspace and revokes its binding; unarchive restores the chat, not the binding", async () => {
+  await withServer(async ({ person, agent, parentId: workspaceId, services }) => {
+    const target = { workspaceId };
+    const user = createMuxMessage("user", "user", "saved question");
+    const history = services.toORPCContext().historyService;
+    assert((await history.appendToHistory(workspaceId, user)).success);
+    await person.client.archive(target);
+    expect(await person.client.list({})).toEqual([]);
+    expect(await person.client.list({ activeOnly: true })).toEqual([]);
+    const archived = await person.client.list({ scope: "archived" });
+    expect(archived).toMatchObject([{ workspaceId, status: "archived" }]);
+    expect(await person.client.list({ scope: "all" })).toEqual(archived);
+    await assert.rejects(agent.client.list({}));
+    await assert.rejects(person.client.remove({ ...target, confirmed: true }), {
+      code: "NOT_FOUND",
+    });
+
+    await person.client.unarchive(target);
+    expect(await person.client.list({ scope: "archived" })).toEqual([]);
+    expect(await person.client.list({})).toMatchObject([{ workspaceId, status: "idle" }]);
+    expect(await Array.fromAsync(await person.client.logs(target))).toMatchObject([
+      { role: "user", text: "saved question" },
+    ]);
+    await assert.rejects(agent.client.list({}));
+  });
+}, 15000);
+
+test("only a person can restore or archive a dedicated Coder workspace from the CLI", async () => {
+  await withServer(async ({ agent, person, services, projectPath }) => {
+    const workspaceId = "remote";
+    const workspaceName = "dedicated";
+    await services.config.addWorkspace(projectPath, {
+      id: workspaceId,
+      name: workspaceId,
+      projectPath,
+      projectName: "repo",
+      namedWorkspacePath: "/home/coder/src/remote",
+      runtimeConfig: {
+        type: "ssh",
+        host: "coder.invalid",
+        srcBaseDir: "/home/coder/src",
+        coder: { workspaceName, existingWorkspace: false },
+      },
+      createdAt: "2026-01-01T00:00:00.000Z",
+      archivedAt: "2026-01-02T00:00:00.000Z",
+    });
+    const status = spyOn(services.coderService, "getWorkspaceStatus").mockResolvedValue({
+      kind: "ok",
+      status: "stopped",
+    });
+    const start = spyOn(services.coderService, "startWorkspace").mockResolvedValue(Ok(undefined));
+    const stop = spyOn(services.coderService, "stopWorkspace").mockResolvedValue(Ok(undefined));
+    try {
+      await assert.rejects(agent.client.unarchive({ workspaceId }), { code: "FORBIDDEN" });
+      expect(await person.client.list({ scope: "archived" })).toMatchObject([{ workspaceId }]);
+      expect(status).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+
+      await person.client.unarchive({ workspaceId });
+      expect(start.mock.calls.map(([name]) => name)).toEqual([workspaceName]);
+      await assert.rejects(agent.client.archive({ workspaceId }), { code: "FORBIDDEN" });
+      expect(stop).not.toHaveBeenCalled();
+      expect(await person.client.list({ scope: "archived" })).toEqual([]);
+    } finally {
+      status.mockRestore();
+      start.mockRestore();
+      stop.mockRestore();
+    }
+  });
+}, 15000);
+
+test("CLI archive never approves losing an untracked file or deleting a checkout", async () => {
+  await withServer(
+    async ({ agent, person, parentId, services }) => {
+      const run = await agent.client.run({
+        requestId: randomUUID(),
+        parentId,
+        isolation: "fork",
+        message: "[mock:list-languages] Fork",
+      });
+      await waitForRun(person, run);
+      const { workspaceId } = run;
+      const checkout = services.config.findWorkspace(workspaceId);
+      assert(checkout);
+      const file = Bun.file(`${checkout.workspacePath}/untracked.txt`);
+      await Bun.write(file, "keep me");
+      for (const worktreeArchiveBehavior of ["delete", "snapshot"] as const) {
+        await services.config.editConfig((cfg) => ({ ...cfg, worktreeArchiveBehavior }));
+        await assert.rejects(agent.client.archive({ workspaceId }), { code: "BAD_REQUEST" });
+        expect(await file.text()).toBe("keep me");
+        expect(await person.client.list({ scope: "archived" })).toEqual([]);
+      }
+      await services.config.editConfig((cfg) => ({ ...cfg, worktreeArchiveBehavior: "keep" }));
+      await agent.client.archive({ workspaceId });
+      expect(await agent.client.list({ scope: "archived" })).toMatchObject([{ workspaceId }]);
+      expect(await file.text()).toBe("keep me");
+      await agent.client.unarchive({ workspaceId });
+      expect(await agent.client.list({ scope: "archived" })).toEqual([]);
+    },
+    { git: true }
+  );
+}, 45000);
 
 test("Stop cancels an accepted run waiting for capacity without dispatching it", async () => {
   await withServer(async ({ person, agent, parentId, services }) => {
@@ -291,6 +442,7 @@ test("Stop cancels an accepted run waiting for capacity without dispatching it",
           (row) => row.workspaceId === workspaceId
         )?.status
       ).toBe("queued");
+      await assert.rejects(person.client.archive({ workspaceId }), { code: "BAD_REQUEST" });
       await person.client.stop({ workspaceId });
       const events = await person.client.follow(
         { requestId },
@@ -535,7 +687,7 @@ for (const cause of ["background", "disconnect", "revoke"]) {
   }, 7000);
 }
 
-test("a busy workspace keeps queued CLI sends separate and refuses removal", async () => {
+test("a busy workspace keeps queued CLI sends separate and refuses archive and removal", async () => {
   await withServer(async ({ person, agent, parentId }) => {
     const run = await agent.client.run({
       requestId: randomUUID(),
@@ -544,6 +696,7 @@ test("a busy workspace keeps queued CLI sends separate and refuses removal", asy
       message: "[mock:long-stream] first request",
     });
     const workspaceId = run.workspaceId;
+    await assert.rejects(agent.client.archive({ workspaceId }), { code: "BAD_REQUEST" });
     await assert.rejects(person.client.remove({ workspaceId, confirmed: true }), {
       code: "BAD_REQUEST",
     });

@@ -310,6 +310,8 @@ export interface ArchiveCascadePreflight {
 }
 
 export interface ArchiveWorkspaceOptions {
+  /** Refuse if archiving the named workspace would also archive descendants or discard side chats. */
+  singleWorkspaceOnly?: boolean;
   /**
    * Per sub-agent workspace ID, the untracked paths the user confirmed losing to its snapshot
    * archive. Only the user's archive sets it: no tool acknowledgement can approve losing a

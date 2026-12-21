@@ -22,6 +22,7 @@ export interface WorkspaceFixture {
   createdAt?: string;
   parentWorkspaceId?: string;
   creatorWorkspaceId?: string;
+  sourceWorkspaceId?: string;
   taskStatus?: FrontendWorkspaceMetadata["taskStatus"];
   bestOf?: FrontendWorkspaceMetadata["bestOf"];
   workflowTask?: FrontendWorkspaceMetadata["workflowTask"];
@@ -52,6 +53,7 @@ export function createWorkspace(
     title: opts.title,
     parentWorkspaceId: opts.parentWorkspaceId,
     creatorWorkspaceId: opts.creatorWorkspaceId,
+    sourceWorkspaceId: opts.sourceWorkspaceId,
     taskStatus: opts.taskStatus,
     bestOf: opts.bestOf,
     workflowTask: opts.workflowTask,

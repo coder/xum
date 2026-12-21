@@ -492,7 +492,10 @@ import {
   type DeliveredWakeRecord,
   type RetiredExitWake,
 } from "@/node/services/bashMonitorWakeReconciler";
-import type { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
+import type {
+  UnarchiveWorkspaceOptions,
+  WorkspaceLifecycleHooks,
+} from "@/node/services/workspaceLifecycleHooks";
 import {
   DurableWatchers,
   endWatcherOfRun,
@@ -12200,7 +12203,9 @@ export class WorkspaceService
     const result = await this.withTaskTreeLifecycleLock(workspaceId, async () =>
       this.archiveWithDescendants(workspaceId, acknowledgedUntrackedPaths, options)
     );
-    await this.removeSideChatsAfterArchive(workspaceId, result);
+    // A single-workspace archive already ruled out side chats under the fence. Never discard
+    // a new one created after a concurrent unarchive once the lock above has been released.
+    if (!options?.singleWorkspaceOnly) await this.removeSideChatsAfterArchive(workspaceId, result);
     return result;
   }
 
@@ -12454,6 +12459,18 @@ export class WorkspaceService
     options?: ArchiveWorkspaceOptions
   ): Promise<Result<ArchiveWorkspaceResult>> {
     const descendants = this.listUnarchivedDescendants(workspaceId);
+    // Check after claiming pendingArchive so another backend cannot add a child or side chat
+    // between the CLI's scope check and the archive.
+    if (options?.singleWorkspaceOnly) {
+      if (descendants.length > 0) {
+        return Err(
+          "Archiving would also archive other workspaces. Review them in the Xum archive dialog."
+        );
+      }
+      if (this.sideChatIdsOf(workspaceId).length > 0) {
+        return Err("Archiving would discard side chats. Review them in Xum before archiving.");
+      }
+    }
     if (descendants.length === 0) {
       return await this.archiveUnlocked(workspaceId, acknowledgedUntrackedPaths, options);
     }
@@ -12627,7 +12644,8 @@ export class WorkspaceService
       acknowledgedUntrackedPaths,
       options
     );
-    await this.removeSideChatsAfterArchive(workspaceId, result, true);
+    if (!options?.singleWorkspaceOnly)
+      await this.removeSideChatsAfterArchive(workspaceId, result, true);
     return result;
   }
 
@@ -13171,13 +13189,13 @@ export class WorkspaceService
   /**
    * Unarchive a workspace. Restores it to the main sidebar view.
    */
-  async unarchive(workspaceId: string): Promise<Result<void>> {
+  async unarchive(workspaceId: string, options?: UnarchiveWorkspaceOptions): Promise<Result<void>> {
     // Serialize with archive under the same task-tree lifecycle lock: an unarchive admitted
     // while an archive is still running its post-persist cleanup (e.g. worktree deletion after
     // a snapshot) could restore a checkout the archive hook then removes, leaving a visible
     // workspace with a missing checkout.
     return await this.withTaskTreeLifecycleLock(workspaceId, async () =>
-      this.unarchiveUnlocked(workspaceId)
+      this.unarchiveUnlocked(workspaceId, options)
     );
   }
 
@@ -13401,7 +13419,10 @@ export class WorkspaceService
     );
   }
 
-  private async unarchiveUnlocked(workspaceId: string): Promise<Result<void>> {
+  private async unarchiveUnlocked(
+    workspaceId: string,
+    { forbidCoderWorkspaceStart }: UnarchiveWorkspaceOptions = {}
+  ): Promise<Result<void>> {
     let releaseAdmission: (() => Promise<void>) | undefined;
     try {
       const workspace = this.config.findWorkspace(workspaceId);
@@ -13509,6 +13530,7 @@ export class WorkspaceService
           await this.workspaceLifecycleHooks.runAfterUnarchive({
             workspaceId,
             workspaceMetadata: hookMetadata,
+            forbidCoderWorkspaceStart,
           });
         }
 
@@ -15474,6 +15496,14 @@ export class WorkspaceService
     }
   }
 
+  private sideChatIdsOf(parentWorkspaceId: string): string[] {
+    return [...this.config.loadConfigOrDefault().projects.values()]
+      .flatMap((project) => project.workspaces)
+      .flatMap((ws) =>
+        ws.sideChatParentWorkspaceId === parentWorkspaceId && ws.id != null ? [ws.id] : []
+      );
+  }
+
   /**
    * Discard the `/side` chats of a workspace. Side chats are ephemeral and share the parent's
    * checkout, so parent removal/archive discards all of them. A failure leaves a hidden row
@@ -15483,12 +15513,7 @@ export class WorkspaceService
     parentWorkspaceId: string,
     taskTreeLockHeld = false
   ): Promise<void> {
-    const sideChatIds = [...this.config.loadConfigOrDefault().projects.values()]
-      .flatMap((project) => project.workspaces)
-      .flatMap((ws) =>
-        ws.sideChatParentWorkspaceId === parentWorkspaceId && ws.id != null ? [ws.id] : []
-      );
-    for (const sideChatId of sideChatIds) {
+    for (const sideChatId of this.sideChatIdsOf(parentWorkspaceId)) {
       const result = await (
         taskTreeLockHeld
           ? this.removeWhileTaskTreeLocked(sideChatId, true)

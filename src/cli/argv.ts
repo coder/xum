@@ -120,11 +120,13 @@ export function isElectronLaunchArg(
 }
 
 export const WORKSPACE_COMMANDS: Record<string, string> = {
-  ls: "List workspaces",
-  ps: "List active workspaces",
+  ls: "List workspaces (unarchived by default)",
+  ps: "List active and queued workspaces",
   logs: "Read workspace messages or a request result",
   send: "Send a message to a workspace",
   stop: "Stop work in a workspace",
+  archive: "Archive an idle workspace",
+  unarchive: "Restore an archived workspace",
   rm: "Remove a workspace",
 };
 

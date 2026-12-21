@@ -264,7 +264,17 @@ describe("isCommandAvailable", () => {
 
 describe("CLI home initialization", () => {
   test("workspace commands and the tool bridge do not migrate the default home", () => {
-    for (const command of ["ls", "ps", "logs", "send", "stop", "rm", "tool"]) {
+    for (const command of [
+      "ls",
+      "ps",
+      "logs",
+      "send",
+      "stop",
+      "archive",
+      "unarchive",
+      "rm",
+      "tool",
+    ]) {
       expect(shouldInitializeHome(command, {})).toBe(false);
     }
     expect(shouldInitializeHome(undefined, {})).toBe(true);

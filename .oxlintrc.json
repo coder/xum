@@ -1647,7 +1647,7 @@
               "src/browser/features/Settings/Sections/HeartbeatSection.test.tsx": 1,
               "src/browser/features/Settings/Sections/SecretsSection.test.tsx": 9,
               "src/browser/features/Settings/Sections/ServerAccessSection.test.tsx": 1,
-              "src/browser/features/Settings/Sections/TasksSection.ui.test.tsx": 7,
+              "src/browser/features/Settings/Sections/TasksSection.ui.test.tsx": 6,
               "src/browser/features/SplashScreens/SplashScreenProviderReconnect.test.tsx": 3,
               "src/browser/features/Tools/AskUserQuestion/AskUserQuestionToolCall.stories.tsx": 1,
               "src/browser/features/desktop/useDesktopConnection.test.tsx": 4,

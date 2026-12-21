@@ -163,8 +163,8 @@ export const NestedTaskGroupConnectors: AppStory = {
   },
 };
 
-// A task(kind: "workspace") target nests under the workspace that created it, next to that
-// workspace's running sub-agent, and stays listed while idle (an idle sub-agent would be hidden).
+// CLI runs and task(kind: "workspace") targets nest alongside running sub-agents and stay
+// listed while idle. A run can start another run.
 // No Pixel snapshot: NestedTaskGroupConnectors already captures the connector layout.
 export const CreatedWorkspaceNested: AppStory = {
   parameters: {
@@ -198,6 +198,20 @@ export const CreatedWorkspaceNested: AppStory = {
             creatorWorkspaceId: "ws-owner",
           }),
           createWorkspace({
+            id: "ws-build",
+            name: "release/build",
+            projectName,
+            title: "Build packages",
+            sourceWorkspaceId: "ws-owner",
+          }),
+          createWorkspace({
+            id: "ws-verify",
+            name: "release/verify",
+            projectName,
+            title: "Verify packages",
+            sourceWorkspaceId: "ws-build",
+          }),
+          createWorkspace({
             id: "ws-other",
             name: "feature/other",
             projectName,
@@ -213,12 +227,19 @@ export const CreatedWorkspaceNested: AppStory = {
     />
   ),
   play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    await openLeftSidebar(canvasElement);
     await waitFor(() => {
-      const connector = Array.from(
+      const connectors = Array.from(
         canvasElement.querySelectorAll('[data-testid="subagent-connector"]')
-      ).find((element) => element.parentElement?.querySelector('[data-workspace-id="ws-notes"]'));
-      if (!connector) {
-        throw new Error("Created workspace is not nested under its creator");
+      );
+      for (const id of ["ws-notes", "ws-build", "ws-verify"]) {
+        if (
+          !connectors.some((element) =>
+            element.parentElement?.querySelector(`[data-workspace-id="${id}"]`)
+          )
+        ) {
+          throw new Error(`Workspace ${id} is not nested`);
+        }
       }
     });
   },
