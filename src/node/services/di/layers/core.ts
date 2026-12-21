@@ -233,7 +233,11 @@ export const BackgroundProcessManagerLive = Layer.effect(
   Effect.gen(function* () {
     // Same root as local spawns, their name lock, and every gate (localBgRecordsRoot), not
     // os.tmpdir(): on macOS that is /var/folders/..., where other backends never looked.
-    return new BackgroundProcessManager(localBgRecordsRoot(), yield* HostClockTag);
+    return new BackgroundProcessManager(
+      localBgRecordsRoot(),
+      yield* HostClockTag,
+      yield* SessionLocatorTag
+    );
   })
 );
 

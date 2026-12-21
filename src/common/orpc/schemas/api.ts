@@ -154,6 +154,7 @@ import {
 import {
   AgentMessageDispatchModeSchema,
   FrontendWorkspaceMetadataSchema,
+  WorkspaceBackgroundProcessBlockerSchema,
   WorkspaceRemoveResultSchema,
   WorkspaceRemoveWarningSchema,
   GitStatusSchema,
@@ -2052,10 +2053,18 @@ export const workspace = {
     input: z.object({
       workspaceId: z.string(),
       acknowledgedUntrackedPaths: z.array(z.string()).nullish(),
+      acknowledgedUnknownProcessRecords: z.array(z.string()).optional(),
       /** Per sub-agent workspace ID: the untracked paths the user confirmed losing. */
       acknowledgedSubagentUntrackedPaths: z.record(z.string(), z.array(z.string())).optional(),
     }),
-    output: ResultSchema(ArchiveWorkspaceResultSchema, z.string()),
+    output: z.discriminatedUnion("success", [
+      z.object({ success: z.literal(true), data: ArchiveWorkspaceResultSchema }),
+      z.object({
+        success: z.literal(false),
+        error: z.string(),
+        backgroundProcesses: z.array(WorkspaceBackgroundProcessBlockerSchema).optional(),
+      }),
+    ]),
   },
   unarchive: {
     input: z.object({ workspaceId: z.string() }),
@@ -2936,6 +2945,7 @@ export type ArchiveLossyUntrackedFilesConfirmation = z.infer<
   typeof ArchiveLossyUntrackedFilesConfirmationSchema
 >;
 export type ArchivePreflightResult = z.infer<typeof ArchivePreflightResultSchema>;
+export type ArchiveWorkspaceResponse = z.infer<typeof workspace.archive.output>;
 export type ArchiveWorkspaceResult = z.infer<typeof ArchiveWorkspaceResultSchema>;
 
 // Tasks (agent sub-workspaces)

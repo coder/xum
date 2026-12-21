@@ -449,7 +449,7 @@ import {
 import type {
   ArchiveLossyUntrackedFilesConfirmation,
   ArchivePreflightResult,
-  ArchiveWorkspaceResult,
+  ArchiveWorkspaceResponse,
   BackgroundProcessInfo,
   WorkspaceNameGenerationRequest,
 } from "@/common/orpc/schemas/api";
@@ -1157,6 +1157,11 @@ const DESCENDANT_WORKSPACE_REMOVE_ERROR =
 const ACTIVE_DESCENDANT_ARCHIVE_ERROR =
   "This workspace has active descendant sub-agents. Stop them before archiving their parent.";
 const MULTI_PROJECT_WORKSPACES_DISABLED_ERROR = "Multi-project workspaces experiment is disabled";
+
+type StructuralMutationGate = Result<() => Promise<void>> & {
+  backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
+};
+
 // Archive stops this backend's own stream, terminals and MCP servers itself, and so its own
 // background processes and in-flight one-off commands (#4857). Its own init is aborted and awaited
 // before the gate, so an init lease still held there is a new one and refuses.
@@ -11938,11 +11943,7 @@ export class WorkspaceService
       backgroundProcesses: "refuse" | "allow";
     },
     acknowledgedUnknownProcessRecords?: readonly string[]
-  ): Promise<
-    Result<() => Promise<void>> & {
-      backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
-    }
-  > {
+  ): Promise<StructuralMutationGate> {
     const targets = new Set(typeof workspaceId === "string" ? [workspaceId] : workspaceId);
     const workspaceIds = [...targets];
     const config = this.config.loadConfigOrDefault();
@@ -11966,7 +11967,7 @@ export class WorkspaceService
         ...(own.backgroundProcesses === "allow"
           ? {
               getBackgroundProcessBlockers: (id: string) =>
-                this.getRemovalBackgroundProcessBlockers(
+                this.getMutationBackgroundProcessBlockers(
                   id,
                   targets,
                   acknowledgedUnknownProcessRecords
@@ -12004,12 +12005,23 @@ export class WorkspaceService
     return Ok(release);
   }
 
-  private async getRemovalBackgroundProcessBlockers(
+  private acquireArchiveGate(
+    targets: string | readonly string[],
+    options: ArchiveWorkspaceOptions | undefined
+  ): Promise<StructuralMutationGate> {
+    return this.acquireStructuralMutationGate(
+      targets,
+      ARCHIVE_OWN_ACTIVITY_POLICY,
+      options?.acknowledgedUnknownProcessRecords
+    );
+  }
+
+  private async getMutationBackgroundProcessBlockers(
     workspaceId: string,
     targets: ReadonlySet<string>,
     acknowledgedUnknownProcessRecords?: readonly string[]
   ): Promise<WorkspaceBackgroundProcessBlocker[]> {
-    // Shared-checkout siblings are not removal targets. Their tracked processes still block removal.
+    // Shared-checkout siblings are not mutation targets. Their tracked processes still block.
     if (!targets.has(workspaceId) && (await this.hasRunningBackgroundBashProcesses(workspaceId))) {
       throw new WorkspaceBusyError(
         `Workspace ${workspaceId} has a running background process; stop it and try again.`
@@ -12020,7 +12032,7 @@ export class WorkspaceService
       { extraRecordDirs: this.extraBgRecordDirsForWorkspace(workspaceId) }
     );
     const acknowledged = new Set(acknowledgedUnknownProcessRecords);
-    // Force never authorizes this bypass. Consent applies only to exact unknown records in removal targets.
+    // Force never authorizes this bypass. Consent applies only to exact unknown records in mutation targets.
     return blockers.filter(
       (record) =>
         record.state !== "unknown" ||
@@ -12215,7 +12227,7 @@ export class WorkspaceService
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     const result = await this.withTaskTreeLifecycleLock(workspaceId, async () =>
       this.archiveWithDescendants(workspaceId, acknowledgedUntrackedPaths, options)
     );
@@ -12231,7 +12243,7 @@ export class WorkspaceService
    */
   private async removeSideChatsAfterArchive(
     workspaceId: string,
-    result: Result<ArchiveWorkspaceResult>,
+    result: ArchiveWorkspaceResponse,
     taskTreeLockHeld = false
   ): Promise<void> {
     if (result.success && result.data.kind === "archived") {
@@ -12343,7 +12355,7 @@ export class WorkspaceService
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     // #4928: fence sub-agent creation before the listing below and before any destructive step.
     let claim: Result<string | undefined>;
     try {
@@ -12473,7 +12485,7 @@ export class WorkspaceService
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     const descendants = this.listUnarchivedDescendants(workspaceId);
     // Check after claiming pendingArchive so another backend cannot add a child or side chat
     // between the CLI's scope check and the archive.
@@ -12512,19 +12524,19 @@ export class WorkspaceService
       worktreeArchiveBehavior,
       coderWorkspaceArchiveBehavior
     );
-    let gate: Result<() => Promise<void>>;
+    // Even keep-mode descendants must refuse another backend's activity (#4923). A missing
+    // record could be temp cleanup or a crashed migration, so require review, not a gate bypass.
+    const targets = [
+      ...descendants.map((descendant) => descendant.workspaceId),
+      ...(parentGated ? [workspaceId] : []),
+    ];
+    let gate: StructuralMutationGate;
     try {
-      gate = await this.acquireStructuralMutationGate(
-        [
-          ...descendants.map((descendant) => descendant.workspaceId),
-          ...(parentGated ? [workspaceId] : []),
-        ],
-        ARCHIVE_OWN_ACTIVITY_POLICY
-      );
+      gate = await this.acquireArchiveGate(targets, options);
     } catch (error) {
       return Err(`Failed to archive workspace: ${getErrorMessage(error)}`);
     }
-    if (!gate.success) return Err(`Cannot archive workspace: ${gate.error}`);
+    if (!gate.success) return { ...gate, error: `Cannot archive workspace: ${gate.error}` };
     const archivedDescendantIds: string[] = [];
     const deferredCleanup: Array<() => Promise<void>> = [];
     try {
@@ -12676,7 +12688,7 @@ export class WorkspaceService
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     const result = await this.archiveWithDescendants(
       workspaceId,
       acknowledgedUntrackedPaths,
@@ -12702,7 +12714,7 @@ export class WorkspaceService
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions,
     deferredCleanup?: Array<() => Promise<void>>
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     if (this.shuttingDown) return Err("Server is shutting down");
     this.archivingWorkspaces.add(workspaceId);
     let admissionHold: Disposable | undefined;
@@ -12942,11 +12954,8 @@ export class WorkspaceService
         )
       ) {
         if (options?.mutationGateHeld !== true) {
-          const gate = await this.acquireStructuralMutationGate(
-            workspaceId,
-            ARCHIVE_OWN_ACTIVITY_POLICY
-          );
-          if (!gate.success) return Err(`Cannot archive workspace: ${gate.error}`);
+          const gate = await this.acquireArchiveGate(workspaceId, options);
+          if (!gate.success) return { ...gate, error: `Cannot archive workspace: ${gate.error}` };
           releaseMutationGate = gate.data;
         }
         const reloaded = await this.archiveMetadataUnderGate({

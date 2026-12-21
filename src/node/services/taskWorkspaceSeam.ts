@@ -5,7 +5,7 @@ import type { CoderWorkspaceArchiveBehavior } from "@/common/config/coderArchive
 import type { WorktreeArchiveBehavior } from "@/common/config/worktreeArchiveBehavior";
 import type { ExperimentId } from "@/common/constants/experiments";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
-import type { ArchivePreflightResult, ArchiveWorkspaceResult } from "@/common/orpc/schemas/api";
+import type { ArchivePreflightResult, ArchiveWorkspaceResponse } from "@/common/orpc/schemas/api";
 import type { FilePart, SendMessageOptions, WorkspaceChatMessage } from "@/common/orpc/types";
 import type { SendMessageError } from "@/common/types/errors";
 import type {
@@ -310,6 +310,8 @@ export interface ArchiveCascadePreflight {
 }
 
 export interface ArchiveWorkspaceOptions {
+  /** User-reviewed record paths only. Never supplied by automatic or model-facing archives. */
+  acknowledgedUnknownProcessRecords?: string[];
   /** Refuse if archiving the named workspace would also archive descendants or discard side chats. */
   singleWorkspaceOnly?: boolean;
   /**
@@ -774,12 +776,12 @@ export interface WorkspaceLifecycleHost {
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>>;
+  ): Promise<ArchiveWorkspaceResponse>;
   archiveWhileTaskTreeLocked(
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>>;
+  ): Promise<ArchiveWorkspaceResponse>;
   unarchiveWhileTaskTreeLocked(workspaceId: string): Promise<Result<void>>;
   preflightArchive(
     workspaceId: string,

@@ -51,10 +51,26 @@ struct WorkspaceActions: RPCClient {
         try await call("workspace/regenerateTitle", ["workspaceId": .string(workspaceId)])["data"]?["title"]?.string
     }
 
-    enum ArchiveResult { case archived, needsConfirmation(JSONValue) }
+    struct ProcessRecord: Equatable {
+        var recordPath: String
+        var state: String
+        var reason: String
+
+        static func records(_ result: JSONValue) -> [Self] {
+            (result["backgroundProcesses"]?.array ?? []).compactMap { p in
+                p["recordPath"]?.string.map { Self(recordPath: $0, state: p["state"]?.string ?? "", reason: p["reason"]?.string ?? "") }
+            }
+        }
+
+        static func reviewable(_ records: [Self]) -> [Self] {
+            records.allSatisfy { $0.state == "unknown" } ? records : []
+        }
+    }
+
+    enum ArchiveResult { case archived, needsConfirmation(JSONValue), unknownProcesses([ProcessRecord]) }
 
     /// `confirmation` is the server's `confirm-lossy-untracked-files` reply the user accepted.
-    func archive(_ workspaceId: String, acknowledging confirmation: JSONValue? = nil) async throws -> ArchiveResult {
+    func archive(_ workspaceId: String, acknowledging confirmation: JSONValue? = nil, processRecords: [String]? = nil) async throws -> ArchiveResult {
         var body: [String: JSONValue] = ["workspaceId": .string(workspaceId)]
         if let confirmation {
             body["acknowledgedUntrackedPaths"] = confirmation["paths"] ?? []
@@ -64,7 +80,13 @@ struct WorkspaceActions: RPCClient {
             }
             if !bySubagent.isEmpty { body["acknowledgedSubagentUntrackedPaths"] = .object(bySubagent) }
         }
-        let r = try await call("workspace/archive", .object(body))
+        if let processRecords { body["acknowledgedUnknownProcessRecords"] = .array(processRecords.map(JSONValue.string)) }
+        let r = try await callRaw("workspace/archive", .object(body))
+        if r["success"]?.bool == false {
+            let records = ProcessRecord.reviewable(ProcessRecord.records(r))
+            if processRecords == nil, !records.isEmpty { return .unknownProcesses(records) }
+            throw APIError.rejected(APIClient.resultError(r["error"]))
+        }
         if r["data"]?["kind"]?.string == "confirm-lossy-untracked-files", let data = r["data"] { return .needsConfirmation(data) }
         return .archived
     }
@@ -80,11 +102,10 @@ struct WorkspaceActions: RPCClient {
 
     struct RemoveResult: Equatable {
         struct Descendant: Equatable { var workspaceId: String; var title: String; var active: Bool }
-        struct Process: Equatable { var recordPath: String; var state: String; var reason: String }
         var success: Bool
         var error: String?
         var descendants: [Descendant]
-        var backgroundProcesses: [Process]
+        var backgroundProcesses: [ProcessRecord]
         var warnings: [String]
 
         init(json r: JSONValue) {
@@ -93,18 +114,11 @@ struct WorkspaceActions: RPCClient {
             descendants = (r["descendants"]?.array ?? []).compactMap { d in
                 d["workspaceId"]?.string.map { Descendant(workspaceId: $0, title: d["title"]?.string ?? $0, active: d["active"]?.bool == true) }
             }
-            backgroundProcesses = (r["backgroundProcesses"]?.array ?? []).compactMap { p in
-                p["recordPath"]?.string.map { Process(recordPath: $0, state: p["state"]?.string ?? "", reason: p["reason"]?.string ?? "") }
-            }
+            backgroundProcesses = ProcessRecord.records(r)
             warnings = (r["warnings"]?.array ?? []).compactMap { $0["description"]?.string }
         }
 
-        /// confirmAndRemoveWorkspace: only records whose state is unknown can be acknowledged, and
-        /// not while any command is known to run.
-        var unknownProcesses: [Process] {
-            if backgroundProcesses.contains(where: { $0.state == "running" }) { return [] }
-            return backgroundProcesses.filter { $0.state == "unknown" }
-        }
+        var unknownProcesses: [ProcessRecord] { ProcessRecord.reviewable(backgroundProcesses) }
     }
 
     struct RemoveOptions: Equatable {

@@ -1,5 +1,6 @@
 import { useState, type ComponentProps } from "react";
 import type { ConfirmationModal } from "@/browser/components/ConfirmationModal/ConfirmationModal";
+import { processRecordReview } from "@/browser/utils/processRecordReview";
 import type { WorkspaceContext } from "@/browser/contexts/WorkspaceContext";
 import type { ArchiveLossyUntrackedFilesConfirmation } from "@/common/orpc/schemas/api";
 import {
@@ -8,9 +9,13 @@ import {
   type ArchiveConfirmTextInput,
 } from "@/browser/utils/archiveConfirmation";
 
-interface ArchiveConfirmation extends ArchiveConfirmTextInput {
-  workspaceId: string;
-}
+type ArchiveConfirmation = { workspaceId: string } & (
+  | ArchiveConfirmTextInput
+  | {
+      review: NonNullable<ReturnType<typeof processRecordReview>>;
+      lossy?: ArchiveLossyUntrackedFilesConfirmation;
+    }
+);
 
 export interface UseArchiveWorkspaceConfirmationOptions {
   preflightArchiveWorkspace: WorkspaceContext["preflightArchiveWorkspace"];
@@ -45,7 +50,17 @@ function didUntrackedPathSetChange(
   return latestKeys.some((key) => !acknowledgedSet.has(key));
 }
 
-function archiveAcknowledgement(lossy: ArchiveLossyUntrackedFilesConfirmation) {
+function changedLossyFiles(
+  preflight: Awaited<ReturnType<WorkspaceContext["preflightArchiveWorkspace"]>>,
+  acknowledged?: ArchiveLossyUntrackedFilesConfirmation
+) {
+  if (!preflight.success || preflight.data?.kind !== "confirm-lossy-untracked-files") return;
+  if (didUntrackedPathSetChange(acknowledged ?? NOTHING_ACKNOWLEDGED, preflight.data)) {
+    return preflight.data;
+  }
+}
+
+function fileAcknowledgement(lossy: ArchiveLossyUntrackedFilesConfirmation) {
   const subagents = lossy.subagents ?? [];
   if (subagents.length === 0) return { acknowledgedUntrackedPaths: lossy.paths };
   return {
@@ -54,6 +69,20 @@ function archiveAcknowledgement(lossy: ArchiveLossyUntrackedFilesConfirmation) {
       subagents.map((subagent) => [subagent.workspaceId, subagent.paths])
     ),
   };
+}
+
+function archiveAcknowledgement(
+  confirmed?: ArchiveConfirmation
+): Parameters<WorkspaceContext["archiveWorkspace"]>[1] {
+  const files = confirmed?.lossy ? fileAcknowledgement(confirmed.lossy) : undefined;
+  if (!confirmed || !("review" in confirmed)) return files;
+  return { ...files, acknowledgedUnknownProcessRecords: confirmed.review.paths };
+}
+
+function archiveDialogText(confirmation: ArchiveConfirmation | null) {
+  return confirmation && "review" in confirmation
+    ? confirmation.review.dialog
+    : buildArchiveConfirmText(confirmation);
 }
 
 /**
@@ -68,12 +97,11 @@ export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConf
   const performArchive = async (
     workspaceId: string,
     anchorEl?: HTMLElement,
-    acknowledged?: ArchiveLossyUntrackedFilesConfirmation
+    confirmed?: ArchiveConfirmation
   ): Promise<void> => {
-    const result = await options.archiveWorkspace(
-      workspaceId,
-      acknowledged ? archiveAcknowledgement(acknowledged) : undefined
-    );
+    const acknowledged = confirmed?.lossy;
+    const consent = archiveAcknowledgement(confirmed);
+    const result = await options.archiveWorkspace(workspaceId, consent);
     if (result.success && result.data?.kind === "confirm-lossy-untracked-files") {
       setConfirmation({
         workspaceId,
@@ -89,19 +117,23 @@ export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConf
       return;
     }
 
+    // Retry only once. A new blocker requires a fresh review, never expanded consent.
+    const review = processRecordReview("archive", result.backgroundProcesses);
+    if (review && !consent?.acknowledgedUnknownProcessRecords) {
+      setConfirmation({ workspaceId, review, lossy: acknowledged });
+      return;
+    }
+
     // Archive may fail if new untracked files appear after the preflight or the confirmation,
     // in the workspace or in a sub-agent its archive cascades over. Re-run preflight so we can
     // reopen the modal with the latest paths.
     const preflight = await options.preflightArchiveWorkspace(workspaceId);
-    if (
-      preflight.success &&
-      preflight.data?.kind === "confirm-lossy-untracked-files" &&
-      didUntrackedPathSetChange(acknowledged ?? NOTHING_ACKNOWLEDGED, preflight.data)
-    ) {
+    const changed = changedLossyFiles(preflight, acknowledged);
+    if (changed) {
       setConfirmation({
         workspaceId,
         displayTitle: options.getDisplayTitle(workspaceId),
-        lossy: preflight.data,
+        lossy: changed,
         isStreaming: options.isStreaming(workspaceId),
       });
       return;
@@ -145,12 +177,12 @@ export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConf
 
   const modalProps: ComponentProps<typeof ConfirmationModal> = {
     isOpen: confirmation !== null,
-    ...buildArchiveConfirmText(confirmation),
+    ...archiveDialogText(confirmation),
     confirmVariant: "destructive",
     onConfirm: async () => {
       if (!confirmation) return;
       setConfirmation(null);
-      await performArchive(confirmation.workspaceId, undefined, confirmation.lossy);
+      await performArchive(confirmation.workspaceId, undefined, confirmation);
     },
     onCancel: () => setConfirmation(null),
   };

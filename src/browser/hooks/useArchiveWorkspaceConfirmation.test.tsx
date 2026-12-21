@@ -21,7 +21,10 @@ const READY: PreflightResult = { success: true, data: { kind: "ready" } };
 const ARCHIVED: ArchiveResult = { success: true, data: { kind: "archived" } };
 
 function lossy(paths: string[]) {
-  return { success: true, data: { kind: "confirm-lossy-untracked-files" as const, paths } };
+  return {
+    success: true as const,
+    data: { kind: "confirm-lossy-untracked-files" as const, paths },
+  };
 }
 
 function setup(overrides: Partial<UseArchiveWorkspaceConfirmationOptions> = {}) {
@@ -169,7 +172,9 @@ describe("useArchiveWorkspaceConfirmation", () => {
     });
     const { view, request, confirm, showError } = setup({
       preflightArchiveWorkspace,
-      archiveWorkspace: mock(() => Promise.resolve({ success: false, error: "not confirmed" })),
+      archiveWorkspace: mock(() =>
+        Promise.resolve({ success: false as const, error: "not confirmed" })
+      ),
     });
 
     await request();
@@ -213,14 +218,75 @@ describe("useArchiveWorkspaceConfirmation", () => {
     expect(archiveWorkspace).not.toHaveBeenCalled();
   });
 
+  const record = {
+    workspaceId: "sub",
+    processId: "build",
+    state: "unknown" as const,
+    recordPath: "/records/sub/build",
+    reason: "missing",
+  };
+  const blocked: ArchiveResult = {
+    success: false,
+    error: "blocked",
+    backgroundProcesses: [record],
+  };
+
+  test("reviews exact records once and retains the file acknowledgement", async () => {
+    const { view, request, confirm, archiveWorkspace, showError } = setup({
+      preflightArchiveWorkspace: mock(() => Promise.resolve(lossy(["a.txt"]))),
+      archiveWorkspace: mock(() => Promise.resolve(blocked)),
+    });
+    await request();
+    await confirm();
+    const items = view.result.current.modalProps.details?.items;
+    expect(items?.[0]).toContain(record.recordPath);
+    expect(items?.[0]).toContain(record.reason);
+    await confirm();
+    expect(archiveWorkspace.mock.calls).toEqual([
+      [WORKSPACE_ID, { acknowledgedUntrackedPaths: ["a.txt"] }],
+      [
+        WORKSPACE_ID,
+        {
+          acknowledgedUntrackedPaths: ["a.txt"],
+          acknowledgedUnknownProcessRecords: [record.recordPath],
+        },
+      ],
+    ]);
+    expect(view.result.current.modalProps.isOpen).toBe(false);
+    expect(showError).toHaveBeenCalledTimes(1);
+  });
+
+  test("canceling process review does not retry archive", async () => {
+    const { view, request, archiveWorkspace } = setup({
+      archiveWorkspace: mock(() => Promise.resolve(blocked)),
+    });
+    await request();
+    expect(view.result.current.modalProps.isOpen).toBe(true);
+    act(() => view.result.current.modalProps.onCancel());
+    expect(view.result.current.modalProps.isOpen).toBe(false);
+    expect(archiveWorkspace).toHaveBeenCalledTimes(1);
+  });
+
+  test("never offers process review alongside a known running command", async () => {
+    const { view, request, showError } = setup({
+      archiveWorkspace: mock(() =>
+        Promise.resolve({
+          ...blocked,
+          backgroundProcesses: [record, { ...record, state: "running" as const }],
+        })
+      ),
+    });
+    await request();
+    expect(view.result.current.modalProps.isOpen).toBe(false);
+    expect(showError).toHaveBeenCalledTimes(1);
+  });
+
   test("asks again when the archive call itself finds untracked files", async () => {
     let attempt = 0;
-    const archiveWorkspace = mock(
-      (_workspaceId: string, _options?: { acknowledgedUntrackedPaths?: string[] }) => {
-        attempt += 1;
-        return Promise.resolve(attempt === 1 ? lossy(["a.txt", "late.txt"]) : ARCHIVED);
-      }
-    );
+    const archiveWorkspace = mock((_workspaceId: string, _options?: ArchiveOptions) => {
+      attempt += 1;
+      return Promise.resolve(attempt === 1 ? lossy(["a.txt", "late.txt"]) : ARCHIVED);
+    });
     const { view, request, confirm, showError } = setup({
       archiveWorkspace,
       preflightArchiveWorkspace: mock(() => Promise.resolve(lossy(["a.txt"]))),
@@ -255,7 +321,7 @@ describe("useArchiveWorkspaceConfirmation", () => {
     const { view, request, confirm, showError } = setup({
       preflightArchiveWorkspace,
       archiveWorkspace: mock(() =>
-        Promise.resolve({ success: false, error: "Untracked files changed" })
+        Promise.resolve({ success: false as const, error: "Untracked files changed" })
       ),
     });
 
@@ -284,7 +350,9 @@ describe("useArchiveWorkspaceConfirmation", () => {
     });
     const { view, request, showError } = setup({
       preflightArchiveWorkspace,
-      archiveWorkspace: mock(() => Promise.resolve({ success: false, error: "not confirmed" })),
+      archiveWorkspace: mock(() =>
+        Promise.resolve({ success: false as const, error: "not confirmed" })
+      ),
     });
 
     await request();
@@ -298,7 +366,9 @@ describe("useArchiveWorkspaceConfirmation", () => {
     const preflightArchiveWorkspace = mock(() => Promise.resolve(lossy(["a.txt"])));
     const { view, request, confirm, showError } = setup({
       preflightArchiveWorkspace,
-      archiveWorkspace: mock(() => Promise.resolve({ success: false, error: "snapshot failed" })),
+      archiveWorkspace: mock(() =>
+        Promise.resolve({ success: false as const, error: "snapshot failed" })
+      ),
     });
 
     await request();

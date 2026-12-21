@@ -18,7 +18,8 @@ import { realRecordPath } from "./backgroundRecordFiles";
 import { BackgroundProcessManager, SPAWN_NAME_LOCK_FILENAME } from "./backgroundProcessManager";
 import { HostClockTag } from "./di/hostClockLive";
 import { BackgroundProcessManagerLive } from "./di/layers/core";
-import { BackgroundProcessManagerTag } from "./di/tags";
+import { WorkspaceSessionLocator } from "@/node/config/sessionLocator";
+import { BackgroundProcessManagerTag, SessionLocatorTag } from "./di/tags";
 import { projectWorkspace, saveWorkspaces } from "./taskService.testHarness";
 import { createBashTool } from "./tools/bash";
 import { createTestToolConfig, mockToolCallOptions } from "./tools/testHelpers";
@@ -359,14 +360,17 @@ describe("archive and this backend's own background process", () => {
 
 describe("another backend's evidence of a command sent to the background", () => {
   /** The manager exactly as production wires it (BackgroundProcessManagerLive). */
-  function productionManager(): BackgroundProcessManager {
+  function productionManager(root: string): BackgroundProcessManager {
     return Effect.runSync(
       Effect.gen(function* () {
         return yield* BackgroundProcessManagerTag;
       }).pipe(
         Effect.provide(
           // nodeClock is what HostClockLive gives production (the default Effect Clock).
-          BackgroundProcessManagerLive.pipe(Layer.provide(Layer.succeed(HostClockTag)(nodeClock)))
+          BackgroundProcessManagerLive.pipe(
+            Layer.provide(Layer.succeed(HostClockTag)(nodeClock)),
+            Layer.provide(Layer.succeed(SessionLocatorTag)(new WorkspaceSessionLocator(root)))
+          )
         )
       )
     );
@@ -408,18 +412,54 @@ describe("another backend's evidence of a command sent to the background", () =>
     expect("backgroundProcessId" in result && result.backgroundProcessId).toBeTruthy();
   }
 
+  test("a verified host exit survives temp cleanup but never settles a replacement record", async () => {
+    const ws = uniqueWorkspace("cleaned");
+    const root = await tempDir("sessions");
+    await fs.mkdir(new WorkspaceSessionLocator(root).getSessionDir(ws), { recursive: true });
+    const owner = productionManager(root);
+    cleanups.push(() => owner.cleanup(ws));
+    const spawned = await owner.spawn(new LocalRuntime(process.cwd()), ws, "exit 0", {
+      cwd: process.cwd(),
+      displayName: "finished",
+      waitForProcessGroup: true,
+    });
+    if (!spawned.success) throw new Error(spawned.error);
+    await waitFor(
+      async () => (await owner.getProcess(spawned.processId))?.status === "exited",
+      "the observed exit"
+    );
+    const dir = spawned.outputDir;
+    for (const file of await fs.readdir(dir)) await fs.unlink(path.join(dir, file));
+    const reader = productionManager(root);
+    const blockers = () => reader.getOrphanedBackgroundProcessBlockers(ws);
+    expect(await blockers()).toEqual([]);
+    expect(
+      await productionManager(await tempDir("other")).hasOrphanedRunningBackgroundProcesses(ws)
+    ).toBe(true);
+    const meta = path.join(dir, "meta.json");
+    await fs.writeFile(meta, "corrupt");
+    expect(await blockers()).toMatchObject([{ state: "unknown" }]);
+    await fs.writeFile(meta, JSON.stringify({ pid: process.pid, status: "running" }));
+    expect(await blockers()).toMatchObject([{ state: "running" }]);
+    await fs.rm(dir, { recursive: true });
+    await fs.mkdir(dir);
+    expect(await blockers()).toMatchObject([{ recordPath: dir, state: "unknown" }]);
+  });
+
   test("control: with os.tmpdir() under /tmp (Linux), the other backend sees the command", async () => {
+    const root = await tempDir("sessions");
     const ws = uniqueWorkspace("mig-ctl");
     await migrateOn(new BackgroundProcessManager(path.dirname(localBgWorkspaceDir(ws))), ws);
-    expect(await productionManager().hasOrphanedRunningBackgroundProcesses(ws)).toBe(true);
+    expect(await productionManager(root).hasOrphanedRunningBackgroundProcesses(ws)).toBe(true);
   }, 20_000);
 
   test("with os.tmpdir() outside /tmp (macOS), the other backend sees the command", async () => {
     await useMacosTmpdir();
+    const root = await tempDir("sessions");
     const ws = uniqueWorkspace("mig");
-    await migrateOn(productionManager(), ws);
+    await migrateOn(productionManager(root), ws);
     // Target assertion: the live migrated command is evidence for the other backend's gate.
-    expect(await productionManager().hasOrphanedRunningBackgroundProcesses(ws)).toBe(true);
+    expect(await productionManager(root).hasOrphanedRunningBackgroundProcesses(ws)).toBe(true);
   }, 20_000);
 
   test("with os.tmpdir() an alias of /tmp, a backend's own command is not foreign evidence", async () => {
@@ -427,20 +467,22 @@ describe("another backend's evidence of a command sent to the background", () =>
     const alias = path.join(await tempDir("alias"), "tmp");
     await fs.symlink(path.dirname(path.dirname(localBgWorkspaceDir("x"))), alias);
     await useMacosTmpdir(alias);
+    const root = await tempDir("sessions");
     const ws = uniqueWorkspace("mig-alias");
-    const manager = productionManager();
+    const manager = productionManager(root);
     await migrateOn(manager, ws);
     expect(await manager.hasOrphanedRunningBackgroundProcesses(ws)).toBe(false);
-    expect(await productionManager().hasOrphanedRunningBackgroundProcesses(ws)).toBe(true);
+    expect(await productionManager(root).hasOrphanedRunningBackgroundProcesses(ws)).toBe(true);
   }, 20_000);
 
   test("upgrade: a command an older build migrated under os.tmpdir() stays visible", async () => {
     await useMacosTmpdir();
+    const root = await tempDir("sessions");
     const ws = uniqueWorkspace("mig-old");
     // How builds before the shared root wired the manager.
     await migrateOn(new BackgroundProcessManager(path.join(os.tmpdir(), "mux-bashes")), ws);
     // Target assertion: the new backend's gate still sees the older backend's command.
-    expect(await productionManager().hasOrphanedRunningBackgroundProcesses(ws)).toBe(true);
+    expect(await productionManager(root).hasOrphanedRunningBackgroundProcesses(ws)).toBe(true);
   }, 20_000);
 });
 

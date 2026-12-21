@@ -129,6 +129,24 @@ struct WorkspaceActionsTests {
         ])
     }
 
+    @Test func archiveReviewsUnknownRecordsOnceAndRetainsFileConsent() async throws {
+        let server = CallRecorder()
+        let unknown: JSONValue = ["recordPath": "/record", "state": "unknown", "reason": "missing"]
+        let refusal: JSONValue = ["success": false, "error": "blocked", "backgroundProcesses": [unknown]]
+        server.replies["workspace/archive"] = refusal
+        let files: JSONValue = ["paths": ["a.txt"]]
+        guard case .unknownProcesses(let records) = try await server.actions.archive("w1", acknowledging: files) else {
+            Issue.record("no review"); return
+        }
+        await #expect(throws: APIError.self) {
+            try await server.actions.archive("w1", acknowledging: files, processRecords: records.map(\.recordPath))
+        }
+        #expect(server.bodies("workspace/archive").last == ["workspaceId": "w1", "acknowledgedUntrackedPaths": ["a.txt"],
+                                                          "acknowledgedUnknownProcessRecords": ["/record"]])
+        server.replies["workspace/archive"] = refusal.setting("backgroundProcesses", [unknown, ["recordPath": "/live", "state": "running"]])
+        await #expect(throws: APIError.self) { try await server.actions.archive("w1") }
+    }
+
     @Test func unarchiveAndTheArchivedListUseTheWebsInputs() async throws {
         let server = CallRecorder()
         server.replies["workspace/list"] = [workspaceJSON("old")]
