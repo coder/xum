@@ -5,12 +5,13 @@ import XCTest
 /// the row it names, highlighted until the user leaves the page. Runs on the built-in demo. With
 /// `TEST_RUNNER_XUM_DEMO_SHOTS=<directory>` on the xcodebuild command line it also writes a
 /// screenshot of each step there.
+@MainActor
 final class SettingsSearchUAT: XCTestCase {
     private var app: XCUIApplication!
     private var step = 0
     private let shots = ProcessInfo.processInfo.environment["XUM_DEMO_SHOTS"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         continueAfterFailure = true
         XCUIDevice.shared.orientation = .portrait
         if let shots { try FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true) }

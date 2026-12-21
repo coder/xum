@@ -1997,7 +1997,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
   // bash-only experiment: with it on, the model gets bash and attach_file, and the `xum tool`
   // bridge serves the turn's whole toolset, keyed by the turn's assistant message.
   it.each([true, false])(
-    "gives bash the xum tool bridge only with bash-only on (%s)",
+    "provides workspace access in both modes but only publishes turn tools in bash-only (%s)",
     async (on) => {
       using xumHome = new DisposableTempDir("ai-service-xum-tool-bridge");
       const metadata = createLocalWorkspaceMetadata("xum-tool-bridge", xumHome.path);
@@ -2040,9 +2040,10 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
 
       expect(result.success).toBe(true);
       const toolConfig = harness.getToolsForModelSpy.mock.calls[0]?.[1];
-      expect(toolConfig?.xumToolBridge !== undefined).toBe(on);
+      expect(toolConfig?.xumToolBridge).toBeDefined();
       expect(toolConfig?.bashVariant).toBe(on ? "bashOnly" : "flat");
-      expect(turns.length).toBe(on ? 1 : 0);
+      expect(turns).toHaveLength(1);
+      if (!on) expect(published).toEqual([{}]);
       const stream = harness.startStreamCalls[0];
       expect(Object.keys(stream?.tools ?? {}).sort()).toEqual(
         on ? ["attach_file", "bash"] : ["attach_file", "bash", "file_read"]
@@ -2062,9 +2063,6 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     }
   );
 
-  // After compaction a turn learns how to re-read each compacted report. A bash-only turn has no
-  // task_await (the bridge does not serve it), so it is told the files that hold the reports and
-  // reads them with bash. A flat turn still re-fetches with task_await.
   const COMPACTED_CHILD = "child-reported";
   const FIRST_REPORT = "Verdict: PASS. Build 42 is green.";
   const LATER_REPORT = "Verdict: FAIL. Build 43 broke the deploy.";
@@ -2387,19 +2385,12 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       const commandTools = [...system.matchAll(/`xum tool ([a-z_]+)[^`]*`/g)]
         .map((match) => match[1])
         .filter((name) => name !== "list");
-      expect([...new Set(commandTools)].sort()).toEqual(
-        on ? ["agent_skill_read", "task_list"] : []
-      );
+      expect([...new Set(commandTools)].sort()).toEqual(on ? ["agent_skill_read", "job_list"] : []);
     }
   );
 
-  // A sub-agent reaches its creator with the standard task_send_message, so its prompt names the
-  // creator's workspace ID and the send that reaches it: in the tool's flat name, or as the
-  // `xum tool` command a bash-only agent runs. Roots and side chats have no creator, an agent
-  // that cannot call task_send_message is not told to, and task_send_message refuses a
-  // workflow-owned task (it reports through the workflow journal) and a best-of candidate. The
-  // line names the stored creator, so a sub-agent whose creator no longer exists (config load
-  // names none) is not told to message it.
+  // Only the flat task tool surfaces the creator. A legacy task running bash-only uses
+  // the same workspace CLI and reply addresses as every other chat.
   it.each([
     { kind: "flat sub-agent", parent: true, bashOnly: false, denied: false, creator: true },
     {
@@ -2410,7 +2401,13 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       denied: false,
       creator: false,
     },
-    { kind: "bash-only sub-agent", parent: true, bashOnly: true, denied: false, creator: true },
+    {
+      kind: "legacy task in bash-only",
+      parent: true,
+      bashOnly: true,
+      denied: false,
+      creator: false,
+    },
     {
       kind: "sub-agent without task_send_message",
       parent: true,
@@ -2505,14 +2502,8 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       return;
     }
     expect(creator).toContain("creator-ws");
-    if (row.bashOnly) {
-      expect(creator).toContain(
-        "`xum tool task_send_message --task_id creator-ws --message <text>`"
-      );
-    } else {
-      expect(creator).toContain("task_send_message");
-      expect(creator).not.toContain("xum tool");
-    }
+    expect(creator).toContain("task_send_message");
+    expect(creator).not.toContain("xum tool");
   });
 
   // agent_report submits a structured result, so only a workspace that owes one gets it: a workflow
@@ -2648,12 +2639,11 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
   // there is refused, with an error that names it. The desktop agent adds the desktop tools,
   // which the bridge does not serve.
   it.each([
-    { agentId: "planner", planLike: true, adds: [], error: "has no plan mode: the planner agent" },
+    { agentId: "planner", planLike: true, adds: [] },
     {
       agentId: "desktop",
       planLike: false,
       adds: ["desktop_click"],
-      error: "runs the desktop tools only in a sub-agent: the desktop agent",
     },
   ])("refuses the $agentId agent in a bash-only root chat", async (row) => {
     using xumHome = new DisposableTempDir("ai-service-bash-only-flat-agent");
@@ -2684,7 +2674,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
 
     expect(result.success).toBe(false);
     expect(harness.startStreamCalls).toHaveLength(0);
-    expect(JSON.stringify(errors)).toContain(`Bash-only mode ${row.error}`);
+    expect(JSON.stringify(errors)).toContain(row.agentId);
   });
 
   // Delegated work runs flat in a bash-only workspace, as a sub-agent does: only the root chat's

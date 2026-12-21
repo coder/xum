@@ -606,8 +606,6 @@ describe("AgentListItem", () => {
     expect(rowView.queryByTestId(`workspace-status-indicator-${TEST_WORKSPACE_ID}`)).toBeNull();
   });
 
-  // A bash-only background process has an exit wake, not a monitor: Xum still wakes the agent
-  // when it exits, so the idle row must not look finished.
   test("shows the waiting dot and caption while a background bash will wake the idle workspace", () => {
     mockWorkspaceSidebarState = createWorkspaceSidebarState({ activeBashExitWakeCount: 1 });
 

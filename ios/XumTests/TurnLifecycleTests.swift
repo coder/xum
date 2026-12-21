@@ -22,7 +22,7 @@ struct TurnLifecycleTests {
 
     private func send(_ s: ChatStore, _ text: String) -> Task<Void, Error> {
         s.draft.setText(text)
-        return Task { try await s.send(text, model: "m", agentId: "exec", thinking: nil) }
+        return Task { try await s.send(text, options: ["model": "m", "agentId": "exec"]) }
     }
 
     @Test func stopTappedBeforeTheSendReachesTheServerIsFencedAtItsReceiverFirst() async throws {

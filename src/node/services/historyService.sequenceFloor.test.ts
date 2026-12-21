@@ -172,8 +172,8 @@ describe("historySequence floor", () => {
   });
 
   // The counter a removal leaves follows the same decision: a kept row at 1e300 counts for
-  // nothing, so the next append takes the sequence after the newest safe one. The history oracle
-  // removes only chat.jsonl's newest row; this covers each removal that keeps rows.
+  // nothing, so the next append takes the sequence after the newest safe one. The historyLoad
+  // tear test removes only chat.jsonl's newest row; this covers each removal that keeps rows.
   test.each([
     ["a delete", "chat", (service: HistoryService) => service.deleteMessage(ws, "m3")],
     ["a batch delete", "chat", (service: HistoryService) => service.deleteMessages(ws, ["m3"])],

@@ -1,6 +1,7 @@
 import { getTaskGroupMemberDepth } from "@/browser/components/sidebarItemLayout";
 import {
   getCreatorWorkspaceId,
+  getSidebarParentWorkspaceId,
   isSidebarSubAgentRunning,
   isWorkspaceDelegatedActivityActive,
   type AgentRowRenderMeta,
@@ -255,11 +256,11 @@ export function computeSidebarTaskGroups(params: {
   hasActiveBashMonitor?: (workspaceId: string) => boolean;
   isWorkspaceLiveActive?: (workspaceId: string) => boolean;
 }): SidebarTaskGroupsResult {
-  // A member's created workspaces nest under it, sub-agents and task(kind: "workspace")
-  // targets alike, so either makes it a subtree.
+  // A group renders only leaves. Keep any member with nested rows, including CLI runs,
+  // in the tree so its children still have a visible parent.
   const creatorIds = new Set<string>();
   for (const workspace of params.allRows) {
-    const creatorId = getCreatorWorkspaceId(workspace);
+    const creatorId = getSidebarParentWorkspaceId(workspace);
     if (creatorId != null) {
       creatorIds.add(creatorId);
     }

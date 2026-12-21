@@ -9,13 +9,14 @@ function getMarkdownCodeFenceDelimiter(output: string): string {
 }
 export function formatBashOutputReport(args: {
   processId: string;
+  jobsOnly?: boolean;
   status: string;
   exitCode?: number;
   output: string;
 }): string {
   const lines: string[] = [];
 
-  lines.push(`### Bash task: ${args.processId}`);
+  lines.push(`### Bash ${args.jobsOnly ? "job" : "task"}: ${args.processId}`);
   lines.push("");
 
   lines.push(`status: ${args.status}`);

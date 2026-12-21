@@ -15,7 +15,7 @@ final class CallRecorder {
         return replies[procedure] ?? .null
     }
 
-    var actions: WorkspaceActions { WorkspaceActions(call: { try await self.call($0, $1) }) }
+    var actions: WorkspaceActions { WorkspaceActions(callRaw: call) }
     func bodies(_ procedure: String) -> [JSONValue] { calls.filter { $0.procedure == procedure }.compactMap(\.body) }
 }
 
@@ -140,7 +140,7 @@ struct WorkspaceActionsTests {
         let route = "workspace/getStorageStatuses"
         server.held.insert(route)
         server.answers[route] = ["kept": ["status": "ok", "allocatedBytes": 1]]
-        let actions = WorkspaceActions(call: server.call)
+        let actions = WorkspaceActions(callRaw: server.call)
         let item = try #require(Workspace(json: ["id": "kept", "runtimeConfig": ["type": "worktree"], "namedWorkspacePath": "/checkout",
                                                  "archivedAt": "2026-10-12T00:00:00Z"]))
         let request = Task { try await actions.storageStatuses([item]) }

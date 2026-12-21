@@ -4,7 +4,7 @@
 // (each file's AST is handed to JS), so the native rules check every file and the JS-plugin rules
 // whose findings depend only on the linted file check only the files this branch changed.
 //
-// Why a rule of OWN_FILE_PLUGINS or OWN_FILE_RULES can skip an unchanged file: its finding is a
+// Why a rule of OWN_FILE_PLUGINS can skip an unchanged file: its finding is a
 // function of that file's text, its path, the config, and the inputs listed in
 // JS_PASS_FULL_TRIGGERS, all of which are unchanged since the merge base, which CI lints in full
 // (make lint-full). Checked from source:
@@ -14,8 +14,7 @@
 //   (lib/util/cssFiles.js), so any .css change runs the JS pass on every file.
 // - storybook/*: only no-uninstalled-addons reads another file (package.json, a full trigger), and
 //   it applies to .storybook/main.*, which oxlint does not lint here.
-// - single rules of other JS plugins: see OWN_FILE_RULES. The rules of a JS plugin listed in
-//   neither constant stay in the pass over every file.
+// The rules of a JS plugin not listed in OWN_FILE_PLUGINS stay in the pass over every file.
 //
 // `--configs` writes the two configs next to .oxlintrc.json (its relative paths, ignorePatterns
 // and override globs resolve from there) and fails unless every rule of every block lands in
@@ -27,13 +26,7 @@ const path = require("node:path");
 const lintTargets = require("./lint_targets.js");
 
 const OWN_FILE_PLUGINS = new Set(["local", "tailwindcss", "storybook"]);
-// Single rules whose findings depend only on the linted file, from plugins whose other rules read
-// more. The oracle rules are named only here: oracle/probe-form imports nothing and reads only its
-// own AST, while the other oracle/* rules resolve and read imported modules
-// (@tanstack/eslint-plugin-oracles src/modules.js), so they stay in the pass over every file.
-const OWN_FILE_RULES = new Set(["oracle/probe-form"]);
-const isOwnFileRule = (rule) =>
-  OWN_FILE_PLUGINS.has(rule.split("/")[0]) || OWN_FILE_RULES.has(rule);
+const isOwnFileRule = (rule) => OWN_FILE_PLUGINS.has(rule.split("/")[0]);
 
 const JS_PASS_FULL_TRIGGERS = [
   /^\.oxlintrc\.json$/,

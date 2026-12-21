@@ -492,7 +492,10 @@ import {
   type DeliveredWakeRecord,
   type RetiredExitWake,
 } from "@/node/services/bashMonitorWakeReconciler";
-import type { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
+import type {
+  UnarchiveWorkspaceOptions,
+  WorkspaceLifecycleHooks,
+} from "@/node/services/workspaceLifecycleHooks";
 import {
   DurableWatchers,
   endWatcherOfRun,
@@ -2600,6 +2603,49 @@ function messagingTagRootRefusal(
   return null;
 }
 
+// These paths resolve a workspace within its known project, preferring the ID over the path.
+function findWorkspaceByIdOrPath(
+  config: ProjectsConfig,
+  workspaceId: string,
+  location: { projectPath: string; workspacePath: string } | null | undefined
+): Workspace | undefined {
+  if (!location) return undefined;
+  const project = config.projects.get(location.projectPath);
+  return (
+    project?.workspaces.find((row) => row.id === workspaceId) ??
+    project?.workspaces.find((row) => row.path === location.workspacePath)
+  );
+}
+
+// A CLI run initializes a new workspace even when an agent supplied the prompt. A follow-up
+// from another workspace is synthetic too, but never gets to change the recipient's settings.
+function remembersSendSettings(internal?: SendMessageInternalOptions): boolean {
+  return internal?.synthetic !== true || (internal.cliReceipt != null && launchesTurnOf(internal));
+}
+
+// The same send owns its ID, receipt and turn provenance whether dispatched, queued, or
+// rejected by the pricing gate (which still persists a manual user row).
+function sendProvenance(internal: SendMessageInternalOptions = {}) {
+  return {
+    acceptanceOrigin: internal.acceptanceOrigin ?? "manual",
+    sendIdentities: internal.sendIdentities,
+    cliReceipt: internal.cliReceipt,
+    synthetic: internal.synthetic,
+    agentInitiated: internal.agentInitiated,
+    taskTurnKind: internal.taskTurnKind,
+    launchesTurn: launchesTurnOf(internal),
+  };
+}
+
+// Older readers infer archive state from strict timestamp order. Preserve that order even
+// when two writes land in one clock tick or the system clock moved backwards.
+function nextArchiveTimestamp(previous: string | undefined): string {
+  const prior = previous === undefined ? NaN : Date.parse(previous);
+  return new Date(
+    Number.isFinite(prior) ? Math.max(Date.now(), prior + 1) : Date.now()
+  ).toISOString();
+}
+
 /**
  * Applies a tag write to a fresh entry. Re-mints the revocation generation only on a
  * real change (mirroring consent's repeat-on rule): a clear/re-tag cycle must fence
@@ -2791,22 +2837,26 @@ function describeBorrowers(rows: readonly Workspace[]): string {
     .join(", ");
 }
 
-/**
- * A task(kind: "workspace") target is in its creator's archive cascade (#8700), so its
- * registration write is fenced like a sub-agent's creation (#4928, assertParentAdmitsChild): an
- * archived, archiving or removing creator refuses it. The check runs inside the registration's
- * config write, so either it sees the archive's marker or the archive's descendant listing sees
- * this row. Interactive creations (no delegatedCreation) have no creator.
- */
-function admitCreatedWorkspace(
+// A CLI workspace can name its source without belonging to a task. Register the link in
+// the same write as the workspace so archive/removal cannot race checkout ownership.
+interface CreationSource {
+  sourceWorkspaceId?: string;
+  delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
+}
+
+function createdWorkspaceFields(
   config: Parameters<typeof assertParentAdmitsChild>[0],
-  delegatedCreation: { ownerWorkspaceId: string } | undefined
-): void {
-  if (delegatedCreation == null) return;
-  assertParentAdmitsChild(config, delegatedCreation.ownerWorkspaceId, {
-    requireRow: true,
-    role: "creator",
-  });
+  source?: CreationSource
+) {
+  const delegatedCreation = source?.delegatedCreation;
+  const creatorWorkspaceId = delegatedCreation?.ownerWorkspaceId ?? source?.sourceWorkspaceId;
+  if (creatorWorkspaceId == null) return { bornWithoutDelegation: true as const };
+  assertParentAdmitsChild(config, creatorWorkspaceId, { requireRow: true, role: "creator" });
+  return {
+    creatorWorkspaceId,
+    ...delegatedWorkStampOf(config, creatorWorkspaceId),
+    ...(delegatedCreation ? { delegatedCreation } : { bornWithoutDelegation: true as const }),
+  };
 }
 
 /** A created workspace's tags: each key non-empty, each value a string. */
@@ -6402,9 +6452,8 @@ export class WorkspaceService
      * "caller-finalizes" and "none" apply, since scratch has no setup that must precede the
      * default consent; omitted keeps the interactive default of granting it with the entry.
      */
-    options?: {
+    options?: CreationSource & {
       defaultUnrelatedConsent?: "caller-finalizes" | "none";
-      delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
     }
   ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>> {
     const delegatedCreation = options?.delegatedCreation;
@@ -6424,7 +6473,7 @@ export class WorkspaceService
       await ensurePrivateDir(workspacePath);
 
       await this.config.editConfig((config) => {
-        admitCreatedWorkspace(config, delegatedCreation);
+        const source = createdWorkspaceFields(config, options);
         const scratchProject = config.projects.get(SCRATCH_PROJECT_CONFIG_KEY) ?? {
           workspaces: [],
           projectKind: "system" as const,
@@ -6451,17 +6500,7 @@ export class WorkspaceService
             : options?.defaultUnrelatedConsent === "none"
               ? {}
               : { unrelatedWorkspaceConsent: mintUnrelatedWorkspaceConsent() }),
-          ...(delegatedCreation != null
-            ? {
-                delegatedCreation: {
-                  handleId: delegatedCreation.handleId,
-                  ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                },
-                creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                ...delegatedWorkStampOf(config, delegatedCreation.ownerWorkspaceId),
-              }
-            : // #5569: born without delegation, so no workspace turn can ever target it.
-              { bornWithoutDelegation: true as const }),
+          ...source,
         });
         config.projects.set(SCRATCH_PROJECT_CONFIG_KEY, scratchProject);
         return config;
@@ -6521,7 +6560,7 @@ export class WorkspaceService
     subProjectPath?: string,
     pendingAutoTitle?: boolean,
     tags?: Record<string, string>,
-    options?: {
+    options?: CreationSource & {
       /**
        * Resolve only once the checkout's files exist. By default a local worktree is
        * announced first so its checkout progress streams to the creation card; callers that
@@ -6535,12 +6574,6 @@ export class WorkspaceService
        * settles, #4453). "none" never marks or grants.
        */
       defaultUnrelatedConsent?: "after-setup" | "caller-finalizes" | "none";
-      /**
-       * The delegated handle creating this target (#4983): written into the row in its
-       * registration write, so a crash before the handle record persists leaves a row the
-       * startup resolver can bind to that handle and owner. Internal only; never from the API.
-       */
-      delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
       /**
        * Name the workspace after announcing it (see startCreationNaming): it opens under the
        * provisional random name, and its branch is renamed before the init hook runs.
@@ -6920,7 +6953,7 @@ export class WorkspaceService
               );
             }
           }
-          admitCreatedWorkspace(config, delegatedCreation);
+          const source = createdWorkspaceFields(config, options);
           let projectConfig = config.projects.get(owningProjectPath);
           if (!projectConfig) {
             projectConfig = { workspaces: [] };
@@ -6952,18 +6985,7 @@ export class WorkspaceService
               ? {}
               : { unrelatedWorkspaceConsentPending: true as const }),
             // Same write as the row itself: no crash can leave a delegated target unbound.
-            ...(delegatedCreation != null
-              ? {
-                  delegatedCreation: {
-                    handleId: delegatedCreation.handleId,
-                    ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                  },
-                  // The creator link outlives the mark, which goes once the handle persists.
-                  creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                  ...delegatedWorkStampOf(config, delegatedCreation.ownerWorkspaceId),
-                }
-              : // #5569: the same birth fact as createScratch's stamp.
-                { bornWithoutDelegation: true as const }),
+            ...source,
           });
           return config;
         });
@@ -12197,7 +12219,9 @@ export class WorkspaceService
     const result = await this.withTaskTreeLifecycleLock(workspaceId, async () =>
       this.archiveWithDescendants(workspaceId, acknowledgedUntrackedPaths, options)
     );
-    await this.removeSideChatsAfterArchive(workspaceId, result);
+    // A single-workspace archive already ruled out side chats under the fence. Never discard
+    // a new one created after a concurrent unarchive once the lock above has been released.
+    if (!options?.singleWorkspaceOnly) await this.removeSideChatsAfterArchive(workspaceId, result);
     return result;
   }
 
@@ -12451,6 +12475,18 @@ export class WorkspaceService
     options?: ArchiveWorkspaceOptions
   ): Promise<Result<ArchiveWorkspaceResult>> {
     const descendants = this.listUnarchivedDescendants(workspaceId);
+    // Check after claiming pendingArchive so another backend cannot add a child or side chat
+    // between the CLI's scope check and the archive.
+    if (options?.singleWorkspaceOnly) {
+      if (descendants.length > 0) {
+        return Err(
+          "Archiving would also archive other workspaces. Review them in the Xum archive dialog."
+        );
+      }
+      if (this.sideChatIdsOf(workspaceId).length > 0) {
+        return Err("Archiving would discard side chats. Review them in Xum before archiving.");
+      }
+    }
     if (descendants.length === 0) {
       return await this.archiveUnlocked(workspaceId, acknowledgedUntrackedPaths, options);
     }
@@ -12624,7 +12660,8 @@ export class WorkspaceService
       acknowledgedUntrackedPaths,
       options
     );
-    await this.removeSideChatsAfterArchive(workspaceId, result, true);
+    if (!options?.singleWorkspaceOnly)
+      await this.removeSideChatsAfterArchive(workspaceId, result, true);
     return result;
   }
 
@@ -13019,27 +13056,25 @@ export class WorkspaceService
       // Set when this archive's write interrupted a shared-desktop child task.
       let interruptedSharedDesktopTask = false;
       await this.config.editConfig((config) => {
-        const projectConfig = config.projects.get(projectPath);
-        if (projectConfig) {
-          const workspaceEntry =
-            projectConfig.workspaces.find((w) => w.id === workspaceId) ??
-            projectConfig.workspaces.find((w) => w.path === workspacePath);
-          if (workspaceEntry) {
-            // Just set archivedAt - archived state is derived from archivedAt > unarchivedAt.
-            workspaceEntry.archivedAt = new Date().toISOString();
-            // This archive's sub-agent fence (#4928, claimPendingArchive) ends with it.
-            if (workspaceEntry.pendingArchive?.instanceId === this.removalInstanceId) {
-              delete workspaceEntry.pendingArchive;
-            }
-            // A shared-desktop child releases the owner's desktop in the same edit.
-            interruptedSharedDesktopTask = settleArchivedSharedDesktopTask(workspaceEntry);
-            // Archiving clears the pin; unarchive does not restore it.
-            delete workspaceEntry.pinnedAt;
-            if (capturedWorktreeSnapshot) {
-              workspaceEntry.worktreeArchiveSnapshot = capturedWorktreeSnapshot;
-            } else {
-              delete workspaceEntry.worktreeArchiveSnapshot;
-            }
+        const workspaceEntry = findWorkspaceByIdOrPath(config, workspaceId, {
+          projectPath,
+          workspacePath,
+        });
+        if (workspaceEntry) {
+          workspaceEntry.archivedAt = nextArchiveTimestamp(workspaceEntry.unarchivedAt);
+          workspaceEntry.workspaceCliGeneration = null;
+          // This archive's sub-agent fence (#4928, claimPendingArchive) ends with it.
+          if (workspaceEntry.pendingArchive?.instanceId === this.removalInstanceId) {
+            delete workspaceEntry.pendingArchive;
+          }
+          // A shared-desktop child releases the owner's desktop in the same edit.
+          interruptedSharedDesktopTask = settleArchivedSharedDesktopTask(workspaceEntry);
+          // Archiving clears the pin; unarchive does not restore it.
+          delete workspaceEntry.pinnedAt;
+          if (capturedWorktreeSnapshot) {
+            workspaceEntry.worktreeArchiveSnapshot = capturedWorktreeSnapshot;
+          } else {
+            delete workspaceEntry.worktreeArchiveSnapshot;
           }
         }
         return config;
@@ -13170,13 +13205,13 @@ export class WorkspaceService
   /**
    * Unarchive a workspace. Restores it to the main sidebar view.
    */
-  async unarchive(workspaceId: string): Promise<Result<void>> {
+  async unarchive(workspaceId: string, options?: UnarchiveWorkspaceOptions): Promise<Result<void>> {
     // Serialize with archive under the same task-tree lifecycle lock: an unarchive admitted
     // while an archive is still running its post-persist cleanup (e.g. worktree deletion after
     // a snapshot) could restore a checkout the archive hook then removes, leaving a visible
     // workspace with a missing checkout.
     return await this.withTaskTreeLifecycleLock(workspaceId, async () =>
-      this.unarchiveUnlocked(workspaceId)
+      this.unarchiveUnlocked(workspaceId, options)
     );
   }
 
@@ -13210,6 +13245,7 @@ export class WorkspaceService
           projectConfig?.workspaces.find((w) => w.id === workspaceId) ??
           projectConfig?.workspaces.find((w) => w.path === workspacePath);
         if (workspaceEntry?.unarchivedAt === persistedUnarchivedAt) {
+          workspaceEntry.workspaceCliGeneration = null;
           if (previousUnarchivedAt === undefined) {
             delete workspaceEntry.unarchivedAt;
           } else {
@@ -13422,8 +13458,9 @@ export class WorkspaceService
       }
       transition = {
         previousUnarchivedAt: entry.unarchivedAt,
-        persistedUnarchivedAt: new Date().toISOString(),
+        persistedUnarchivedAt: nextArchiveTimestamp(entry.archivedAt),
       };
+      entry.workspaceCliGeneration = crypto.randomUUID();
       entry.unarchivedAt = transition.persistedUnarchivedAt;
       // Records archived before archive-time settlement must reappear as interrupted,
       // never as a competing active desktop controller.
@@ -13433,7 +13470,10 @@ export class WorkspaceService
     return transition;
   }
 
-  private async unarchiveUnlocked(workspaceId: string): Promise<Result<void>> {
+  private async unarchiveUnlocked(
+    workspaceId: string,
+    { forbidCoderWorkspaceStart }: UnarchiveWorkspaceOptions = {}
+  ): Promise<Result<void>> {
     let releaseAdmission: (() => Promise<void>) | undefined;
     try {
       const workspace = this.config.findWorkspace(workspaceId);
@@ -13526,6 +13566,7 @@ export class WorkspaceService
           await this.workspaceLifecycleHooks.runAfterUnarchive({
             workspaceId,
             workspaceMetadata: hookMetadata,
+            forbidCoderWorkspaceStart,
           });
         }
 
@@ -15549,7 +15590,9 @@ export class WorkspaceService
    */
   async createSharedCheckout(
     ownerWorkspaceId: string,
-    options: Parameters<WorkspaceHost["createSharedCheckout"]>[1]
+    options: Omit<Parameters<WorkspaceHost["createSharedCheckout"]>[1], "delegatedCreation"> & {
+      delegatedCreation?: CreationSource["delegatedCreation"];
+    }
   ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>> {
     const ownerMetadataResult = await this.aiService.getWorkspaceMetadata(ownerWorkspaceId);
     if (!ownerMetadataResult.success) {
@@ -15592,13 +15635,15 @@ export class WorkspaceService
       await this.config.addWorkspace(projectPath, metadata, {
         refuseTakenName: true,
         requireActiveParent: { workspaceId: ownerWorkspaceId, workspacePath: owner.workspacePath },
+        // The checkout lender is also the source. A CLI run has no delegated turn handle.
         delegation: {
-          delegatedCreation: { ...options.delegatedCreation },
-          creatorWorkspaceId: options.delegatedCreation.ownerWorkspaceId,
+          creatorWorkspaceId: ownerWorkspaceId,
+          ...(options.delegatedCreation
+            ? { delegatedCreation: options.delegatedCreation }
+            : { bornWithoutDelegation: true as const }),
         },
-        // requireActiveParent checks the owner itself; this also refuses under a creator chain
-        // whose cascade archive another backend has started (#4928).
-        admit: (config) => admitCreatedWorkspace(config, options.delegatedCreation),
+        admit: (config) =>
+          assertParentAdmitsChild(config, ownerWorkspaceId, { requireRow: true, role: "creator" }),
         ...(options.defaultUnrelatedConsent === "caller-finalizes"
           ? { unrelatedWorkspaceConsentPending: true as const }
           : {}),
@@ -15785,6 +15830,14 @@ export class WorkspaceService
     }
   }
 
+  private sideChatIdsOf(parentWorkspaceId: string): string[] {
+    return [...this.config.loadConfigOrDefault().projects.values()]
+      .flatMap((project) => project.workspaces)
+      .flatMap((ws) =>
+        ws.sideChatParentWorkspaceId === parentWorkspaceId && ws.id != null ? [ws.id] : []
+      );
+  }
+
   /**
    * Discard the `/side` chats of a workspace. Side chats are ephemeral and share the parent's
    * checkout, so parent removal/archive discards all of them. A failure leaves a hidden row
@@ -15794,12 +15847,7 @@ export class WorkspaceService
     parentWorkspaceId: string,
     taskTreeLockHeld = false
   ): Promise<void> {
-    const sideChatIds = [...this.config.loadConfigOrDefault().projects.values()]
-      .flatMap((project) => project.workspaces)
-      .flatMap((ws) =>
-        ws.sideChatParentWorkspaceId === parentWorkspaceId && ws.id != null ? [ws.id] : []
-      );
-    for (const sideChatId of sideChatIds) {
+    for (const sideChatId of this.sideChatIdsOf(parentWorkspaceId)) {
       const result = await (
         taskTreeLockHeld
           ? this.removeWhileTaskTreeLocked(sideChatId, true)
@@ -17211,10 +17259,12 @@ export class WorkspaceService
         // Dropping callbacks on a superseded correlation protects the delegated-turn OWNER
         // (its onCanceled settles the owner's handle, which the superseded entry no longer
         // represents).
+        // A CLI send's callbacks settle the sender's receipt, not the delegated owner.
+        const keepCallbacks = preserveCorrelation || internal?.cliReceipt != null;
         return {
           options: preserveCorrelation ? sendOptions : stripWorkspaceTurnCorrelation(sendOptions),
-          onCanceled: preserveCorrelation ? internal?.onCanceled : undefined,
-          onAcceptedPreStreamFailure: preserveCorrelation
+          onCanceled: keepCallbacks ? internal?.onCanceled : undefined,
+          onAcceptedPreStreamFailure: keepCallbacks
             ? internal?.onAcceptedPreStreamFailure
             : undefined,
         };
@@ -17238,16 +17288,12 @@ export class WorkspaceService
           // settles) so a completing goal-scoped follow-up cannot be admitted
           // ahead of the user's intervention while the fallback persists the
           // rejected row and applies goal safety.
+          internal?.assertSubmissionActive?.();
           return await session.sendMessage(message, normalizedOptions, {
-            acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
-            sendIdentities: internal?.sendIdentities,
+            ...sendProvenance(internal),
             readCompactionAdmission,
-            synthetic: internal?.synthetic,
-            agentInitiated: internal?.agentInitiated,
             goalKind: internal?.goalKind,
             goalId: internal?.goalId,
-            taskTurnKind: internal?.taskTurnKind,
-            launchesTurn: launchesTurnOf(internal),
             cancelState: internal?.cancelState,
             cancelSignal: internal?.cancelSignal,
             withdrawAcceptedOnCancel: internal?.withdrawAcceptedOnCancel,
@@ -17267,8 +17313,7 @@ export class WorkspaceService
         return Err(pricingGate.error);
       }
 
-      // Synthetic turns must not replace the user's remembered model and mode.
-      if (internal?.synthetic !== true) {
+      if (remembersSendSettings(internal)) {
         await this.maybePersistAISettingsFromOptions(workspaceId, normalizedOptions);
       }
 
@@ -17461,23 +17506,17 @@ export class WorkspaceService
         // we must not cancel foreground waits. Use the queue's effective dispatch mode
         // (not incoming options) because MessageQueue makes tool-end sticky.
         const continuationSendState = getContinuationSendState();
+        internal?.assertSubmissionActive?.();
         sessionInvisiblePreflight.release();
         const effectiveQueueDispatchMode = session.queueMessage(
           message,
           continuationSendState.options,
           {
-            acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
-            sendIdentities: internal?.sendIdentities,
+            ...sendProvenance(internal),
             ...(internal?.resendsHeldInput === true ? { sealed: true } : {}),
             readCompactionAdmission,
-            synthetic: internal?.synthetic,
-            agentInitiated: internal?.agentInitiated,
             authoredAtMs,
             workspaceTurnContinuation: internal?.workspaceTurnContinuation,
-            // A turn-end task prompt (required report) queues behind the live turn; its
-            // provenance must reach the dispatched send.
-            taskTurnKind: internal?.taskTurnKind,
-            launchesTurn: launchesTurnOf(internal),
             dedupeKey: internal?.queueDedupeKey,
             promoteAheadOfHiddenTurnEnd: internal?.promoteAheadOfHiddenTurnEnd,
             cancelState: internal?.cancelState,
@@ -17646,9 +17685,9 @@ export class WorkspaceService
       // cancelBeforeAcceptance yield observable as idle, letting follow-up
       // recovery admit an exec turn ahead of the accepted manual send. Refusal
       // paths never fire the callback; the scoped disposal releases on return.
+      internal?.assertSubmissionActive?.();
       const result = await session.sendMessage(message, continuationSendState.options, {
-        acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
-        sendIdentities: internal?.sendIdentities,
+        ...sendProvenance(internal),
         readCompactionAdmission,
         onTurnAdmissionCommitted: () => sessionInvisiblePreflight.release(),
         onContextWindowRollover: () => {
@@ -17656,12 +17695,8 @@ export class WorkspaceService
           this.forgetPromptCachePrefix(workspaceId);
           admissionEpoch = this.contextMutationGate.epoch(workspaceId);
         },
-        synthetic: internal?.synthetic,
-        agentInitiated: internal?.agentInitiated,
         goalKind: internal?.goalKind,
         goalId: internal?.goalId,
-        taskTurnKind: internal?.taskTurnKind,
-        launchesTurn: launchesTurnOf(internal),
         goalContinuation: internal?.goalContinuation,
         startStreamInBackground: internal?.startStreamInBackground,
         cancelState: internal?.cancelState,
@@ -18616,14 +18651,14 @@ export class WorkspaceService
 
   clearQueue(
     workspaceId: string,
-    options?: { cancelReason?: string; preserveUserInput?: boolean }
+    options?: { cancelReason?: string; preserveUserInput?: boolean; composerOnly?: boolean }
   ): Result<void> {
     try {
       const session = this.sessions.get(workspaceId.trim());
       // Stop cascades revoke execution, not the user's input: queued manual sends are handed back
       // (held input + composer restore, as the workspace's own Stop does) instead of discarded.
       if (options?.preserveUserInput === true) session?.restoreQueueToInput();
-      else session?.clearQueue(options?.cancelReason);
+      else session?.clearQueue(options?.cancelReason, options?.composerOnly);
       return Ok(undefined);
     } catch (error) {
       const errorMessage = getErrorMessage(error);
@@ -22827,11 +22862,17 @@ export class WorkspaceService
    * interactions): the workspace's selected agent and its resolved model, without persisting AI
    * settings. Same resolution as heartbeats.
    */
-  async getDefaultSendOptions(workspaceId: string): Promise<SendMessageOptions> {
-    return (await this.buildHeartbeatSendOptions(workspaceId)).sendOptions;
+  async getDefaultSendOptions(
+    workspaceId: string,
+    defaults?: { agentId?: string; defaultModel?: string }
+  ): Promise<SendMessageOptions> {
+    return (await this.buildHeartbeatSendOptions(workspaceId, defaults)).sendOptions;
   }
 
-  private async buildHeartbeatSendOptions(workspaceId: string): Promise<{
+  private async buildHeartbeatSendOptions(
+    workspaceId: string,
+    defaults?: { agentId?: string; defaultModel?: string }
+  ): Promise<{
     sendOptions: SendMessageOptions;
     heartbeatMessage: string | undefined;
     contextMode: HeartbeatContextMode;
@@ -22841,20 +22882,15 @@ export class WorkspaceService
     const config = this.config.loadConfigOrDefault();
     const workspaceMatch = this.config.findWorkspace(workspaceId);
 
-    const workspaceEntry = workspaceMatch
-      ? (() => {
-          const project = config.projects.get(workspaceMatch.projectPath);
-          return (
-            project?.workspaces.find((workspace) => workspace.id === workspaceId) ??
-            project?.workspaces.find((workspace) => workspace.path === workspaceMatch.workspacePath)
-          );
-        })()
-      : undefined;
+    const workspaceEntry = findWorkspaceByIdOrPath(config, workspaceId, workspaceMatch);
 
     const activity = await this.extensionMetadata.getSnapshot(workspaceId);
 
-    const rawAgentId = workspaceEntry?.agentId;
-    const agentId = normalizeAgentId(rawAgentId, WORKSPACE_DEFAULTS.agentId);
+    const { agentId: requestedAgent, defaultModel } = defaults ?? {};
+    const agentId = normalizeAgentId(
+      requestedAgent ?? workspaceEntry?.agentId,
+      WORKSPACE_DEFAULTS.agentId
+    );
     const agentSettings = workspaceEntry?.aiSettingsByAgent?.[agentId];
 
     // Unified interactive resolution for the workspace's selected agent: its
@@ -22886,7 +22922,7 @@ export class WorkspaceService
           thinkingLevel: coerceThinkingLevel(activity?.lastThinkingLevel),
         },
       ],
-      defaultModel: WORKSPACE_DEFAULTS.model,
+      defaultModel: defaultModel ?? WORKSPACE_DEFAULTS.model,
       definitionContext: await this.getAgentDefinitionContext(workspaceId, config),
     });
 

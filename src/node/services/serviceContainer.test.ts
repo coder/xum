@@ -116,6 +116,7 @@ const ORPC_FIELD_TAGS: Record<
     ORPCContext,
     | "headers"
     | "rowTreeClient"
+    | "workspaceCli"
     | "effect/context"
     | "effect/wrap"
     | "perfFlightRecorder"
@@ -1749,6 +1750,7 @@ describe("ServiceContainer", () => {
     expect(orpcContext.perfReports).toBe(services.perfReports);
     expect(orpcContext.sessionTapes).toBe(services.sessionTapes);
     expect(orpcContext.agentResourceLimits).toBe(services.agentResourceLimits);
+    expect(orpcContext.workspaceCli).toBe(services.workspaceCli);
     expect(orpcContext.agentSandbox).toBe(services.agentSandbox);
     expect(services.runtime.get(IdleDispatcherTag)).toBe(services.idleDispatcher);
     expect(services.runtime.get(StreamManagerTag).effectRunner).toBe(

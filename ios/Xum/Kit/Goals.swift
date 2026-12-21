@@ -139,7 +139,7 @@ struct GoalDefaults: Hashable, Sendable {
 
     /// loadGoalDefaults: the global defaults under the workspace's override; either one that
     /// cannot be read falls back.
-    static func load(workspaceId: String, call: ComposerDraft.Call) async -> GoalDefaults {
+    static func load(workspaceId: String, call: RPCCall) async -> GoalDefaults {
         let config = try? await call("config/getConfig", nil)
         let override = try? await call("workspace/goalDefaults/get", ["workspaceId": .string(workspaceId)])
         return GoalDefaults(json: config?["goalDefaults"]).merged(GoalDefaultsOverride(json: override))

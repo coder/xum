@@ -18,10 +18,14 @@ struct ChatTopBarFold: Equatable {
 }
 
 enum ChatTopBarFolding {
-    /// One bell/info/menu button in the bar (each is a 32 pt square).
-    private static let control: CGFloat = 32
-    /// The spacing between two bar buttons.
-    private static let spacing: CGFloat = 2
+    struct Metrics {
+        let control: CGFloat
+        let spacing: CGFloat
+
+        static let compact = Metrics(control: XumMetrics.space32, spacing: XumMetrics.compactBarSpacing)
+        static let regular = Metrics(control: XumMetrics.touchTarget, spacing: XumMetrics.space12)
+    }
+
     /// The back button plus the bar's leading margin, measured on the Duo cover.
     private static let backReserve: CGFloat = 64
     /// The narrowest title that still reads; below it iOS was dropping the principal item.
@@ -38,7 +42,8 @@ enum ChatTopBarFolding {
     /// The trailing cluster's width for what is still shown (the ⋯ menu, when the chat has
     /// one, is last).
     private static func trailing(_ fold: ChatTopBarFold, hasMenu: Bool,
-                                 stackDigits: Int) -> CGFloat {
+                                 stackDigits: Int, metrics: Metrics) -> CGFloat {
+        let (control, spacing) = (metrics.control, metrics.spacing)
         var width: CGFloat = 0
         if hasMenu { width += control }
         if fold.showsStackBadge { width += spacing + stackBadgeWidth(digits: stackDigits) }
@@ -49,29 +54,32 @@ enum ChatTopBarFolding {
 
     static func fold(forRoom room: CGFloat?, hasStackBadge: Bool = false,
                      stackBranchDigits: Int = 1,
-                     hasMenu: Bool = true, hasBell: Bool = true) -> ChatTopBarFold {
+                     hasMenu: Bool = true, hasBell: Bool = true, metrics: Metrics = .compact) -> ChatTopBarFold {
         guard let room else {
             // Not measured yet (no horizontal status bar): lay out as today.
             return ChatTopBarFold(showsStackBadge: hasStackBadge,
                                   showsBell: hasBell, showsInfo: true, showsTitle: true)
         }
-        func fits(_ width: CGFloat) -> Bool { room >= backReserve + gap + width + titleMinimum }
+        func fits(_ fold: ChatTopBarFold) -> Bool {
+            let width = trailing(fold, hasMenu: hasMenu, stackDigits: stackBranchDigits, metrics: metrics)
+            return room >= backReserve + gap + width + titleMinimum
+        }
         // A chat without the ⋯ menu (a side chat) has no menu for its controls to collapse into;
         // its info button is the trailing anchor and never folds.
         var fold = ChatTopBarFold(showsStackBadge: hasStackBadge,
                                   showsBell: hasBell, showsInfo: true, showsTitle: true)
         if hasMenu {
-            if !fits(trailing(fold, hasMenu: true, stackDigits: stackBranchDigits)) {
+            if !fits(fold) {
                 fold.showsStackBadge = false
             }
-            if !fits(trailing(fold, hasMenu: true, stackDigits: stackBranchDigits)) {
+            if !fits(fold) {
                 fold.showsBell = false
             }
-            if !fits(trailing(fold, hasMenu: true, stackDigits: stackBranchDigits)) {
+            if !fits(fold) {
                 fold.showsInfo = false
             }
         }
-        if !fits(trailing(fold, hasMenu: hasMenu, stackDigits: stackBranchDigits)) {
+        if !fits(fold) {
             fold.showsTitle = false
         }
         return fold

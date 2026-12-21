@@ -200,7 +200,7 @@ enum ProviderSettings {
 
     /// customProviders.ts validateCustomProviderBaseUrl (with baseUrlQueryFragmentError).
     static func customProviderBaseURLError(_ raw: String) -> String? {
-        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = raw.trimmed
         if t.isEmpty { return "Base URL is required." }
         guard let c = URLComponents(string: t), let scheme = c.scheme?.lowercased(), ["http", "https"].contains(scheme), c.host?.isEmpty == false else {
             return "Custom providers require an HTTP or HTTPS base URL."

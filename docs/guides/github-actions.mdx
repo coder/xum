@@ -3,7 +3,7 @@ title: GitHub Actions
 description: Automate your workflows with xum run in GitHub Actions
 ---
 
-`xum run` is designed for automation scenarios like CI/CD pipelines. This guide shows how to integrate Xum into your GitHub Actions workflows.
+`xum run --standalone` is designed for automation scenarios like CI/CD pipelines. This guide shows how to integrate Xum into your GitHub Actions workflows.
 
 ## Prerequisites
 
@@ -19,10 +19,10 @@ Here's a minimal example that runs Xum in a GitHub Action:
   env:
     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
     GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-  run: npx @coder/xum run "Review this PR for critical issues. If any are found, exit with 1 to block merge."
+  run: npx @coder/xum run --standalone "Review this PR for critical issues. If any are found, exit with 1 to block merge."
 ```
 
-`xum run` supports agent-controlled exit codes, so the workflow step can fail when issues are found.
+`xum run --standalone` supports agent-controlled exit codes, so the workflow step can fail when issues are found.
 
 ### Key Options for CI
 
@@ -35,6 +35,8 @@ Here's a minimal example that runs Xum in a GitHub Action:
 ## Example: Auto-Cleanup Workflow
 
 This is the exact workflow used live in the Xum repo (see [`.github/workflows/auto-cleanup.yml`](https://github.com/coder/mux/blob/main/.github/workflows/auto-cleanup.yml)). When run, it identifies low-risk cleanup opportunities and maintains a refactor PR with improvements.
+
+This job starts on a fresh GitHub-hosted runner without a Xum server, so plain `xum run` runs privately. On a runner that might already have a server, use `--standalone` to guarantee a private run.
 
 The prompt is stored in a separate file ([`.github/prompts/auto-cleanup.md`](https://github.com/coder/mux/blob/main/.github/prompts/auto-cleanup.md)) and piped via stdin, keeping the workflow file clean and the prompt easy to iterate on.
 

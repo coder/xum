@@ -42,10 +42,7 @@ struct AppModelRoutingTests {
         let secrets = MemorySecrets()
         secrets.items["a"] = "token"
         secrets.items["b"] = "token"
-        let net = HTTPTransport { req in
-            let (code, body) = await backend.answer(req)
-            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
-        }
+        let net = fakeNet { await backend.answer($0) }
         let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
                                 transport: net, routeClients: true)
         store.currentID = "a"

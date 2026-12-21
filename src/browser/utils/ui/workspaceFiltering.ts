@@ -11,8 +11,7 @@ interface WorkspaceGroupConfig {
 }
 
 /**
- * The workspace that created this one, which the sidebar nests it under
- * (CREATOR_WORKSPACE_ID_DESCRIPTION). The backend names a sub-agent's creator only while its
+ * The lifecycle owner, never a CLI source. The backend names a sub-agent's creator only while its
  * parent row exists, so a sub-agent without the link names its parent here: a parent that is
  * gone then reads as a creator that is not listed.
  */
@@ -20,6 +19,13 @@ export function getCreatorWorkspaceId(
   workspace: Pick<FrontendWorkspaceMetadata, "creatorWorkspaceId" | "parentWorkspaceId">
 ): string | undefined {
   return creatorClaimOf(workspace);
+}
+
+/** A CLI run nests like a created workspace without joining the source's archive cascade. */
+export function getSidebarParentWorkspaceId(
+  workspace: FrontendWorkspaceMetadata
+): string | undefined {
+  return getCreatorWorkspaceId(workspace) ?? workspace.sourceWorkspaceId;
 }
 
 /**
@@ -35,8 +41,14 @@ function placeInCreatorTree(
   // A repeated id in config (#4550) lists one metadata object twice (buildSortedWorkspacesByProject
   // looks each row's metadata up by id), so either entry names the same creator.
   const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
-  // The listed rows' creator tree, the one that depth, the archive cascade and cost rollup read.
-  const listedCreatorIds = buildCreatorTree(workspaces).creatorById;
+  // Resolve both kinds of links together so even mixed cycles are safe. Project only IDs:
+  // the returned workspaces retain their real ownership and independent actions.
+  const listedCreatorIds = buildCreatorTree(
+    workspaces.map((workspace) => ({
+      id: workspace.id,
+      creatorWorkspaceId: getSidebarParentWorkspaceId(workspace),
+    }))
+  ).creatorById;
   const creatorById = new Map<string, string | undefined>();
   const dropped = new Set<string>();
 
@@ -73,9 +85,9 @@ function asTopLevelRow(
   workspace: FrontendWorkspaceMetadata,
   listedIds: ReadonlySet<string>
 ): FrontendWorkspaceMetadata {
-  const creatorId = getCreatorWorkspaceId(workspace);
+  const creatorId = getSidebarParentWorkspaceId(workspace);
   if (creatorId == null || !listedIds.has(creatorId)) return workspace;
-  return { ...workspace, creatorWorkspaceId: undefined };
+  return { ...workspace, creatorWorkspaceId: undefined, sourceWorkspaceId: undefined };
 }
 
 /** Each workspace directly under its creator, input order kept for roots and siblings. */
@@ -406,12 +418,12 @@ export function excludeSubAgentRows(
   // creator up the chain that stays (as a row hangs off its nearest visible creator), or none.
   // Only this sidebar view's copy changes.
   return kept.map((workspace) => {
-    const creatorId = getCreatorWorkspaceId(workspace);
+    const creatorId = getSidebarParentWorkspaceId(workspace);
     if (creatorId == null || keptIds.has(creatorId) || !byId.has(creatorId)) return workspace;
-    return {
-      ...workspace,
-      creatorWorkspaceId: nearestKeptCreatorId(workspace, byId, keptIds),
-    };
+    const visibleParentId = nearestKeptCreatorId(workspace, byId, keptIds);
+    return workspace.sourceWorkspaceId != null
+      ? { ...workspace, sourceWorkspaceId: visibleParentId }
+      : { ...workspace, creatorWorkspaceId: visibleParentId };
   });
 }
 
@@ -423,7 +435,7 @@ function nearestKeptCreatorId(
 ): string | undefined {
   const seen = new Set([workspace.id]);
   const creatorOf = (row: FrontendWorkspaceMetadata) => {
-    const creatorId = getCreatorWorkspaceId(row);
+    const creatorId = getSidebarParentWorkspaceId(row);
     return creatorId != null ? byId.get(creatorId) : undefined;
   };
   for (let current = creatorOf(workspace); current != null; current = creatorOf(current)) {
@@ -1349,7 +1361,7 @@ export function resolveEffectiveSectionId(
       return current.subProjectPath;
     }
     walked.add(current.id);
-    const creatorId = getCreatorWorkspaceId(current);
+    const creatorId = getSidebarParentWorkspaceId(current);
     current = creatorId != null ? byId.get(creatorId) : undefined;
   }
   return undefined;

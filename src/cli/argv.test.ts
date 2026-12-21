@@ -6,6 +6,7 @@ import {
   getArgsAfterSplice,
   isCommandAvailable,
   isElectronLaunchArg,
+  shouldInitializeHome,
 } from "./argv";
 
 describe("detectCliEnvironment", () => {
@@ -258,5 +259,33 @@ describe("isCommandAvailable", () => {
     // When run via node/bun, require("../desktop/main") fails because Electron APIs
     // aren't available. Users should download the packaged app instead.
     expect(isCommandAvailable("desktop", env)).toBe(false);
+  });
+});
+
+describe("CLI home initialization", () => {
+  test("workspace commands and the tool bridge do not migrate the default home", () => {
+    for (const command of [
+      "ls",
+      "ps",
+      "logs",
+      "send",
+      "stop",
+      "archive",
+      "unarchive",
+      "rm",
+      "tool",
+    ]) {
+      expect(shouldInitializeHome(command, {})).toBe(false);
+    }
+    expect(shouldInitializeHome(undefined, {})).toBe(true);
+    expect(shouldInitializeHome("constructor", {})).toBe(true);
+  });
+
+  test("only bound or sandboxed runs skip home initialization", () => {
+    expect(shouldInitializeHome("run", {})).toBe(true);
+    expect(shouldInitializeHome("run", { XUM_WORKSPACE_ROOT: "" })).toBe(true);
+    expect(shouldInitializeHome("run", { XUM_WORKSPACE_ROOT: "/other" })).toBe(false);
+    expect(shouldInitializeHome("run", { XUM_WORKSPACE_SANDBOX: "1" })).toBe(false);
+    expect(shouldInitializeHome("server", { XUM_WORKSPACE_ROOT: "/other" })).toBe(true);
   });
 });

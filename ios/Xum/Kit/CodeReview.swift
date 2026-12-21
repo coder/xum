@@ -349,22 +349,14 @@ final class ReviewStateStore {
 
     /// Follows the review state until the calling task is cancelled, reconnecting with backoff.
     func follow() async {
-        var backoff: UInt64 = 1
-        while !Task.isCancelled {
+        await resilientSubscribe("workspace/reviewState/subscribe", open: { procedure in
             revision = nil
             hydrated = false
-            var first = true
-            do {
-                for try await event in client.subscribe("workspace/reviewState/subscribe", ["workspaceId": .string(workspaceId)]) {
-                    backoff = 1
-                    guard event["type"]?.string == "snapshot", let snapshot = event["snapshot"] else { continue }
-                    apply(snapshot, revision: event["revision"]?.double, first: first)
-                    if first { markHydrated() }
-                    first = false
-                }
-            } catch {}
-            try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
-            backoff = min(backoff * 2, 15)
+            return client.subscribe(procedure, ["workspaceId": .string(workspaceId)])
+        }) { event in
+            guard event["type"]?.string == "snapshot", let snapshot = event["snapshot"] else { return }
+            apply(snapshot, revision: event["revision"]?.double, first: !hydrated)
+            if !hydrated { markHydrated() }
         }
     }
 

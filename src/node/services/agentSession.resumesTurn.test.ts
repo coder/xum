@@ -2,7 +2,7 @@
  * StreamMessageOptions.resumesTurn tells the request builder whether the rows a request ends with
  * already went out: only a new message's own first request starts new rows. A retry and a resume
  * send rows that went out before, so a new MCP Apps context goes after them (decision 10 of
- * tests/oracles/requestPrefixParity.oracle.ts).
+ * src/node/services/requestPrefixParity.tear.test.ts).
  */
 import { expect, test } from "bun:test";
 import type { StreamEndEvent } from "@/common/types/stream";

@@ -166,6 +166,10 @@ export const WorkspaceConfigSchema = z.object({
   messagingTag: z.string().optional().meta({
     description: MESSAGING_TAG_DESCRIPTION,
   }),
+  workspaceCliGeneration: z.uuid().nullish().meta({
+    description:
+      "Server-owned workspace CLI generation. Absent before first use, null when retired. Never copied from workspace metadata.",
+  }),
   messagingTagGeneration: z.string().optional().meta({
     description:
       "Revocation generation for messagingTag, re-minted on every tag change (set or clear). Tag-linked sends capture both endpoints' generations at admission and refuse if either changed, so a clear/re-tag cycle cannot revive queued input. Never published on metadata.",
@@ -315,6 +319,22 @@ export const WorkspaceConfigSchema = z.object({
     description:
       "Model-refusal policy for this agent task: 'fail' opts out of configured model-fallback chains so refusals settle terminally (e.g. workflow verifier steps). Default behavior is 'fallback'.",
   }),
+  // The destination belongs to the child. The IDs belong only to the execution that
+  // consumes the brief, including any guidance incorporated before launch.
+  taskCli: z
+    .object({
+      receiptOnly: z.boolean(),
+      executionId: z.string().optional(),
+      requestIds: z.array(z.string()),
+      manual: z.boolean(),
+      terminal: z
+        .discriminatedUnion("state", [
+          z.object({ state: z.literal("completed"), answer: z.string() }),
+          z.object({ state: z.enum(["failed", "stopped", "superseded"]), error: z.string() }),
+        ])
+        .optional(),
+    })
+    .optional(),
   taskPrompt: z.string().optional().meta({
     description:
       "Initial prompt for a queued agent task (persisted only until the task actually starts).",

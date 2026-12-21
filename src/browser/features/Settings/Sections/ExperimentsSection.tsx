@@ -302,25 +302,24 @@ function formatTailscaleBindHostLabel(host: ApiServerStatus["tailscaleBindHosts"
   return `Tailscale ${host.interfaceName} (${host.address}, ${protocol})`;
 }
 
-export function ConfigurableBindUrlControls() {
-  const enabled = useExperimentValue(EXPERIMENT_IDS.CONFIGURABLE_BIND_URL);
-  const { api } = useAPI();
-
-  const [status, setStatus] = useState<ApiServerStatus | null>(null);
+export function ConfigurableBindUrlControls(props: {
+  status: ApiServerStatus;
+  refresh: () => void;
+  onApplied: (status: ApiServerStatus) => void;
+}) {
+  const { status, onApplied } = props;
+  const api = useLiveAPI();
   const [hostMode, setHostMode] = useState<BindHostMode>("localhost");
   const [customHost, setCustomHost] = useState<string>("");
   const [serveWebUi, setServeWebUi] = useState(false);
   const [portMode, setPortMode] = useState<PortMode>("random");
   const [fixedPort, setFixedPort] = useState<string>("");
 
-  const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const requestIdRef = useRef(0);
-
-  const syncFormFromStatus = useCallback((next: ApiServerStatus) => {
-    const configuredHost = next.configuredBindHost;
+  useEffect(() => {
+    const configuredHost = status.configuredBindHost;
 
     if (!configuredHost || configuredHost === "127.0.0.1" || configuredHost === "localhost") {
       setHostMode("localhost");
@@ -329,7 +328,9 @@ export function ConfigurableBindUrlControls() {
       setHostMode("all");
       setCustomHost("");
     } else {
-      const tailscaleHost = next.tailscaleBindHosts.find((host) => host.address === configuredHost);
+      const tailscaleHost = status.tailscaleBindHosts.find(
+        (host) => host.address === configuredHost
+      );
       if (tailscaleHost) {
         setHostMode(getTailscaleBindHostMode(tailscaleHost.address));
         setCustomHost("");
@@ -339,8 +340,8 @@ export function ConfigurableBindUrlControls() {
       }
     }
 
-    setServeWebUi(next.configuredServeWebUi);
-    const configuredPort = next.configuredPort;
+    setServeWebUi(status.configuredServeWebUi);
+    const configuredPort = status.configuredPort;
     if (!configuredPort) {
       setPortMode("random");
       setFixedPort("");
@@ -348,49 +349,7 @@ export function ConfigurableBindUrlControls() {
       setPortMode("fixed");
       setFixedPort(String(configuredPort));
     }
-  }, []);
-
-  const loadStatus = useCallback(async () => {
-    if (!api) {
-      return;
-    }
-
-    const requestId = requestIdRef.current + 1;
-    requestIdRef.current = requestId;
-
-    setLoading(true);
-    setError(null);
-
-    try {
-      const next = await api.server.getApiServerStatus();
-      if (requestIdRef.current !== requestId) {
-        return;
-      }
-
-      setStatus(next);
-      syncFormFromStatus(next);
-    } catch (e) {
-      if (requestIdRef.current !== requestId) {
-        return;
-      }
-
-      setError(getErrorMessage(e));
-    } finally {
-      if (requestIdRef.current === requestId) {
-        setLoading(false);
-      }
-    }
-  }, [api, syncFormFromStatus]);
-
-  useEffect(() => {
-    if (!enabled) {
-      return;
-    }
-
-    loadStatus().catch(() => {
-      // loadStatus handles error state
-    });
-  }, [enabled, loadStatus]);
+  }, [status]);
 
   const handleApply = useCallback(async () => {
     if (!api) {
@@ -448,18 +407,13 @@ export function ConfigurableBindUrlControls() {
         port,
         serveWebUi: serveWebUi ? true : null,
       });
-      setStatus(next);
-      syncFormFromStatus(next);
+      onApplied(next);
     } catch (e) {
       setError(getErrorMessage(e));
     } finally {
       setSaving(false);
     }
-  }, [api, hostMode, portMode, customHost, fixedPort, serveWebUi, syncFormFromStatus]);
-
-  if (!enabled) {
-    return null;
-  }
+  }, [api, hostMode, portMode, customHost, fixedPort, serveWebUi, onApplied]);
 
   if (!api) {
     return (
@@ -513,7 +467,7 @@ export function ConfigurableBindUrlControls() {
                 ))
               ) : (
                 <SelectItem value="tailscale-unavailable" disabled>
-                  {loading ? "Loading Tailscale devices…" : "Tailscale device not detected"}
+                  Tailscale device not detected
                 </SelectItem>
               )}
               <SelectItem value="custom">Custom…</SelectItem>
@@ -585,23 +539,10 @@ export function ConfigurableBindUrlControls() {
 
         <div className="flex items-center justify-between">
           <div className="text-muted text-xs">
-            {loading
-              ? "Loading server status…"
-              : status?.running
-                ? "Server is running"
-                : "Server is not running"}
+            {status.running ? "Server is running" : "Server is not running"}
           </div>
           <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                loadStatus().catch((e) => {
-                  setError(getErrorMessage(e));
-                });
-              }}
-              disabled={loading || saving}
-            >
+            <Button variant="outline" size="sm" onClick={props.refresh} disabled={saving}>
               Refresh
             </Button>
             <Button
@@ -612,7 +553,7 @@ export function ConfigurableBindUrlControls() {
                   setError(getErrorMessage(e));
                 });
               }}
-              disabled={loading || saving}
+              disabled={saving}
             >
               {saving ? "Applying…" : "Apply"}
             </Button>

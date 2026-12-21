@@ -1,12 +1,7 @@
 import SwiftUI
 
-/// S1: the leading toolbar item on Workspaces, Inbox and Settings. A system menu of the saved
-/// servers, then Add Server and Manage Servers (docs/01 §7.4).
 struct ServerMenuButton: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.topBarRoom) private var barRoom
-    /// New chat shares the bar's row on the trailing side.
-    var sharesBar = false
 
     var body: some View {
         Menu {
@@ -20,60 +15,34 @@ struct ServerMenuButton: View {
                     }
                 }
             }
+            if let server = currentServer {
+                Section {
+                    if !server.isDemo {
+                        Button { model.openAnalytics() } label: { Label("Analytics", systemImage: "chart.bar") }
+                        Button { model.openServers(.detail(serverID: server.id, updatesOnly: true)) } label: {
+                            Label("Update", systemImage: "arrow.down.circle")
+                        }
+                        .disabled(!currentStatus.isConnected)
+                    }
+                    Button { model.openServers(.detail(serverID: server.id)) } label: {
+                        Label("Manage Server", systemImage: "server.rack")
+                    }
+                    if server.isDemo {
+                        Button { model.exitDemo() } label: { Label("Exit demo", systemImage: "rectangle.portrait.and.arrow.right") }
+                    }
+                }
+            }
             Section {
-                if !model.inDemo {
-                    // The web's title bar chart button; the demo fixture has no analytics routes.
-                    Button { model.openAnalytics() } label: { Label("Analytics", systemImage: "chart.bar") }
-                }
                 Button { model.openAddServer() } label: { Label("Add Server", systemImage: "plus") }
-                Button { model.openServers() } label: { Label("Manage Servers", systemImage: "server.rack") }
-                if model.inDemo {
-                    Button { model.exitDemo() } label: { Label("Exit demo", systemImage: "rectangle.portrait.and.arrow.right") }
-                }
             }
         } label: {
-            // Short of room the chevron and the side padding go first, so the name keeps more of
-            // itself before it truncates.
-            ViewThatFits(in: .horizontal) {
-                labelRow(chevron: true).padding(.horizontal, 6)
-                labelRow(chevron: false).padding(.horizontal, 4)
-            }
-            .foregroundStyle(XumColor.contentPrimary)
-            .frame(maxWidth: Self.labelLimit(barRoom: barRoom, sharesBar: sharesBar))
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Server: \(currentName), \(currentStatus.shortLabel.lowercased()). Switch server")
+            Image("AppMark")
+                .resizable()
+                .scaledToFit()
+                .frame(width: XumMetrics.space40, height: XumMetrics.space40)
+                .foregroundStyle(XumColor.contentPrimary)
         }
-        // A bar that has folded its items into "..." keeps them there when an item shrinks;
-        // only a new item makes it measure again. The room changes when the Live Activity
-        // comes, usually after the bar has been laid out with the old room.
-        .id(barRoom)
-    }
-
-    private func labelRow(chevron: Bool) -> some View {
-        HStack(spacing: chevron ? 8 : 6) {
-            StatusMark(status: currentStatus)
-            if model.inDemo {
-                DemoChip()
-            } else {
-                Text(currentName)
-                    .textStyle(.rowTitle, size: 15)
-                    .lineLimit(1)
-            }
-            if chevron {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 11, weight: .semibold))
-            }
-        }
-    }
-
-    /// The widest label that keeps the menu in the bar: when the items do not fit, iOS folds
-    /// all of them into one "..." menu, the server name included. Measured on the Duo's outer
-    /// display: items start 20 pt in, the glass adds 20 pt to the label, New chat (48 pt) needs
-    /// 24 pt between it and the menu, a lone menu 20 pt before the edge; 4 pt spare.
-    static func labelLimit(barRoom: CGFloat?, sharesBar: Bool) -> CGFloat? {
-        guard let barRoom else { return nil }
-        let taken: CGFloat = 20 + 20 + (sharesBar ? 24 + 48 : 20) + 4
-        return max(72, barRoom - taken)
+        .accessibilityLabel("Server: \(currentName), \(currentStatus.shortLabel.lowercased()). Switch server")
     }
 
     private func isCurrent(_ id: String) -> Binding<Bool> {

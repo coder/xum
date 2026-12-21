@@ -57,3 +57,9 @@ export interface BridgeErrorBody {
   kind?: "unknown_tool" | "invalid_input";
   issues?: BridgedToolInputIssue[];
 }
+
+/** One stream per invocation. Notices precede exactly one answer. */
+export type BridgeAnswer =
+  | { ok: true; result: unknown }
+  | { ok: false; status: number; error: BridgeErrorBody };
+export type BridgeEvent = { notice: string } | BridgeAnswer;

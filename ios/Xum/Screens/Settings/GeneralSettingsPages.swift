@@ -227,17 +227,11 @@ struct BehaviorSettingsView: View {
                 .settingsAnchor(.defaultAgent)
             }
             Section {
-                // TasksSection.tsx:877, :881, :887 then the saveConfig autosave.
-                SettingNumberField(title: "Max Parallel Agent Tasks", detail: "How many agent tasks can run at once.",
+                SettingNumberField(title: "Max Parallel Agents", detail: "Workspace CLI turns and agent tasks share this limit. New work waits when all slots are in use.",
                                    value: tasks.maxParallelAgentTasks, range: TaskSettings.parallelRange) { n in
                     await saveTasks(s, tasks) { $0.maxParallelAgentTasks = n }
                 }
                 .settingsAnchor(.parallelAgentTasks)
-                SettingNumberField(title: "Max Task Nesting Depth", detail: "How deep agent tasks can spawn their own tasks.",
-                                   value: tasks.maxTaskNestingDepth, range: TaskSettings.depthRange) { n in
-                    await saveTasks(s, tasks) { $0.maxTaskNestingDepth = n }
-                }
-                .settingsAnchor(.taskNestingDepth)
                 SettingSwitch(title: "Plan: Implement replaces conversation with plan",
                               detail: "When enabled, clicking Implement on a plan proposal clears previous messages and shows the plan before switching to Exec.",
                               isOn: tasks.planImplementReplaces) { on in await saveTasks(s, tasks) { $0.planImplementReplaces = on } }

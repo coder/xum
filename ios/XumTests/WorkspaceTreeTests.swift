@@ -6,9 +6,10 @@ import Testing
 struct WorkspaceTreeTests {
     private func ws(_ id: String, parent: String? = nil, task: String? = nil, exec: String? = nil, reportedAt: String? = nil,
                     run: String? = nil, workflow: String? = nil, bestOf: (group: String, index: Int, total: Int)? = nil,
-                    createdAt: String? = nil, creator: String? = nil) -> Workspace {
+                    createdAt: String? = nil, creator: String? = nil, source: String? = nil) -> Workspace {
         guard case .object(var o) = workspaceJSON(id, parent: parent, createdAt: createdAt) else { fatalError() }
         if let creator { o["creatorWorkspaceId"] = .string(creator) }
+        if let source { o["sourceWorkspaceId"] = .string(source) }
         if let task { o["taskStatus"] = .string(task) }
         if let exec { o["taskExecutionStatus"] = .string(exec) }
         if let reportedAt { o["reportedAt"] = .string(reportedAt) }
@@ -52,6 +53,18 @@ struct WorkspaceTreeTests {
             Issue.record("c is p's only child"); return
         }
         #expect(c.id == "c" && kids.map(\.id) == ["cs"])
+    }
+
+    @Test func cliRunsNestInTheListButKeepTheirOwnActionsWhenTheSourceDisappears() {
+        let run = ws("run", source: "p")
+        let nested = ws("nested", source: "run")
+        let grouped = list([ws("p"), run, nested], hideSubAgents: true)
+        #expect(grouped.roots == ["p"])
+        #expect(WorkspaceTree.flatten(grouped.tree["p"] ?? [], expanded: [:]).map(\.id) == ["run", "nested"])
+        #expect(run.treeParentId == nil && run.isTopLevelWorkspace && run.isPinnable)
+        let remaining = list([run, nested])
+        #expect(remaining.roots == ["run"])
+        #expect(remaining.tree["run"]?.map(\.id) == ["nested"])
     }
 
     @Test func anIdleCreatedWorkspaceStaysWhereAnIdleSubAgentHides() {
@@ -219,6 +232,12 @@ struct WorkspaceTreeTests {
         #expect(d["p"]?.text == "Workflow running · 2 sub-agents active · 1 queued")
         #expect(d["a"]?.text == "Workflow running · 1 sub-agent active")
         #expect(d["done"] == nil)
+    }
+
+    @Test func queuedOnlySummariesDistinguishWorkflowAndAgentCounts() {
+        let delegated = DelegatedActivity(queuedCount: 2, workflowQueuedCount: 1)
+        #expect(delegated.text == "Workflow queued · 2 sub-agents queued")
+        #expect(SubAgentsSummary(queuedSubAgentCount: 1).text(ownRunIds: []) == "1 sub-agent queued")
     }
 
     private func runs(_ ids: [String]) -> WorkspaceActivity {

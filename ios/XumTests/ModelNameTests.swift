@@ -180,6 +180,7 @@ struct ModelNameTests {
         #expect(ModelName.formatName("qwen2.5:7b") == "Qwen 2.5 (7B)")
         #expect(ModelName.formatName("codellama:7b") == "Codellama (7B)")
         #expect(ModelName.formatName("codellama:13b") == "Codellama (13B)")
+        #expect(ModelName.formatName("fooBar2x3.5:7b") == "FooBar 2x 3.5 (7B)")
         #expect(ModelName.formatName("llama3") == "Llama3")
     }
 

@@ -108,7 +108,7 @@ verify-xum.sh open "/workspace/$VERIFY_XUM_WORKSPACE_ID" && verify-xum.sh idle &
     ANTHROPIC_API_KEY=sk-ant-verify-xum-fake \
     XUM_ROOT="$VERIFY_XUM_RUN/scratch/cli-root" \
     XUM_RUN_SESSION_ROOT="$VERIFY_XUM_RUN/scratch/cli-sessions" \
-    bun src/cli/index.ts run --dir "$VERIFY_XUM_PROJECT" --json "[mock:list-languages] hi"
+    bun src/cli/index.ts run --standalone --dir "$VERIFY_XUM_PROJECT" --json "[mock:list-languages] hi"
   ```
 
 ## Gotchas

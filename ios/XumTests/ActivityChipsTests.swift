@@ -178,8 +178,8 @@ struct WatcherTests {
         ]
         let w = try #require(Watcher(json: row))
         #expect(w.name == "ci" && w.running && w.failures == 2)
-        #expect(w.nextRunAt == ISO8601DateFormatter.xum.date(from: "2026-12-09T10:10:00.000Z"))
-        #expect(w.expiresAt == ISO8601DateFormatter.xumWhole.date(from: "2026-12-09T09:56:00Z"))
+        #expect(w.nextRunAt == (try Date("2026-12-09T10:10:00Z", strategy: .iso8601)))
+        #expect(w.expiresAt == (try Date("2026-12-09T09:56:00Z", strategy: .iso8601)))
         let kept = try #require(Watcher(json: ["name": "k", "running": false, "failures": 0]))
         #expect(kept.nextRunAt == nil && kept.expiresAt == nil)
         #expect(Watcher(json: ["running": true]) == nil)
@@ -202,7 +202,7 @@ struct WatcherTests {
 
     @Test func theDetailShowsTheNextRunOnlyBetweenRuns() {
         let now = Date(timeIntervalSince1970: 1_000_000)
-        let iso = { (s: Double) in JSONValue.string(ISO8601DateFormatter.xum.string(from: now.addingTimeInterval(s))) }
+        let iso = { (s: Double) in JSONValue.string(XumTimestamp.string(now.addingTimeInterval(s))) }
         let waiting = watcher("s", ["nextRunAt": iso(240), "failures": 2, "expiresAt": iso(6 * 3600)])
         #expect(waiting.detail(now: now) == "next run in 4m · failed 2 times · expires in 6h")
         let running = watcher("s", ["nextRunAt": iso(240), "failures": 2, "running": true])
@@ -213,7 +213,7 @@ struct WatcherTests {
 
     @Test func anOverdueRunIsDueNowAndALongExpiryReadsInDays() {
         let now = Date(timeIntervalSince1970: 1_000_000)
-        let iso = { (s: Double) in JSONValue.string(ISO8601DateFormatter.xum.string(from: now.addingTimeInterval(s))) }
+        let iso = { (s: Double) in JSONValue.string(XumTimestamp.string(now.addingTimeInterval(s))) }
         let overdue = watcher("s", ["nextRunAt": iso(-1), "failures": 1, "expiresAt": iso(168 * 3600)])
         #expect(overdue.detail(now: now) == "next run due now · failed 1 time · expires in 7d")
         #expect(watcher("k", ["expiresAt": iso(47 * 3600)]).detail(now: now) == "expires in 47h")
@@ -410,6 +410,23 @@ struct ActivityLineLayoutTests {
         #expect(size(pr).height == ComposerMetrics.chipHeight)
         #expect(size(pr).width <= width)
         #expect(size(pr, type: .accessibility5).width <= width)
+    }
+
+    /// IPAD-06: on regular width the TODO chip hugs its text instead of stretching into the pane;
+    /// compact keeps the phone's stretch-and-truncate fit.
+    @Test func theTodoChipHugsItsTextOnRegularWidth() {
+        let done = (0..<3).map { TodoItem(content: "Step \($0)", status: "completed") }
+        func chipWidth(sizeClass: UserInterfaceSizeClass, todos: [TodoItem]) -> CGFloat {
+            let chip = TodoChipLabel(todos: todos, isPresented: false)
+                .environment(\.dynamicTypeSize, .large)
+                .environment(\.horizontalSizeClass, sizeClass)
+            return UIHostingController(rootView: chip)
+                .sizeThatFits(in: CGSize(width: XumMetrics.readableWidth, height: .infinity)).width
+        }
+        #expect(chipWidth(sizeClass: .regular, todos: done) < 160)
+        let long = TodoItem(content: String(repeating: "Review changes ", count: 30), status: "in_progress")
+        #expect(chipWidth(sizeClass: .regular, todos: [long]) == 320)
+        #expect(chipWidth(sizeClass: .compact, todos: done) == XumMetrics.readableWidth)
     }
 
     @Test func theWatchersChipFollowsTheBashesAndShowsOnlyWithWatchers() {

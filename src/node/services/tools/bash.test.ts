@@ -3780,9 +3780,7 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
     }, 15000);
   });
 
-  // Bash-only has no await tool: in a chat the exit wake resumes, ending the turn is the wait. A
-  // sub-agent's report waits for the process and its exit wake resumes it too. A headless run
-  // ends with its turn, so there the result must not send the model away.
+  // A headless root run ends with its turn, so an exit wake cannot resume it.
   describe.each([
     ["started with async_after_ms 0", 0],
     ["moved after async_after_ms", 300],

@@ -3,7 +3,9 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 
 import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
-import type { ToolConfiguration } from "@/common/utils/tools/tools";
+import { asSchema } from "ai";
+import { bridgedTool, parseBridgedInput } from "@/node/services/xumToolBridge/bridgedTools";
+import { getToolsForModel, type ToolConfiguration } from "@/common/utils/tools/tools";
 import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import { BashMonitorPersistence } from "@/node/services/bashMonitorPersistence";
 import { BashMonitorRegistryStore } from "@/node/services/bashMonitorRegistryStore";
@@ -14,6 +16,7 @@ import { createTaskStopTool } from "@/node/services/tools/task_stop";
 import { createBashBackgroundTerminateTool } from "@/node/services/tools/bash_background_terminate";
 import {
   createTestToolConfig,
+  getTestDeps,
   mockToolCallOptions,
   TestTempDir,
 } from "@/node/services/tools/testHelpers";
@@ -50,6 +53,7 @@ beforeEach(() => {
     watchers,
     taskService: {
       listDescendantAgentTasks: mock(() => []),
+      listActiveDescendantAgentTaskIds: mock(() => []),
       isDescendantAgentTask: mock(() => Promise.resolve(false)),
     } as unknown as TaskService,
   };
@@ -84,6 +88,40 @@ async function rowsSettled(count: number) {
 }
 
 describe("bash monitor.durable", () => {
+  test("bash-only arms a durable watcher, reads its output and stops it by name", async () => {
+    const tools = await getToolsForModel(
+      "noop:model",
+      { ...config, bashVariant: "bashOnly" },
+      WS,
+      getTestDeps().initStateManager
+    );
+    const input = {
+      command: "echo READY",
+      description: "ci-42",
+      async_after_ms: 0,
+      monitor: { filter: "^READY", durable: { context: "normal", expires_in_hours: 2 } },
+    };
+    const parsed = await asSchema(tools.bash.inputSchema).validate!(input);
+    if (!parsed.success) throw parsed.error;
+    const result: unknown = await tools.bash.execute!(parsed.value, mockToolCallOptions);
+    expect(result).toMatchObject({ success: true, monitor: { filter: "^READY" } });
+    const [row] = await registry.listAll(WS);
+    expect(row.durable).toMatchObject({ name: "ci-42", script: input.command, context: "normal" });
+    const call = async (name: string, args: unknown): Promise<unknown> => {
+      const tool = bridgedTool(tools, name);
+      if (!tool) throw new Error(`Missing bridged ${name}`);
+      const checked = await parseBridgedInput(tool, args);
+      if (!checked.ok) throw new Error(JSON.stringify(checked.issues));
+      return tool.execute(checked.value, mockToolCallOptions);
+    };
+    const read = await call("job_await", { job_ids: [row.taskId], timeout_secs: 5 });
+    expect(JSON.stringify(read)).toContain("READY");
+    expect(await call("job_stop", { job_ids: ["watch:ci-42"] })).toMatchObject({
+      results: [{ status: "stopped" }],
+    });
+    expect(await registry.listAll(WS)).toEqual([]);
+  }, 10_000);
+
   test("arms a watcher that saves its full script, runs with no timeout and is listed by name", async () => {
     const result = await arm(durableArgs());
     expect(result.success).toBe(true);

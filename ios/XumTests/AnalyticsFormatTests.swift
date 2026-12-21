@@ -24,6 +24,15 @@ struct AnalyticsFormatTests {
         #expect(AnalyticsFormat.usdAxisTick(0.000001234) == "$0.00000123")
     }
 
+    @Test func simultaneousAxisTicksKeepTheirOwnPrecision() async {
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<32 {
+                group.addTask { #expect(AnalyticsFormat.usdAxisTick(0.123456) == "$0.123") }
+                group.addTask { #expect(AnalyticsFormat.usdAxisTick(0.000001234) == "$0.00000123") }
+            }
+        }
+    }
+
     /// Ratios <= 1 are fractions; larger values are assumed already percents.
     @Test func percentHeuristicMatchesTheWeb() {
         #expect(AnalyticsFormat.percent(0.87) == "87.0%")
@@ -77,27 +86,26 @@ struct AnalyticsFormatTests {
         #expect(AnalyticsFormat.projectDisplayName("/solo") == "solo")
     }
 
-    private static func withLocale(_ block: (Locale) -> Void) {
-        block(Locale(identifier: "en_US_POSIX"))
-    }
+    private let locale = Locale(identifier: "en_US_POSIX")
 
-    /// Hour buckets render their wall time; date-only buckets render their calendar day; anything
-    /// unparsable renders raw (analyticsUtils.ts formatBucketLabel).
     @Test func bucketLabelsRenderWallTimeOrCalendarDay() {
-        AnalyticsFormatTests.withLocale { locale in
-            #expect(AnalyticsFormat.bucketLabel("2026-02-23T14:05", locale: locale) == "Feb 23, 2:05 PM")
-            #expect(AnalyticsFormat.bucketLabel("2026-02-23 00:30", locale: locale) == "Feb 23, 12:30 AM")
-            #expect(AnalyticsFormat.bucketLabel("2026-02-01", locale: locale) == "Feb 1")
-            #expect(AnalyticsFormat.bucketLabel("not-a-date", locale: locale) == "not-a-date")
-        }
+        #expect(AnalyticsFormat.bucketLabel("2026-02-23T14:05", locale: locale) == "Feb 23, 2:05 PM")
+        #expect(AnalyticsFormat.bucketLabel("2026-02-23 00:30", locale: locale) == "Feb 23, 12:30 AM")
+        #expect(AnalyticsFormat.bucketLabel("2026-02-23T14:05:32", locale: locale) == "Feb 23, 2:05 PM")
+        #expect(AnalyticsFormat.bucketLabel("2026-02-01", locale: locale) == "Feb 1")
+        #expect(AnalyticsFormat.bucketLabel("not-a-date", locale: locale) == "not-a-date")
+        #expect(AnalyticsFormat.bucketLabel("2026-02-30", locale: locale) == "2026-02-30")
     }
 
-    /// Weekly buckets render as a start-end range spanning the bucket's 7 days.
     @Test func weeklyBucketTooltipsRenderADateRange() {
-        AnalyticsFormatTests.withLocale { locale in
-            #expect(AnalyticsFormat.bucketTooltipLabel("2026-02-23", granularity: .week, locale: locale) == "Feb 23 – Mar 1")
-            #expect(AnalyticsFormat.bucketTooltipLabel("2026-02-23", granularity: .day, locale: locale) == "Feb 23")
-            #expect(AnalyticsFormat.bucketTooltipLabel("junk", granularity: .week, locale: locale) == "junk")
-        }
+        #expect(AnalyticsFormat.bucketTooltipLabel("2026-02-23", granularity: .week, locale: locale) == "Feb 23 – Mar 1")
+        #expect(AnalyticsFormat.bucketTooltipLabel("2026-02-23", granularity: .day, locale: locale) == "Feb 23")
+        #expect(AnalyticsFormat.bucketTooltipLabel("junk", granularity: .week, locale: locale) == "junk")
+    }
+
+    @Test func cachedBucketLabelsFollowTheRequestedLocale() {
+        #expect(AnalyticsFormat.bucketLabel("2026-05-01", locale: locale) == "May 1")
+        #expect(AnalyticsFormat.bucketLabel("2026-05-01", locale: Locale(identifier: "de_DE")) == "Mai 1")
+        #expect(AnalyticsFormat.bucketLabel("2026-05-01", locale: locale) == "May 1")
     }
 }

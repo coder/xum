@@ -35,7 +35,7 @@ type SendCall = [
 /**
  * The trigger the broker writes for `sender`'s message with this payload ID, as the recipient's
  * creator or not. Comparing with it checks which sentence TaskService asked for, not its words
- * (the envelope oracle's L5 judges those).
+ * (agentMessageEnvelope.tear.test.ts judges those).
  */
 function brokerTrigger(sender: string, payloadId: string, senderIsCreator: boolean): string {
   const prepared = new AgentPeerMessageBroker({

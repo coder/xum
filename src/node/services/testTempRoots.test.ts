@@ -5,11 +5,11 @@ import { createTestHistoryService } from "@/node/services/testHistoryService";
 import { TestTempDir } from "@/node/services/tools/testHelpers";
 
 /**
- * The oracle gap check (@tanstack/oracles, capture-setup.mjs `installRandom`) seeds Math.random
- * and crypto.randomUUID by the test's key, so every mutant's copy of a test draws the same
- * values, and two copies that run at once differ only by the clock. Each root here is made as such
- * a copy would make it: from the same draws, in the same millisecond. Two roots that share a path
- * mix their files, and one copy's cleanup removes the other's history.
+ * A harness that seeds Math.random and crypto.randomUUID per test (the retired oracle gap check
+ * did) gives every copy of a test the same draws, so two copies that run at once differ only by
+ * the clock. Each root here is made as such a copy would make it: from the same draws, in the same
+ * millisecond. Two roots that share a path mix their files, and one copy's cleanup removes the
+ * other's history.
  */
 async function asSeededCopy<T>(make: () => T | Promise<T>): Promise<T> {
   let state = 1;
@@ -30,7 +30,7 @@ async function asSeededCopy<T>(make: () => T | Promise<T>): Promise<T> {
   }
 }
 
-describe("temp roots under the gap check's seeded randomness", () => {
+describe("temp roots under seeded randomness", () => {
   test("two createTestHistoryService roots made from the same draws in one millisecond are distinct", async () => {
     const first = await asSeededCopy(() => createTestHistoryService());
     const second = await asSeededCopy(() => createTestHistoryService());

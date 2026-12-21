@@ -6,6 +6,7 @@ struct ServerDetailView: View {
     @Environment(\.dismiss) private var dismiss
     let serverID: String
     let stack: ServersStack
+    let updatesOnly: Bool
     @State private var renaming: ServerRecord?
     @State private var forgetting: ServerRecord?
     @State private var confirmSignOut = false
@@ -48,9 +49,11 @@ struct ServerDetailView: View {
         let status = model.servers.shownStatus(serverID)
         return List {
             Section { statusCard(server, status) }
-            if let link = server.coder { CoderSection(server: server, link: link, status: status) }
-            addressesSection(server)
-            signInSection(server, status)
+            if !updatesOnly {
+                if let link = server.coder { CoderSection(server: server, link: link, status: status) }
+                addressesSection(server)
+                signInSection(server, status)
+            }
             Section("Server") {
                 LabeledContent("Version", value: model.servers.status[serverID]?.version ?? server.lastVersion ?? "Unknown")
             }
@@ -85,7 +88,7 @@ struct ServerDetailView: View {
             Text("The GitHub session ends on the server and is removed from this \(DeviceNoun.current).")
         }
         .refreshable { await model.servers.refresh(serverID) }
-        .task(id: status.isConnected) { await loadServerFacts(server) }
+        .task(id: status.isConnected) { if !updatesOnly { await loadServerFacts(server) } }
         .onAppear { model.serverScreenAppeared() }
         .onDisappear { model.serverScreenDisappeared() }
     }
@@ -225,16 +228,13 @@ struct ServerDetailView: View {
     private func loadServerFacts(_ server: ServerRecord) async {
         guard model.servers.status[serverID]?.isConnected == true else { return }
         let client = model.servers.client(for: server)
-        // Web: src/browser/features/Settings/Sections/ExperimentsSection.tsx:370 (server.getApiServerStatus).
-        if let urls = try? await client.call("server/getApiServerStatus")["networkBaseUrls"]?.array {
-            let reported = urls.compactMap { $0.string.flatMap(URL.init(string:)).flatMap { ServerAddress.parse($0.absoluteString) } }
-            model.servers.addReported(reported, to: serverID)
+        if let urls = try? await client.apiServerStatus().networkBaseURLs {
+            model.servers.addReported(urls, to: serverID)
         }
         if server.credentialKind == .token {
             offersGitHub = await ServerProbe.offersGitHub(at: model.servers.url(for: server), transport: model.servers.transport(for: server)) == true
         }
-        // Web: src/browser/features/Settings/Sections/ServerAccessSection.tsx:99 (serverAuth.listSessions).
-        if server.credentialKind == .githubSession, let sessions = try? await client.call("serverAuth/listSessions").array {
+        if server.credentialKind == .githubSession, let sessions = try? await client.serverSessions() {
             sessionCount = sessions.count
         }
     }

@@ -245,7 +245,7 @@ fi
 
 # Through the CLI entry: Xum writes the `xum` shim (bash-only mode's `xum tool`) only for a
 # process started there.
-cmd=(bun src/cli/index.ts run
+cmd=(bun src/cli/index.ts run --standalone
   --dir "${project_path}"
   --model "${MUX_MODEL}"
   --keep-background-processes

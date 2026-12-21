@@ -1,7 +1,4 @@
-// A bash-only parent waits for its children inside `xum tool` calls, and each call's exit wake
-// carries what the child said. What else reaches such a parent must be the only way it learns a
-// result (the bridged call is gone, or the child speaks on its own), and its text may name only
-// tools the parent's bash-only turn has.
+// A blocking CLI call prints the child's answer, so a separate wake would duplicate it.
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import assert from "node:assert";
 import * as path from "path";
@@ -10,7 +7,6 @@ import { BACKGROUND_WORK_WAKE_OPENINGS } from "@/common/utils/machineTurnPrompts
 import { createMuxMessage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
 import type { SendMessageError } from "@/common/types/errors";
-import { parseAgentMessageEnvelope } from "@/common/utils/agentMessageEnvelope";
 import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
 import type { HistoryService } from "@/node/services/historyService";
 import type { TaskService } from "@/node/services/taskService";
@@ -40,10 +36,6 @@ import {
   workspaceTurnStreamEndEvent,
 } from "@/node/services/taskService.testHarness";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
-import { createTaskSendMessageTool } from "@/node/services/tools/task_send_message";
-import { createTestToolConfig } from "@/node/services/tools/testHelpers";
-import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
-import { parseBridgedInput } from "@/node/services/xumToolBridge/bridgedTools";
 
 const PARENT = "parent-bash-only";
 const CHILD = "child-bash-only";
@@ -51,8 +43,7 @@ const FINAL_REPORT = "Verdict: PASS. Watching the deploy log in the background."
 const NOTHING_NEW = "The deploy log monitor exited. Nothing changed: my verdict stands.";
 const LATE_RESULT = "The deploy log monitor matched: build 42 failed after all.";
 const MONITOR_WAKE = "A background bash monitor matched output.";
-/** The tools a bash-only turn lacks (the bridge serves none of them). */
-const TOOLS_BASH_ONLY_LACKS = /\b(?:task_await|task_stop|bash_output|workflow_resume)\b/;
+const TOOLS_OMITTED_FROM_WAKE = /\b(?:task_await|task_stop|bash_output|workflow_resume)\b/;
 
 let rootDir: string;
 beforeEach(async () => {
@@ -417,7 +408,7 @@ describe("TaskService delivery to a bash-only parent", () => {
     expect(reports[1]).not.toHaveProperty("lateAfter");
   });
 
-  test("a busy bash-only parent's report wake names no tool its turn lacks", async () => {
+  test("a busy bash-only parent's report wake needs no follow-up tool call", async () => {
     const config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");
     await saveWorkspaces(
@@ -453,15 +444,15 @@ describe("TaskService delivery to a bash-only parent", () => {
     expect(wakes).toHaveLength(1);
     const text = String(wakes[0]?.[1]);
     expect(text.startsWith(BACKGROUND_WORK_WAKE_OPENINGS.subagentsCompleted)).toBe(true);
-    expect(text).not.toMatch(TOOLS_BASH_ONLY_LACKS);
+    expect(text).not.toMatch(TOOLS_OMITTED_FROM_WAKE);
   });
 
-  test("a workspace turn's wake to a bash-only owner carries its output and names no tool it lacks", async () => {
+  test("a workspace turn's wake to a bash-only owner carries its output without a follow-up tool call", async () => {
     const { taskIds, text } = await workspaceTurnWakeToBashOnlyOwner(["Final review report"]);
 
     expect(text).toContain(taskIds[0]);
     expect(text).toContain("Final review report");
-    expect(text).not.toMatch(TOOLS_BASH_ONLY_LACKS);
+    expect(text).not.toMatch(TOOLS_OMITTED_FROM_WAKE);
   });
 
   // The wake carries the output itself, so an oversized output must not become an oversized
@@ -507,175 +498,5 @@ describe("TaskService delivery to a bash-only parent", () => {
 
     expect(wakes.map((args) => args[3]?.requireIdle)).toEqual([true, true]);
     expect(text).toContain("Final review report");
-  });
-});
-
-/**
- * `xum tool task_send_message` in a bash call of the parent's bash-only turn. `holds` stands for
- * the other open `xum tool` calls: the children whose output one of them holds.
- */
-function bridgedSend(taskService: TaskService, holds: readonly string[] = []) {
-  const tool = createTaskSendMessageTool({
-    ...createTestToolConfig(rootDir, { workspaceId: PARENT }),
-    bashVariant: "bashOnly",
-    taskService,
-    workspaceTurnManager: workspaceTurnManagerFor(taskService),
-  });
-  return async (input: Record<string, unknown>): Promise<unknown> => {
-    const parsed = await parseBridgedInput(tool, input);
-    assert(parsed.ok, "the bash-only schema must take the input");
-    return await Promise.resolve(
-      tool.execute!(parsed.value, {
-        toolCallId: "xumtool-send",
-        messages: [],
-        context: bridgedCallContext({
-          bashCall: { messageId: "assistant-parent", toolCallId: "bash-send" },
-          started: () => Promise.resolve(),
-          isHeld: (taskId) => holds.includes(taskId),
-          answered: () => undefined,
-        }),
-      })
-    );
-  };
-}
-
-/** The agent message a send delivers: it rides the payload row before the turn's trigger. */
-function agentMessageIn(args: SendArgs | undefined): string | undefined {
-  const part = args?.[3]?.preTurnMessages?.[0]?.parts[0];
-  return part?.type === "text" ? parseAgentMessageEnvelope(part.text)?.message : undefined;
-}
-
-/** The call's result, or "pending" while it still waits. */
-async function settledAtOnce(call: Promise<unknown>): Promise<unknown> {
-  return await Promise.race([call, Bun.sleep(100).then(() => "pending")]);
-}
-
-/** The continuation a message to the reported child started. */
-async function continuationOf(
-  config: Awaited<ReturnType<typeof createTestConfig>>,
-  taskService: TaskService
-): Promise<{ handleId: string; turnId: string }> {
-  const handleId = findWorkspaceInConfig(config, CHILD)?.taskExecutionId;
-  assert(handleId != null, "the message must reawaken the child");
-  const record = await workspaceTurnSnapshot(taskService, PARENT, handleId);
-  assert(record != null, "the continuation's handle must exist");
-  return { handleId, turnId: record.turnId };
-}
-
-describe("xum tool task_send_message from a bash-only parent", () => {
-  // After a Xum restart no call holds the child: its answer would reach no file, so the parent
-  // re-attaches first with --wait.
-  test("without wait, a message to a child no call holds is refused and wakes nothing", async () => {
-    const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
-      parentBashOnly: true,
-    });
-    await endChildTurn(taskService, "child-final", FINAL_REPORT);
-    const sendsBefore = sendMessage.mock.calls.length;
-    const resumesBefore = resumeStream.mock.calls.length;
-
-    const sent = await bridgedSend(taskService)({
-      task_id: CHILD,
-      message: "Which build did you watch?",
-    });
-
-    expect(sent).toMatchObject({ status: "refused", taskId: CHILD });
-    expect(findWorkspaceInConfig(config, CHILD)?.taskExecutionId).toBeUndefined();
-    expect(sendMessage.mock.calls.length).toBe(sendsBefore);
-    expect(resumeStream.mock.calls.length).toBe(resumesBefore);
-    const reports = await childReportsInParentHistory(historyService);
-    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT]);
-  });
-
-  test("without wait, a message to a running child a call holds is delivered to its turn", async () => {
-    const { sendMessage, taskService } = await setUp({ parentBashOnly: true });
-
-    const sent = await bridgedSend(taskService, [CHILD])({
-      task_id: CHILD,
-      message: "Also check build 43.",
-    });
-
-    expect(sent).toMatchObject({ status: "accepted", taskId: CHILD });
-    const toChild = sendMessage.mock.calls.filter(([workspaceId]) => workspaceId === CHILD);
-    expect(toChild).toHaveLength(1);
-    expect(agentMessageIn(toChild[0])).toBe("Also check build 43.");
-  });
-
-  test("with wait, a message to a child no call holds wakes it and the answer comes back on the call alone", async () => {
-    const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
-      parentBashOnly: true,
-    });
-    await endChildTurn(taskService, "child-final", FINAL_REPORT);
-    const parentSendsBefore = sendsTo(sendMessage).length;
-    const resumesBefore = resumeStream.mock.calls.length;
-
-    const call = bridgedSend(taskService)({
-      task_id: CHILD,
-      message: "Which build did you watch?",
-      wait: true,
-    });
-    expect(await settledAtOnce(call)).toBe("pending");
-    await endChildTurn(
-      taskService,
-      "child-answer",
-      LATE_RESULT,
-      await continuationOf(config, taskService)
-    );
-
-    expect(await call).toMatchObject({ status: "reported", reportMarkdown: LATE_RESULT });
-    await flushTerminalAttentionDrains(taskService);
-    const reports = await childReportsInParentHistory(historyService);
-    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT]);
-    expect(resumeStream.mock.calls.length).toBe(resumesBefore);
-    expect(sendsTo(sendMessage)).toHaveLength(parentSendsBefore);
-  });
-
-  test("with wait, a compaction on receipt neither ends the wait nor loses the message", async () => {
-    const { config, historyService, taskService } = await setUp({ parentBashOnly: true });
-    await endChildTurn(taskService, "child-final", FINAL_REPORT);
-
-    const call = bridgedSend(taskService)({
-      task_id: CHILD,
-      message: "Which build did you watch?",
-      wait: true,
-    });
-    expect(await settledAtOnce(call)).toBe("pending");
-    const continuation = await continuationOf(config, taskService);
-    // The child's context is full: the message starts an on-send compaction, whose summary
-    // stream ends without the turn's correlation and leaves the message as its follow-up.
-    const summary = createMuxMessage("child-summary", "assistant", "Compacted context", {
-      compacted: "user",
-      compactionBoundary: true,
-      muxMetadata: {
-        type: "compaction-summary",
-        pendingFollowUp: {
-          model: "anthropic:claude-sonnet-4-6",
-          agentId: "explore",
-          text: "Which build did you watch?",
-          muxMetadata: workspaceTurnMuxMetadata(PARENT, continuation.handleId, continuation.turnId),
-        },
-      },
-    });
-    expect((await historyService.appendToHistory(CHILD, summary)).success).toBe(true);
-    await streamEnd(taskService, {
-      type: "stream-end",
-      workspaceId: CHILD,
-      messageId: summary.id,
-      metadata: {
-        model: "anthropic:claude-sonnet-4-6",
-        agentId: "explore",
-        mode: "compact",
-        finishReason: "stop",
-      },
-      parts: [{ type: "text", text: "Compacted context" }],
-    });
-    expect(await settledAtOnce(call)).toBe("pending");
-
-    // The follow-up runs the message, and its answer ends the wait.
-    await endChildTurn(taskService, "child-answer", LATE_RESULT, continuation);
-    expect(await call).toMatchObject({
-      status: "reported",
-      taskId: CHILD,
-      reportMarkdown: LATE_RESULT,
-    });
   });
 });

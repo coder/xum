@@ -12,12 +12,13 @@ import XCTest
 /// Each observation therefore ends by typing characters whose prefix states all still match the
 /// target ("v2" matches rate-limit-v2 at needle v, v2 and empty), and the assertion reads the
 /// frame those keystrokes committed.
+@MainActor
 final class BranchSwitchUAT: XCTestCase {
     private var app: XCUIApplication!
     private var step = 0
     private let shots = ProcessInfo.processInfo.environment["XUM_DEMO_SHOTS"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         continueAfterFailure = true
         XCUIDevice.shared.orientation = .portrait
         if let shots { try FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true) }

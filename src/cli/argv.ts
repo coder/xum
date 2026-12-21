@@ -119,6 +119,28 @@ export function isElectronLaunchArg(
   return subcommand === "." || subcommand?.startsWith("-") === true;
 }
 
+export const WORKSPACE_COMMANDS: Record<string, string> = {
+  ls: "List workspaces (unarchived by default)",
+  ps: "List active and queued workspaces",
+  logs: "Read workspace messages or a request result",
+  send: "Send a message to a workspace",
+  stop: "Stop work in a workspace",
+  archive: "Archive an idle workspace",
+  unarchive: "Restore an archived workspace",
+  rm: "Remove a workspace",
+};
+
+export function isWorkspaceCommand(command: string | undefined): boolean {
+  return command != null && Object.hasOwn(WORKSPACE_COMMANDS, command);
+}
+
+// The tool bridge already initialized its home. Workspace shells can inherit a
+// different root, so don't migrate the default home before resolving the binding.
+export function shouldInitializeHome(command: string | undefined, env: NodeJS.ProcessEnv): boolean {
+  if (command === "run") return !env.XUM_WORKSPACE_ROOT && !env.XUM_WORKSPACE_SANDBOX;
+  return command !== "tool" && !isWorkspaceCommand(command);
+}
+
 /**
  * Check if a command is available in the current environment.
  * - "run" requires bun/node - it's not bundled in Electron.

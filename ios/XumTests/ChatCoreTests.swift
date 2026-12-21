@@ -51,6 +51,23 @@ struct ChatActivityTests {
         #expect(a.phrase == ChatActivity(turnActive: true, reconnecting: true).phrase)
     }
 
+    @Test func liveGroupReplacesWorkButNotLifecycleFeedback() {
+        var activity = ChatActivity(turnActive: true, runningToolName: "bash")
+        #expect(activity.lifecyclePhrase == nil)
+        activity.interrupting = true
+        let stopping = activity.lifecyclePhrase
+        #expect(stopping != nil)
+        #expect(stopping == activity.phrase)
+        activity.runningToolName = nil
+        activity.isReasoning = true
+        activity.reconnecting = true
+        #expect(activity.lifecyclePhrase != stopping)
+        #expect(activity.lifecyclePhrase == activity.phrase)
+        activity.reconnecting = false
+        activity.interrupting = false
+        #expect(activity.lifecyclePhrase == nil)
+    }
+
     @Test func allDocksShowWhenThereIsRoom() {
         let r = ChatDock.visible([.notSent, .queued, .connection], short: false)
         #expect(r.shown == [.connection, .queued, .notSent])
@@ -136,6 +153,19 @@ struct AgentAndModelPickerTests {
         #expect(ModelCatalog.filtered(catalog, query: "opus 5.5") == ["anthropic:claude-opus-5-5"])
         #expect(ModelCatalog.filtered(catalog, query: "luna") == ["openai:gpt-6-luna"])
         #expect(ModelCatalog.filtered(catalog, query: "nothing").isEmpty)
+    }
+
+    @Test func modelSearchCombinesProviderDisplayNameVersionAndAliasInAnyOrder() {
+        let direct = "openai:gpt-6.3-astra"
+        let routed = "openrouter:openai/gpt-6.3-astra"
+        let gemini = "google-vertex:gemini-3.1-pro-preview"
+        let gateway = "openrouter:google/gemini-3.1-pro-preview"
+        let catalog = [routed, "openai:gpt-6.2-astra", direct, "openai:gpt-6.2-sol", gemini, gateway]
+        #expect(ModelCatalog.filtered(catalog, query: "  ASTRA  6.3  gpt ") == [routed, direct])
+        #expect(ModelCatalog.filtered(catalog, query: "OpenRouter astra") == [routed])
+        #expect(ModelCatalog.filtered(catalog, query: "Vertex AI 3.1") == [gemini])
+        #expect(ModelCatalog.filtered(catalog, query: "gemini-pro openrouter") == [gateway])
+        #expect(ModelCatalog.filtered(catalog, query: "astra sol").isEmpty)
     }
 
     @Test func providerIsNamedOnlyWhereTwoRowsShareAModelName() {

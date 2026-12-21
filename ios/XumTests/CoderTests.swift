@@ -161,7 +161,7 @@ struct CoderGateTests {
         var client = APIClient(baseURL: appURL, credential: nil,
                                transport: HTTPTransport { req in log.add(req); return answer(req, 200, #"{"success":true}"#) })
         client.coder = gate()
-        _ = try await WorkspaceActions(client: client).callResult("projects/remove", ["projectPath": "/srv/app"])
+        _ = try await client.callRaw("projects/remove", ["projectPath": "/srv/app"])
         #expect(log.requests.first?.value(forHTTPHeaderField: CoderGate.header) == "coder-tok")
     }
 
@@ -317,7 +317,8 @@ struct CoderProbeTests {
         #expect(servers.status[rec.id] == expected)
     }
 
-    @Test func startingAWorkspaceWaitsForItsAppThenConnects() async throws {
+    @Test(arguments: ["starting", "running"])
+    func startingAWorkspaceWaitsForItsAppThenConnects(firstStatus: String) async throws {
         let log = Log()
         let net = coderNet(log: log, app: { req in
             log.count("start") == 0 || log.count("poll") < 2 ? (400, "<html>offline</html>", ["Content-Type": "text/html"])
@@ -330,7 +331,7 @@ struct CoderProbeTests {
                 return (201, "{}")
             case "api/v2/workspaces/w1":
                 guard log.count("start") > 0 else { return (200, workspaceJSON(status: "stopped", transition: "stop")) }
-                return log.bump("poll") < 2 ? (200, workspaceJSON(status: "starting", health: "initializing"))
+                return log.bump("poll") < 2 ? (200, workspaceJSON(status: firstStatus, health: "initializing"))
                     : (200, workspaceJSON(status: "running"))
             default: return nil
             }
@@ -861,6 +862,25 @@ struct CoderPasteTests {
 
 @MainActor
 struct CoderPickerTests {
+    @Test func startingInPickerWaitsForAgentsButNotForAppHealth() async throws {
+        let log = Log()
+        let api = deploymentAPI()
+        let accounts = try signedInAccounts(HTTPTransport { req in
+            switch req.url?.path() {
+            case "/api/v2/workspaces/w1/builds": return answer(req, 201)
+            case "/api/v2/workspaces/w1":
+                let agent = log.bump("poll") == 1 ? "connecting" : "connected"
+                return answer(req, 200, workspaceJSON(status: "running", agent: agent, health: "initializing"))
+            default: return try await api.send(req)
+            }
+        })
+        let flow = ConnectCoderModel(start: .new, accounts: accounts, deployment: deployment)
+        let stopped = CoderWorkspace(id: "w1", name: "dev", ownerName: "alice", status: "stopped", agents: [])
+        await flow.startWorkspace(stopped, poll: .milliseconds(1), timeout: .seconds(1))
+        #expect(log.count("poll") == 2)
+        #expect(flow.groups.first?.isLive == true)
+    }
+
     @Test func listeningPortsAreListedAndAXumPortIsPinned() async throws {
         let a = try signedInAccounts(deploymentAPI())
         let flow = ConnectCoderModel(start: .new, accounts: a, deployment: deployment, probe: { $0.appSlug == "4555" })

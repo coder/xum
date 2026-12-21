@@ -71,14 +71,6 @@ enum ExperimentSettings {
             .filter { $0.id != "artifacts-status-page-agent" || enabled("artifacts-agent-interface") }
     }
 
-    /// EXPERIMENT_CONFIG_SETTINGS: the page that holds an enabled experiment's options.
-    static let configPages: [String: (page: SettingsPage, label: String)] = [
-        "configurable-bind-url": (.serverAccess, "Server access"),
-        "memory-consolidation": (.memory, "Memory"),
-        "artifacts": (.sandbox, "Sandbox & limits"),
-        "auto-model-routing": (.models, "Models"),
-    ]
-
     /// Turning LAN access off also resets the bind settings, once the toggle is saved.
     static func calls(toggling id: String, _ enabled: Bool) -> [SettingsCall] {
         var calls = [SettingsCalls.experiment(id, enabled)]

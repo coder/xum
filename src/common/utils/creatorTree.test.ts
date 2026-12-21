@@ -29,6 +29,23 @@ describe("buildCreatorTree", () => {
     ]);
   });
 
+  test("CLI provenance is not an ownership edge and cannot detach real delegated work", () => {
+    const tree = buildCreatorTree([
+      { id: "source" },
+      { id: "run", creatorWorkspaceId: "source", bornWithoutDelegation: true },
+      { id: "child", parentWorkspaceId: "run", bornWithoutDelegation: true },
+      {
+        id: "delegated",
+        creatorWorkspaceId: "source",
+        bornWithoutDelegation: true,
+        delegatedCreation: {},
+      },
+    ]);
+    expect(creatorDepthOf(tree, "run")).toBe(0);
+    expect(creatorRootOf(tree, "child")).toBe("run");
+    expect(listCreatorDescendants(tree, "source").map(({ id }) => id)).toEqual(["delegated"]);
+  });
+
   test("a creator that is not listed, the row itself or a cycle reads as top level", () => {
     const tree = buildCreatorTree([
       { id: "orphan", creatorWorkspaceId: "removed" },

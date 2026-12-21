@@ -10,15 +10,13 @@ import {
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
 import { WorkflowRunRecordSchema } from "@/common/orpc/schemas";
-import {
-  isActiveWorkflowRunStatus,
-  isTerminalWorkflowRunStatus,
-  type WorkflowRunRecord,
-} from "@/common/types/workflow";
+import { isActiveWorkflowRunStatus, type WorkflowRunRecord } from "@/common/types/workflow";
 import { getErrorMessage } from "@/common/utils/errors";
 import { capWorkflowResultForModel } from "@/common/utils/workflowRunMessages";
 import {
   emitWorkflowRunAttachedEvent,
+  foregroundWorkflowOptions,
+  markWorkflowDelivered,
   parseToolResult,
   recordBackgroundWorkflowRunReference,
   requireWorkspaceId,
@@ -28,11 +26,7 @@ import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryE
 import { resolveToolWorkflowScript } from "./workflowScriptInput";
 import type { Runtime } from "@/node/runtime/Runtime";
 import { log } from "@/node/services/log";
-import {
-  bridgedBashCallOf,
-  bridgedCallOf,
-  type BridgedCall,
-} from "@/node/services/xumToolBridge/bridgedCall";
+import { bridgedBashCallOf, bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
 
 function requireWorkflowService(config: ToolConfiguration) {
   if (!config.workflowService) {
@@ -256,23 +250,6 @@ async function durableRunOfFailedLaunch(
 }
 
 /**
- * What a foreground start adds: the call's abort signal, and for a bridged call no backgrounding,
- * as a queued message must not end the call early. A bridged run's CLI process waits for it, which
- * a parent's turn end must not hold.
- */
-function foregroundStartOptions(
-  abortSignal: AbortSignal | undefined,
-  bridged: BridgedCall | undefined
-) {
-  return {
-    ...(abortSignal != null ? { abortSignal } : {}),
-    ...(bridged != null
-      ? { backgroundOnMessageQueued: false, attentionPolicy: "notify_on_terminal" as const }
-      : {}),
-  };
-}
-
-/**
  * A bridged run's end went to its CLI process, which printed the result: the end owes the parent
  * no wake (a notify_on_terminal run's end is otherwise delivered as one).
  */
@@ -282,22 +259,14 @@ async function settleBridgedRunAttention(
   record: unknown
 ): Promise<void> {
   const parsed = WorkflowRunRecordSchema.safeParse(record);
-  if (!parsed.success || !isTerminalWorkflowRunStatus(parsed.data.status)) return;
+  if (!parsed.success) return;
   const run = parsed.data;
-  await config.taskService
-    ?.markWorkflowRunTerminalAttentionSettled({
-      ownerWorkspaceId: workspaceId,
+  await markWorkflowDelivered(config, workspaceId, run).catch((error: unknown) => {
+    log.warn("[workflow_run] could not settle a bridged run's terminal attention", {
       runId: run.id,
-      status: run.status,
-      runUpdatedAt: run.updatedAt,
-      settledAs: "delivered",
-    })
-    .catch((error: unknown) => {
-      log.warn("[workflow_run] could not settle a bridged run's terminal attention", {
-        runId: run.id,
-        error: getErrorMessage(error),
-      });
+      error: getErrorMessage(error),
     });
+  });
 }
 
 /** Either schema's input: a bash-only call has no run_in_background, so it runs in the foreground. */
@@ -389,7 +358,7 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
               })
             : await requireForegroundWorkflowStart(workflowService)({
                 ...startInput,
-                ...foregroundStartOptions(options.abortSignal, bridged),
+                ...foregroundWorkflowOptions(options.abortSignal, bridged),
               });
       } catch (error: unknown) {
         const run = await durableRunOfFailedLaunch(

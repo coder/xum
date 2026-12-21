@@ -37,11 +37,12 @@ struct UATReport: Codable {
     var stableRegions: [String: UATFrame] = [:]
 }
 
+@MainActor
 class UATCase: XCTestCase {
     var app: XCUIApplication!
     var report: UATReport!
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         continueAfterFailure = true
         guard UATEnv.serverURL != nil else { throw XCTSkip("TEST_RUNNER_XUM_UAT_SERVER_URL is not set") }
         report = UATReport(test: name, device: UIDevice.current.name + " " + UIDevice.current.model,
@@ -56,7 +57,7 @@ class UATCase: XCTestCase {
         }
     }
 
-    override func tearDownWithError() throws {
+    override func tearDown() async throws {
         guard let report else { return }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -338,6 +339,7 @@ extension XCUIElementSnapshot {
 }
 
 /// Matchers for the top chrome the redesign must keep pinned.
+@MainActor
 enum Chrome {
     static func navBar(_ title: String? = nil) -> (XCUIElementSnapshot) -> Bool {
         { $0.elementType == .navigationBar && (title == nil || $0.identifier == title) }

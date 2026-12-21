@@ -1528,6 +1528,9 @@ const ArchiveWorkspaceResultSchema = z.discriminatedUnion("kind", [
   ArchiveLossyUntrackedFilesConfirmationSchema,
 ]);
 
+/** Zero-based raw file range for downloads. Omitted for ordinary, size-capped previews. */
+const downloadChunk = z.number().int().nonnegative().max(0x7fffffff).nullish();
+
 /**
  * Artifacts tab (experiment: "artifacts"): files the agent writes to
  * $XUM_SCRATCH_DIR/artifacts. One bulk list call, then size-capped reads.
@@ -1541,6 +1544,7 @@ export const artifacts = {
     input: z.object({
       workspaceId: z.string(),
       path: z.string(),
+      downloadChunk,
       /** Lower read cap (clamped to the server's): larger files return too_large, no bytes. */
       maxBytes: z.number().int().positive().nullish(),
     }),
@@ -1575,7 +1579,7 @@ export const artifacts = {
   },
   /** Read a pinned file (same shape and cap as `read`; `path` as `pinFile` returned it). */
   readPinned: {
-    input: z.object({ workspaceId: z.string(), path: z.string() }),
+    input: z.object({ workspaceId: z.string(), path: z.string(), downloadChunk }),
     output: ArtifactReadOutcomeSchema,
   },
   /** Shelf entries visible from this workspace: its project shelf, then the global shelf. */
@@ -1586,6 +1590,7 @@ export const artifacts = {
   /** Read one shelf entry (read-only; same shape and cap as `read`). */
   readShelf: {
     input: z.object({
+      downloadChunk,
       workspaceId: z.string(),
       scope: ArtifactShelfScopeSchema,
       name: z.string(),

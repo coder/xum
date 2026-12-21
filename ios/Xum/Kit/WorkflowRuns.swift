@@ -7,7 +7,7 @@ struct WorkflowRun: Identifiable, Sendable {
     enum Status: String, Sendable {
         case pending, running, backgrounded, interrupted, completed, failed
 
-        var label: String { rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
+        var label: String { rawValue.capitalizingFirst }
         /// isActiveWorkflowRunStatus.
         var isActive: Bool { self == .pending || self == .running || self == .backgrounded }
         var isTerminal: Bool { self == .completed || self == .failed || self == .interrupted }
@@ -181,7 +181,7 @@ struct WorkflowRunView: Sendable {
             switch self {
             case .notReached: "Not reached"
             case .notVisited: "Not visited"
-            default: rawValue.prefix(1).uppercased() + rawValue.dropFirst()
+            default: rawValue.capitalizingFirst
             }
         }
     }
@@ -377,19 +377,8 @@ final class WorkflowRunsStore {
     /// Follows the feed until the calling task is cancelled, reconnecting with backoff; the runs
     /// stay on screen until the next snapshot replaces them.
     func follow() async {
-        var backoff: UInt64 = 1
-        while !Task.isCancelled {
-            do {
-                for try await event in client.subscribe("workflows/subscribe", ["workspaceId": .string(workspaceId)]) {
-                    backoff = 1
-                    apply(event)
-                }
-            } catch {
-                if !loaded, !Task.isCancelled { self.error = error.localizedDescription }
-            }
-            try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
-            backoff = min(backoff * 2, 15)
-        }
+        await resilientSubscribe("workflows/subscribe", open: { client.subscribe($0, ["workspaceId": .string(workspaceId)]) },
+                                 onError: { if !loaded { error = $0.localizedDescription } }, receive: apply)
     }
 
     /// Runs one control; true when the server accepted it. One at a time, like the web header.

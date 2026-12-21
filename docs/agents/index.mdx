@@ -265,26 +265,21 @@ Later rules win, so a child's `remove` can drop something the base enabled, and 
 
 These rules are applied last and cannot be overridden by frontmatter:
 
-| Condition                           | Effect                                                                                   |
-| ----------------------------------- | ---------------------------------------------------------------------------------------- |
-| Subagent + plan-like chain          | `propose_plan` is required, `agent_report` is disabled.                                  |
-| Subagent + non-plan chain           | `propose_plan` is disabled. A task with a structured-output schema keeps `agent_report`. |
-| Task depth ≥ Max Task Nesting Depth | `task` and `task_.*` are disabled, except `task_send_message`.                           |
-| Plan agent calling `task`           | Only `agentId: "explore"` may be spawned.                                                |
-| Plan agent editing files            | `file_edit_*` is restricted to the plan file path.                                       |
+| Condition                  | Effect                                                                                   |
+| -------------------------- | ---------------------------------------------------------------------------------------- |
+| Subagent + plan-like chain | `propose_plan` is required, `agent_report` is disabled.                                  |
+| Subagent + non-plan chain  | `propose_plan` is disabled. A task with a structured-output schema keeps `agent_report`. |
+| Task at the nesting limit  | `task` and `task_.*` are disabled, except `task_send_message`.                           |
+| Plan agent calling `task`  | Only `agentId: "explore"` may be spawned.                                                |
+| Plan agent editing files   | `file_edit_*` is restricted to the plan file path.                                       |
 
 A chain is "plan-like" when the resolved tool policy enables `propose_plan`.
 
 ### Task limits
 
-Two limits in **Settings → Behavior → Tasks** apply to every sub-agent task:
+**Settings → Behavior → Max Parallel Agents** limits how many workspace CLI turns and flat-mode agent tasks can run at once (default 32, range 1–256). New work waits for a slot. A parent waiting in the foreground for its child does not count against the limit.
 
-| Setting                  | Default | Range | Effect                                                                    |
-| ------------------------ | ------- | ----- | ------------------------------------------------------------------------- |
-| Max Parallel Agent Tasks | 32      | 1–256 | Tasks over the limit wait in a queue and start when a running task stops. |
-| Max Task Nesting Depth   | 5       | 1–5   | A task at this depth cannot spawn children (see the table above).         |
-
-Depth counts from the workspace you chat in. That workspace has depth 0, its sub-agent has depth 1, and so on. With the default of 5, tasks can nest 5 levels below your workspace. Orchestration that nests a coordinator, workers, and their verifiers needs 4 levels, so the default leaves one level spare. A parent that waits in the foreground for its child does not count against the parallel limit.
+Flat-mode `task` calls also have a nesting limit. The workspace you chat in has depth 0, its sub-agent has depth 1, and so on. Xum still honors `taskSettings.maxTaskNestingDepth` in your config (default 5, range 1–5), but no longer shows it in Settings. This limit does not apply to `xum run`.
 
 A workspace that a `task` call with `kind: "workspace"` creates belongs to its creator's tree, like a sub-agent:
 
@@ -295,7 +290,7 @@ A workspace that a `task` call with `kind: "workspace"` creates belongs to its c
 - **Stop:** stopping the creator stops it too, as it stops the creator's sub-agents. Every turn the creator sent there ends as stopped, so a restart does not resume it, and the sub-agents below stop. A turn that finishes during the Stop does not start a new turn of the creator. Its result appears in the creator's chat, and the creator reads it with your next message.
 - **Removal:** removing the creator does not remove it. It moves up to the creator's own creator, or to the top level when there is none.
 - **Init hook:** its new checkout runs the project's `.xum/init` hook, as a sub-agent's does, unless the `agentId` it runs sets `subagent.skip_init_hook: true`. A workspace that shares its creator's checkout (`isolation: "none"`) runs no hook.
-- **Best of N:** with `n`, the call creates that many new workspaces as one group of candidates. Their creator hears from the group once, after every candidate has finished: a foreground call returns every result together, and a background group wakes its creator once. Candidates over Max Parallel Agent Tasks start as slots free, and the group still reports once. Best of N needs new workspaces, so it cannot target an existing workspace or give every candidate the same `branchName`.
+- **Best of N:** with `n`, the call creates that many new workspaces as one group of candidates. Their creator hears from the group once, after every candidate has finished: a foreground call returns every result together, and a background group wakes its creator once. Candidates over Max Parallel Agents start as slots free, and the group still reports once. Best of N needs new workspaces, so it cannot target an existing workspace or give every candidate the same `branchName`.
 - **Desktop:** `desktop` applies to a new workspace only. `"shared"` lends the creator's desktop to the turn that creates the workspace, and the loan ends with that turn: later turns there, a follow-up's or your own, use the workspace's own desktop. `"isolated"` gives the workspace its own desktop from the start. A shared desktop serves one turn at a time, so best of N needs `"isolated"`. Desktop tools need the Portable Desktop experiment.
 
 Each running task has its own workspace, model stream, and MCP servers. A higher parallel limit uses more memory and processes, and it sends more requests at the same time to your model provider, which can hit its rate limits. To cap the CPU and memory that agent commands use together, see [Agent Resource Limits](/config/agent-resource-limits).
@@ -460,7 +455,6 @@ subagent:
       - What you ran (tests, typecheck, lint)
       - Any follow-ups / risks
     - You may call task/task_await/task_list/task_send_message/task_retitle/task_stop/task_remove to manage delegated children when available.
-      Delegation is limited by Max Task Nesting Depth (Settings → Behavior → Tasks).
     - Do not call propose_plan.
 tools:
   add:
@@ -485,7 +479,7 @@ tools:
 You are in Exec mode.
 
 - If an accepted `<plan>` block is provided, treat it as the contract and implement it directly. Only do extra exploration if the plan references non-existent files/symbols or if errors contradict it.
-- Use `explore` sub-agents just-in-time for missing repo context (paths/symbols/tests); don't spawn them by default.
+- Use `explore` only when you need missing repo context (paths/symbols/tests), not by default.
 - Make minimal, correct, reviewable changes that match existing codebase patterns.
 - Prefer targeted commands and checks (typecheck/tests) when feasible.
 - Treat as a standing order: keep running checks and addressing failures until they pass or a blocker outside your control arises.
@@ -828,7 +822,7 @@ tools:
 
 You are in Explore mode (read-only).
 
-Leave this checkout unchanged. It may be the parent workspace's own working tree, and bash can still write files:
+Leave this checkout unchanged. Another workspace may share this working tree, and bash can still write files:
 
 - Do not manually create, edit, delete, move, copy, or rename tracked files.
 - Do not stage, commit, or otherwise modify git state.

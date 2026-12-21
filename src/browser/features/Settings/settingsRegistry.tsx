@@ -477,15 +477,10 @@ export const SETTING_DEFINITIONS = {
   },
   "max-parallel-tasks": {
     section: "behavior",
-    label: "Max Parallel Agent Tasks",
-    description: "How many agent tasks can run at once.",
-    keywords: ["concurrency", "sub-agents", "parallel"],
-  },
-  "max-nesting-depth": {
-    section: "behavior",
-    label: "Max Task Nesting Depth",
-    description: "How deep agent tasks can spawn their own tasks.",
-    keywords: ["sub-agents", "depth", "nested"],
+    label: "Max Parallel Agents",
+    description:
+      "Workspace CLI turns and agent tasks share this limit. New work waits when all slots are in use.",
+    keywords: ["concurrency", "sub-agents", "parallel", "tasks"],
   },
   "plan-implement-replaces": {
     section: "behavior",
@@ -821,6 +816,12 @@ export const SETTING_DEFINITIONS = {
     description: "Bind host, port and web UI for the API server.",
     keywords: ["bind host", "port", "tailscale", "0.0.0.0", "web ui", "auth token", "network"],
     experiment: EXPERIMENT_IDS.CONFIGURABLE_BIND_URL,
+  },
+  "pair-device": {
+    section: "server-access",
+    label: "Pair device",
+    description: "Scan a QR code with the Xum iOS app to sign in to this server.",
+    keywords: ["qr code", "pair", "ios", "iphone", "scan", "connect phone", "auth token"],
   },
   "remote-server-url": {
     section: "remote-connection",

@@ -240,7 +240,7 @@ export class ToolRouter {
           return backgroundTerminalResult(processId, startedAt);
         }
         // A bash-only call still running after async_after_ms moves to the background.
-        const exitedEarly = await exitWithinOrDetach(terminal, run.backgroundAfterMs);
+        const exitedEarly = await exitWithinOrDetach(terminal, run);
         if (exitedEarly === null) return backgroundTerminalResult(processId, startedAt);
 
         await using foregroundTerminal = terminal;
@@ -817,15 +817,14 @@ interface DelegatedTerminalRun {
   backgroundAfterMs: number | undefined;
 }
 
-/**
- * A flat bash call waits up to its timeout_secs, with the shared bash default, so a hung command
- * cannot block the turn without end; in the background, timeout_secs bounds its life. A bash-only
- * call has no kill deadline: it moves to the background after async_after_ms (0 starts it there).
- * A terminal tool other than bash is waited on until it exits.
- */
+// Bash-only calls can outlive the foreground wait, so detaching must preserve any
+// explicit kill deadline without imposing flat bash's default.
 function delegatedTerminalRun(bash: BashToolArgs | null): DelegatedTerminalRun {
   if (bash === null) {
     return { startsInBackground: false, killAfterSecs: undefined, backgroundAfterMs: undefined };
+  }
+  if (bash.monitor != null) {
+    throw new Error("ACP editor terminals cannot arm bash monitors or durable watchers.");
   }
   if (bashStartsInBackground(bash)) {
     return {
@@ -851,21 +850,21 @@ function backgroundTerminalResult(processId: string, startedAt: number) {
   };
 }
 
-/**
- * The exit status of a terminal that exits within `ms`; null once it outlives `ms`, when it
- * moves to the background (detached, released on exit); undefined with no `ms` to wait. A failed
- * wait releases the terminal.
- */
+// Without an earlier handoff, leave timeout handling to the caller (undefined).
+// A detached terminal (null) inherits only the time left on the original deadline.
 async function exitWithinOrDetach(
   terminal: DelegatedTerminalHandle,
-  ms: number | undefined
+  { backgroundAfterMs: ms, killAfterSecs }: DelegatedTerminalRun
 ): Promise<DelegatedTerminalExitStatus | null | undefined> {
-  if (ms === undefined) return undefined;
+  if (ms === undefined || (killAfterSecs != null && killAfterSecs <= ms / 1000)) return undefined;
   try {
     return await waitForTerminalExitWithTimeout(terminal, ms / 1000);
   } catch (error) {
     if (error instanceof TerminalWaitTimeoutError) {
-      detachBackgroundTerminal(terminal, undefined);
+      detachBackgroundTerminal(
+        terminal,
+        killAfterSecs == null ? undefined : killAfterSecs - ms / 1000
+      );
       return null;
     }
     await safeReleaseTerminal(terminal);

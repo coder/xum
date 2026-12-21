@@ -2,54 +2,34 @@ import Foundation
 
 /// The chat operations of the web's workspace menus, as the same oRPC calls with the same
 /// inputs (src/browser/contexts/WorkspaceContext.tsx, src/browser/utils/chatCommands.ts).
-struct WorkspaceActions {
-    let call: (String, JSONValue?) async throws -> JSONValue
-    /// The same call, but a `{success: false}` body comes back instead of throwing:
-    /// `workspace.remove` puts what to acknowledge next to its error.
-    let callResult: (String, JSONValue?) async throws -> JSONValue
+struct WorkspaceActions: RPCClient {
+    private let send: RPCCall
 
-    init(call: @escaping (String, JSONValue?) async throws -> JSONValue,
-         callResult: ((String, JSONValue?) async throws -> JSONValue)? = nil) {
-        self.call = call
-        self.callResult = callResult ?? call
+    init(callRaw: @escaping RPCCall) { send = callRaw }
+    init(client: APIClient) { send = client.callRaw }
+
+    func callRaw(_ procedure: String, _ body: JSONValue?) async throws -> JSONValue {
+        try await send(procedure, body)
     }
 
-    init(client: APIClient) {
-        call = { try await client.call($0, $1) }
-        callResult = { try await Self.unwrappedCall(client, $0, $1) }
+    static func runtimeStatuses(_ ids: [String], call: RPCCall) async throws -> [String: JSONValue] {
+        let result = try await call("workspace/getRuntimeStatuses", ["workspaceIds": .array(ids.map(JSONValue.string))])
+        return result["data"]?.object ?? result.object ?? [:]
     }
 
-    private static let resultSession = URLSession(configuration: {
-        let c = URLSessionConfiguration.ephemeral
-        c.httpCookieStorage = nil
-        c.httpShouldSetCookies = false
-        return c
-    }())
-
-    private static func unwrappedCall(_ client: APIClient, _ procedure: String, _ body: JSONValue?) async throws -> JSONValue {
-        let (data, response): (Data, URLResponse)
-        do {
-            let send = client.sender(client.transport?.send ?? APIClient.live(resultSession, followRedirects: client.coder == nil))
-            (data, response) = try await send(client.request(procedure, body: body))
-        } catch {
-            throw APIError.transport(error.localizedDescription)
-        }
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if code == 401 {
-            client.onUnauthorized?()
-            throw APIError.unauthorized
-        }
-        guard (200..<300).contains(code) else { throw APIError.http(code, String(decoding: data, as: UTF8.self)) }
-        guard let v = JSONValue.parse(data) else { throw APIError.decoding }
-        return v
+    static func plan(_ id: String, call: RPCCall) async throws -> (content: String, path: String) {
+        let result = try await call("workspace/getPlanContent", ["workspaceId": .string(id)])
+        let plan = result["data"] ?? result
+        guard let content = plan["content"]?.string else { throw APIError.decoding }
+        return (content, plan["path"]?.string ?? "")
     }
 
     enum TitleEdit: Equatable { case unchanged, empty, title(String) }
 
     /// WorkspaceTitleEditContext.confirmEdit: the trimmed title is sent; an unchanged one is not.
     static func titleEdit(_ input: String, current: String) -> TitleEdit {
-        let t = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t == current.trimmingCharacters(in: .whitespacesAndNewlines) { return .unchanged }
+        let t = input.trimmed
+        if t == current.trimmed { return .unchanged }
         return t.isEmpty ? .empty : .title(t)
     }
 
@@ -140,7 +120,7 @@ struct WorkspaceActions {
     func remove(_ workspaceId: String, _ options: RemoveOptions = RemoveOptions()) async throws -> RemoveResult {
         var body: [String: JSONValue] = ["workspaceId": .string(workspaceId)]
         if let o = options.json { body["options"] = o }
-        return RemoveResult(json: try await callResult("workspace/remove", .object(body)))
+        return RemoveResult(json: try await callRaw("workspace/remove", .object(body)))
     }
 
     /// A `Result<void>` body: `{success: true}` or `{success: false, error}`.
@@ -156,7 +136,7 @@ struct WorkspaceActions {
 
     /// WorkspaceMenuBar.handleStopRuntime: `workspace.stopRuntime {workspaceId}`.
     func stopRuntime(_ workspaceId: String) async throws -> StopResult {
-        StopResult(json: try await callResult("workspace/stopRuntime", ["workspaceId": .string(workspaceId)]))
+        StopResult(json: try await callRaw("workspace/stopRuntime", ["workspaceId": .string(workspaceId)]))
     }
 
     enum CleanupResult { case ran, skipped }

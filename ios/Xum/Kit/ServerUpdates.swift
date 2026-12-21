@@ -130,8 +130,6 @@ enum ServerUpdates {
 @MainActor
 @Observable
 final class ServerUpdatesStore {
-    typealias Call = @MainActor (String, JSONValue?) async throws -> JSONValue
-    typealias Subscribe = @MainActor (String, JSONValue?) -> AsyncThrowingStream<JSONValue, Error>
 
     enum PendingAction: Equatable {
         case check, download, install, forceInstall
@@ -143,16 +141,16 @@ final class ServerUpdatesStore {
     private(set) var supportedChannels: [UpdateChannel] = []
     private(set) var pendingAction: PendingAction?
 
-    @ObservationIgnored private let call: Call
-    @ObservationIgnored private let subscribe: Subscribe
+    @ObservationIgnored private let call: RPCCall
+    @ObservationIgnored private let subscribe: RPCSubscribe
 
-    init(call: @escaping Call, subscribe: @escaping Subscribe) {
+    init(call: @escaping RPCCall, subscribe: @escaping RPCSubscribe) {
         self.call = call
         self.subscribe = subscribe
     }
 
     convenience init(client: APIClient) {
-        self.init(call: { try await client.call($0, $1) }, subscribe: { client.subscribe($0, $1) })
+        self.init(call: client.call, subscribe: { client.subscribe($0, $1) })
     }
 
     /// What the screen offers for each state: the buttons the web dialog shows per status.
@@ -242,17 +240,8 @@ final class ServerUpdatesStore {
     /// the ActivityLineStore's backoff (the server restarts mid-stream on an install).
     func follow() async {
         await loadChannel()
-        var delay: UInt64 = 1
-        while !Task.isCancelled {
-            do {
-                for try await event in subscribe("update/onStatus", nil) {
-                    delay = 1
-                    if let next = UpdateStatus.decode(event) { status = next }
-                }
-            } catch {}
-            if Task.isCancelled { return }
-            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
-            delay = min(delay * 2, 30)
+        await resilientSubscribe("update/onStatus", limit: .seconds(30), open: { subscribe($0, nil) }) { event in
+            if let next = UpdateStatus.decode(event) { status = next }
         }
     }
 

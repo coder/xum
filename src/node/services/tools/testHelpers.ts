@@ -45,8 +45,8 @@ export class TestTempDir implements Disposable {
   public readonly path: string;
 
   constructor(prefix = "test-tool") {
-    // mkdtemp, never a name from Date.now() and Math.random(): seeded draws (the oracle gap
-    // check seeds Math.random per test) repeat the name, and a recursive mkdir would share it.
+    // mkdtemp, never a name from Date.now() and Math.random(): seeded draws (a harness may seed
+    // Math.random per test) repeat the name, and a recursive mkdir would share it.
     this.path = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
   }
 

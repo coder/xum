@@ -106,7 +106,7 @@ export interface CoreServices {
   memoryService: MemoryService;
   memoryMetaService: MemoryMetaService;
   memoryConsolidationService: MemoryConsolidationService;
-  /** The `xum tool` bridge; a root stops it in its teardown (it revokes every token). */
+  /** The `xum tool` bridge; teardown closes outstanding calls and their traces. */
   xumToolBridge: XumToolBridgeService;
   turnRequestBuilderBindings: TurnRequestBuilderBindings;
 }

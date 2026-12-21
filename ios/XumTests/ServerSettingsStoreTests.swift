@@ -44,11 +44,42 @@ final class HeldCalls {
 @MainActor
 struct ServerSettingsStoreSwitchTests {
     private func store(_ net: HeldCalls) -> ServerSettingsStore {
-        ServerSettingsStore(call: net.call, currentServerID: { net.current })
+        ServerSettingsStore(callRaw: net.call, currentServerID: { net.current })
     }
 
     private func settle() async {
         for _ in 0..<50 { await Task.yield() }
+    }
+
+    @Test func aReadStartedBeforeAWriteCannotUndoItsReconciledSnapshot() async throws {
+        let net = HeldCalls()
+        let s = ServerSettingsStore(callRaw: { procedure, body in
+            guard procedure == "config/getConfig" else { return .null }
+            if net.sent.isEmpty { return try await net.call(procedure, body) }
+            return ["enabled": true]
+        }, currentServerID: { net.current })
+        let read = Task { await s.load(serverID: "A") }
+        try await net.waitFor(server: "A", "config/getConfig")
+        try #require(!net.pending.isEmpty)
+        #expect(await s.send(SettingsCall("config/update", ["enabled": true])))
+        try await net.answer(server: "A", "config/getConfig", ["enabled": false])
+        await read.value
+        #expect(s.config?["enabled"] == true)
+    }
+
+    @Test func cancelledScreenRefreshDoesNotSuppressTheInitialSnapshot() async throws {
+        let net = HeldCalls()
+        let s = ServerSettingsStore(callRaw: { procedure, body in
+            if net.sent.isEmpty { return try await net.call(procedure, body) }
+            throw CancellationError()
+        }, currentServerID: { net.current })
+        let initial = Task { await s.load(serverID: "A", reportFailure: false) }
+        try await net.waitFor(server: "A", "config/getConfig")
+        try #require(!net.pending.isEmpty)
+        await s.load(serverID: "A")
+        try await net.answer(server: "A", "config/getConfig", ["enabled": true])
+        await initial.value
+        #expect(s.config?["enabled"] == true)
     }
 
     @Test func lateConfigFromThePreviousServerDoesNotReplaceTheNewOne() async throws {
@@ -63,7 +94,8 @@ struct ServerSettingsStoreSwitchTests {
         try await net.answer(server: "A", "config/getConfig", ["name": "A"])
         await a.value
         #expect(s.config?["name"] == "B")
-        #expect(s.loadedServerID == "B")
+        net.current = "A"
+        #expect(s.config == nil)
     }
 
     @Test func lateFailureFromThePreviousServerShowsNoError() async throws {
@@ -142,7 +174,7 @@ struct SettingsSaveErrorTests {
     }
 
     private func store(_ net: HeldCalls) -> ServerSettingsStore {
-        ServerSettingsStore(call: net.call, currentServerID: { net.current })
+        ServerSettingsStore(callRaw: net.call, currentServerID: { net.current })
     }
 
     private func settle() async {

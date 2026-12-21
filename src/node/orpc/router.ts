@@ -2279,7 +2279,9 @@ export const router = (authToken?: string) => {
       clearQueue: t
         .input(schemas.workspace.clearQueue.input)
         .output(schemas.workspace.clearQueue.output)
-        .handler(({ context, input }) => context.workspaceService.clearQueue(input.workspaceId)),
+        .handler(({ context, input }) =>
+          context.workspaceService.clearQueue(input.workspaceId, { composerOnly: true })
+        ),
       getSendStatus: t
         .input(schemas.workspace.getSendStatus.input)
         .output(schemas.workspace.getSendStatus.output)

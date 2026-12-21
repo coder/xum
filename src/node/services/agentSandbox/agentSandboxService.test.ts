@@ -126,6 +126,10 @@ describe("AgentSandboxService", () => {
           expect(allows([file], "write")).toBe(false);
         }
       }
+      for (const dir of ["workspace-bindings", "cli-requests"]) {
+        expect(allows([dir, "file.json"], "read")).toBe(false);
+        expect(allows([dir, "file.json"], "write")).toBe(false);
+      }
       expect(allows(["sessions", "ws", "scratch", "notes"], "write")).toBe(true);
     } finally {
       if (savedRoot === undefined) delete process.env.XUM_ROOT;

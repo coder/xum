@@ -15,6 +15,8 @@
 export interface CreatorTreeRow {
   id?: string | null;
   creatorWorkspaceId?: unknown;
+  bornWithoutDelegation?: unknown;
+  delegatedCreation?: unknown;
   parentWorkspaceId?: unknown;
 }
 
@@ -36,8 +38,19 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+// On disk a CLI source uses the same link as a delegated creator so older builds can still
+// protect a shared checkout. Only the latter owns a lifecycle, even after a CLI source is gone.
+export function isSourceOnly(row: CreatorTreeRow): boolean {
+  return (
+    row.bornWithoutDelegation === true &&
+    row.parentWorkspaceId == null &&
+    row.delegatedCreation == null
+  );
+}
+
 /** The creator a row names, listed or not: its creator, else a legacy sub-agent's parent. */
 export function creatorClaimOf(row: CreatorTreeRow): string | undefined {
+  if (isSourceOnly(row)) return undefined;
   return nonEmptyString(row.creatorWorkspaceId) ?? nonEmptyString(row.parentWorkspaceId);
 }
 

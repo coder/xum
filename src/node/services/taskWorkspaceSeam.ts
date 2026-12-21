@@ -23,6 +23,7 @@ import type { JobActivity } from "@/node/utils/processGroupActivity";
 import type { RetiredExitWake } from "@/node/services/bashMonitorWakeReconciler";
 import type { StreamErrorRecoveryOutcome } from "@/node/services/agentSession";
 import type { TurnId } from "@/node/services/turnCoordinator";
+import type { TurnStreamHandle } from "./streamManager";
 import type { SendIdentity } from "@/node/services/sendIds";
 import type { RuntimeConfig } from "@/common/types/runtime";
 import type {
@@ -57,7 +58,10 @@ import type {
   TaskIsolation,
   TaskWorkspaceLifecycleToolTargetResultSchema,
 } from "@/common/utils/tools/toolDefinitions";
-import type { WorkspaceTurnTaskStatus } from "@/node/services/taskHandleStore";
+import type {
+  WorkspaceTurnTaskHandleRecord,
+  WorkspaceTurnTaskStatus,
+} from "@/node/services/taskHandleStore";
 
 /**
  * One-directional service ports keep task and workspace orchestration from depending on each
@@ -139,22 +143,10 @@ export interface TaskCreateArgs {
    */
   attentionPolicy?: BackgroundWorkAttentionPolicy;
   /**
-   * The spawning turn ran bash-only (toolMode.ts): an agent whose own policy disables bash is
-   * refused (design 12). A plan-like agent is not: it runs flat in its own workspace.
-   */
-  spawnedFromBashOnly?: boolean;
-  /**
    * Direct create only (createMany takes its own): once aborted, the create refuses at its gate,
    * before it counts, forks or writes a row. A create past the gate finishes as before.
    */
   abortSignal?: AbortSignal;
-  /**
-   * Runs once the task's row is durable, before its first turn can run, and is awaited (a
-   * rejection is logged). A bridged call records the child it holds here (bash-only,
-   * lostHolders.ts): the first send's preparation takes seconds after the row is written, and a
-   * stop or crash in them must find the child in the call's side log.
-   */
-  onPersisted?: (taskId: string) => Promise<void>;
 }
 
 export function formatSubagentReportUserMessage(params: {
@@ -318,6 +310,8 @@ export interface ArchiveCascadePreflight {
 }
 
 export interface ArchiveWorkspaceOptions {
+  /** Refuse if archiving the named workspace would also archive descendants or discard side chats. */
+  singleWorkspaceOnly?: boolean;
   /**
    * Per sub-agent workspace ID, the untracked paths the user confirmed losing to its snapshot
    * archive. Only the user's archive sets it: no tool acknowledgement can approve losing a
@@ -398,7 +392,19 @@ export interface WorkspaceLiveActivity {
 /** Who requested acceptance, independent of transcript visibility and provider billing. */
 export type TurnAcceptanceOrigin = "manual" | "automatic";
 
+export interface CliSendReceipt {
+  requestId: string;
+  /** Wait inside the accepted preparation, where a Stop or disposal can still cancel startup. */
+  beforeStart?: (signal: AbortSignal) => Promise<void>;
+  /** Legacy task guidance settles with the task. New sends follow their own engine turn. */
+  onDispatch?: (handle: TurnStreamHandle) => Promise<void>;
+}
+
 export interface SendMessageInternalOptions {
+  /** Recheck submission authority at handoff. A queued turn outlives its submitting connection. */
+  assertSubmissionActive?: () => void;
+  /** A receipted send owns one dispatch, never a composer draft. Observe its exact engine handle. */
+  cliReceipt?: CliSendReceipt;
   /**
    * Set only by the artifact-interaction sender (Artifacts M5b). Generic sends refuse
    * `muxMetadata.artifactInteraction`, so the "from artifact" label cannot be spoofed.
@@ -1092,6 +1098,7 @@ export interface AgentTaskIntegration {
 }
 
 export interface WorkspaceTurnTaskHost {
+  settleCliTaskTurn?(record: WorkspaceTurnTaskHandleRecord): Promise<void>;
   acquireTaskCreationLock(): Promise<AsyncDisposable>;
   backgroundForegroundWaitIfQueued(
     shouldBackgroundOnQueuedMessage: boolean,

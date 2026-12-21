@@ -5,6 +5,7 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @AppStorage(Appearance.storageKey) private var appearance = Appearance.server.rawValue
+    @AppStorage(Composer.enterSendsKey) private var enterSends = false
     @Environment(\.inSidebar) private var sidebar
     @State private var stats = ServerStats()
     @AppStorage(AlertKind.finished.settingKey) private var alertFinished = true
@@ -12,7 +13,7 @@ struct SettingsView: View {
     @AppStorage(AlertKind.failed.settingKey) private var alertFailed = true
     @State private var query = ""
 
-    private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
+    private var searching: Bool { !query.trimmed.isEmpty }
 
     var body: some View {
         Group {
@@ -25,7 +26,7 @@ struct SettingsView: View {
         .navigationBarTitleDisplayMode(.large)
         .toolbar { ListToolbar(newChat: sidebar) }
         // Agent discovery needs a project, which a just-switched server lists a moment later.
-        .task(id: "\(model.servers.currentID ?? "")|\(model.list?.projects.isEmpty ?? true)") { await loadStats() }
+        .task(id: [model.servers.currentID, model.list?.projects.first?.path]) { await loadStats() }
     }
 
     private var settingsList: some View {
@@ -43,11 +44,10 @@ struct SettingsView: View {
     // MARK: Search results
 
     private var searchContext: SettingsSearchContext {
-        let experiments = model.serverSettings.config?["experiments"]?.object ?? [:]
+        let experiments = model.serverConfig?["experiments"]?.object ?? [:]
         return SettingsSearchContext(
             experiments: Set(experiments.filter { $0.value.bool == true }.map(\.key)),
-            providers: SettingsSearchContext.providers(model.providersConfig),
-            customProviderIds: SettingsSearchContext.customProviderIds(model.providersConfig),
+            providersConfig: model.providersConfig,
             inDemo: model.inDemo)
     }
 
@@ -102,12 +102,10 @@ struct SettingsView: View {
                             .foregroundStyle(XumColor.warning)
                     }
                 }
-                if let description = entry.description {
-                    Text(highlightedText(description, query: query))
-                        .textStyle(.caption)
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .lineLimit(2)
-                }
+                Text(highlightedText(entry.description, query: query))
+                    .textStyle(.caption)
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .lineLimit(2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
@@ -237,73 +235,61 @@ struct SettingsView: View {
                 Self.rowLabel(icon: "bell", title: "Notifications", value: sidebar ? nil : NotificationSettingsView.summary(
                     enabledAlerts, authorization: LocalNotifications.shared.authorization))
             }
+            Picker(selection: $enterSends) {
+                Text("⌘ Enter").tag(false)
+                Text("Enter").tag(true)
+            } label: {
+                Label {
+                    Text("Send with").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary)
+                } icon: {
+                    Image(systemName: "keyboard").foregroundStyle(XumColor.contentSecondary)
+                }
+            }
+            .pickerStyle(.menu)
+            .surfaceListRow(minHeight: Self.rowHeight)
         } header: {
-            SectionLabel("This iPhone").textCase(nil).padding(.horizontal, -16)
+            SectionLabel("This \(DeviceNoun.current)")
+                .textCase(nil).padding(.horizontal, -16)
+        } footer: {
+            SettingsFooter("On a hardware keyboard, Shift + Enter starts a new line. Control + Enter sends after the current turn.")
         }
     }
 
     // MARK: On <server>
 
-    /// The web's Settings nav groups (settingsRegistry.tsx), minus the desktop-only Keybinds and
-    /// Remote connection. Memory shows only while its experiment is on, as on the web.
-    @ViewBuilder
     private var serverSettingsSection: some View {
-        let settings = model.serverSettings
-        let memoryOn = settings.loadedServerID == model.servers.currentID && settings.experiment(Experiment.memory)
-        Section {
-            pageLink(.serverAppearance) { Self.rowLabel(icon: "paintpalette", title: "Appearance") }
-            pageLink(.terminal) { Self.rowLabel(icon: "apple.terminal", title: "Terminal & editor") }
-        } header: {
-            SectionLabel("On \(serverName) · General").textCase(nil).padding(.horizontal, -16)
-        }
-        Section {
-            pageLink(.behavior) { Self.rowLabel(icon: "slider.horizontal.3", title: "Behavior") }
-            pageLink(.agents) {
-                Self.rowLabel(icon: "cpu", title: "Agents", value: stats.agentCount.map(String.init))
-            }
-            pageLink(.heartbeat) { Self.rowLabel(icon: "waveform.path.ecg", title: "Heartbeats") }
-            pageLink(.instructions) { Self.rowLabel(icon: "scroll", title: "Instructions") }
-            if memoryOn { pageLink(.memory) { Self.rowLabel(icon: "brain", title: "Memory") } }
-        } header: {
-            SectionLabel("Agents").textCase(nil).padding(.horizontal, -16)
-        }
-        Section {
-            pageLink(.providers) {
-                Self.rowLabel(icon: "key", title: "Providers", value: stats.configuredProviders.map(String.init))
-            }
-            pageLink(.models) {
-                Self.rowLabel(icon: "square.stack.3d.up", title: "Models", value: model.modelsLoaded ? ModelName.display(model.defaultModel) : nil)
-            }
-            pageLink(.mcp) {
-                Self.rowLabel(icon: "powerplug", title: "MCP", value: stats.mcpCount.map(String.init))
-            }
-            pageLink(.plugins) { Self.rowLabel(icon: "puzzlepiece.extension", title: "Plugins") }
-        } header: {
-            SectionLabel("Models & tools").textCase(nil).padding(.horizontal, -16)
-        }
-        Section {
-            pageLink(.runtimes) { Self.rowLabel(icon: "shippingbox", title: "Runtimes") }
-            pageLink(.sandbox) { Self.rowLabel(icon: "shield.lefthalf.filled", title: "Sandbox & limits") }
-            pageLink(.projectTrust) { Self.rowLabel(icon: "checkmark.shield", title: "Project trust") }
-            pageLink(.secrets) { Self.rowLabel(icon: "lock", title: "Secrets") }
-            // The demo has no sessions or network address to manage.
-            if !model.inDemo {
-                pageLink(.serverAccess) {
-                    Self.rowLabel(icon: "shield", title: "Server access", value: stats.sessionCount.map { "\($0) sessions" })
+        let sections = SettingsSearchSection.all.filter(searchContext.visible)
+        return ForEach(SettingsSearchGroup.allCases, id: \.self) { group in
+            Section {
+                ForEach(sections.filter { $0.group == group }) { section in
+                    pageLink(section.page) {
+                        Self.rowLabel(icon: section.icon, title: section.label, value: summary(section.page))
+                    }
+                }
+            } header: {
+                SectionLabel(group == .general ? "On \(serverName) · \(group.label)" : group.label)
+                    .textCase(nil).padding(.horizontal, -16)
+            } footer: {
+                if group == .advanced {
+                    Text("Read from \(serverName). Xum for iOS v\(Self.appVersion).")
+                        .textStyle(.caption)
+                        .foregroundStyle(XumColor.contentSecondary)
                 }
             }
-        } header: {
-            SectionLabel("Workspaces & security").textCase(nil).padding(.horizontal, -16)
         }
-        Section {
-            pageLink(.experiments) { Self.rowLabel(icon: "flask", title: "Experiments") }
-            pageLink(.backup) { Self.rowLabel(icon: "archivebox", title: "Backup") }
-        } header: {
-            SectionLabel("Advanced").textCase(nil).padding(.horizontal, -16)
-        } footer: {
-            Text("Read from \(serverName). Xum for iOS v\(Self.appVersion).")
-                .textStyle(.caption)
-                .foregroundStyle(XumColor.contentSecondary)
+    }
+
+    private func summary(_ page: SettingsPage) -> String? {
+        switch page {
+        case .agents: return stats.agentCount.map(String.init)
+        case .providers:
+            let config = model.providersConfig
+            let providers = config?.object.map { Array($0.values) } ?? config?.array
+            return providers.map { String($0.filter { $0["isConfigured"]?.bool == true }.count) }
+        case .models: return model.modelsLoaded ? ModelName.display(model.defaultModel) : nil
+        case .mcp: return stats.mcpCount.map(String.init)
+        case .serverAccess: return stats.sessionCount.map { "\($0) sessions" }
+        default: return nil
         }
     }
 
@@ -325,7 +311,7 @@ struct SettingsView: View {
                 background: model.settingsPage == page ? XumColor.surfaceQuaternary.opacity(0.5) : XumColor.surfaceSecondary
             )
         } else {
-            NavigationLink { page.view } label: { label() }
+            NavigationLink(value: page, label: label)
                 .surfaceListRow(minHeight: Self.rowHeight)
         }
     }
@@ -333,22 +319,21 @@ struct SettingsView: View {
     // MARK: Server counts
 
     private func loadStats() async {
-        guard let client = model.servers.currentClient else { return }
         stats = ServerStats()
-        // The groups read experiments (Memory) from the server's config.
-        if model.serverSettings.loadedServerID != model.servers.currentID { await model.serverSettings.load(serverID: model.servers.currentID) }
-        let discovery = try? Self.agentDiscovery(model)
-        async let agents = Self.loadAgents(client, discovery)
-        async let providers = Self.loadConfiguredProviders(client)
-        async let mcp = Self.loadMCPServers(client)
-        async let sessions = Self.loadSessions(client)
-        let (a, p, m, s) = await (agents, providers, mcp, sessions)
-        stats = ServerStats(agentCount: a, configuredProviders: p?.configured, mcpCount: m, sessionCount: s)
-    }
-
-    static func loadAgents(_ client: APIClient, _ discovery: JSONValue?) async -> Int? {
-        guard let discovery, let res = try? await client.call("agents/list", discovery) else { return nil }
-        return res.array?.count
+        guard let client = model.servers.currentClient else { return }
+        let server = model.servers.currentID
+        if model.serverConfig == nil { await model.serverSettings.load(serverID: server) }
+        guard !Task.isCancelled, model.servers.currentID == server else { return }
+        async let mcp = try? client.call(MCPCalls.list.procedure, MCPCalls.list.body)
+        async let sessions = try? client.serverSessions()
+        var agents: Int?
+        if let discovery = try? Self.agentDiscovery(model) {
+            agents = await AgentChoices.load(client, discovery: discovery)?.count
+        }
+        let (servers, auth) = await (mcp, sessions)
+        guard !Task.isCancelled, model.servers.currentID == server else { return }
+        stats = ServerStats(agentCount: agents, mcpCount: servers?.array?.count ?? servers?.object?.count,
+                            sessionCount: auth?.count)
     }
 
     /// `agents/list` discovers from a project or workspace; built-in agents come with any project.
@@ -356,78 +341,59 @@ struct SettingsView: View {
         guard let path = model.list?.projects.first?.path else { throw APIError.rejected("No project on this server") }
         return ["projectPath": .string(path)]
     }
-
-    /// `providers/getConfig` shape is lenient: an object keyed by provider or a plain array.
-    static func loadConfiguredProviders(_ client: APIClient) async -> (configured: Int, total: Int)? {
-        guard let res = try? await client.call("providers/getConfig") else { return nil }
-        if let obj = res.object {
-            let configured = obj.values.filter { $0["isConfigured"]?.bool == true }.count
-            return (configured, obj.count)
-        }
-        if let a = res.array {
-            return (a.filter { $0["isConfigured"]?.bool == true }.count, a.count)
-        }
-        return nil
-    }
-
-    static func loadMCPServers(_ client: APIClient) async -> Int? {
-        guard let res = try? await client.call("mcp/list", .object([:])) else { return nil }
-        if let a = res.array { return a.count }
-        return res.object?.count
-    }
-
-    static func loadSessions(_ client: APIClient) async -> Int? {
-        guard let res = try? await client.call("serverAuth/listSessions") else { return nil }
-        if let a = res.array { return a.count }
-        return res["sessions"]?.array?.count
-    }
 }
 
 private struct ServerStats {
     var agentCount: Int?
-    var configuredProviders: Int?
     var mcpCount: Int?
     var sessionCount: Int?
 }
 
 /// Settings detail pages, shared by the iPhone push and the Duo detail column.
-enum SettingsPage: Hashable {
-    case agents, providers, models, mcp, serverAccess, notifications
-    case serverAppearance, terminal, behavior, heartbeat, instructions, memory
-    case runtimes, sandbox, projectTrust, secrets, experiments, backup, plugins
+enum SettingsPage: String, CaseIterable {
+    // Raw values are web section IDs for server pages, reused by search results.
+    case serverAppearance = "general", terminal, behavior, agents = "tasks", heartbeat, instructions, memory
+    case providers, models, mcp, plugins, runtimes, sandbox, projectTrust = "security", secrets
+    case serverAccess = "server-access", experiments, backup, notifications
 
-    var view: some View { ServerScopedPage { content } }
-
-    @ViewBuilder private var content: some View {
-        switch self {
-        case .serverAppearance: ServerAppearanceSettingsView().settingsAnchorScope(.serverAppearance)
-        case .terminal: TerminalEditorSettingsView().settingsAnchorScope(.terminal)
-        case .behavior: BehaviorSettingsView().settingsAnchorScope(.behavior)
-        case .heartbeat: HeartbeatSettingsView().settingsAnchorScope(.heartbeat)
-        case .instructions: InstructionsSettingsView().settingsAnchorScope(.instructions)
-        case .memory: MemorySettingsView().settingsAnchorScope(.memory)
-        case .agents: AgentsSettingsView().settingsAnchorScope(.agents)
-        case .runtimes: RuntimesSettingsView().settingsAnchorScope(.runtimes)
-        case .sandbox: SandboxSettingsView().settingsAnchorScope(.sandbox)
-        case .projectTrust: ProjectTrustSettingsView().settingsAnchorScope(.projectTrust)
-        case .secrets: SecretsSettingsView().settingsAnchorScope(.secrets)
-        case .experiments: ExperimentsSettingsView().settingsAnchorScope(.experiments)
-        case .backup: BackupSettingsView().settingsAnchorScope(.backup)
-        case .plugins: PluginsSettingsView().settingsAnchorScope(.plugins)
-        case .providers: ProvidersSettingsView().settingsAnchorScope(.providers)
-        case .models: ModelsSettingsView().settingsAnchorScope(.models)
-        case .mcp: MCPSettingsView().settingsAnchorScope(.mcp)
-        case .serverAccess: CurrentServerAccessView().settingsAnchorScope(.serverAccess)
-        case .notifications: NotificationSettingsView().settingsAnchorScope(.notifications)
-        }
-    }
+    var view: some View { SettingsPageView(page: self) }
 }
 
-/// A page reads and writes the current server, so each server gets its own page: a switch drops
-/// the previous server's lists, errors and pending work and loads the new one.
-private struct ServerScopedPage<Content: View>: View {
+/// Switching servers drops the old page's pending work. Search focus belongs only to its target page.
+private struct SettingsPageView: View {
+    let page: SettingsPage
     @Environment(AppModel.self) private var model
-    @ViewBuilder let content: Content
 
-    var body: some View { content.id(model.servers.currentID) }
+    var body: some View {
+        content
+            .environment(\.settingsFocus, model.settingsRowFocus?.page == page ? model.settingsRowFocus : nil)
+            .onDisappear {
+                if model.settingsRowFocus?.page == page { model.settingsRowFocus = nil }
+            }
+            .id(model.servers.currentID)
+    }
+
+    @ViewBuilder private var content: some View {
+        switch page {
+        case .serverAppearance: ServerAppearanceSettingsView()
+        case .terminal: TerminalEditorSettingsView()
+        case .behavior: BehaviorSettingsView()
+        case .heartbeat: HeartbeatSettingsView()
+        case .instructions: InstructionsSettingsView()
+        case .memory: MemorySettingsView()
+        case .agents: AgentsSettingsView()
+        case .runtimes: RuntimesSettingsView()
+        case .sandbox: SandboxSettingsView()
+        case .projectTrust: ProjectTrustSettingsView()
+        case .secrets: SecretsSettingsView()
+        case .experiments: ExperimentsSettingsView()
+        case .backup: BackupSettingsView()
+        case .plugins: PluginsSettingsView()
+        case .providers: ProvidersSettingsView()
+        case .models: ModelsSettingsView()
+        case .mcp: MCPSettingsView()
+        case .serverAccess: CurrentServerAccessView()
+        case .notifications: NotificationSettingsView()
+        }
+    }
 }

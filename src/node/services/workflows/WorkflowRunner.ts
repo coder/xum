@@ -441,6 +441,7 @@ export class WorkflowRunnerLeaseHold {
 }
 
 export interface WorkflowRunnerRunOptions {
+  attentionPolicy?: WorkflowRunRecord["attentionPolicy"];
   onLeaseAcquired?: () => void;
   abortSignal?: AbortSignal;
   backgroundOnMessageQueued?: boolean;
@@ -1134,12 +1135,15 @@ export class WorkflowRunner {
     options: WorkflowRunnerRunOptions | undefined
   ): Promise<WorkflowRunRecord> {
     const script = options?.replaceScript;
-    if (script == null) {
-      return await this.runStore.getRun(runId);
+    const run =
+      script == null
+        ? await this.runStore.getRun(runId)
+        : await this.runStore.replaceScript(runId, script, { expectedLeaseOwnerId: this.runnerId });
+    // A bridged resume that loses the lease race must not change the active run's wake policy.
+    if (options?.attentionPolicy != null && options.attentionPolicy !== run.attentionPolicy) {
+      await this.runStore.setAttentionPolicy(runId, options.attentionPolicy);
     }
-    return await this.runStore.replaceScript(runId, script, {
-      expectedLeaseOwnerId: this.runnerId,
-    });
+    return run;
   }
 
   private async appendFailureStatus(

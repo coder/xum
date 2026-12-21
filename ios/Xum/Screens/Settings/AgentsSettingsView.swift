@@ -6,7 +6,6 @@ struct AgentsSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var all: [AgentDescriptor]?
     @State private var enabledIDs: Set<String>?
-    @State private var providers: JSONValue?
 
     var body: some View {
         ServerSettingsPage(title: "Agents", load: load) { s in
@@ -19,7 +18,7 @@ struct AgentsSettingsView: View {
                 Section {
                     if execSubagents {
                         NavigationLink {
-                            SubagentDefaultsView(providers: providers)
+                            SubagentDefaultsView(providers: model.providersConfig)
                         } label: {
                             SettingTitle(title: "Exec sub-agents", detail: "Model and reasoning for tasks Exec starts")
                         }
@@ -33,7 +32,7 @@ struct AgentsSettingsView: View {
                 Section {
                     ForEach(g.unknown, id: \.self) { id in
                         NavigationLink {
-                            AgentDefaultsDetailView(agentId: id, agent: nil, enabled: nil, providers: providers, bases: [:])
+                            AgentDefaultsDetailView(agentId: id, agent: nil, enabled: nil, providers: model.providersConfig, bases: [:])
                         } label: { SettingTitle(title: id, detail: "Not found on this server") }
                             .surfaceListRow(minHeight: 60)
                     }
@@ -56,7 +55,7 @@ struct AgentsSettingsView: View {
                     NavigationLink {
                         AgentDefaultsDetailView(agentId: agent.id, agent: agent,
                                                 enabled: enabledIDs.map { $0.contains(agent.id) } ?? true,
-                                                providers: providers,
+                                                providers: model.providersConfig,
                                                 bases: AgentDescriptor.bases(agents))
                     } label: {
                         SettingTitle(title: agent.name, detail: summary(agent.id, s))
@@ -81,11 +80,9 @@ struct AgentsSettingsView: View {
         withDisabled["includeDisabled"] = true
         async let enabled = AgentChoices.load(client, discovery: discovery)
         async let full = AgentChoices.load(client, discovery: .object(withDisabled))
-        async let prov = try? client.call("providers/getConfig")
-        let (e, f, p) = await (enabled, full, prov)
+        let (e, f) = await (enabled, full)
         all = f ?? e
         enabledIDs = e.map { Set($0.map(\.id)) }
-        providers = p
     }
 }
 
@@ -166,9 +163,7 @@ struct AgentDefaultsDetailView: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
         .navigationTitle(agent?.name ?? agentId)
         .navigationBarTitleDisplayMode(.inline)
         .saveErrorAlert(s)
@@ -253,9 +248,7 @@ struct SubagentDefaultsView: View {
                 SettingsFooter("Inherit follows the calling chat's Exec settings.")
             }
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
         .navigationTitle("Exec sub-agents")
         .navigationBarTitleDisplayMode(.inline)
         .saveErrorAlert(s)

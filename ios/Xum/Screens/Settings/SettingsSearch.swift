@@ -28,38 +28,12 @@ enum SettingsSearchGroup: String, CaseIterable {
 struct SettingsSearchSection: Identifiable, Hashable {
     let page: SettingsPage
     let label: String
+    let icon: String
     let group: SettingsSearchGroup
     let description: String
     let keywords: [String]
 
     var id: SettingsPage { page }
-}
-
-extension SettingsPage {
-    /// The web's section route id (SETTINGS_SECTION_META ids), which search entry ids reuse.
-    var webSectionID: String {
-        switch self {
-        case .serverAppearance: "general"
-        case .terminal: "terminal"
-        case .behavior: "behavior"
-        case .agents: "tasks"
-        case .heartbeat: "heartbeat"
-        case .instructions: "instructions"
-        case .memory: "memory"
-        case .providers: "providers"
-        case .models: "models"
-        case .mcp: "mcp"
-        case .plugins: "plugins"
-        case .runtimes: "runtimes"
-        case .sandbox: "sandbox"
-        case .projectTrust: "security"
-        case .secrets: "secrets"
-        case .serverAccess: "server-access"
-        case .experiments: "experiments"
-        case .backup: "backup"
-        case .notifications: "notifications"
-        }
-    }
 }
 
 /// The row a search result lands on: the page it opens scrolls the row into view and keeps a
@@ -69,7 +43,7 @@ enum SettingsRowAnchor: Hashable {
     case theme, launchBehavior, flatChatList, sidebarAgeGrouping, hideSubAgents
     case fullWidthTranscript, transcriptDensity, collapsedBashSummary
     case terminalFont, terminalFontSize, terminalBadge, editor, sshHost, apiDebugLogs
-    case defaultAgent, parallelAgentTasks, taskNestingDepth, planImplement, compactionStrategy
+    case defaultAgent, parallelAgentTasks, planImplement, compactionStrategy
     case heartbeatTool, heartbeatInterval, heartbeatPrompt, customInstructions
     case globalMemories, dreamCost, dreamEdits, dreamTimeout
     case routePriority, addCustomProvider, bashAiCalls, evaluationCredential
@@ -91,27 +65,9 @@ struct SettingsSearchEntry: Identifiable {
     let kind: SettingsSearchKind
     let section: SettingsSearchSection
     let label: String
-    let description: String?
-    let keywords: [String]
-    /// Provider whose card the result lands on when it opens Providers.
-    let expandProvider: String?
-    /// Row the opened page scrolls to and highlights; nil opens the page at its top.
-    let anchor: SettingsRowAnchor?
-
-    init(
-        id: String, kind: SettingsSearchKind, section: SettingsSearchSection, label: String,
-        description: String? = nil, keywords: [String] = [], expandProvider: String? = nil,
-        anchor: SettingsRowAnchor? = nil
-    ) {
-        self.id = id
-        self.kind = kind
-        self.section = section
-        self.label = label
-        self.description = description
-        self.keywords = keywords
-        self.expandProvider = expandProvider
-        self.anchor = anchor
-    }
+    let description: String
+    var keywords: [String] = []
+    var anchor: SettingsRowAnchor? = nil
 }
 
 /// The scroll target a search result hands to the page it opens. A fresh intent per selection:
@@ -123,45 +79,17 @@ struct SettingsRowFocus: Equatable {
     let intent = UUID()
 }
 
-struct SettingsSearchProvider {
-    let id: String
-    let label: String
-}
-
-/// What decides which settings exist right now: experiments, the provider list the Providers page
-/// shows, and whether the demo hides the server's own access settings.
 struct SettingsSearchContext {
     let experiments: Set<String>
-    let providers: [SettingsSearchProvider]
-    let customProviderIds: Set<String>
+    let providersConfig: JSONValue?
     let inDemo: Bool
 
-    func isExperimentEnabled(_ id: String) -> Bool { experiments.contains(id) }
-}
-
-extension SettingsSearchContext {
-    /// The provider list the Providers page shows: built-ins in their display order, then the
-    /// configured custom providers (getProviderIdsForUi in customProviders.ts).
-    static func providers(_ config: JSONValue?) -> [SettingsSearchProvider] {
-        let all = config?.object ?? [:]
-        var ids: [String] = []
-        for kind in [ProviderKind.direct, .gateway, .local] {
-            for id in ProviderDefinitions.order
-            where ProviderDefinitions.all[id]?.kind == kind && !ProviderSettings.isCustom(all[id]) {
-                ids.append(id)
-            }
+    func visible(_ section: SettingsSearchSection) -> Bool {
+        switch section.page {
+        case .memory: experiments.contains(Experiment.memory)
+        case .serverAccess: !inDemo
+        default: true
         }
-        ids += all.keys.filter { ProviderSettings.isCustom(all[$0]) }.sorted()
-        return ids.map { id in
-            let label = ProviderSettings.isCustom(all[id]) ? all[id]?["displayName"]?.string ?? id
-                : ProviderDefinitions.all[id]?.displayName ?? id
-            return SettingsSearchProvider(id: id, label: label)
-        }
-    }
-
-    /// Configured custom providers, whose cards replace the built-in ones they shadow.
-    static func customProviderIds(_ config: JSONValue?) -> Set<String> {
-        Set((config?.object ?? [:]).filter { ProviderSettings.isCustom($0.value) }.keys)
     }
 }
 
@@ -181,14 +109,9 @@ func searchSettings(_ index: [SettingsSearchEntry], _ query: String) -> [Setting
     if tokens.isEmpty { return [] }
     let phrase = tokens.joined(separator: " ")
 
-    var results: [(result: SettingsSearchResult, order: Int)] = []
-    for (order, entry) in index.enumerated() {
-        if let score = scoreEntry(entry, tokens: tokens, phrase: phrase) {
-            results.append((SettingsSearchResult(entry: entry, score: score), order))
-        }
-    }
-    return results.sorted { $0.result.score > $1.result.score || ($0.result.score == $1.result.score && $0.order < $1.order) }
-        .map(\.result)
+    return index.compactMap { entry -> SettingsSearchResult? in
+        scoreEntry(entry, tokens: tokens, phrase: phrase).map { SettingsSearchResult(entry: entry, score: $0) }
+    }.sorted { $0.score > $1.score }
 }
 
 /// Results grouped by section, sections ordered by their best result.
@@ -266,7 +189,7 @@ private func scoreEntry(_ entry: SettingsSearchEntry, tokens: [String], phrase: 
     let label = entry.label.lowercased()
     let keywords = entry.keywords.joined(separator: " | ").lowercased()
     let sectionLabel = sectionLabelFor(entry)
-    let description = (entry.description ?? "").lowercased()
+    let description = entry.description.lowercased()
     var sum = 0
     for token in tokens {
         let weight = tokenWeight(token, label, keywords, sectionLabel, description)
@@ -338,112 +261,102 @@ func highlightedText(_ text: String, query: String) -> AttributedString {
         attributed.append(run)
     }
     return attributed
-}// MARK: - Index (the port of settingsRegistry.tsx; copy matches the web so results rank the same)
+}
 
-/// The web's SETTINGS_SECTION_META for the pages iOS has. Keybinds and Remote connection have no
-/// iOS page, so they are not listed (the PR notes them as not ported).
+// MARK: - Index (the port of settingsRegistry.tsx; copy matches the web so results rank the same)
+
+/// Server pages in navigation order. Device settings such as Notifications are not web sections.
 extension SettingsSearchSection {
-    static let all: [SettingsSearchSection] = [
-        SettingsSearchSection(page: .serverAppearance, label: "Appearance", group: .general,
-                              description: "Theme, startup, sidebar and transcript display.",
-                              keywords: ["general", "ui", "look"]),
-        SettingsSearchSection(page: .terminal, label: "Terminal & editor", group: .general,
-                              description: "Terminal font and badge, external editor and debug logs.",
-                              keywords: ["shell", "font", "ide", "vscode", "cursor", "zed"]),
-        SettingsSearchSection(page: .behavior, label: "Behavior", group: .agents,
-                              description: "Default agent, task limits, plan handoff and context compaction.",
-                              keywords: ["tasks", "parallel", "nesting", "compaction", "context"]),
-        SettingsSearchSection(page: .agents, label: "Agents", group: .agents,
-                              description: "Model, reasoning and prompt cache defaults per agent.",
-                              keywords: ["sub-agents", "agent defaults", "model", "reasoning", "thinking", "prompt cache", "exec", "plan"]),
-        SettingsSearchSection(page: .heartbeat, label: "Heartbeats", group: .agents,
-                              description: "Let agents schedule recurring follow-ups.",
-                              keywords: ["heartbeat tool", "interval", "default prompt", "recurring", "schedule"]),
-        SettingsSearchSection(page: .instructions, label: "Instructions", group: .agents,
-                              description: "Custom instructions appended to every workspace of a project.",
-                              keywords: ["system prompt", "custom instructions", "AGENTS.md", "rules"]),
-        SettingsSearchSection(page: .memory, label: "Memory", group: .agents,
-                              description: "Memory files the agent shares across projects and workspaces.",
-                              keywords: ["global memories", "memory files"]),
-        SettingsSearchSection(page: .providers, label: "Providers", group: .models,
-                              description: "API keys and endpoints for AI providers.",
-                              keywords: ["api key", "base url", "anthropic", "openai", "chatgpt", "codex", "google", "gemini",
-                                         "vertex", "bedrock", "aws", "xai", "openrouter", "ollama", "github copilot", "coder",
-                                         "gateway", "route priority", "custom provider", "login", "oauth", "service tier",
-                                         "count ai calls from bash commands"]),
-        SettingsSearchSection(page: .models, label: "Models", group: .models,
-                              description: "Custom models, default model, context windows and fallbacks.",
-                              keywords: ["custom models", "built-in models", "default model", "hide model", "context window",
-                                         "1m context", "min thinking", "model fallbacks", "refuses", "aliases"]),
-        SettingsSearchSection(page: .mcp, label: "MCP", group: .models,
-                              description: "Global MCP servers and tool search.",
-                              keywords: ["model context protocol", "mcp servers", "add server", "tool search", "oauth", "stdio", "tools"]),
-        SettingsSearchSection(page: .plugins, label: "Plugins", group: .models,
-                              description: "Install agent plugins from git repositories.",
-                              keywords: ["install plugin", "skills", "hooks", "update all", "marketplace", "uninstall"]),
-        SettingsSearchSection(page: .runtimes, label: "Runtimes", group: .workspaces,
-                              description: "Where workspaces run, isolation, archiving and project folders.",
-                              keywords: ["isolation", "local", "ssh", "docker", "dev container", "devcontainer", "worktree",
-                                         "coder workspace", "vs code workspace file", "override project settings"]),
-        SettingsSearchSection(page: .sandbox, label: "Sandbox & limits", group: .workspaces,
-                              description: "Agent command sandbox, network access and resource limits.",
-                              keywords: ["agent sandbox", "network", "allowed hosts", "loopback", "resource limits",
-                                         "cpu limit", "memory limit", "cgroup", "cores", "gib"]),
-        SettingsSearchSection(page: .projectTrust, label: "Project trust", group: .workspaces,
-                              description: "Which projects may run hooks and scripts from their repository.",
-                              keywords: ["security", "trust", "revoke trust", "hooks", "scripts"]),
-        SettingsSearchSection(page: .secrets, label: "Secrets", group: .workspaces,
-                              description: "Secrets injected into workspaces, globally or per project.",
-                              keywords: ["environment variables", "env", "inject", "tokens", "credentials"]),
-        SettingsSearchSection(page: .serverAccess, label: "Server access", group: .workspaces,
-                              description: "Browser sessions signed in to this server.",
-                              keywords: ["sessions", "devices", "revoke", "log out"]),
-        SettingsSearchSection(page: .experiments, label: "Experiments", group: .advanced,
-                              description: "Features still in development.",
-                              keywords: ["experimental", "beta", "feature flags"]),
-        SettingsSearchSection(page: .backup, label: "Backup", group: .advanced,
-                              description: "Back up portable settings to a git repository.",
-                              keywords: ["restore", "dotfiles", "git repository", "sync"]),
+    static let all: [Self] = [
+        .serverAppearance, .terminal, .behavior, .agents, .heartbeat, .instructions, .memory,
+        .providers, .models, .mcp, .plugins, .runtimes, .sandbox, .projectTrust, .secrets,
+        .serverAccess, .experiments, .backup,
     ]
 
-    static func section(_ page: SettingsPage) -> SettingsSearchSection { all.first { $0.page == page }! }
+    static let serverAppearance = SettingsSearchSection(page: .serverAppearance, label: "Appearance", icon: "paintpalette", group: .general,
+        description: "Theme, startup, sidebar and transcript display.",
+        keywords: ["general", "ui", "look"])
+    static let terminal = SettingsSearchSection(page: .terminal, label: "Terminal & editor", icon: "apple.terminal", group: .general,
+        description: "Terminal font and badge, external editor and debug logs.",
+        keywords: ["shell", "font", "ide", "vscode", "cursor", "zed"])
+    static let behavior = SettingsSearchSection(page: .behavior, label: "Behavior", icon: "slider.horizontal.3", group: .agents,
+        description: "Default agent, task limits, plan handoff and context compaction.",
+        keywords: ["tasks", "parallel", "nesting", "compaction", "context"])
+    static let agents = SettingsSearchSection(page: .agents, label: "Agents", icon: "cpu", group: .agents,
+        description: "Model, reasoning and prompt cache defaults per agent.",
+        keywords: ["sub-agents", "agent defaults", "model", "reasoning", "thinking", "prompt cache", "exec", "plan"])
+    static let heartbeat = SettingsSearchSection(page: .heartbeat, label: "Heartbeats", icon: "waveform.path.ecg", group: .agents,
+        description: "Let agents schedule recurring follow-ups.",
+        keywords: ["heartbeat tool", "interval", "default prompt", "recurring", "schedule"])
+    static let instructions = SettingsSearchSection(page: .instructions, label: "Instructions", icon: "scroll", group: .agents,
+        description: "Custom instructions appended to every workspace of a project.",
+        keywords: ["system prompt", "custom instructions", "AGENTS.md", "rules"])
+    static let memory = SettingsSearchSection(page: .memory, label: "Memory", icon: "brain", group: .agents,
+        description: "Memory files the agent shares across projects and workspaces.",
+        keywords: ["global memories", "memory files"])
+    static let providers = SettingsSearchSection(page: .providers, label: "Providers", icon: "key", group: .models,
+        description: "API keys and endpoints for AI providers.",
+        keywords: ["api key", "base url", "anthropic", "openai", "chatgpt", "codex", "google", "gemini",
+                   "vertex", "bedrock", "aws", "xai", "openrouter", "ollama", "github copilot", "coder",
+                   "gateway", "route priority", "custom provider", "login", "oauth", "service tier",
+                   "count ai calls from bash commands"])
+    static let models = SettingsSearchSection(page: .models, label: "Models", icon: "square.stack.3d.up", group: .models,
+        description: "Custom models, default model, context windows and fallbacks.",
+        keywords: ["custom models", "built-in models", "default model", "hide model", "context window",
+                   "1m context", "min thinking", "model fallbacks", "refuses", "aliases"])
+    static let mcp = SettingsSearchSection(page: .mcp, label: "MCP", icon: "powerplug", group: .models,
+        description: "Global MCP servers and tool search.",
+        keywords: ["model context protocol", "mcp servers", "add server", "tool search", "oauth", "stdio", "tools"])
+    static let plugins = SettingsSearchSection(page: .plugins, label: "Plugins", icon: "puzzlepiece.extension", group: .models,
+        description: "Install agent plugins from git repositories.",
+        keywords: ["install plugin", "skills", "hooks", "update all", "marketplace", "uninstall"])
+    static let runtimes = SettingsSearchSection(page: .runtimes, label: "Runtimes", icon: "shippingbox", group: .workspaces,
+        description: "Where workspaces run, isolation, archiving and project folders.",
+        keywords: ["isolation", "local", "ssh", "docker", "dev container", "devcontainer", "worktree",
+                   "coder workspace", "vs code workspace file", "override project settings"])
+    static let sandbox = SettingsSearchSection(page: .sandbox, label: "Sandbox & limits", icon: "shield.lefthalf.filled", group: .workspaces,
+        description: "Agent command sandbox, network access and resource limits.",
+        keywords: ["agent sandbox", "network", "allowed hosts", "loopback", "resource limits",
+                   "cpu limit", "memory limit", "cgroup", "cores", "gib"])
+    static let projectTrust = SettingsSearchSection(page: .projectTrust, label: "Project trust", icon: "checkmark.shield", group: .workspaces,
+        description: "Which projects may run hooks and scripts from their repository.",
+        keywords: ["security", "trust", "revoke trust", "hooks", "scripts"])
+    static let secrets = SettingsSearchSection(page: .secrets, label: "Secrets", icon: "lock", group: .workspaces,
+        description: "Secrets injected into workspaces, globally or per project.",
+        keywords: ["environment variables", "env", "inject", "tokens", "credentials"])
+    static let serverAccess = SettingsSearchSection(page: .serverAccess, label: "Server access", icon: "shield", group: .workspaces,
+        description: "Browser sessions signed in to this server.",
+        keywords: ["sessions", "devices", "revoke", "log out"])
+    static let experiments = SettingsSearchSection(page: .experiments, label: "Experiments", icon: "flask", group: .advanced,
+        description: "Features still in development.",
+        keywords: ["experimental", "beta", "feature flags"])
+    static let backup = SettingsSearchSection(page: .backup, label: "Backup", icon: "archivebox", group: .advanced,
+        description: "Back up portable settings to a git repository.",
+        keywords: ["restore", "dotfiles", "git repository", "sync"])
 }
 
 /// One iOS setting row, described once: the page renders the row, search offers it
 /// (SETTING_DEFINITIONS in settingsRegistry.tsx, with iOS platform handling folded in).
 private struct SettingDefinition {
-    let section: SettingsPage
+    let section: SettingsSearchSection
+    var id: String? = nil
     let label: String
-    var description: String? = nil
+    let description: String
     var keywords: [String] = []
-    /// Setting that reveals this row (a sub-option shown only while its parent is on); search
-    /// highlights the parent instead when the sub-option is hidden.
-    var parent: String? = nil
-    /// Only the built-in provider card renders this control: a custom provider that shadows the
-    /// built-in id renders its own card without it, so search drops the row then.
-    var builtInCardOnly = false
-    /// Experiment that must be on for the row to exist; search hides it otherwise.
     var experiment: String? = nil
-    /// Provider whose card holds the field: search opens Providers at that card.
-    var expandProvider: String? = nil
-    /// Row the opened page scrolls to and highlights; nil opens the page at its top.
+    /// A custom provider shadowing this built-in lacks the control.
+    var builtInOnly: String? = nil
     var anchor: SettingsRowAnchor? = nil
-
-    /// A provider field without its own row still lands on its provider's card (the web's
-    /// fallbackAnchorOf): the field's page is the Providers page and the card is the visible
-    /// control the result names.
-    var landingAnchor: SettingsRowAnchor? {
-        anchor ?? expandProvider.map(SettingsRowAnchor.providerCard)
-    }
 }
 
-/// A field inside a provider's detail page: it opens Providers at that provider's card.
-private func providerField(_ provider: String, _ label: String, _ description: String, _ keywords: [String] = []) -> SettingDefinition {
-    var definition = SettingDefinition(section: .providers, label: label, description: description)
-    definition.keywords = [provider] + keywords
-    definition.expandProvider = provider
-    definition.anchor = .providerCard(provider)
-    return definition
+func settingSlug(_ label: String) -> String {
+    label.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: "-")
+}
+
+private func providerField(_ provider: String, _ id: String, _ label: String, _ description: String,
+                           _ keywords: [String] = [], builtInOnly: Bool = false) -> SettingDefinition {
+    SettingDefinition(section: .providers, id: id, label: label, description: description,
+                      keywords: [provider] + keywords, builtInOnly: builtInOnly ? provider : nil, anchor: .providerCard(provider))
 }
 
 private let settingDefinitions: [SettingDefinition] = [
@@ -477,17 +390,17 @@ private let settingDefinitions: [SettingDefinition] = [
     SettingDefinition(section: .terminal, label: "Terminal Badge",
                       description: "Show a scroll-fixed workspace/tab watermark over the terminal", keywords: ["watermark"], anchor: .terminalBadge),
     SettingDefinition(section: .terminal, label: "Terminal Badge Template",
-                      description: "Tokens: {workspace}, {tab}, {project}, {index}", parent: "terminal-badge", anchor: .terminalBadge),
+                      description: "Tokens: {workspace}, {tab}, {project}, {index}", anchor: .terminalBadge),
     SettingDefinition(section: .terminal, label: "Terminal Badge Position",
-                      description: "Corner of the terminal to pin the badge to", parent: "terminal-badge", anchor: .terminalBadge),
+                      description: "Corner of the terminal to pin the badge to", anchor: .terminalBadge),
     SettingDefinition(section: .terminal, label: "Terminal Badge Opacity",
-                      description: "Percent (1-100)", parent: "terminal-badge", anchor: .terminalBadge),
+                      description: "Percent (1-100)", anchor: .terminalBadge),
     SettingDefinition(section: .terminal, label: "Terminal Badge Font Size",
-                      description: "Font size for the badge text", parent: "terminal-badge", anchor: .terminalBadge),
+                      description: "Font size for the badge text", anchor: .terminalBadge),
     SettingDefinition(section: .terminal, label: "Editor", description: "Editor to open files in",
                       keywords: ["open in editor", "vs code", "vscode", "cursor", "zed", "ide"], anchor: .editor),
     SettingDefinition(section: .terminal, label: "Custom Command",
-                      description: "Command to run (path will be appended)", keywords: ["editor", "nvim", "vim"], parent: "editor", anchor: .editor),
+                      description: "Command to run (path will be appended)", keywords: ["editor", "nvim", "vim"], anchor: .editor),
     SettingDefinition(section: .terminal, label: "SSH Host",
                       description: "SSH hostname for 'Open in Editor' deep links", keywords: ["hostname", "remote"], anchor: .sshHost),
     SettingDefinition(section: .terminal, label: "API Debug Logs",
@@ -497,11 +410,9 @@ private let settingDefinitions: [SettingDefinition] = [
     // Behavior
     SettingDefinition(section: .behavior, label: "Default new-workspace agent",
                       description: "New chats start with this agent.", keywords: ["exec", "plan", "new chat"], anchor: .defaultAgent),
-    SettingDefinition(section: .behavior, label: "Max Parallel Agent Tasks",
-                      description: "How many agent tasks can run at once.", keywords: ["concurrency", "sub-agents", "parallel"], anchor: .parallelAgentTasks),
-    SettingDefinition(section: .behavior, label: "Max Task Nesting Depth",
-                      description: "How deep agent tasks can spawn their own tasks.", keywords: ["sub-agents", "depth", "nested"], anchor: .taskNestingDepth),
-    SettingDefinition(section: .behavior, label: "Plan: Implement replaces conversation with plan",
+    SettingDefinition(section: .behavior, label: "Max Parallel Agents",
+                      description: "Workspace CLI turns and agent tasks share this limit. New work waits when all slots are in use.", keywords: ["concurrency", "sub-agents", "parallel", "tasks"], anchor: .parallelAgentTasks),
+    SettingDefinition(section: .behavior, id: "plan-implement-replaces", label: "Plan: Implement replaces conversation with plan",
                       description: "When enabled, clicking Implement on a plan proposal clears previous messages and shows the plan before switching to Exec.",
                       keywords: ["propose plan", "clear history"], anchor: .planImplement),
     SettingDefinition(section: .behavior, label: "Compaction strategy",
@@ -509,7 +420,7 @@ private let settingDefinitions: [SettingDefinition] = [
                       keywords: ["context", "summarize", "continuous", "token budget", "compact"], anchor: .compactionStrategy),
     SettingDefinition(section: .behavior, label: "Re-attach invoked skills after a rollover",
                       description: "On: the new context window starts with copies of the skills you invoked with /skill or $skill. Off: it only lists the skills the last window loaded, and the agent re-reads the ones it needs.",
-                      keywords: ["token budget", "skills", "rollover", "context window"], parent: "compaction-strategy", anchor: .compactionStrategy),
+                      keywords: ["token budget", "skills", "rollover", "context window"], anchor: .compactionStrategy),
 
     // Agents
     SettingDefinition(section: .agents, label: "Agent defaults",
@@ -517,13 +428,13 @@ private let settingDefinitions: [SettingDefinition] = [
                       keywords: ["model", "reasoning", "thinking", "prompt cache", "exec", "plan", "sub-agents"]),
 
     // Heartbeats
-    SettingDefinition(section: .heartbeat, label: "Let agents set up their own heartbeats",
+    SettingDefinition(section: .heartbeat, id: "heartbeat-enable", label: "Let agents set up their own heartbeats",
                       description: "Give agents a heartbeat tool to schedule recurring follow-ups.",
                       keywords: ["heartbeat tool", "recurring", "follow-up"], anchor: .heartbeatTool),
-    SettingDefinition(section: .heartbeat, label: "Default heartbeat interval",
+    SettingDefinition(section: .heartbeat, id: "heartbeat-interval", label: "Default heartbeat interval",
                       description: "Minutes between heartbeats for workspaces without their own interval.",
                       keywords: ["minutes", "threshold"], anchor: .heartbeatInterval),
-    SettingDefinition(section: .heartbeat, label: "Default heartbeat prompt",
+    SettingDefinition(section: .heartbeat, id: "heartbeat-prompt", label: "Default heartbeat prompt",
                       description: "Used when a workspace does not set its own heartbeat message.", keywords: ["message"], anchor: .heartbeatPrompt),
 
     // Instructions
@@ -537,54 +448,49 @@ private let settingDefinitions: [SettingDefinition] = [
                       keywords: ["memory files"], anchor: .globalMemories),
     SettingDefinition(section: .memory, label: "Dream cost ceiling",
                       description: "Spending limit for a memory consolidation run.",
-                      keywords: ["consolidation", "usd", "cost"], experiment: "memory-consolidation", anchor: .dreamCost),
+                      keywords: ["consolidation", "usd", "cost"], experiment: Experiment.memoryConsolidation, anchor: .dreamCost),
     SettingDefinition(section: .memory, label: "Dream edit limit",
                       description: "Most memory edits one consolidation run may make.",
-                      keywords: ["consolidation", "edits"], experiment: "memory-consolidation", anchor: .dreamEdits),
+                      keywords: ["consolidation", "edits"], experiment: Experiment.memoryConsolidation, anchor: .dreamEdits),
     SettingDefinition(section: .memory, label: "Dream run timeout",
                       description: "Minutes a consolidation run may take.",
-                      keywords: ["consolidation", "minutes"], experiment: "memory-consolidation", anchor: .dreamTimeout),
+                      keywords: ["consolidation", "minutes"], experiment: Experiment.memoryConsolidation, anchor: .dreamTimeout),
 
     // Providers
-    SettingDefinition(section: .providers, label: "Gateway route priority",
+    SettingDefinition(section: .providers, id: "provider-route-priority", label: "Gateway route priority",
                       description: "Drag to choose gateway order for auto routing.", keywords: ["gateway", "order", "routing"], anchor: .routePriority),
-    SettingDefinition(section: .providers, label: "Add a custom provider",
+    SettingDefinition(section: .providers, id: "custom-provider-add", label: "Add a custom provider",
                       description: "Providers that use OpenAI Chat Completions, OpenAI Responses, or Anthropic Messages.",
                       keywords: ["openai compatible", "base url", "api format", "self-hosted"], anchor: .addCustomProvider),
-    SettingDefinition(section: .providers, label: "Count AI calls from bash commands",
+    SettingDefinition(section: .providers, id: "bash-ai-calls", label: "Count AI calls from bash commands",
                       description: "Include model calls made by agent shell commands in usage and costs.",
                       keywords: ["costs", "usage", "proxy", "billing"], anchor: .bashAiCalls),
-    SettingDefinition(section: .providers, label: "Evaluation API key",
+    SettingDefinition(section: .providers, id: "evaluation-credential", label: "Evaluation API key",
                       description: "Credential for the Auto model and thinking routing evaluation.",
-                      keywords: ["typesafe", "auto routing"], builtInCardOnly: true, experiment: "auto-model-routing",
-                      expandProvider: "typesafe", anchor: .evaluationCredential),
-    providerField("anthropic", "Prompt cache TTL", "How long Anthropic keeps cached prompts.", ["1 hour", "5 minutes"]),
-    providerField("anthropic", "Keep prompt cache warm",
+                      keywords: ["typesafe", "auto routing"], experiment: Experiment.autoModelRouting,
+                      builtInOnly: "typesafe", anchor: .evaluationCredential),
+    providerField("anthropic", "anthropic-cache-ttl", "Prompt cache TTL", "How long Anthropic keeps cached prompts.", ["1 hour", "5 minutes"]),
+    providerField("anthropic", "anthropic-keep-warm", "Keep prompt cache warm",
                   "Refresh a waiting chat's prompt cache before it expires.", ["keep-warm", "refresh", "cache read"]),
-    providerField("anthropic", "Anthropic beta features", "Opt in to beta features."),
-    providerField("openai", "ChatGPT (Codex) OAuth", "Sign in with ChatGPT to use your plan.", ["login", "codex", "chatgpt"]),
-    providerField("openai", "Default auth", "Use ChatGPT OAuth or the OpenAI API key when both are set."),
-    providerField("openai", "Service tier", "OpenAI service tier.", ["flex", "priority"]),
-    providerField("openai", "Wire format", "Responses or Chat Completions.", ["responses", "chat completions"]),
-    providerField("openai", "WebSocket transport", "Use OpenAI's Responses WebSocket transport (experimental)."),
-    providerField("openai", "Enable cyber model", "Show a Cyber thinking option."),
-    providerField("openai", "Response storage", "Whether OpenAI stores responses.", ["store"]),
-    providerField("xai", "Processing mode", "Standard or fast (priority).", ["grok"]),
-    providerField("github-copilot", "GitHub Copilot login", "Sign in to GitHub Copilot.", ["copilot", "oauth"]),
-    SettingDefinition(section: .providers, label: "Coder login", description: "Connect Xum to your Coder deployment.",
-                      keywords: ["coder", "deployment url", "oauth"], builtInCardOnly: true, expandProvider: "coder"),
-    SettingDefinition(section: .providers, label: "Coder model routing",
-                      description: "Which Coder provider native models use when route priority picks Coder.",
-                      keywords: ["coder"], builtInCardOnly: true, expandProvider: "coder"),
-    SettingDefinition(section: .providers, label: "Bedrock credentials",
-                      description: "Region, AWS profile, bearer token or access keys.",
-                      keywords: ["bedrock", "aws", "region", "profile", "access key"], builtInCardOnly: true, expandProvider: "bedrock"),
-    SettingDefinition(section: .providers, label: "Vertex AI credentials",
-                      description: "Project, location and service account key file.",
-                      keywords: ["google-vertex", "gcp", "service account", "location"], builtInCardOnly: true, expandProvider: "google-vertex"),
+    providerField("anthropic", "anthropic-beta", "Anthropic beta features", "Opt in to beta features."),
+    providerField("openai", "openai-oauth", "ChatGPT (Codex) OAuth", "Sign in with ChatGPT to use your plan.", ["login", "codex", "chatgpt"]),
+    providerField("openai", "openai-default-auth", "Default auth", "Use ChatGPT OAuth or the OpenAI API key when both are set."),
+    providerField("openai", "openai-service-tier", "Service tier", "OpenAI service tier.", ["flex", "priority"]),
+    providerField("openai", "openai-wire-format", "Wire format", "Responses or Chat Completions.", ["responses", "chat completions"]),
+    providerField("openai", "openai-websocket", "WebSocket transport", "Use OpenAI's Responses WebSocket transport (experimental)."),
+    providerField("openai", "openai-cyber", "Enable cyber model", "Show a Cyber thinking option."),
+    providerField("openai", "openai-response-storage", "Response storage", "Whether OpenAI stores responses.", ["store"]),
+    providerField("xai", "xai-processing-mode", "Processing mode", "Standard or fast (priority).", ["grok"]),
+    providerField("github-copilot", "copilot-login", "GitHub Copilot login", "Sign in to GitHub Copilot.", ["copilot", "oauth"]),
+    providerField("coder", "coder-login", "Coder login", "Connect Xum to your Coder deployment.", ["deployment url", "oauth"], builtInOnly: true),
+    providerField("coder", "coder-model-routing", "Coder model routing", "Which Coder provider native models use when route priority picks Coder.", builtInOnly: true),
+    providerField("bedrock", "bedrock-credentials", "Bedrock credentials", "Region, AWS profile, bearer token or access keys.",
+                  ["aws", "region", "profile", "access key"], builtInOnly: true),
+    providerField("google-vertex", "vertex-credentials", "Vertex AI credentials", "Project, location and service account key file.",
+                  ["gcp", "service account", "location"], builtInOnly: true),
 
     // Models
-    SettingDefinition(section: .models, label: "Filter models", description: "Find a model in the custom and built-in lists.",
+    SettingDefinition(section: .models, id: "models-filter", label: "Filter models", description: "Find a model in the custom and built-in lists.",
                       keywords: ["search"], anchor: .modelsFilter),
     SettingDefinition(section: .models, label: "Custom models",
                       description: "Add a model by id, set its context window, route and minimum thinking.",
@@ -595,37 +501,37 @@ private let settingDefinitions: [SettingDefinition] = [
     SettingDefinition(section: .models, label: "Model fallbacks",
                       description: "When a model refuses to respond, retry the turn with other models in order.",
                       keywords: ["refuses", "retry", "fallback chain"], anchor: .modelFallbacks),
-    SettingDefinition(section: .models, label: "Auto routing tiers",
+    SettingDefinition(section: .models, id: "auto-routing", label: "Auto routing tiers",
                       description: "Evaluation model and the difficulty tiers Auto picks between.",
-                      keywords: ["evaluation model", "difficulty", "tiers", "classify", "auto"], experiment: "auto-model-routing", anchor: .autoRoutingTiers),
+                      keywords: ["evaluation model", "difficulty", "tiers", "classify", "auto"], experiment: Experiment.autoModelRouting, anchor: .autoRoutingTiers),
 
     // MCP
-    SettingDefinition(section: .mcp, label: "Tool search",
+    SettingDefinition(section: .mcp, id: "mcp-tool-search", label: "Tool search",
                       description: "Defer MCP tool definitions until the model discovers them.",
                       keywords: ["tool_catalog_search", "deferred loading"], anchor: .mcpToolSearch),
     SettingDefinition(section: .mcp, label: "MCP servers",
                       description: "Enable, test, edit or remove configured servers; OAuth and tool allowlists.",
                       keywords: ["oauth", "allowlist", "tools", "view domains"], anchor: .mcpServers),
-    SettingDefinition(section: .mcp, label: "Add MCP server",
+    SettingDefinition(section: .mcp, id: "mcp-add-server", label: "Add MCP server",
                       description: "Name, transport (stdio, HTTP, SSE), command or URL, headers.",
                       keywords: ["stdio", "http", "sse", "transport", "headers", "command", "url"], anchor: .mcpAddServer),
 
     // Plugins
-    SettingDefinition(section: .plugins, label: "Installed plugins",
+    SettingDefinition(section: .plugins, id: "plugins-installed", label: "Installed plugins",
                       description: "Add, update, review components and hooks, or uninstall plugins.",
                       keywords: ["add plugin", "install", "update all", "check for updates", "uninstall", "hooks"], anchor: .pluginsInstalled),
 
     // Runtimes
-    SettingDefinition(section: .runtimes, label: "Coder workspace on archive",
+    SettingDefinition(section: .runtimes, id: "coder-archive", label: "Coder workspace on archive",
                       description: "Action to take on dedicated Coder workspaces when archiving a chat. Delete is permanent.",
                       keywords: ["archiving", "stop", "delete"], anchor: .coderArchive),
-    SettingDefinition(section: .runtimes, label: "Worktree archive behavior",
+    SettingDefinition(section: .runtimes, id: "worktree-archive", label: "Worktree archive behavior",
                       description: "Control whether archived xum-managed worktrees stay on disk, are deleted, or are snapshotted so they can be restored on unarchive.",
                       keywords: ["archiving", "snapshot", "checkout"], anchor: .worktreeArchive),
-    SettingDefinition(section: .runtimes, label: "Kept-checkout cleanup",
+    SettingDefinition(section: .runtimes, id: "worktree-cleanup", label: "Kept-checkout cleanup",
                       description: "Choose when archived worktrees run a project's .xum/cleanup hook.",
                       keywords: ["idle", "archiving", "generated outputs"], anchor: .worktreeCleanup),
-    SettingDefinition(section: .runtimes, label: "Default project directory",
+    SettingDefinition(section: .runtimes, id: "default-project-dir", label: "Default project directory",
                       description: "Parent folder for new projects and cloned repositories",
                       keywords: ["clone", "folder", "path", "projects"], anchor: .defaultProjectDir),
     SettingDefinition(section: .runtimes, label: "Runtime scope",
@@ -641,46 +547,46 @@ private let settingDefinitions: [SettingDefinition] = [
                       keywords: ["worktree", "docker", "container", "devcontainer", "dev container", "image"], anchor: .workspaceIsolation),
 
     // Sandbox & limits
-    SettingDefinition(section: .sandbox, label: "Run agent commands in a sandbox",
+    SettingDefinition(section: .sandbox, id: "agent-sandbox", label: "Run agent commands in a sandbox",
                       description: "macOS only. Writes stay in the workspace; credentials stay hidden.",
                       keywords: ["sandbox", "network", "allowed hosts", "loopback", "any host", "seatbelt"], anchor: .agentSandbox),
     SettingDefinition(section: .sandbox, label: "Resource limits",
                       description: "CPU and memory that all local agent commands share (Linux, cgroup v2).",
                       keywords: ["cpu limit", "memory limit", "cores", "gib", "cgroup"], anchor: .resourceLimits),
-    SettingDefinition(section: .sandbox, label: "Allow CDN assets in artifacts",
+    SettingDefinition(section: .sandbox, id: "artifacts-cdn", label: "Allow CDN assets in artifacts",
                       description: "HTML and SVG artifacts run in a sandbox whose content policy blocks network requests, except scripts, styles and fonts from a few public CDNs (cdnjs, unpkg, jsDelivr, jQuery, Tailwind) and Google Fonts. This is not a full network block: a hostile artifact could still leak data, for example through WebRTC or the paths of those CDN requests. Turn this off to block every CDN.",
-                      keywords: ["artifacts", "content security policy", "csp", "scripts", "fonts"], experiment: "artifacts", anchor: .artifactsCdn),
+                      keywords: ["artifacts", "content security policy", "csp", "scripts", "fonts"], experiment: Experiment.artifacts, anchor: .artifactsCdn),
 
     // Project trust
-    SettingDefinition(section: .projectTrust, label: "Trusted projects",
+    SettingDefinition(section: .projectTrust, id: "project-trust", label: "Trusted projects",
                       description: "Trusted projects can run hooks and scripts from the repository.",
                       keywords: ["trust", "revoke trust", "hooks", "scripts"], anchor: .trustedProjects),
 
     // Secrets
-    SettingDefinition(section: .secrets, label: "Secrets",
+    SettingDefinition(section: .secrets, id: "secrets-editor", label: "Secrets",
                       description: "Add secrets globally or per project, and choose which are injected.",
                       keywords: ["add secret", "inject", "environment variables", "env", "global", "project"]),
 
     // Server access
-    SettingDefinition(section: .serverAccess, label: "Server access sessions",
+    SettingDefinition(section: .serverAccess, id: "server-sessions", label: "Server access sessions",
                       description: "Browser sessions signed in to this server; revoke the ones you no longer trust.",
                       keywords: ["revoke", "log out", "devices", "revoke other sessions"], anchor: .serverSessions),
-    SettingDefinition(section: .serverAccess, label: "LAN / VPN access",
+    SettingDefinition(section: .serverAccess, id: "lan-bind", label: "LAN / VPN access",
                       description: "Bind host, port and web UI for the API server.",
                       keywords: ["bind host", "port", "tailscale", "0.0.0.0", "web ui", "auth token", "network"],
-                      experiment: "configurable-bind-url", anchor: .lanBind),
+                      experiment: Experiment.configurableBindURL, anchor: .lanBind),
 
     // Backup
     SettingDefinition(section: .backup, label: "Backup repository",
                       description: "Repository URL, branch and subdirectory the backup writes to.",
                       keywords: ["repository url", "branch", "subdirectory", "git", "dotfiles"], anchor: .backupRepository),
-    SettingDefinition(section: .backup, label: "What to back up and restore",
+    SettingDefinition(section: .backup, id: "backup-contents", label: "What to back up and restore",
                       description: "Instructions, agents, skills, memory, preferences, plugins, MCP and projects.",
                       keywords: ["instructions", "skills", "plugins", "mcp", "projects", "preferences"], anchor: .backupContents),
-    SettingDefinition(section: .backup, label: "Backup repository access",
+    SettingDefinition(section: .backup, id: "backup-access", label: "Backup repository access",
                       description: "Check that this machine can reach the backup repository.",
                       keywords: ["validate", "ssh", "credentials"], anchor: .backupAccess),
-    SettingDefinition(section: .backup, label: "Preview backup changes",
+    SettingDefinition(section: .backup, id: "backup-preview", label: "Preview backup changes",
                       description: "Review what a backup would write and what a restore would change.",
                       keywords: ["preview", "back up now", "restore"], anchor: .backupPreview),
 ]
@@ -689,38 +595,24 @@ private let settingDefinitions: [SettingDefinition] = [
 /// (Memory without its experiment, Server access in the demo) contribute no entries, so search
 /// never offers a place the nav does not have.
 func buildSettingsSearchIndex(_ context: SettingsSearchContext) -> [SettingsSearchEntry] {
-    func visible(_ page: SettingsPage) -> Bool {
-        switch page {
-        case .memory: return context.isExperimentEnabled("memory")
-        case .serverAccess: return !context.inDemo
-        default: return true
-        }
+    var index = SettingsSearchSection.all.filter(context.visible).map { section in
+        SettingsSearchEntry(id: "section:\(section.page.rawValue)", kind: .section, section: section,
+                            label: section.label, description: section.description, keywords: section.keywords)
     }
-
-    var index: [SettingsSearchEntry] = []
-    let sections = SettingsSearchSection.all.filter { visible($0.page) }
-    for section in sections {
-        index.append(SettingsSearchEntry(id: "section:\(section.page.webSectionID)", kind: .section, section: section,
-                                         label: section.label, description: section.description, keywords: section.keywords))
-    }
-
-    for definition in settingDefinitions where visible(definition.section) {
-        if let experiment = definition.experiment, !context.isExperimentEnabled(experiment) { continue }
-        if definition.builtInCardOnly, let provider = definition.expandProvider, context.customProviderIds.contains(provider) { continue }
-        let section = SettingsSearchSection.section(definition.section)
+    let providers = context.providersConfig
+    for definition in settingDefinitions where context.visible(definition.section) {
+        if let experiment = definition.experiment, !context.experiments.contains(experiment) { continue }
+        if let provider = definition.builtInOnly, ProviderSettings.isCustom(providers?[provider]) { continue }
         index.append(SettingsSearchEntry(
-            id: "setting:\(definition.labelID)", kind: .setting, section: section,
-            label: definition.label, description: definition.description, keywords: definition.keywords,
-            expandProvider: definition.expandProvider, anchor: definition.landingAnchor))
+            id: "setting:\(definition.id ?? settingSlug(definition.label))", kind: .setting, section: definition.section,
+            label: definition.label, description: definition.description, keywords: definition.keywords, anchor: definition.anchor))
     }
 
-    // One result per listed provider; it opens Providers at that provider's card.
-    for provider in context.providers {
+    for id in ProviderSettings.groups(providers).flatMap(\.ids) {
         index.append(SettingsSearchEntry(
-            id: "provider:\(provider.id)", kind: .provider, section: SettingsSearchSection.section(.providers),
-            label: provider.label, description: "API key, endpoint and provider options",
-            keywords: ["provider", "api key", provider.id], expandProvider: provider.id,
-            anchor: .providerCard(provider.id)))
+            id: "provider:\(id)", kind: .provider, section: .providers,
+            label: ProviderSettings.displayName(id, config: providers), description: "API key, endpoint and provider options",
+            keywords: ["provider", "api key", id], anchor: .providerCard(id)))
     }
 
     // A sub-experiment renders only while its parent is on: its result falls back to the parent
@@ -728,81 +620,13 @@ func buildSettingsSearchIndex(_ context: SettingsSearchContext) -> [SettingsSear
     for experiment in ExperimentSettings.all where experiment.showInSettings {
         let parent = ExperimentSettings.parents[experiment.id]
         index.append(SettingsSearchEntry(
-            id: "experiment:\(experiment.id)", kind: .experiment, section: SettingsSearchSection.section(.experiments),
+            id: "experiment:\(experiment.id)", kind: .experiment, section: .experiments,
             label: experiment.name, description: experiment.description,
             anchor: .experimentRow(parent ?? experiment.id)))
     }
     return index
 }
 
-private extension SettingDefinition {
-    /// The web definition id (SETTING_DEFINITIONS keys): the snake_case form of the label.
-    var labelID: String {
-        switch label {
-        case "Plan: Implement replaces conversation with plan": return "plan-implement-replaces"
-        case "Let agents set up their own heartbeats": return "heartbeat-enable"
-        case "Default heartbeat interval": return "heartbeat-interval"
-        case "Default heartbeat prompt": return "heartbeat-prompt"
-        case "Custom instructions": return "custom-instructions"
-        case "Global memories": return "global-memories"
-        case "Dream cost ceiling": return "dream-cost-ceiling"
-        case "Dream edit limit": return "dream-edit-limit"
-        case "Dream run timeout": return "dream-run-timeout"
-        case "Gateway route priority": return "provider-route-priority"
-        case "Add a custom provider": return "custom-provider-add"
-        case "Count AI calls from bash commands": return "bash-ai-calls"
-        case "Evaluation API key": return "evaluation-credential"
-        case "Prompt cache TTL": return "anthropic-cache-ttl"
-        case "Keep prompt cache warm": return "anthropic-keep-warm"
-        case "Anthropic beta features": return "anthropic-beta"
-        case "ChatGPT (Codex) OAuth": return "openai-oauth"
-        case "Default auth": return "openai-default-auth"
-        case "Service tier": return "openai-service-tier"
-        case "Wire format": return "openai-wire-format"
-        case "WebSocket transport": return "openai-websocket"
-        case "Enable cyber model": return "openai-cyber"
-        case "Response storage": return "openai-response-storage"
-        case "Processing mode": return "xai-processing-mode"
-        case "GitHub Copilot login": return "copilot-login"
-        case "Coder login": return "coder-login"
-        case "Coder model routing": return "coder-model-routing"
-        case "Bedrock credentials": return "bedrock-credentials"
-        case "Vertex AI credentials": return "vertex-credentials"
-        case "Filter models": return "models-filter"
-        case "Custom models": return "custom-models"
-        case "Built-in models": return "built-in-models"
-        case "Model fallbacks": return "model-fallbacks"
-        case "Auto routing tiers": return "auto-routing"
-        case "Tool search": return "mcp-tool-search"
-        case "MCP servers": return "mcp-servers"
-        case "Add MCP server": return "mcp-add-server"
-        case "Installed plugins": return "plugins-installed"
-        case "Coder workspace on archive": return "coder-archive"
-        case "Worktree archive behavior": return "worktree-archive"
-        case "Default project directory": return "default-project-dir"
-        case "Runtime scope": return "runtime-scope"
-        case "Default isolation": return "default-isolation"
-        case "Project isolation": return "project-isolation"
-        case "Workspace isolation": return "workspace-isolation"
-        case "Run agent commands in a sandbox": return "agent-sandbox"
-        case "Resource limits": return "resource-limits"
-        case "Allow CDN assets in artifacts": return "artifacts-cdn"
-        case "Trusted projects": return "project-trust"
-        case "Secrets": return "secrets-editor"
-        case "Server access sessions": return "server-sessions"
-        case "LAN / VPN access": return "lan-bind"
-        case "Backup repository": return "backup-repository"
-        case "What to back up and restore": return "backup-contents"
-        case "Backup repository access": return "backup-access"
-        case "Preview backup changes": return "backup-preview"
-        default:
-            return label.lowercased()
-                .map { character in character.isLetter || character.isNumber ? character : "-" }
-                .reduce("") { $0.contains("--") && $1 == "-" ? $0 : $0 + String($1) }
-                .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        }
-    }
-}
 // MARK: Row landing
 
 /// The scoped search focus of the settings page this view belongs to (nil when this page is not
@@ -820,12 +644,6 @@ extension EnvironmentValues {
 }
 
 extension View {
-    /// Wrap a page's content in a scope that scrolls to and highlights the row a search result
-    /// asked for. Each SettingsPage content case gets one.
-    func settingsAnchorScope(_ page: SettingsPage) -> some View {
-        SettingsAnchorScope(page: page) { self }
-    }
-
     /// Wrap a settings destination List so a search result lands on its anchored row: the landing
     /// is offered on appear, on a fresh focus intent, and when the List's data readiness changes
     /// (a row can exist only after the page's loads land). Pull-to-refresh must not re-offer, so
@@ -862,28 +680,6 @@ private struct SettingsLandingModifier<Readiness: Equatable>: ViewModifier {
     private func offer(_ proxy: ScrollViewProxy) {
         guard let anchor = focus?.anchor else { return }
         proxy.scrollTo(anchor, anchor: .center)
-    }
-}
-
-private struct SettingsAnchorScope<Content: View>: View {
-    let page: SettingsPage
-    let content: Content
-    @Environment(AppModel.self) private var model
-
-    init(page: SettingsPage, @ViewBuilder content: () -> Content) {
-        self.page = page
-        self.content = content()
-    }
-
-    var body: some View {
-        let focus = model.settingsRowFocus?.page == page ? model.settingsRowFocus : nil
-        content
-            .environment(\.settingsFocus, focus)
-            // Like the web's SettingsFocusContext the highlight stays while this focus target is
-            // current; leaving the page clears it, opening another result replaces it.
-            .onDisappear {
-                if model.settingsRowFocus?.page == page { model.settingsRowFocus = nil }
-            }
     }
 }
 

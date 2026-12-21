@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { tool, type Tool } from "ai";
 import { z } from "zod";
-import { createTaskTool } from "@/node/services/tools/task";
 import { createTestToolConfig, TestTempDir } from "@/node/services/tools/testHelpers";
+import { createWorkflowResumeTool } from "@/node/services/tools/workflow_resume";
 import { createWorkflowRunTool } from "@/node/services/tools/workflow_run";
 import {
   bridgedTool,
@@ -33,23 +33,43 @@ function refusalOf(parsed: ParsedToolInput, key: string): string {
 }
 
 describe("bridgedTools", () => {
+  test("workspace commands replace task creation, messaging and removal, not background jobs", () => {
+    const flatOnly = [
+      "task",
+      "task_send_message",
+      "task_remove",
+      "task_retitle",
+      "task_apply_git_patch",
+      "task_workspace_lifecycle",
+    ];
+    const tools = Object.fromEntries(
+      [...flatOnly, "task_list", "task_stop", "task_await"].map((name) => [name, local()])
+    );
+    expect(bridgedToolNames(tools)).toEqual(["job_await", "job_list", "job_stop"]);
+    expect(tools.task_list === bridgedTool(tools, "job_list")).toBe(true);
+    expect(tools.task_await === bridgedTool(tools, "job_await")).toBe(true);
+    expect(tools.task_stop === bridgedTool(tools, "job_stop")).toBe(true);
+    expect(bridgedTool({}, "job_stop")).toBeUndefined();
+    for (const name of Object.keys(tools)) {
+      expect(bridgedTool(tools, name)).toBeUndefined();
+    }
+  });
+
   // A script could chain mouse and keyboard actions that the user sees as one bash step.
   test("serves no desktop or computer tool: each input action stays its own model step", () => {
     const tools = Object.fromEntries(
-      [...DESKTOP_TOOLS, "computer", "task"].map((name) => [name, local()])
+      [...DESKTOP_TOOLS, "computer", "memory"].map((name) => [name, local()])
     );
-    expect(bridgedToolNames(tools)).toEqual(["task"]);
+    expect(bridgedToolNames(tools)).toEqual(["memory"]);
     for (const name of DESKTOP_TOOLS) expect(bridgedTool(tools, name)).toBeUndefined();
   });
 
-  // Bash-only backgrounds work with the shell's `&` only: its task and workflow_run have no
-  // background mode, so a call that still names one is refused as any key the tool lacks.
-  test("bash-only task and workflow_run take no run_in_background: it is refused as an unknown key", async () => {
+  test("blocking bash-only calls refuse run_in_background as an unknown key", async () => {
     using dir = new TestTempDir("bridged-tools-handle-fields");
     const config = { ...createTestToolConfig(dir.path), bashVariant: "bashOnly" as const };
     const cases: Array<[string, Tool, Record<string, unknown>]> = [
-      ["task", createTaskTool(config), { agentId: "explore", prompt: "Look", title: "Reader" }],
       ["workflow_run", createWorkflowRunTool(config), { script_path: "./workflows/w.js" }],
+      ["workflow_resume", createWorkflowResumeTool(config), { run_id: "wfr_existing" }],
     ];
     for (const [name, bashOnlyTool, input] of cases) {
       const described = await describeBridgedTool(name, bashOnlyTool);

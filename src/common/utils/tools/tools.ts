@@ -95,6 +95,7 @@ import type { MCPPromptDescriptor } from "@/common/orpc/schemas/mcp";
 
 import type { Result } from "@/common/types/result";
 import type { Runtime } from "@/node/runtime/Runtime";
+import type { ForegroundWorkflowOptions } from "@/node/services/workflows/WorkflowService";
 import type { InitStateManager } from "@/node/services/initStateManager";
 import type { BashCallBridge } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
@@ -207,10 +208,6 @@ export interface ToolConfiguration {
   xaiSearchParameters?: NonNullable<NonNullable<MuxProviderOptions["xai"]>["searchParameters"]>;
   /** Overflow policy for bash tool output (optional, not exposed to AI) */
   overflow_policy?: "truncate" | "tmpfile";
-  /**
-   * The bash tool the model gets. "bashOnly": `{command, description, async_after_ms?}`, no default
-   * deadline, moved to the background after async_after_ms. Absent: flat bash.
-   */
   bashVariant?: BashVariant;
   /** Background process manager for bash tool (optional, AI-only) */
   backgroundProcessManager?: BackgroundProcessManager;
@@ -329,13 +326,13 @@ export interface ToolConfiguration {
     }): Promise<{ runId: string; status: string; result: unknown }>;
     interruptRun?(input: { workspaceId: string; runId: string }): Promise<unknown>;
     resumeRun?(
-      input: WorkflowResumeServiceInput & { abortSignal?: AbortSignal }
+      input: WorkflowResumeServiceInput & ForegroundWorkflowOptions
     ): Promise<{ runId: string; status: string; result: unknown }>;
     resumeRunInBackground?(
       input: WorkflowResumeServiceInput
     ): Promise<{ runId: string; status: string; result: unknown }>;
     retryRunFromCheckpoint?(
-      input: WorkflowResumeServiceInput & { abortSignal?: AbortSignal }
+      input: WorkflowResumeServiceInput & ForegroundWorkflowOptions
     ): Promise<{ runId: string; status: string; result: unknown }>;
     retryRunFromCheckpointInBackground?(
       input: WorkflowResumeServiceInput
@@ -594,6 +591,21 @@ function markReadSkillSurfaced(
   }
 }
 
+function workspaceTaskTools(
+  config: ToolConfiguration,
+  wrap: (tool: Tool) => Tool
+): Record<string, Tool> {
+  if (config.bashVariant === "bashOnly") return {};
+  return {
+    task: wrap(createTaskTool(config)),
+    task_apply_git_patch: wrap(createTaskApplyGitPatchTool(config)),
+    task_send_message: wrap(createTaskSendMessageTool(config)),
+    task_retitle: wrap(createTaskRetitleTool(config)),
+    task_remove: wrap(createTaskRemoveTool(config)),
+    task_workspace_lifecycle: wrap(createTaskWorkspaceLifecycleTool(config)),
+  };
+}
+
 /** The slice of an AI SDK tool this wrapper reads and replaces (no `any` casts). */
 interface ExecutableTool {
   execute?: (args: unknown, options: unknown) => unknown;
@@ -702,12 +714,6 @@ function homeClutterSource(config: ToolConfiguration): HomeClutterReminderSource
   });
 }
 
-/**
- * Bash-only bash as the model sees it: `{command, description, async_after_ms?}`. Its execute maps
- * the model's input to the internal view once (bashInput) and runs the hook-wrapped bash with it,
- * so hooks see and rewrite the internal view (withHooks reads the schema of the tool it wrapped).
- * Nothing maps back: the schema has no transform, so history keeps the bytes the model sent.
- */
 function wrapBashForBashOnly(
   tools: Record<string, Tool>,
   config: ToolConfiguration
@@ -1184,15 +1190,11 @@ export async function getToolsForModel(
     // miscalculations. Its TOOL_DEFINITIONS entry and renderers stay so older
     // transcripts containing it still render.
 
-    // Sub-agent task orchestration (child workspaces)
-    task: wrap(createTaskTool(config)),
+    // In bash-only mode workspace operations are CLI commands, never model tools (even
+    // for a custom agent that requires a task tool). The shared tools serve only jobs.
+    ...workspaceTaskTools(config, wrap),
     task_await: wrap(createTaskAwaitTool(config)),
-    task_apply_git_patch: wrap(createTaskApplyGitPatchTool(config)),
-    task_send_message: wrap(createTaskSendMessageTool(config)),
-    task_retitle: wrap(createTaskRetitleTool(config)),
     task_stop: wrap(createTaskStopTool(config)),
-    task_remove: wrap(createTaskRemoveTool(config)),
-    task_workspace_lifecycle: wrap(createTaskWorkspaceLifecycleTool(config)),
     task_list: wrap(createTaskListTool(config)),
 
     // Bash execution (foreground/background). Manage background output via task_await/task_list/task_terminate.

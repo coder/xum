@@ -5,8 +5,8 @@ import XCTest
 /// couple of finished turns, `analytics/rebuildDatabase` already run). Screenshots land in the
 /// xcresult as `shot-*` attachments.
 final class SqlExplorerUAT: UATCase {
-    override func setUpWithError() throws {
-        try super.setUpWithError()
+    override func setUp() async throws {
+        try await super.setUp()
         launch(reset: false)
     }
 

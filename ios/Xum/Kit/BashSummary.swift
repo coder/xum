@@ -36,7 +36,7 @@ enum BashCollapsedSummary: Equatable {
         // bashInput.ts bashIntent: a bash-only call's description is its intent. A flat call's
         // `description` is only an alias of display_name.
         let intent = isBashOnlyInput(t.input) ? description : t.input["model_intent"]?.string
-        return build(script: t.input["script"]?.string ?? t.input["command"]?.string ?? "",
+        return build(script: StepText.command(t),
                      modelIntent: intent, displayName: t.input["display_name"]?.string ?? description, mode: mode)
     }
 
@@ -71,7 +71,7 @@ enum BashIntent {
             if intent == before { break }
         }
         intent = intent.trimmingCharacters(in: .whitespacesAndNewlines)
-        return intent.isEmpty ? nil : capitalize(intent)
+        return intent.isEmpty ? nil : intent.capitalizingFirst
     }
 
     /// The sanitized intent, or nil when it only restates the command.
@@ -82,7 +82,7 @@ enum BashIntent {
 
     static func intentOnlyFallback(_ displayName: String?, command: String) -> String {
         let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !name.isEmpty, normalized(name) != normalized(command) { return capitalize(name) }
+        if !name.isEmpty, normalized(name) != normalized(command) { return name.capitalizingFirst }
         return "Bash command"
     }
 
@@ -114,6 +114,4 @@ enum BashIntent {
     }
 
     private static func normalized(_ s: String) -> String { collapse(s).lowercased() }
-
-    private static func capitalize(_ s: String) -> String { s.prefix(1).uppercased() + s.dropFirst() }
 }

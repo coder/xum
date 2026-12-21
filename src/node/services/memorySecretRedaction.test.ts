@@ -2150,6 +2150,59 @@ describe("redactSecretLike", () => {
       );
     });
 
+    // #8758: a key name inside a key's quoted value opens a value of its own, so the redaction fails
+    // toward redacting (the maintainer's decision on #8758, Option B). Inside a curl cookie, that
+    // value can cross a line break, and the header's value reads on behind it to the end of the
+    // line (#8757). The text before the first key's value stays, and so does the line below, except
+    // in a note escaped twice behind a single-quoted argument that no `'` closes on its line: read
+    // at the quote's depth, its value reads on to the end of the text, as main's reader does.
+    it.each(
+      [
+        [`"d"secret:",secret:" SEKRITSEKRIT9`, `"d"secret:`],
+        [`"d"secret:",secret:" "SEKRITSEKRIT9"`, `"d"secret:`],
+        [`"d"secret:",secret:" "a"'SEKRITSEKRIT9'`, `"d"secret:`],
+        [`'d'password=', token: ' SEKRITSEKRIT9 -o out.txt`, `'d'password=`],
+        [`curl -H 'Cookie: 'g'token: ',password='\n;' SEKRITSEKRIT9`, `curl -H 'Cookie: `],
+        [`curl -H "Cookie: a"secret:",secret:"\n;"" SEKRITSEKRIT9`, `curl -H "Cookie: `],
+      ].flatMap(([note, kept]) => [0, 1, 2].map((layers) => [note, kept, layers] as const))
+    )(
+      "hides the value of a key name inside a key's quoted value in %s (keeps %s), escaped %i times",
+      (note, kept, layers) => {
+        let text = `${note}\nnext line`;
+        for (let i = 0; i < layers; i++) text = JSON.stringify(text);
+        const output = redactSecretLike(text);
+        const unclosedArgument = note.startsWith("curl -H '") && layers === 2;
+
+        expect(output).not.toContain("SEKRIT");
+        if (unclosedArgument) return;
+        let redacted = output;
+        for (let i = 0; i < layers; i++) redacted = JSON.parse(redacted) as string;
+        expect(redacted.startsWith(kept)).toBe(true);
+        expect(redacted.endsWith("\nnext line")).toBe(true);
+      }
+    );
+
+    // A key name glued behind a key's quoted value goes with that value, and a pair behind the name
+    // is a pair of its own: reading keys inside a quoted value reads none in the text glued to it.
+    it("hides a key pair behind a key name glued to a key's quoted value", () => {
+      expect(redactSecretLike(`password="decoy"token: secret: SEKRITSEKRIT9`)).toBe(
+        "password=[redacted] secret: [redacted]"
+      );
+    });
+
+    // A key's escaped quoted value that a line break ends holds only the key names before its end:
+    // a name on a line below is a key of its own, and a value read for it from the quoted value
+    // would end before it starts.
+    it.each([0, 1, 2])(
+      "hides a key pair below a key's quoted value that a line break ends, escaped %i times",
+      (layers) => {
+        let text = 'passwd=\\"passwd\npasswd="Cookie:\n passwd=SEKRITSEKRIT9\nnext line';
+        for (let i = 0; i < layers; i++) text = JSON.stringify(text);
+
+        expect(redactSecretLike(text)).not.toContain("SEKRIT");
+      }
+    );
+
     // A header name inside a key's quoted value reads on over the name of a curl cookie behind it,
     // so only the key pass's output shows that header: its value goes with the word glued to it.
     it.each(
@@ -3096,6 +3149,14 @@ describe("redactSecretLike", () => {
       "glued curl segments with one-layer escapes, between U+2028s",
       repeated(String.raw`curl -H 'Cookie:''password='\n'' x ` + "\u2028", 2_800),
     ],
+    [
+      "cookie headers of keys whose quoted values hold key names",
+      repeated(`Cookie: secret:"secret:"`, 3_500),
+    ],
+    [
+      "keys whose quoted values hold a key pair, behind blanks",
+      repeated(`password="secret:a" `, 4_000),
+    ],
   ])(
     "scans %s in linear time",
     (_label, textAt) => {
@@ -3134,9 +3195,9 @@ describe("redactWithinCap", () => {
     expect(redactWithinCap(text, CAP, { cut: true })).toBe(`${"x".repeat(CAP - 11)} [redacted]`);
   });
 
-  // The calibration of DECISION_6, a limit of the cap law in tests/oracles (#8737): lines that a
+  // The calibration of DECISION_6, a limit of the retired oracle's cap law (#8737): lines that a
   // break escaped twice or three times joins, around a credential whose own line holds a one-layer
-  // escape. The law no longer draws these texts, so these rows show that the limit still covers a
+  // escape. Its tear port draws no such texts, so these rows show that the limit still covers a
   // secret that shows, on main too. Here a `"` opens the first line, and the end of the text cuts
   // that string: the text it holds reads the deeper breaks as one-layer escapes and the
   // credential's own escape as a raw line break, so no reading keeps the credential's line whole.

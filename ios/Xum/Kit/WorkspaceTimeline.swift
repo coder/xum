@@ -451,7 +451,7 @@ enum TimelinePresentation {
     static func presentation(for kind: String) -> Entry {
         if let entry = known[kind] { return entry }
         let words = kind.replacingOccurrences(of: "[._-]+", with: " ", options: .regularExpression)
-        return Entry(label: capitalizeFirst(words), icon: "ellipsis.circle", category: .context)
+        return Entry(label: words.capitalizingFirst, icon: "ellipsis.circle", category: .context)
     }
 
     static func title(for event: TimelineEvent) -> String {
@@ -507,7 +507,7 @@ enum TimelinePresentation {
         }()
         return PromptCacheBreakViewModel(
             title: "Prompt cache broke in \(b.section)",
-            position: "\(capitalizeFirst(b.boundary)) boundary · \(matched)",
+            position: "\(b.boundary.capitalizingFirst) boundary · \(matched)",
             before: describeCacheBlock(b.previous),
             after: describeCacheBlock(b.next),
             changedOptions: changed
@@ -531,11 +531,6 @@ enum TimelinePresentation {
         case .string(let s): return s
         case .array, .object: return value.prettyString
         }
-    }
-
-    static func capitalizeFirst(_ s: String) -> String {
-        guard let first = s.first else { return s }
-        return first.uppercased() + s.dropFirst()
     }
 
     static func formatTime(_ ts: Double) -> String {

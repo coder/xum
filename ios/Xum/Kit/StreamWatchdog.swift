@@ -1,5 +1,32 @@
 import Foundation
 import Synchronization
+import OSLog
+
+/// Snapshot feeds reconnect on EOF as well as errors. A delivered event resets the delay;
+/// simply opening the connection does not (a proxy can accept then immediately drop it).
+@MainActor
+func resilientSubscribe(_ procedure: String, retry: Duration = .seconds(1), limit: Duration = .seconds(15),
+                        open: (String) -> AsyncThrowingStream<JSONValue, Error>?,
+                        onError: (Error) -> Void = { _ in }, receive: (JSONValue) async -> Void) async {
+    var delay = retry
+    while !Task.isCancelled, let stream = open(procedure) {
+        do {
+            for try await event in stream {
+                guard !Task.isCancelled else { return }
+                delay = retry
+                await receive(event)
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            // No payloads, credentials or server addresses in the log.
+            Logger(subsystem: "Xum", category: "SSE").debug("\(procedure, privacy: .public) disconnected: \(error.localizedDescription, privacy: .private)")
+            onError(error)
+        }
+        guard !Task.isCancelled else { return }
+        do { try await Task.sleep(for: delay) } catch { return }
+        delay = min(delay * 2, limit)
+    }
+}
 
 /// A long-lived stream's time: its watchdog checks and reconnect waits. Tests drive it by hand.
 struct StreamClock {

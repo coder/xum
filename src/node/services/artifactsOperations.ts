@@ -268,7 +268,12 @@ async function readKindOverride(
 
 export async function readArtifact(
   context: ArtifactsContext,
-  input: { workspaceId: string; path: string; maxBytes?: number | null },
+  input: {
+    workspaceId: string;
+    path: string;
+    maxBytes?: number | null;
+    downloadChunk?: number | null;
+  },
   abortSignal?: AbortSignal
 ): Promise<ArtifactReadOutcome> {
   assertArtifactsEnabled(context);
@@ -290,13 +295,14 @@ export async function readArtifact(
         input.path,
         maxBytes,
         abortSignal,
-        { kind }
+        { kind, downloadChunk: input.downloadChunk }
       );
     } catch (error) {
       return unreachableError(error);
     }
   }
   return readArtifactFromDir(location.dir, input.path, maxBytes, {
+    downloadChunk: input.downloadChunk,
     requireDescriptorPaths: location.containerWritable,
     kind,
   });

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { mergeChildEnv, pickMinimalChildEnv } from "./childProcessEnv";
+import {
+  localExecEnv,
+  mergeChildEnv,
+  pickMinimalChildEnv,
+  stripSandboxedChildEnv,
+} from "./childProcessEnv";
 
 describe("pickMinimalChildEnv", () => {
   it("keeps allowlisted and CA variables and drops everything else", () => {
@@ -63,4 +68,32 @@ describe("mergeChildEnv", () => {
       PATH: "/b",
     });
   });
+});
+
+it("agent shells keep the binding but no explicit root or server override; sandboxed shells get neither", () => {
+  const overrides = [
+    "XUM_ROOT",
+    "MUX_ROOT",
+    "XUM_SERVER_URL",
+    "MUX_SERVER_URL",
+    "XUM_SERVER_AUTH_TOKEN",
+    "mux_server_auth_token",
+  ];
+  const context = {
+    XUM_WORKSPACE_ROOT: "/owner",
+    XUM_SERVER_AUTH_TOKEN_FILE: "/private/file",
+    XUM_TOOL_CALL_ID: "trace",
+  };
+  const input = { ...context, ...Object.fromEntries(overrides.map((name) => [name, ""])) };
+  const { env } = localExecEnv(input, "minimal");
+  const sandboxed = stripSandboxedChildEnv(input);
+  for (const key of overrides) {
+    expect(Object.hasOwn(env, key)).toBe(false);
+    expect(Object.hasOwn(sandboxed, key)).toBe(false);
+  }
+  for (const key of Object.keys(context)) {
+    expect(Object.hasOwn(env, key)).toBe(true);
+    expect(Object.hasOwn(sandboxed, key)).toBe(false);
+  }
+  expect(sandboxed.XUM_WORKSPACE_SANDBOX).toBe("1");
 });

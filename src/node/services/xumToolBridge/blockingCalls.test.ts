@@ -1,8 +1,9 @@
+import { serveTestTools } from "@/node/services/xumToolBridge/workspaceTool.testHarness";
 /**
  * Blocking `xum tool` calls end to end (bash-only experiment): the real CLI through the shim, a
- * bridge with a side log, and stand-ins for task and workflow_run that behave as the bridged tools
- * do (bridgedCall.ts): they record what they start, wait, and stop it when the call aborts. The
- * abort here is a revoked token: Bun's node:http server reports no closed connection, so a CLI
+ * bridge with a side log, and a workflow_run stand-in that behave as the bridged tool
+ * does (bridgedCall.ts): it records what they start, wait, and stop it when the call aborts. The
+ * abort here is a revoked trace: Bun's node:http server reports no closed connection, so a CLI
  * process that dies is checked under Node (xumToolBridgeService.disconnect.test.ts).
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
@@ -53,16 +54,6 @@ async function blockOn(name: string, signal: AbortSignal | undefined): Promise<s
   return await Promise.race([reportFor(name).promise, aborted]);
 }
 
-const task = tool({
-  description: "Spawns a sub-agent and waits for its report.",
-  inputSchema: z.object({ prompt: z.string(), title: z.string() }),
-  execute: async ({ prompt }, options) => {
-    await bridgedCallOf(options)?.started({ kind: "tasks", taskIds: [`task-${prompt}`] });
-    const reportMarkdown = await blockOn(prompt, options.abortSignal);
-    return { status: "completed", taskId: `task-${prompt}`, reportMarkdown };
-  },
-});
-
 const workflowRun = tool({
   description: "Runs a workflow and waits for it.",
   inputSchema: z.object({ script_path: z.string() }),
@@ -94,6 +85,7 @@ const remember = tool({
 
 let home: DisposableTempDir;
 let bridge: XumToolBridgeService;
+let endpoint: ReturnType<typeof serveTestTools>;
 let env: NodeJS.ProcessEnv;
 let sessionDir: string;
 const live: BridgeCallRecord[] = [];
@@ -109,6 +101,7 @@ beforeAll(async () => {
     sideLog: { sessionsDir },
     cliLaunch: SOURCE_CLI,
   });
+  endpoint = serveTestTools(bridge, home.path);
   const turn = bridge.forTurn({
     workspaceId: WORKSPACE,
     messageId: "msg-1",
@@ -118,7 +111,7 @@ beforeAll(async () => {
       for (const listener of [...liveListeners]) listener();
     },
   });
-  const tools: Record<string, Tool> = { task, workflow_run: workflowRun, remember };
+  const tools: Record<string, Tool> = { workflow_run: workflowRun, remember };
   turn.publishTools(tools);
   const grant = await turn.bash.openCall("bash-1");
   if (grant === null) throw new Error("expected a bridge grant");
@@ -130,6 +123,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  endpoint.close();
   await bridge.stop();
   home[Symbol.dispose]();
 });
@@ -188,25 +182,25 @@ describe("blocking xum tool calls", () => {
     expect(`${stdout}${stderr}`).not.toContain("null");
   });
 
-  test("task blocks until the report and prints it under its task ID", async () => {
-    const run = sh("xum tool task --prompt one --title One");
-    await waitForStarted("task", 1);
+  test("workflow_run blocks until the result and prints it under its run ID", async () => {
+    const run = sh("xum tool workflow_run --script-path one");
+    await waitForStarted("workflow_run", 2);
     reportFor("one").resolve("the report of one");
 
     expect(await run.done).toEqual({
       code: 0,
-      stdout: "task_id: task-one\nthe report of one\n",
+      stdout: "run_id: run-one\nstatus: completed\nthe report of one\n",
       stderr: "",
     });
-    const [call] = await callsOf("task");
+    const call = (await callsOf("workflow_run")).find((item) => item.result?.ok);
     expect(call).toMatchObject({
       messageId: "msg-1",
       parentToolCallId: "bash-1",
-      input: { prompt: "one", title: "One" },
-      work: { kind: "tasks", taskIds: ["task-one"] },
-      result: { ok: true, output: { status: "completed", reportMarkdown: "the report of one" } },
+      input: { script_path: "one" },
+      work: { kind: "workflow_run", runId: "run-one" },
+      result: { ok: true, output: { status: "completed", result: "the report of one" } },
     });
-    // Live: the start, the spawned task, the end.
+    // Live: the start, the workflow, the end.
     const shown = live.filter((record) => record.callId === call?.callId);
     expect(shown.map((record) => [record.work !== null, record.result !== null])).toEqual([
       [false, false],
@@ -217,40 +211,17 @@ describe("blocking xum tool calls", () => {
 
   test("two calls in one script run in parallel, and wait collects both", async () => {
     const run = sh(
-      "xum tool task --prompt a --title A > a.out & xum tool task --prompt b --title B > b.out & wait; cat a.out b.out"
+      "xum tool workflow_run --script-path a > a.out & xum tool workflow_run --script-path b > b.out & wait; cat a.out b.out"
     );
-    await waitForStarted("task", 3);
+    await waitForStarted("workflow_run", 4);
     reportFor("b").resolve("report b");
     reportFor("a").resolve("report a");
 
     const { code, stdout } = await run.done;
     expect(code).toBe(0);
-    expect(stdout).toBe("task_id: task-a\nreport a\ntask_id: task-b\nreport b\n");
-  });
-
-  test("Terminate of the bash call's process stops the task it started", async () => {
-    // A second bash call that runs as a background process: the banner's Terminate revokes it.
-    const turn = bridge.forTurn({
-      workspaceId: WORKSPACE,
-      messageId: "msg-2",
-      agentId: "exec",
-      emitBridgeCall: (record) => {
-        live.push(record);
-        for (const listener of [...liveListeners]) listener();
-      },
-    });
-    const grant = await turn.bash.openCall("bash-2");
-    if (grant === null) throw new Error("expected a bridge grant");
-    grant.bindProcess("bg-2");
-    const run = sh("xum tool task --prompt terminated --title T", grant.env);
-    await waitForStarted("task", 4);
-
-    bridge.revokeProcess(WORKSPACE, "bg-2");
-
-    expect((await run.done).code).toBe(1);
-    expect(stopped).toEqual(["terminated"]);
-    const call = (await callsOf("task")).find((record) => record.messageId === "msg-2");
-    expect(call).toMatchObject({ processId: "bg-2", result: { ok: false } });
+    expect(stdout).toBe(
+      "run_id: run-a\nstatus: completed\nreport a\nrun_id: run-b\nstatus: completed\nreport b\n"
+    );
   });
 
   test("a call that does not block gets one row, with its ui_only part apart", async () => {
@@ -267,5 +238,31 @@ describe("blocking xum tool calls", () => {
         ui_only: { notify: { notifiedVia: "browser" } },
       },
     });
+  });
+
+  test("Terminate of the bash call's process stops the workflow it started", async () => {
+    // A second bash call that runs as a background process: the banner's Terminate revokes it.
+    const turn = bridge.forTurn({
+      workspaceId: WORKSPACE,
+      messageId: "msg-2",
+      agentId: "exec",
+      emitBridgeCall: (record) => {
+        live.push(record);
+        for (const listener of [...liveListeners]) listener();
+      },
+    });
+    turn.publishTools({ workflow_run: workflowRun });
+    const grant = await turn.bash.openCall("bash-2");
+    if (grant === null) throw new Error("expected a bridge grant");
+    grant.bindProcess("bg-2");
+    const run = sh("xum tool workflow_run --script-path terminated", grant.env);
+    await waitForStarted("workflow_run", 5);
+
+    bridge.revokeProcess(WORKSPACE, "bg-2");
+
+    expect((await run.done).code).toBe(1);
+    expect(stopped).toEqual(["terminated"]);
+    const call = (await callsOf("workflow_run")).find((record) => record.messageId === "msg-2");
+    expect(call).toMatchObject({ processId: "bg-2", result: { ok: false } });
   });
 });

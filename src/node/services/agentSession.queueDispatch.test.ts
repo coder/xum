@@ -75,6 +75,52 @@ async function waitForCondition(condition: () => boolean, timeoutMs = 500): Prom
 }
 
 describe("AgentSession queued message tool-call dispatch", () => {
+  test("Stop after dequeue settles a receipted send without restoring its text", async () => {
+    const workspaceId = "cli-preparing-stop";
+    const h = await createAgentSessionHarness({ workspaceId, captureEvents: true });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const canceled = mock(() => undefined);
+    const failed = mock(() => undefined);
+    const dispatch = mock(() => Promise.resolve());
+    try {
+      const options = { model: TEST_MODEL, agentId: "exec" };
+      const capture = await h.historyService.captureCompactionReplacement(workspaceId);
+      h.session.queueMessage("CLI", options, {
+        sendIdentities: [{ id: "srv-cli-receipt", digest: "digest" }],
+        cliReceipt: { requestId: "receipt", onDispatch: dispatch },
+        onCanceled: canceled,
+        onAcceptedPreStreamFailure: failed,
+        readCompactionAdmission: async () => {
+          entered.resolve();
+          await release.promise;
+          return capture;
+        },
+      });
+      h.session.queueMessage("draft", options);
+      h.session.sendQueuedMessages();
+      await entered.promise;
+      expect(h.session.getPendingSendIds().has("srv-cli-receipt")).toBe(true);
+      const stopping = h.session.interruptStream();
+      release.resolve();
+      expect(await stopping).toEqual(Ok(undefined));
+      await h.session.waitForIdle();
+      h.session.restoreQueueToInput();
+      expect(
+        h.events.filter((event) => event.type === "restore-to-input").map((event) => event.text)
+      ).toEqual(["draft"]);
+      expect(h.session.getHeldInputs().map((input) => input.send.message)).toEqual(["draft"]);
+      expect(failed).toHaveBeenCalledTimes(1);
+      expect(canceled).not.toHaveBeenCalled();
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(h.session.getPendingSendIds().has("srv-cli-receipt")).toBe(false);
+    } finally {
+      release.resolve();
+      await h.session.dispose();
+      await h.cleanup();
+    }
+  });
+
   test.each(["before write", "failed flush"] as const)(
     "Stop restores only unpublished queued input when held at %s",
     async (phase) => {
