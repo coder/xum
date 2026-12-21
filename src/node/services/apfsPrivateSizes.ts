@@ -58,8 +58,7 @@ function run(file: string, args: string[], input: string, signal?: AbortSignal):
         else resolve(stdout);
       }
     );
-    child.stdin?.on("error", reject);
-    child.stdin?.end(input);
+    child.stdin?.on("error", reject).end(input);
   });
 }
 
@@ -98,11 +97,15 @@ async function readSizes(
   files: string[],
   signal?: AbortSignal
 ): Promise<string[] | "unsupported" | "unavailable"> {
-  const input = files.length ? files.join("\0") + "\0" : "";
+  const input = files.concat("").join("\0");
   const result = await run(probe, [root], input, signal).catch(() => null);
-  if (result === null) return "unavailable";
   if (result === "unsupported\n") return "unsupported";
-  const lines = result.trimEnd().split("\n");
-  if (files.length === 0) return [];
-  return lines.length === files.length ? lines : "unavailable";
+  return result === null ? "unavailable" : decodeProbeRows(result, files.length);
+}
+
+function decodeProbeRows(output: string, expected: number): string[] | "unavailable" {
+  // Each completed record ends in a newline. Reject a truncated last record, even if its count fits.
+  const rows = output.split("\n");
+  if (rows.pop() !== "" || rows.length !== expected) return "unavailable";
+  return rows;
 }

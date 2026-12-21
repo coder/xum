@@ -1,9 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
+import * as probe from "./apfsPrivateSizes";
 import { measureWorkspaceStorage } from "./workspaceStorage";
 
 async function createTempRoot(prefix: string): Promise<string> {
@@ -80,6 +81,46 @@ describe("measureWorkspaceStorage", () => {
       expect(result.sharedBytes).toBeUndefined();
     }
     await fs.rm(root, { recursive: true, force: true });
+  });
+
+  test("partial sharing counts only private blocks and rejects stale probe identities", async () => {
+    const root = await createTempRoot("probe");
+    const checkout = path.join(root, "checkout");
+    const file = path.join(checkout, "data");
+    const sizes = spyOn(probe, "apfsPrivateSizes");
+    try {
+      await fs.mkdir(checkout);
+      await fs.writeFile(file, Buffer.alloc(64 * 1024, 7));
+      const stat = await fs.lstat(file);
+      const allocated = stat.blocks * 512;
+      const privateBytes = 4096;
+      expect(allocated).toBeGreaterThan(privateBytes);
+      sizes.mockResolvedValueOnce([`${stat.ino}:1:${privateBytes}`]);
+      expect(await measureWorkspaceStorage(checkout)).toMatchObject({
+        cloneDetection: "apfs",
+        privateBytes,
+        reclaimableEstimateBytes: privateBytes,
+        sharedBytes: allocated - privateBytes,
+        sharedFileCount: 1,
+      });
+
+      // A hard link appeared between the directory walk and the native query.
+      sizes.mockResolvedValueOnce([`${stat.ino}:2:${privateBytes}`]);
+      const stale = await measureWorkspaceStorage(checkout);
+      expect(stale.cloneDetection).toBe("unavailable");
+      expect(stale.reclaimableEstimateBytes).toBeUndefined();
+
+      await fs.link(file, path.join(root, "outside"));
+      sizes.mockResolvedValueOnce([`${stat.ino}:2:${privateBytes}`]);
+      expect(await measureWorkspaceStorage(checkout)).toMatchObject({
+        privateBytes: 0,
+        sharedBytes: allocated,
+        reclaimableEstimateBytes: 0,
+      });
+    } finally {
+      sizes.mockRestore();
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   test("separate files sum their allocations", async () => {
