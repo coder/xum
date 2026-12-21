@@ -12526,12 +12526,14 @@ export class WorkspaceService
     }
     if (!gate.success) return Err(`Cannot archive workspace: ${gate.error}`);
     const archivedDescendantIds: string[] = [];
+    const deferredCleanup: Array<() => Promise<void>> = [];
     try {
       for (const descendant of descendants) {
         const failure = await this.archiveCascadeDescendant(
           descendant.workspaceId,
           worktreeArchiveBehavior,
-          options
+          options,
+          deferredCleanup
         );
         if (failure != null) {
           return Err(
@@ -12540,12 +12542,17 @@ export class WorkspaceService
         }
         archivedDescendantIds.push(descendant.workspaceId);
       }
-      return await this.archiveUnlocked(workspaceId, acknowledgedUntrackedPaths, {
-        ...options,
-        worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
-        coderWorkspaceArchiveBehaviorOverride: coderWorkspaceArchiveBehavior,
-        mutationGateHeld: parentGated,
-      });
+      return await this.archiveUnlocked(
+        workspaceId,
+        acknowledgedUntrackedPaths,
+        {
+          ...options,
+          worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
+          coderWorkspaceArchiveBehaviorOverride: coderWorkspaceArchiveBehavior,
+          mutationGateHeld: parentGated,
+        },
+        deferredCleanup
+      );
     } finally {
       await gate.data().catch((error: unknown) => {
         log.warn("Failed to release the sub-agent tree's mutation gate after archive", {
@@ -12553,10 +12560,23 @@ export class WorkspaceService
           error: getErrorMessage(error),
         });
       });
-      // Descendants bypass archive(). Clean their side chats even if a later archive failed,
-      // after releasing the shared-checkout mutation gates that removal needs to acquire.
-      // The task-tree lock remains held, so nested removal must not reacquire that lock.
-      for (const id of archivedDescendantIds) await this.removeSideChatsOf(id, true);
+      await this.finishArchiveCascade(archivedDescendantIds, deferredCleanup);
+    }
+  }
+
+  private async finishArchiveCascade(
+    archivedDescendantIds: string[],
+    deferredCleanup: Array<() => Promise<void>>
+  ) {
+    // Descendants bypass archive(). Clean their side chats even if a later archive failed,
+    // after releasing the shared-checkout mutation gates that removal needs to acquire.
+    // The task-tree lock remains held, so nested removal must not reacquire that lock.
+    for (const id of archivedDescendantIds) await this.removeSideChatsOf(id, true);
+    // Cleanup takes its own stricter gate, including shared borrowers held by this cascade.
+    for (const cleanup of deferredCleanup) {
+      await cleanup().catch((error: unknown) => {
+        log.warn("Kept-worktree cleanup after cascade failed", { error: getErrorMessage(error) });
+      });
     }
   }
 
@@ -12619,7 +12639,8 @@ export class WorkspaceService
   private async archiveCascadeDescendant(
     descendantId: string,
     worktreeArchiveBehavior: WorktreeArchiveBehavior,
-    options: ArchiveWorkspaceOptions | undefined
+    options: ArchiveWorkspaceOptions | undefined,
+    deferredCleanup: Array<() => Promise<void>>
   ): Promise<string | null> {
     const result = await this.archiveUnlocked(
       descendantId,
@@ -12633,7 +12654,8 @@ export class WorkspaceService
         worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
         coderWorkspaceArchiveBehaviorOverride: "keep",
         mutationGateHeld: true,
-      }
+      },
+      deferredCleanup
     );
     if (!result.success) return result.error;
     // Untracked files that the user did not confirm (or that appeared after the confirmation)
@@ -12678,7 +12700,8 @@ export class WorkspaceService
   private async archiveUnlocked(
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
-    options?: ArchiveWorkspaceOptions
+    options?: ArchiveWorkspaceOptions,
+    deferredCleanup?: Array<() => Promise<void>>
   ): Promise<Result<ArchiveWorkspaceResult>> {
     if (this.shuttingDown) return Err("Server is shutting down");
     this.archivingWorkspaces.add(workspaceId);
@@ -13161,6 +13184,7 @@ export class WorkspaceService
           await this.workspaceLifecycleHooks.runAfterArchive({
             workspaceId,
             workspaceMetadata: hookMetadata,
+            deferredCleanup,
             // Same read that decided snapshot capture above; keeps the deletion decision
             // consistent with the capture decision under concurrent settings changes.
             worktreeArchiveBehavior,
@@ -13719,8 +13743,7 @@ export class WorkspaceService
         return Err("Deleting a managed worktree is only supported for worktree runtimes");
       }
 
-      const managedPath = workspaceMetadata.namedWorkspacePath;
-      await removeManagedGitWorktree(workspaceMetadata.projectPath, managedPath);
+      await this.removeArchivedCheckout(workspaceMetadata);
       await this.emitCurrentWorkspaceMetadata(workspaceId);
       return Ok(undefined);
     } catch (error) {
@@ -13732,6 +13755,18 @@ export class WorkspaceService
           workspaceId,
           error: getErrorMessage(error),
         });
+      });
+    }
+  }
+
+  private async removeArchivedCheckout(workspaceMetadata: FrontendWorkspaceMetadata) {
+    const managedPath = workspaceMetadata.namedWorkspacePath;
+    await removeManagedGitWorktree(workspaceMetadata.projectPath, managedPath);
+    if (workspaceMetadata.cleanupStatus === PENDING_REINIT) {
+      await this.config.editConfig((config) => {
+        const entry = findWorkspaceEntry(config, workspaceMetadata.id)?.workspace;
+        if (entry?.path === managedPath) delete entry.cleanupStatus;
+        return config;
       });
     }
   }

@@ -29,6 +29,8 @@ export interface BeforeArchiveHookArgs {
 export type BeforeArchiveHook = (args: BeforeArchiveHookArgs) => Promise<Result<void>>;
 
 export interface AfterArchiveHookArgs {
+  /** A cascade releases its mutation gates before running these callbacks. */
+  deferredCleanup?: Array<() => Promise<void>>;
   workspaceId: string;
   workspaceMetadata: WorkspaceMetadata;
   /**

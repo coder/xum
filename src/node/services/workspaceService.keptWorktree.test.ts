@@ -116,6 +116,16 @@ describe("kept worktree lifecycle", () => {
     expect(row()?.cleanupStatus).toBe("pending-reinit");
   });
 
+  test("removing a cleaned checkout allows its transcript to be restored without init", async () => {
+    const { service } = harness;
+    expect((await service.archive(workspaceId)).success).toBe(true);
+    expect(await service.runKeptWorktreeCleanup(workspaceId)).toEqual(Ok({ ran: true }));
+    expect(await service.deleteWorktree(workspaceId)).toEqual(Ok(undefined));
+    expect(await service.unarchive(workspaceId)).toEqual(Ok(undefined));
+    expect(row()?.cleanupStatus).toBeUndefined();
+    expect((await service.getInfo(workspaceId))?.transcriptOnly).toBe(true);
+  });
+
   test("an idle request rechecks last use under the gate before running cleanup", async () => {
     const { service, extensionMetadata } = harness;
     await editProject((project) => {

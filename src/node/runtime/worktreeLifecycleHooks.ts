@@ -85,6 +85,7 @@ export function createKeptWorktreeArchiveCleanupHook(options: {
 }): AfterArchiveHook {
   return async ({
     workspaceId,
+    deferredCleanup,
     workspaceMetadata,
     worktreeArchiveBehavior,
   }): Promise<Result<void>> => {
@@ -94,7 +95,9 @@ export function createKeptWorktreeArchiveCleanupHook(options: {
     if (shouldDeleteWorktreeOnArchive(behavior)) {
       return Ok(undefined);
     }
-    await options.cleanupForArchivedWorkspace(workspaceId, workspaceMetadata);
+    const cleanup = () => options.cleanupForArchivedWorkspace(workspaceId, workspaceMetadata);
+    if (deferredCleanup) deferredCleanup.push(cleanup);
+    else await cleanup();
     return Ok(undefined);
   };
 }

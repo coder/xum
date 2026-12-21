@@ -28,7 +28,10 @@ import {
 } from "@/node/services/workspaceService.testHarness";
 import { workspaceUseLeasesFor, type WorkspaceUseLease } from "@/node/services/workspaceUseLeases";
 import { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
-import { createWorktreeArchiveHook } from "@/node/runtime/worktreeLifecycleHooks";
+import {
+  createKeptWorktreeArchiveCleanupHook,
+  createWorktreeArchiveHook,
+} from "@/node/runtime/worktreeLifecycleHooks";
 import type { WorktreeArchiveBehavior } from "@/common/config/worktreeArchiveBehavior";
 import { WorktreeArchiveSnapshotService } from "@/node/services/worktreeArchiveSnapshotService";
 
@@ -69,6 +72,13 @@ function createBackend(config: Config, historyService: HistoryService): Backend 
   const hooks = new WorkspaceLifecycleHooks();
   hooks.registerAfterArchive(
     createWorktreeArchiveHook({ getWorktreeArchiveBehavior: () => "keep" })
+  );
+  hooks.registerAfterArchive(
+    createKeptWorktreeArchiveCleanupHook({
+      getWorktreeArchiveBehavior: () => "keep",
+      cleanupForArchivedWorkspace: (id, metadata) =>
+        workspaceService.cleanupForArchivedWorkspace(id, metadata),
+    })
   );
   workspaceService.setWorkspaceLifecycleHooks(hooks);
   workspaceService.setAgentTaskIntegration(
@@ -146,6 +156,29 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
       assert(row);
       expect(row.archivedAt).toBeUndefined();
       expect(row.pendingArchive).toBeUndefined();
+    }
+  });
+
+  test("cleanup on archive runs once for every kept checkout in a cascade", async () => {
+    await a.config.editConfig((config) => {
+      for (const project of config.projects.values()) {
+        project.trusted = true;
+        project.worktreeCleanupMode = "on-archive";
+      }
+      return { ...config, worktreeArchiveBehavior: "keep" };
+    });
+    for (const checkout of checkouts.values()) {
+      await fsPromises.mkdir(path.join(checkout, ".xum"), { recursive: true });
+      await fsPromises.writeFile(
+        path.join(checkout, ".xum/cleanup"),
+        "#!/bin/sh\necho cleaned >> runs\n",
+        { mode: 0o755 }
+      );
+    }
+    expect(await a.workspaceService.archive(rootId)).toEqual(Ok({ kind: "archived" }));
+    for (const [id, checkout] of checkouts) {
+      expect(findWorkspaceInConfig(b.config, id)?.cleanupStatus).toBe("pending-reinit");
+      expect(await fsPromises.readFile(path.join(checkout, "runs"), "utf8")).toBe("cleaned\n");
     }
   });
 
