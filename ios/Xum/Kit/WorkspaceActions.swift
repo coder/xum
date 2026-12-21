@@ -41,6 +41,11 @@ struct WorkspaceActions: RPCClient {
         _ = try await call("workspace/setPinned", ["workspaceId": .string(workspaceId), "pinned": .bool(pinned)])
     }
 
+    /// The server permutes only the requested slots, preserving pins hidden by a list filter.
+    func reorderPinned(_ workspaceIds: [String]) async throws {
+        _ = try await call("workspace/reorderPinned", ["workspaceIds": .array(workspaceIds.map(JSONValue.string))])
+    }
+
     @discardableResult
     func regenerateTitle(_ workspaceId: String) async throws -> String? {
         try await call("workspace/regenerateTitle", ["workspaceId": .string(workspaceId)])["data"]?["title"]?.string

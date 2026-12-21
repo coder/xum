@@ -266,6 +266,7 @@ extension DemoServer {
         case "workspace/setPinned":
             guard let pinned = body?["pinned"]?.bool else { return .badRequest }
             return edit(id) { $0.setting("pinnedAt", orRemoving: pinned ? .string(Self.nowISO()) : nil) }
+        case "workspace/reorderPinned": return reorderPinned(body)
         case "workspace/regenerateTitle": return regenerateTitle(id)
         case "workspace/preflightArchive": return exists ? .success(["kind": "ready"]) : Self.workspaceNotFound
         case "workspace/archive": return edit(id, reply: .success(["kind": "archived"])) { $0.setting("archivedAt", .string(Self.nowISO())) }
@@ -368,6 +369,22 @@ extension DemoServer {
         }
         state.mcpOverrides[id] = overrides
         state.mcpRevisions[id] = revision + 1
+        return .success()
+    }
+
+    /// As on the server, reassign just the requested live pins’ timestamps in the new order.
+    private func reorderPinned(_ body: JSONValue?) -> Reply {
+        guard let ids = body?["workspaceIds"]?.array?.compactMap(\.string) else { return .badRequest }
+        var seen = Set<String>()
+        var pins: [(id: String, stamp: String)] = []
+        for id in ids where seen.insert(id).inserted {
+            guard let row = state.workspace(id), !DemoState.isArchived(row), row["parentWorkspaceId"]?.string == nil,
+                  let stamp = row["pinnedAt"]?.string, !stamp.isEmpty else { continue }
+            pins.append((id, stamp))
+        }
+        for (pin, stamp) in zip(pins, pins.map(\.stamp).sorted()) where pin.stamp != stamp {
+            _ = edit(pin.id) { $0.setting("pinnedAt", .string(stamp)) }
+        }
         return .success()
     }
 

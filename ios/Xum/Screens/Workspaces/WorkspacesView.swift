@@ -128,7 +128,7 @@ struct WorkspacesView: View {
                     let rows = list.activeRows(kind)
                     if !rows.isEmpty {
                         Section {
-                            ForEach(rows) { w in rootRow(w, list: list) }
+                            rootRows(rows, list: list)
                         } header: {
                             SectionLabel("\(kind.title) · \(rows.count)")
                                 .accessibilityAddTraits(.isHeader)
@@ -138,7 +138,7 @@ struct WorkspacesView: View {
             } else {
                 ForEach(sections) { section in
                     Section {
-                        ForEach(list.visibleItems(section)) { w in rootRow(w, list: list) }
+                        rootRows(list.visibleItems(section), list: list)
                         ForEach(list.tierHeaders(section)) { header in
                             AgeTierRow(header: header, sidebar: sidebar) {
                                 list.toggleExpanded(WorkspaceListStore.tierKey(section.id, header.tier.index), showing: header.open)
@@ -227,11 +227,17 @@ struct WorkspacesView: View {
         .opacity(offline == nil ? 1 : 0.5)
     }
 
-    @ViewBuilder private func rootRow(_ w: Workspace, list: WorkspaceListStore) -> some View {
+    private func rootRows(_ rows: [Workspace], list: WorkspaceListStore) -> some View {
+        ForEach(rows.enumerated(), id: \.element.id) { index, w in
+            rootRow(w, list: list, pinnedMoves: WorkspaceAction.pinnedMoves(in: rows, at: index))
+        }
+    }
+
+    @ViewBuilder private func rootRow(_ w: Workspace, list: WorkspaceListStore, pinnedMoves: [WorkspaceAction] = []) -> some View {
         let expanded = list.isExpanded(w.id)
         WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil,
                          disclosure: expanded.map { e in (e, { list.toggleExpanded(w.id, showing: e) }) },
-                         badge: rowBadge(w, list: list))
+                         badge: rowBadge(w, list: list), pinnedMoves: pinnedMoves)
         if expanded == true {
             let rows = list.treeRows(w.id)
             ForEach(rows) { row in
@@ -373,6 +379,7 @@ private struct WorkspaceListRow: View {
     var endsTree = false
     /// The flat list's project avatar.
     var badge: ProjectBadge?
+    var pinnedMoves: [WorkspaceAction] = []
 
     var body: some View {
         let w = workspace
@@ -404,7 +411,22 @@ private struct WorkspaceListRow: View {
             .modifier(TreeSeparator(inTree: tree != nil, hasChildren: tree == nil && disclosure?.expanded == true, endsTree: endsTree))
             .workspaceSwipeActions(w, unread: selected ? nil : unread)
             .contextMenu {
-                WorkspaceActionItems(workspace: w, groups: WorkspaceAction.groups(w, unread: selected ? nil : unread, runtimeStatus: model.list?.runtimeStatuses[w.id]))
+                WorkspaceActionItems(workspace: w, groups: WorkspaceAction.groups(w, unread: selected ? nil : unread,
+                    runtimeStatus: model.list?.runtimeStatuses[w.id], pinnedMoves: pinnedMoves))
+            }
+            .background {
+                // Shift extends the sidebar’s previous/next shortcuts to move the selected pin.
+                if selected {
+                    ForEach(pinnedMoves, id: \.self) { move in
+                        if let key = move.pinMoveKey {
+                            WorkspaceActionButton(action: move, workspace: w)
+                                .keyboardShortcut(key, modifiers: [.command, .option, .shift])
+                                .frame(width: 0, height: 0)
+                                .opacity(0)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
             }
             .opacity(dimmed ? 0.5 : 1)
     }

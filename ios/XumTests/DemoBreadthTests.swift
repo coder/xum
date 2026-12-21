@@ -56,6 +56,22 @@ struct DemoBreadthTests {
         #expect(seen.all.isEmpty)
     }
 
+    @Test func pinnedChatsMoveThroughTheMetadataStreamAndStayMovedOnRefresh() async throws {
+        let (app, list, seen) = try await entered()
+        let second = "9d03f6a1be"
+        try await list.actions.setPinned(second, true)
+        await demoWait { list.workspace(second)?.isPinned == true }
+        try await list.movePinned(second, before: workspaceId)
+        func pins() -> [String] {
+            list.listSections.first { $0.projectPath == project }?.items.filter(\.isPinned).map(\.id) ?? []
+        }
+        await demoWait { pins().first == second }
+        #expect(pins() == [second, workspaceId])
+        await list.refresh()
+        #expect(pins() == [second, workspaceId])
+        #expect(app.list === list && seen.all.isEmpty)
+    }
+
     @Test func renamePinArchiveForkAndRemoveReachTheList() async throws {
         let (app, list, seen) = try await entered()
         let actions = list.actions

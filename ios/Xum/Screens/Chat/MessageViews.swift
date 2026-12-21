@@ -44,6 +44,7 @@ struct UserBubble: View {
 
     var body: some View {
         Text(text)
+            .textSelection(.enabled)
             .textStyle(.body)
             .foregroundStyle(sending ? XumColor.contentSecondary : XumColor.contentPrimary)
             .padding(.horizontal, 14)

@@ -76,7 +76,7 @@ final class WorkspaceListStore {
 
     /// Workspaces whose "Generate new title" is in flight: a second request is ignored.
     private(set) var generatingTitle: Set<String> = []
-    /// Workspaces whose pin or unpin is in flight: a second tap is ignored.
+    /// Workspaces whose pin, unpin or reorder is in flight: a second tap is ignored.
     private(set) var pinning: Set<String> = []
     /// Workspaces with an archive in flight: a second request is ignored (isArchiving on the web).
     var archiving: Set<String> = []/// Workspaces whose stop-container is in flight: a second tap is ignored.
@@ -894,6 +894,16 @@ final class WorkspaceListStore {
             if !newer, let j = workspaces.firstIndex(where: { $0.id == id }) { workspaces[j].pinnedAt = prior }
             throw error
         }
+    }
+
+    /// The metadata stream publishes both new pin times. Leave the rows alone until then so a
+    /// refused move needs no rollback, and a stale menu cannot move an already reordered pair.
+    func movePinned(_ id: String, before otherID: String) async throws {
+        guard let first = workspace(id), let second = workspace(otherID), first.isPinned, second.isPinned,
+              Self.pinnedOrder(second, first), !pinning.contains(id), !pinning.contains(otherID) else { return }
+        pinning.formUnion([id, otherID])
+        defer { pinning.subtract([id, otherID]) }
+        try await actions.reorderPinned([id, otherID])
     }
 
     /// useArchiveWorkspaceConfirmation.requestArchive's preflight; nil while an archive of the
