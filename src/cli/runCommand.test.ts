@@ -91,6 +91,7 @@ test("connected runs inherit the parent and leave workspace defaults unset", asy
   expect(request.runtime).toBeUndefined();
   expect(request.model).toBeUndefined();
   expect(request.thinking).toBeUndefined();
+  expect(request.speed).toBeUndefined();
 });
 
 test("explicit overrides reach the selected child and detach prints its ID", async () => {
@@ -109,6 +110,8 @@ test("explicit overrides reach the selected child and detach prints its ID", asy
       "test:model",
       "--thinking",
       "high",
+      "--speed",
+      "fast",
       "--dir",
       "src",
       "--detach",
@@ -124,6 +127,7 @@ test("explicit overrides reach the selected child and detach prints its ID", asy
       isolation: "fork",
       model: "test:model",
       thinking: "high",
+      speed: "fast",
       dir: resolve("src"),
       detach: true,
       message: "check",
@@ -142,6 +146,23 @@ test("connected runs reject incompatible flags before submitting a request", asy
     ["--budget", "5"],
   ]) {
     await rejects(run(...args, "check"), Error);
+  }
+  expect(server.runs).toHaveLength(0);
+});
+
+test("an unknown speed is rejected before submitting a request", async () => {
+  using server = serve();
+  // Commander reports a bad choice by exiting.
+  const exit = spyOn(process, "exit").mockImplementation((code) => {
+    throw new Error(`exit ${String(code)}`);
+  });
+  const stderr = spyOn(process.stderr, "write").mockImplementation(() => true);
+  try {
+    await rejects(run("--speed", "ultrafast", "check"), /exit 1/);
+    expect(stderr.mock.calls.join("")).toContain("--speed");
+  } finally {
+    exit.mockRestore();
+    stderr.mockRestore();
   }
   expect(server.runs).toHaveLength(0);
 });

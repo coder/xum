@@ -134,6 +134,7 @@ struct NewChatView: View {
                     // A submit in flight owns the draft, so nothing in the composer edits it
                     // (issue #8656): after menuAbove so the menu itself stays outside the lock.
                     .disabled(sending)
+                    .strayTapShield(bottomInset: homeIndicatorInset)
             }
             .coordinateSpace(.named(Self.newChatSpace))
             // Measured outside the bar: inside it, the List's bottom inset also holds the bar's height.
@@ -275,6 +276,7 @@ struct NewChatView: View {
             await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
         }
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.newChatSpace)).minY } action: { composerTop = $0 }
+        .strayTapEdge()
         .menuAbove(focused: composerFocused, text: message) {
             let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
             if let fileToken, !fileRows.isEmpty {
