@@ -29,8 +29,12 @@ import { createDisplayUsage } from "@/common/utils/tokens/displayUsage";
 import {
   accumulateProviderMetadata,
   addUsage,
+  normalizeUsage,
+  withCacheWriteMetadata,
   withLongContextTokens,
+  type AiSdkUsageLike,
 } from "@/common/utils/tokens/usageHelpers";
+import { getTotalCost } from "@/common/utils/tokens/usageAggregator";
 import type { Logger } from "@/node/services/log";
 import { nodeClock } from "@/node/utils/hostClock";
 import type { SessionUsageService } from "@/node/services/sessionUsageService";
@@ -85,6 +89,21 @@ export function markProviderMetadataCostsIncluded(
       costsIncluded: true,
     },
   };
+}
+
+/** One step's cost from the SDK's raw usage, priced as recordStep and recordInFlight price it. */
+export function stepCostUsd(
+  step: { usage: AiSdkUsageLike; providerMetadata?: Record<string, unknown> },
+  model: string,
+  metadataModel: string | undefined
+): number {
+  const usage = normalizeUsage(step.usage);
+  const providerMetadata = withLongContextTokens(
+    withCacheWriteMetadata(step.providerMetadata, step.usage),
+    usage,
+    metadataModel
+  );
+  return getTotalCost(createDisplayUsage(usage, model, providerMetadata, metadataModel)) ?? 0;
 }
 
 /**

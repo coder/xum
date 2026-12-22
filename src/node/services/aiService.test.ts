@@ -2037,7 +2037,11 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         ToolConfiguration,
         "workBudget"
       >;
-      return { workBudget, status: await workBudget?.budget.status() };
+      return {
+        workBudget,
+        status: await workBudget?.budget.status(),
+        stepCosts: harness.startStreamCalls[0]?.stepCosts,
+      };
     }
 
     const turnOrigin = { kind: "user" } as const;
@@ -2066,13 +2070,16 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         expected: { startedByUser: false, modelPriced: false },
       },
     ])("tells set_budget who started the turn and whether its model has prices", async (row) => {
-      const { workBudget } = await streamWithUsedUpBudget(row.request);
+      const { workBudget, stepCosts } = await streamWithUsedUpBudget(row.request);
       expect(workBudget).toMatchObject(row.expected);
+      // The engine reports step costs to the budget that the turn's tools read.
+      expect(stepCosts).toBe(workBudget?.budget);
     });
 
     it("gives the turn no budget while the experiment is off", async () => {
-      const { workBudget } = await streamWithUsedUpBudget({ turnOrigin }, []);
+      const { workBudget, stepCosts } = await streamWithUsedUpBudget({ turnOrigin }, []);
       expect(workBudget).toBeUndefined();
+      expect(stepCosts).toBeUndefined();
     });
   });
 

@@ -988,6 +988,22 @@ function toolMediaDroppedMetadata(dropToolMedia: boolean | undefined): Partial<M
   return dropToolMedia === true ? { toolMediaDropped: true } : {};
 }
 
+/**
+ * The row's Auto routing record. When Auto set the thinking level, it names the level this request
+ * starts at: the tier's choice clamped to the model that runs (the composer's after a model-only
+ * fallback), not the raw tier value.
+ */
+function autoModelRoutingMetadata(
+  record: AutoModelRoutingRecord | undefined,
+  streamThinkingLevel: AutoModelRoutingRecord["thinkingLevel"]
+): Partial<MuxMetadata> {
+  if (record == null) return {};
+  return {
+    autoModelRouting:
+      record.thinkingLevel != null ? { ...record, thinkingLevel: streamThinkingLevel } : record,
+  };
+}
+
 /** The assistant row's records (MuxMetadata.volatileSystemTail etc.); absent records nothing. */
 function systemRecordsMetadata(records: SystemSectionRecords): SystemSectionRecords {
   const present: SystemSectionRecords = {};
@@ -4898,15 +4914,7 @@ export class TurnRequestBuilder {
           ...(routeProvider != null ? { routeProvider } : {}),
           ...(muxMetadata !== undefined ? { muxMetadata } : {}),
           ...(acpPromptId != null ? { acpPromptId } : {}),
-          // When Auto set the thinking level, the record names the level this request starts
-          // at: the tier's choice clamped to the model that runs (the composer's after a
-          // model-only fallback), not the raw tier value.
-          ...(autoModelRouting != null && {
-            autoModelRouting:
-              autoModelRouting.thinkingLevel != null
-                ? { ...autoModelRouting, thinkingLevel: streamThinkingLevel }
-                : autoModelRouting,
-          }),
+          ...autoModelRoutingMetadata(autoModelRouting, streamThinkingLevel),
         },
         providerOptions: streamProviderOptions,
         anthropicCacheTtl: primaryRequest.anthropicCacheTtl,
@@ -4921,6 +4929,7 @@ export class TurnRequestBuilder {
         getQueuedInputStopCause,
         queueSettledStepInput,
         onStepSettled,
+        stepCosts: workBudget?.budget,
         workspaceName: metadata.name,
         thinkingLevel: streamThinkingLevel,
         headers: requestHeaders,

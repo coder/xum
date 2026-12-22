@@ -5,6 +5,7 @@ import assert from "@/common/utils/assert";
 import { getTotalCost, sumUsageHistory } from "@/common/utils/tokens/usageAggregator";
 import type { SessionFiles } from "@/node/services/sessionFiles/sessionFiles";
 import type { SessionUsageService } from "@/node/services/sessionUsageService";
+import type { StepCostListener } from "@/node/services/turnEngine/types";
 import type { HostClock } from "@/node/utils/hostClock";
 
 const WORK_BUDGET_FILE_NAME = "work-budget.json";
@@ -114,8 +115,14 @@ export interface WorkBudgetToolContext {
  * The spending and time limit the user gave the agent for its work in one workspace. It only
  * informs the agent (work-budget experiment): nothing stops when it is used up.
  */
-export class WorkBudget {
+export class WorkBudget implements StepCostListener {
   private readonly filePath: string;
+  /**
+   * Costs of the turn's steps that the ledger does not have yet, oldest first. Usually only the
+   * step whose tools run now, but the SDK can end the next model call, and run its tools, before
+   * the previous finish-step is recorded.
+   */
+  private unrecordedStepsUsd: readonly number[] = [];
 
   constructor(
     private readonly deps: {
@@ -127,6 +134,18 @@ export class WorkBudget {
     }
   ) {
     this.filePath = path.join(deps.workspaceSessionDir, WORK_BUDGET_FILE_NAME);
+  }
+
+  attemptStarted(): void {
+    this.unrecordedStepsUsd = [];
+  }
+
+  modelCallEnded(costUsd: number): void {
+    this.unrecordedStepsUsd = [...this.unrecordedStepsUsd, costUsd];
+  }
+
+  stepRecorded(): void {
+    this.unrecordedStepsUsd = this.unrecordedStepsUsd.slice(1);
   }
 
   /** Replaces any current budget; both limits count from now. */
@@ -169,8 +188,20 @@ export class WorkBudget {
     return statusOf(record, spentUsd, this.deps.clock.nowMs());
   }
 
-  /** What this workspace and its open sub-agents cost so far, running streams included. */
+  /** What this workspace and its open sub-agents cost so far, the step in progress included. */
   private async totalSpendUsd(): Promise<number> {
+    for (;;) {
+      const unrecorded = this.unrecordedStepsUsd;
+      const recordedUsd = await this.recordedSpendUsd();
+      // A step that moved into the ledger during the read could be in both or in neither.
+      if (unrecorded === this.unrecordedStepsUsd) {
+        return unrecorded.reduce((total, costUsd) => total + costUsd, recordedUsd);
+      }
+    }
+  }
+
+  /** The ledgers' total: every finished step, running streams included. */
+  private async recordedSpendUsd(): Promise<number> {
     const { workspaceId, usage } = this.deps;
     // In this order, a sub-agent whose cost moves into this ledger between the two reads is missed
     // once. The other order would count it twice and could report a budget as used up too early.

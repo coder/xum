@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import type { ChatUsageDisplay } from "@/common/utils/tokens/usageAggregator";
 import type { Config } from "@/node/config";
@@ -95,6 +95,39 @@ describe("WorkBudget", () => {
     await spend(2, "child");
 
     expect((await workBudget().status())?.spentUsd).toBeCloseTo(2.25, 10);
+  });
+
+  // The SDK can run a step's tools before the step ahead of it is in the ledger.
+  test("counts every step the ledger does not have yet, each until it is recorded", async () => {
+    const budget = workBudget();
+    await budget.set({ usd: 10, minutes: null });
+    const spentUsd = async () => (await budget.status())?.spentUsd;
+
+    budget.modelCallEnded(1);
+    budget.modelCallEnded(2);
+    expect(await spentUsd()).toBeCloseTo(3, 10);
+
+    await spend(1);
+    budget.stepRecorded();
+    expect(await spentUsd()).toBeCloseTo(3, 10);
+
+    // A retry drops the attempt's unfinished step: no finish-step will ever record it.
+    budget.attemptStarted();
+    expect(await spentUsd()).toBeCloseTo(1, 10);
+  });
+
+  test("a step that enters the ledger while the spend is read counts once", async () => {
+    const budget = workBudget();
+    await budget.set({ usd: 10, minutes: null });
+    budget.modelCallEnded(2);
+
+    const getOpenSubagentUsage = usage.getOpenSubagentUsage.bind(usage);
+    spyOn(usage, "getOpenSubagentUsage").mockImplementationOnce(async (workspaceId) => {
+      await spend(2);
+      budget.stepRecorded();
+      return getOpenSubagentUsage(workspaceId);
+    });
+    expect((await budget.status())?.spentUsd).toBeCloseTo(2, 10);
   });
 
   test("never reports negative spend when the ledger is reset", async () => {
