@@ -524,16 +524,142 @@ interface SubAgentsSummaryOptions extends DelegatedActivityOptions {
   hasSystemError?: (workspaceId: string) => boolean;
 }
 
+function hasUnfinishedSystemError(
+  workspace: FrontendWorkspaceMetadata,
+  options: SubAgentsSummaryOptions
+): boolean {
+  if (options.hasSystemError?.(workspace.id) !== true) return false;
+  return workspace.parentWorkspaceId == null || isSidebarSubAgentInProgress(workspace, options);
+}
+
+/** A descendant counts once, by its most urgent state. */
+type DescendantState = "needsYou" | "failed" | "running" | "queued" | "idle";
+
+function getDescendantState(
+  workspace: FrontendWorkspaceMetadata,
+  options: SubAgentsSummaryOptions
+): DescendantState {
+  if (options.isAwaitingUserQuestion?.(workspace.id) === true) return "needsYou";
+  if (hasUnfinishedSystemError(workspace, options)) return "failed";
+  if (isWorkspaceDelegatedActivityActive(workspace, options)) return "running";
+  return isWorkspaceDelegatedActivityQueued(workspace) ? "queued" : "idle";
+}
+
+interface WorkflowRunRollup {
+  hasRunning: boolean;
+  name?: string;
+  runningStepTitle?: string;
+}
+
+const CENSUS_COUNTS = [
+  "subAgentCount",
+  "runningSubAgentCount",
+  "queuedSubAgentCount",
+  "runningWorkflowAgentCount",
+  "queuedWorkflowAgentCount",
+  "needsYouCount",
+  "failedCount",
+] as const satisfies ReadonlyArray<keyof WorkspaceSubAgentsSummary>;
+type CensusCount = (typeof CENSUS_COUNTS)[number];
+
+interface DescendantCensus extends Record<CensusCount, number> {
+  workflowRunsById: Map<string, WorkflowRunRollup>;
+}
+
+const SUB_AGENT_COUNT_BY_STATE: Record<DescendantState, CensusCount | null> = {
+  needsYou: "needsYouCount",
+  failed: "failedCount",
+  running: "runningSubAgentCount",
+  queued: "queuedSubAgentCount",
+  idle: null,
+};
+const WORKFLOW_AGENT_COUNT_BY_STATE: Record<DescendantState, CensusCount | null> = {
+  ...SUB_AGENT_COUNT_BY_STATE,
+  running: "runningWorkflowAgentCount",
+  queued: "queuedWorkflowAgentCount",
+};
+
+function mergeWorkflowRun(
+  census: DescendantCensus,
+  runId: string,
+  rollup: WorkflowRunRollup
+): void {
+  const run = census.workflowRunsById.get(runId) ?? { hasRunning: false };
+  run.hasRunning ||= rollup.hasRunning;
+  run.name ??= rollup.name;
+  run.runningStepTitle ??= rollup.runningStepTitle;
+  census.workflowRunsById.set(runId, run);
+}
+
+/** Counts one descendant. `workflowRunId` is the run that owns it, through any ancestor. */
+function countDescendant(
+  census: DescendantCensus,
+  workspace: FrontendWorkspaceMetadata,
+  workflowRunId: string | undefined,
+  options: SubAgentsSummaryOptions
+): void {
+  const state = getDescendantState(workspace, options);
+  if (workflowRunId == null) {
+    census.subAgentCount += 1;
+    addToCount(census, SUB_AGENT_COUNT_BY_STATE[state]);
+    return;
+  }
+  addToCount(census, WORKFLOW_AGENT_COUNT_BY_STATE[state]);
+  const name = workspace.workflowTask?.workflowName;
+  if (state === "running") {
+    const runningStepTitle = workspace.title ?? workspace.name;
+    mergeWorkflowRun(census, workflowRunId, { hasRunning: true, name, runningStepTitle });
+  } else if (state === "queued") {
+    mergeWorkflowRun(census, workflowRunId, { hasRunning: false, name });
+  }
+}
+
+function addToCount(census: DescendantCensus, count: CensusCount | null): void {
+  if (count != null) census[count] += 1;
+}
+
+function addCensus(target: DescendantCensus, source: DescendantCensus): void {
+  for (const count of CENSUS_COUNTS) {
+    target[count] += source[count];
+  }
+  for (const [runId, rollup] of source.workflowRunsById) {
+    mergeWorkflowRun(target, runId, rollup);
+  }
+}
+
+/** The census as a parent row shows it, or null when there is nothing to show. */
+function summarizeCensus(
+  census: DescendantCensus,
+  options: SubAgentsSummaryOptions
+): WorkspaceSubAgentsSummary | null {
+  const { workflowRunsById, ...counts } = census;
+  const hasCounts = CENSUS_COUNTS.some((count) => counts[count] > 0);
+  if (!hasCounts && workflowRunsById.size === 0) return null;
+
+  const runs = [...workflowRunsById].map(([runId, run]) => ({
+    ...run,
+    name: run.name ?? options.getWorkflowRunName?.(runId),
+  }));
+  const runningRuns = runs.filter((run) => run.hasRunning);
+  // A queued-only run must never lend its name to the running label.
+  const namedRuns = runningRuns.length > 0 ? runningRuns : runs;
+  return {
+    ...counts,
+    runningWorkflowRunCount: runningRuns.length,
+    queuedWorkflowRunCount: runs.length - runningRuns.length,
+    workflowRunIds: new Set(workflowRunsById.keys()),
+    workflowName: namedRuns.find((run) => run.name != null)?.name,
+    runningWorkflowStepTitle: runningRuns.find((run) => run.runningStepTitle != null)
+      ?.runningStepTitle,
+  };
+}
+
 /** Roll a hidden-descendant census up to each ancestor workspace. */
 export function computeSubAgentsSummaryByWorkspaceId(
   workspaces: readonly FrontendWorkspaceMetadata[],
   options: SubAgentsSummaryOptions = {}
 ): Map<string, WorkspaceSubAgentsSummary> {
-  const workspaceById = new Map<string, FrontendWorkspaceMetadata>();
-  for (const workspace of workspaces) {
-    workspaceById.set(workspace.id, workspace);
-  }
-
+  const workspaceById = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
   const childrenByParentId = new Map<string, FrontendWorkspaceMetadata[]>();
   const roots: FrontendWorkspaceMetadata[] = [];
   for (const workspace of workspaceById.values()) {
@@ -550,23 +676,6 @@ export function computeSubAgentsSummaryByWorkspaceId(
     childrenByParentId.set(parentId, children);
   }
 
-  interface WorkflowRunRollup {
-    hasRunning: boolean;
-    name?: string;
-    runningStepTitle?: string;
-  }
-
-  interface MutableSummary {
-    subAgentCount: number;
-    runningSubAgentCount: number;
-    queuedSubAgentCount: number;
-    runningWorkflowAgentCount: number;
-    queuedWorkflowAgentCount: number;
-    needsYouCount: number;
-    failedCount: number;
-    workflowRunsById: Map<string, WorkflowRunRollup>;
-  }
-
   const result = new Map<string, WorkspaceSubAgentsSummary>();
 
   // Each workspace has at most one parent, so traversal from roots reaches
@@ -575,8 +684,8 @@ export function computeSubAgentsSummaryByWorkspaceId(
   const traverse = (
     workspace: FrontendWorkspaceMetadata,
     ancestorWorkflowRunId: string | undefined
-  ): MutableSummary => {
-    const summary: MutableSummary = {
+  ): DescendantCensus => {
+    const census: DescendantCensus = {
       subAgentCount: 0,
       runningSubAgentCount: 0,
       queuedSubAgentCount: 0,
@@ -587,112 +696,27 @@ export function computeSubAgentsSummaryByWorkspaceId(
       workflowRunsById: new Map(),
     };
 
-    const mergeWorkflowRun = (runId: string, rollup: WorkflowRunRollup): void => {
-      const run = summary.workflowRunsById.get(runId) ?? { hasRunning: false };
-      run.hasRunning ||= rollup.hasRunning;
-      run.name ??= rollup.name;
-      run.runningStepTitle ??= rollup.runningStepTitle;
-      summary.workflowRunsById.set(runId, run);
-    };
-
     for (const child of childrenByParentId.get(workspace.id) ?? []) {
       // Descendants of a workflow worker stay workflow-owned, matching the
       // delegated-activity rollup.
       const childWorkflowRunId = child.workflowTask?.runId ?? ancestorWorkflowRunId;
-      const needsYou = options.isAwaitingUserQuestion?.(child.id) === true;
-      const isUnfinished =
-        child.parentWorkspaceId == null || isSidebarSubAgentInProgress(child, options);
-      const hasFailed = !needsYou && isUnfinished && options.hasSystemError?.(child.id) === true;
-      if (needsYou) summary.needsYouCount += 1;
-      if (hasFailed) summary.failedCount += 1;
-      const isRunning =
-        !needsYou && !hasFailed && isWorkspaceDelegatedActivityActive(child, options);
-      const isQueued =
-        !needsYou && !hasFailed && !isRunning && isWorkspaceDelegatedActivityQueued(child);
-
-      if (childWorkflowRunId == null) {
-        summary.subAgentCount += 1;
-        if (isRunning) {
-          summary.runningSubAgentCount += 1;
-        } else if (isQueued) {
-          summary.queuedSubAgentCount += 1;
-        }
-      } else if (isRunning || isQueued) {
-        if (isRunning) {
-          summary.runningWorkflowAgentCount += 1;
-        } else {
-          summary.queuedWorkflowAgentCount += 1;
-        }
-        mergeWorkflowRun(childWorkflowRunId, {
-          hasRunning: isRunning,
-          name: child.workflowTask?.workflowName,
-          runningStepTitle: isRunning ? (child.title ?? child.name) : undefined,
-        });
-      }
-
-      const childSummary = traverse(child, childWorkflowRunId);
-      summary.subAgentCount += childSummary.subAgentCount;
-      summary.runningSubAgentCount += childSummary.runningSubAgentCount;
-      summary.queuedSubAgentCount += childSummary.queuedSubAgentCount;
-      summary.runningWorkflowAgentCount += childSummary.runningWorkflowAgentCount;
-      summary.queuedWorkflowAgentCount += childSummary.queuedWorkflowAgentCount;
-      summary.needsYouCount += childSummary.needsYouCount;
-      summary.failedCount += childSummary.failedCount;
-      for (const [runId, rollup] of childSummary.workflowRunsById) {
-        mergeWorkflowRun(runId, rollup);
-      }
+      countDescendant(census, child, childWorkflowRunId, options);
+      addCensus(census, traverse(child, childWorkflowRunId));
 
       // A run the child owns that has no tracked worker (between sequential
       // steps) is still in progress and must count as running; runs already
       // tracked by workers keep their worker-derived state, mirroring the
       // displayed row's own-run reconciliation.
       for (const runId of options.getActiveWorkflowRunIds?.(child.id) ?? []) {
-        if (!summary.workflowRunsById.has(runId)) {
-          summary.workflowRunsById.set(runId, { hasRunning: true });
+        if (!census.workflowRunsById.has(runId)) {
+          census.workflowRunsById.set(runId, { hasRunning: true });
         }
       }
     }
 
-    if (
-      summary.subAgentCount > 0 ||
-      summary.workflowRunsById.size > 0 ||
-      summary.needsYouCount > 0 ||
-      summary.failedCount > 0
-    ) {
-      let runningWorkflowRunCount = 0;
-      let queuedWorkflowRunCount = 0;
-      let runningWorkflowName: string | undefined;
-      let queuedWorkflowName: string | undefined;
-      let runningWorkflowStepTitle: string | undefined;
-      for (const [runId, run] of summary.workflowRunsById) {
-        const runName = run.name ?? options.getWorkflowRunName?.(runId);
-        if (run.hasRunning) {
-          runningWorkflowRunCount += 1;
-          runningWorkflowName ??= runName;
-          runningWorkflowStepTitle ??= run.runningStepTitle;
-        } else {
-          queuedWorkflowRunCount += 1;
-          queuedWorkflowName ??= runName;
-        }
-      }
-
-      result.set(workspace.id, {
-        subAgentCount: summary.subAgentCount,
-        runningSubAgentCount: summary.runningSubAgentCount,
-        queuedSubAgentCount: summary.queuedSubAgentCount,
-        runningWorkflowRunCount,
-        queuedWorkflowRunCount,
-        runningWorkflowAgentCount: summary.runningWorkflowAgentCount,
-        queuedWorkflowAgentCount: summary.queuedWorkflowAgentCount,
-        workflowRunIds: new Set(summary.workflowRunsById.keys()),
-        // A queued-only run must never lend its name to the running label.
-        workflowName: runningWorkflowRunCount > 0 ? runningWorkflowName : queuedWorkflowName,
-        runningWorkflowStepTitle,
-        needsYouCount: summary.needsYouCount,
-        failedCount: summary.failedCount,
-      });
-    }
-    return summary;
+    const summary = summarizeCensus(census, options);
+    if (summary != null) result.set(workspace.id, summary);
+    return census;
   };
 
   for (const root of roots) {

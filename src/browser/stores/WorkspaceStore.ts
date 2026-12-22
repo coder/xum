@@ -941,6 +941,36 @@ export function areActivityGoalsEqual(
   );
 }
 
+/** The plain values the UI shows from a snapshot; a missing count or flag equals its default. */
+function getDisplayedActivityValues(activity: Partial<WorkspaceActivitySnapshot>) {
+  const { activeWorkflowRunCount = 0, awaitingUserQuestion = false } = activity;
+  return [
+    activity.lastModel,
+    activity.lastThinkingLevel,
+    activity.hasTodos,
+    activeWorkflowRunCount,
+    awaitingUserQuestion,
+  ];
+}
+
+/** Whether two snapshots show differently, apart from streaming and recency. */
+function hasDisplayedActivityChange(
+  previous: WorkspaceActivitySnapshot | null,
+  next: WorkspaceActivitySnapshot | null
+): boolean {
+  const before: Partial<WorkspaceActivitySnapshot> = previous ?? {};
+  const after: Partial<WorkspaceActivitySnapshot> = next ?? {};
+  const afterValues = getDisplayedActivityValues(after);
+  return (
+    getDisplayedActivityValues(before).some((value, index) => value !== afterValues[index]) ||
+    !areStringArraysEqual(before.activeWorkflowRunIds, after.activeWorkflowRunIds) ||
+    !sameBashWakeCounts(getActivityBashWakeCounts(previous), getActivityBashWakeCounts(next)) ||
+    !areAgentStatusesEqual(before.displayStatus, after.displayStatus) ||
+    !areAgentStatusesEqual(before.todoStatus, after.todoStatus) ||
+    !areActivityGoalsEqual(before.goal, after.goal)
+  );
+}
+
 function getMaxHistorySequence(messages: MuxMessage[]): number | undefined {
   let max: number | undefined;
   for (const message of messages) {
@@ -4412,23 +4442,7 @@ export class WorkspaceStore {
       }
     }
 
-    const changed =
-      transcriptChanged ||
-      previous?.lastModel !== snapshot?.lastModel ||
-      previous?.lastThinkingLevel !== snapshot?.lastThinkingLevel ||
-      previous?.hasTodos !== snapshot?.hasTodos ||
-      !areStringArraysEqual(previous?.activeWorkflowRunIds, snapshot?.activeWorkflowRunIds) ||
-      (previous?.activeWorkflowRunCount ?? 0) !== (snapshot?.activeWorkflowRunCount ?? 0) ||
-      (previous?.awaitingUserQuestion ?? false) !== (snapshot?.awaitingUserQuestion ?? false) ||
-      !sameBashWakeCounts(
-        getActivityBashWakeCounts(previous),
-        getActivityBashWakeCounts(snapshot)
-      ) ||
-      !areAgentStatusesEqual(previous?.displayStatus, snapshot?.displayStatus) ||
-      !areAgentStatusesEqual(previous?.todoStatus, snapshot?.todoStatus) ||
-      !areActivityGoalsEqual(previous?.goal, snapshot?.goal);
-
-    if (!changed) {
+    if (!transcriptChanged && !hasDisplayedActivityChange(previous, snapshot)) {
       return;
     }
 

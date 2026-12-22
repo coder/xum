@@ -18,7 +18,6 @@ import type {
   WorkspaceDelegatedActivity,
   WorkspaceSubAgentsSummary,
 } from "@/browser/utils/ui/workspaceFiltering";
-import assert from "@/common/utils/assert";
 import { cn } from "@/common/lib/utils";
 import { isDevcontainerRuntime } from "@/common/types/runtime";
 import { getWorkspaceLastReadKey } from "@/common/constants/storage";
@@ -31,6 +30,8 @@ import { getEmptyImage } from "react-dnd-html5-backend";
 import { SubAgentArrow } from "./SubAgentArrow";
 import { SubAgentListItem } from "./SubAgentListItem";
 import { AvatarCornerIcon, ProjectAvatar } from "./ProjectAvatar";
+import { RowStatusLine } from "./RowStatusLine";
+import { getRowStatus } from "./rowStatus";
 import {
   LEADING_SLOT_CONTAINER_CLASSES,
   LEADING_SLOT_CONTAINER_STYLE,
@@ -45,22 +46,8 @@ import { Tooltip, TooltipTrigger, TooltipContent } from "../Tooltip/Tooltip";
 import { Popover, PopoverContent, PopoverTrigger, PopoverAnchor } from "../Popover/Popover";
 import { PositionedMenu, PositionedMenuItem } from "../PositionedMenu/PositionedMenu";
 import { getSidebarItemPaddingLeft } from "../sidebarItemLayout";
-import {
-  Bot,
-  Trash2,
-  Trash,
-  EllipsisVertical,
-  Loader2,
-  PenLine,
-  MessageCircleQuestionMark,
-  CornerDownRight,
-  HeartPulse,
-  Pin,
-  Workflow,
-} from "lucide-react";
-import type { LucideIcon } from "lucide-react";
+import { Trash2, Trash, EllipsisVertical, Loader2, PenLine, HeartPulse, Pin } from "lucide-react";
 import { isWorkspacePinned } from "@/common/utils/pin";
-import { WorkspaceStatusIndicator } from "../WorkspaceStatusIndicator/WorkspaceStatusIndicator";
 import { ArchiveIcon } from "../icons/ArchiveIcon/ArchiveIcon";
 import { WorkspaceTerminalIcon } from "../icons/WorkspaceTerminalIcon/WorkspaceTerminalIcon";
 import {
@@ -238,7 +225,7 @@ function RowActionOverlay(props: {
   );
 }
 
-function getVisualState(opts: {
+interface VisualStateInput {
   awaitingUserQuestion: boolean;
   isInitializing: boolean;
   isRemoving: boolean;
@@ -251,7 +238,9 @@ function getVisualState(opts: {
   isUnread: boolean;
   isSelected: boolean;
   hasError: boolean;
-}): VisualState {
+}
+
+function getVisualState(opts: VisualStateInput): VisualState {
   if (opts.isRemoving || opts.isArchiving) {
     return "hidden";
   }
@@ -261,6 +250,14 @@ function getVisualState(opts: {
   if (opts.awaitingUserQuestion) {
     return "question";
   }
+  // Avoid unread flicker for the currently selected workspace while last-read
+  // timestamps catch up on the next render.
+  // Figma distinguishes idle unseen (ringed dot + primary title) from seen (subtle square + secondary title).
+  return getLiveVisualState(opts) ?? (opts.isUnread && !opts.isSelected ? "idle" : "seen");
+}
+
+/** The dot of a row that works or waits for something, or null when nothing is going on. */
+function getLiveVisualState(opts: VisualStateInput): VisualState | null {
   if (opts.isWorking || opts.isStarting || opts.isInitializing || opts.hasActiveDelegatedWork) {
     return "active";
   }
@@ -270,16 +267,7 @@ function getVisualState(opts: {
   if (opts.isWaitingOnBashMonitor) {
     return "waiting";
   }
-  if (opts.isQueued) {
-    return "queued";
-  }
-  // Avoid unread flicker for the currently selected workspace while last-read
-  // timestamps catch up on the next render.
-  if (opts.isSelected) {
-    return "seen";
-  }
-  // Figma distinguishes idle unseen (ringed dot + primary title) from seen (subtle square + secondary title).
-  return opts.isUnread ? "idle" : "seen";
+  return opts.isQueued ? "queued" : null;
 }
 
 function HeartbeatFallbackIcon(props: { className?: string }) {
@@ -290,151 +278,6 @@ function HeartbeatFallbackIcon(props: { className?: string }) {
       data-testid="heartbeat-icon"
     />
   );
-}
-
-function formatSubAgentCount(count: number, label: "active" | "queued"): string {
-  return `${count} sub-agent${count === 1 ? "" : "s"} ${label}`;
-}
-
-function formatDelegatedActivityText(activity: WorkspaceDelegatedActivity): string | null {
-  const parts: string[] = [];
-  if (activity.activeCount > 0) {
-    if (activity.workflowActiveCount > 0) {
-      parts.push("Workflow running");
-    }
-    parts.push(formatSubAgentCount(activity.activeCount, "active"));
-  } else if (activity.queuedCount > 0) {
-    if (activity.workflowQueuedCount > 0) {
-      parts.push("Workflow queued");
-    }
-    parts.push(formatSubAgentCount(activity.queuedCount, "queued"));
-  }
-
-  if (activity.activeCount > 0 && activity.queuedCount > 0) {
-    parts.push(`${activity.queuedCount} queued`);
-  }
-
-  return parts.length > 0 ? parts.join(" · ") : null;
-}
-
-const EMPTY_WORKFLOW_RUN_IDS: readonly string[] = [];
-
-interface HiddenSubAgentsPresentation {
-  icon: LucideIcon;
-  /** What waits for the user; shown first and brighter than the running work. */
-  attention?: string;
-  text?: string;
-}
-
-/** The status line of a row that folds or hides others: what needs the user, then running work. */
-function formatHiddenSubAgentsPresentation(
-  summary: WorkspaceSubAgentsSummary,
-  ownActiveWorkflowRunIds: readonly string[],
-  getWorkflowRunName?: (runId: string) => string | undefined
-): HiddenSubAgentsPresentation | null {
-  const work = formatHiddenSubAgentsWork(summary, ownActiveWorkflowRunIds, getWorkflowRunName);
-  const attention = [
-    summary.needsYouCount > 0 &&
-      `${summary.needsYouCount} ${summary.needsYouCount === 1 ? "needs" : "need"} you`,
-    summary.failedCount > 0 && `${summary.failedCount} failed`,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-  if (attention === "") return work;
-  return { icon: work?.icon ?? Bot, attention, text: work?.text };
-}
-
-/**
- * Running and queued work of a parent whose sub-agent rows are hidden, styled after the
- * transcript's sub-agent decoration. Workflow and user-owned segments are both
- * rendered when both have activity, since the hidden rows leave no other
- * surface for either; the running family leads.
- */
-function formatHiddenSubAgentsWork(
-  summary: WorkspaceSubAgentsSummary,
-  ownActiveWorkflowRunIds: readonly string[],
-  getWorkflowRunName?: (runId: string) => string | undefined
-): { icon: LucideIcon; text: string } | null {
-  // An own active run without a live worker (between sequential steps, or
-  // before its first worker spawns) is still in progress; count it as running
-  // so a concurrent run's workers cannot make it look finished while its rows
-  // are hidden.
-  const gapRunIds = ownActiveWorkflowRunIds.filter((runId) => !summary.workflowRunIds.has(runId));
-  const runningRunCount = summary.runningWorkflowRunCount + gapRunIds.length;
-
-  let workflowText: string | null = null;
-  if (runningRunCount > 0 || summary.queuedWorkflowRunCount > 0) {
-    // Queued-only runs must not read as running (parallelism limits can park
-    // every worker), mirroring the delegated-status running/queued split.
-    const hasRunningRun = runningRunCount > 0;
-    const verb = hasRunningRun ? "running" : "queued";
-    const runCount = hasRunningRun ? runningRunCount : summary.queuedWorkflowRunCount;
-    // When only gap runs are active, summary.workflowName may belong to a queued run.
-    // Only a single gap run has an unambiguous name.
-    const workflowName =
-      hasRunningRun && summary.runningWorkflowRunCount === 0
-        ? gapRunIds.length === 1
-          ? getWorkflowRunName?.(gapRunIds[0])
-          : undefined
-        : summary.workflowName;
-    // The lone running worker's title is the run's current step; counts only
-    // add signal once several workers or runs are in flight.
-    if (
-      hasRunningRun &&
-      runCount === 1 &&
-      summary.runningWorkflowAgentCount === 1 &&
-      summary.runningWorkflowStepTitle != null
-    ) {
-      const queuedSuffix =
-        summary.queuedWorkflowAgentCount > 0 ? ` · ${summary.queuedWorkflowAgentCount} queued` : "";
-      workflowText = `${workflowName ?? "Workflow"} · ${summary.runningWorkflowStepTitle}${queuedSuffix}`;
-    } else {
-      const base =
-        runCount === 1 ? `${workflowName ?? "Workflow"} ${verb}` : `${runCount} workflows ${verb}`;
-      const agentCount = hasRunningRun
-        ? summary.runningWorkflowAgentCount
-        : summary.queuedWorkflowAgentCount;
-      // Gap-only runs have no countable workers; skip the "(0 agents)" noise.
-      const agentSuffix =
-        agentCount > 0 ? ` (${agentCount} agent${agentCount === 1 ? "" : "s"})` : "";
-      const queuedSuffix =
-        hasRunningRun && summary.queuedWorkflowAgentCount > 0
-          ? ` · ${summary.queuedWorkflowAgentCount} queued`
-          : "";
-      workflowText = `${base}${agentSuffix}${queuedSuffix}`;
-    }
-  }
-
-  let subAgentText: string | null = null;
-  if (summary.runningSubAgentCount > 0) {
-    subAgentText = formatSubAgentCount(summary.runningSubAgentCount, "active");
-    if (summary.queuedSubAgentCount > 0) {
-      subAgentText += ` · ${summary.queuedSubAgentCount} queued`;
-    }
-  } else if (summary.queuedSubAgentCount > 0) {
-    subAgentText = formatSubAgentCount(summary.queuedSubAgentCount, "queued");
-  }
-
-  if (workflowText != null && subAgentText != null) {
-    // Running activity must not hide behind a queued-only family; ties keep
-    // the workflow first as the more specific signal.
-    const subAgentsLead = summary.runningSubAgentCount > 0 && runningRunCount === 0;
-    return subAgentsLead
-      ? { icon: Bot, text: `${subAgentText} · ${workflowText}` }
-      : { icon: Workflow, text: `${workflowText} · ${subAgentText}` };
-  }
-  if (workflowText != null) {
-    return { icon: Workflow, text: workflowText };
-  }
-  if (subAgentText != null) {
-    return { icon: Bot, text: subAgentText };
-  }
-  return null;
-}
-
-function formatWorkflowRunCount(count: number): string {
-  assert(count > 0, "formatWorkflowRunCount requires a positive count");
-  return count === 1 ? "Workflow running" : `${count} workflows running`;
 }
 
 /**
@@ -453,58 +296,6 @@ function formatBashWaitingText(monitorCount: number, exitWakeCount: number): str
       : `Waiting on ${exitWakeCount} background bashes`;
   }
   return null;
-}
-
-function SidebarActivityIndicator(props: {
-  text?: string;
-  /** Shown before the text in the brighter foreground color. */
-  attention?: string;
-  testId: string;
-  icon?: LucideIcon;
-}) {
-  const Icon = props.icon;
-  return (
-    <div
-      className="text-muted flex min-w-0 items-center gap-1.5 text-xs leading-4"
-      data-testid={props.testId}
-    >
-      {Icon != null && <Icon className="h-3 w-3 shrink-0" strokeWidth={1.8} aria-hidden="true" />}
-      {/* Activity texts embed live counts; tabular figures stop width jitter. */}
-      <span className="counter-nums min-w-0 truncate">
-        {props.attention != null && <span className="text-foreground">{props.attention}</span>}
-        {props.attention != null && props.text != null && " · "}
-        {props.text}
-      </span>
-    </div>
-  );
-}
-
-function WorkflowActivityIndicator(props: { workspaceId: string; activeWorkflowRunCount: number }) {
-  const statusText = formatWorkflowRunCount(props.activeWorkflowRunCount);
-
-  return (
-    <SidebarActivityIndicator
-      text={statusText}
-      testId={`workspace-workflow-activity-${props.workspaceId}`}
-    />
-  );
-}
-
-function DelegatedActivityIndicator(props: {
-  workspaceId: string;
-  activity: WorkspaceDelegatedActivity;
-}) {
-  const statusText = formatDelegatedActivityText(props.activity);
-  if (!statusText) {
-    return null;
-  }
-
-  return (
-    <SidebarActivityIndicator
-      text={statusText}
-      testId={`workspace-delegated-activity-${props.workspaceId}`}
-    />
-  );
 }
 
 function QuickArchiveButton(props: {
@@ -1188,38 +979,20 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
   // streaming.
   const bashWaitingText = formatBashWaitingText(activeBashMonitorCount, activeBashExitWakeCount);
   const hasActiveDelegatedWork = (delegatedActivity?.activeCount ?? 0) > 0;
-  const delegatedStatusText = delegatedActivity
-    ? formatDelegatedActivityText(delegatedActivity)
-    : null;
-  const hasDelegatedStatusText = delegatedStatusText != null;
-  const shouldShowWorkflowStatus =
-    hasActiveWorkflowRun && !agentStatus && displayStreamingStatusPhase === null;
-  const shouldShowBashMonitorStatus =
-    bashWaitingText != null &&
-    !agentStatus &&
-    displayStreamingStatusPhase === null &&
-    !shouldShowWorkflowStatus;
-  const hasOwnLiveStatusText =
-    awaitingUserQuestion ||
-    displayStreamingStatusPhase !== null ||
-    isRemoving ||
-    shouldShowWorkflowStatus ||
-    // Own-workspace signals (like workflow status above) outrank delegated text so a
-    // coordinator waiting on an armed monitor still surfaces the watching state.
-    shouldShowBashMonitorStatus;
-  const shouldShowDelegatedStatus = hasDelegatedStatusText && !hasOwnLiveStatusText && !hasError;
-  const hiddenSubAgentsPresentation = hiddenSubAgentsSummary
-    ? formatHiddenSubAgentsPresentation(
-        hiddenSubAgentsSummary,
-        activeWorkflowRunIds ?? EMPTY_WORKFLOW_RUN_IDS,
-        getWorkflowRunName
-      )
-    : null;
-  // With nested rows folded or hidden, the summary outranks the coordinator's own
-  // streaming/todo/bash-monitor status text (the status dot still shows own
-  // work). Questions, deletion, and errors still win.
-  const shouldShowHiddenSubAgentsStatus =
-    hiddenSubAgentsPresentation != null && !awaitingUserQuestion && !isRemoving && !hasError;
+  const rowStatus = getRowStatus({
+    isRemoving,
+    awaitingUserQuestion,
+    hasError,
+    foldedSelectionTitle,
+    hiddenSubAgentsSummary,
+    hasStreamingPhase: displayStreamingStatusPhase !== null,
+    hasAgentStatus: Boolean(agentStatus),
+    activeWorkflowRunIds,
+    activeWorkflowRunCount,
+    bashWaitingText,
+    delegatedActivity,
+    getWorkflowRunName,
+  });
   const hiddenNeedsYou = (hiddenSubAgentsSummary?.needsYouCount ?? 0) > 0;
   const hiddenHasRunning =
     (hiddenSubAgentsSummary?.runningSubAgentCount ?? 0) > 0 ||
@@ -1248,23 +1021,13 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
   const avatarName = isSubAgentRow ? undefined : props.projectBadgeName;
   const isAvatarRow = avatarName != null;
   const showsVisibleStatusDot = isStatusDotVisible(visualState, false, isSubAgentRow);
-  const hasStatusText =
-    foldedSelectionTitle != null ||
-    shouldShowHiddenSubAgentsStatus ||
-    shouldShowDelegatedStatus ||
-    Boolean(agentStatus) ||
-    awaitingUserQuestion ||
-    displayStreamingStatusPhase !== null ||
-    isRemoving ||
-    shouldShowWorkflowStatus ||
-    shouldShowBashMonitorStatus;
   // Keep archiving feedback inline with the title so the row doesn't jump to a
   // two-line layout right before it disappears from the sidebar.
   const shouldShowInlineArchivingStatus = isArchiving === true && !isRemoving;
   // Note: we intentionally render the secondary row even while the workspace is still
   // initializing so users can see early streaming/status information immediately.
-  const hasSecondaryRow = !shouldShowInlineArchivingStatus && hasStatusText;
-  const secondaryStatusDescriptionId = hasSecondaryRow
+  const secondaryStatus = shouldShowInlineArchivingStatus ? null : rowStatus;
+  const secondaryStatusDescriptionId = secondaryStatus
     ? `workspace-status-description-${workspaceId}`
     : undefined;
   const isUnfolded = rowRenderMeta?.isUnfolded === true;
@@ -1683,58 +1446,19 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
               </div>
             )}
           </div>
-          {hasSecondaryRow && (
+          {secondaryStatus && (
             <div
               id={secondaryStatusDescriptionId}
               className="min-w-0"
               data-testid={`workspace-secondary-row-${workspaceId}`}
               data-row-subtitle
             >
-              {isRemoving ? (
-                <div className="text-muted flex min-w-0 items-center gap-1.5 text-xs">
-                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-                  <span className="min-w-0 truncate">Deleting...</span>
-                </div>
-              ) : awaitingUserQuestion ? (
-                <div className="text-muted flex min-w-0 items-center gap-1.5 text-xs leading-4">
-                  <MessageCircleQuestionMark className="h-3 w-3 shrink-0" strokeWidth={1.8} />
-                  <span className="min-w-0 truncate">Xum has a few questions</span>
-                </div>
-              ) : foldedSelectionTitle != null ? (
-                <SidebarActivityIndicator
-                  icon={CornerDownRight}
-                  text={foldedSelectionTitle}
-                  testId={`workspace-folded-selection-${workspaceId}`}
-                />
-              ) : shouldShowHiddenSubAgentsStatus && hiddenSubAgentsPresentation ? (
-                <SidebarActivityIndicator
-                  icon={hiddenSubAgentsPresentation.icon}
-                  attention={hiddenSubAgentsPresentation.attention}
-                  text={hiddenSubAgentsPresentation.text}
-                  testId={`workspace-hidden-subagents-${workspaceId}`}
-                />
-              ) : shouldShowDelegatedStatus && delegatedActivity ? (
-                <DelegatedActivityIndicator
-                  workspaceId={workspaceId}
-                  activity={delegatedActivity}
-                />
-              ) : shouldShowWorkflowStatus ? (
-                <WorkflowActivityIndicator
-                  workspaceId={workspaceId}
-                  activeWorkflowRunCount={activeWorkflowRunCount}
-                />
-              ) : shouldShowBashMonitorStatus ? (
-                <SidebarActivityIndicator
-                  text={bashWaitingText}
-                  testId={`workspace-bash-monitor-activity-${workspaceId}`}
-                />
-              ) : (
-                <WorkspaceStatusIndicator
-                  workspaceId={workspaceId}
-                  fallbackModel={fallbackModel}
-                  isCreating={isInitializing}
-                />
-              )}
+              <RowStatusLine
+                workspaceId={workspaceId}
+                status={secondaryStatus}
+                fallbackModel={fallbackModel}
+                isCreating={isInitializing}
+              />
             </div>
           )}
         </div>
