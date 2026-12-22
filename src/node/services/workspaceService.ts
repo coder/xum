@@ -354,6 +354,7 @@ import {
 } from "@/common/constants/stagedAttachments";
 import { type WorkflowRunRecord, type WorkflowRunStatus } from "@/common/types/workflow";
 import {
+  activeWorkflowRunRefusal,
   hasInProcessWorkflowWork,
   type WorkflowArchiveAdmissionGuard,
 } from "@/node/services/workflows/workflowArchiveAdmission";
@@ -554,7 +555,6 @@ import {
   type WorkspaceLiveActivity,
 } from "@/node/services/taskWorkspaceSeam";
 import {
-  activeWorkflowRunRefusal,
   findWorkspaceEntry,
   rollupCreatorOf,
   stillRunningRefusal,
@@ -1308,6 +1308,16 @@ function buildArchiveLossyUntrackedFilesConfirmation(
   return {
     kind: "confirm-lossy-untracked-files",
     paths: normalizedPaths,
+  };
+}
+
+function archivePreflightResult(loss: ArchiveCascadePreflight): ArchivePreflightResult {
+  const { targetPaths, subagents } = loss;
+  if (targetPaths.length === 0 && subagents.length === 0) return { kind: "ready" };
+  return {
+    kind: "confirm-lossy-untracked-files",
+    paths: targetPaths,
+    ...(subagents.length > 0 ? { subagents } : {}),
   };
 }
 
@@ -11731,26 +11741,29 @@ export class WorkspaceService
     } catch (error) {
       return Err(`Failed to preflight archive: ${getErrorMessage(error)}`);
     }
-    return this.previewArchiveLoss(workspaceId, options?.worktreeArchiveBehaviorOverride);
+    const loss = await this.previewArchiveLoss(
+      workspaceId,
+      options?.worktreeArchiveBehaviorOverride
+    );
+    return loss.success
+      ? Ok(archivePreflightResult({ targetPaths: loss.data, subagents: [] }))
+      : Err(loss.error);
   }
 
+  /** The untracked files that this workspace's own snapshot archive would lose. */
   private async previewArchiveLoss(
     workspaceId: string,
     worktreeArchiveBehavior = this.getWorktreeArchiveBehavior()
-  ): Promise<Result<ArchivePreflightResult>> {
+  ): Promise<Result<string[]>> {
     try {
       const workspace = this.config.findWorkspace(workspaceId);
       if (!workspace) {
         return Err(this.workspaceNotFoundError());
       }
-
-      const snapshotBehaviorEnabled = this.isSnapshotArchiveEligibilityMutationSensitive(
-        workspaceId,
-        worktreeArchiveBehavior
-      );
-
-      if (!snapshotBehaviorEnabled) {
-        return Ok({ kind: "ready" as const });
+      if (
+        !this.isSnapshotArchiveEligibilityMutationSensitive(workspaceId, worktreeArchiveBehavior)
+      ) {
+        return Ok([]);
       }
 
       const metadataResult = await this.aiService.getWorkspaceMetadata(workspaceId);
@@ -11762,20 +11775,10 @@ export class WorkspaceService
       if (isWorktreeRuntime(metadata.runtimeConfig)) {
         await this.backfillStagedAttachmentMirrorBeforeSnapshot(workspaceId, metadata);
       }
-
-      const confirmationResult = await this.getArchiveUntrackedFilesConfirmation({
+      return await this.getCurrentArchiveUntrackedPaths({
         workspaceId,
         workspaceMetadata: metadata,
       });
-      if (!confirmationResult.success) {
-        return Err(confirmationResult.error);
-      }
-
-      if (confirmationResult.data) {
-        return Ok(confirmationResult.data);
-      }
-
-      return Ok({ kind: "ready" as const });
     } catch (error) {
       return Err(`Failed to preflight archive: ${getErrorMessage(error)}`);
     }
@@ -12020,17 +12023,6 @@ export class WorkspaceService
       }
     }
     return Ok(release);
-  }
-
-  private acquireArchiveGate(
-    targets: string | readonly string[],
-    options: ArchiveWorkspaceOptions | undefined
-  ): Promise<StructuralMutationGate> {
-    return this.acquireStructuralMutationGate(
-      targets,
-      ARCHIVE_OWN_ACTIVITY_POLICY,
-      options?.acknowledgedUnknownProcessRecords
-    );
   }
 
   private async getMutationBackgroundProcessBlockers(
@@ -12300,18 +12292,9 @@ export class WorkspaceService
     if (descendants.some((descendant) => descendant.active)) {
       return Err(ACTIVE_DESCENDANT_ARCHIVE_ERROR);
     }
-    return this.previewCascadeLoss(workspaceId, descendants, worktreeArchiveBehavior);
-  }
-
-  private async previewCascadeLoss(
-    workspaceId: string,
-    descendants: readonly WorkspaceRemovalDescendant[],
-    worktreeArchiveBehavior: WorktreeArchiveBehavior
-  ): Promise<Result<ArchiveCascadePreflight>> {
-    const subagents: ArchiveCascadePreflight["subagents"] = [];
-    for (const descendant of descendants) {
-      const label = `sub-agent ${descendant.title} (${descendant.workspaceId})`;
-      if (worktreeArchiveBehavior === "delete") {
+    if (worktreeArchiveBehavior === "delete") {
+      for (const descendant of descendants) {
+        const label = `sub-agent ${descendant.title} (${descendant.workspaceId})`;
         const metadata = await this.aiService.getWorkspaceMetadata(descendant.workspaceId);
         if (!metadata.success) return Err(`Cannot archive ${label}: ${metadata.error}`);
         if (archiveDeletesManagedWorktree(metadata.data, worktreeArchiveBehavior)) {
@@ -12319,27 +12302,25 @@ export class WorkspaceService
             `Worktree archive behavior is set to "Delete checkout", which would irreversibly delete the checkout of ${label} without user confirmation. Ask the user to archive this workspace manually or switch the archive behavior to "Keep" or "Snapshot".`
           );
         }
-        continue;
-      }
-      const preflight = await this.previewArchiveLoss(
-        descendant.workspaceId,
-        worktreeArchiveBehavior
-      );
-      if (!preflight.success) return Err(`Cannot archive ${label}: ${preflight.error}`);
-      if (preflight.data.kind === "confirm-lossy-untracked-files") {
-        subagents.push({
-          workspaceId: descendant.workspaceId,
-          title: descendant.title,
-          paths: preflight.data.paths,
-        });
       }
     }
+    return this.previewCascadeLoss(workspaceId, descendants, worktreeArchiveBehavior);
+  }
+
+  /** The untracked files that the snapshot archives of a whole cascade would lose. */
+  private async previewCascadeLoss(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[],
+    worktreeArchiveBehavior: WorktreeArchiveBehavior
+  ): Promise<Result<ArchiveCascadePreflight>> {
+    const subagents: ArchiveCascadePreflight["subagents"] = [];
+    for (const { workspaceId: id, title } of descendants) {
+      const loss = await this.previewArchiveLoss(id, worktreeArchiveBehavior);
+      if (!loss.success) return Err(`Cannot archive sub-agent ${title} (${id}): ${loss.error}`);
+      if (loss.data.length > 0) subagents.push({ workspaceId: id, title, paths: loss.data });
+    }
     const target = await this.previewArchiveLoss(workspaceId, worktreeArchiveBehavior);
-    if (!target.success) return Err(target.error);
-    return Ok({
-      targetPaths: target.data.kind === "confirm-lossy-untracked-files" ? target.data.paths : [],
-      subagents,
-    });
+    return target.success ? Ok({ targetPaths: target.data, subagents }) : Err(target.error);
   }
 
   /**
@@ -12351,35 +12332,23 @@ export class WorkspaceService
   async preflightArchiveWithSubagents(
     workspaceId: string
   ): Promise<Result<ArchivePreflightResult>> {
-    const worktreeArchiveBehavior = this.getWorktreeArchiveBehavior();
     const descendants = this.listUnarchivedDescendants(workspaceId);
     const runningSubagents = descendants
       .filter((descendant) => descendant.active)
       .map(({ workspaceId: id, title }) => ({ workspaceId: id, title }));
-    const running = runningSubagents.length > 0 ? { runningSubagents } : {};
-    const workflowRefusal = await this.archiveWorkflowRefusal(workspaceId, descendants);
-    if (workflowRefusal != null) return Err(workflowRefusal);
-    // A "delete" archive snapshots nothing, and the cascade preflight refuses it for the
-    // model-facing caller only.
-    if (worktreeArchiveBehavior === "delete" || descendants.length === 0) {
-      const own = await this.previewArchiveLoss(workspaceId, worktreeArchiveBehavior);
-      return own.success ? Ok({ ...own.data, ...running }) : own;
+    if (runningSubagents.length > 0) {
+      const workflowRefusal = await this.archiveWorkflowRefusal(workspaceId, descendants);
+      if (workflowRefusal != null) return Err(workflowRefusal);
     }
-    const cascade = await this.previewCascadeLoss(
+    const loss = await this.previewCascadeLoss(
       workspaceId,
       descendants,
-      worktreeArchiveBehavior
+      this.getWorktreeArchiveBehavior()
     );
-    if (!cascade.success) return Err(cascade.error);
-    const { targetPaths, subagents } = cascade.data;
-    if (targetPaths.length === 0 && subagents.length === 0) {
-      return Ok({ kind: "ready", ...running });
-    }
+    if (!loss.success) return Err(loss.error);
     return Ok({
-      kind: "confirm-lossy-untracked-files",
-      paths: targetPaths,
-      subagents,
-      ...running,
+      ...archivePreflightResult(loss.data),
+      ...(runningSubagents.length > 0 ? { runningSubagents } : {}),
     });
   }
 
@@ -12660,12 +12629,14 @@ export class WorkspaceService
     // The tree's stop ends sub-agents and delegated turns. A workspace that task(kind: "workspace")
     // created can also stream a turn its user started.
     const config = this.config.loadConfigOrDefault();
-    const created = listActive().filter(
-      ({ workspaceId: id }) => findWorkspaceEntry(config, id)?.workspace.parentWorkspaceId == null
+    const streamingCreated = listActive().filter(
+      ({ workspaceId: id }) =>
+        this.aiService.isStreaming(id) &&
+        findWorkspaceEntry(config, id)?.workspace.parentWorkspaceId == null
     );
     await Promise.all(
-      created.map((descendant) =>
-        this.interruptForArchive(descendant.workspaceId, TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS)
+      streamingCreated.map(({ workspaceId: id }) =>
+        this.interruptForArchive(id, TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS)
       )
     );
     return stillRunningRefusal(listActive(), "archived");
@@ -12683,14 +12654,15 @@ export class WorkspaceService
   }
 
   /** Why the user's archive must not stop this tree: see activeWorkflowRunRefusal. */
-  private async archiveWorkflowRefusal(
+  private archiveWorkflowRefusal(
     workspaceId: string,
     descendants: readonly WorkspaceRemovalDescendant[]
   ): Promise<string | undefined> {
-    const integration = this.agentTaskIntegration;
-    if (integration == null || !descendants.some((descendant) => descendant.active)) return;
-    return await activeWorkflowRunRefusal(workspaceId, descendants, (id) =>
-      integration.hasActiveTopLevelWorkflowRunsForWorkspace(id)
+    return activeWorkflowRunRefusal(
+      workspaceId,
+      descendants,
+      async (id) =>
+        (await this.agentTaskIntegration?.hasActiveTopLevelWorkflowRunsForWorkspace(id)) === true
     );
   }
 
@@ -13072,7 +13044,11 @@ export class WorkspaceService
         )
       ) {
         if (options?.mutationGateHeld !== true) {
-          const gate = await this.acquireArchiveGate(workspaceId, options);
+          const gate = await this.acquireStructuralMutationGate(
+            workspaceId,
+            ARCHIVE_OWN_ACTIVITY_POLICY,
+            options?.acknowledgedUnknownProcessRecords
+          );
           if (!gate.success) return { ...gate, error: `Cannot archive workspace: ${gate.error}` };
           releaseMutationGate = gate.data;
         }

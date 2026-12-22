@@ -185,7 +185,6 @@ import {
 import { readPlanFile } from "@/node/utils/runtime/helpers";
 import { resolvePlanFileLocation } from "@/node/utils/runtime/planLocation";
 import {
-  activeWorkflowRunRefusal,
   buildConfigCreatorTree,
   coerceNonEmptyString,
   getTaskDepthFromConfig,
@@ -198,6 +197,7 @@ import {
   rowSupersedes,
   stillRunningRefusal,
 } from "@/node/services/taskUtils";
+import { activeWorkflowRunRefusal } from "@/node/services/workflows/workflowArchiveAdmission";
 import { validateWorkspaceName } from "@/common/utils/validation/workspaceValidation";
 import { stripTrailingSlashes } from "@/node/utils/pathUtils";
 import { isErrnoException } from "@/node/utils/fs";
@@ -15823,8 +15823,9 @@ export class TaskService implements AgentTaskIntegration {
       await this.sweepEndedWorkflowRunTasks(options.workflowRunId);
     }
 
-    // Free slots and start any queued tasks (best-effort).
-    await this.maybeStartQueuedTasks();
+    // Best-effort, and not awaited: a queued task that takes a freed slot can prepare its checkout
+    // for minutes, and an archive that stops a tree would hold that tree's locks meanwhile.
+    this.scheduleMaybeStartQueuedTasks();
 
     if (stopsReleasedError != null) throw stopsReleasedError.error;
     return interruptedTaskIds;

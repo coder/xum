@@ -4048,11 +4048,7 @@ export class WorkspaceTurnManager {
     return false;
   }
 
-  /**
-   * An archive keeps the disposable workspaces it covers. It also holds the task-tree lock their
-   * removal takes: a removal that waited for it would stall the stop inside the archive, then
-   * delete what was just archived.
-   */
+  /** Whether an archive covers the workspace, now or already: it then keeps a disposable one. */
   private isKeptByArchive(workspaceId: string): boolean {
     const config = this.config.loadConfigOrDefault();
     const row = findWorkspaceEntry(config, workspaceId)?.workspace;
@@ -4067,7 +4063,6 @@ export class WorkspaceTurnManager {
     record: WorkspaceTurnTaskHandleRecord
   ): Promise<void> {
     if (!record.disposableWorkspace) return;
-    if (this.isKeptByArchive(record.workspaceId)) return;
     // Forward instead of deleting while another live same-owner turn still
     // targets this workspace. Every caller invokes cleanup only after
     // persisting this record's terminal status, which makes the candidate
@@ -4089,11 +4084,22 @@ export class WorkspaceTurnManager {
       });
       return;
     }
+    // An archive in progress holds the task-tree lock the removal takes, and can be waiting for
+    // this very turn to stop. Behind it, the removal finds the workspace archived and keeps it, or
+    // removes it because the archive refused.
+    if (this.isKeptByArchive(record.workspaceId)) {
+      this.workspaceService.deferWorkspaceCleanup(() => this.removeDisposableWorkspace(record));
+      return;
+    }
+    await this.removeDisposableWorkspace(record);
+  }
+
+  private async removeDisposableWorkspace(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
     try {
       // generate() reads the target's row and checkout: removing it mid-generation fails the patch.
       await this.taskHost.waitForPatchGeneration(record.workspaceId);
       const removeResult = await this.workspaceService.remove(record.workspaceId, true, {
-        // Again under the lock: an archive can have taken it since the check above.
+        // Under the lock, where an archive has either committed or refused.
         beforeRemove: () => Promise.resolve(!this.isKeptByArchive(record.workspaceId)),
       });
       if (!removeResult.success) {

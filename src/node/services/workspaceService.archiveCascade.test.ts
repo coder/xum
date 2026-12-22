@@ -627,6 +627,43 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     }
   });
 
+  test("a workflow run that starts a step agent while the archive takes its gate refuses it", async () => {
+    spyOn(a.taskService, "hasActiveTopLevelWorkflowRunsForWorkspace").mockImplementation((id) =>
+      Promise.resolve(id === childId && a.streams.has(grandchildId))
+    );
+    const useLeases = workspaceUseLeasesFor(a.config);
+    const acquireGate = useLeases.acquireMutationGate.bind(useLeases);
+    spyOn(useLeases, "acquireMutationGate").mockImplementation(async (...args) => {
+      await setRunning([grandchildId]);
+      return await acquireGate(...args);
+    });
+
+    const result = await archiveAsUser(a, rootId);
+
+    expect(result.success).toBe(false);
+    expect([...a.streams]).toEqual([grandchildId]);
+    expect(findWorkspaceInConfig(a.config, grandchildId)?.taskStatus).toBe("running");
+  });
+
+  // The stop frees a slot. The queued sub-agent that takes it can prepare its checkout for minutes.
+  test.each([
+    ["an idle", []],
+    ["a streaming", [rootId]],
+  ] as const)(
+    "a user archive of %s workspace does not wait for a queued sub-agent's launch",
+    async (_kind, streaming) => {
+      await setRunning([childId]);
+      for (const id of streaming) a.streams.add(id);
+      const launch = Promise.withResolvers<void>();
+      spyOn(a.taskService, "maybeStartQueuedTasks").mockReturnValue(launch.promise);
+
+      const result = await archiveAsUser(a, rootId);
+      launch.resolve();
+
+      expect(result).toEqual({ success: true, data: { kind: "archived" } });
+    }
+  );
+
   test("a user archive refuses when a sub-agent does not stop, archiving nothing", async () => {
     await setRunning([childId, grandchildId]);
     a.unstoppable.add(childId);
@@ -827,6 +864,33 @@ describe("archiving a creator cascades over the workspaces its tasks created", (
       expect(findWorkspaceInConfig(backend.config, id)?.archivedAt).toBeDefined();
       expect(await exists(checkoutsById.get(id)!)).toBe(true);
     }
+  });
+
+  test("a disposable workspace whose turn a refused archive stopped is removed", async () => {
+    const { taskHandleStore } = workspaceTurnManagerInternals(backend.taskService);
+    await taskHandleStore.upsertWorkspaceTurn(
+      workspaceTurnRecord(creatorId, createdId, "wst_disposable", "running", {
+        createdWorkspace: true,
+        disposableWorkspace: true,
+      })
+    );
+    await backend.config.editConfig((config) => {
+      const project = [...config.projects.values()][0];
+      project.workspaces = project.workspaces.filter((row) => row.id !== createdChildId);
+      project.workspaces.find((row) => row.id === otherId)!.creatorWorkspaceId = creatorId;
+      return config;
+    });
+    backend.streams.add(createdId);
+    backend.streams.add(otherId);
+    backend.unstoppable.add(otherId);
+
+    const result = await archiveAsUser(backend, creatorId);
+
+    expect(result.success).toBe(false);
+    // The removal waited for the archive's lock, so it runs before this one gets it.
+    await backend.taskService.withTaskTreeLifecycleLock(creatorId, () => Promise.resolve());
+    expect(findWorkspaceInConfig(backend.config, createdId)).toBeUndefined();
+    expect(findWorkspaceInConfig(backend.config, creatorId)).toBeDefined();
   });
 
   test("a user archive stops a turn the user started in a created workspace", async () => {
