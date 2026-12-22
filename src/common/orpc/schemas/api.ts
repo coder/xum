@@ -1519,9 +1519,14 @@ const ArchiveLossyUntrackedFilesConfirmationSchema = z.object({
     .optional(),
 });
 
+/** The descendants the user's archive stops first. Preflight only: an archive result has none. */
+const runningSubagents = z
+  .array(z.object({ workspaceId: z.string(), title: z.string() }))
+  .optional();
+
 const ArchivePreflightResultSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("ready") }),
-  ArchiveLossyUntrackedFilesConfirmationSchema,
+  z.object({ kind: z.literal("ready"), runningSubagents }),
+  ArchiveLossyUntrackedFilesConfirmationSchema.extend({ runningSubagents }),
 ]);
 
 const ArchiveWorkspaceResultSchema = z.discriminatedUnion("kind", [

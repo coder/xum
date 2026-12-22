@@ -931,8 +931,14 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
 
       // Shift skips the force dialog, not the unknown-process acknowledgment.
       // Do not retry after a cancelled acknowledgment or a changed process state.
-      // Shift still acknowledges the descendant scope that the backend reports.
-      if (!result.success && options?.bypassForceConfirm && !result.backgroundProcesses?.length) {
+      // Shift still acknowledges the descendant scope that the backend reports, but not while one
+      // of them runs: deleting would stop it, so the dialog must say so first.
+      if (
+        !result.success &&
+        options?.bypassForceConfirm &&
+        !result.backgroundProcesses?.length &&
+        !result.descendants?.some((descendant) => descendant.active)
+      ) {
         result = await confirmAndRemoveWorkspace({
           removeWorkspace,
           confirm: confirmDialog,

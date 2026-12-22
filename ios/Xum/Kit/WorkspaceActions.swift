@@ -91,13 +91,24 @@ struct WorkspaceActions: RPCClient {
         return .archived
     }
 
-    enum Preflight: Equatable { case ready, lossy(JSONValue) }
+    /// What to confirm before an archive.
+    struct Preflight: Equatable {
+        /// The server's `confirm-lossy-untracked-files` reply, without its running sub-agents: a
+        /// retry compares it with the files the user accepted.
+        var lossy: JSONValue?
+        /// The titles of the sub-agents that still run, which the archive stops first.
+        var runningSubagents: [String] = []
+
+        static let ready = Preflight()
+    }
 
     /// WorkspaceContext.preflightArchiveWorkspace: asks before anything is archived.
     func preflightArchive(_ workspaceId: String) async throws -> Preflight {
         let r = try await call("workspace/preflightArchive", ["workspaceId": .string(workspaceId)])
-        if r["data"]?["kind"]?.string == "confirm-lossy-untracked-files", let data = r["data"] { return .lossy(data) }
-        return .ready
+        guard var data = r["data"]?.object else { return .ready }
+        let running = data.removeValue(forKey: "runningSubagents")?.array ?? []
+        return Preflight(lossy: data["kind"]?.string == "confirm-lossy-untracked-files" ? .object(data) : nil,
+                         runningSubagents: running.compactMap { $0["title"]?.string })
     }
 
     struct RemoveResult: Equatable {

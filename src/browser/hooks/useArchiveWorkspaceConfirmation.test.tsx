@@ -198,6 +198,62 @@ describe("useArchiveWorkspaceConfirmation", () => {
     expect(archiveWorkspace.mock.calls).toEqual([[WORKSPACE_ID, undefined]]);
   });
 
+  test("confirms stopping running sub-agents, then archives without an acknowledgement", async () => {
+    const { view, request, confirm, archiveWorkspace } = setup({
+      preflightArchiveWorkspace: mock(() =>
+        Promise.resolve({
+          success: true,
+          data: {
+            kind: "ready" as const,
+            runningSubagents: [
+              { workspaceId: "sub-1", title: "Verifier" },
+              { workspaceId: "sub-2", title: "Builder" },
+            ],
+          },
+        })
+      ),
+    });
+
+    await request();
+
+    const modal = view.result.current.modalProps;
+    expect(modal.isOpen).toBe(true);
+    expect(modal.description).toContain("Verifier, Builder");
+    // Nothing streams in the workspace itself, so the dialog must not claim it does.
+    expect(modal.title).not.toContain("streaming");
+    expect(archiveWorkspace).not.toHaveBeenCalled();
+
+    await confirm();
+
+    expect(archiveWorkspace.mock.calls).toEqual([[WORKSPACE_ID, undefined]]);
+    expect(view.result.current.modalProps.isOpen).toBe(false);
+  });
+
+  test("one dialog covers a stream, running sub-agents and untracked files", async () => {
+    const { view, request } = setup({
+      isStreaming: () => true,
+      preflightArchiveWorkspace: mock(() =>
+        Promise.resolve({
+          success: true,
+          data: {
+            ...lossy(["a.txt"]).data,
+            runningSubagents: Array.from({ length: 12 }, (_, i) => ({
+              workspaceId: `sub-${i}`,
+              title: `agent-${i}`,
+            })),
+          },
+        })
+      ),
+    });
+
+    await request();
+
+    const modal = view.result.current.modalProps;
+    expect(modal.description).toContain("agent-9 (+2 more)");
+    expect(modal.warning?.split("\n\n")).toHaveLength(3);
+    expect(modal.warning).toContain("a.txt");
+  });
+
   test("falls back to a generic streaming title when the workspace has no display title", async () => {
     const { view, request } = setup({ isStreaming: () => true, getDisplayTitle: () => "" });
 

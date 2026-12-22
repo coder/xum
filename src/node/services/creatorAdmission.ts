@@ -75,7 +75,7 @@ function findParentRow(
 }
 
 /** The first pendingArchive marker of a live owner on the row or its creator chain. */
-function liveArchiveMarkerOnCreatorChain(
+export function liveArchiveMarkerOnCreatorChain(
   config: AdmissionConfig,
   start: AdmissionRow
 ): NonNullable<AdmissionRow["pendingArchive"]> | undefined {

@@ -2156,6 +2156,7 @@ export const router = (authToken?: string) => {
             {
               acknowledgedSubagentUntrackedPaths: input.acknowledgedSubagentUntrackedPaths,
               acknowledgedUnknownProcessRecords: input.acknowledgedUnknownProcessRecords,
+              stopActiveDescendants: true,
             }
           )
         ),

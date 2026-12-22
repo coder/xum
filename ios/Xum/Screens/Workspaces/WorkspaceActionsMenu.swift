@@ -96,8 +96,9 @@ enum WorkspaceDialog: Identifiable {
     case heartbeat(Workspace)
     /// WorkspaceMCPModal: a sheet as well.
     case mcp(Workspace)
-    /// useArchiveWorkspaceConfirmation: untracked files the archive would delete, a live stream, or both.
-    case archive(Workspace, lossy: JSONValue?, streaming: Bool)
+    /// useArchiveWorkspaceConfirmation: untracked files the archive would delete, a live stream,
+    /// running sub-agents (by title), or several of them.
+    case archive(Workspace, lossy: JSONValue?, streaming: Bool, runningSubagents: [String])
     case delete(Workspace)
     /// ForceDeleteModal: the plain removal failed.
     case forceDelete(Workspace, WorkspaceActions.RemoveResult)
@@ -117,7 +118,7 @@ enum WorkspaceDialog: Identifiable {
         case .rename(let w): "rename-\(w.id)"
         case .heartbeat(let w): "heartbeat-\(w.id)"
         case .mcp(let w): "mcp-\(w.id)"
-        case .archive(let w, _, _): "archive-\(w.id)"
+        case .archive(let w, _, _, _): "archive-\(w.id)"
         case .delete(let w): "delete-\(w.id)"
         case .forceDelete(let w, _): "force-\(w.id)"
         case .unknownProcesses(let w, let recovery, _): "unknown-\(w.id)-\(recovery.action)"
@@ -168,10 +169,8 @@ extension AppModel {
         let streaming = list.activity[w.id]?.streaming == true
         do {
             guard let preflight = try await list.preflightArchive(w.id) else { return }
-            if case .lossy(let data) = preflight {
-                show(.archive(w, lossy: data, streaming: streaming), for: list)
-            } else if streaming {
-                show(.archive(w, lossy: nil, streaming: true), for: list)
+            if preflight != .ready || streaming {
+                show(.archive(w, lossy: preflight.lossy, streaming: streaming, runningSubagents: preflight.runningSubagents), for: list)
             } else {
                 await performArchive(w, on: list)
             }
@@ -198,13 +197,14 @@ extension AppModel {
             case .unknownProcesses(let records):
                 show(.unknownProcesses(w, .archive(lossy: confirmation), records), for: list)
             case .needsConfirmation(let data):
-                show(.archive(w, lossy: data, streaming: confirmation == nil && list.activity[w.id]?.streaming == true), for: list)
+                // The sub-agents are archived before the workspace's own files are checked.
+                show(.archive(w, lossy: data, streaming: confirmation == nil && list.activity[w.id]?.streaming == true, runningSubagents: []), for: list)
             case .archived:
                 await list.refresh()
             }
         } catch {
-            if case .lossy(let data)? = try? await list.actions.preflightArchive(w.id), data != confirmation {
-                show(.archive(w, lossy: data, streaming: list.activity[w.id]?.streaming == true), for: list)
+            if let preflight = try? await list.actions.preflightArchive(w.id), let data = preflight.lossy, data != confirmation {
+                show(.archive(w, lossy: data, streaming: list.activity[w.id]?.streaming == true, runningSubagents: preflight.runningSubagents), for: list)
             } else {
                 show(.notice(title: "Couldn't archive", message: error.localizedDescription), for: list)
             }
@@ -348,14 +348,10 @@ struct WorkspaceDialogs: ViewModifier {
                 Text("This permanently removes the workspace, its chat history and its local branch.")
             }
             .alert(forceTitle, isPresented: binding { if case .forceDelete = $0 { true } else { false } }, presenting: forcing) { pending in
-                if pending.1.descendants.contains(where: \.active) {
-                    Button("Close", role: .cancel) {}
-                } else {
-                    Button(pending.1.descendants.isEmpty ? "Force Delete" : "Delete Workspace and Descendants", role: .destructive) {
-                        Task { await model.forceDelete(pending.0, pending.1) }
-                    }
-                    Button("Cancel", role: .cancel) {}
+                Button(pending.1.descendants.isEmpty ? "Force Delete" : "Delete Workspace and Descendants", role: .destructive) {
+                    Task { await model.forceDelete(pending.0, pending.1) }
                 }
+                Button("Cancel", role: .cancel) {}
             } message: { pending in
                 Text(Self.forceMessage(pending.1))
             }
@@ -396,10 +392,10 @@ struct WorkspaceDialogs: ViewModifier {
     }
 
     private var renaming: Workspace? { if case .rename(let w)? = model.workspaceDialog { w } else { nil } }
-    private var archiving: (Workspace, JSONValue?)? { if case .archive(let w, let l, _)? = model.workspaceDialog { (w, l) } else { nil } }
+    private var archiving: (Workspace, JSONValue?)? { if case .archive(let w, let l, _, _)? = model.workspaceDialog { (w, l) } else { nil } }
     private var archiveText: ArchiveConfirmText? {
-        guard case .archive(let w, let l, let s)? = model.workspaceDialog else { return nil }
-        return ArchiveConfirmText(displayTitle: w.displayName, lossy: l, isStreaming: s)
+        guard case .archive(let w, let l, let s, let running)? = model.workspaceDialog else { return nil }
+        return ArchiveConfirmText(displayTitle: w.displayName, lossy: l, isStreaming: s, runningSubagents: running)
     }
     private var heartbeat: Workspace? { if case .heartbeat(let w)? = model.workspaceDialog { w } else { nil } }
     private var mcp: Workspace? { if case .mcp(let w)? = model.workspaceDialog { w } else { nil } }
@@ -412,7 +408,6 @@ struct WorkspaceDialogs: ViewModifier {
 
     private var forceTitle: String {
         guard let r = forcing?.1 else { return "" }
-        if r.descendants.contains(where: \.active) { return "Cannot Delete Workspace" }
         return r.descendants.isEmpty ? "Force Delete Workspace?" : "Delete Workspace and Descendants?"
     }
 
@@ -424,8 +419,9 @@ struct WorkspaceDialogs: ViewModifier {
                          + r.descendants.map { "\($0.title) (\($0.active ? "Active" : "Inactive"))" }.joined(separator: "\n"))
         }
         if r.descendants.contains(where: \.active) {
-            parts.append("Stop the active descendants before deleting this workspace.")
-        } else if !r.descendants.isEmpty {
+            parts.append("Active descendants are still running. Deletion stops them first.")
+        }
+        if !r.descendants.isEmpty {
             parts.append("Deletion permanently removes this workspace and the listed descendants, including their histories and local branches. Uncommitted work can be lost.")
         } else {
             parts.append("Force deletion permanently removes this workspace and its local branch. Uncommitted work and other data can be lost.")

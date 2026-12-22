@@ -20,6 +20,7 @@ import {
 import * as path from "path";
 import { isDeepStrictEqual } from "util";
 import {
+  TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS,
   TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS,
   WORKSPACE_NAME_GENERATION_TIMEOUT_MS,
 } from "@/constants/terminationTimeouts";
@@ -552,7 +553,12 @@ import {
   type WorkspaceHost,
   type WorkspaceLiveActivity,
 } from "@/node/services/taskWorkspaceSeam";
-import { findWorkspaceEntry, rollupCreatorOf } from "@/node/services/taskUtils";
+import {
+  activeWorkflowRunRefusal,
+  findWorkspaceEntry,
+  rollupCreatorOf,
+  stillRunningRefusal,
+} from "@/node/services/taskUtils";
 import {
   isManualUserSupersessionMessage,
   isResetBoundaryMessage,
@@ -1221,8 +1227,9 @@ function archiveTakesMutationGate(
 }
 // #4476: removal stops this backend's own stream, terminals, MCP servers, init hook and background
 // processes itself (it waits for the init). So it ignores those, and its own in-flight one-off
-// commands (#4857): removal never waited for them, and removingWorkspaces refuses new ones.
-const REMOVAL_OWN_ACTIVITY_POLICY = {
+// commands (#4857): removal never waited for them, and removingWorkspaces refuses new ones. The
+// user's archive cascade gates before it stops anything, and each archive then ends its own init.
+const STOPS_OWN_ACTIVITY_POLICY = {
   ignoreKinds: new Set<WorkspaceUseKind>(["turn", "terminal", "editor", "mcp", "init", "exec"]),
   backgroundProcesses: "allow",
 } as const;
@@ -7794,7 +7801,7 @@ export class WorkspaceService
             ]);
             const gate = await this.acquireStructuralMutationGate(
               [...gatedIds],
-              REMOVAL_OWN_ACTIVITY_POLICY,
+              STOPS_OWN_ACTIVITY_POLICY,
               options.acknowledgedUnknownProcessRecords
             );
             if (!gate.success)
@@ -8148,12 +8155,12 @@ export class WorkspaceService
     // Try to remove from runtime (filesystem)
     try {
       // #4476: refuse while another backend uses the workspace (or its shared sub-agents), before
-      // any effect (own activity: see REMOVAL_OWN_ACTIVITY_POLICY). A parent removal already
+      // any effect (own activity: see STOPS_OWN_ACTIVITY_POLICY). A parent removal already
       // holds the gate of its whole tree (#4477, see remove()).
       if (mutationGateHeld !== true) {
         const gate = await this.acquireStructuralMutationGate(
           workspaceId,
-          REMOVAL_OWN_ACTIVITY_POLICY,
+          STOPS_OWN_ACTIVITY_POLICY,
           acknowledgedUnknownProcessRecords
         );
         if (!gate.success)
@@ -11721,7 +11728,17 @@ export class WorkspaceService
       ) {
         return Err(ACTIVE_DESCENDANT_ARCHIVE_ERROR);
       }
+    } catch (error) {
+      return Err(`Failed to preflight archive: ${getErrorMessage(error)}`);
+    }
+    return this.previewArchiveLoss(workspaceId, options?.worktreeArchiveBehaviorOverride);
+  }
 
+  private async previewArchiveLoss(
+    workspaceId: string,
+    worktreeArchiveBehavior = this.getWorktreeArchiveBehavior()
+  ): Promise<Result<ArchivePreflightResult>> {
+    try {
       const workspace = this.config.findWorkspace(workspaceId);
       if (!workspace) {
         return Err(this.workspaceNotFoundError());
@@ -11729,7 +11746,7 @@ export class WorkspaceService
 
       const snapshotBehaviorEnabled = this.isSnapshotArchiveEligibilityMutationSensitive(
         workspaceId,
-        options?.worktreeArchiveBehaviorOverride ?? this.getWorktreeArchiveBehavior()
+        worktreeArchiveBehavior
       );
 
       if (!snapshotBehaviorEnabled) {
@@ -12283,6 +12300,14 @@ export class WorkspaceService
     if (descendants.some((descendant) => descendant.active)) {
       return Err(ACTIVE_DESCENDANT_ARCHIVE_ERROR);
     }
+    return this.previewCascadeLoss(workspaceId, descendants, worktreeArchiveBehavior);
+  }
+
+  private async previewCascadeLoss(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[],
+    worktreeArchiveBehavior: WorktreeArchiveBehavior
+  ): Promise<Result<ArchiveCascadePreflight>> {
     const subagents: ArchiveCascadePreflight["subagents"] = [];
     for (const descendant of descendants) {
       const label = `sub-agent ${descendant.title} (${descendant.workspaceId})`;
@@ -12296,9 +12321,10 @@ export class WorkspaceService
         }
         continue;
       }
-      const preflight = await this.preflightArchive(descendant.workspaceId, {
-        worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
-      });
+      const preflight = await this.previewArchiveLoss(
+        descendant.workspaceId,
+        worktreeArchiveBehavior
+      );
       if (!preflight.success) return Err(`Cannot archive ${label}: ${preflight.error}`);
       if (preflight.data.kind === "confirm-lossy-untracked-files") {
         subagents.push({
@@ -12308,9 +12334,7 @@ export class WorkspaceService
         });
       }
     }
-    const target = await this.preflightArchive(workspaceId, {
-      worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
-    });
+    const target = await this.previewArchiveLoss(workspaceId, worktreeArchiveBehavior);
     if (!target.success) return Err(target.error);
     return Ok({
       targetPaths: target.data.kind === "confirm-lossy-untracked-files" ? target.data.paths : [],
@@ -12321,25 +12345,42 @@ export class WorkspaceService
   /**
    * The user's archive preflight. It adds the untracked files each sub-agent's snapshot archive
    * would lose to the target's own, so one dialog confirms the whole cascade: without them the
-   * archive refuses at the first lossy sub-agent and the user has no way to confirm it.
+   * archive refuses at the first lossy sub-agent and the user has no way to confirm it. It also
+   * names the descendants that still run, because the user's archive stops them.
    */
   async preflightArchiveWithSubagents(
     workspaceId: string
   ): Promise<Result<ArchivePreflightResult>> {
     const worktreeArchiveBehavior = this.getWorktreeArchiveBehavior();
+    const descendants = this.listUnarchivedDescendants(workspaceId);
+    const runningSubagents = descendants
+      .filter((descendant) => descendant.active)
+      .map(({ workspaceId: id, title }) => ({ workspaceId: id, title }));
+    const running = runningSubagents.length > 0 ? { runningSubagents } : {};
+    const workflowRefusal = await this.archiveWorkflowRefusal(workspaceId, descendants);
+    if (workflowRefusal != null) return Err(workflowRefusal);
     // A "delete" archive snapshots nothing, and the cascade preflight refuses it for the
     // model-facing caller only.
-    if (
-      worktreeArchiveBehavior === "delete" ||
-      this.listUnarchivedDescendants(workspaceId).length === 0
-    ) {
-      return await this.preflightArchive(workspaceId);
+    if (worktreeArchiveBehavior === "delete" || descendants.length === 0) {
+      const own = await this.previewArchiveLoss(workspaceId, worktreeArchiveBehavior);
+      return own.success ? Ok({ ...own.data, ...running }) : own;
     }
-    const cascade = await this.preflightArchiveCascade(workspaceId, worktreeArchiveBehavior);
+    const cascade = await this.previewCascadeLoss(
+      workspaceId,
+      descendants,
+      worktreeArchiveBehavior
+    );
     if (!cascade.success) return Err(cascade.error);
     const { targetPaths, subagents } = cascade.data;
-    if (targetPaths.length === 0 && subagents.length === 0) return Ok({ kind: "ready" });
-    return Ok({ kind: "confirm-lossy-untracked-files", paths: targetPaths, subagents });
+    if (targetPaths.length === 0 && subagents.length === 0) {
+      return Ok({ kind: "ready", ...running });
+    }
+    return Ok({
+      kind: "confirm-lossy-untracked-files",
+      paths: targetPaths,
+      subagents,
+      ...running,
+    });
   }
 
   /**
@@ -12502,9 +12543,12 @@ export class WorkspaceService
     if (descendants.length === 0) {
       return await this.archiveUnlocked(workspaceId, acknowledgedUntrackedPaths, options);
     }
-    if (descendants.some((descendant) => descendant.active)) {
+    const stopActiveDescendants = options?.stopActiveDescendants === true;
+    if (!stopActiveDescendants && descendants.some((descendant) => descendant.active)) {
       return Err(ACTIVE_DESCENDANT_ARCHIVE_ERROR);
     }
+    const workflowRefusal = await this.archiveWorkflowRefusal(workspaceId, descendants);
+    if (workflowRefusal != null) return Err(workflowRefusal);
     // One read of each policy for the whole tree, pinned for every archive below.
     const worktreeArchiveBehavior =
       options?.worktreeArchiveBehaviorOverride ?? this.getWorktreeArchiveBehavior();
@@ -12532,7 +12576,11 @@ export class WorkspaceService
     ];
     let gate: StructuralMutationGate;
     try {
-      gate = await this.acquireArchiveGate(targets, options);
+      gate = await this.acquireStructuralMutationGate(
+        targets,
+        stopActiveDescendants ? STOPS_OWN_ACTIVITY_POLICY : ARCHIVE_OWN_ACTIVITY_POLICY,
+        options?.acknowledgedUnknownProcessRecords
+      );
     } catch (error) {
       return Err(`Failed to archive workspace: ${getErrorMessage(error)}`);
     }
@@ -12540,6 +12588,11 @@ export class WorkspaceService
     const archivedDescendantIds: string[] = [];
     const deferredCleanup: Array<() => Promise<void>> = [];
     try {
+      // Only now that the policies and the gate passed: an archive they refuse stops nothing.
+      if (stopActiveDescendants) {
+        const refusal = await this.stopTreeForArchive(workspaceId, descendants);
+        if (refusal != null) return Err(refusal);
+      }
       for (const descendant of descendants) {
         const failure = await this.archiveCascadeDescendant(
           descendant.workspaceId,
@@ -12574,6 +12627,55 @@ export class WorkspaceService
       });
       await this.finishArchiveCascade(archivedDescendantIds, deferredCleanup);
     }
+  }
+
+  /**
+   * Stop what still runs below a workspace the user archives, or say why the archive must not go
+   * on. Runs under the tree's gate, which refuses for reasons that no preflight sees.
+   */
+  private async stopTreeForArchive(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[]
+  ): Promise<string | undefined> {
+    const ids = new Set(descendants.map((descendant) => descendant.workspaceId));
+    const listActive = () =>
+      this.listUnarchivedDescendants(workspaceId).filter(
+        (descendant) => descendant.active && ids.has(descendant.workspaceId)
+      );
+    if (listActive().length === 0) return undefined;
+    // The workspace first, as its Stop button does: its own turn can wait on the sub-agents, and
+    // would otherwise read their stop and work on while they are archived.
+    await this.interruptForArchive(workspaceId, TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS);
+    // That Stop ends sub-agents and delegated turns. A workspace that task(kind: "workspace")
+    // created can also stream a turn its user started.
+    await Promise.all(
+      listActive().map((descendant) =>
+        this.interruptForArchive(descendant.workspaceId, TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS)
+      )
+    );
+    return stillRunningRefusal(listActive(), "archived");
+  }
+
+  /** Bounded, because the archive holds the task-tree lock meanwhile. The caller checks the result. */
+  private async interruptForArchive(workspaceId: string, timeoutMs: number): Promise<void> {
+    const stopped = await raceWithAbortAndTimeout(this.interruptStream(workspaceId), { timeoutMs });
+    if (stopped.kind === "ok" && stopped.value.success) return;
+    log.warn("Stop before an archive did not finish cleanly", {
+      workspaceId,
+      reason: stopped.kind === "ok" && !stopped.value.success ? stopped.value.error : stopped.kind,
+    });
+  }
+
+  /** Why the user's archive must not stop this tree: see activeWorkflowRunRefusal. */
+  private async archiveWorkflowRefusal(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[]
+  ): Promise<string | undefined> {
+    const integration = this.agentTaskIntegration;
+    if (integration == null || !descendants.some((descendant) => descendant.active)) return;
+    return await activeWorkflowRunRefusal(workspaceId, descendants, (id) =>
+      integration.hasActiveTopLevelWorkflowRunsForWorkspace(id)
+    );
   }
 
   private async finishArchiveCascade(

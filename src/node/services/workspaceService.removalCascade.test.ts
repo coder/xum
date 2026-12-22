@@ -11,12 +11,15 @@ import { HistoryService } from "@/node/services/historyService";
 import { WorktreeRuntime } from "@/node/runtime/WorktreeRuntime";
 import type { TaskService } from "@/node/services/taskService";
 import {
+  createAIServiceMocks,
   createTaskServiceStack,
   createTestConfig,
   createTestProject,
   findWorkspaceInConfig,
   saveWorkspaces,
   testTaskSettings,
+  workspaceTurnManagerInternals,
+  workspaceTurnRecord,
 } from "@/node/services/taskService.testHarness";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
@@ -45,11 +48,24 @@ interface Backend {
   config: Config;
   workspaceService: WorkspaceService;
   taskService: TaskService;
+  /** The workspaces that stream; both services read it, and stopping a stream removes its entry. */
+  streams: Set<string>;
+  /** The workspaces whose stream survives its stop. */
+  unstoppable: Set<string>;
 }
 
 function createBackend(config: Config, historyService: HistoryService): Backend {
+  const streams = new Set<string>();
+  const unstoppable = new Set<string>();
+  const isStreaming = mock((workspaceId: string) => streams.has(workspaceId));
+  const stopStream = mock((workspaceId: string) => {
+    if (!unstoppable.has(workspaceId)) streams.delete(workspaceId);
+    return Promise.resolve(Ok(undefined));
+  });
   // Metadata is answered from this backend's Config, as AIService does.
   const aiService = createMockAIService({
+    isStreaming,
+    stopStream,
     getWorkspaceMetadata: mock(async (workspaceId: string) => {
       const metadata = await config.getWorkspaceMetadataById(workspaceId);
       return metadata ? Ok(metadata) : Err(`Workspace metadata not found for ${workspaceId}`);
@@ -58,12 +74,13 @@ function createBackend(config: Config, historyService: HistoryService): Backend 
   const workspaceService = createWorkspaceServiceForTest({ config, historyService, aiService });
   const { taskService } = createTaskServiceStack(config, {
     historyService,
+    aiService: createAIServiceMocks(config, { isStreaming, stopStream }).aiService,
     workspaceService: workspaceService as unknown as WorkspaceHost,
   });
   workspaceService.setAgentTaskIntegration(
     taskService as unknown as Parameters<WorkspaceService["setAgentTaskIntegration"]>[0]
   );
-  return { config, workspaceService, taskService };
+  return { config, workspaceService, taskService, streams, unstoppable };
 }
 
 describe("parent removal cascades over its sub-agent tree across two backends", () => {
@@ -197,6 +214,85 @@ describe("parent removal cascades over its sub-agent tree across two backends", 
       expect(findWorkspaceInConfig(b.config, id)).toBeUndefined();
       expect(await exists(checkouts.get(id)!)).toBe(false);
     }
+  });
+
+  async function setRunning(ids: readonly string[]): Promise<void> {
+    await a.config.editConfig((config) => {
+      for (const row of [...config.projects.values()][0].workspaces) {
+        if (row.id != null && ids.includes(row.id)) row.taskStatus = "running";
+      }
+      return config;
+    });
+    for (const id of ids) a.streams.add(id);
+  }
+
+  test("running sub-agents are stopped, then the tree is removed", async () => {
+    await setRunning([childId, grandchildId]);
+
+    const result = await removeRootWithTree();
+
+    expect(result).toEqual({ success: true, data: undefined });
+    expect([...a.streams]).toEqual([]);
+    for (const id of allIds) {
+      expect(findWorkspaceInConfig(b.config, id)).toBeUndefined();
+      expect(await exists(checkouts.get(id)!)).toBe(false);
+    }
+  });
+
+  test("a running sub-agent the user did not acknowledge refuses the delete and keeps running", async () => {
+    await setRunning([childId, grandchildId]);
+
+    const result = await a.workspaceService.remove(rootId, true, {
+      acknowledgedDescendantIds: [childId],
+    });
+
+    expect(result.success).toBe(false);
+    expect([...a.streams]).toEqual([childId, grandchildId]);
+    for (const id of [childId, grandchildId]) {
+      expect(findWorkspaceInConfig(a.config, id)?.taskStatus).toBe("running");
+    }
+  });
+
+  test("a sub-agent that does not stop refuses the delete with nothing removed", async () => {
+    await setRunning([childId, grandchildId]);
+    a.unstoppable.add(childId);
+
+    const result = await removeRootWithTree();
+
+    expect(result.success ? "" : result.error).toContain(`did not stop in time: ${childId}`);
+    for (const id of allIds) {
+      expect(findWorkspaceInConfig(a.config, id)).toBeDefined();
+      expect(await exists(checkouts.get(id)!)).toBe(true);
+    }
+  });
+
+  // A removal moves the workspaces its tree created up to the next creator, so their turns go on.
+  test("stopping the sub-agents leaves a workspace that one of them created running", async () => {
+    const createdId = "created-cascade";
+    await setRunning([childId]);
+    await a.config.editConfig((config) => {
+      const project = [...config.projects.values()][0];
+      const child = project.workspaces.find((row) => row.id === childId)!;
+      project.workspaces.push({
+        id: createdId,
+        name: createdId,
+        path: `${child.path}-created`,
+        runtimeConfig: child.runtimeConfig,
+        creatorWorkspaceId: childId,
+      });
+      return config;
+    });
+    const { taskHandleStore } = workspaceTurnManagerInternals(a.taskService);
+    await taskHandleStore.upsertWorkspaceTurn(
+      workspaceTurnRecord(childId, createdId, "wst_created", "running", { createdWorkspace: true })
+    );
+    a.streams.add(createdId);
+
+    const result = await removeRootWithTree();
+
+    expect(result.success).toBe(true);
+    expect([...a.streams]).toEqual([createdId]);
+    expect(findWorkspaceInConfig(b.config, createdId)).toBeDefined();
   });
 
   // #5143: Shift-click forces the parent removal together with its acknowledged sub-agents, so

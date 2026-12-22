@@ -83,6 +83,18 @@ struct AppModelRoutingTests {
         #expect(backend.sent("http://b.test/api/workspace/archive") == 0)
     }
 
+    @Test func runningSubagentsAreConfirmedBeforeTheArchive() async throws {
+        let backend = TwoServers()
+        let m = model(backend)
+        let w = try #require(Workspace(json: workspaceJSON("w1")))
+        let archive = Task { await m.requestArchive(w) }
+        await wait { backend.preflightHeld }
+        backend.releasePreflight(#"{"success":true,"data":{"kind":"ready","runningSubagents":[{"workspaceId":"s1","title":"Verifier"}]}}"#)
+        await archive.value
+        #expect(m.workspaceDialog?.id == "archive-w1")
+        #expect(backend.sent("http://a.test/api/workspace/archive") == 0)
+    }
+
     @Test func aLatePreflightAsksNothingOnTheNewServer() async throws {
         let backend = TwoServers()
         let m = model(backend)

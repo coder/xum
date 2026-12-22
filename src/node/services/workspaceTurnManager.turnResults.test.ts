@@ -213,7 +213,7 @@ describe("WorkspaceTurnManager turn results", () => {
 
     patchSettled.resolve();
     await settling;
-    expect(workspaceMocks.remove).toHaveBeenCalledWith("childworkspace", true);
+    expect(workspaceMocks.remove).toHaveBeenCalledWith("childworkspace", true, expect.anything());
   });
 
   test("a turn that creates its target records the target's HEAD before it sends the prompt", async () => {

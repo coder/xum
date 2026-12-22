@@ -10,6 +10,7 @@ import {
   isSshSharedProjectDirRuntime,
   type RuntimeConfig,
 } from "@/common/types/runtime";
+import type { WorkspaceRemovalDescendant } from "@/common/types/workspace";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import { execBuffered } from "@/node/utils/runtime/helpers";
 import { shellQuote } from "@/common/utils/shell";
@@ -275,6 +276,32 @@ export function getTaskDepthFromConfig(
   workspaceId: string
 ): number {
   return creatorDepthOf(buildConfigCreatorTree(config), workspaceId);
+}
+
+/** Why a cascade stops here: these did not stop. Undefined when none is left running. */
+export function stillRunningRefusal(
+  running: readonly WorkspaceRemovalDescendant[],
+  outcome: "archived" | "removed"
+): string | undefined {
+  if (running.length === 0) return undefined;
+  const titles = running.map((descendant) => descendant.title).join(", ");
+  return `These sub-agents did not stop in time: ${titles}. Nothing was ${outcome}; try again.`;
+}
+
+/**
+ * Why a cascade must not stop the running agents of a tree: stopping a workflow's step agent
+ * fails that step, and the run then goes on in a workspace that is archived or removed.
+ */
+export async function activeWorkflowRunRefusal(
+  workspaceId: string,
+  descendants: readonly WorkspaceRemovalDescendant[],
+  hasActiveRuns: (workspaceId: string) => Promise<boolean>
+): Promise<string | undefined> {
+  const tree = [{ workspaceId, title: "this workspace" }, ...descendants];
+  const active = await Promise.all(tree.map((entry) => hasActiveRuns(entry.workspaceId)));
+  const titles = tree.filter((_, i) => active[i]).map((entry) => entry.title);
+  if (titles.length === 0) return undefined;
+  return `A workflow run is still active in ${titles.join(", ")}. Stop the run, then try again.`;
 }
 
 /**

@@ -2376,7 +2376,7 @@ describe("TaskService", () => {
       reportMarkdown: "Recovered final text",
     });
     expect(repaired?.error).toBeUndefined();
-    expect(workspaceMocks.remove).toHaveBeenCalledWith("childworkspace", true);
+    expect(workspaceMocks.remove).toHaveBeenCalledWith("childworkspace", true, expect.anything());
   });
 
   test("correlated stream-end corrects a stale error settlement after self-healed retry", async () => {
@@ -3122,7 +3122,7 @@ describe("TaskService", () => {
       completed.taskService,
       workspaceTurnStreamEndEvent(completed.parentId, "msg_completed", "Done")
     );
-    expect(completedRemove).toHaveBeenCalledWith("childworkspace", true);
+    expect(completedRemove).toHaveBeenCalledWith("childworkspace", true, expect.anything());
 
     const errorRemove = mock((): Promise<Result<void>> => Promise.resolve(Ok(undefined)));
     const failed = await startWorkspaceTurnForTest(rootDir, {
@@ -3136,7 +3136,7 @@ describe("TaskService", () => {
       error: "Provider failed",
       errorType: "authentication",
     });
-    expect(errorRemove).toHaveBeenCalledWith("childworkspace", true);
+    expect(errorRemove).toHaveBeenCalledWith("childworkspace", true, expect.anything());
 
     const interruptedRemove = mock((): Promise<Result<void>> => Promise.resolve(Ok(undefined)));
     const interrupted = await startWorkspaceTurnForTest(rootDir, {
@@ -3148,7 +3148,7 @@ describe("TaskService", () => {
       interrupted.taskService
     ).interruptWorkspaceTurn(interrupted.parentId, "wst_handle");
     expect(interruptResult.success).toBe(true);
-    expect(interruptedRemove).toHaveBeenCalledWith("childworkspace", true);
+    expect(interruptedRemove).toHaveBeenCalledWith("childworkspace", true, expect.anything());
   });
 
   test("markBackgroundWorkNotifyOnTerminal wakes for terminal workspace-turn records", async () => {

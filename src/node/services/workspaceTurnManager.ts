@@ -173,6 +173,7 @@ import { resolveWorkspaceTurnOwners } from "@/node/services/workspaceTurnOwners"
 import { isNonRetryableStreamError } from "@/common/utils/messages/retryEligibility";
 import type { StreamErrorType } from "@/common/types/errors";
 import { isWorkspaceArchived } from "@/common/utils/archive";
+import { liveArchiveMarkerOnCreatorChain } from "@/node/services/creatorAdmission";
 import { DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR } from "@/common/config/worktreeArchiveBehavior";
 import {
   DEFAULT_CODER_ARCHIVE_BEHAVIOR,
@@ -4047,10 +4048,26 @@ export class WorkspaceTurnManager {
     return false;
   }
 
+  /**
+   * An archive keeps the disposable workspaces it covers. It also holds the task-tree lock their
+   * removal takes: a removal that waited for it would stall the stop inside the archive, then
+   * delete what was just archived.
+   */
+  private isKeptByArchive(workspaceId: string): boolean {
+    const config = this.config.loadConfigOrDefault();
+    const row = findWorkspaceEntry(config, workspaceId)?.workspace;
+    if (row == null) return false;
+    return (
+      isWorkspaceArchived(row.archivedAt, row.unarchivedAt) ||
+      liveArchiveMarkerOnCreatorChain(config, row) != null
+    );
+  }
+
   private async cleanupDisposableWorkspaceTurn(
     record: WorkspaceTurnTaskHandleRecord
   ): Promise<void> {
     if (!record.disposableWorkspace) return;
+    if (this.isKeptByArchive(record.workspaceId)) return;
     // Forward instead of deleting while another live same-owner turn still
     // targets this workspace. Every caller invokes cleanup only after
     // persisting this record's terminal status, which makes the candidate
@@ -4075,7 +4092,10 @@ export class WorkspaceTurnManager {
     try {
       // generate() reads the target's row and checkout: removing it mid-generation fails the patch.
       await this.taskHost.waitForPatchGeneration(record.workspaceId);
-      const removeResult = await this.workspaceService.remove(record.workspaceId, true);
+      const removeResult = await this.workspaceService.remove(record.workspaceId, true, {
+        // Again under the lock: an archive can have taken it since the check above.
+        beforeRemove: () => Promise.resolve(!this.isKeptByArchive(record.workspaceId)),
+      });
       if (!removeResult.success) {
         log.error("Workspace turn cleanup: failed to remove disposable workspace", {
           handleId: record.handleId,

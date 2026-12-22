@@ -185,6 +185,7 @@ import {
 import { readPlanFile } from "@/node/utils/runtime/helpers";
 import { resolvePlanFileLocation } from "@/node/utils/runtime/planLocation";
 import {
+  activeWorkflowRunRefusal,
   buildConfigCreatorTree,
   coerceNonEmptyString,
   getTaskDepthFromConfig,
@@ -195,6 +196,7 @@ import {
   findWorkspaceEntry,
   markChildGoalPauseOwed,
   rowSupersedes,
+  stillRunningRefusal,
 } from "@/node/services/taskUtils";
 import { validateWorkspaceName } from "@/common/utils/validation/workspaceValidation";
 import { stripTrailingSlashes } from "@/node/utils/pathUtils";
@@ -19598,10 +19600,16 @@ export class TaskService implements AgentTaskIntegration {
         return Err("The acknowledged descendant scope does not match this workspace.");
       }
     }
-    // Check the full scope before removal. Force does not grant consent to stop children.
+    // Only now that the whole scope is acknowledged: a refused scope stops nothing.
     if (descendants.some((descendant) => descendant.active)) {
-      return Err("Stop active descendant sub-agents before removing this workspace.");
+      const refusal =
+        (await activeWorkflowRunRefusal(workspaceId, descendants, (id) =>
+          this.hasActiveTopLevelWorkflowRunsForWorkspace(id)
+        )) ?? (await this.stopRemovalDescendants(workspaceId, current));
+      if (refusal != null) return Err(refusal);
     }
+    // The acknowledged list, never a new one: a sub-agent that another backend added while these
+    // stopped is outside the scope the user confirmed, and refuses the workspace's own removal.
     const warnings: WorkspaceRemoveWarning[] = [];
     for (const descendant of descendants) {
       const failure = (error: string) =>
@@ -19628,6 +19636,37 @@ export class TaskService implements AgentTaskIntegration {
       }
     }
     return { ...Ok(undefined), ...(warnings.length > 0 ? { warnings } : {}) };
+  }
+
+  /**
+   * Stop the sub-agents a removal takes with it, or say which did not stop. Each stop of a direct
+   * child covers its subtree. A workspace that one of them created keeps running: the removal
+   * keeps it and moves it up, so the wider tree Stop would end work that stays.
+   */
+  private async stopRemovalDescendants(
+    workspaceId: string,
+    ids: ReadonlySet<string>
+  ): Promise<string | undefined> {
+    const { childrenByParent } = this.buildAgentTaskIndex(this.config.loadConfigOrDefault());
+    await Promise.all(
+      (childrenByParent.get(workspaceId) ?? []).map(async (taskId) => {
+        // No drain: it could launch a queued sub-agent that a sibling's stop is about to end.
+        const stopped = await this.stopDescendantAgentTaskUnderLifecycleLock(
+          workspaceId,
+          taskId,
+          false
+        );
+        if (stopped.success) return;
+        log.warn("Failed to stop a sub-agent before its removal", { taskId, error: stopped.error });
+      })
+    );
+    this.scheduleMaybeStartQueuedTasks();
+    return stillRunningRefusal(
+      this.listWorkspaceRemovalDescendants(workspaceId).filter(
+        (descendant) => descendant.active && ids.has(descendant.workspaceId)
+      ),
+      "removed"
+    );
   }
 
   private removedAgentTaskTombstonePath(ownerWorkspaceId: string, taskId: string): string {
