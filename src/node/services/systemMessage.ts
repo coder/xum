@@ -143,6 +143,8 @@ function commonXumToolCommandsLine(tools: readonly CommonXumTool[]): string {
 // The event-not-guess sentence: replaying real histories up to a real `sleep 120`-`sleep 1500` call,
 // the next call was such a fixed sleep in 26 of 40 samples on main and 2 of 20 with it (sign test
 // p=0.012 against one main run; polling-prompt autoresearch round 3, 2026-12-16).
+// The archive sentence: archiving a workspace leaves open the ones it started with `xum run` (#8830),
+// so finished ones piled up in the sidebar until the user reminded the agent to clean up.
 // Bash-only prompts say what exists and where, and leave the how to the agent: each `xum tool`
 // command describes itself, so the head names no tool the agent cannot call. Its <memory>
 // section follows it, as the prelude's does in flat mode.
