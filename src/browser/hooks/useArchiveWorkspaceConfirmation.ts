@@ -50,14 +50,23 @@ function didUntrackedPathSetChange(
   return latestKeys.some((key) => !acknowledgedSet.has(key));
 }
 
+type ArchivePreflight = Awaited<ReturnType<WorkspaceContext["preflightArchiveWorkspace"]>>;
+
+/** What a preflight found that the user must confirm. */
+function preflightReasons({ data }: ArchivePreflight) {
+  return {
+    lossy: data?.kind === "confirm-lossy-untracked-files" ? data : undefined,
+    runningSubagents: data?.runningSubagents ?? [],
+  };
+}
+
 function changedLossyFiles(
-  preflight: Awaited<ReturnType<WorkspaceContext["preflightArchiveWorkspace"]>>,
+  preflight: ArchivePreflight,
   acknowledged?: ArchiveLossyUntrackedFilesConfirmation
 ) {
-  if (!preflight.success || preflight.data?.kind !== "confirm-lossy-untracked-files") return;
-  if (didUntrackedPathSetChange(acknowledged ?? NOTHING_ACKNOWLEDGED, preflight.data)) {
-    return preflight.data;
-  }
+  const { lossy } = preflightReasons(preflight);
+  if (!preflight.success || !lossy) return;
+  if (didUntrackedPathSetChange(acknowledged ?? NOTHING_ACKNOWLEDGED, lossy)) return lossy;
 }
 
 function fileAcknowledgement(lossy: ArchiveLossyUntrackedFilesConfirmation) {
@@ -137,7 +146,7 @@ export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConf
         displayTitle: options.getDisplayTitle(workspaceId),
         lossy: changed,
         isStreaming: options.isStreaming(workspaceId),
-        runningSubagents: preflight.data?.runningSubagents ?? [],
+        runningSubagents: preflightReasons(preflight).runningSubagents,
       });
       return;
     }
@@ -163,9 +172,7 @@ export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConf
       return;
     }
 
-    const lossy =
-      preflight.data?.kind === "confirm-lossy-untracked-files" ? preflight.data : undefined;
-    const runningSubagents = preflight.data?.runningSubagents ?? [];
+    const { lossy, runningSubagents } = preflightReasons(preflight);
     if (isStreaming || lossy || runningSubagents.length > 0) {
       // Show a single combined confirmation dialog for all warnings.
       setConfirmation({

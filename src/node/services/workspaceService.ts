@@ -12025,6 +12025,18 @@ export class WorkspaceService
     return Ok(release);
   }
 
+  private acquireArchiveGate(
+    targets: string | readonly string[],
+    options: ArchiveWorkspaceOptions | undefined,
+    own: typeof ARCHIVE_OWN_ACTIVITY_POLICY | typeof STOPS_OWN_ACTIVITY_POLICY
+  ): Promise<StructuralMutationGate> {
+    return this.acquireStructuralMutationGate(
+      targets,
+      own,
+      options?.acknowledgedUnknownProcessRecords
+    );
+  }
+
   private async getMutationBackgroundProcessBlockers(
     workspaceId: string,
     targets: ReadonlySet<string>,
@@ -12491,30 +12503,39 @@ export class WorkspaceService
     }
   }
 
+  /**
+   * Why this caller's archive must not cover what it would. Checked after claiming pendingArchive,
+   * so another backend cannot add a child or side chat between this check and the archive.
+   */
+  private archiveScopeRefusal(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[],
+    options: ArchiveWorkspaceOptions | undefined
+  ): string | undefined {
+    if (options?.singleWorkspaceOnly) {
+      if (descendants.length > 0) {
+        return "Archiving would also archive other workspaces. Review them in the Xum archive dialog.";
+      }
+      if (this.sideChatIdsOf(workspaceId).length > 0) {
+        return "Archiving would discard side chats. Review them in Xum before archiving.";
+      }
+    }
+    return options?.stopActiveDescendants !== true &&
+      descendants.some((descendant) => descendant.active)
+      ? ACTIVE_DESCENDANT_ARCHIVE_ERROR
+      : undefined;
+  }
+
   private async archiveWithDescendantsFenced(
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
   ): Promise<ArchiveWorkspaceResponse> {
     const descendants = this.listUnarchivedDescendants(workspaceId);
-    // Check after claiming pendingArchive so another backend cannot add a child or side chat
-    // between the CLI's scope check and the archive.
-    if (options?.singleWorkspaceOnly) {
-      if (descendants.length > 0) {
-        return Err(
-          "Archiving would also archive other workspaces. Review them in the Xum archive dialog."
-        );
-      }
-      if (this.sideChatIdsOf(workspaceId).length > 0) {
-        return Err("Archiving would discard side chats. Review them in Xum before archiving.");
-      }
-    }
+    const scopeRefusal = this.archiveScopeRefusal(workspaceId, descendants, options);
+    if (scopeRefusal != null) return Err(scopeRefusal);
     if (descendants.length === 0) {
       return await this.archiveUnlocked(workspaceId, acknowledgedUntrackedPaths, options);
-    }
-    const stopActiveDescendants = options?.stopActiveDescendants === true;
-    if (!stopActiveDescendants && descendants.some((descendant) => descendant.active)) {
-      return Err(ACTIVE_DESCENDANT_ARCHIVE_ERROR);
     }
     // One read of each policy for the whole tree, pinned for every archive below.
     const worktreeArchiveBehavior =
@@ -12543,27 +12564,56 @@ export class WorkspaceService
     ];
     let gate: StructuralMutationGate;
     try {
-      gate = await this.acquireStructuralMutationGate(
+      gate = await this.acquireArchiveGate(
         targets,
-        stopActiveDescendants ? STOPS_OWN_ACTIVITY_POLICY : ARCHIVE_OWN_ACTIVITY_POLICY,
-        options?.acknowledgedUnknownProcessRecords
+        options,
+        options?.stopActiveDescendants === true
+          ? STOPS_OWN_ACTIVITY_POLICY
+          : ARCHIVE_OWN_ACTIVITY_POLICY
       );
     } catch (error) {
       return Err(`Failed to archive workspace: ${getErrorMessage(error)}`);
     }
     if (!gate.success) return { ...gate, error: `Cannot archive workspace: ${gate.error}` };
+    return await this.archiveTreeUnderGate({
+      workspaceId,
+      descendants,
+      worktreeArchiveBehavior,
+      acknowledgedUntrackedPaths,
+      options: {
+        ...options,
+        worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
+        coderWorkspaceArchiveBehaviorOverride: coderWorkspaceArchiveBehavior,
+        mutationGateHeld: parentGated,
+      },
+      releaseGate: gate.data,
+    });
+  }
+
+  /**
+   * The cascade itself, once the policies and the tree's gate let it run: an archive they refuse
+   * stops nothing. Releases the gate, then runs what each archive left for after it.
+   */
+  private async archiveTreeUnderGate(tree: {
+    workspaceId: string;
+    descendants: readonly WorkspaceRemovalDescendant[];
+    worktreeArchiveBehavior: WorktreeArchiveBehavior;
+    acknowledgedUntrackedPaths: string[] | undefined;
+    options: ArchiveWorkspaceOptions;
+    releaseGate: () => Promise<void>;
+  }): Promise<ArchiveWorkspaceResponse> {
+    const { workspaceId, descendants, options } = tree;
     const archivedDescendantIds: string[] = [];
     const deferredCleanup: Array<() => Promise<void>> = [];
     try {
-      // Only now that the policies and the gate passed: an archive they refuse stops nothing.
-      if (stopActiveDescendants) {
+      if (options.stopActiveDescendants === true) {
         const refusal = await this.stopTreeForArchive(workspaceId, descendants);
         if (refusal != null) return Err(refusal);
       }
       for (const descendant of descendants) {
         const failure = await this.archiveCascadeDescendant(
           descendant.workspaceId,
-          worktreeArchiveBehavior,
+          tree.worktreeArchiveBehavior,
           options,
           deferredCleanup
         );
@@ -12576,17 +12626,12 @@ export class WorkspaceService
       }
       return await this.archiveUnlocked(
         workspaceId,
-        acknowledgedUntrackedPaths,
-        {
-          ...options,
-          worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
-          coderWorkspaceArchiveBehaviorOverride: coderWorkspaceArchiveBehavior,
-          mutationGateHeld: parentGated,
-        },
+        tree.acknowledgedUntrackedPaths,
+        options,
         deferredCleanup
       );
     } finally {
-      await gate.data().catch((error: unknown) => {
+      await tree.releaseGate().catch((error: unknown) => {
         log.warn("Failed to release the sub-agent tree's mutation gate after archive", {
           workspaceId,
           error: getErrorMessage(error),
@@ -12626,20 +12671,28 @@ export class WorkspaceService
         quietStoppedOwners: true,
       });
     }
-    // The tree's stop ends sub-agents and delegated turns. A workspace that task(kind: "workspace")
-    // created can also stream a turn its user started.
+    await this.interruptStreamingCreatedWorkspaces(listActive());
+    return stillRunningRefusal(listActive(), "archived");
+  }
+
+  /**
+   * A tree's stop ends sub-agents and delegated turns. A workspace that task(kind: "workspace")
+   * created can also stream a turn its user started.
+   */
+  private async interruptStreamingCreatedWorkspaces(
+    active: readonly WorkspaceRemovalDescendant[]
+  ): Promise<void> {
     const config = this.config.loadConfigOrDefault();
-    const streamingCreated = listActive().filter(
+    const created = active.filter(
       ({ workspaceId: id }) =>
         this.aiService.isStreaming(id) &&
         findWorkspaceEntry(config, id)?.workspace.parentWorkspaceId == null
     );
     await Promise.all(
-      streamingCreated.map(({ workspaceId: id }) =>
+      created.map(({ workspaceId: id }) =>
         this.interruptForArchive(id, TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS)
       )
     );
-    return stillRunningRefusal(listActive(), "archived");
   }
 
   /** Whether the Stop took. Bounded, because the archive holds the task-tree lock meanwhile. */
@@ -13044,10 +13097,10 @@ export class WorkspaceService
         )
       ) {
         if (options?.mutationGateHeld !== true) {
-          const gate = await this.acquireStructuralMutationGate(
+          const gate = await this.acquireArchiveGate(
             workspaceId,
-            ARCHIVE_OWN_ACTIVITY_POLICY,
-            options?.acknowledgedUnknownProcessRecords
+            options,
+            ARCHIVE_OWN_ACTIVITY_POLICY
           );
           if (!gate.success) return { ...gate, error: `Cannot archive workspace: ${gate.error}` };
           releaseMutationGate = gate.data;

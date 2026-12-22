@@ -5,6 +5,7 @@ import { getArchivedWorkspacesExpandedKey } from "@/common/constants/storage";
 import type {
   FrontendWorkspaceMetadata,
   WorkspaceRemovalDescendant,
+  WorkspaceRemoveResult,
 } from "@/common/types/workspace";
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import { isMultiProject } from "@/common/utils/multiProject";
@@ -220,6 +221,20 @@ async function fetchSessionCosts(
 /** Whether an optimistic batch has no fresh answer yet (nothing fetched or fetch in flight). */
 function batchLoading(status: OptimisticBatchStatus): boolean {
   return status === "idle" || status === "loading";
+}
+
+/**
+ * Whether Shift-click may answer a refused delete with a forced one. Shift skips the force dialog,
+ * not the unknown-process acknowledgment: no retry after a cancelled acknowledgment or a changed
+ * process state. It acknowledges the descendant scope that the backend reports, but not while one
+ * of them runs: deleting would stop it, so the dialog must say so first.
+ */
+function canForceWithoutDialog(refused: WorkspaceRemoveResult): boolean {
+  return (
+    !refused.success &&
+    !refused.backgroundProcesses?.length &&
+    !refused.descendants?.some((descendant) => descendant.active)
+  );
 }
 
 function isKeptCheckout(row: FrontendWorkspaceMetadata): boolean {
@@ -929,16 +944,7 @@ export const ArchivedWorkspaces: React.FC<ArchivedWorkspacesProps> = ({
       });
       const initialError = result.error;
 
-      // Shift skips the force dialog, not the unknown-process acknowledgment.
-      // Do not retry after a cancelled acknowledgment or a changed process state.
-      // Shift still acknowledges the descendant scope that the backend reports, but not while one
-      // of them runs: deleting would stop it, so the dialog must say so first.
-      if (
-        !result.success &&
-        options?.bypassForceConfirm &&
-        !result.backgroundProcesses?.length &&
-        !result.descendants?.some((descendant) => descendant.active)
-      ) {
+      if (options?.bypassForceConfirm && canForceWithoutDialog(result)) {
         result = await confirmAndRemoveWorkspace({
           removeWorkspace,
           confirm: confirmDialog,

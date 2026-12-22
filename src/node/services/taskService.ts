@@ -4026,6 +4026,9 @@ interface SubAgentStopOutcome {
   reachedTaskIds: readonly string[];
 }
 
+const REMOVAL_SCOPE_CHANGED_ERROR =
+  "The descendant scope changed. Confirm the current descendants before removal.";
+
 /** terminateAllDescendantAgentTasks's options. */
 interface TreeStopOptions {
   /** Keeps the Stop to this workflow run's own tasks. */
@@ -15057,7 +15060,9 @@ export class TaskService implements AgentTaskIntegration {
      * descendants, for a caller that ends no delegated turn (an archive, startup recovery), so it
      * never stops the sub-agents under a turn that keeps running.
      */
-    stopReach: SubAgentStopReach = "sub-agents"
+    stopReach: SubAgentStopReach = "sub-agents",
+    /** Stops nothing when the Stop would reach a sub-agent outside these (a removal's scope). */
+    onlyTaskIds?: ReadonlySet<string>
   ): Promise<Result<SubAgentStopOutcome, string>> {
     const stoppedTaskIds: string[] = [];
     const metadataToEmit = new Set<string>();
@@ -15070,26 +15075,11 @@ export class TaskService implements AgentTaskIntegration {
     // Phase A (global mutex, no stream/network awaits): see terminateAllDescendantAgentTasks.
     try {
       await using _lock = await this.mutex.acquire();
-      const cfg = this.config.loadConfigOrDefault();
-      const entry = findWorkspaceEntry(cfg, taskId);
-      if (!entry?.workspace.parentWorkspaceId) {
-        return Err("Task not found");
-      }
-      const index = this.buildAgentTaskIndex(cfg);
-      if (
-        !this.isDescendantAgentTaskUsingParentById(index.parentById, ancestorWorkspaceId, taskId)
-      ) {
-        return Err("Task is not a descendant of this workspace");
-      }
-
-      reach = subAgentStopReach(cfg, taskId, stopReach);
-      const taskIds = this.listSubAgentStopTaskIds(index, taskId, reach);
+      const selected = this.selectSubAgentStop(ancestorWorkspaceId, taskId, stopReach, onlyTaskIds);
+      if (!selected.success) return Err(selected.error);
+      const { taskIds } = selected.data;
+      reach = selected.data.reach;
       reachedTaskIds = taskIds;
-      taskIds.sort(
-        (left, right) =>
-          this.getTaskDepthFromParentById(index.parentById, right) -
-          this.getTaskDepthFromParentById(index.parentById, left)
-      );
       // Latch the stop for the whole subtree BEFORE any await below: stopStream waits for
       // in-flight tool calls to settle, and one of those tool calls may be the very peer send
       // this stop must invalidate — a bump deferred to the status transition would deadlock
@@ -15175,6 +15165,37 @@ export class TaskService implements AgentTaskIntegration {
     }
     if (drainQueue) await this.maybeStartQueuedTasks();
     return Ok({ stoppedTaskIds, latchedTaskIds: latched, reach, reachedTaskIds });
+  }
+
+  /**
+   * What a Stop of `taskId` ends, deepest first, or why it must end nothing. Synchronous: the
+   * caller latches the result under the mutex before its first await.
+   */
+  private selectSubAgentStop(
+    ancestorWorkspaceId: string,
+    taskId: string,
+    stopReach: SubAgentStopReach,
+    onlyTaskIds: ReadonlySet<string> | undefined
+  ): Result<{ taskIds: string[]; reach: readonly string[] }, string> {
+    const cfg = this.config.loadConfigOrDefault();
+    if (!findWorkspaceEntry(cfg, taskId)?.workspace.parentWorkspaceId) {
+      return Err("Task not found");
+    }
+    const index = this.buildAgentTaskIndex(cfg);
+    if (!this.isDescendantAgentTaskUsingParentById(index.parentById, ancestorWorkspaceId, taskId)) {
+      return Err("Task is not a descendant of this workspace");
+    }
+    const reach = subAgentStopReach(cfg, taskId, stopReach);
+    const taskIds = this.listSubAgentStopTaskIds(index, taskId, reach);
+    if (onlyTaskIds != null && taskIds.some((id) => !onlyTaskIds.has(id))) {
+      return Err(REMOVAL_SCOPE_CHANGED_ERROR);
+    }
+    taskIds.sort(
+      (left, right) =>
+        this.getTaskDepthFromParentById(index.parentById, right) -
+        this.getTaskDepthFromParentById(index.parentById, left)
+    );
+    return Ok({ taskIds, reach });
   }
 
   /**
@@ -19589,7 +19610,7 @@ export class TaskService implements AgentTaskIntegration {
     const acknowledged = new Set(acknowledgedIds);
     const current = new Set(descendants.map((descendant) => descendant.workspaceId));
     if (descendants.some((descendant) => !acknowledged.has(descendant.workspaceId))) {
-      return Err("The descendant scope changed. Confirm the current descendants before removal.");
+      return Err(REMOVAL_SCOPE_CHANGED_ERROR);
     }
     for (const taskId of acknowledged) {
       // Only a durable removal record permits an absent ID during a partial retry.
@@ -19602,13 +19623,8 @@ export class TaskService implements AgentTaskIntegration {
       }
     }
     // Only now that the whole scope is acknowledged: a refused scope stops nothing.
-    if (descendants.some((descendant) => descendant.active)) {
-      const refusal =
-        (await activeWorkflowRunRefusal(workspaceId, descendants, (id) =>
-          this.hasActiveTopLevelWorkflowRunsForWorkspace(id)
-        )) ?? (await this.stopRemovalDescendants(workspaceId, current));
-      if (refusal != null) return Err(refusal);
-    }
+    const refusal = await this.stopRemovalDescendants(workspaceId, descendants);
+    if (refusal != null) return Err(refusal);
     // The acknowledged list, never a new one: a sub-agent that another backend added while these
     // stopped is outside the scope the user confirmed, and refuses the workspace's own removal.
     const warnings: WorkspaceRemoveWarning[] = [];
@@ -19640,33 +19656,44 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * Stop the sub-agents a removal takes with it, or say which did not stop. Each stop of a direct
+   * Stop the sub-agents a removal takes with it, or say why it must not go on. Each stop of a direct
    * child covers its subtree. A workspace that one of them created keeps running: the removal
    * keeps it and moves it up, so the wider tree Stop would end work that stays.
    */
   private async stopRemovalDescendants(
     workspaceId: string,
-    ids: ReadonlySet<string>
+    acknowledged: readonly WorkspaceRemovalDescendant[]
   ): Promise<string | undefined> {
+    if (!acknowledged.some((descendant) => descendant.active)) return undefined;
+    const workflowRefusal = await activeWorkflowRunRefusal(workspaceId, acknowledged, (id) =>
+      this.hasActiveTopLevelWorkflowRunsForWorkspace(id)
+    );
+    if (workflowRefusal != null) return workflowRefusal;
+    const ids = new Set(acknowledged.map((descendant) => descendant.workspaceId));
     const { childrenByParent } = this.buildAgentTaskIndex(this.config.loadConfigOrDefault());
     await Promise.all(
       (childrenByParent.get(workspaceId) ?? []).map(async (taskId) => {
-        if (!ids.has(taskId)) return;
         // No drain: it could launch a queued sub-agent that a sibling's stop is about to end.
         const stopped = await this.stopDescendantAgentTaskUnderLifecycleLock(
           workspaceId,
           taskId,
-          false
+          false,
+          "Task stopped",
+          "sub-agents",
+          ids
         );
         if (stopped.success) return;
         log.warn("Failed to stop a sub-agent before its removal", { taskId, error: stopped.error });
       })
     );
     this.scheduleMaybeStartQueuedTasks();
+    // Another backend can have added a sub-agent meanwhile, which the user did not confirm.
+    const descendants = this.listWorkspaceRemovalDescendants(workspaceId);
+    if (descendants.some((descendant) => !ids.has(descendant.workspaceId))) {
+      return REMOVAL_SCOPE_CHANGED_ERROR;
+    }
     return stillRunningRefusal(
-      this.listWorkspaceRemovalDescendants(workspaceId).filter(
-        (descendant) => descendant.active && ids.has(descendant.workspaceId)
-      ),
+      descendants.filter((descendant) => descendant.active),
       "removed"
     );
   }

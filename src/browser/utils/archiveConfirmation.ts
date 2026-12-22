@@ -14,38 +14,43 @@ function joinTruncated(items: readonly string[]): string {
   return remaining > 0 ? `${displayed} (+${remaining} more)` : displayed;
 }
 
-/** One entry per reason to confirm: what is so now, and what the archive does about it. */
-function archiveConfirmReasons(
-  confirmation: ArchiveConfirmTextInput
-): Array<{ description: string; warning: string }> {
-  const { isStreaming, runningSubagents, lossy } = confirmation;
-  const reasons = [];
-  if (isStreaming) {
-    reasons.push({
-      description: "This workspace is currently streaming a response.",
-      warning: "Archiving will interrupt the active stream.",
-    });
-  }
-  if (runningSubagents.length > 0) {
-    const count =
-      runningSubagents.length === 1
-        ? "1 sub-agent is"
-        : `${runningSubagents.length} sub-agents are`;
-    reasons.push({
-      description: `${count} still running: ${joinTruncated(runningSubagents.map((subagent) => subagent.title))}.`,
-      warning: "Archiving stops them, then archives them with this workspace.",
-    });
-  }
+/** One reason to confirm: what is so now, and what the archive does about it. */
+interface ArchiveConfirmReason {
+  description: string;
+  warning: string;
+}
+
+const STREAMING_REASON: ArchiveConfirmReason = {
+  description: "This workspace is currently streaming a response.",
+  warning: "Archiving will interrupt the active stream.",
+};
+
+function runningSubagentsReason(runningSubagents: RunningSubagents): ArchiveConfirmReason {
+  const count =
+    runningSubagents.length === 1 ? "1 sub-agent is" : `${runningSubagents.length} sub-agents are`;
+  return {
+    description: `${count} still running: ${joinTruncated(runningSubagents.map((subagent) => subagent.title))}.`,
+    warning: "Archiving stops them, then archives them with this workspace.",
+  };
+}
+
+function lossyFilesReason(lossy: ArchiveLossyUntrackedFilesConfirmation): ArchiveConfirmReason {
+  const where = lossy.subagents?.length ? "this workspace or its sub-agents" : "this workspace";
   // The dialog lists each sub-agent's paths under its title.
-  const untrackedPaths = lossy ? flattenLossyPaths(lossy, (subagent) => `${subagent.title}: `) : [];
-  if (untrackedPaths.length > 0) {
-    const where = lossy?.subagents?.length ? "this workspace or its sub-agents" : "this workspace";
-    reasons.push({
-      description: `Archive snapshots cannot preserve untracked files in ${where}.`,
-      warning: `The following files/directories will be permanently deleted and cannot be recovered: ${joinTruncated(untrackedPaths)}`,
-    });
-  }
-  return reasons;
+  const paths = joinTruncated(flattenLossyPaths(lossy, (subagent) => `${subagent.title}: `));
+  return {
+    description: `Archive snapshots cannot preserve untracked files in ${where}.`,
+    warning: `The following files/directories will be permanently deleted and cannot be recovered: ${paths}`,
+  };
+}
+
+function archiveConfirmReasons(confirmation: ArchiveConfirmTextInput): ArchiveConfirmReason[] {
+  const { isStreaming, runningSubagents, lossy } = confirmation;
+  return [
+    ...(isStreaming ? [STREAMING_REASON] : []),
+    ...(runningSubagents.length > 0 ? [runningSubagentsReason(runningSubagents)] : []),
+    ...(lossy ? [lossyFilesReason(lossy)] : []),
+  ];
 }
 
 export interface ArchiveConfirmTextInput {
