@@ -270,6 +270,18 @@ function renderUnknown(value: unknown): string {
 
 const LOG_LEVELS: readonly LogLevel[] = ["error", "warn", "info", "debug"];
 
+/**
+ * What the run has cost, the current message included. That message's usage starts at zero, and
+ * `finished` has the messages before it and the sub-agents: without them, a run that went on in a
+ * new message (after a provider error, a plan or a goal turn) could spend its whole budget again.
+ */
+function costOfRun(
+  finished: ChatUsageDisplay[],
+  current: ChatUsageDisplay | undefined
+): number | undefined {
+  return getTotalCost(sumUsageHistory(current ? [...finished, current] : finished));
+}
+
 async function main(opts: RunOptions, messageArg: string): Promise<number> {
   const keepBackgroundProcesses =
     opts.keepBackgroundProcesses === true ||
@@ -1234,10 +1246,11 @@ async function main(opts: RunOptions, messageArg: string): Promise<number> {
           return;
         }
 
-        if (cost !== undefined && cost > budget) {
+        const runCost = costOfRun(usageHistory, displayUsage);
+        if (runCost !== undefined && runCost > budget) {
           budgetExceeded = true;
-          const msg = `Budget exceeded ($${cost.toFixed(2)} of $${budget.toFixed(2)}) - stopping`;
-          emitJsonLine({ type: "budget-exceeded", spent: cost, budget });
+          const msg = `Budget exceeded ($${runCost.toFixed(2)} of $${budget.toFixed(2)}) - stopping`;
+          emitJsonLine({ type: "budget-exceeded", spent: runCost, budget });
           writeHumanLineClosed(`\n${chalk.yellow(msg)}`);
           stopForBudget();
         }
