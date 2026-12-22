@@ -188,6 +188,30 @@ describe("WorkBudget", () => {
     expect(await level()).toBe("ok");
   });
 
+  test("a record written before budgets could be enforced still loads", async () => {
+    await fs.mkdir(path.dirname(budgetFile()), { recursive: true });
+    const record = {
+      version: 1,
+      limitUsd: 5,
+      startedAtMs: START_MS,
+      deadlineMs: null,
+      baselineUsd: 0,
+    };
+    await fs.writeFile(budgetFile(), JSON.stringify(record));
+    await spend(2);
+    expect(await workBudget().status()).toMatchObject({ spentUsd: 2, limitUsd: 5 });
+    expect(await workBudget().isEnforced()).toBe(false);
+  });
+
+  // `xum run` sends an approved plan as a user message; its --budget still holds.
+  test("a user message does not end a used-up budget that the run enforces", async () => {
+    await workBudget().set({ usd: 5, minutes: null, enforced: true });
+    await spend(5);
+    await workBudget().endIfUsedUp(nowMs + MINUTE_MS);
+    expect(await level()).toBe("used_up");
+    expect(await workBudget().isEnforced()).toBe(true);
+  });
+
   test("a later user message ends a used-up budget; the message that set it does not", async () => {
     const setByMessageAtMs = nowMs;
     nowMs += 1_000;

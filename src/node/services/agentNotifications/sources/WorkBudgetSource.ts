@@ -1,4 +1,4 @@
-import { formatWorkBudgetLine, type WorkBudget } from "@/node/services/workBudget";
+import type { WorkBudgetToolContext } from "@/node/services/workBudget";
 
 import type {
   AgentNotification,
@@ -8,7 +8,9 @@ import type {
 
 /** Shows the model what is left of its work budget. The engine drops a line that did not change. */
 export class WorkBudgetSource implements NotificationSource {
-  constructor(private readonly budget: Pick<WorkBudget, "status">) {}
+  constructor(
+    private readonly context: Pick<WorkBudgetToolContext, "budget" | "outputUsdPerToken">
+  ) {}
 
   async poll(ctx: NotificationPollContext): Promise<AgentNotification[]> {
     // The engine counts a returned line as shown, so return one only where the model reads it. A
@@ -17,7 +19,7 @@ export class WorkBudgetSource implements NotificationSource {
       ctx.toolSucceeded && ctx.resultCanCarryNotifications !== false && ctx.bridged !== true;
     if (!reachesModel) return [];
 
-    const status = await this.budget.status();
-    return status == null ? [] : [{ source: "work_budget", content: formatWorkBudgetLine(status) }];
+    const notes = await this.context.budget.notes(this.context.outputUsdPerToken);
+    return notes.map((content) => ({ source: "work_budget", content }));
   }
 }

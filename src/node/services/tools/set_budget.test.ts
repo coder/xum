@@ -1,3 +1,5 @@
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import type { ChatUsageDisplay } from "@/common/utils/tokens/usageAggregator";
@@ -40,7 +42,14 @@ describe("set_budget and its status line", () => {
     waitedMs = 0;
     dir = new TestTempDir("set-budget");
     spentUsd = 0;
-    budget = new WorkBudget({
+    budget = nextTurnsBudget();
+  });
+
+  afterEach(() => dir[Symbol.dispose]());
+
+  /** The workspace's budget as a later turn reads it: each turn has its own instance. */
+  function nextTurnsBudget(): WorkBudget {
+    return new WorkBudget({
       workspaceId: getTestDeps().workspaceId,
       workspaceSessionDir: dir.path,
       files: nodeSessionFiles,
@@ -51,12 +60,10 @@ describe("set_budget and its status line", () => {
       },
       clock: { ...nodeClock, nowMs: () => nodeClock.nowMs() + waitedMs },
     });
-  });
+  }
 
-  afterEach(() => dir[Symbol.dispose]());
-
-  /** The turn's tools; `turn` null is a turn with the experiment off. */
-  async function turnTools(turn: Partial<Omit<WorkBudgetToolContext, "budget">> | null = {}) {
+  /** The tools of one attempt of a turn; `turn` null is a turn with the experiment off. */
+  async function turnTools(turn: Partial<WorkBudgetToolContext> | null = {}) {
     const { workspaceId, initStateManager } = getTestDeps();
     const tools = await getToolsForModel(
       "noop:model",
@@ -64,7 +71,15 @@ describe("set_budget and its status line", () => {
         ...createTestToolConfig(dir.path),
         backgroundProcessManager: new BackgroundProcessManager(dir.path),
         ...(turn != null
-          ? { workBudget: { budget, startedByUser: true, modelPriced: true, ...turn } }
+          ? {
+              workBudget: {
+                budget,
+                startedByUser: true,
+                modelPriced: true,
+                outputUsdPerToken: null,
+                ...turn,
+              },
+            }
           : {}),
       },
       workspaceId,
@@ -80,7 +95,9 @@ describe("set_budget and its status line", () => {
     return { tools, call };
   }
 
-  const lines = (result: unknown) => readModelOnlyToolNotifications(result) ?? [];
+  const notes = (result: unknown) => readModelOnlyToolNotifications(result) ?? [];
+  const lines = (result: unknown) => notes(result).filter((note) => note.startsWith("Budget:"));
+  const guidance = (result: unknown) => notes(result).filter((note) => !note.startsWith("Budget:"));
 
   test("tool results show what is left once a budget is set, and again only when it changed", async () => {
     const { call } = await turnTools();
@@ -125,6 +142,73 @@ describe("set_budget and its status line", () => {
     });
     expect(lines(bash)).toHaveLength(1);
   });
+
+  test("each turn's first line, and no later one, comes with the pacing guidance", async () => {
+    const setting = await turnTools();
+    const set = await setting.call("set_budget", { usd: 5 });
+    expect(guidance(set)).toHaveLength(1);
+    spentUsd = 1;
+    const later = await setting.call("todo_read", {});
+    expect([lines(later).length, guidance(later).length]).toEqual([1, 0]);
+
+    // The next turn's agent did not set the budget, or no longer has the turn that did.
+    const nextTurn = { budget: nextTurnsBudget(), startedByUser: false };
+    const next = await turnTools(nextTurn);
+    const first = await next.call("todo_read", {});
+    expect(lines(first)).toHaveLength(1);
+    expect(guidance(first)).toEqual(guidance(set));
+
+    // A refusal fallback goes on with the same turn, whose results it still reads.
+    const fallback = await turnTools(nextTurn);
+    spentUsd = 2;
+    const afterFallback = await fallback.call("todo_read", {});
+    expect([lines(afterFallback).length, guidance(afterFallback).length]).toEqual([1, 0]);
+  });
+
+  test("the guidance for an enforced budget says more", async () => {
+    await budget.set({ usd: 5, minutes: null });
+    const [advisory] = guidance(await (await turnTools()).call("todo_read", {}));
+    budget = nextTurnsBudget();
+    await budget.set({ usd: 5, minutes: null, enforced: true });
+    const [enforced] = guidance(await (await turnTools()).call("todo_read", {}));
+    expect(enforced).toStartWith(advisory);
+    expect(enforced.length).toBeGreaterThan(advisory.length);
+  });
+
+  test("the line says how much output the dollars left buy at the model's price", async () => {
+    await budget.set({ usd: 1.2, minutes: null });
+    spentUsd = 0.7;
+    const outputTokens = async (outputUsdPerToken: number | null) => {
+      const { call } = await turnTools({ outputUsdPerToken });
+      const [line] = lines(await call("todo_read", {}));
+      expect(line).toContain("of $1.20");
+      return /([\d,]+) output tokens/.exec(line)?.[1];
+    };
+    expect(await outputTokens(20 / 1_000_000)).toBe("25,000");
+    // 33,333 to two significant digits.
+    expect(await outputTokens(15 / 1_000_000)).toBe("33,000");
+    expect(await outputTokens(null)).toBeUndefined();
+    spentUsd = 1.2;
+    expect(await outputTokens(20 / 1_000_000)).toBeUndefined();
+  });
+
+  test.each([
+    { limit: "dollar", input: { usd: 5 } },
+    { limit: "time", input: { minutes: 60 } },
+  ])(
+    "refuses a $limit limit while the run enforces its budget, and changes nothing",
+    async ({ input }) => {
+      await budget.set({ usd: 1, minutes: null, enforced: true });
+      const stored = () => fs.readFile(path.join(dir.path, "work-budget.json"), "utf-8");
+      const before = await stored();
+      const { call } = await turnTools();
+      expect(await call("set_budget", input)).toMatchObject({
+        success: false,
+        code: "budget_enforced",
+      });
+      expect(await stored()).toBe(before);
+    }
+  );
 
   test.each([
     { turn: { startedByUser: false }, input: { usd: 5, minutes: 60 }, code: "not_user_turn" },

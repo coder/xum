@@ -19,6 +19,8 @@ const WorkBudgetRecordSchema = z
     startedAtMs: z.number(),
     deadlineMs: z.number().nullable(),
     baselineUsd: z.number(),
+    /** The run stops by itself at the limit (`xum run --budget`). Absent reads as false. */
+    enforced: z.boolean().optional(),
   })
   .refine((record) => record.limitUsd != null || record.deadlineMs != null);
 
@@ -41,6 +43,16 @@ const WORK_BUDGET_LEVELS = [
 
 type WorkBudgetLevelRow = (typeof WORK_BUDGET_LEVELS)[number];
 
+// "A ceiling, not a target": told to go on while budget remains, live runs kept tuning finished work
+// for up to 40 minutes at no gain.
+const PACING_GUIDANCE =
+  "Tool results now show what is left. The budget is a ceiling, not a target. Get a working version early, then improve it only while that clearly helps. To fit, cut scope, not correctness. Finish what was asked, check it, and say what you cut.";
+
+// A live run was stopped between two steps that each wrote a part of the program: the result did
+// not compile.
+const ENFORCED_GUIDANCE =
+  "This run stops when the budget is used up, even in the middle of a step's work, so a working version must exist early and stay working.";
+
 /** A limit that is not set has null for both of its values. */
 export interface WorkBudgetStatus {
   spentUsd: number | null;
@@ -49,6 +61,7 @@ export interface WorkBudgetStatus {
   limitMinutes: number | null;
   minutesSpent: number;
   level: WorkBudgetLevelRow["level"];
+  enforced: boolean;
 }
 
 function shareLeft(left: number, limit: number): number {
@@ -86,19 +99,38 @@ function statusOf(record: WorkBudgetRecord, spentUsd: number, nowMs: number): Wo
     limitMinutes,
     minutesSpent: Math.max(0, nowMs - record.startedAtMs) / MS_PER_MINUTE,
     level: levelRowFor(Math.min(...shares)).level,
+    enforced: record.enforced === true,
   };
+}
+
+/**
+ * What the dollars left buy if all of them go to output. The model cannot tell from dollars alone
+ * whether its next step fits: one that writes a program takes 12,000 to 30,000 output tokens.
+ */
+function outputTokensLeft(leftUsd: number, outputUsdPerToken: number | null): string {
+  if (outputUsdPerToken == null) return "";
+  const tokens = Math.round(Number((leftUsd / outputUsdPerToken).toPrecision(2)));
+  return tokens > 0 ? ` (at most about ${tokens.toLocaleString("en-US")} output tokens)` : "";
+}
+
+function dollarsLeft(
+  { spentUsd, limitUsd }: WorkBudgetStatus,
+  outputUsdPerToken: number | null
+): string[] {
+  if (spentUsd == null || limitUsd == null) return [];
+  const leftUsd = Math.max(0, limitUsd - spentUsd);
+  const tokens = outputTokensLeft(leftUsd, outputUsdPerToken);
+  return [`$${leftUsd.toFixed(2)} of $${limitUsd.toFixed(2)} left${tokens}`];
 }
 
 /**
  * The status line the model reads: the limits that are set, then what the level asks for. Without a
  * time limit it shows the time taken: a long wait costs no dollars, so nothing else would show it.
  */
-export function formatWorkBudgetLine(status: WorkBudgetStatus): string {
-  const { spentUsd, limitUsd, minutesLeft, limitMinutes, minutesSpent, level } = status;
+function formatWorkBudgetLine(status: WorkBudgetStatus, outputUsdPerToken: number | null): string {
+  const { minutesLeft, limitMinutes, minutesSpent, level } = status;
   const left = [
-    ...(spentUsd == null || limitUsd == null
-      ? []
-      : [`$${Math.max(0, limitUsd - spentUsd).toFixed(2)} of $${limitUsd.toFixed(2)} left`]),
+    ...dollarsLeft(status, outputUsdPerToken),
     minutesLeft == null || limitMinutes == null
       ? `${Math.floor(minutesSpent)} min so far`
       : `${Math.ceil(minutesLeft)} of ${Math.ceil(limitMinutes)} min left`,
@@ -114,11 +146,15 @@ export interface WorkBudgetToolContext {
   startedByUser: boolean;
   /** The turn's model has prices; without them its spend reads as $0. */
   modelPriced: boolean;
+  /** What an output token of the turn's model costs; null when that price is unknown. */
+  outputUsdPerToken: number | null;
 }
 
 /**
  * The spending and time limit the user gave the agent for its work in one workspace. It only
- * informs the agent (work-budget experiment): nothing stops when it is used up.
+ * informs the agent (work-budget experiment): nothing here stops when it is used up. An enforced
+ * budget describes a limit that something else enforces, such as the run of `xum run --budget`.
+ * Each turn has its own instance, which all of the turn's attempts share.
  */
 export class WorkBudget implements StepCostListener {
   private readonly filePath: string;
@@ -128,6 +164,7 @@ export class WorkBudget implements StepCostListener {
    * the previous finish-step is recorded.
    */
   private unrecordedStepsUsd: readonly number[] = [];
+  private guidanceShown = false;
 
   constructor(
     private readonly deps: {
@@ -154,7 +191,11 @@ export class WorkBudget implements StepCostListener {
   }
 
   /** Replaces any current budget; both limits count from now. */
-  async set(limits: { usd: number | null; minutes: number | null }): Promise<void> {
+  async set(limits: {
+    usd: number | null;
+    minutes: number | null;
+    enforced?: boolean;
+  }): Promise<void> {
     assert(limits.usd != null || limits.minutes != null, "a work budget needs a limit");
     const baselineUsd = limits.usd == null ? 0 : await this.totalSpendUsd();
     const startedAtMs = this.deps.clock.nowMs();
@@ -164,6 +205,7 @@ export class WorkBudget implements StepCostListener {
       startedAtMs,
       deadlineMs: limits.minutes == null ? null : startedAtMs + limits.minutes * MS_PER_MINUTE,
       baselineUsd,
+      enforced: limits.enforced,
     };
     await this.deps.files.promises.mkdir(this.deps.workspaceSessionDir, { recursive: true });
     await this.deps.files.writeFileAtomic(this.filePath, JSON.stringify(record, null, 2));
@@ -176,12 +218,35 @@ export class WorkBudget implements StepCostListener {
   }
 
   /**
+   * What a tool result tells the model: the status line, and with the turn's first one how to pace
+   * the work. An agent that did not set the budget itself has not read that, nor has one whose
+   * earlier turns were compacted. The guidance is a string of its own, so the lines stay comparable
+   * and an unchanged one is dropped.
+   */
+  async notes(outputUsdPerToken: number | null): Promise<string[]> {
+    const status = await this.status();
+    if (status == null) return [];
+    const line = formatWorkBudgetLine(status, outputUsdPerToken);
+    if (this.guidanceShown) return [line];
+    this.guidanceShown = true;
+    return [line, status.enforced ? `${PACING_GUIDANCE} ${ENFORCED_GUIDANCE}` : PACING_GUIDANCE];
+  }
+
+  /** Whether the current budget is one that the run enforces. */
+  async isEnforced(): Promise<boolean> {
+    return (await this.read())?.enforced === true;
+  }
+
+  /**
    * Ends a used-up budget when the user sends a new message: the next piece of work is not held
-   * to it. The message that set the budget is older than it, so a retry of it ends nothing.
+   * to it. The message that set the budget is older than it, so a retry of it ends nothing. An
+   * enforced budget holds for the whole run, whose later messages (an approved plan, a request for
+   * the structured result) are sent as the user's.
    */
   async endIfUsedUp(userMessageAtMs: number): Promise<void> {
     const record = await this.read();
-    if (record == null || userMessageAtMs <= record.startedAtMs) return;
+    if (record == null || record.enforced === true) return;
+    if (userMessageAtMs <= record.startedAtMs) return;
     if ((await this.statusOfRecord(record)).level !== "used_up") return;
     await this.deps.files.promises.rm(this.filePath, { force: true });
   }

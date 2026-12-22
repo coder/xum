@@ -701,7 +701,7 @@ function wrapToolsWithModelOnlyNotifications(
       bashOnly: config.bashVariant === "bashOnly",
     }),
     ...(cluttersThisHost(config) ? [homeClutterSource(config)] : []),
-    ...(config.workBudget != null ? [new WorkBudgetSource(config.workBudget.budget)] : []),
+    ...(config.workBudget != null ? [new WorkBudgetSource(config.workBudget)] : []),
   ]);
 
   const wrappedTools: Record<string, Tool> = {};

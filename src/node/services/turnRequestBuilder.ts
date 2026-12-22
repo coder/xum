@@ -209,7 +209,7 @@ import {
   type OpenAIReasoningMode,
   type ThinkingLevel,
 } from "@/common/types/thinking";
-import { modelHasPricingData } from "@/common/utils/goals/budgetPricing";
+import { modelHasPricingData, modelOutputUsdPerToken } from "@/common/utils/goals/budgetPricing";
 import { mergeGoalDefaults } from "@/common/utils/goals/resolveGoalSetIntent";
 import {
   enforceThinkingPolicy,
@@ -1136,15 +1136,20 @@ function systemPromptToolsetOf(
   };
 }
 
-type WorkBudgetTurn = Omit<WorkBudgetToolContext, "modelPriced">;
+type WorkBudgetTurn = Omit<WorkBudgetToolContext, "modelPriced" | "outputUsdPerToken">;
 
-/** Per attempt: a fallback model can lack the prices the primary had. */
+/** Per attempt: a fallback model has its own prices, or none. */
 function workBudgetToolContext(
   turn: WorkBudgetTurn | undefined,
   seed: { rawModelString: string; providersConfig: ProvidersConfigMap | null }
 ): WorkBudgetToolContext | undefined {
+  const { rawModelString, providersConfig } = seed;
   return (
-    turn && { ...turn, modelPriced: modelHasPricingData(seed.rawModelString, seed.providersConfig) }
+    turn && {
+      ...turn,
+      modelPriced: modelHasPricingData(rawModelString, providersConfig),
+      outputUsdPerToken: modelOutputUsdPerToken(rawModelString, providersConfig),
+    }
   );
 }
 

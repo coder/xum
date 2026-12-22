@@ -114,6 +114,7 @@ beforeAll(async () => {
       }),
       startedByUser: true,
       modelPriced: true,
+      outputUsdPerToken: null,
     },
     memoryAccess: {
       global: "readwrite",

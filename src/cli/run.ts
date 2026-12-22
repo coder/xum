@@ -118,6 +118,7 @@ import {
   readStructuredResult,
 } from "./runStructuredResult";
 import { goalStoppedIncomplete, runCompleteEvent } from "./runOutcome";
+import { startRunWorkBudget } from "./runWorkBudget";
 import type { GoalRecordV1 } from "@/common/types/goal";
 
 type CLIMode = "plan" | "exec";
@@ -455,6 +456,10 @@ async function main(opts: RunOptions, messageArg: string): Promise<number> {
   for (const entry of opts.mcp) {
     inlineServers[entry.name] = entry.command;
   }
+  const experimentsService = await createHeadlessExperimentsService(
+    config.rootDir,
+    opts.experiment
+  );
   const {
     aiService,
     contextManagement,
@@ -480,7 +485,7 @@ async function main(opts: RunOptions, messageArg: string): Promise<number> {
     // Session config lives in tempDir (deleted on exit) — disable workspace.*
     // host actions so workflows can't create worktrees whose tags evaporate.
     mcpConfig: realConfig,
-    experimentsService: await createHeadlessExperimentsService(config.rootDir, opts.experiment),
+    experimentsService,
     mcpServerManagerOptions: {
       inlineServers,
       ignoreConfigFile: !opts.mcpConfig,
@@ -492,6 +497,15 @@ async function main(opts: RunOptions, messageArg: string): Promise<number> {
       allowUserOriginBudgetWrapup: true,
       suppressKickoffContinuation: true,
     },
+  });
+  // Before the workspace is created and the first message is sent, so it counts the whole run.
+  await startRunWorkBudget({
+    limitUsd: budget,
+    workspaceId,
+    sessionsDir: config.sessionsDir,
+    experimentsService,
+    historyService,
+    sessionUsageService,
   });
 
   // `xum run` uses createCoreServices directly (without ServiceContainer), so wire

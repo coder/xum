@@ -169,6 +169,7 @@ import {
 import * as turnEndLayoutAudit from "./layoutAudit/turnEndLayoutAudit";
 import { AGENT_INTERFACE_STATUS_ARTIFACT } from "@/common/constants/artifacts";
 import { createDisplayUsage } from "@/common/utils/tokens/displayUsage";
+import { getModelStats } from "@/common/utils/tokens/modelStats";
 import * as toolsModule from "@/common/utils/tools/tools";
 import type {
   ToolConfiguration,
@@ -1997,6 +1998,11 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
   describe("work budget", () => {
     const SPENT = { version: 1 as const, byModel: {} };
 
+    const usageService = {
+      getSessionUsage: () => Promise.resolve(SPENT),
+      getOpenSubagentUsage: () => Promise.resolve({ children: {} }),
+    } as unknown as SessionUsageService;
+
     /** Streams one turn in a workspace whose one-minute budget ran out an hour ago. */
     async function streamWithUsedUpBudget(
       request: Partial<Parameters<AIService["streamMessage"]>[0]>,
@@ -2005,10 +2011,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       using xumHome = new DisposableTempDir("ai-service-work-budget");
       const metadata = createLocalWorkspaceMetadata("work-budget", xumHome.path);
       const harness = createHarness(xumHome.path, metadata, {
-        sessionUsageService: {
-          getSessionUsage: () => Promise.resolve(SPENT),
-          getOpenSubagentUsage: () => Promise.resolve({ children: {} }),
-        } as unknown as SessionUsageService,
+        sessionUsageService: usageService,
         experimentsService: await experimentsServiceWith(xumHome.path, enabled),
         useRequestedModelString: true,
       });
@@ -2074,6 +2077,40 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       expect(workBudget).toMatchObject(row.expected);
       // The engine reports step costs to the budget that the turn's tools read.
       expect(stepCosts).toBe(workBudget?.budget);
+    });
+
+    it("prices output as the model that runs, over one budget for the whole turn", async () => {
+      const primary = "openai:gpt-5.2";
+      const fallback = "anthropic:claude-haiku-4-5";
+      const unpriced = "openai:model-without-prices";
+      using xumHome = new DisposableTempDir("ai-service-work-budget-fallback");
+      await writeMainConfig(xumHome.path, {
+        modelFallbacks: { [primary]: { models: [fallback, unpriced] } },
+      });
+      const metadata = createLocalWorkspaceMetadata("work-budget-fallback", xumHome.path);
+      const harness = createHarness(xumHome.path, metadata, {
+        sessionUsageService: usageService,
+        experimentsService: await experimentsServiceWith(xumHome.path, [
+          EXPERIMENT_IDS.WORK_BUDGET,
+        ]),
+        useRequestedModelString: true,
+      });
+      await startTestStream(harness, metadata.id);
+      for (const model of [fallback, unpriced]) {
+        const prepared = await harness.startStreamCalls[0]?.modelFallback?.prepare(model);
+        expect(prepared?.success).toBe(true);
+      }
+
+      const contexts = harness.getToolsForModelSpy.mock.calls.map(
+        ([, config]) => config.workBudget
+      );
+      expect(contexts.map((context) => context?.outputUsdPerToken)).toEqual([
+        getModelStats(primary)?.output_cost_per_token,
+        getModelStats(fallback)?.output_cost_per_token,
+        null,
+      ]);
+      expect(contexts[0]?.outputUsdPerToken).not.toBe(contexts[1]?.outputUsdPerToken);
+      expect(new Set(contexts.map((context) => context?.budget)).size).toBe(1);
     });
 
     it("gives the turn no budget while the experiment is off", async () => {

@@ -117,7 +117,7 @@ async function budgetedTurn(workspaceId: string) {
         workspaceId,
         sessionsDir: workspaceSessionDir,
       }),
-      workBudget: { budget, startedByUser: true, modelPriced: true },
+      workBudget: { budget, startedByUser: true, modelPriced: true, outputUsdPerToken: null },
     },
     workspaceId,
     getTestDeps().initStateManager
