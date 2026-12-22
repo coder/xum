@@ -65,7 +65,8 @@ struct ComposerChipModifier: ViewModifier {
             .frame(height: height)
             .background(background, in: RoundedRectangle(cornerRadius: height / 2))
             .glassEffect(floating ? .regular : .identity, in: RoundedRectangle(cornerRadius: height / 2))
-            .contentShape(ComposerHitShape(outset: 0))
+            // Floating chips share the gap between them: it would open the row behind.
+            .contentShape(ComposerHitShape(outset: floating ? ComposerMetrics.spacing / 2 : 0))
     }
 
     private var background: Color {

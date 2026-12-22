@@ -1185,6 +1185,7 @@ struct ChatView: View {
                     try await store.answerSandbox(approval, approved: approved)
                 }
                 .id(approval.toolCallId)
+                .strayTapEdge()
             } else {
                 let question = sizeClass == .regular ? nil : store.pendingQuestion
                 if let question {
@@ -1270,6 +1271,7 @@ struct ChatView: View {
                     await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { composerTop = $0 }
+                .strayTapEdge()
                 // The menu covers the docks and scrolls in the room left above the composer: a
                 // menu in the stack pushed the composer behind the keyboard on the open Duo.
                 .menuAbove(focused: composerFocused, text: text) {
@@ -1301,6 +1303,7 @@ struct ChatView: View {
         .readableBottomColumn()
         .padding(.top, 4)
         .padding(.bottom, composerBottomPadding)
+        .strayTapShield(bottomInset: homeIndicatorInset)
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { bottomStackTop = $0 }
         .animation(.easeOut(duration: 0.25), value: keyboardUp)
     }
