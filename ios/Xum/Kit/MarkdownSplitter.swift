@@ -66,9 +66,9 @@ final class MarkdownSplitter {
                 while k < bytes.count, bytes[k] != 0x0A { k += 1 }
                 return k
             }
-            func fenceRun(_ s: Int, _ end: Int) -> (marker: UInt8, count: Int, end: Int) {
+            func fenceRun(_ s: Int, _ end: Int, maxIndent: Int = 3) -> (marker: UInt8, count: Int, end: Int) {
                 var content = s
-                while content < end, content - s < 3, bytes[content] == 0x20 { content += 1 }
+                while content < end, content - s < maxIndent, bytes[content] == 0x20 || (maxIndent > 3 && bytes[content] == 0x09) { content += 1 }
                 let marker = content < end ? bytes[content] : 0
                 var run = content
                 while run < end, bytes[run] == marker { run += 1 }
@@ -107,14 +107,15 @@ final class MarkdownSplitter {
                 return opensDetails(at: i) ? i : nil
             }
             /// The `</details>` that closes the section opened at `tag`: nested sections are
-            /// matched, and escaped tags and tags inside code are text.
+            /// matched, and escaped tags and tags inside code or comments do not count.
             func detailsClose(_ tag: Int) -> (start: Int, end: Int)? {
                 var depth = 0
                 var fence: (marker: UInt8, count: Int)?
                 var s = tag
                 while s < bytes.count {
-                    let end = lineEnd(s)
-                    let run = fenceRun(s, end)
+                    var end = lineEnd(s)
+                    // A fence in a list item is indented by the item's depth.
+                    let run = fenceRun(s, end, maxIndent: .max)
                     if let f = fence {
                         if run.marker == f.marker, run.count >= f.count, isBlank(run.end, end) { fence = nil }
                     } else if opensFence(run, end) {
@@ -126,6 +127,10 @@ final class MarkdownSplitter {
                                 i += 2
                             } else if bytes[i] == 0x60 {
                                 i = codeSpanEnd(i, end)
+                            } else if hasPrefix("<!--", at: i) {
+                                guard let after = commentEnd(i) else { return nil }
+                                i = after
+                                end = max(end, lineEnd(after))
                             } else if opensDetails(at: i) {
                                 depth += 1
                                 i += 8
@@ -141,6 +146,11 @@ final class MarkdownSplitter {
                     s = end + 1
                 }
                 return nil
+            }
+            func commentEnd(_ i: Int) -> Int? {
+                var k = i + 4
+                while k < bytes.count, !hasPrefix("-->", at: k) { k += 1 }
+                return k < bytes.count ? k + 3 : nil
             }
             /// Past the code span that opens at `i`, or past its backticks when none close it on the line.
             func codeSpanEnd(_ i: Int, _ end: Int) -> Int {

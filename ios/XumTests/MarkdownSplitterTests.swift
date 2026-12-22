@@ -129,6 +129,10 @@ struct MarkdownSplitterTests {
         #expect(MarkdownSplitter.split("Use `<details>` or <details> here\n<detailsx>").map(\.kind) == [.prose])
         #expect(MarkdownSplitter.split("<details>\n\nUse \\<details> or \\</details>.\n</details>\nafter").map(\.text)
             == ["Use \\<details> or \\</details>.", "after"])
+        #expect(MarkdownSplitter.split("<details>\n\n- Code:\n\n    ```html\n    </details>\n    ```\n\nrest\n</details>\nafter").map(\.text)
+            == ["- Code:\n\n    ```html\n    </details>\n    ```\n\nrest", "after"])
+        #expect(MarkdownSplitter.split("<details>\nb <!-- <details>\n\n</details> --> c\n</details>\nafter").map(\.text)
+            == ["b <!-- <details>\n\n</details> --> c", "after"])
         #expect(MarkdownSplitter.split("```html\n<details>\n```").map(\.kind) == [.code(info: "html", closed: true)])
     }
 
