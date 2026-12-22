@@ -9,12 +9,7 @@
  */
 
 import { EffectRunnerTag } from "@/node/services/di/effectRunner";
-import {
-  gatherMessageFromStdin,
-  main as runCommand,
-  type RunOptions,
-  THINKING_LABELS_LIST,
-} from "./runCommand";
+import { gatherMessageFromStdin, main as runCommand, type RunOptions } from "./runCommand";
 import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import { tool } from "ai";
 import { z } from "zod";
@@ -70,18 +65,12 @@ import {
   formatGenericToolEnd,
   isMultilineResultTool,
 } from "./toolFormatters";
-import { normalizeModelInput } from "../common/utils/ai/normalizeModelInput";
+import { resolveRunSelection } from "./runSelection";
 import {
   buildProvidersFromEnv,
   hasAnyConfiguredProvider,
 } from "../node/utils/providerRequirements";
 
-import {
-  DEFAULT_THINKING_LEVEL,
-  parseThinkingInput,
-  type ParsedThinkingInput,
-} from "../common/types/thinking";
-import { resolveThinkingInput } from "../common/utils/thinking/policy";
 import type { RuntimeConfig } from "../common/types/runtime";
 import { parseRuntimeModeAndHost, RUNTIME_MODE } from "../common/types/runtime";
 import assert from "../common/utils/assert";
@@ -164,17 +153,6 @@ function parseRuntimeConfig(value: string | undefined, srcBaseDir: string): Runt
     default:
       return { type: "local" };
   }
-}
-
-function parseThinkingLevel(value: string | undefined): ParsedThinkingInput {
-  if (!value) return DEFAULT_THINKING_LEVEL; // Default for xum run
-
-  // Accepts named levels (off, low, med, high, max, xhigh) and numeric (0–N)
-  const level = parseThinkingInput(value);
-  if (level != null) {
-    return level;
-  }
-  throw new Error(`Invalid thinking level "${value}". Expected: ${THINKING_LABELS_LIST}, or 0–N`);
 }
 
 function parseMode(value: string | undefined): CLIMode {
@@ -371,17 +349,8 @@ async function main(opts: RunOptions, messageArg: string): Promise<number> {
   // fallback) onto projectDir so trusted worktrees can spawn sub-agents.
   const projectTrusted = await materializeResolvedTrust(realConfig, config, projectDir);
 
-  // Shared normalization (alias resolution + gateway migration + format
-  // validation); an unrecognized -m value fails up front instead of failing
-  // later inside the stream.
-  const normalizedModel = normalizeModelInput(opts.model).model;
-  if (normalizedModel == null) {
-    throw new Error(`Invalid model "${opts.model}". Expected "provider:model-id" or a known alias`);
-  }
-  const model: string = normalizedModel;
+  const { model, thinkingLevel, serviceTier } = resolveRunSelection(opts);
   let runtimeConfig = parseRuntimeConfig(opts.runtime, config.srcDir);
-  // Resolve thinking: numeric indices map to the model's allowed levels (0 = lowest)
-  const thinkingLevel = resolveThinkingInput(parseThinkingLevel(opts.thinking), model);
   const initialMode = parseMode(opts.mode);
   const emitJson = opts.json === true;
   const quiet = opts.quiet === true;
@@ -734,6 +703,7 @@ async function main(opts: RunOptions, messageArg: string): Promise<number> {
   const buildSendOptions = (cliMode: CLIMode): SendMessageOptions => ({
     model,
     thinkingLevel,
+    ...(serviceTier != null ? { serviceTier } : {}),
     agentId: cliMode,
     providerOptions: {
       ...(opts.use1m && { anthropic: { use1MContext: true } }),
