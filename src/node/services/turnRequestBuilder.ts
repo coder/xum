@@ -149,7 +149,7 @@ import {
 } from "./additionalSystemContext";
 import type { HistoryService } from "./historyService";
 import type { SessionUsageService } from "./sessionUsageService";
-import { WorkBudget } from "./workBudget";
+import { WorkBudget, type WorkBudgetToolContext } from "./workBudget";
 import { sideChatCapabilityGrants, withSideChatInstructions } from "./sideChat";
 import type { EvaluationService } from "./evaluation/evaluationService";
 import type { InstructionSources } from "@/common/types/instructions";
@@ -1118,6 +1118,18 @@ function systemPromptToolsetOf(
         ? toolUsable("agent_report", tools.agent_report !== undefined, activeToolPolicy)
         : bridgedToolNames(bridged).includes("agent_report"),
   };
+}
+
+type WorkBudgetTurn = Omit<WorkBudgetToolContext, "modelPriced">;
+
+/** Per attempt: a fallback model can lack the prices the primary had. */
+function workBudgetToolContext(
+  turn: WorkBudgetTurn | undefined,
+  seed: { rawModelString: string; providersConfig: ProvidersConfigMap | null }
+): WorkBudgetToolContext | undefined {
+  return (
+    turn && { ...turn, modelPriced: modelHasPricingData(seed.rawModelString, seed.providersConfig) }
+  );
 }
 
 /**
@@ -2105,9 +2117,12 @@ export class TurnRequestBuilder {
    * The workspace's work budget (work-budget experiment), after the user's new message ended a
    * used-up one.
    */
-  private async workBudgetForTurn(opts: StreamMessageOptions): Promise<WorkBudget | undefined> {
+  private async workBudgetForTurn(
+    opts: StreamMessageOptions,
+    experimentEnabled: boolean
+  ): Promise<WorkBudgetTurn | undefined> {
     const usage = this.dependencies.sessionUsageService;
-    if (!usage) return undefined;
+    if (!experimentEnabled || !usage) return undefined;
     const { workspaceId, sentRowAtMs } = opts;
     const budget = new WorkBudget({
       workspaceId,
@@ -2116,7 +2131,8 @@ export class TurnRequestBuilder {
       usage,
       clock: this.hostClock,
     });
-    if (opts.turnOrigin?.kind === "user" && sentRowAtMs != null) {
+    const startedByUser = opts.turnOrigin?.kind === "user";
+    if (startedByUser && sentRowAtMs != null) {
       try {
         await budget.endIfUsedUp(sentRowAtMs);
       } catch (error) {
@@ -2124,7 +2140,7 @@ export class TurnRequestBuilder {
         log.warn("Failed to end a used-up work budget", { workspaceId, error });
       }
     }
-    return budget;
+    return { budget, startedByUser };
   }
 
   /**
@@ -2750,9 +2766,10 @@ export class TurnRequestBuilder {
     const claudeSkillsCompatExperimentEnabled = isExperimentEnabled(
       EXPERIMENT_IDS.CLAUDE_SKILLS_COMPAT
     );
-    const workBudget = isExperimentEnabled(EXPERIMENT_IDS.WORK_BUDGET)
-      ? await this.workBudgetForTurn(opts)
-      : undefined;
+    const workBudget = await this.workBudgetForTurn(
+      opts,
+      isExperimentEnabled(EXPERIMENT_IDS.WORK_BUDGET)
+    );
     emitStartupBreadcrumb("loading_workspace_context");
     // One cache per request: resolution, plan handoff, prompt body, and
     // sub-agent discovery share definition reads; the next turn starts fresh.
@@ -3884,11 +3901,7 @@ export class TurnRequestBuilder {
             // kick off the goal on itself, not on the primary it replaced.
             goalKickoffModel: seed.rawModelString,
             statusUpdateFallbackModel: seed.rawModelString,
-            workBudget: workBudget && {
-              budget: workBudget,
-              startedByUser: opts.turnOrigin?.kind === "user",
-              modelPriced: modelHasPricingData(seed.rawModelString, seed.providersConfig),
-            },
+            workBudget: workBudgetToolContext(workBudget, seed),
             openaiWireFormat: effectiveMuxProviderOptions.openai?.wireFormat,
             xaiNativeToolsEnabled: seed.routeProvider === "xai",
             anthropicNativeWebFetchEnabled: anthropicNativeWebFetchRouteAvailable(

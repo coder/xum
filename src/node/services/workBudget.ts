@@ -59,19 +59,29 @@ function levelRowFor(share: number): WorkBudgetLevelRow {
   return row;
 }
 
+function timeStatusOf(
+  { startedAtMs, deadlineMs }: WorkBudgetRecord,
+  nowMs: number
+): Pick<WorkBudgetStatus, "minutesLeft" | "limitMinutes"> {
+  if (deadlineMs == null) return { minutesLeft: null, limitMinutes: null };
+  return {
+    minutesLeft: Math.max(0, deadlineMs - nowMs) / MS_PER_MINUTE,
+    limitMinutes: (deadlineMs - startedAtMs) / MS_PER_MINUTE,
+  };
+}
+
 function statusOf(record: WorkBudgetRecord, spentUsd: number, nowMs: number): WorkBudgetStatus {
-  const { limitUsd, deadlineMs, startedAtMs } = record;
-  const limitMs = deadlineMs == null ? null : deadlineMs - startedAtMs;
-  const msLeft = deadlineMs == null ? null : Math.max(0, deadlineMs - nowMs);
+  const { limitUsd } = record;
+  const { minutesLeft, limitMinutes } = timeStatusOf(record, nowMs);
   const shares = [
     ...(limitUsd == null ? [] : [shareLeft(limitUsd - spentUsd, limitUsd)]),
-    ...(msLeft == null || limitMs == null ? [] : [shareLeft(msLeft, limitMs)]),
+    ...(minutesLeft == null || limitMinutes == null ? [] : [shareLeft(minutesLeft, limitMinutes)]),
   ];
   return {
     spentUsd: limitUsd == null ? null : spentUsd,
     limitUsd,
-    minutesLeft: msLeft == null ? null : msLeft / MS_PER_MINUTE,
-    limitMinutes: limitMs == null ? null : limitMs / MS_PER_MINUTE,
+    minutesLeft,
+    limitMinutes,
     level: levelRowFor(Math.min(...shares)).level,
   };
 }

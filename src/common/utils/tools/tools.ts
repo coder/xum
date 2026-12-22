@@ -670,6 +670,21 @@ function wrapFileToolsWithPathSkills(
   return wrappedTools;
 }
 
+/**
+ * Always register all three goal tools when a goal service exists, whatever
+ * the goal status or turn kind: adding or removing them per turn changes the
+ * tool block and misses the provider prompt cache. The handlers enforce the
+ * gates at execution time with typed refusals (#5247).
+ */
+function goalTools(config: ToolConfiguration): Record<string, Tool> {
+  if (!config.goalService) return {};
+  return {
+    set_goal: createSetGoalTool(config),
+    get_goal: createGetGoalTool(config),
+    complete_goal: createCompleteGoalTool(config),
+  };
+}
+
 function wrapToolsWithModelOnlyNotifications(
   tools: Record<string, Tool>,
   config: ToolConfiguration
@@ -685,14 +700,7 @@ function wrapToolsWithModelOnlyNotifications(
       sessionFiles: config.sessionFiles ?? nodeSessionFiles,
       bashOnly: config.bashVariant === "bashOnly",
     }),
-    // Only commands on this host can clutter this host's home dir, so gate on the runtime type
-    // (XUM_RUNTIME), not on XUM_SCRATCH_DIR, which SSH/Docker/devcontainer export too. The
-    // env value also covers multi-project local workspaces, whose MultiProjectRuntime wrapper is
-    // not a LocalBaseRuntime. The reminder points at $XUM_SCRATCH_DIR, so it must be set.
-    ...((config.xumEnv?.XUM_RUNTIME === "local" || config.xumEnv?.XUM_RUNTIME === "worktree") &&
-    config.xumEnv.XUM_SCRATCH_DIR != null
-      ? [homeClutterSource(config)]
-      : []),
+    ...(cluttersThisHost(config) ? [homeClutterSource(config)] : []),
     ...(config.workBudget != null ? [new WorkBudgetSource(config.workBudget.budget)] : []),
   ]);
 
@@ -708,6 +716,19 @@ function wrapToolsWithModelOnlyNotifications(
   }
 
   return wrappedTools;
+}
+
+/**
+ * Only commands on this host can clutter this host's home dir, so gate on the runtime type
+ * (XUM_RUNTIME), not on XUM_SCRATCH_DIR, which SSH/Docker/devcontainer export too. The
+ * env value also covers multi-project local workspaces, whose MultiProjectRuntime wrapper is
+ * not a LocalBaseRuntime. The reminder points at $XUM_SCRATCH_DIR, so it must be set.
+ */
+function cluttersThisHost({ xumEnv }: ToolConfiguration): boolean {
+  return (
+    (xumEnv?.XUM_RUNTIME === "local" || xumEnv?.XUM_RUNTIME === "worktree") &&
+    xumEnv.XUM_SCRATCH_DIR != null
+  );
 }
 
 function homeClutterSource(config: ToolConfiguration): HomeClutterReminderSource {
@@ -1283,17 +1304,7 @@ export async function getToolsForModel(
         }
       : {}),
     ...(shouldExposeHeartbeatTool ? { heartbeat: createHeartbeatTool(config) } : {}),
-    // Always register all three goal tools when a goal service exists, whatever
-    // the goal status or turn kind: adding or removing them per turn changes the
-    // tool block and misses the provider prompt cache. The handlers enforce the
-    // gates at execution time with typed refusals (#5247).
-    ...(config.goalService
-      ? {
-          set_goal: createSetGoalTool(config),
-          get_goal: createGetGoalTool(config),
-          complete_goal: createCompleteGoalTool(config),
-        }
-      : {}),
+    ...goalTools(config),
     ...(config.workBudget != null ? { set_budget: createSetBudgetTool(config) } : {}),
     todo_write: createTodoWriteTool(config),
     todo_read: createTodoReadTool(config),

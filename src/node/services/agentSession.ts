@@ -1512,8 +1512,15 @@ interface PreparationAttempt {
  * The user row a send wrote, which its agent switch note goes right before (decision F5). A resume
  * or retry wrote none, and the row its request ends with already went out without the note.
  */
-function sendUserRow(preparation: PreparationAttempt | undefined): MuxMessage | undefined {
-  return preparation?.intent === "send" ? preparation.inputPublication : undefined;
+function sendUserRowOptions(
+  preparation: PreparationAttempt | undefined
+): Pick<StreamMessageOptions, "turnUserRowId" | "sentRowAtMs"> {
+  const row = preparation?.intent === "send" ? preparation.inputPublication : undefined;
+  return { turnUserRowId: row?.id, sentRowAtMs: rowTimestampMs(row) };
+}
+
+function rowTimestampMs(row: MuxMessage | undefined): number | undefined {
+  return row?.metadata?.timestamp;
 }
 
 /**
@@ -6341,7 +6348,7 @@ export class AgentSession {
             internal?.goalId,
             taskTurnKind,
             cancelSignal,
-            userMessage.metadata?.timestamp
+            rowTimestampMs(userMessage)
           );
         });
         // Only the admitted candidate was left alive; the attempt owns it from here.
@@ -9489,8 +9496,7 @@ export class AgentSession {
         openaiTruncationModeOverride,
         ...this.compactionRetryInputBudget(),
         ...this.toolMediaRetryInput(),
-        turnUserRowId: sendUserRow(preparation)?.id,
-        sentRowAtMs: sendUserRow(preparation)?.metadata?.timestamp,
+        ...sendUserRowOptions(preparation),
         compactionContextRetryAvailable: this.hasCompactionContextRetry(),
         // Mid-turn thinking overrides clamp against the same floor as the
         // send-time level above (single source of truth for the floor).
