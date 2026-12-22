@@ -258,6 +258,31 @@ describe("buildSidebarRows", () => {
       ]);
       // The arrow must show even when the run is all there is.
       expect(findRow([workspace("root")], "root", { retained }).meta.isUnfolded).toBe(false);
+
+      // A step with agents of its own is a normal row, working or not, never a row of the header too.
+      const withAgents = [
+        ...between,
+        step("s2", "running"),
+        agent("s2-agent", "s2", "running"),
+        step("s3", "reported"),
+        agent("s3-agent", "s3", "reported"),
+      ];
+      expect(
+        outline(withAgents, {
+          unfolded: ["root"],
+          groupsOpen: true,
+          finishedOpen: ["root", header.id],
+          retained,
+        })
+      ).toEqual([
+        "root",
+        "  [workflow]",
+        "    1 finished",
+        "      s1",
+        "  s2",
+        "  1 finished",
+        "    s3",
+      ]);
     });
 
     test("candidates whose creator is gone still share one header", () => {

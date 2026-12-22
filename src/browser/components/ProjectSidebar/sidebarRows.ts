@@ -9,7 +9,6 @@ import {
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import {
   computeSidebarTaskGroups,
-  getWorkflowGroupStorageKey,
   type SidebarTaskGroupModel,
   type SidebarTaskGroupsResult,
 } from "./sidebarTaskGroups";
@@ -155,7 +154,7 @@ class RowNodeBuilder {
     this.retainedKeys = new Set(
       [...this.retainedGroupsByParentId.values()].flat().map((group) => group.storageKey)
     );
-    this.finished = this.computeGroups((row) => this.isUnderFinishedLine(row));
+    this.finished = this.computeGroups((row) => this.isOutsideUnfinishedGroups(row));
   }
 
   createRootNodes(): RowNode[] {
@@ -177,15 +176,16 @@ class RowNodeBuilder {
     });
   }
 
-  /**
-   * A finished member stays in its group while the group has work left; an ended group goes under
-   * the finished line as a whole.
-   */
+  /** A finished member stays in its group while the group has work left. */
+  private isOutsideUnfinishedGroups(row: FrontendWorkspaceMetadata): boolean {
+    return this.isFinished(row) && !this.unfinished.memberGroupStorageKeyByWorkspaceId.has(row.id);
+  }
+
+  /** An ended group goes under the finished line as a whole, unless its header is retained. */
   private isUnderFinishedLine(row: FrontendWorkspaceMetadata): boolean {
+    const groupKey = this.finished.memberGroupStorageKeyByWorkspaceId.get(row.id);
     return (
-      this.isFinished(row) &&
-      !this.unfinished.memberGroupStorageKeyByWorkspaceId.has(row.id) &&
-      !this.retainedKeys.has(getWorkflowGroupStorageKey(row) ?? "")
+      this.isOutsideUnfinishedGroups(row) && (groupKey == null || !this.retainedKeys.has(groupKey))
     );
   }
 
@@ -215,9 +215,10 @@ class RowNodeBuilder {
   private createGroupNode(group: SidebarTaskGroupModel): RowNode {
     const toNode = (member: FrontendWorkspaceMetadata) =>
       this.createWorkspaceNode(member, group.title);
-    // A retained header was computed in an earlier render: read its members from today's rows.
+    // A retained header was computed in an earlier render: read its members from today's groups,
+    // which leave out a step that has agents of its own.
     const finishedMembers = this.retainedKeys.has(group.storageKey)
-      ? this.index.rows.filter((row) => getWorkflowGroupStorageKey(row) === group.storageKey)
+      ? (this.finished.groupsByStorageKey.get(group.storageKey)?.displayMembers ?? [])
       : group.finishedMembers;
     return this.createNode({
       id: group.storageKey,
