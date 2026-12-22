@@ -19650,6 +19650,7 @@ export class TaskService implements AgentTaskIntegration {
     const { childrenByParent } = this.buildAgentTaskIndex(this.config.loadConfigOrDefault());
     await Promise.all(
       (childrenByParent.get(workspaceId) ?? []).map(async (taskId) => {
+        if (!ids.has(taskId)) return;
         // No drain: it could launch a queued sub-agent that a sibling's stop is about to end.
         const stopped = await this.stopDescendantAgentTaskUnderLifecycleLock(
           workspaceId,

@@ -11,6 +11,7 @@ import {
   type RuntimeConfig,
 } from "@/common/types/runtime";
 import type { WorkspaceRemovalDescendant } from "@/common/types/workspace";
+import { hasInProcessWorkflowWork } from "@/node/services/workflows/workflowArchiveAdmission";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import { execBuffered } from "@/node/utils/runtime/helpers";
 import { shellQuote } from "@/common/utils/shell";
@@ -298,7 +299,12 @@ export async function activeWorkflowRunRefusal(
   hasActiveRuns: (workspaceId: string) => Promise<boolean>
 ): Promise<string | undefined> {
   const tree = [{ workspaceId, title: "this workspace" }, ...descendants];
-  const active = await Promise.all(tree.map((entry) => hasActiveRuns(entry.workspaceId)));
+  // A run that is only starting here has no active record yet.
+  const active = await Promise.all(
+    tree.map(
+      async ({ workspaceId: id }) => hasInProcessWorkflowWork(id) || (await hasActiveRuns(id))
+    )
+  );
   const titles = tree.filter((_, i) => active[i]).map((entry) => entry.title);
   if (titles.length === 0) return undefined;
   return `A workflow run is still active in ${titles.join(", ")}. Stop the run, then try again.`;

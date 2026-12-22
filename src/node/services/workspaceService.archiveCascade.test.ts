@@ -597,6 +597,17 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     expect(archives[0]).toEqual({ workspaceId: grandchildId, streaming: [] });
   });
 
+  test("a user archive still stops the sub-agents when the workspace's own Stop fails", async () => {
+    await setRunning([childId]);
+    a.streams.add(rootId);
+    spyOn(a.workspaceService, "interruptStream").mockResolvedValueOnce(Err("stop failed"));
+
+    const result = await archiveAsUser(a, rootId);
+
+    expect(result).toEqual({ success: true, data: { kind: "archived" } });
+    expect(findWorkspaceInConfig(b.config, childId)?.taskStatus).toBe("interrupted");
+  });
+
   // Stopping a step agent fails its step, and the run would go on in an archived workspace.
   test("a user archive refuses while a workflow run is active, stopping nothing", async () => {
     await setRunning([grandchildId]);
@@ -627,6 +638,8 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
       expect(findWorkspaceInConfig(a.config, id)?.archivedAt).toBeUndefined();
       expect(findWorkspaceInConfig(a.config, id)?.pendingArchive).toBeUndefined();
     }
+    // The idle workspace itself was not stopped: a later report still wakes it.
+    expect(findWorkspaceInConfig(a.config, rootId)?.hardStoppedAt).toBeUndefined();
   });
 
   test("a user archive ends a sub-agent's init instead of refusing on it", async () => {

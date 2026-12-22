@@ -12547,8 +12547,6 @@ export class WorkspaceService
     if (!stopActiveDescendants && descendants.some((descendant) => descendant.active)) {
       return Err(ACTIVE_DESCENDANT_ARCHIVE_ERROR);
     }
-    const workflowRefusal = await this.archiveWorkflowRefusal(workspaceId, descendants);
-    if (workflowRefusal != null) return Err(workflowRefusal);
     // One read of each policy for the whole tree, pinned for every archive below.
     const worktreeArchiveBehavior =
       options?.worktreeArchiveBehaviorOverride ?? this.getWorktreeArchiveBehavior();
@@ -12643,27 +12641,45 @@ export class WorkspaceService
         (descendant) => descendant.active && ids.has(descendant.workspaceId)
       );
     if (listActive().length === 0) return undefined;
-    // The workspace first, as its Stop button does: its own turn can wait on the sub-agents, and
-    // would otherwise read their stop and work on while they are archived.
-    await this.interruptForArchive(workspaceId, TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS);
-    // That Stop ends sub-agents and delegated turns. A workspace that task(kind: "workspace")
+    const workflowRefusal = await this.archiveWorkflowRefusal(workspaceId, descendants);
+    if (workflowRefusal != null) return workflowRefusal;
+    // A workspace that streams stops first, as its Stop button does it: its turn can wait on the
+    // sub-agents, and would otherwise read their stop and work on while they are archived. That
+    // Stop ends the tree too. An idle workspace gets none: it would pause the workspace's goal.
+    const treeStopped =
+      this.aiService.isStreaming(workspaceId) &&
+      (await this.interruptForArchive(
+        workspaceId,
+        TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS
+      ));
+    if (!treeStopped) {
+      await this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId, {
+        quietStoppedOwners: true,
+      });
+    }
+    // The tree's stop ends sub-agents and delegated turns. A workspace that task(kind: "workspace")
     // created can also stream a turn its user started.
+    const config = this.config.loadConfigOrDefault();
+    const created = listActive().filter(
+      ({ workspaceId: id }) => findWorkspaceEntry(config, id)?.workspace.parentWorkspaceId == null
+    );
     await Promise.all(
-      listActive().map((descendant) =>
+      created.map((descendant) =>
         this.interruptForArchive(descendant.workspaceId, TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS)
       )
     );
     return stillRunningRefusal(listActive(), "archived");
   }
 
-  /** Bounded, because the archive holds the task-tree lock meanwhile. The caller checks the result. */
-  private async interruptForArchive(workspaceId: string, timeoutMs: number): Promise<void> {
+  /** Whether the Stop took. Bounded, because the archive holds the task-tree lock meanwhile. */
+  private async interruptForArchive(workspaceId: string, timeoutMs: number): Promise<boolean> {
     const stopped = await raceWithAbortAndTimeout(this.interruptStream(workspaceId), { timeoutMs });
-    if (stopped.kind === "ok" && stopped.value.success) return;
+    if (stopped.kind === "ok" && stopped.value.success) return true;
     log.warn("Stop before an archive did not finish cleanly", {
       workspaceId,
       reason: stopped.kind === "ok" && !stopped.value.success ? stopped.value.error : stopped.kind,
     });
+    return false;
   }
 
   /** Why the user's archive must not stop this tree: see activeWorkflowRunRefusal. */
