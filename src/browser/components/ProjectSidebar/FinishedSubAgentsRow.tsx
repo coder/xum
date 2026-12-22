@@ -8,7 +8,6 @@ export function FinishedSubAgentsRow(props: {
   ownerId: string;
   count: number;
   depth: number;
-  sectionId?: string;
   isExpanded: boolean;
   isSelected: boolean;
   onToggle: () => void;
@@ -21,7 +20,6 @@ export function FinishedSubAgentsRow(props: {
       data-testid={`finished-sub-agents-${props.ownerId}`}
       className={cn(
         "text-muted hover:text-foreground hover:bg-surface-secondary relative flex cursor-pointer items-center rounded-l-sm py-1 pr-2 text-[13px] leading-6 select-none [@media(pointer:coarse)]:py-2",
-        props.sectionId != null && "ml-2",
         props.isSelected ? "bg-surface-secondary" : "bg-surface-primary"
       )}
       style={{ paddingLeft: getSidebarItemPaddingLeft(props.depth) }}

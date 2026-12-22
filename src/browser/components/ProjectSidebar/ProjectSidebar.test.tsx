@@ -2152,6 +2152,20 @@ describe("ProjectSidebar nested rows", () => {
       expect(sidebar.shownIds()).toEqual(["parent", "done"]);
     });
 
+    test("folding and unfolding keeps the finished agents the user opened", () => {
+      const sidebar = renderRows(
+        parentWorkspace,
+        agentRow("active", "running"),
+        agentRow("done", "reported")
+      );
+      sidebar.toggle();
+      fireEvent.click(sidebar.view.getByTestId("finished-sub-agents-parent"));
+      sidebar.toggle();
+      expect(sidebar.shownIds()).toEqual(["parent"]);
+      sidebar.toggle();
+      expect(sidebar.shownIds()).toEqual(["parent", "active", "done"]);
+    });
+
     test("fold all and its shortcut close every open row, then open them all", () => {
       const sidebar = renderRows(
         parentWorkspace,

@@ -22,6 +22,7 @@ import {
   EXPANDED_SUB_AGENTS_KEY,
   EXPANDED_TASK_GROUPS_KEY,
 } from "@/common/constants/storage";
+import { NARROW_VIEWPORT_MAX_WIDTH_PX } from "@/constants/layout";
 import { DndProvider } from "react-dnd";
 import { HTML5Backend, getEmptyImage } from "react-dnd-html5-backend";
 import { useDrag, useDrop, useDragLayer } from "react-dnd";
@@ -460,6 +461,10 @@ function useWorkspaceAttentionSubscription(
 const PROJECT_ITEM_BASE_CLASS =
   "group sticky top-0 z-30 py-2 pl-2 pr-1 flex select-none items-center border-l-transparent bg-surface-primary transition-colors duration-150";
 
+// Everything under a project, sub-project or "Chats" header sits one step to its right. Without it
+// a row's arrow is left of the folder above, and the row reads as another project.
+const NESTED_LIST_INDENT_CLASS = "pl-4";
+
 // Shared classes for the chevron toggle buttons on project/section headers.
 // The hit area is 24x24 px (WCAG target-size, #5951), but the negative margins keep the layout
 // and the inner box keeps the 20x20 px look, so the visual design does not change.
@@ -638,7 +643,6 @@ type WorkspaceSidebarRow = Extract<SidebarRow, { kind: "workspace" }>;
 
 /** What one workspace list adds to the shared row renderer. */
 interface WorkspaceListContext {
-  sectionId?: string;
   /** Storage prefix of the list's "Older than" tiers; a list without one shows every row. */
   tierKeyPrefix?: string;
   /** Grouped lists indent age-tier toggles to align with folder content. */
@@ -866,8 +870,6 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
   const XumLogo = theme === "dark" || theme.endsWith("-dark") ? XumLogoDark : XumLogoLight;
   const multiProjectWorkspacesEnabled = useExperimentValue(EXPERIMENT_IDS.MULTI_PROJECT_WORKSPACES);
 
-  // Mobile breakpoint for auto-closing sidebar
-  const MOBILE_BREAKPOINT = 768;
   const projectListScrollRef = useRef<HTMLDivElement | null>(null);
   const mobileScrollTopRef = useRef(0);
   const wasCollapsedRef = useRef(collapsed);
@@ -878,7 +880,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
 
   const persistMobileSidebarScrollTop = useCallback(
     (scrollTop: number) => {
-      if (window.innerWidth > MOBILE_BREAKPOINT) {
+      if (window.innerWidth > NARROW_VIEWPORT_MAX_WIDTH_PX) {
         return;
       }
 
@@ -887,11 +889,11 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
       const normalizedScrollTop = normalizeMobileScrollTop(scrollTop);
       updatePersistedState<number>(MOBILE_LEFT_SIDEBAR_SCROLL_TOP_KEY, normalizedScrollTop, 0);
     },
-    [MOBILE_BREAKPOINT, normalizeMobileScrollTop]
+    [normalizeMobileScrollTop]
   );
 
   useEffect(() => {
-    if (collapsed || window.innerWidth > MOBILE_BREAKPOINT) {
+    if (collapsed || window.innerWidth > NARROW_VIEWPORT_MAX_WIDTH_PX) {
       return;
     }
 
@@ -903,7 +905,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
     if (projectListScrollRef.current) {
       projectListScrollRef.current.scrollTop = normalizedScrollTop;
     }
-  }, [collapsed, MOBILE_BREAKPOINT, normalizeMobileScrollTop]);
+  }, [collapsed, normalizeMobileScrollTop]);
 
   useEffect(() => {
     const wasCollapsed = wasCollapsedRef.current;
@@ -926,7 +928,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
   const handleSelectWorkspace = useCallback(
     (selection: WorkspaceSelection) => {
       onSelectWorkspace(selection);
-      if (window.innerWidth <= MOBILE_BREAKPOINT && !collapsed) {
+      if (window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX && !collapsed) {
         persistMobileSidebarScrollTop(mobileScrollTopRef.current);
         onToggleCollapsed();
       }
@@ -938,7 +940,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
   const handleAddWorkspace = useCallback(
     (projectPath: string, subProjectPath?: string) => {
       createWorkspaceDraft(projectPath, subProjectPath);
-      if (window.innerWidth <= MOBILE_BREAKPOINT && !collapsed) {
+      if (window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX && !collapsed) {
         persistMobileSidebarScrollTop(mobileScrollTopRef.current);
         onToggleCollapsed();
       }
@@ -950,7 +952,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
   const handleOpenWorkspaceDraft = useCallback(
     (projectPath: string, draftId: string) => {
       openWorkspaceDraft(projectPath, draftId);
-      if (window.innerWidth <= MOBILE_BREAKPOINT && !collapsed) {
+      if (window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX && !collapsed) {
         persistMobileSidebarScrollTop(mobileScrollTopRef.current);
         onToggleCollapsed();
       }
@@ -962,7 +964,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
     // Selecting null delegates to WorkspaceContext's home-navigation + selection reset flow.
     onSelectWorkspace(null);
     // Close sidebar on mobile
-    if (window.innerWidth <= MOBILE_BREAKPOINT && !collapsed) {
+    if (window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX && !collapsed) {
       persistMobileSidebarScrollTop(mobileScrollTopRef.current);
       onToggleCollapsed();
     }
@@ -1020,8 +1022,9 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
       withRecordEntry(prev, row.id, unfold || undefined, SIDEBAR_EXPANSION_MAP_MAX_CHARS)
     );
     // With only finished agents, one click shows them instead of a line to click next. The line's
-    // state is set here, not derived, so rows never jump open when the last agent finishes.
-    setFinishedSubAgentsExpanded(row.id, unfold && row.hasOnlyFinished);
+    // state is set here, not derived, so rows never jump open when the last agent finishes. Next to
+    // unfinished agents the line keeps the state the user gave it.
+    if (row.hasOnlyFinished) setFinishedSubAgentsExpanded(row.id, unfold);
   };
 
   // Task-group expansion survives reloads (D7). Keys are namespaced per group
@@ -1379,27 +1382,27 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
     (projectPath: string) => {
       // Collapse the off-canvas sidebar on mobile before opening settings so its
       // backdrop is not left blocking the page when settings closes.
-      if (window.innerWidth <= MOBILE_BREAKPOINT && !collapsed) {
+      if (window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX && !collapsed) {
         persistMobileSidebarScrollTop(mobileScrollTopRef.current);
         onToggleCollapsed();
       }
       // Navigate to Settings → Secrets with the project pre-selected.
       settings.open("secrets", { secretsProjectPath: projectPath });
     },
-    [MOBILE_BREAKPOINT, collapsed, onToggleCollapsed, persistMobileSidebarScrollTop, settings]
+    [collapsed, onToggleCollapsed, persistMobileSidebarScrollTop, settings]
   );
 
   const handleOpenInstructions = useCallback(
     (projectPath: string) => {
       // Same mobile collapse behavior as handleOpenSecrets.
-      if (window.innerWidth <= MOBILE_BREAKPOINT && !collapsed) {
+      if (window.innerWidth <= NARROW_VIEWPORT_MAX_WIDTH_PX && !collapsed) {
         persistMobileSidebarScrollTop(mobileScrollTopRef.current);
         onToggleCollapsed();
       }
       // Navigate to Settings → Instructions with the project pre-selected.
       settings.open("instructions", { instructionsProjectPath: projectPath });
     },
-    [MOBILE_BREAKPOINT, collapsed, onToggleCollapsed, persistMobileSidebarScrollTop, settings]
+    [collapsed, onToggleCollapsed, persistMobileSidebarScrollTop, settings]
   );
 
   const closeProjectContextMenu = useCallback(() => {
@@ -2194,18 +2197,12 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
         ? row.group.allMembers.some((member) => member.id === visibleSelectedWorkspaceId)
         : row.meta.foldedSelectionTitle != null;
     return (
-      <SubAgentListItem
-        key={row.id}
-        meta={row.meta}
-        isSelected={isSelected}
-        sectionId={ctx.sectionId}
-      >
+      <SubAgentListItem key={row.id} meta={row.meta} isSelected={isSelected}>
         {row.kind === "finished" ? (
           <FinishedSubAgentsRow
             ownerId={row.ownerId}
             count={row.count}
             depth={row.meta.depth}
-            sectionId={ctx.sectionId}
             isExpanded={row.isExpanded}
             isSelected={isSelected}
             onToggle={() => setFinishedSubAgentsExpanded(row.ownerId, !row.isExpanded)}
@@ -2215,7 +2212,6 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
             groupId={row.group.id}
             title={row.group.title}
             kind={row.group.kind}
-            sectionId={ctx.sectionId}
             depth={row.meta.depth}
             totalCount={row.group.totalCount}
             visibleCount={row.group.allMembers.length}
@@ -2587,7 +2583,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                       </Tooltip>
                     </div>
                     {isScratchSectionExpanded && (
-                      <div className="pt-1 pb-1">
+                      <div className={cn(NESTED_LIST_INDENT_CLASS, "pt-1 pb-1")}>
                         {scratchDrafts.map((draft) => {
                           const isSelected =
                             pendingNewWorkspaceProject === SCRATCH_PROJECT_CONFIG_KEY &&
@@ -2671,7 +2667,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                       </div>
                     </div>
                     {isMultiProjectSectionExpanded && (
-                      <div className="pt-1 pb-1">
+                      <div className={cn(NESTED_LIST_INDENT_CLASS, "pt-1 pb-1")}>
                         {renderWorkspaceList(multiProjectRowsForDisplay, {
                           renderRow: (metadata, row) => (
                             <AgentListItem
@@ -3009,7 +3005,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                     projectPath={projectPath}
                                     sectionId={subProjectPath}
                                     onDrop={handleWorkspaceSectionDrop}
-                                    className="pl-4"
+                                    className={NESTED_LIST_INDENT_CLASS}
                                   >
                                     <SectionHeader
                                       section={{
@@ -3077,7 +3073,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                               id={workspaceListId}
                               role="region"
                               aria-label={`Workspaces for ${projectName}`}
-                              className="pt-1"
+                              className={cn(NESTED_LIST_INDENT_CLASS, "pt-1")}
                             >
                               {(() => {
                                 // Archived workspaces are excluded from workspaceMetadata so won't appear here
@@ -3241,10 +3237,9 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                   sectionId?: string
                                 ): React.ReactNode =>
                                   renderWorkspaceList(workspaces, {
-                                    sectionId,
                                     tierKeyPrefix,
-                                    // Tier toggles align with folder-nested content.
-                                    tierButtonClassName: "pl-7",
+                                    // The toggle's chevron sits in the rows' arrow column.
+                                    tierButtonClassName: "pl-1",
                                     renderRow: (metadata, row) =>
                                       renderWorkspace(metadata, sectionId, row),
                                   });
@@ -3343,7 +3338,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                         }}
                                       />
                                       {isSectionExpanded && (
-                                        <div className="pb-1">
+                                        <div className={cn(NESTED_LIST_INDENT_CLASS, "pb-1")}>
                                           {sectionDrafts.map((draft) => renderDraft(draft))}
                                           {sectionWorkspaces.length > 0 ? (
                                             renderProjectList(
@@ -3368,7 +3363,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
                                 return (
                                   <>
                                     {projectHasNoAgentsOrDrafts && (
-                                      <div className="text-content-disabled py-2 pl-12 text-xs">
+                                      <div className="text-content-disabled py-2 pl-[42px] text-xs">
                                         Empty
                                       </div>
                                     )}

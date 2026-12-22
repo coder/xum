@@ -14,7 +14,6 @@ interface TaskGroupListItemProps {
   groupId: string;
   title: string;
   kind: SidebarGroupKind;
-  sectionId?: string;
   depth: number;
   totalCount: number;
   visibleCount: number;
@@ -91,7 +90,6 @@ export function TaskGroupListItem(props: TaskGroupListItemProps) {
       data-aggregate-state={aggregateState}
       className={cn(
         "bg-surface-primary relative flex items-start rounded-l-sm py-2 pr-2 select-none transition-all duration-150 hover:bg-surface-secondary",
-        props.sectionId != null ? "ml-2" : "ml-0",
         // Running state must not reuse the selected background: it made active
         // workflow groups look permanently selected. Activity is conveyed by the
         // status dot, green icon, and status text instead (matches AgentListItem).

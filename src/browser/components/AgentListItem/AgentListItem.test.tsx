@@ -1188,6 +1188,75 @@ describe("AgentListItem", () => {
       expect(onToggleSubAgents).toHaveBeenCalledTimes(2);
     });
 
+    test("a click on the row of the open chat toggles instead of opening it again", () => {
+      const onToggleSubAgents = mock(() => undefined);
+      const onSelectWorkspace = mock(() => undefined);
+      const { row } = renderWorkspaceItem({
+        isSelected: true,
+        rowRenderMeta: FOLDED_ROW_META,
+        onToggleSubAgents,
+        onSelectWorkspace,
+      });
+      fireEvent.click(row, { detail: 1 });
+      expect(onToggleSubAgents).toHaveBeenCalledTimes(1);
+      expect(onSelectWorkspace).not.toHaveBeenCalled();
+    });
+
+    test("a double-click renames and leaves the rows as they were", () => {
+      const onToggleSubAgents = mock(() => undefined);
+      const { row } = renderWorkspaceItem({
+        isSelected: true,
+        rowRenderMeta: FOLDED_ROW_META,
+        onToggleSubAgents,
+      });
+      // The first click opened the chat, so only the second one lands on a selected row.
+      fireEvent.click(row, { detail: 2 });
+      fireEvent.doubleClick(row, { detail: 2 });
+      expect(onToggleSubAgents).not.toHaveBeenCalled();
+
+      // On the open chat the first click toggles, and the rename toggles back.
+      fireEvent.click(row, { detail: 1 });
+      fireEvent.click(row, { detail: 2 });
+      expect(onToggleSubAgents).toHaveBeenCalledTimes(1);
+      fireEvent.doubleClick(row, { detail: 2 });
+      expect(onToggleSubAgents).toHaveBeenCalledTimes(2);
+    });
+
+    test("a rename that starts on the arrow does not undo an earlier click", () => {
+      const onToggleSubAgents = mock(() => undefined);
+      const { row, view } = renderWorkspaceItem({
+        isSelected: true,
+        rowRenderMeta: FOLDED_ROW_META,
+        onToggleSubAgents,
+      });
+      fireEvent.click(row, { detail: 1 });
+      const arrow = view.getByRole("button", { name: /sub-agents of/ });
+      fireEvent.click(arrow, { detail: 1 });
+      fireEvent.click(row, { detail: 2 });
+      fireEvent.doubleClick(row, { detail: 2 });
+      expect(onToggleSubAgents).toHaveBeenCalledTimes(2);
+    });
+
+    test("on a phone a tap on the open chat's row still leads back to the chat", () => {
+      const desktopWidth = window.innerWidth;
+      window.innerWidth = 375;
+      try {
+        const onToggleSubAgents = mock(() => undefined);
+        const onSelectWorkspace = mock(() => undefined);
+        const { row } = renderWorkspaceItem({
+          isSelected: true,
+          rowRenderMeta: FOLDED_ROW_META,
+          onToggleSubAgents,
+          onSelectWorkspace,
+        });
+        fireEvent.click(row, { detail: 1 });
+        expect(onSelectWorkspace).toHaveBeenCalledTimes(1);
+        expect(onToggleSubAgents).not.toHaveBeenCalled();
+      } finally {
+        window.innerWidth = desktopWidth;
+      }
+    });
+
     test("a row with nothing nested has no arrow", () => {
       const { row, view } = renderWorkspaceItem({
         rowRenderMeta: { ...FOLDED_ROW_META, isUnfolded: undefined },

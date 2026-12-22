@@ -10,8 +10,6 @@ import { cn } from "@/common/lib/utils";
 interface SubAgentListItemProps {
   meta: AgentRowRenderMeta;
   isSelected: boolean;
-  /** Rows of a sub-project section are indented as a whole. */
-  sectionId?: string;
   children: React.ReactNode;
 }
 
@@ -50,10 +48,7 @@ export function SubAgentListItem(props: SubAgentListItemProps) {
         data-testid="subagent-connector"
         // Keep connectors above the row background so lines remain visible for
         // both selected and unselected sub-agent variants.
-        className={cn(
-          "pointer-events-none absolute inset-y-0 right-0 z-10",
-          props.sectionId != null ? "left-2" : "left-0"
-        )}
+        className="pointer-events-none absolute inset-0 z-10"
         style={{ "--connector-color": connectorColor } as React.CSSProperties}
       >
         {/* One full-height trunk per continuing ancestor, so nested rows stay visually

@@ -22,6 +22,7 @@ import assert from "@/common/utils/assert";
 import { cn } from "@/common/lib/utils";
 import { isDevcontainerRuntime } from "@/common/types/runtime";
 import { getWorkspaceLastReadKey } from "@/common/constants/storage";
+import { NARROW_VIEWPORT_MAX_WIDTH_PX } from "@/constants/layout";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useDrag, useDrop } from "react-dnd";
@@ -813,7 +814,6 @@ function getRegularRowClasses(opts: {
   isAvatarRow: boolean;
   /** Avatar rows: selected, or their menu is open. */
   isHighlighted: boolean;
-  sectionId: string | undefined;
   isDragging: boolean;
   isRemoving: boolean;
   isArchiving: boolean;
@@ -825,9 +825,6 @@ function getRegularRowClasses(opts: {
   return cn(
     LIST_ITEM_BASE_CLASSES,
     "group/row",
-    // No left margin — status dot aligns with the project folder icon.
-    // Section members get a small indent for visual grouping.
-    opts.sectionId != null ? "ml-2" : "ml-0",
     // Keep hover styles enabled for initializing workspaces so the row feels interactive.
     !opts.isArchiving && ROW_HOVER_CLASSES,
     getRowStateClasses(opts),
@@ -945,7 +942,7 @@ function DraftRowText(props: {
 }
 
 function DraftAgentListItemInner(props: DraftAgentListItemProps) {
-  const { projectPath, isSelected, sectionId, draft } = props;
+  const { projectPath, isSelected, draft } = props;
   const paddingLeft = getSidebarItemPaddingLeft();
   const isAvatarRow = props.projectBadgeName != null;
   const draftBorderStyle: React.CSSProperties = {
@@ -966,12 +963,7 @@ function DraftAgentListItemInner(props: DraftAgentListItemProps) {
       className={cn(
         isAvatarRow
           ? getAvatarRowClasses(isSelected)
-          : cn(
-              LIST_ITEM_BASE_CLASSES,
-              sectionId != null ? "ml-2" : "ml-0",
-              ROW_HOVER_CLASSES,
-              isSelected && "bg-surface-secondary"
-            ),
+          : cn(LIST_ITEM_BASE_CLASSES, ROW_HOVER_CLASSES, isSelected && "bg-surface-secondary"),
         "cursor-pointer"
       )}
       // Avatar rows are flat-mode roots: their padding is fixed, not depth-indented.
@@ -1277,6 +1269,8 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
     : undefined;
   const isUnfolded = rowRenderMeta?.isUnfolded === true;
   const canToggleSubAgents = rowRenderMeta?.isUnfolded != null && onToggleSubAgents != null;
+  /** Whether the current click, or the first one of the current double-click, folded the rows. */
+  const clickToggledSubAgentsRef = useRef(false);
   // Keep one-click archive in the empty "seen" slot for regular workspaces, but leave
   // sub-agents on the existing status-dot lifecycle because parent cleanup owns them.
   // Avatar rows and nested rows (whose connector dot fills the slot) have no empty slot for it;
@@ -1310,7 +1304,7 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
         type: WORKSPACE_DRAG_TYPE,
         workspaceId,
         projectPath,
-        // Flat rows render without the sectionId prop (no section indent), so
+        // Flat rows render without the sectionId prop, so
         // fall back to the row's own sub-project scope; drop zones use this to
         // treat same-section drops as no-ops.
         currentSectionId: sectionId ?? metadata.subProjectPath,
@@ -1395,7 +1389,6 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
           isAvatarRow,
           // Avatar rows keep the hover background while their menu is open.
           isHighlighted: (isHighlighted && !isDisabled) || (isAvatarRow && ctxMenu.isOpen),
-          sectionId,
           isDragging,
           isRemoving,
           isArchiving: isArchiving === true,
@@ -1403,11 +1396,29 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
         })}
         // Avatar rows are flat-mode roots: their padding is fixed, not depth-indented.
         style={isAvatarRow ? undefined : { paddingLeft }}
+        // Capture also sees the clicks that the arrow and the action buttons keep to themselves.
+        onClickCapture={(event) => {
+          if (event.detail <= 1) clickToggledSubAgentsRef.current = false;
+        }}
         onClick={(event) => {
           if (isDisabled) return;
           if (isEventFromDialogPortal(event.target)) return;
           if (ctxMenu.suppressClickIfLongPress()) return;
-          onSelectWorkspace(workspaceSelection);
+          // The open chat's row has nothing left to open, so a click on it folds like the arrow.
+          // On a phone the tap must still close the drawer to get back to the chat.
+          const foldsOnClick =
+            isSelected &&
+            canToggleSubAgents &&
+            !isEditing &&
+            window.innerWidth > NARROW_VIEWPORT_MAX_WIDTH_PX;
+          if (!foldsOnClick) {
+            onSelectWorkspace(workspaceSelection);
+            return;
+          }
+          // The second click of a double-click belongs to the rename.
+          if (event.detail > 1) return;
+          clickToggledSubAgentsRef.current = true;
+          onToggleSubAgents();
         }}
         onDoubleClick={(event) => {
           if (isDisabled || isEditing || isEventFromDialogPortal(event.target)) {
@@ -1421,6 +1432,11 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
                 : null;
           if (doubleClickTarget?.closest("button,input,textarea,[contenteditable='true']")) {
             return;
+          }
+          // A rename leaves the rows as they were before its first click folded them.
+          if (clickToggledSubAgentsRef.current) {
+            clickToggledSubAgentsRef.current = false;
+            onToggleSubAgents?.();
           }
           startEditing();
           event.stopPropagation();
@@ -1765,7 +1781,6 @@ function AgentListItemInner(props: UnifiedAgentListItemProps) {
     <SubAgentListItem
       meta={props.rowRenderMeta}
       isSelected={props.isSelected || props.rowRenderMeta.foldedSelectionTitle != null}
-      sectionId={props.sectionId}
     >
       <RegularAgentListItemInner {...props} />
     </SubAgentListItem>
