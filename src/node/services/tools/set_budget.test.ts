@@ -34,8 +34,10 @@ describe("set_budget and its status line", () => {
   let dir: TestTempDir;
   let budget: WorkBudget;
   let spentUsd: number;
+  let waitedMs: number;
 
   beforeEach(() => {
+    waitedMs = 0;
     dir = new TestTempDir("set-budget");
     spentUsd = 0;
     budget = new WorkBudget({
@@ -47,7 +49,7 @@ describe("set_budget and its status line", () => {
           Promise.resolve({ byModel: { model: costing(spentUsd) }, version: 1 as const }),
         getOpenSubagentUsage: () => Promise.resolve({ children: {} }),
       },
-      clock: nodeClock,
+      clock: { ...nodeClock, nowMs: () => nodeClock.nowMs() + waitedMs },
     });
   });
 
@@ -94,7 +96,16 @@ describe("set_budget and its status line", () => {
     expect(others).toEqual([]);
     expect(line).toContain("$3.00 of $5.00");
     // No time limit was set, so none shows.
-    expect(line).not.toContain("min");
+    expect(line).not.toContain("min left");
+  });
+
+  test("a long wait that costs nothing shows on a dollar budget", async () => {
+    const { call } = await turnTools();
+    await call("set_budget", { usd: 5 });
+    waitedMs = 12 * 60_000;
+    const [line] = lines(await call("todo_read", {}));
+    expect(line).toContain("$5.00 of $5.00");
+    expect(line).toContain("12 min");
   });
 
   // The CLI prints a bridged call's result on the command's stdout: a line there would be spent

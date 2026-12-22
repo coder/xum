@@ -47,6 +47,7 @@ export interface WorkBudgetStatus {
   limitUsd: number | null;
   minutesLeft: number | null;
   limitMinutes: number | null;
+  minutesSpent: number;
   level: WorkBudgetLevelRow["level"];
 }
 
@@ -83,20 +84,24 @@ function statusOf(record: WorkBudgetRecord, spentUsd: number, nowMs: number): Wo
     limitUsd,
     minutesLeft,
     limitMinutes,
+    minutesSpent: Math.max(0, nowMs - record.startedAtMs) / MS_PER_MINUTE,
     level: levelRowFor(Math.min(...shares)).level,
   };
 }
 
-/** The status line the model reads: the limits that are set, then what the level asks for. */
+/**
+ * The status line the model reads: the limits that are set, then what the level asks for. Without a
+ * time limit it shows the time taken: a long wait costs no dollars, so nothing else would show it.
+ */
 export function formatWorkBudgetLine(status: WorkBudgetStatus): string {
-  const { spentUsd, limitUsd, minutesLeft, limitMinutes, level } = status;
+  const { spentUsd, limitUsd, minutesLeft, limitMinutes, minutesSpent, level } = status;
   const left = [
     ...(spentUsd == null || limitUsd == null
       ? []
       : [`$${Math.max(0, limitUsd - spentUsd).toFixed(2)} of $${limitUsd.toFixed(2)} left`]),
-    ...(minutesLeft == null || limitMinutes == null
-      ? []
-      : [`${Math.ceil(minutesLeft)} of ${Math.ceil(limitMinutes)} min left`]),
+    minutesLeft == null || limitMinutes == null
+      ? `${Math.floor(minutesSpent)} min so far`
+      : `${Math.ceil(minutesLeft)} of ${Math.ceil(limitMinutes)} min left`,
   ];
   const hint = WORK_BUDGET_LEVELS.find((row) => row.level === level)?.hint;
   return `Budget: ${left.join(", ")}.${hint == null ? "" : ` ${hint}`}`;

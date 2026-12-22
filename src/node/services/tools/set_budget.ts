@@ -14,8 +14,10 @@ const REFUSAL_MESSAGES: Record<SetBudgetRefusalCode, string> = {
     "set_budget cannot track dollars here: the current model has no pricing data, so its spend would read as $0. No budget was set. Call it again with minutes only, and tell the user that the dollar limit is not tracked.",
 };
 
+// "A ceiling, not a target": told to go on while budget remains, live runs kept tuning finished work
+// for up to 40 minutes at no gain.
 const PACING_GUIDANCE =
-  "Tool results now show what is left. Get a working version early, then improve it. To fit, cut scope, not correctness. Do not stop before the task is done while budget remains. At the end, say what you cut.";
+  "Tool results now show what is left. The budget is a ceiling, not a target. Get a working version early, then improve it only while that clearly helps. To fit, cut scope, not correctness. Finish what was asked, check it, and say what you cut.";
 
 function refusalCode(
   context: WorkBudgetToolContext,
