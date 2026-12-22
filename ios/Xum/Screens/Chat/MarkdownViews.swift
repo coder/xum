@@ -30,7 +30,53 @@ struct MarkdownBlockView: View, Equatable {
         switch block.kind {
         case .prose: MarkdownProse(text: block.text)
         case .code(let info, _): CodeBlock(code: block.text, language: SyntaxLanguage(fence: info))
+        case .details(let summary, let open): DetailsBlock(summary: summary, text: block.text, open: open)
         }
+    }
+}
+
+/// A `<details>` section: the web's bordered box, closed until tapped unless the tag says `open`.
+struct DetailsBlock: View {
+    let summary: String
+    let text: String
+    let open: Bool
+
+    /// Nil until the user toggles it.
+    @State private var toggled: Bool?
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
+
+    private var expanded: Bool { toggled ?? open }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                layoutIntent?()
+                toggled = !expanded
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .foregroundStyle(XumColor.contentSecondary)
+                    MarkdownInline(text: summary)
+                        .fontWeight(.semibold)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 8)
+                .frame(minHeight: XumMetrics.touchTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .textSelection(.disabled)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            if expanded, !text.isEmpty {
+                AssistantTextView(text: text).padding(.bottom, 12)
+            }
+        }
+        .padding(.horizontal, 12)
+        .background(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).fill(XumColor.surfacePrimary))
+        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
     }
 }
 
