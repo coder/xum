@@ -1,5 +1,6 @@
 import { ORPCError } from "@orpc/server";
 import { createHash } from "node:crypto";
+import type { ServiceTier } from "@/common/config/schemas/providersConfig";
 import { MINTED_SEND_ID_PREFIX } from "@/common/orpc/schemas/stream";
 import type {
   CliOrigin,
@@ -110,7 +111,9 @@ function cliPayload(message: string, peer: CliPeer | undefined) {
   };
 }
 
-type InitialSettings = Pick<CliRunInput, "agentId" | "model" | "thinking">;
+interface InitialSettings extends Pick<CliRunInput, "agentId" | "model" | "thinking"> {
+  serviceTier?: ServiceTier;
+}
 
 function cliSendOptions(
   input: InitialSettings | undefined,
@@ -126,6 +129,7 @@ function cliSendOptions(
     model,
     thinkingLevel:
       thinking != null ? resolveThinkingInput(thinking, model) : defaults.thinkingLevel,
+    ...(input.serviceTier != null ? { serviceTier: input.serviceTier } : {}),
   };
 }
 

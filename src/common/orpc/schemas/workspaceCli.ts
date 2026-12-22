@@ -1,5 +1,6 @@
 import { AgentIdSchema } from "@/common/schemas/ids";
 import { parseThinkingInput } from "@/common/types/thinking";
+import { AGENT_SPEEDS } from "@/common/utils/ai/modelEffortSlug";
 import { z } from "zod";
 
 // The sender comes from the server. In particular, neither a parent flag nor a
@@ -39,6 +40,7 @@ export const CliRunSchema = z.strictObject({
     .string()
     .refine((v) => parseThinkingInput(v) != null, "Invalid thinking level")
     .optional(),
+  speed: z.enum(AGENT_SPEEDS).optional(),
   runtime: z.enum(["local", "worktree"]).optional(),
   isolation: z.enum(["fork", "none"]).optional(),
   title: z.string().trim().min(1).optional(),

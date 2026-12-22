@@ -589,6 +589,37 @@ test("a top-level run keeps its settings for user and unrelated workspace sends 
   });
 }, 45000);
 
+test("a model slug sets a run's thinking and speed, and explicit choices win", async () => {
+  await withServer(async ({ person, projectPath, services }) => {
+    const slug = { model: "claude-opus-5-5-xhigh-fast" };
+    for (const [choice, saved] of [
+      [slug, { thinkingLevel: "xhigh", serviceTier: "priority" }],
+      [
+        { ...slug, thinking: "low", speed: "standard" as const },
+        { thinkingLevel: "low", serviceTier: "default" },
+      ],
+    ] as const) {
+      const run = await person.client.run({
+        requestId: randomUUID(),
+        dir: projectPath,
+        runtime: "local",
+        agentId: "exec",
+        ...choice,
+        message: "[mock:list-languages] First turn",
+      });
+      await waitForRun(person, run);
+      const workspace = services.config.findRegisteredWorkspace(
+        run.workspaceId,
+        services.config.loadConfigOrDefault()
+      )?.workspace;
+      expect(workspace?.aiSettingsByAgent?.exec).toEqual({
+        model: "anthropic:claude-opus-5-5",
+        ...saved,
+      });
+    }
+  });
+}, 45000);
+
 test("a restarted host returns unknown for unproven work and gone for a removed workspace", async () => {
   using home = new DisposableTempDir("workspace-cli-recovery");
   const stores = createConfigStores(home.path);

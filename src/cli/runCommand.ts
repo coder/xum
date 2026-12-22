@@ -1,10 +1,11 @@
 import { resolve } from "node:path";
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { resolveXumEnvironmentEntry } from "@/common/compat/xumEnv";
 import { ServiceTierSchema, type ServiceTier } from "@/common/config/schemas/providersConfig";
 import type { ExperimentId } from "@/common/constants/experiments";
 import type { CliRunInput } from "@/common/orpc/schemas/workspaceCli";
 import { DEFAULT_THINKING_LEVEL, THINKING_DISPLAY_LABELS } from "@/common/types/thinking";
+import { AGENT_SPEEDS, type AgentSpeed } from "@/common/utils/ai/modelEffortSlug";
 import { defaultModel } from "@/common/utils/ai/models";
 import { getParseOptions } from "./argv";
 import { collectHeadlessExperiments } from "./headlessExperiments";
@@ -69,17 +70,27 @@ function parseRunOptions(argv: string[]) {
     .option("--isolation <type>", "checkout isolation: fork or none")
     .option("--title <text>", "workspace title")
     .option("-d, --dir <path>", "project directory", process.cwd())
-    .option("-m, --model <model>", "model to use (default shown for standalone)", defaultModel)
+    .option(
+      "-m, --model <model>",
+      "model: alias, provider:model-id or <model>-<effort>[-fast] (default shown for standalone)",
+      defaultModel
+    )
     .option(
       "-r, --runtime <runtime>",
       "runtime type: local, worktree, 'ssh <host>', or 'docker <image>'",
       "local"
     )
     .option("--mode <mode>", "agent mode: plan or exec", "exec")
+    // No commander default: it would hide the effort in a standalone run's model slug.
     .option(
       "-t, --thinking <level>",
-      `thinking level: ${THINKING_LABELS_LIST}`,
-      THINKING_DISPLAY_LABELS[DEFAULT_THINKING_LEVEL]
+      `thinking level: ${THINKING_LABELS_LIST} (default for standalone: ${THINKING_DISPLAY_LABELS[DEFAULT_THINKING_LEVEL]})`
+    )
+    .addOption(
+      new Option(
+        "--speed <speed>",
+        "speed: standard or fast (fast costs about 2x; models without it run at standard)"
+      ).choices(AGENT_SPEEDS)
     )
     .option("-v, --verbose", "show info-level logs (default: errors only)")
     .option("--hide-costs", "hide cost summary at end of run")
@@ -123,6 +134,7 @@ Examples:
   $ xum run --parent-id P --agent exec "Review this"
   $ xum run "Fix the failing tests"
   $ xum run --dir /path/to/project "Add authentication"
+  $ xum run --model claude-opus-5-5-xhigh-fast "Find the race condition"
   $ xum run --standalone --runtime "ssh user@host" "Deploy changes"
   $ xum run --standalone --goal "Fix tests and verify they pass"
   $ xum run --standalone --goal "Ship the refactor" --goal-budget 5.00 --goal-turns 10
@@ -154,7 +166,8 @@ export interface RunOptions {
   model: string;
   runtime: string;
   mode: string;
-  thinking: string;
+  thinking?: string;
+  speed?: AgentSpeed;
   verbose?: boolean;
   hideCosts?: boolean;
   logLevel?: string;
@@ -181,6 +194,7 @@ const CONNECTED_OPTIONS = new Set([
   "runtime",
   "mode",
   "thinking",
+  "speed",
   "parentId",
   "agent",
   "isolation",
@@ -258,6 +272,7 @@ function connectedRunOptions(
     ...placement,
     model: explicit("model"),
     thinking: explicit("thinking"),
+    speed: explicit("speed"),
     agentId: opts.agent ?? opts.mode,
     title: opts.title,
     detach: opts.detach,

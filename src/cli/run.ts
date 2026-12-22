@@ -70,7 +70,7 @@ import {
   formatGenericToolEnd,
   isMultilineResultTool,
 } from "./toolFormatters";
-import { normalizeModelInput } from "../common/utils/ai/normalizeModelInput";
+import { AGENT_SPEED_SERVICE_TIERS, parseModelSelection } from "../common/utils/ai/modelEffortSlug";
 import {
   buildProvidersFromEnv,
   hasAnyConfiguredProvider,
@@ -371,17 +371,29 @@ async function main(opts: RunOptions, messageArg: string): Promise<number> {
   // fallback) onto projectDir so trusted worktrees can spawn sub-agents.
   const projectTrusted = await materializeResolvedTrust(realConfig, config, projectDir);
 
-  // Shared normalization (alias resolution + gateway migration + format
-  // validation); an unrecognized -m value fails up front instead of failing
+  // Shared parsing (alias resolution + gateway migration + format validation +
+  // effort slugs); an unrecognized -m value fails up front instead of failing
   // later inside the stream.
-  const normalizedModel = normalizeModelInput(opts.model).model;
-  if (normalizedModel == null) {
-    throw new Error(`Invalid model "${opts.model}". Expected "provider:model-id" or a known alias`);
+  const selection = parseModelSelection(opts.model);
+  if (selection == null) {
+    throw new Error(
+      `Invalid model "${opts.model}". Expected "provider:model-id", a known alias, or "<model>-<effort>[-fast]"`
+    );
   }
-  const model: string = normalizedModel;
+  const model: string = selection.model;
+  // The chat speed overrides providerOptions (getSendProviderOptions), so accepting both
+  // would silently drop --service-tier.
+  const serviceTier =
+    opts.speed != null ? AGENT_SPEED_SERVICE_TIERS[opts.speed] : selection.serviceTier;
+  if (serviceTier != null && opts.serviceTier != null) {
+    throw new Error("Specify either --speed (or a -fast model) or --service-tier.");
+  }
   let runtimeConfig = parseRuntimeConfig(opts.runtime, config.srcDir);
   // Resolve thinking: numeric indices map to the model's allowed levels (0 = lowest)
-  const thinkingLevel = resolveThinkingInput(parseThinkingLevel(opts.thinking), model);
+  const thinkingLevel = resolveThinkingInput(
+    parseThinkingLevel(opts.thinking ?? selection.thinkingLevel),
+    model
+  );
   const initialMode = parseMode(opts.mode);
   const emitJson = opts.json === true;
   const quiet = opts.quiet === true;
@@ -734,6 +746,7 @@ async function main(opts: RunOptions, messageArg: string): Promise<number> {
   const buildSendOptions = (cliMode: CLIMode): SendMessageOptions => ({
     model,
     thinkingLevel,
+    ...(serviceTier != null ? { serviceTier } : {}),
     agentId: cliMode,
     providerOptions: {
       ...(opts.use1m && { anthropic: { use1MContext: true } }),

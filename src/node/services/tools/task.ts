@@ -10,7 +10,6 @@ import {
   TOOL_DEFINITIONS,
   buildTaskToolAgentArgsSchema,
   buildTaskToolDescription,
-  type TaskToolSpeed,
 } from "@/common/utils/tools/toolDefinitions";
 import type { ServiceTier } from "@/common/config/schemas/providersConfig";
 import {
@@ -54,12 +53,15 @@ import { getErrorMessage } from "@/common/utils/errors";
 import {
   coerceThinkingLevel,
   parseThinkingInput,
-  THINKING_LEVELS,
   type ParsedThinkingInput,
   type ThinkingLevel,
 } from "@/common/types/thinking";
-import { KNOWN_AND_RETIRED_MODEL_IDS } from "@/common/constants/knownModels";
 import type { AvailableModel } from "@/common/types/tools";
+import {
+  AGENT_SPEED_SERVICE_TIERS,
+  mapEffortSlug,
+  type AgentSpeed,
+} from "@/common/utils/ai/modelEffortSlug";
 import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
 import { coerceNonEmptyString } from "@/node/services/taskUtils";
 
@@ -166,39 +168,6 @@ function buildParentRuntimeAiSettings(
   };
 }
 
-// `<base>[-<thinking level>][-fast]`; the lazy base leaves both suffixes to the groups.
-const EFFORT_SLUG_PATTERN = new RegExp(`^(.+?)(?:-(${THINKING_LEVELS.join("|")}))?(-fast)?$`);
-
-/**
- * The chat speed (ServiceTier) each task `speed` maps to. Standard is "default", the value the
- * chat stores when the user turns Fast off (toggleServiceTier), so it also overrides a Fast
- * default instead of inheriting it. Fast is "priority": the model factory maps it to Anthropic
- * `speed: "fast"` and the xAI and OpenAI priority tiers where the model and route support them.
- */
-const TASK_SPEED_SERVICE_TIERS: Record<TaskToolSpeed, ServiceTier> = {
-  standard: "default",
-  fast: "priority",
-};
-
-/**
- * Map a `<model>-<effort>[-fast]` slug (pstack's form, e.g. `claude-opus-5-5-xhigh`,
- * `grok-4.7-xhigh-fast`) to a known model ID plus thinking level. The base must be a
- * Xum alias or a known provider model ID. `-fast` asks for Fast mode, which stays inert
- * on models and routes without it. Returns null when the slug does not map.
- */
-function mapEffortSlug(
-  raw: string
-): { model: string; effort?: ThinkingLevel; fast: boolean } | null {
-  const match = EFFORT_SLUG_PATTERN.exec(raw.trim().toLowerCase());
-  if (match == null) return null;
-  const [, base, effortToken, fastSuffix] = match;
-  const effort = THINKING_LEVELS.find((level) => level === effortToken);
-  const model =
-    normalizeModelInput(base).model ??
-    KNOWN_AND_RETIRED_MODEL_IDS.find((id) => id.endsWith(`:${base}`));
-  return model == null ? null : { model, effort, fast: fastSuffix != null };
-}
-
 /** The configured-model catalog, or undefined when this context has none or it throws. */
 function readAvailableModels(
   listAvailableModels: (() => AvailableModel[]) | undefined
@@ -247,11 +216,8 @@ function resolveTaskModel(
         formatAvailableModels(available)
     );
   }
-  return {
-    modelString: slug.model,
-    ...(slug.effort != null ? { thinkingLevel: slug.effort } : {}),
-    ...(slug.fast ? { serviceTier: TASK_SPEED_SERVICE_TIERS.fast } : {}),
-  };
+  const { model: modelString, ...settings } = slug;
+  return { modelString, ...settings };
 }
 
 /**
@@ -267,7 +233,7 @@ function resolveTaskModel(
  * is accepted by exactly this parser.
  */
 export function parseTaskAiOverrides(
-  args: { model?: string | null; thinking?: string | null; speed?: TaskToolSpeed | null },
+  args: { model?: string | null; thinking?: string | null; speed?: AgentSpeed | null },
   listAvailableModels?: () => AvailableModel[]
 ): {
   modelString?: string;
@@ -295,7 +261,7 @@ export function parseTaskAiOverrides(
   }
 
   if (args.speed != null) {
-    overrides.serviceTier = TASK_SPEED_SERVICE_TIERS[args.speed];
+    overrides.serviceTier = AGENT_SPEED_SERVICE_TIERS[args.speed];
   }
 
   return overrides;

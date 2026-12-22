@@ -97,6 +97,7 @@ import {
 } from "@/common/analytics/schemaSql";
 import { TOOL_SEARCH_DEFAULT_LIMIT, TOOL_SEARCH_MAX_LIMIT } from "@/common/utils/tools/toolCatalog";
 import { THINKING_LEVELS, ThinkingLevelSchema } from "@/common/types/thinking";
+import { AGENT_SPEEDS } from "@/common/utils/ai/modelEffortSlug";
 import type { AvailableModel } from "@/common/utils/ai/selectableModels";
 
 import { zodToJsonSchema } from "zod-to-json-schema";
@@ -242,13 +243,6 @@ const TaskToolBestOfCountSchema = z.number().int().min(1).max(TASK_BEST_OF_MAX);
 // named levels OR numeric indices for thinking). A numeric thinking value may arrive
 // as a JSON number, so coerce it to a string before parsing in the handler.
 const TaskToolModelSchema = z.string().trim().min(1);
-/**
- * A task's speed choice; the task tool maps it to the chat speed (ServiceTier) values. No
- * Ultrafast: at about 6x Standard, an agent (possibly steered by repository content) must not
- * pick it for children. The user can still set it in Settings or in the child's chat.
- */
-export const TASK_TOOL_SPEEDS = ["standard", "fast"] as const;
-export type TaskToolSpeed = (typeof TASK_TOOL_SPEEDS)[number];
 const TaskToolThinkingSchema = z.preprocess(
   (value) => (typeof value === "number" ? String(value) : value),
   z.string().trim().min(1)
@@ -516,7 +510,7 @@ const taskToolBaseShape = {
     `Thinking override: ${THINKING_LEVELS.join(", ")}, or a numeric index for the chosen model. Only when the user or an invoked skill asks; default inherits yours. Stays pinned when reawakened.`
   ),
   speed: z
-    .enum(TASK_TOOL_SPEEDS)
+    .enum(AGENT_SPEEDS)
     .nullish()
     .describe(
       'Speed override; a model slug ending in "-fast" also asks for fast. Fast costs about 2x; ignored on models without it. If an endpoint rejects it, relaunch "standard". Only when the user or an invoked skill asks; default inherits Settings, then yours. Stays pinned when reawakened.'
