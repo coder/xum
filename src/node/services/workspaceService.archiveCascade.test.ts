@@ -645,6 +645,25 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     expect(findWorkspaceInConfig(a.config, grandchildId)?.taskStatus).toBe("running");
   });
 
+  test("no workflow can start anywhere in the tree while a user archive stops it", async () => {
+    await setRunning([childId]);
+    const canStart = () =>
+      allIds.filter((id) => a.workspaceService.getWorkflowArchiveRefusal(id) == null);
+    const stopTree = a.taskService.terminateAllDescendantAgentTasks.bind(a.taskService);
+    const duringStop: string[][] = [];
+    spyOn(a.taskService, "terminateAllDescendantAgentTasks").mockImplementation((...args) => {
+      duringStop.push(canStart());
+      return stopTree(...args);
+    });
+    a.unstoppable.add(childId);
+
+    expect((await archiveAsUser(a, rootId)).success).toBe(false);
+
+    expect(duringStop).toEqual([[]]);
+    // The refused archive lets them start again.
+    expect(canStart()).toEqual(allIds);
+  });
+
   // The stop frees a slot. The queued sub-agent that takes it can prepare its checkout for minutes.
   test.each([
     ["an idle", []],

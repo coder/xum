@@ -253,6 +253,29 @@ describe("parent removal cascades over its sub-agent tree across two backends", 
     }
   });
 
+  test("no workflow can start anywhere in the tree while a delete stops it", async () => {
+    await setRunning([childId]);
+    a.unstoppable.add(childId);
+    const canStart = () =>
+      allIds.filter((id) => a.workspaceService.getWorkflowArchiveRefusal(id) == null);
+    const removeDescendants = a.taskService.removeAcknowledgedDescendantsWhileTaskTreeLocked.bind(
+      a.taskService
+    );
+    const duringStop: string[][] = [];
+    spyOn(a.taskService, "removeAcknowledgedDescendantsWhileTaskTreeLocked").mockImplementation(
+      (...args) => {
+        duringStop.push(canStart());
+        return removeDescendants(...args);
+      }
+    );
+
+    expect((await removeRootWithTree()).success).toBe(false);
+
+    expect(duringStop).toEqual([[]]);
+    // The refused delete lets them start again.
+    expect(canStart()).toEqual(allIds);
+  });
+
   test("a sub-agent that does not stop refuses the delete with nothing removed", async () => {
     await setRunning([childId, grandchildId]);
     a.unstoppable.add(childId);

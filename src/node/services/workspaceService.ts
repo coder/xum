@@ -7816,7 +7816,11 @@ export class WorkspaceService
             );
             if (!gate.success)
               return failure(`Cannot remove workspace: ${gate.error}`, gate.backgroundProcesses);
-            releaseTreeGate = gate.data;
+            const fence = this.refuseNewWork([...gatedIds]);
+            releaseTreeGate = async () => {
+              fence[Symbol.dispose]();
+              await gate.data();
+            };
             const descendantsResult =
               await this.agentTaskIntegration.removeAcknowledgedDescendantsWhileTaskTreeLocked(
                 workspaceId,
@@ -12591,6 +12595,21 @@ export class WorkspaceService
   }
 
   /**
+   * Refuses new sends, wakes, commands and workflow runs in a tree that a cascade is about to stop,
+   * from before its first check until it ends. Each archive or removal of its own refuses them only
+   * once it starts, which leaves the stops before it open: a workflow run admitted there would lose
+   * its step agents, or its workspace.
+   */
+  private refuseNewWork(workspaceIds: readonly string[]): Disposable {
+    for (const id of workspaceIds) this.archivingWorkspaces.add(id);
+    return {
+      [Symbol.dispose]: () => {
+        for (const id of workspaceIds) this.archivingWorkspaces.delete(id);
+      },
+    };
+  }
+
+  /**
    * The cascade itself, once the policies and the tree's gate let it run: an archive they refuse
    * stops nothing. Releases the gate, then runs what each archive left for after it.
    */
@@ -12603,6 +12622,10 @@ export class WorkspaceService
     releaseGate: () => Promise<void>;
   }): Promise<ArchiveWorkspaceResponse> {
     const { workspaceId, descendants, options } = tree;
+    using _fence = this.refuseNewWork([
+      workspaceId,
+      ...descendants.map((descendant) => descendant.workspaceId),
+    ]);
     const archivedDescendantIds: string[] = [];
     const deferredCleanup: Array<() => Promise<void>> = [];
     try {
