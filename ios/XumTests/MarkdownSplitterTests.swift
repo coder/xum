@@ -1,3 +1,4 @@
+import SwiftUI
 import Testing
 @testable import Xum
 
@@ -158,5 +159,15 @@ struct MarkdownSplitterTests {
         let splitter = MarkdownSplitter()
         _ = splitter.blocks("one\n\ntwo\n\nthree")
         #expect(splitter.blocks("uno\n\ndos").map(\.text) == ["uno", "dos"])
+    }
+
+    /// Model text can nest without limit; opening every level hung or crashed the chat.
+    @Test(.timeLimit(.minutes(1))) func deeplyNestedOpenSectionsRenderOnlyTheirFirstLevels() {
+        func height(_ levels: Int) -> CGFloat {
+            let text = String(repeating: "<details open>\n", count: levels) + "end"
+            return UIHostingController(rootView: AssistantTextView(text: text)).sizeThatFits(in: CGSize(width: 390, height: CGFloat.infinity)).height
+        }
+        #expect(height(2) > height(1))
+        #expect(height(5000) == height(50))
     }
 }

@@ -35,6 +35,11 @@ struct MarkdownBlockView: View, Equatable {
     }
 }
 
+extension EnvironmentValues {
+    /// How many `<details>` sections the view is inside.
+    @Entry fileprivate var detailsDepth = 0
+}
+
 /// A `<details>` section: the web's bordered box, closed until tapped unless the tag says `open`.
 struct DetailsBlock: View {
     let summary: String
@@ -44,8 +49,13 @@ struct DetailsBlock: View {
     /// Nil until the user toggles it.
     @State private var toggled: Bool?
     @Environment(\.transcriptLayoutIntent) private var layoutIntent
+    @Environment(\.detailsDepth) private var depth
 
-    private var expanded: Bool { toggled ?? open }
+    private var expanded: Bool { toggled ?? Self.startsOpen(open, depth: depth) }
+
+    /// Deeper sections wait for a tap whatever their tag says: each open level parses and renders
+    /// the rest again, so a message with thousands of them would hang its chat on every load.
+    static func startsOpen(_ open: Bool, depth: Int) -> Bool { open && depth < 4 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -71,7 +81,9 @@ struct DetailsBlock: View {
             .textSelection(.disabled)
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
             if expanded, !text.isEmpty {
-                AssistantTextView(text: text).padding(.bottom, 12)
+                AssistantTextView(text: text)
+                    .environment(\.detailsDepth, depth + 1)
+                    .padding(.bottom, 12)
             }
         }
         .padding(.horizontal, 12)
