@@ -9,12 +9,7 @@
  */
 
 import { EffectRunnerTag } from "@/node/services/di/effectRunner";
-import {
-  gatherMessageFromStdin,
-  main as runCommand,
-  type RunOptions,
-  THINKING_LABELS_LIST,
-} from "./runCommand";
+import { gatherMessageFromStdin, main as runCommand, type RunOptions } from "./runCommand";
 import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import { tool } from "ai";
 import { z } from "zod";
@@ -70,20 +65,12 @@ import {
   formatGenericToolEnd,
   isMultilineResultTool,
 } from "./toolFormatters";
-import { AGENT_SPEED_SERVICE_TIERS, parseModelSelection } from "../common/utils/ai/modelEffortSlug";
+import { resolveRunSelection } from "./runSelection";
 import {
   buildProvidersFromEnv,
   hasAnyConfiguredProvider,
 } from "../node/utils/providerRequirements";
 
-import {
-  DEFAULT_THINKING_LEVEL,
-  parseThinkingInput,
-  type ParsedThinkingInput,
-  type ThinkingLevel,
-} from "../common/types/thinking";
-import type { ServiceTier } from "../common/config/schemas/providersConfig";
-import { resolveThinkingInput } from "../common/utils/thinking/policy";
 import type { RuntimeConfig } from "../common/types/runtime";
 import { parseRuntimeModeAndHost, RUNTIME_MODE } from "../common/types/runtime";
 import assert from "../common/utils/assert";
@@ -166,48 +153,6 @@ function parseRuntimeConfig(value: string | undefined, srcBaseDir: string): Runt
     default:
       return { type: "local" };
   }
-}
-
-function parseThinkingLevel(value: string | undefined): ParsedThinkingInput {
-  if (!value) return DEFAULT_THINKING_LEVEL; // Default for xum run
-
-  // Accepts named levels (off, low, med, high, max, xhigh) and numeric (0–N)
-  const level = parseThinkingInput(value);
-  if (level != null) {
-    return level;
-  }
-  throw new Error(`Invalid thinking level "${value}". Expected: ${THINKING_LABELS_LIST}, or 0–N`);
-}
-
-/**
- * The run's model, thinking and speed. Shared parsing (alias resolution + gateway migration +
- * format validation + effort slugs) makes an unrecognized -m value fail up front instead of
- * inside the stream. Explicit --thinking and --speed win over the slug's parts.
- */
-function resolveRunSelection(opts: RunOptions): {
-  model: string;
-  thinkingLevel: ThinkingLevel;
-  serviceTier?: ServiceTier;
-} {
-  const selection = parseModelSelection(opts.model);
-  if (selection == null) {
-    throw new Error(
-      `Invalid model "${opts.model}". Expected "provider:model-id", a known alias, or "<model>-<effort>[-fast]"`
-    );
-  }
-  // The chat speed overrides providerOptions (getSendProviderOptions), so accepting both
-  // would silently drop --service-tier.
-  const serviceTier =
-    opts.speed != null ? AGENT_SPEED_SERVICE_TIERS[opts.speed] : selection.serviceTier;
-  if (serviceTier != null && opts.serviceTier != null) {
-    throw new Error("Specify either --speed (or a -fast model) or --service-tier.");
-  }
-  // Numeric thinking indices map to the model's allowed levels (0 = lowest).
-  const thinkingLevel = resolveThinkingInput(
-    parseThinkingLevel(opts.thinking ?? selection.thinkingLevel),
-    selection.model
-  );
-  return { model: selection.model, thinkingLevel, serviceTier };
 }
 
 function parseMode(value: string | undefined): CLIMode {
