@@ -1994,6 +1994,88 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(xumEnv?.XUM_COSTS_USD).toBe(expected);
   });
 
+  describe("work budget", () => {
+    const SPENT = { version: 1 as const, byModel: {} };
+
+    /** Streams one turn in a workspace whose one-minute budget ran out an hour ago. */
+    async function streamWithUsedUpBudget(
+      request: Partial<Parameters<AIService["streamMessage"]>[0]>,
+      enabled: ExperimentId[] = [EXPERIMENT_IDS.WORK_BUDGET]
+    ) {
+      using xumHome = new DisposableTempDir("ai-service-work-budget");
+      const metadata = createLocalWorkspaceMetadata("work-budget", xumHome.path);
+      const harness = createHarness(xumHome.path, metadata, {
+        sessionUsageService: {
+          getSessionUsage: () => Promise.resolve(SPENT),
+          getOpenSubagentUsage: () => Promise.resolve({ children: {} }),
+        } as unknown as SessionUsageService,
+        experimentsService: await experimentsServiceWith(xumHome.path, enabled),
+        useRequestedModelString: true,
+      });
+      const budgetFile = path.join(harness.config.sessionsDir, metadata.id, "work-budget.json");
+      const startedAtMs = Date.now() - 3_600_000;
+      await fs.mkdir(path.dirname(budgetFile), { recursive: true });
+      await fs.writeFile(
+        budgetFile,
+        JSON.stringify({
+          version: 1,
+          limitUsd: null,
+          startedAtMs,
+          deadlineMs: startedAtMs + 60_000,
+          baselineUsd: 0,
+        })
+      );
+      const result = await harness.service.streamMessage({
+        messages: [createMuxMessage("latest-user", "user", "continue")],
+        workspaceId: metadata.id,
+        modelString: "openai:gpt-5.2",
+        thinkingLevel: "off",
+        ...request,
+      });
+      expect(result.success).toBe(true);
+      const { workBudget } = getToolConfigFromHarness(harness) as Pick<
+        ToolConfiguration,
+        "workBudget"
+      >;
+      return { workBudget, status: await workBudget?.budget.status() };
+    }
+
+    const turnOrigin = { kind: "user" } as const;
+
+    it.each([
+      {
+        sender: "the user's new message",
+        ends: true,
+        row: { turnOrigin, sentRowAtMs: Date.now() },
+      },
+      { sender: "a retry of the user's message", ends: false, row: { turnOrigin } },
+      { sender: "an agent's message", ends: false, row: { sentRowAtMs: Date.now() } },
+    ])("$sender ends a used-up budget: $ends", async ({ row, ends }) => {
+      const { workBudget, status } = await streamWithUsedUpBudget(row);
+      expect(workBudget).toBeDefined();
+      expect(status?.level).toBe(ends ? undefined : "used_up");
+    });
+
+    it.each([
+      { request: { turnOrigin }, expected: { startedByUser: true, modelPriced: true } },
+      {
+        request: {
+          turnOrigin: { kind: "process-wake" } as const,
+          modelString: "openai:model-without-prices",
+        },
+        expected: { startedByUser: false, modelPriced: false },
+      },
+    ])("tells set_budget who started the turn and whether its model has prices", async (row) => {
+      const { workBudget } = await streamWithUsedUpBudget(row.request);
+      expect(workBudget).toMatchObject(row.expected);
+    });
+
+    it("gives the turn no budget while the experiment is off", async () => {
+      const { workBudget } = await streamWithUsedUpBudget({ turnOrigin }, []);
+      expect(workBudget).toBeUndefined();
+    });
+  });
+
   // bash-only experiment: with it on, the model gets bash and attach_file, and the `xum tool`
   // bridge serves the turn's whole toolset, keyed by the turn's assistant message.
   it.each([true, false])(

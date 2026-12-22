@@ -4067,6 +4067,26 @@ describe("AgentSession token-budget lifecycle", () => {
     expect(rolloverRows(await allRows(h))).toHaveLength(1);
   });
 
+  // A used-up work budget ends on a new user message. The recovery's copy of a row has a new
+  // timestamp, so only an absent sentRowAtMs tells the request builder that it is a retry.
+  test.each([
+    { path: "a rollover for a new message", tokens: 120_000, refused: false, isNewMessage: true },
+    { path: "the recovery of a refused one", tokens: 20_000, refused: true, isNewMessage: false },
+  ])("$path is prepared as a new message: $isNewMessage", async (row) => {
+    const h = await setup({
+      failure: (attempt) => (row.refused && attempt === 1 ? exceeded : undefined),
+    });
+    const prepare = spyOn(h.aiService, "prepareStreamMessage");
+    await seedHistory(h, row.tokens);
+    expect((await h.session.sendMessage("Do the work", options)).success).toBe(true);
+    await h.waitForRequest(row.refused ? 2 : 1);
+    expect(prepare).toHaveBeenCalled();
+    for (const [request] of prepare.mock.calls) {
+      expect(request.turnOrigin).toEqual({ kind: "user" });
+      expect(request.sentRowAtMs !== undefined).toBe(row.isNewMessage);
+    }
+  });
+
   // The retry of a launch refused at final assembly runs on a copy of its row (new id, the
   // source's launchId); the bound the builder applies to that copy is the one asserted.
   async function recoveryCopyBound(launchesTurn: boolean, narrow?: LaunchToolPolicy["toolPolicy"]) {

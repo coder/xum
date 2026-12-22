@@ -19,7 +19,11 @@ import { createTaskStopTool } from "@/node/services/tools/task_stop";
 import type { TaskService } from "@/node/services/taskService";
 import { createTaskListTool } from "@/node/services/tools/task_list";
 import { createTestToolConfig } from "@/node/services/tools/testHelpers";
+import { createSetBudgetTool } from "@/node/services/tools/set_budget";
 import { createTodoWriteTool } from "@/node/services/tools/todo";
+import { WorkBudget } from "@/node/services/workBudget";
+import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles";
+import { nodeClock } from "@/node/utils/hostClock";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import type { XumCliLaunch } from "@/node/services/xumToolBridge/shim";
 import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
@@ -37,6 +41,7 @@ const FACTORIES = {
   memory: createMemoryTool,
   job_list: createTaskListTool,
   todo_write: createTodoWriteTool,
+  set_budget: createSetBudgetTool,
 };
 
 const commonTools = commonXumToolsOf(Object.keys(FACTORIES));
@@ -96,6 +101,20 @@ beforeAll(async () => {
     // Job commands must not need to walk a task tree.
     taskService: {} as unknown as TaskService,
     memoryService,
+    workBudget: {
+      budget: new WorkBudget({
+        workspaceId: "ws-common",
+        workspaceSessionDir: work.path,
+        files: nodeSessionFiles,
+        usage: {
+          getSessionUsage: () => Promise.resolve(undefined),
+          getOpenSubagentUsage: () => Promise.resolve({ children: {} }),
+        },
+        clock: nodeClock,
+      }),
+      startedByUser: true,
+      modelPriced: true,
+    },
     memoryAccess: {
       global: "readwrite",
       project: "readwrite",

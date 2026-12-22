@@ -31,6 +31,7 @@ import {
   createReviewPaneGetTool,
 } from "@/node/services/tools/review_pane";
 import { createHeartbeatTool } from "@/node/services/tools/heartbeat";
+import { createSetBudgetTool } from "@/node/services/tools/set_budget";
 import { createSetGoalTool } from "@/node/services/tools/set_goal";
 import { createGetGoalTool } from "@/node/services/tools/get_goal";
 import { createCompleteGoalTool } from "@/node/services/tools/complete_goal";
@@ -86,6 +87,9 @@ import {
 import { NotificationEngine } from "@/node/services/agentNotifications/NotificationEngine";
 import { TodoListReminderSource } from "@/node/services/agentNotifications/sources/TodoListReminderSource";
 import { HomeClutterReminderSource } from "@/node/services/agentNotifications/sources/HomeClutterReminderSource";
+import { WorkBudgetSource } from "@/node/services/agentNotifications/sources/WorkBudgetSource";
+import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
+import type { WorkBudgetToolContext } from "@/node/services/workBudget";
 import { BashOnlyBashArgsSchema, getAvailableTools } from "@/common/utils/tools/toolDefinitions";
 import { bashInput } from "@/common/utils/tools/bashInput";
 import assert from "@/common/utils/assert";
@@ -357,6 +361,8 @@ export interface ToolConfiguration {
    * check these plus the live goal status at execution time (#5247).
    */
   goalToolContext?: GoalToolContext;
+  /** Work budget (work-budget experiment): set_budget and its status line exist only with it. */
+  workBudget?: WorkBudgetToolContext;
   /**
    * The JSON Schema subset of this workspace's structured result (resolveTaskOutputSchema: a
    * workflow step's, or `xum run --output-schema`'s on its run's root; the name predates the
@@ -511,6 +517,7 @@ function wrapToolExecuteWithModelOnlyNotifications(
   const wrappedToolRecord = wrappedTool as any as Record<string, unknown>;
 
   wrappedToolRecord.execute = async (args: unknown, options: unknown) => {
+    const bridged = bridgedCallOf(options) !== undefined;
     try {
       const result: unknown = await executeFn.call(baseTool, args, options);
 
@@ -520,6 +527,7 @@ function wrapToolExecuteWithModelOnlyNotifications(
           toolName,
           toolSucceeded: true,
           resultCanCarryNotifications: canCarryModelOnlyToolNotifications(result),
+          bridged,
           now: clock.nowMs(),
         });
       } catch (error) {
@@ -532,6 +540,7 @@ function wrapToolExecuteWithModelOnlyNotifications(
         await engine.pollAfterToolCall({
           toolName,
           toolSucceeded: false,
+          bridged,
           now: clock.nowMs(),
         });
       } catch (pollError) {
@@ -684,6 +693,7 @@ function wrapToolsWithModelOnlyNotifications(
     config.xumEnv.XUM_SCRATCH_DIR != null
       ? [homeClutterSource(config)]
       : []),
+    ...(config.workBudget != null ? [new WorkBudgetSource(config.workBudget.budget)] : []),
   ]);
 
   const wrappedTools: Record<string, Tool> = {};
@@ -1147,6 +1157,7 @@ function toolAllowlistOptions(
     enableArtifacts:
       config.experiments?.artifacts === true && config.xumEnv?.XUM_SCRATCH_DIR != null,
     enableStatusUpdate: isStatusUpdateEnabled(config),
+    enableWorkBudget: config.workBudget != null,
     enableToolSearch: Boolean(config.toolSearchRuntime),
     enableMcpPromptGet: Boolean(config.mcpPromptRuntime),
     // Sub-agents do not get the parent's Review pane, which keeps the toolset in sync with the
@@ -1283,6 +1294,7 @@ export async function getToolsForModel(
           complete_goal: createCompleteGoalTool(config),
         }
       : {}),
+    ...(config.workBudget != null ? { set_budget: createSetBudgetTool(config) } : {}),
     todo_write: createTodoWriteTool(config),
     todo_read: createTodoReadTool(config),
     review_pane_update: createReviewPaneUpdateTool(config),

@@ -3559,6 +3559,20 @@ export const TOOL_DEFINITIONS = {
       })
       .strict(),
   },
+  set_budget: {
+    description:
+      "Set the budget for the work the user just asked for. Call it when the user states a spending or time limit ('spend about $5 and an hour on this'), before you start. " +
+      "Tool results then show what is left. A new budget replaces the current one and counts from now; never raise a limit unless the user asks.",
+    schema: z
+      .object({
+        usd: z.number().positive().nullish().describe("Spending limit in US dollars."),
+        minutes: z.number().positive().nullish().describe("Time limit in minutes of wall time."),
+      })
+      .strict()
+      .refine((args) => args.usd != null || args.minutes != null, {
+        message: "Pass usd, minutes or both.",
+      }),
+  },
   get_goal: {
     description: "Read the current workspace goal; null when none is available this turn.",
     schema: z.object({}).strict(),
@@ -3817,6 +3831,8 @@ export function getAvailableTools(
     enableArtifacts?: boolean;
     /** Whether status_update is available (status page agent mode active this turn). */
     enableStatusUpdate?: boolean;
+    /** Whether set_budget is available (work-budget experiment). */
+    enableWorkBudget?: boolean;
     /** Whether tool_catalog_search is available (tool search on + deferred tools present). */
     enableToolSearch?: boolean;
     /** Whether mcp_prompt_get is available (connected MCP servers advertise prompts). */
@@ -3891,6 +3907,7 @@ export function getAvailableTools(
     "set_goal",
     "get_goal",
     "complete_goal",
+    ...whenEnabled(options.enableWorkBudget, ["set_budget"]),
     "heartbeat",
     "todo_write",
     "todo_read",

@@ -149,6 +149,7 @@ import {
 } from "./additionalSystemContext";
 import type { HistoryService } from "./historyService";
 import type { SessionUsageService } from "./sessionUsageService";
+import { WorkBudget } from "./workBudget";
 import { sideChatCapabilityGrants, withSideChatInstructions } from "./sideChat";
 import type { EvaluationService } from "./evaluation/evaluationService";
 import type { InstructionSources } from "@/common/types/instructions";
@@ -208,6 +209,7 @@ import {
   type OpenAIReasoningMode,
   type ThinkingLevel,
 } from "@/common/types/thinking";
+import { modelHasPricingData } from "@/common/utils/goals/budgetPricing";
 import { mergeGoalDefaults } from "@/common/utils/goals/resolveGoalSetIntent";
 import {
   enforceThinkingPolicy,
@@ -452,6 +454,11 @@ export interface StreamMessageOptions {
   muxMetadata?: MuxMessageMetadata;
   /** StreamTurnOrigin; AgentSession resolves it from the send and its user row. */
   turnOrigin?: StreamTurnOrigin;
+  /**
+   * When the send that starts this turn wrote its user row. Absent for a resume and for every retry:
+   * context recovery copies the row with a new timestamp, so the row alone does not tell them apart.
+   */
+  sentRowAtMs?: number;
   openaiTruncationModeOverride?: "auto" | "disabled";
   /**
    * Compaction requests only: the share of the compaction input budget to trim to (default 1).
@@ -1115,16 +1122,18 @@ function systemPromptToolsetOf(
 
 /**
  * The common tools a bash-only bridge will serve, before the toolset exists: those that register
- * (memory with its experiment) and that the agent's policy allows, as systemPromptToolsetOf
- * finds them after policy. A wrong guess costs only the post-policy rebuild.
+ * (memory and set_budget with their experiments) and that the agent's policy allows, as
+ * systemPromptToolsetOf finds them after policy. A wrong guess costs only the post-policy rebuild.
  */
 function expectedCommonXumTools(
   toolMode: ToolMode,
   activeToolPolicy: ActiveToolPolicy,
-  memoryToolEligible: boolean
+  eligible: Readonly<Record<"memory" | "set_budget", boolean>>
 ): readonly CommonXumTool[] {
   if (toolMode !== "bashOnly") return [];
-  const registered = COMMON_XUM_TOOLS.filter((name) => name !== "memory" || memoryToolEligible);
+  const registered = COMMON_XUM_TOOLS.filter(
+    (name) => (name !== "memory" && name !== "set_budget") || eligible[name]
+  );
   const allowed = new Set(
     applyBoundedToolPolicyToNames(
       registered.map(bridgedToolKey),
@@ -2093,6 +2102,32 @@ export class TurnRequestBuilder {
   }
 
   /**
+   * The workspace's work budget (work-budget experiment), after the user's new message ended a
+   * used-up one.
+   */
+  private async workBudgetForTurn(opts: StreamMessageOptions): Promise<WorkBudget | undefined> {
+    const usage = this.dependencies.sessionUsageService;
+    if (!usage) return undefined;
+    const { workspaceId, sentRowAtMs } = opts;
+    const budget = new WorkBudget({
+      workspaceId,
+      workspaceSessionDir: path.join(this.dependencies.config.sessionsDir, workspaceId),
+      files: this.dependencies.historyService.files,
+      usage,
+      clock: this.hostClock,
+    });
+    if (opts.turnOrigin?.kind === "user" && sentRowAtMs != null) {
+      try {
+        await budget.endIfUsedUp(sentRowAtMs);
+      } catch (error) {
+        // The budget only informs the agent: a failed read or delete must not fail the send.
+        log.warn("Failed to end a used-up work budget", { workspaceId, error });
+      }
+    }
+    return budget;
+  }
+
+  /**
    * One set for the whole turn: a toggle while the turn is prepared must not split dependent
    * flags, such as token budget and the memory it requires.
    */
@@ -2715,6 +2750,9 @@ export class TurnRequestBuilder {
     const claudeSkillsCompatExperimentEnabled = isExperimentEnabled(
       EXPERIMENT_IDS.CLAUDE_SKILLS_COMPAT
     );
+    const workBudget = isExperimentEnabled(EXPERIMENT_IDS.WORK_BUDGET)
+      ? await this.workBudgetForTurn(opts)
+      : undefined;
     emitStartupBreadcrumb("loading_workspace_context");
     // One cache per request: resolution, plan handoff, prompt body, and
     // sub-agent discovery share definition reads; the next turn starts fresh.
@@ -3195,11 +3233,10 @@ export class TurnRequestBuilder {
       this.dependencies.config
     );
     const activeToolPolicy: ActiveToolPolicy = { policy: effectiveToolPolicy, bound: launchBound };
-    const prePolicyCommonXumTools = expectedCommonXumTools(
-      toolMode,
-      activeToolPolicy,
-      memoryToolEligible
-    );
+    const prePolicyCommonXumTools = expectedCommonXumTools(toolMode, activeToolPolicy, {
+      memory: memoryToolEligible,
+      set_budget: workBudget !== undefined,
+    });
     const prePolicyToolset: SystemPromptToolset = {
       memoryToolAvailable: memoryToolEligible,
       statusUpdateToolAvailable: statusPageAgentActive,
@@ -3847,6 +3884,11 @@ export class TurnRequestBuilder {
             // kick off the goal on itself, not on the primary it replaced.
             goalKickoffModel: seed.rawModelString,
             statusUpdateFallbackModel: seed.rawModelString,
+            workBudget: workBudget && {
+              budget: workBudget,
+              startedByUser: opts.turnOrigin?.kind === "user",
+              modelPriced: modelHasPricingData(seed.rawModelString, seed.providersConfig),
+            },
             openaiWireFormat: effectiveMuxProviderOptions.openai?.wireFormat,
             xaiNativeToolsEnabled: seed.routeProvider === "xai",
             anthropicNativeWebFetchEnabled: anthropicNativeWebFetchRouteAvailable(

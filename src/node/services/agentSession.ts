@@ -1512,8 +1512,8 @@ interface PreparationAttempt {
  * The user row a send wrote, which its agent switch note goes right before (decision F5). A resume
  * or retry wrote none, and the row its request ends with already went out without the note.
  */
-function sendUserRowId(preparation: PreparationAttempt | undefined): string | undefined {
-  return preparation?.intent === "send" ? preparation.inputPublication?.id : undefined;
+function sendUserRow(preparation: PreparationAttempt | undefined): MuxMessage | undefined {
+  return preparation?.intent === "send" ? preparation.inputPublication : undefined;
 }
 
 /**
@@ -6340,7 +6340,8 @@ export class AgentSession {
             goalKind,
             internal?.goalId,
             taskTurnKind,
-            cancelSignal
+            cancelSignal,
+            userMessage.metadata?.timestamp
           );
         });
         // Only the admitted candidate was left alive; the attempt owns it from here.
@@ -7452,7 +7453,9 @@ export class AgentSession {
     goalKind: GoalSyntheticMessageKind | undefined,
     goalId: string | undefined,
     taskTurnKind: TaskTurnKind | undefined,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    /** StreamMessageOptions.sentRowAtMs; context recovery retries a request and passes none. */
+    sentRowAtMs?: number
   ): Promise<Result<PreparedStreamMessage, SendMessageError>> {
     if (!this.aiService.prepareStreamMessage)
       return Err({
@@ -7521,6 +7524,7 @@ export class AgentSession {
         // The prepared request builds its tools now, so it needs the origin streamWithHistory
         // resolves for the same turn: a process wake's window runs as the wake did.
         turnOrigin: resolveTurnOrigin(optionsMuxMetadata, lastUserMessage, agentInitiated),
+        sentRowAtMs,
         recordFileState: this.fileChangeTracker.record.bind(this.fileChangeTracker),
         recordProposedPlan: this.recordProposedPlan,
         postCompactionAttachments: null,
@@ -9485,7 +9489,8 @@ export class AgentSession {
         openaiTruncationModeOverride,
         ...this.compactionRetryInputBudget(),
         ...this.toolMediaRetryInput(),
-        turnUserRowId: sendUserRowId(preparation),
+        turnUserRowId: sendUserRow(preparation)?.id,
+        sentRowAtMs: sendUserRow(preparation)?.metadata?.timestamp,
         compactionContextRetryAvailable: this.hasCompactionContextRetry(),
         // Mid-turn thinking overrides clamp against the same floor as the
         // send-time level above (single source of truth for the floor).

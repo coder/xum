@@ -32,6 +32,7 @@ test("bash-only exposes the flat tools and their input contracts, directly or th
     memoryService: {},
     historyService: {},
     goalService: {},
+    workBudget: {},
     workspaceHeartbeatService: {},
     timelineService: {},
     analyticsService: {},

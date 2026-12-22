@@ -15,7 +15,10 @@ import { TelemetryService } from "@/node/services/telemetryService";
  * ephemeral config root, so memories under the user's Xum home would be
  * invisible and new writes deleted on process exit.
  */
-const HEADLESS_EXPERIMENT_IDS: readonly ExperimentId[] = [EXPERIMENT_IDS.BASH_ONLY];
+const HEADLESS_EXPERIMENT_IDS: readonly ExperimentId[] = [
+  EXPERIMENT_IDS.BASH_ONLY,
+  EXPERIMENT_IDS.WORK_BUDGET,
+];
 
 export function collectHeadlessExperiments(
   value: string,
