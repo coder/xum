@@ -107,7 +107,7 @@ final class MarkdownSplitter {
                 return opensDetails(at: i) ? i : nil
             }
             /// The `</details>` that closes the section opened at `tag`: nested sections are
-            /// matched, and tags inside code are text.
+            /// matched, and escaped tags and tags inside code are text.
             func detailsClose(_ tag: Int) -> (start: Int, end: Int)? {
                 var depth = 0
                 var fence: (marker: UInt8, count: Int)?
@@ -122,7 +122,9 @@ final class MarkdownSplitter {
                     } else {
                         var i = s
                         while i < end {
-                            if bytes[i] == 0x60 {
+                            if bytes[i] == 0x5C {
+                                i += 2
+                            } else if bytes[i] == 0x60 {
                                 i = codeSpanEnd(i, end)
                             } else if opensDetails(at: i) {
                                 depth += 1
