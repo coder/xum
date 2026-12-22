@@ -948,7 +948,7 @@ final class WorkspaceListStore {
         rowSync = nil
         let sections = sections
         if sections != listSections { listSections = sections }
-        delegated = WorkspaceTree.delegatedActivity(workspaces, activity: activity)
+        delegated = WorkspaceTree.delegatedActivity(workspaces, activity: activity, hideSubAgents: preferences.hideSubAgents)
         let activeById = Dictionary(uniqueKeysWithValues: visibleWorkspaces.compactMap { w in
             ActiveSection.of(w, activity: activity[w.id], delegated: delegated[w.id] ?? DelegatedActivity()).map { (w.id, $0) }
         })
@@ -956,7 +956,7 @@ final class WorkspaceListStore {
         let s = ListSummary(active: activeById.count, waiting: waitingCount, badge: inboxBadgeCount)
         if s != summary { summary = s }
         // ui.sidebarHideSubAgents: no sub-agent rows under a root; each says what its hidden ones do
-        // instead. Created workspaces stay. A created workspace's own tree is built too, for the
+        // instead. Pinned created workspaces stay. A created workspace's own tree is built too, for the
         // Active filter, which lists it as a row of its own.
         let children = WorkspaceTree.build(roots: sections.flatMap(\.filterItems), all: workspaces, activity: activity,
                                            retained: preferences.hideSubAgents ? [] : retention.headers(activity: activity),

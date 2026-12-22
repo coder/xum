@@ -1775,7 +1775,7 @@ const ProjectSidebarInner: React.FC<ProjectSidebarProps> = ({
     workflowRunNamesRef.current.get(runId)?.name;
   const delegatedActivityByWorkspaceId = computeDelegatedActivityByWorkspaceId(
     allSidebarWorkspaces,
-    { isWorkspaceLiveActive, hasActiveBashMonitor }
+    { isWorkspaceLiveActive, hasActiveBashMonitor, hideSubAgentRows }
   );
   const subAgentsSummaryByWorkspaceId = hideSubAgentRows
     ? computeSubAgentsSummaryByWorkspaceId(allSidebarWorkspaces, {
