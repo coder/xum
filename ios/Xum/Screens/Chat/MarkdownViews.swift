@@ -30,7 +30,65 @@ struct MarkdownBlockView: View, Equatable {
         switch block.kind {
         case .prose: MarkdownProse(text: block.text)
         case .code(let info, _): CodeBlock(code: block.text, language: SyntaxLanguage(fence: info))
+        case .details(let summary, let open): DetailsBlock(summary: summary, text: block.text, open: open)
         }
+    }
+}
+
+extension EnvironmentValues {
+    /// How many `<details>` sections the view is inside.
+    @Entry fileprivate var detailsDepth = 0
+}
+
+/// A `<details>` section: the web's bordered box, closed until tapped unless the tag says `open`.
+struct DetailsBlock: View {
+    let summary: String
+    let text: String
+    let open: Bool
+
+    /// Nil until the user toggles it.
+    @State private var toggled: Bool?
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
+    @Environment(\.detailsDepth) private var depth
+
+    private var expanded: Bool { toggled ?? Self.startsOpen(open, depth: depth) }
+
+    /// Deeper sections wait for a tap whatever their tag says: each open level parses and renders
+    /// the rest again, so a message with thousands of them would hang its chat on every load.
+    static func startsOpen(_ open: Bool, depth: Int) -> Bool { open && depth < 4 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                layoutIntent?()
+                toggled = !expanded
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .foregroundStyle(XumColor.contentSecondary)
+                    MarkdownInline(text: summary)
+                        .fontWeight(.semibold)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 8)
+                .frame(minHeight: XumMetrics.touchTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .textSelection(.disabled)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            if expanded, !text.isEmpty {
+                AssistantTextView(text: text)
+                    .environment(\.detailsDepth, depth + 1)
+                    .padding(.bottom, 12)
+            }
+        }
+        .padding(.horizontal, 12)
+        .background(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).fill(XumColor.surfacePrimary))
+        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
     }
 }
 
