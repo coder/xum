@@ -287,6 +287,27 @@ export function isWorkspaceDelegatedActivityActive(
   return getIsWorkspaceLiveActive(workspace.id, options);
 }
 
+/** Children under each listed parent; a workspace whose parent is not listed is a root. */
+function groupByListedParent(
+  workspaceById: ReadonlyMap<string, FrontendWorkspaceMetadata>,
+  parentIdOf: (workspace: FrontendWorkspaceMetadata) => string | undefined
+) {
+  const childrenByParentId = new Map<string, FrontendWorkspaceMetadata[]>();
+  const roots: FrontendWorkspaceMetadata[] = [];
+  for (const workspace of workspaceById.values()) {
+    const parentId = parentIdOf(workspace);
+    if (!parentId || !workspaceById.has(parentId)) {
+      roots.push(workspace);
+      continue;
+    }
+
+    const children = childrenByParentId.get(parentId) ?? [];
+    children.push(workspace);
+    childrenByParentId.set(parentId, children);
+  }
+  return { roots, childrenByParentId };
+}
+
 /**
  * Roll active descendant task state up to parent rows for sidebar attention.
  * The child itself is counted for its ancestors, while each child row only
@@ -305,21 +326,10 @@ export function computeDelegatedActivityByWorkspaceId(
     workspaceById.set(workspace.id, workspace);
   }
 
-  const childrenByParentId = new Map<string, FrontendWorkspaceMetadata[]>();
-  const roots: FrontendWorkspaceMetadata[] = [];
-  for (const workspace of workspaceById.values()) {
-    const parentId = options.hideSubAgentRows
-      ? getHiddenRowParentId(workspace)
-      : workspace.parentWorkspaceId;
-    if (!parentId || !workspaceById.has(parentId)) {
-      roots.push(workspace);
-      continue;
-    }
-
-    const children = childrenByParentId.get(parentId) ?? [];
-    children.push(workspace);
-    childrenByParentId.set(parentId, children);
-  }
+  const { roots, childrenByParentId } = groupByListedParent(
+    workspaceById,
+    options.hideSubAgentRows ? getHiddenRowParentId : (workspace) => workspace.parentWorkspaceId
+  );
 
   const activityByWorkspaceId = new Map<string, WorkspaceDelegatedActivity>();
   const visited = new Set<string>();
@@ -515,19 +525,7 @@ export function computeSubAgentsSummaryByWorkspaceId(
     workspaceById.set(workspace.id, workspace);
   }
 
-  const childrenByParentId = new Map<string, FrontendWorkspaceMetadata[]>();
-  const roots: FrontendWorkspaceMetadata[] = [];
-  for (const workspace of workspaceById.values()) {
-    const parentId = getHiddenRowParentId(workspace);
-    if (!parentId || !workspaceById.has(parentId)) {
-      roots.push(workspace);
-      continue;
-    }
-
-    const children = childrenByParentId.get(parentId) ?? [];
-    children.push(workspace);
-    childrenByParentId.set(parentId, children);
-  }
+  const { roots, childrenByParentId } = groupByListedParent(workspaceById, getHiddenRowParentId);
 
   interface WorkflowRunRollup {
     hasRunning: boolean;
