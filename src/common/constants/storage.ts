@@ -710,6 +710,9 @@ export const REMOTE_CONNECTION_URL_KEY = "remoteConnectionUrl";
 /** Left sidebar expansion maps (Record<string, boolean>, global). */
 export const EXPANDED_OLD_WORKSPACES_KEY = "expandedOldWorkspaces";
 export const EXPANDED_SECTIONS_KEY = "expandedSections";
+/** Rows whose arrow is open, by workspace ID. */
+export const EXPANDED_SUB_AGENTS_KEY = "expandedSubAgents";
+/** Open "N finished" lines, by workspace ID or task-group key. */
 export const EXPANDED_COMPLETED_SUB_AGENTS_KEY = "expandedCompletedSubAgents";
 export const EXPANDED_TASK_GROUPS_KEY = "expandedTaskGroups";
 
@@ -946,6 +949,7 @@ export const PERSISTED_KEY_REGISTRY: readonly PersistedKeyRegistration[] = [
   globalKey(MERMAID_DIAGRAM_ZOOM_KEY, "ui", 32),
   globalKey(EXPANDED_OLD_WORKSPACES_KEY, "ui", SIDEBAR_EXPANSION_MAP_MAX_CHARS),
   globalKey(EXPANDED_SECTIONS_KEY, "ui", SIDEBAR_EXPANSION_MAP_MAX_CHARS),
+  globalKey(EXPANDED_SUB_AGENTS_KEY, "ui", SIDEBAR_EXPANSION_MAP_MAX_CHARS),
   globalKey(EXPANDED_COMPLETED_SUB_AGENTS_KEY, "ui", SIDEBAR_EXPANSION_MAP_MAX_CHARS),
   globalKey(EXPANDED_TASK_GROUPS_KEY, "ui", SIDEBAR_EXPANSION_MAP_MAX_CHARS),
 

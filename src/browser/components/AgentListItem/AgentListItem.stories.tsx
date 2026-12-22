@@ -18,7 +18,10 @@ import {
   getStatusStateKey,
   getWorkspaceLastReadKey,
 } from "@/common/constants/storage";
-import type { AgentRowRenderMeta } from "@/browser/utils/ui/workspaceFiltering";
+import type {
+  AgentRowRenderMeta,
+  WorkspaceSubAgentsSummary,
+} from "@/browser/utils/ui/workspaceFiltering";
 import type { WorkspaceActivitySnapshot } from "@/common/orpc/types";
 
 const meta: Meta<typeof AgentListItem> = {
@@ -211,8 +214,7 @@ function WorkspaceRow(props: {
   isSelected?: boolean;
   isArchiving?: boolean;
   rowRenderMeta?: AgentRowRenderMeta;
-  completedChildrenExpanded?: boolean;
-  onToggleCompletedChildren?: (workspaceId: string) => void;
+  hiddenSubAgentsSummary?: WorkspaceSubAgentsSummary;
   /** Flat-mode project identity: renders the avatar layout. */
   project?: FlatProject;
 }) {
@@ -224,10 +226,9 @@ function WorkspaceRow(props: {
       projectBadgeName={props.project?.name}
       projectBadgeColor={props.project?.color}
       projectBadgeIcon={props.project?.icon}
-      depth={props.rowRenderMeta?.depth}
       rowRenderMeta={props.rowRenderMeta}
-      completedChildrenExpanded={props.completedChildrenExpanded}
-      onToggleCompletedChildren={props.onToggleCompletedChildren}
+      hiddenSubAgentsSummary={props.hiddenSubAgentsSummary}
+      onToggleSubAgents={() => undefined}
       isSelected={props.isSelected ?? false}
       isArchiving={props.isArchiving === true}
       onSelectWorkspace={() => undefined}
@@ -352,12 +353,10 @@ function renderIdleState(isUnread: boolean) {
 const SUB_AGENT_ROW_META_BASE = {
   depth: 1,
   rowKind: "subagent",
-  connectorStartsAtParent: true,
   sharedTrunkActiveThroughRow: false,
   sharedTrunkActiveBelowRow: false,
+  isBranchActive: false,
   ancestorTrunks: [],
-  hasHiddenCompletedChildren: false,
-  visibleCompletedChildrenCount: 0,
 } as const satisfies Omit<AgentRowRenderMeta, "connectorPosition">;
 
 function createSubAgentRowRenderMeta(
@@ -365,7 +364,7 @@ function createSubAgentRowRenderMeta(
   overrides?: Partial<
     Pick<
       AgentRowRenderMeta,
-      "connectorStartsAtParent" | "sharedTrunkActiveThroughRow" | "sharedTrunkActiveBelowRow"
+      "isBranchActive" | "sharedTrunkActiveThroughRow" | "sharedTrunkActiveBelowRow"
     >
   >
 ): AgentRowRenderMeta {
@@ -380,12 +379,12 @@ const NESTED_CONNECTOR_PARENT_ROW_META = {
   depth: 0,
   rowKind: "primary",
   connectorPosition: "single",
-  connectorStartsAtParent: false,
   sharedTrunkActiveThroughRow: false,
   sharedTrunkActiveBelowRow: false,
+  isBranchActive: true,
   ancestorTrunks: [],
-  hasHiddenCompletedChildren: false,
-  visibleCompletedChildrenCount: 0,
+  isUnfolded: true,
+  childRail: { active: true },
 } as const satisfies AgentRowRenderMeta;
 
 const APP_SIDEBAR_ACTIVE_SUBAGENT_WORKSPACES = [
@@ -433,7 +432,6 @@ function renderAppSidebarThreeActiveSubAgents() {
         metadata={APP_SIDEBAR_ACTIVE_SUBAGENT_WORKSPACES[0]}
         projectPath={PROJECT_PATH}
         projectName={PROJECT_NAME}
-        depth={0}
         rowRenderMeta={NESTED_CONNECTOR_PARENT_ROW_META}
         isSelected={false}
         onSelectWorkspace={() => undefined}
@@ -445,9 +443,8 @@ function renderAppSidebarThreeActiveSubAgents() {
         metadata={APP_SIDEBAR_ACTIVE_SUBAGENT_WORKSPACES[1]}
         projectPath={PROJECT_PATH}
         projectName={PROJECT_NAME}
-        depth={1}
         rowRenderMeta={createSubAgentRowRenderMeta("middle", {
-          connectorStartsAtParent: true,
+          isBranchActive: true,
           sharedTrunkActiveThroughRow: true,
           sharedTrunkActiveBelowRow: true,
         })}
@@ -461,9 +458,8 @@ function renderAppSidebarThreeActiveSubAgents() {
         metadata={APP_SIDEBAR_ACTIVE_SUBAGENT_WORKSPACES[2]}
         projectPath={PROJECT_PATH}
         projectName={PROJECT_NAME}
-        depth={1}
         rowRenderMeta={createSubAgentRowRenderMeta("middle", {
-          connectorStartsAtParent: false,
+          isBranchActive: true,
           sharedTrunkActiveThroughRow: true,
           sharedTrunkActiveBelowRow: true,
         })}
@@ -477,9 +473,8 @@ function renderAppSidebarThreeActiveSubAgents() {
         metadata={APP_SIDEBAR_ACTIVE_SUBAGENT_WORKSPACES[3]}
         projectPath={PROJECT_PATH}
         projectName={PROJECT_NAME}
-        depth={1}
         rowRenderMeta={createSubAgentRowRenderMeta("last", {
-          connectorStartsAtParent: false,
+          isBranchActive: true,
           sharedTrunkActiveThroughRow: true,
           sharedTrunkActiveBelowRow: false,
         })}
@@ -641,19 +636,24 @@ export const IdleNotSeen: Story = {
   render: () => renderIdleState(true),
 };
 
-const PRIMARY_ROW_META_WITH_HIDDEN_COMPLETED_CHILDREN = {
-  depth: 0,
-  rowKind: "primary",
-  connectorPosition: "single",
-  connectorStartsAtParent: false,
-  sharedTrunkActiveThroughRow: false,
-  sharedTrunkActiveBelowRow: false,
-  ancestorTrunks: [],
-  hasHiddenCompletedChildren: true,
-  visibleCompletedChildrenCount: 0,
+const FOLDED_ROW_META = {
+  ...NESTED_CONNECTOR_PARENT_ROW_META,
+  isUnfolded: false,
+  childRail: undefined,
 } as const satisfies AgentRowRenderMeta;
 
-const noopToggleCompletedChildren = () => undefined;
+const FOLDED_SUMMARY: WorkspaceSubAgentsSummary = {
+  subAgentCount: 3,
+  runningSubAgentCount: 2,
+  queuedSubAgentCount: 1,
+  runningWorkflowRunCount: 0,
+  queuedWorkflowRunCount: 0,
+  runningWorkflowAgentCount: 0,
+  queuedWorkflowAgentCount: 0,
+  workflowRunIds: new Set(),
+  needsYouCount: 0,
+  failedCount: 0,
+};
 
 // Composite gallery for sub-agent row permutations. Replaces the eleven former
 // SubAgent* / Parent* stories with one labeled snapshot. activeWorkspaceId is
@@ -689,7 +689,7 @@ function renderSubAgentGallery() {
         <WorkspaceRow
           workspace={{ ...idle, taskStatus: "running" }}
           rowRenderMeta={createSubAgentRowRenderMeta("middle", {
-            connectorStartsAtParent: true,
+            isBranchActive: true,
             sharedTrunkActiveThroughRow: true,
             sharedTrunkActiveBelowRow: true,
           })}
@@ -735,20 +735,31 @@ function renderSubAgentGallery() {
           isSelected
         />
       </GallerySection>
-      <GallerySection label="Parent With Completed Children Collapsed">
+      <GallerySection label="Queued">
         <WorkspaceRow
-          workspace={idle}
-          rowRenderMeta={PRIMARY_ROW_META_WITH_HIDDEN_COMPLETED_CHILDREN}
-          completedChildrenExpanded={false}
-          onToggleCompletedChildren={noopToggleCompletedChildren}
+          workspace={{ ...idle, taskStatus: "queued" }}
+          rowRenderMeta={createSubAgentRowRenderMeta("single")}
         />
       </GallerySection>
-      <GallerySection label="Parent With Completed Children Expanded">
+      <GallerySection label="Folded">
         <WorkspaceRow
           workspace={idle}
-          rowRenderMeta={PRIMARY_ROW_META_WITH_HIDDEN_COMPLETED_CHILDREN}
-          completedChildrenExpanded={true}
-          onToggleCompletedChildren={noopToggleCompletedChildren}
+          rowRenderMeta={FOLDED_ROW_META}
+          hiddenSubAgentsSummary={FOLDED_SUMMARY}
+        />
+      </GallerySection>
+      <GallerySection label="Folded, An Agent Needs You">
+        <WorkspaceRow
+          workspace={idle}
+          rowRenderMeta={FOLDED_ROW_META}
+          hiddenSubAgentsSummary={{ ...FOLDED_SUMMARY, needsYouCount: 1 }}
+        />
+      </GallerySection>
+      <GallerySection label="Folded Over The Open Chat">
+        <WorkspaceRow
+          workspace={idle}
+          rowRenderMeta={{ ...FOLDED_ROW_META, foldedSelectionTitle: "Write unit tests" }}
+          hiddenSubAgentsSummary={FOLDED_SUMMARY}
         />
       </GallerySection>
     </StoryScaffold>

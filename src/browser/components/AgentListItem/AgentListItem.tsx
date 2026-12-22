@@ -13,11 +13,10 @@ import { useWorkspaceUnread } from "@/browser/hooks/useWorkspaceUnread";
 import { useRuntimeStatus } from "@/browser/stores/RuntimeStatusStore";
 import { useWorkspaceSidebarState } from "@/browser/stores/WorkspaceStore";
 import { isEventFromDialogPortal, stopKeyboardPropagation } from "@/browser/utils/events";
-import {
-  isSidebarSubAgentRunning,
-  type AgentRowRenderMeta,
-  type WorkspaceDelegatedActivity,
-  type WorkspaceSubAgentsSummary,
+import type {
+  AgentRowRenderMeta,
+  WorkspaceDelegatedActivity,
+  WorkspaceSubAgentsSummary,
 } from "@/browser/utils/ui/workspaceFiltering";
 import assert from "@/common/utils/assert";
 import { cn } from "@/common/lib/utils";
@@ -28,6 +27,7 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useDrag, useDrop } from "react-dnd";
 import type { DropTargetMonitor } from "react-dnd";
 import { getEmptyImage } from "react-dnd-html5-backend";
+import { SubAgentArrow } from "./SubAgentArrow";
 import { SubAgentListItem } from "./SubAgentListItem";
 import { AvatarCornerIcon, ProjectAvatar } from "./ProjectAvatar";
 import {
@@ -43,13 +43,7 @@ import {
 import { Tooltip, TooltipTrigger, TooltipContent } from "../Tooltip/Tooltip";
 import { Popover, PopoverContent, PopoverTrigger, PopoverAnchor } from "../Popover/Popover";
 import { PositionedMenu, PositionedMenuItem } from "../PositionedMenu/PositionedMenu";
-import {
-  getAncestorRailX,
-  getSidebarItemPaddingLeft,
-  getSubAgentChildStatusCenterX,
-  getSubAgentParentRailX,
-  type SubAgentConnectorLayout,
-} from "../sidebarItemLayout";
+import { getSidebarItemPaddingLeft } from "../sidebarItemLayout";
 import {
   Bot,
   Trash2,
@@ -58,7 +52,7 @@ import {
   Loader2,
   PenLine,
   MessageCircleQuestionMark,
-  ChevronDown,
+  CornerDownRight,
   HeartPulse,
   Pin,
   Workflow,
@@ -107,7 +101,6 @@ export interface DraftWorkspaceData {
 interface AgentListItemBaseProps {
   projectPath: string;
   isSelected: boolean;
-  depth?: number;
   sectionId?: string;
   // Stable primitives (not an object) so React Compiler can skip unchanged rows.
   projectBadgeName?: string;
@@ -120,7 +113,6 @@ export interface AgentListItemProps extends AgentListItemBaseProps {
   variant?: "workspace";
   metadata: FrontendWorkspaceMetadata;
   projectName: string;
-  subAgentConnectorLayout?: SubAgentConnectorLayout;
   /**
    * Title of the enclosing task-group header when rendered as an expanded
    * group member. Used to suppress titles that just repeat the header (D8).
@@ -139,17 +131,16 @@ export interface AgentListItemProps extends AgentListItemBaseProps {
   /** Present when pinned rows in this list can be drag-reordered. */
   onPinnedReorderDrop?: (draggedId: string, targetId: string, edge: PinnedDropEdge) => void;
   rowRenderMeta?: AgentRowRenderMeta;
-  /** Live fallback used while task metadata is catching up to a still-running stream. */
-  isWorkspaceLiveActive?: boolean;
   delegatedActivity?: WorkspaceDelegatedActivity;
+  /** What the rows nested under this one do, while the row is folded or the user hides them. */
   hiddenSubAgentsSummary?: WorkspaceSubAgentsSummary;
   /**
    * Workflow name for an own active run, retained beyond worker lifetimes so
    * a run between sequential steps (no live worker) stays labeled.
    */
   getWorkflowRunName?: (runId: string) => string | undefined;
-  completedChildrenExpanded?: boolean;
-  onToggleCompletedChildren?: (workspaceId: string) => void;
+  /** Folds or unfolds the rows nested under this one. */
+  onToggleSubAgents?: () => void;
   onSelectWorkspace: (selection: WorkspaceSelection) => void;
   onForkWorkspace: (workspaceId: string, button: HTMLElement) => Promise<void>;
   onStopRuntime?: (workspaceId: string, button?: HTMLElement) => Promise<void>;
@@ -186,11 +177,12 @@ const HIDE_INLINE_ACTIONS_ON_MOBILE_TOUCH =
 const SHOW_INLINE_ACTIONS_ON_WIDE_TOUCH =
   "[@media(min-width:769px)_and_(hover:none)_and_(pointer:coarse)]:opacity-100";
 
-// Flat-mode rows (design "2a"): a project avatar column and a full-width text column. Rows keep
+// Flat-mode rows (design "2a"): the arrow in the left padding, a project avatar column and a
+// full-width text column. Rows keep
 // their background in `--row-bg` so the avatar dot's ring and the action scrim match it in every
 // state (rest, hover, focus, selected, menu open).
 const AVATAR_ROW_BASE_CLASSES =
-  "group/row relative grid grid-cols-[22px_minmax(0,1fr)] items-center gap-x-2.5 rounded-md p-2 select-none bg-(--row-bg) transition-colors duration-150";
+  "group/row relative grid grid-cols-[22px_minmax(0,1fr)] items-center gap-x-2.5 rounded-md py-2 pr-2 pl-[22px] select-none bg-(--row-bg) transition-colors duration-150";
 const AVATAR_ROW_ACTIVE_BG = "[--row-bg:var(--color-surface-secondary)]";
 const AVATAR_ROW_REST_BG =
   "[--row-bg:var(--color-surface-primary)] hover:[--row-bg:var(--color-surface-secondary)] focus-within:[--row-bg:var(--color-surface-secondary)]";
@@ -254,6 +246,7 @@ function getVisualState(opts: {
   isStarting: boolean;
   hasActiveDelegatedWork: boolean;
   isWaitingOnBashMonitor: boolean;
+  isQueued: boolean;
   isUnread: boolean;
   isSelected: boolean;
   hasError: boolean;
@@ -275,6 +268,9 @@ function getVisualState(opts: {
   // wake-waiting apart from active streaming. Real work above wins.
   if (opts.isWaitingOnBashMonitor) {
     return "waiting";
+  }
+  if (opts.isQueued) {
+    return "queued";
   }
   // Avoid unread flicker for the currently selected workspace while last-read
   // timestamps catch up on the next render.
@@ -321,13 +317,39 @@ function formatDelegatedActivityText(activity: WorkspaceDelegatedActivity): stri
 }
 
 const EMPTY_WORKFLOW_RUN_IDS: readonly string[] = [];
+
+interface HiddenSubAgentsPresentation {
+  icon: LucideIcon;
+  /** What waits for the user; shown first and brighter than the running work. */
+  attention?: string;
+  text?: string;
+}
+
+/** The status line of a row that folds or hides others: what needs the user, then running work. */
+function formatHiddenSubAgentsPresentation(
+  summary: WorkspaceSubAgentsSummary,
+  ownActiveWorkflowRunIds: readonly string[],
+  getWorkflowRunName?: (runId: string) => string | undefined
+): HiddenSubAgentsPresentation | null {
+  const work = formatHiddenSubAgentsWork(summary, ownActiveWorkflowRunIds, getWorkflowRunName);
+  const attention = [
+    summary.needsYouCount > 0 &&
+      `${summary.needsYouCount} ${summary.needsYouCount === 1 ? "needs" : "need"} you`,
+    summary.failedCount > 0 && `${summary.failedCount} failed`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  if (attention === "") return work;
+  return { icon: work?.icon ?? Bot, attention, text: work?.text };
+}
+
 /**
- * Status line for a parent whose sub-agent rows are hidden, styled after the
+ * Running and queued work of a parent whose sub-agent rows are hidden, styled after the
  * transcript's sub-agent decoration. Workflow and user-owned segments are both
  * rendered when both have activity, since the hidden rows leave no other
  * surface for either; the running family leads.
  */
-function formatHiddenSubAgentsPresentation(
+function formatHiddenSubAgentsWork(
   summary: WorkspaceSubAgentsSummary,
   ownActiveWorkflowRunIds: readonly string[],
   getWorkflowRunName?: (runId: string) => string | undefined
@@ -432,7 +454,13 @@ function formatBashWaitingText(monitorCount: number, exitWakeCount: number): str
   return null;
 }
 
-function SidebarActivityIndicator(props: { text: string; testId: string; icon?: LucideIcon }) {
+function SidebarActivityIndicator(props: {
+  text?: string;
+  /** Shown before the text in the brighter foreground color. */
+  attention?: string;
+  testId: string;
+  icon?: LucideIcon;
+}) {
   const Icon = props.icon;
   return (
     <div
@@ -441,7 +469,11 @@ function SidebarActivityIndicator(props: { text: string; testId: string; icon?: 
     >
       {Icon != null && <Icon className="h-3 w-3 shrink-0" strokeWidth={1.8} aria-hidden="true" />}
       {/* Activity texts embed live counts; tabular figures stop width jitter. */}
-      <span className="counter-nums min-w-0 truncate">{props.text}</span>
+      <span className="counter-nums min-w-0 truncate">
+        {props.attention != null && <span className="text-foreground">{props.attention}</span>}
+        {props.attention != null && props.text != null && " · "}
+        {props.text}
+      </span>
     </div>
   );
 }
@@ -526,19 +558,10 @@ function RegularRowLeadingSlot(props: {
   avatarName: string | undefined;
   avatarColor: string | undefined;
   avatarIcon: string | undefined;
-  showCompletedChildrenIndicator: boolean;
   showHeartbeatFallback: boolean;
   showQuickArchiveButton: boolean;
   onArchiveWorkspace: (button: HTMLElement) => void;
 }) {
-  const completedChildrenIndicator = props.showCompletedChildrenIndicator ? (
-    <ChevronDown
-      aria-hidden="true"
-      className={cn("text-muted", props.avatarName != null ? "h-2.5 w-2.5" : "h-3 w-3")}
-      data-testid={`completed-children-expanded-indicator-${props.workspaceId}`}
-    />
-  ) : undefined;
-
   if (props.avatarName != null) {
     return (
       <ProjectAvatar
@@ -547,9 +570,7 @@ function RegularRowLeadingSlot(props: {
         icon={props.avatarIcon}
         testId={`workspace-project-avatar-${props.workspaceId}`}
         corner={
-          completedChildrenIndicator != null ? (
-            <AvatarCornerIcon>{completedChildrenIndicator}</AvatarCornerIcon>
-          ) : props.showHeartbeatFallback ? (
+          props.showHeartbeatFallback ? (
             <AvatarCornerIcon>
               <HeartbeatFallbackIcon className="h-2.5 w-2.5" />
             </AvatarCornerIcon>
@@ -576,13 +597,7 @@ function RegularRowLeadingSlot(props: {
       />
     );
   }
-  return (
-    <StatusDot
-      state={props.visualState}
-      isSubAgent={props.isSubAgentRow}
-      overlay={completedChildrenIndicator}
-    />
-  );
+  return <StatusDot state={props.visualState} isSubAgent={props.isSubAgentRow} />;
 }
 
 function getCancelCreationButtonClasses(isAvatarRow: boolean, isRemoving: boolean): string {
@@ -930,8 +945,8 @@ function DraftRowText(props: {
 }
 
 function DraftAgentListItemInner(props: DraftAgentListItemProps) {
-  const { projectPath, isSelected, depth, sectionId, draft } = props;
-  const paddingLeft = getSidebarItemPaddingLeft(depth);
+  const { projectPath, isSelected, sectionId, draft } = props;
+  const paddingLeft = getSidebarItemPaddingLeft();
   const isAvatarRow = props.projectBadgeName != null;
   const draftBorderStyle: React.CSSProperties = {
     backgroundImage: [
@@ -1018,14 +1033,12 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
     isSelected,
     isArchiving,
     isRemoving: isRemovingProp,
-    depth,
     sectionId,
     rowRenderMeta,
     delegatedActivity,
     hiddenSubAgentsSummary,
     getWorkflowRunName,
-    completedChildrenExpanded,
-    onToggleCompletedChildren,
+    onToggleSubAgents,
     onSelectWorkspace,
     onForkWorkspace,
     onStopRuntime,
@@ -1173,6 +1186,9 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
     useWorkspaceStreamingStatusPhase(streamingStatusPhase);
   const isWorking = displayStreamingStatusPhase !== null && !awaitingUserQuestion;
   const hasError = lastAbortReason?.reason === "system";
+  const foldedSelectionTitle = rowRenderMeta?.foldedSelectionTitle;
+  // The row that hides the open chat looks selected, so the user can still see where they are.
+  const isHighlighted = isSelected || foldedSelectionTitle != null;
   const hasActiveWorkflowRun = activeWorkflowRunCount > 0;
   // An armed background bash monitor, or a bash-only background process whose exit wakes the
   // agent, means the workspace is still waiting to be woken, so keep the row live (distinct
@@ -1207,23 +1223,29 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
         getWorkflowRunName
       )
     : null;
-  // With sub-agent rows hidden, the summary outranks the coordinator's own
+  // With nested rows folded or hidden, the summary outranks the coordinator's own
   // streaming/todo/bash-monitor status text (the status dot still shows own
   // work). Questions, deletion, and errors still win.
   const shouldShowHiddenSubAgentsStatus =
     hiddenSubAgentsPresentation != null && !awaitingUserQuestion && !isRemoving && !hasError;
+  const hiddenNeedsYou = (hiddenSubAgentsSummary?.needsYouCount ?? 0) > 0;
+  const hiddenHasRunning =
+    (hiddenSubAgentsSummary?.runningSubAgentCount ?? 0) > 0 ||
+    (hiddenSubAgentsSummary?.runningWorkflowRunCount ?? 0) > 0;
+  // The dot takes the most urgent state of the rows it hides, so a fold never hides a question.
   const visualState = getVisualState({
-    awaitingUserQuestion,
+    awaitingUserQuestion: awaitingUserQuestion || (hiddenNeedsYou && !hasError),
     isInitializing,
     isRemoving,
     isArchiving: isArchiving === true,
     isWorking,
     isStarting: displayStreamingStatusPhase === "starting",
-    hasActiveDelegatedWork: hasActiveDelegatedWork || hasActiveWorkflowRun,
+    hasActiveDelegatedWork: hasActiveDelegatedWork || hasActiveWorkflowRun || hiddenHasRunning,
     isWaitingOnBashMonitor: bashWaitingText != null,
+    isQueued: metadata.taskStatus === "queued" || metadata.taskExecutionStatus === "queued",
     isUnread,
     isSelected,
-    hasError,
+    hasError: hasError || (!hiddenNeedsYou && (hiddenSubAgentsSummary?.failedCount ?? 0) > 0),
   });
   // Layout: the row nests under its creator. Actions: only a sub-agent lacks Archive, the quick
   // archive and the heartbeat, so a created workspace nested under its creator keeps them.
@@ -1235,6 +1257,7 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
   const isAvatarRow = avatarName != null;
   const showsVisibleStatusDot = isStatusDotVisible(visualState, false, isSubAgentRow);
   const hasStatusText =
+    foldedSelectionTitle != null ||
     shouldShowHiddenSubAgentsStatus ||
     shouldShowDelegatedStatus ||
     Boolean(agentStatus) ||
@@ -1252,46 +1275,24 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
   const secondaryStatusDescriptionId = hasSecondaryRow
     ? `workspace-status-description-${workspaceId}`
     : undefined;
-  const hasCompletedChildren =
-    (rowRenderMeta?.hasHiddenCompletedChildren ?? false) ||
-    (rowRenderMeta?.visibleCompletedChildrenCount ?? 0) > 0;
-  const canToggleCompletedChildren = hasCompletedChildren && onToggleCompletedChildren != null;
-  const isCompletedChildrenExpanded = completedChildrenExpanded === true;
-  const showCompletedChildrenIndicator =
-    canToggleCompletedChildren && isCompletedChildrenExpanded && !showsVisibleStatusDot;
+  const isUnfolded = rowRenderMeta?.isUnfolded === true;
+  const canToggleSubAgents = rowRenderMeta?.isUnfolded != null && onToggleSubAgents != null;
   // Keep one-click archive in the empty "seen" slot for regular workspaces, but leave
   // sub-agents on the existing status-dot lifecycle because parent cleanup owns them.
   // Avatar rows and nested rows (whose connector dot fills the slot) have no empty slot for it;
   // archive stays in the menu and its keybind.
   const shouldShowQuickArchiveButton =
-    !isAvatarRow &&
-    !isDisabled &&
-    !isEditing &&
-    !isSubAgent &&
-    !showCompletedChildrenIndicator &&
-    !showsVisibleStatusDot;
+    !isAvatarRow && !isDisabled && !isEditing && !isSubAgent && !showsVisibleStatusDot;
   const shouldShowHeartbeatFallback =
-    metadata.heartbeat?.enabled === true &&
-    !isSubAgent &&
-    !showCompletedChildrenIndicator &&
-    visualState === "seen" &&
-    !isDisabled;
-  const toggleCompletedChildren = () => {
-    if (!canToggleCompletedChildren) {
-      return false;
-    }
-    onToggleCompletedChildren?.(workspaceId);
-    return true;
-  };
+    metadata.heartbeat?.enabled === true && !isSubAgent && visualState === "seen" && !isDisabled;
   const isDevcontainerWorkspace = isDevcontainerRuntime(metadata.runtimeConfig);
   const isRuntimeRunning = isDevcontainerWorkspace && runtimeStatus === "running";
   const titleColorClass =
-    !isSelected && visualState === "idle"
-      ? "text-content-primary"
-      : !isSelected && visualState === "seen"
-        ? "text-content-tertiary"
-        : "text-content-primary";
+    !isHighlighted && (visualState === "seen" || visualState === "queued")
+      ? "text-content-tertiary"
+      : "text-content-primary";
 
+  const depth = rowRenderMeta?.depth ?? 0;
   const paddingLeft = getSidebarItemPaddingLeft(depth);
 
   const workspaceSelection: WorkspaceSelection = {
@@ -1393,7 +1394,7 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
         className={getRegularRowClasses({
           isAvatarRow,
           // Avatar rows keep the hover background while their menu is open.
-          isHighlighted: (isSelected && !isDisabled) || (isAvatarRow && ctxMenu.isOpen),
+          isHighlighted: (isHighlighted && !isDisabled) || (isAvatarRow && ctxMenu.isOpen),
           sectionId,
           isDragging,
           isRemoving,
@@ -1441,22 +1442,13 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
           // Only treat these shortcuts as row-level controls when the row itself is
           // focused so child buttons keep their own keyboard behavior.
           if (e.target !== e.currentTarget) return;
-          // Keep completed-child expansion reachable from the same focusable row.
-          // The chevron is only a visual indicator, not an interactive control.
-          if (
-            e.key === "ArrowRight" &&
-            canToggleCompletedChildren &&
-            !isCompletedChildrenExpanded
-          ) {
+          // The focused row folds with the tree keys; its arrow is a pointer target only.
+          const unfolds = e.key === "ArrowRight" && !isUnfolded;
+          const folds = e.key === "ArrowLeft" && isUnfolded;
+          if (canToggleSubAgents && (unfolds || folds)) {
             e.preventDefault();
             e.stopPropagation();
-            toggleCompletedChildren();
-            return;
-          }
-          if (e.key === "ArrowLeft" && canToggleCompletedChildren && isCompletedChildrenExpanded) {
-            e.preventDefault();
-            e.stopPropagation();
-            toggleCompletedChildren();
+            onToggleSubAgents();
             return;
           }
           if (e.key === "Enter" || e.key === " ") {
@@ -1471,8 +1463,8 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
         role="button"
         tabIndex={isDisabled ? -1 : 0}
         aria-current={isSelected ? "true" : undefined}
-        aria-expanded={canToggleCompletedChildren ? isCompletedChildrenExpanded : undefined}
-        aria-keyshortcuts={canToggleCompletedChildren ? "ArrowRight ArrowLeft" : undefined}
+        aria-expanded={canToggleSubAgents ? isUnfolded : undefined}
+        aria-keyshortcuts={canToggleSubAgents ? "ArrowRight ArrowLeft" : undefined}
         aria-label={(() => {
           // The explicit label overrides descendant badge text, so include the
           // project identity whenever the badge is the only visible project cue.
@@ -1505,6 +1497,20 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
             )}
           />
         )}
+        {canToggleSubAgents && (
+          <SubAgentArrow
+            workspaceId={workspaceId}
+            title={displayTitle}
+            depth={depth}
+            isUnfolded={isUnfolded}
+            disabled={isDisabled}
+            onToggle={() => {
+              // A long press on the arrow already opened the row's menu.
+              if (ctxMenu.suppressClickIfLongPress()) return;
+              onToggleSubAgents();
+            }}
+          />
+        )}
         <RegularRowLeadingSlot
           workspaceId={workspaceId}
           displayTitle={displayTitle}
@@ -1514,7 +1520,6 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
           avatarName={avatarName}
           avatarColor={props.projectBadgeColor}
           avatarIcon={props.projectBadgeIcon}
-          showCompletedChildrenIndicator={showCompletedChildrenIndicator}
           showHeartbeatFallback={shouldShowHeartbeatFallback}
           showQuickArchiveButton={shouldShowQuickArchiveButton}
           onArchiveWorkspace={(button) => {
@@ -1550,7 +1555,7 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
                   workspace: metadata,
                   isRuntimeRunning,
                   canMarkUnread: !isSelected && !isUnread,
-                  canToggleSubAgents: canToggleCompletedChildren,
+                  canToggleSubAgents,
                 }}
                 actions={{
                   editTitle: startEditing,
@@ -1567,7 +1572,7 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
                     : undefined,
                   // Reset the read marker to epoch so existing activity is treated as unseen.
                   markUnread: () => updatePersistedState(getWorkspaceLastReadKey(workspaceId), 0),
-                  toggleSubAgents: toggleCompletedChildren,
+                  toggleSubAgents: () => onToggleSubAgents?.(),
                   fork: (anchorEl) => void onForkWorkspace(workspaceId, anchorEl),
                   stopRuntime: onStopRuntime
                     ? () =>
@@ -1576,7 +1581,7 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
                   archive: (anchorEl) => void onArchiveWorkspace(workspaceId, anchorEl),
                 }}
                 isPinned={isPinned}
-                subAgentsExpanded={isCompletedChildrenExpanded}
+                subAgentsExpanded={isUnfolded}
                 onCloseMenu={() => ctxMenu.close()}
               />
             </WorkspaceRowMenu>
@@ -1679,9 +1684,16 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
                   <MessageCircleQuestionMark className="h-3 w-3 shrink-0" strokeWidth={1.8} />
                   <span className="min-w-0 truncate">Xum has a few questions</span>
                 </div>
+              ) : foldedSelectionTitle != null ? (
+                <SidebarActivityIndicator
+                  icon={CornerDownRight}
+                  text={foldedSelectionTitle}
+                  testId={`workspace-folded-selection-${workspaceId}`}
+                />
               ) : shouldShowHiddenSubAgentsStatus && hiddenSubAgentsPresentation ? (
                 <SidebarActivityIndicator
                   icon={hiddenSubAgentsPresentation.icon}
+                  attention={hiddenSubAgentsPresentation.attention}
                   text={hiddenSubAgentsPresentation.text}
                   testId={`workspace-hidden-subagents-${workspaceId}`}
                 />
@@ -1745,40 +1757,19 @@ function AgentListItemInner(props: UnifiedAgentListItemProps) {
     return <DraftAgentListItemInner {...props} />;
   }
 
-  const rowMeta = props.rowRenderMeta;
-  if (rowMeta?.rowKind === "subagent") {
-    // Connector geometry is driven by render metadata so visible siblings keep
-    // consistent single/middle/last shapes as parents expand/collapse children.
-    const isElbowActive = isSidebarSubAgentRunning(props.metadata, {
-      isWorkspaceLiveActive: () => props.isWorkspaceLiveActive === true,
-    });
-    const connectorLayout = props.subAgentConnectorLayout ?? "default";
-    const connectorDepth = props.depth ?? rowMeta.depth;
-    const connectorRailX = getSubAgentParentRailX(connectorDepth, connectorLayout);
-    const childStatusCenterX = getSubAgentChildStatusCenterX(connectorDepth);
-    const ancestorTrunks = rowMeta.ancestorTrunks.map((trunk) => ({
-      left: getAncestorRailX(trunk.depth, connectorLayout),
-      active: trunk.active,
-    }));
-
-    return (
-      <SubAgentListItem
-        connectorPosition={rowMeta.connectorPosition}
-        connectorStartsAtParent={rowMeta.connectorStartsAtParent}
-        sharedTrunkActiveThroughRow={rowMeta.sharedTrunkActiveThroughRow}
-        sharedTrunkActiveBelowRow={rowMeta.sharedTrunkActiveBelowRow}
-        ancestorTrunks={ancestorTrunks}
-        connectorRailX={connectorRailX}
-        childStatusCenterX={childStatusCenterX}
-        isSelected={props.isSelected}
-        isElbowActive={isElbowActive}
-      >
-        <RegularAgentListItemInner {...props} />
-      </SubAgentListItem>
-    );
+  if (props.rowRenderMeta == null) {
+    return <RegularAgentListItemInner {...props} />;
   }
-
-  return <RegularAgentListItemInner {...props} />;
+  return (
+    // The row that stands in for the open chat gets the connectors of a selected one.
+    <SubAgentListItem
+      meta={props.rowRenderMeta}
+      isSelected={props.isSelected || props.rowRenderMeta.foldedSelectionTitle != null}
+      sectionId={props.sectionId}
+    >
+      <RegularAgentListItemInner {...props} />
+    </SubAgentListItem>
+  );
 }
 
 export const AgentListItem = React.memo(AgentListItemInner);

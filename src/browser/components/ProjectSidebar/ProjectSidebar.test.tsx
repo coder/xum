@@ -7,7 +7,7 @@ import * as ReactDndModule from "react-dnd";
 import * as ReactDndHtml5BackendModule from "react-dnd-html5-backend";
 import * as LazyHexColorPickerModule from "@/browser/components/LazyHexColorPicker/LazyHexColorPicker";
 import { installDom } from "../../../../tests/ui/dom";
-import { EXPANDED_PROJECTS_KEY } from "@/common/constants/storage";
+import { EXPANDED_PROJECTS_KEY, EXPANDED_SUB_AGENTS_KEY } from "@/common/constants/storage";
 import { CUSTOM_EVENTS, createCustomEvent } from "@/common/constants/events";
 import { getAppConfigStore } from "@/browser/stores/AppConfigStore";
 import type * as CreationDraftStoreModuleExports from "@/browser/stores/CreationDraftStore";
@@ -54,7 +54,7 @@ import { restoreModulesAfterSuite } from "../../../../tests/ui/moduleMocks";
 import { createTestApiClient } from "@/browser/testUtils";
 
 const agentItemTestId = (workspaceId: string) => `agent-item-${workspaceId}`;
-const toggleButtonLabel = (workspaceId: string) => `toggle-completed-${workspaceId}`;
+const toggleButtonLabel = (workspaceId: string) => `toggle-sub-agents-${workspaceId}`;
 
 function TestWrapper(props: PropsWithChildren) {
   return <>{props.children}</>;
@@ -164,7 +164,6 @@ interface MockAgentListItemProps {
     draftId: string;
     title?: string;
   };
-  depth?: number;
   rowRenderMeta?: AgentRowRenderMeta;
   projectBadgeName?: string;
   projectBadgeColor?: string;
@@ -172,9 +171,7 @@ interface MockAgentListItemProps {
   delegatedActivity?: { activeCount: number; queuedCount: number };
   hiddenSubAgentsSummary?: WorkspaceSubAgentsSummary;
   getWorkflowRunName?: (runId: string) => string | undefined;
-  subAgentConnectorLayout?: "default" | "task-group-member";
-  completedChildrenExpanded?: boolean;
-  onToggleCompletedChildren?: (workspaceId: string) => void;
+  onToggleSubAgents?: () => void;
   onArchiveWorkspace?: (workspaceId: string, button: HTMLElement) => Promise<void>;
   onCancelCreation?: (workspaceId: string) => Promise<void>;
 }
@@ -223,6 +220,14 @@ function setupProjectSidebarDom(projectPath = "/projects/demo-project") {
   workspaceStoreSubscriptions = new Map();
   activeWorkflowRunIdsByWorkspaceId = new Map();
   installProjectSidebarTestDoubles();
+}
+
+/** Rows start folded; these show what is nested under them. */
+function unfoldRows(...workspaceIds: string[]) {
+  window.localStorage.setItem(
+    EXPANDED_SUB_AGENTS_KEY,
+    JSON.stringify(Object.fromEntries(workspaceIds.map((id) => [id, true])))
+  );
 }
 
 function setSidebarPreferences(ui: NonNullable<UserPreferences["ui"]>) {
@@ -377,10 +382,6 @@ function installProjectSidebarTestDoubles() {
         return <ActualAgentListItem {...(props as unknown as Record<string, unknown>)} />;
       }
 
-      const hasCompletedChildren =
-        (props.rowRenderMeta?.hasHiddenCompletedChildren ?? false) ||
-        (props.rowRenderMeta?.visibleCompletedChildrenCount ?? 0) > 0;
-
       const displayTitle = metadata.title ?? metadata.name;
 
       latestArchiveWorkspaceHandler = props.onArchiveWorkspace ?? null;
@@ -389,15 +390,12 @@ function installProjectSidebarTestDoubles() {
       return (
         <div
           data-testid={agentItemTestId(metadata.id)}
-          data-depth={String(props.depth ?? -1)}
-          data-visible-parent={props.rowRenderMeta?.visibleParentWorkspaceId ?? ""}
+          data-depth={String(props.rowRenderMeta?.depth ?? -1)}
           data-shared-through={String(props.rowRenderMeta?.sharedTrunkActiveThroughRow ?? false)}
           data-shared-below={String(props.rowRenderMeta?.sharedTrunkActiveBelowRow ?? false)}
           data-row-kind={props.rowRenderMeta?.rowKind ?? "unknown"}
-          data-connector-layout={props.subAgentConnectorLayout ?? "default"}
           data-project-badge-color={props.projectBadgeColor}
           data-project-badge-icon={props.projectBadgeIcon}
-          data-completed-expanded={String(props.completedChildrenExpanded ?? false)}
           data-delegated-active={String(props.delegatedActivity?.activeCount ?? 0)}
           data-delegated-queued={String(props.delegatedActivity?.queuedCount ?? 0)}
           data-hidden-subagents={
@@ -419,13 +417,13 @@ function installProjectSidebarTestDoubles() {
         >
           <span>{displayTitle}</span>
           {props.projectBadgeName != null ? <span>{props.projectBadgeName}</span> : null}
-          {hasCompletedChildren && props.onToggleCompletedChildren ? (
+          {props.onToggleSubAgents ? (
             <button
               type="button"
               aria-label={toggleButtonLabel(metadata.id)}
-              onClick={() => props.onToggleCompletedChildren?.(metadata.id)}
+              onClick={props.onToggleSubAgents}
             >
-              Toggle completed children
+              Toggle sub-agents
             </button>
           ) : null}
           {props.onArchiveWorkspace ? (
@@ -1651,6 +1649,7 @@ describe("ProjectSidebar flat chat list", () => {
   });
 
   test("coalesces best-of children into a task group in the flat list", () => {
+    unfoldRows("parent");
     const parentWorkspace = {
       ...createWorkspace("parent", { title: "Parent workspace" }),
       projects: singleProjectRefs,
@@ -1978,7 +1977,7 @@ describe("ProjectSidebar flat chat list", () => {
   });
 });
 
-describe("ProjectSidebar multi-project completed-subagent toggles", () => {
+describe("ProjectSidebar nested rows", () => {
   beforeEach(() => {
     cleanupDom = installDom();
     window.localStorage.clear();
@@ -1986,6 +1985,8 @@ describe("ProjectSidebar multi-project completed-subagent toggles", () => {
       EXPANDED_PROJECTS_KEY,
       JSON.stringify([MULTI_PROJECT_SIDEBAR_SECTION_ID])
     );
+    // These tests look at the rows under a workspace, so its arrow is open.
+    unfoldRows("parent", "root", "creator", "group-root", "continuation-root");
     settingsOpenMock = mock(() => undefined);
     projectContextValue = createProjectContextValue();
     installProjectSidebarTestDoubles();
@@ -2083,50 +2084,99 @@ describe("ProjectSidebar multi-project completed-subagent toggles", () => {
     expect(view.queryByTestId(agentItemTestId("child"))).toBeNull();
   });
 
-  test("keeps inactive persistent children out of the left sidebar", () => {
+  describe("folding", () => {
     const parentWorkspace = createWorkspace("parent", { title: "Parent workspace" });
-    const activeChildWorkspace = createWorkspace("active-child", {
-      parentWorkspaceId: "parent",
-      taskStatus: "running",
-      title: "Reviewer",
-    });
-    const completedChildWorkspace = createWorkspace("completed-child", {
-      parentWorkspaceId: "parent",
-      taskStatus: "reported",
-      title: "Simplicity Auditor",
-    });
-    const interruptedChildWorkspace = createWorkspace("interrupted-child", {
-      parentWorkspaceId: "parent",
-      taskStatus: "interrupted",
-      title: "Tooling Mapper",
+    const agentRow = (id: string, taskStatus: FrontendWorkspaceMetadata["taskStatus"]) =>
+      createWorkspace(id, { parentWorkspaceId: "parent", taskStatus });
+
+    function renderRows(...rows: FrontendWorkspaceMetadata[]) {
+      window.localStorage.removeItem(EXPANDED_SUB_AGENTS_KEY);
+      const renderSidebar = (list: FrontendWorkspaceMetadata[]) => (
+        <ProjectSidebar
+          collapsed={false}
+          onToggleCollapsed={() => undefined}
+          sortedWorkspacesByProject={new Map([["/projects/demo-project", list]])}
+          workspaceRecency={{}}
+        />
+      );
+      const view = render(renderSidebar(rows));
+      const shownIds = () =>
+        Array.from(
+          view.container.querySelectorAll<HTMLElement>('[data-testid^="agent-item-"]')
+        ).map((row) => row.dataset.testid?.replace("agent-item-", ""));
+      return {
+        view,
+        shownIds,
+        rerender: (...next: FrontendWorkspaceMetadata[]) => view.rerender(renderSidebar(next)),
+        toggle: () =>
+          fireEvent.click(view.getByRole("button", { name: toggleButtonLabel("parent") })),
+      };
+    }
+
+    test("a workspace starts folded, unfolds from its arrow and stays so after a remount", () => {
+      const rows = [parentWorkspace, agentRow("active", "running"), agentRow("done", "reported")];
+      const sidebar = renderRows(...rows);
+      expect(sidebar.shownIds()).toEqual(["parent"]);
+
+      sidebar.toggle();
+      expect(sidebar.shownIds()).toEqual(["parent", "active"]);
+      fireEvent.click(sidebar.view.getByTestId("finished-sub-agents-parent"));
+      expect(sidebar.shownIds()).toEqual(["parent", "active", "done"]);
+
+      sidebar.view.unmount();
+      const remounted = render(
+        <ProjectSidebar
+          collapsed={false}
+          onToggleCollapsed={() => undefined}
+          sortedWorkspacesByProject={new Map([["/projects/demo-project", rows]])}
+          workspaceRecency={{}}
+        />
+      );
+      expect(remounted.getByTestId(agentItemTestId("done"))).toBeTruthy();
     });
 
-    const view = render(
-      <ProjectSidebar
-        collapsed={false}
-        onToggleCollapsed={() => undefined}
-        sortedWorkspacesByProject={
-          new Map([
-            [
-              "/projects/demo-project",
-              [
-                parentWorkspace,
-                activeChildWorkspace,
-                completedChildWorkspace,
-                interruptedChildWorkspace,
-              ],
-            ],
-          ])
-        }
-        workspaceRecency={{}}
-      />
-    );
+    test("an agent that starts does not unfold its workspace; one that ends does not open the line", () => {
+      const sidebar = renderRows(parentWorkspace);
+      sidebar.rerender(parentWorkspace, agentRow("active", "running"));
+      expect(sidebar.shownIds()).toEqual(["parent"]);
 
-    expect(view.getByTestId(agentItemTestId("parent"))).toBeTruthy();
-    expect(view.getByTestId(agentItemTestId("active-child"))).toBeTruthy();
-    expect(view.queryByTestId(agentItemTestId("completed-child"))).toBeNull();
-    expect(view.queryByTestId(agentItemTestId("interrupted-child"))).toBeNull();
-    expect(view.queryByRole("button", { name: toggleButtonLabel("parent") })).toBeNull();
+      sidebar.toggle();
+      sidebar.rerender(parentWorkspace, agentRow("active", "reported"));
+      expect(sidebar.shownIds()).toEqual(["parent"]);
+      expect(sidebar.view.getByTestId("finished-sub-agents-parent").textContent).toBe("1 finished");
+    });
+
+    test("one click shows the agents when all of them are finished", () => {
+      const sidebar = renderRows(parentWorkspace, agentRow("done", "reported"));
+      sidebar.toggle();
+      expect(sidebar.shownIds()).toEqual(["parent", "done"]);
+    });
+
+    test("fold all and its shortcut close every open row, then open them all", () => {
+      const sidebar = renderRows(
+        parentWorkspace,
+        agentRow("active", "running"),
+        createWorkspace("nested", { parentWorkspaceId: "active", taskStatus: "running" })
+      );
+      const allRows = ["parent", "active", "nested"];
+      fireEvent.click(sidebar.view.getByRole("button", { name: "Unfold all sub-agents" }));
+      expect(sidebar.shownIds()).toEqual(allRows);
+      fireEvent.click(sidebar.view.getByRole("button", { name: "Fold all sub-agents" }));
+      expect(sidebar.shownIds()).toEqual(["parent"]);
+      fireEvent.keyDown(window, {
+        key: "C",
+        code: "KeyC",
+        ctrlKey: true,
+        altKey: true,
+        shiftKey: true,
+      });
+      expect(sidebar.shownIds()).toEqual(allRows);
+    });
+
+    test("without nested rows there is nothing to fold", () => {
+      const sidebar = renderRows(parentWorkspace);
+      expect(sidebar.view.queryByRole("button", { name: /old all sub-agents/ })).toBeNull();
+    });
   });
 
   test("hides sub-agent rows behind a parent summary when the setting is on", () => {
@@ -2161,6 +2211,8 @@ describe("ProjectSidebar multi-project completed-subagent toggles", () => {
       subAgentCount: 2,
       runningSubAgentCount: 1,
       queuedSubAgentCount: 0,
+      needsYouCount: 0,
+      failedCount: 0,
       runningWorkflowRunCount: 0,
       queuedWorkflowRunCount: 0,
       runningWorkflowAgentCount: 0,
@@ -2230,6 +2282,8 @@ describe("ProjectSidebar multi-project completed-subagent toggles", () => {
       subAgentCount: 0,
       runningSubAgentCount: 0,
       queuedSubAgentCount: 0,
+      needsYouCount: 0,
+      failedCount: 0,
       runningWorkflowRunCount: 1,
       queuedWorkflowRunCount: 0,
       runningWorkflowAgentCount: 1,
@@ -2296,50 +2350,7 @@ describe("ProjectSidebar multi-project completed-subagent toggles", () => {
     expect(runNames()).toEqual([null]);
   });
 
-  test("keeps promoted active descendants in the visible ancestor connector group", () => {
-    const root = createWorkspace("root", { title: "Root workspace" });
-    const queuedChild = createWorkspace("queued-child", {
-      parentWorkspaceId: "root",
-      taskStatus: "queued",
-      title: "Reviewer",
-    });
-    const inactiveIntermediate = createWorkspace("inactive-intermediate", {
-      parentWorkspaceId: "root",
-      taskStatus: "reported",
-      title: "Researcher",
-    });
-    const runningGrandchild = createWorkspace("running-grandchild", {
-      parentWorkspaceId: "inactive-intermediate",
-      taskStatus: "running",
-      title: "Verifier",
-    });
-
-    const view = render(
-      <ProjectSidebar
-        collapsed={false}
-        onToggleCollapsed={() => undefined}
-        sortedWorkspacesByProject={
-          new Map([
-            [
-              "/projects/demo-project",
-              [root, queuedChild, inactiveIntermediate, runningGrandchild],
-            ],
-          ])
-        }
-        workspaceRecency={{}}
-      />
-    );
-
-    expect(view.queryByTestId(agentItemTestId("inactive-intermediate"))).toBeNull();
-    const queuedRow = view.getByTestId(agentItemTestId("queued-child"));
-    const promotedRow = view.getByTestId(agentItemTestId("running-grandchild"));
-    expect(promotedRow.dataset.visibleParent).toBe("root");
-    expect(promotedRow.dataset.depth).toBe("1");
-    expect(queuedRow.dataset.sharedThrough).toBe("true");
-    expect(queuedRow.dataset.sharedBelow).toBe("true");
-  });
-
-  test("nests an idle created workspace under its creator while an idle sub-agent hides", () => {
+  test("nests an idle created workspace under its creator, above the finished line", () => {
     const creator = createWorkspace("creator", { title: "Creator" });
     // A task(kind: "workspace") target: it names its creator, has no parent and is idle.
     const target = {
@@ -2365,77 +2376,8 @@ describe("ProjectSidebar multi-project completed-subagent toggles", () => {
 
     const targetRow = view.getByTestId(agentItemTestId("target"));
     expect(targetRow.dataset.rowKind).toBe("subagent");
-    expect(targetRow.dataset.visibleParent).toBe("creator");
     expect(targetRow.dataset.depth).toBe("1");
     expect(view.queryByTestId(agentItemTestId("finished"))).toBeNull();
-  });
-
-  test("keeps promoted workflow groups in the visible ancestor connector run", () => {
-    window.localStorage.setItem(EXPANDED_PROJECTS_KEY, JSON.stringify(["/projects/demo-project"]));
-    projectContextValue = createProjectContextValue({
-      userProjects: new Map([["/projects/demo-project", { workspaces: [] }]]),
-      hasAnyProject: true,
-      resolveNewChatProjectPath: () => "/projects/demo-project",
-    });
-    const singleProjectRefs = [
-      { projectPath: "/projects/demo-project", projectName: "demo-project" },
-    ];
-    const root = {
-      ...createWorkspace("group-root", { title: "Root workspace" }),
-      projects: singleProjectRefs,
-    };
-    const queuedChild = {
-      ...createWorkspace("group-queued-child", {
-        parentWorkspaceId: "group-root",
-        taskStatus: "queued",
-        title: "Reviewer",
-      }),
-      projects: singleProjectRefs,
-    };
-    const inactiveIntermediate = {
-      ...createWorkspace("group-inactive-parent", {
-        parentWorkspaceId: "group-root",
-        taskStatus: "reported",
-        title: "Researcher",
-      }),
-      projects: singleProjectRefs,
-    };
-    const runningWorkflowGrandchild = {
-      ...createWorkspace("group-running-grandchild", {
-        parentWorkspaceId: "group-inactive-parent",
-        taskStatus: "running",
-        title: "Verifier",
-        workflowTask: { runId: "wfr_promoted", stepId: "verify" },
-      }),
-      projects: singleProjectRefs,
-    };
-
-    const view = render(
-      <ProjectSidebar
-        collapsed={false}
-        onToggleCollapsed={() => undefined}
-        sortedWorkspacesByProject={
-          new Map([
-            [
-              "/projects/demo-project",
-              [root, queuedChild, inactiveIntermediate, runningWorkflowGrandchild],
-            ],
-          ])
-        }
-        workspaceRecency={{
-          "group-root": Date.now(),
-          "group-queued-child": Date.now(),
-          "group-inactive-parent": Date.now(),
-          "group-running-grandchild": Date.now(),
-        }}
-      />
-    );
-
-    expect(view.queryByTestId(agentItemTestId("group-inactive-parent"))).toBeNull();
-    expect(view.getByTestId("task-group-wfr_promoted")).toBeTruthy();
-    const queuedRow = view.getByTestId(agentItemTestId("group-queued-child"));
-    expect(queuedRow.dataset.sharedThrough).toBe("true");
-    expect(queuedRow.dataset.sharedBelow).toBe("true");
   });
 
   test("keeps continuation-backed children active in final connector layout", () => {
@@ -2841,11 +2783,10 @@ describe("ProjectSidebar multi-project completed-subagent toggles", () => {
     // group members without an explicit toggle.
     const alphaOneRow = view.getByTestId(agentItemTestId("alpha-1"));
     const alphaTwoRow = view.getByTestId(agentItemTestId("alpha-2"));
-    expect(alphaOneRow.dataset.connectorLayout).toBe("task-group-member");
-    expect(alphaTwoRow.dataset.connectorLayout).toBe("task-group-member");
-    expect(view.getByTestId(agentItemTestId("beta-1")).dataset.connectorLayout).toBe(
-      "task-group-member"
-    );
+    // Members sit one level under their header, which sits one under the workspace.
+    expect(alphaOneRow.dataset.depth).toBe("2");
+    expect(alphaTwoRow.dataset.depth).toBe("2");
+    expect(view.getByTestId(agentItemTestId("beta-1")).dataset.depth).toBe("2");
   });
 
   test("persisted collapse beats the active-run default and toggles persist", async () => {

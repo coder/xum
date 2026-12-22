@@ -486,8 +486,10 @@ export const KEYBINDS = {
   STOP_WORKSPACE_RUNTIME: { key: "x", code: "KeyX", ctrl: true, alt: true, shift: true },
   /** Mark a workspace unread (only in its actions menu: the selected workspace is always read) */
   MARK_WORKSPACE_UNREAD: { key: "m", code: "KeyM", ctrl: true, alt: true, shift: true },
-  /** Show or hide a workspace's completed sub-agents (only in its actions menu) */
-  TOGGLE_COMPLETED_SUB_AGENTS: { key: "a", code: "KeyA", ctrl: true, alt: true, shift: true },
+  /** Show or hide a workspace's sub-agents in the sidebar (only in its actions menu) */
+  TOGGLE_SUB_AGENTS: { key: "a", code: "KeyA", ctrl: true, alt: true, shift: true },
+  /** Fold every workspace's sub-agents in the sidebar, or unfold all when none are open */
+  FOLD_ALL_SUB_AGENTS: { key: "c", code: "KeyC", ctrl: true, alt: true, shift: true },
 
   /** Jump to bottom of chat */
   JUMP_TO_BOTTOM: { key: "G", shift: true },

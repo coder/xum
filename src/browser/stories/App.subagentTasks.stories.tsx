@@ -3,7 +3,12 @@ import { expect, userEvent, waitFor, within } from "storybook/test";
 import { createActivityFeed } from "./mocks/activityFeed";
 import { createMockORPCClient } from "./mocks/orpc";
 import { groupWorkspacesByProject } from "./mocks/workspaces";
-import { expandLeftSidebar, expandProjects, selectWorkspace } from "./helpers/uiState";
+import {
+  expandLeftSidebar,
+  expandProjects,
+  selectWorkspace,
+  unfoldSubAgents,
+} from "./helpers/uiState";
 
 import { workspaceStore } from "@/browser/stores/WorkspaceStore";
 import { appMeta, AppWithMocks, type AppStory } from "./meta.js";
@@ -131,6 +136,7 @@ function setupMonitoredSubagentStory(sidebarExpanded = true) {
   }
   collapseRightSidebar();
   expandProjects([PROJECT_PATH]);
+  unfoldSubAgents(parent.id);
   selectWorkspace(parent);
   const client = createMockORPCClient({
     projects: groupWorkspacesByProject([parent, child]),
