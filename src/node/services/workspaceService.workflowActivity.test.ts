@@ -5,6 +5,7 @@ import { Ok } from "@/common/types/result";
 import { createTestHistoryService } from "./testHistoryService";
 import { ExtensionMetadataService } from "./ExtensionMetadataService";
 import type { WorkspaceActivitySnapshot } from "@/common/types/workspace";
+import { askUserQuestionManager } from "./askUserQuestionManager";
 import { WorkflowRunStore } from "./workflows/WorkflowRunStore";
 import {
   createDeferred,
@@ -3213,6 +3214,47 @@ describe("WorkspaceService activity list scoping", () => {
       expect(deleteWorkspace).toHaveBeenCalledWith("rollback-ws");
     } finally {
       await harness.cleanup();
+    }
+  });
+});
+
+describe("WorkspaceService question activity", () => {
+  test("a waiting question reaches the activity stream and list, and clears when answered", async () => {
+    const { config, historyService, cleanup } = await createTestHistoryService();
+    try {
+      const projectPath = path.join(config.rootDir, "project");
+      await config.addWorkspace(projectPath, {
+        id: "asker",
+        name: "asker",
+        projectPath,
+        projectName: "project",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        runtimeConfig: { type: "local" },
+      });
+      const extensionMetadata = new ExtensionMetadataService(
+        path.join(config.rootDir, "extensionMetadata.json")
+      );
+      await extensionMetadata.setStreaming("asker", true);
+      const service = createWorkspaceServiceForTest({ config, historyService, extensionMetadata });
+      const emitted: Array<WorkspaceActivitySnapshot | null> = [];
+      service.on("activity", (event) => emitted.push(event.activity));
+      const listed = async () => (await service.getActivityList())?.asker;
+
+      const answer = askUserQuestionManager.registerPending("asker", "tool-1", [
+        { question: "Which one?", header: "Pick", options: [], multiSelect: false },
+      ]);
+      await service.emitPendingQuestionActivity("asker");
+      expect(emitted.at(-1)).toMatchObject({ streaming: true, awaitingUserQuestion: true });
+      expect(await listed()).toMatchObject({ streaming: true, awaitingUserQuestion: true });
+
+      askUserQuestionManager.answer("asker", "tool-1", { "Which one?": "A" });
+      await answer;
+      await service.emitPendingQuestionActivity("asker");
+      expect(emitted.at(-1)?.streaming).toBe(true);
+      expect(emitted.at(-1)?.awaitingUserQuestion).toBeUndefined();
+      expect((await listed())?.awaitingUserQuestion).toBeUndefined();
+    } finally {
+      await cleanup();
     }
   });
 });

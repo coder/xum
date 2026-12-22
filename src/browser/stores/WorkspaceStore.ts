@@ -3209,6 +3209,23 @@ export class WorkspaceStore {
   private sidebarStateSourceState = new Map<string, WorkspaceState>();
 
   /**
+   * The open chat answers from its transcript. Any other chat gets no transcript events, so its
+   * activity answers. While that chat streams, the activity also corrects a transcript that still
+   * shows a question from when the chat was open; without a stream (a restart cut the turn), the
+   * transcript is the only record of the question.
+   */
+  private isAwaitingUserQuestion(workspaceId: string, fullState: WorkspaceState): boolean {
+    if (this.isOnChatSubscriptionActive(workspaceId) && fullState.isTranscriptCaughtUp) {
+      return fullState.awaitingUserQuestion;
+    }
+    const activity = this.workspaceActivity.get(workspaceId);
+    return (
+      activity?.awaitingUserQuestion === true ||
+      (activity?.streaming !== true && fullState.awaitingUserQuestion)
+    );
+  }
+
+  /**
    * Get sidebar state for a workspace (subset of full state).
    * Returns cached reference if values haven't changed.
    * This is critical for useSyncExternalStore - must return stable references.
@@ -3225,6 +3242,8 @@ export class WorkspaceStore {
       return cached;
     }
 
+    const awaitingUserQuestion = this.isAwaitingUserQuestion(workspaceId, fullState);
+
     // Return cached if values match.
     // Note: timingStats/sessionStats are intentionally excluded - they change on every
     // streaming token and sidebar items don't use them. Components needing timing should
@@ -3232,7 +3251,7 @@ export class WorkspaceStore {
     if (
       cached?.canInterrupt === fullState.canInterrupt &&
       cached.isStarting === isStarting &&
-      cached.awaitingUserQuestion === fullState.awaitingUserQuestion &&
+      cached.awaitingUserQuestion === awaitingUserQuestion &&
       cached.lastAbortReason === fullState.lastAbortReason &&
       cached.currentModel === fullState.currentModel &&
       cached.pendingStreamModel === fullState.pendingStreamModel &&
@@ -3257,7 +3276,7 @@ export class WorkspaceStore {
     const newState: WorkspaceSidebarState = {
       canInterrupt: fullState.canInterrupt,
       isStarting,
-      awaitingUserQuestion: fullState.awaitingUserQuestion,
+      awaitingUserQuestion,
       lastAbortReason: fullState.lastAbortReason,
       currentModel: fullState.currentModel,
       pendingStreamModel: fullState.pendingStreamModel,
@@ -4400,6 +4419,7 @@ export class WorkspaceStore {
       previous?.hasTodos !== snapshot?.hasTodos ||
       !areStringArraysEqual(previous?.activeWorkflowRunIds, snapshot?.activeWorkflowRunIds) ||
       (previous?.activeWorkflowRunCount ?? 0) !== (snapshot?.activeWorkflowRunCount ?? 0) ||
+      (previous?.awaitingUserQuestion ?? false) !== (snapshot?.awaitingUserQuestion ?? false) ||
       !sameBashWakeCounts(
         getActivityBashWakeCounts(previous),
         getActivityBashWakeCounts(snapshot)

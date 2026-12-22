@@ -551,6 +551,14 @@ export const WorkspaceActivitySnapshotSchema = z.object({
         "Number of running bash-only background processes whose exit will wake the workspace. " +
         "Counted apart from activeBashMonitorCount: only the sidebar's waiting dot reads it.",
     }),
+  awaitingUserQuestion: z
+    .boolean()
+    .optional()
+    .meta({
+      description:
+        "Whether the running turn waits for the user to answer ask_user_question. Lets the sidebar " +
+        "show the question of a workspace whose chat is not open.",
+    }),
   goal: GoalSnapshotSchema.nullable().optional().meta({
     description: "Current workspace goal snapshot for sidebar indicators and the Goal tab",
   }),
