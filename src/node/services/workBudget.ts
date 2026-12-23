@@ -142,6 +142,8 @@ function formatWorkBudgetLine(status: WorkBudgetStatus, outputUsdPerToken: numbe
 /** ToolConfiguration.workBudget: the budget, and what decides whether this turn may set one. */
 export interface WorkBudgetToolContext {
   budget: WorkBudget;
+  /** The run stops at its budget by itself (`xum run --budget`), so the agent cannot replace it. */
+  enforced: boolean;
   /** The user's own message started the turn: an agent must not set or raise its own limit. */
   startedByUser: boolean;
   /** The turn's model has prices; without them its spend reads as $0. */
@@ -151,10 +153,20 @@ export interface WorkBudgetToolContext {
 }
 
 /**
+ * Whether the turn has the set_budget tool. A new budget in an enforced run would show more money
+ * than the run may spend; live, its agents spent a call on finding that out.
+ */
+export function canSetWorkBudget(
+  context: Pick<WorkBudgetToolContext, "enforced"> | undefined
+): boolean {
+  return context != null && !context.enforced;
+}
+
+/**
  * The spending and time limit the user gave the agent for its work in one workspace. It only
- * informs the agent (work-budget experiment): nothing here stops when it is used up. An enforced
- * budget describes a limit that something else enforces, such as the run of `xum run --budget`.
- * Each turn has its own instance, which all of the turn's attempts share.
+ * informs the agent: nothing here stops when it is used up. An enforced budget describes a limit
+ * that something else enforces, such as the run of `xum run --budget`. Each turn has its own
+ * instance, which all of the turn's attempts share.
  */
 export class WorkBudget implements StepCostListener {
   private readonly filePath: string;

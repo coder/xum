@@ -89,7 +89,7 @@ import { TodoListReminderSource } from "@/node/services/agentNotifications/sourc
 import { HomeClutterReminderSource } from "@/node/services/agentNotifications/sources/HomeClutterReminderSource";
 import { WorkBudgetSource } from "@/node/services/agentNotifications/sources/WorkBudgetSource";
 import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
-import type { WorkBudgetToolContext } from "@/node/services/workBudget";
+import { canSetWorkBudget, type WorkBudgetToolContext } from "@/node/services/workBudget";
 import { BashOnlyBashArgsSchema, getAvailableTools } from "@/common/utils/tools/toolDefinitions";
 import { bashInput } from "@/common/utils/tools/bashInput";
 import assert from "@/common/utils/assert";
@@ -1178,7 +1178,7 @@ function toolAllowlistOptions(
     enableArtifacts:
       config.experiments?.artifacts === true && config.xumEnv?.XUM_SCRATCH_DIR != null,
     enableStatusUpdate: isStatusUpdateEnabled(config),
-    enableWorkBudget: config.workBudget != null,
+    enableWorkBudget: canSetWorkBudget(config.workBudget),
     enableToolSearch: Boolean(config.toolSearchRuntime),
     enableMcpPromptGet: Boolean(config.mcpPromptRuntime),
     // Sub-agents do not get the parent's Review pane, which keeps the toolset in sync with the
@@ -1305,7 +1305,7 @@ export async function getToolsForModel(
       : {}),
     ...(shouldExposeHeartbeatTool ? { heartbeat: createHeartbeatTool(config) } : {}),
     ...goalTools(config),
-    ...(config.workBudget != null ? { set_budget: createSetBudgetTool(config) } : {}),
+    ...(canSetWorkBudget(config.workBudget) ? { set_budget: createSetBudgetTool(config) } : {}),
     todo_write: createTodoWriteTool(config),
     todo_read: createTodoReadTool(config),
     review_pane_update: createReviewPaneUpdateTool(config),

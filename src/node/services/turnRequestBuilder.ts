@@ -149,7 +149,7 @@ import {
 } from "./additionalSystemContext";
 import type { HistoryService } from "./historyService";
 import type { SessionUsageService } from "./sessionUsageService";
-import { WorkBudget, type WorkBudgetToolContext } from "./workBudget";
+import { canSetWorkBudget, WorkBudget, type WorkBudgetToolContext } from "./workBudget";
 import { sideChatCapabilityGrants, withSideChatInstructions } from "./sideChat";
 import type { EvaluationService } from "./evaluation/evaluationService";
 import type { InstructionSources } from "@/common/types/instructions";
@@ -1155,8 +1155,9 @@ function workBudgetToolContext(
 
 /**
  * The common tools a bash-only bridge will serve, before the toolset exists: those that register
- * (memory and set_budget with their experiments) and that the agent's policy allows, as
- * systemPromptToolsetOf finds them after policy. A wrong guess costs only the post-policy rebuild.
+ * (memory with its experiment, set_budget when the turn can set one) and that the agent's policy
+ * allows, as systemPromptToolsetOf finds them after policy. A wrong guess costs only the
+ * post-policy rebuild.
  */
 function expectedCommonXumTools(
   toolMode: ToolMode,
@@ -2143,7 +2144,7 @@ export class TurnRequestBuilder {
     experimentEnabled: boolean
   ): Promise<WorkBudgetTurn | undefined> {
     const usage = this.dependencies.sessionUsageService;
-    if (!experimentEnabled || !usage) return undefined;
+    if (!usage) return undefined;
     const { workspaceId, sentRowAtMs } = opts;
     const budget = new WorkBudget({
       workspaceId,
@@ -2152,6 +2153,10 @@ export class TurnRequestBuilder {
       usage,
       clock: this.hostClock,
     });
+    // The experiment is about budgets set in a chat. The agent of an `xum run --budget` always
+    // sees its limit: in live runs at a tight one, that kept more of them inside it.
+    const enforced = await budget.isEnforced();
+    if (!experimentEnabled && !enforced) return undefined;
     const startedByUser = opts.turnOrigin?.kind === "user";
     if (startedByUser && sentRowAtMs != null) {
       try {
@@ -2161,7 +2166,7 @@ export class TurnRequestBuilder {
         log.warn("Failed to end a used-up work budget", { workspaceId, error });
       }
     }
-    return { budget, startedByUser };
+    return { budget, enforced, startedByUser };
   }
 
   /**
@@ -3273,7 +3278,7 @@ export class TurnRequestBuilder {
     const activeToolPolicy: ActiveToolPolicy = { policy: effectiveToolPolicy, bound: launchBound };
     const prePolicyCommonXumTools = expectedCommonXumTools(toolMode, activeToolPolicy, {
       memory: memoryToolEligible,
-      set_budget: workBudget !== undefined,
+      set_budget: canSetWorkBudget(workBudget),
     });
     const prePolicyToolset: SystemPromptToolset = {
       memoryToolAvailable: memoryToolEligible,

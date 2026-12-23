@@ -9410,7 +9410,7 @@ export const BUILTIN_SKILL_FILES: Record<string, Record<string, string>> = {
       "",
       "A CLI Goal Run is intentionally not a strict alias for interactive `/goal`. It is ephemeral to the `xum run --standalone` process, does not apply interactive goal defaults, bypasses the interactive continuation cooldown, and exits successfully only when the persisted goal status is `complete`. If neither `--goal-budget` nor `--goal-turns` is provided, Xum warns that the goal is uncapped.",
       "",
-      "`--budget` remains the hard session spending limit in USD. `--goal-budget` is goal accounting, accepts forms like `$5`, `5.00`, and `500c`, and may allow a final budget-limit wrap-up turn. If the session `--budget` is exceeded, the run stops immediately. With `--experiment work-budget`, the agent also sees what is left of `--budget` on its tool results, so it can pace its work.",
+      "`--budget` remains the hard session spending limit in USD. `--goal-budget` is goal accounting, accepts forms like `$5`, `5.00`, and `500c`, and may allow a final budget-limit wrap-up turn. If the session `--budget` is exceeded, the run stops immediately. The agent sees what is left of `--budget` on its tool results, so it can pace its work.",
       "",
       "#### Goals the agent creates",
       "",

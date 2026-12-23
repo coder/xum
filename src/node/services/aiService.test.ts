@@ -2006,7 +2006,8 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     /** Streams one turn in a workspace whose one-minute budget ran out an hour ago. */
     async function streamWithUsedUpBudget(
       request: Partial<Parameters<AIService["streamMessage"]>[0]>,
-      enabled: ExperimentId[] = [EXPERIMENT_IDS.WORK_BUDGET]
+      enabled: ExperimentId[] = [EXPERIMENT_IDS.WORK_BUDGET],
+      record: { enforced?: boolean } = {}
     ) {
       using xumHome = new DisposableTempDir("ai-service-work-budget");
       const metadata = createLocalWorkspaceMetadata("work-budget", xumHome.path);
@@ -2026,6 +2027,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
           startedAtMs,
           deadlineMs: startedAtMs + 60_000,
           baselineUsd: 0,
+          ...record,
         })
       );
       const result = await harness.service.streamMessage({
@@ -2117,6 +2119,13 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       const { workBudget, stepCosts } = await streamWithUsedUpBudget({ turnOrigin }, []);
       expect(workBudget).toBeUndefined();
       expect(stepCosts).toBeUndefined();
+    });
+
+    it("gives the turn a budget that its run enforces, whatever the experiment", async () => {
+      const record = { enforced: true };
+      const { workBudget, stepCosts } = await streamWithUsedUpBudget({ turnOrigin }, [], record);
+      expect(workBudget).toMatchObject({ enforced: true });
+      expect(stepCosts).toBe(workBudget?.budget);
     });
   });
 

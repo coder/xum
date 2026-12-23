@@ -1,5 +1,3 @@
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import type { ChatUsageDisplay } from "@/common/utils/tokens/usageAggregator";
@@ -74,6 +72,7 @@ describe("set_budget and its status line", () => {
           ? {
               workBudget: {
                 budget,
+                enforced: false,
                 startedByUser: true,
                 modelPriced: true,
                 outputUsdPerToken: null,
@@ -192,23 +191,12 @@ describe("set_budget and its status line", () => {
     expect(await outputTokens(20 / 1_000_000)).toBeUndefined();
   });
 
-  test.each([
-    { limit: "dollar", input: { usd: 5 } },
-    { limit: "time", input: { minutes: 60 } },
-  ])(
-    "refuses a $limit limit while the run enforces its budget, and changes nothing",
-    async ({ input }) => {
-      await budget.set({ usd: 1, minutes: null, enforced: true });
-      const stored = () => fs.readFile(path.join(dir.path, "work-budget.json"), "utf-8");
-      const before = await stored();
-      const { call } = await turnTools();
-      expect(await call("set_budget", input)).toMatchObject({
-        success: false,
-        code: "budget_enforced",
-      });
-      expect(await stored()).toBe(before);
-    }
-  );
+  test("a run that enforces its budget shows the line and cannot set another", async () => {
+    await budget.set({ usd: 5, minutes: null, enforced: true });
+    const { tools, call } = await turnTools({ enforced: true });
+    expect(tools.set_budget).toBeUndefined();
+    expect(lines(await call("todo_read", {}))).toHaveLength(1);
+  });
 
   test.each([
     { turn: { startedByUser: false }, input: { usd: 5, minutes: 60 }, code: "not_user_turn" },

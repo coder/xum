@@ -3831,7 +3831,7 @@ export function getAvailableTools(
     enableArtifacts?: boolean;
     /** Whether status_update is available (status page agent mode active this turn). */
     enableStatusUpdate?: boolean;
-    /** Whether set_budget is available (work-budget experiment). */
+    /** Whether set_budget is available (work-budget experiment, not in `xum run --budget`). */
     enableWorkBudget?: boolean;
     /** Whether tool_catalog_search is available (tool search on + deferred tools present). */
     enableToolSearch?: boolean;

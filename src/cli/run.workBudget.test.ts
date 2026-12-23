@@ -1,6 +1,6 @@
 /**
- * End-to-end tests for `xum run --budget`: the run stops at its budget, and with the work-budget
- * experiment its agent sees that budget.
+ * End-to-end tests for `xum run --budget`: the run stops at its budget, and its agent sees what is
+ * left of it.
  *
  * Each test spawns the real CLI against a loopback Chat Completions fixture that plays a scripted
  * model. The fixture answers as a priced model: --budget refuses a model without prices.
@@ -179,17 +179,17 @@ function firstStepUsd(): number {
 }
 
 describe("xum run --budget", () => {
-  test("with the work-budget experiment, the agent sees that budget and cannot replace it", async () => {
-    const result = await toolResultOfRun(["-e", "work-budget"]);
-    expect(result).toContain("budget_enforced");
-    // A budget that started with or after the first request would not count that request.
-    const left = (LIMIT_USD - firstStepUsd()).toFixed(2);
-    expect(result).toContain(`$${left} of $${LIMIT_USD.toFixed(2)}`);
-  }, 60_000);
-
-  test("without the experiment, the agent is told nothing", async () => {
-    expect(await toolResultOfRun([])).not.toContain("Budget:");
-  }, 60_000);
+  // The experiment is for budgets set in a chat: it changes nothing here.
+  test.each([[[]], [["-e", "work-budget"]]])(
+    "the agent sees that budget and cannot replace it (flags: %p)",
+    async (flags) => {
+      const result = await toolResultOfRun(flags);
+      // A budget that started with or after the first request would not count that request.
+      const left = (LIMIT_USD - firstStepUsd()).toFixed(2);
+      expect(result).toContain(`$${left} of $${LIMIT_USD.toFixed(2)}`);
+    },
+    60_000
+  );
 
   // A provider error can make a run go on in a new message; live, one such run spent twice its
   // budget. A goal run's second message is the same case.

@@ -112,6 +112,7 @@ beforeAll(async () => {
         },
         clock: nodeClock,
       }),
+      enforced: false,
       startedByUser: true,
       modelPriced: true,
       outputUsdPerToken: null,
