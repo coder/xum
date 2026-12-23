@@ -29,6 +29,9 @@ struct MarkdownBlockView: View, Equatable {
     var body: some View {
         switch block.kind {
         case .prose: MarkdownProse(text: block.text)
+        // An open fence is still arriving, and half a diagram does not parse.
+        case .code(let info, closed: true) where info.split(separator: " ").first?.lowercased() == "mermaid":
+            MermaidBlock(source: block.text)
         case .code(let info, _): CodeBlock(code: block.text, language: SyntaxLanguage(fence: info))
         case .details(let summary, let open): DetailsBlock(summary: summary, text: block.text, open: open)
         }
@@ -99,8 +102,6 @@ struct CodeBlock: View {
     let code: String
     var language: SyntaxLanguage?
 
-    @State private var copied = false
-
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             Group {
@@ -116,20 +117,34 @@ struct CodeBlock: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).fill(XumColor.surfacePrimary))
         .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
-        .overlay(alignment: .topTrailing) { copyButton }
+        .overlay(alignment: .topTrailing) { CopyCodeButton(code: code) }
     }
+}
 
-    private var copyButton: some View {
+/// The glyph of a button over a code block's corner.
+struct CodeBlockButtonLabel: View {
+    let icon: String
+
+    var body: some View {
+        Image(systemName: icon)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(XumColor.contentSecondary)
+            .frame(width: 26, height: 26)
+            .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: XumMetrics.tileSmallRadius))
+            .contentShape(ComposerHitShape(outset: 9))
+    }
+}
+
+struct CopyCodeButton: View {
+    let code: String
+    @State private var copied = false
+
+    var body: some View {
         Button {
             UIPasteboard.general.string = code
             copied = true
         } label: {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(XumColor.contentSecondary)
-                .frame(width: 26, height: 26)
-                .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: XumMetrics.tileSmallRadius))
-                .contentShape(ComposerHitShape(outset: 9))
+            CodeBlockButtonLabel(icon: copied ? "checkmark" : "doc.on.doc")
         }
         .buttonStyle(.plain)
         .padding(5)

@@ -304,6 +304,8 @@ struct ArtifactPreview: View {
                     ScrollView { mono(JSONValue.parse(Data(text.utf8))?.prettyString ?? text) }
                         .safeAreaInset(edge: .top, spacing: 0) { if ArtifactTable.json(text) != nil { jsonModePicker } }
                 }
+            case "mermaid":
+                ScrollView { MermaidBlock(source: text).padding(16) }
             default:
                 ScrollView { mono(text) }
             }
