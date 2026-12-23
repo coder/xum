@@ -354,7 +354,7 @@ struct QuestionCard: View {
     }
 
     private var headerButton: some View {
-        Button(action: onToggle) { header }
+        Button(action: onToggle) { header.contentShape(Rectangle()) }
             .buttonStyle(.plain)
             .accessibilityLabel("Question card")
             .accessibilityValue("Expanded")
@@ -380,9 +380,11 @@ struct QuestionCard: View {
                     .textStyle(.meta)
                     .foregroundStyle(XumColor.contentSecondary)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.init(top: 16, leading: 16, bottom: 10, trailing: 16))
         .modifier(QuestionChrome(panel: panel))
         .accessibilityLabel("Question card")
         .accessibilityValue("Collapsed")
