@@ -136,7 +136,7 @@ final class DemoWalkUAT: XCTestCase {
         app.typeKey("\n", modifierFlags: .command)
         XCTAssertTrue(app.buttons["Question card"].waitForExistence(timeout: 15))
         let followUp = app.textViews.matching(NSPredicate(
-            format: "label IN {'Queue a follow-up', 'Or reply in your own words'}"
+            format: "label IN {'Queue a follow-up', 'Message'}"
         )).firstMatch
         XCTAssertTrue(followUp.waitForExistence(timeout: 15))
         followUp.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.5)).tap()

@@ -289,7 +289,7 @@ struct ChatView: View {
             } else if let question = pendingQuestion, let store {
                 QuestionCard(question: question, panel: true, form: formBinding(store, question.toolCallId),
                              busy: store.answersInFlight.contains(question.toolCallId),
-                             expanded: QuestionCardExpansion.isExpanded(collapsedOver: store.questionCollapsedOver, openRowIds: store.openQuestionIds),
+                             expanded: store.questionExpanded,
                              onToggle: { store.toggleQuestionCollapse() }) { answers in
                     guard modelReady(store) else { return }
                     Task { try? await store.answer(question, answers: answers, options: sendOptions) }
@@ -650,8 +650,15 @@ struct ChatView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { ObservationScope { bottomArea(store) } }
         // All questions answered: the collapse resets, so a later question starts expanded.
-        .onChange(of: store.openQuestionIds) { ids in
+        .onChange(of: store.openQuestionIds) { old, ids in
             store.questionCollapsedOver = QuestionCardExpansion.pruned(collapsedOver: store.questionCollapsedOver, openRowIds: ids)
+            guard composerFocused, sizeClass != .regular, !ids.isSubset(of: old) else { return }
+            // A question that arrives mid-prompt waits as a bar; over an empty field it opens.
+            if store.draft.text.isEmpty { composerFocused = false } else { store.collapseQuestion() }
+        }
+        // On regular width the card has its own column.
+        .onChange(of: composerFocused) { _, focused in
+            if focused, sizeClass != .regular { store.collapseQuestion() }
         }
         // Its top is the bars' bottom edge, the ceiling for the slash and skill menus.
         .coordinateSpace(.named(Self.chatSpace))
@@ -1194,8 +1201,11 @@ struct ChatView: View {
                     QuestionCard(question: question, form: formBinding(store, question.toolCallId),
                                  busy: store.answersInFlight.contains(question.toolCallId),
                                  maxHeight: questionCardHeight > 0 ? questionCardHeight + bottomStackTop - 8 : nil,
-                                 expanded: QuestionCardExpansion.isExpanded(collapsedOver: store.questionCollapsedOver, openRowIds: store.openQuestionIds),
-                                 onToggle: { store.toggleQuestionCollapse() }) { answers in
+                                 expanded: store.questionExpanded,
+                                 onToggle: {
+                                     composerFocused = false
+                                     store.toggleQuestionCollapse()
+                                 }) { answers in
                         guard modelReady(store) else { return }
                         Task { try? await store.answer(question, answers: answers, options: sendOptions) }
                     }
@@ -1234,7 +1244,7 @@ struct ChatView: View {
                     ready: canDispatch(store) || canDefer(store),
                     attachments: store.draft.visibleAttachments,
                     processingAttachments: store.processingAttachments,
-                    oneRow: question != nil,
+                    minimized: question != nil && store.questionExpanded && !composerFocused,
                     maxLines: windowHeight < XumMetrics.shortWindow ? 3 : 6,
                     onPick: { count, load in store.attachFiles(count: count, loading: load) },
                     onRemoveAttachment: { store.draft.removeAttachment($0) },
@@ -1361,7 +1371,7 @@ struct ChatView: View {
     private func placeholder(_ store: ChatStore, question: Bool) -> String {
         if store.reconnectAttempt > 0, store.hasLoaded { return "Message, sent when \(serverName) is back" }
         if !canDispatch(store) { return "Loading…" }
-        if question { return "Or reply in your own words" }
+        if question { return "Message" }
         if store.isStreaming { return "Queue a follow-up" }
         if revisingPlan || (store.latestPlanToolId != nil && agent == "plan") { return "Ask for changes to the plan" }
         return "Message"

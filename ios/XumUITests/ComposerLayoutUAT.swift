@@ -294,6 +294,56 @@ final class ComposerLayoutUAT: XCTestCase {
         XCTAssertTrue(app.buttons["Files"].exists)
     }
 
+    func testTappingTheComposerCollapsesTheQuestionAndExpandsTheComposer() throws {
+        let app = demoApp()
+        let newChat = app.buttons["New chat"].firstMatch
+        XCTAssertTrue(newChat.waitForExistence(timeout: 10))
+        try XCTSkipUnless(app.frame.width < 600, "Run on a phone or closed Duo")
+        newChat.tap()
+        let field = app.textViews.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText("Question")
+        app.buttons["Send"].firstMatch.tap()
+
+        let card = app.buttons["Question card"]
+        let attach = app.buttons["Attach"]
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 15))
+        XCTAssertTrue(attach.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(card.value as? String, "Expanded")
+        shot("question open")
+
+        let prompt = app.textViews["Message"]
+        prompt.tap()
+        XCTAssertTrue(attach.waitForExistence(timeout: 5))
+        XCTAssertEqual(card.value as? String, "Collapsed")
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        app.typeText("First line\nSecond line")
+        XCTAssertEqual(prompt.value as? String, "First line\nSecond line")
+        shot("composer open")
+
+        card.tap()
+        XCTAssertTrue(attach.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(card.value as? String, "Expanded")
+        XCTAssertEqual(prompt.value as? String, "First line\nSecond line")
+        shot("question reopened")
+
+        card.tap()
+        XCTAssertTrue(attach.waitForExistence(timeout: 5))
+        XCTAssertEqual(card.value as? String, "Collapsed")
+        shot("question collapsed by its header")
+    }
+
+    private func shot(_ name: String) {
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
     func testBlurringTheFieldDismissesSuggestionsWithoutLosingText() throws {
         let app = demoChat()
         let field = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
