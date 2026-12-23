@@ -376,6 +376,17 @@ else:
             with self.subTest(body=body):
                 self.assert_gate(expected, snapshot([comment(body)]))
 
+    def test_short_help_text_does_not_hide_findings(self):
+        # Only the exact help text is stripped: a finding before, inside or after it blocks.
+        clean = FIXTURES["code_review_no_findings_short_help"]["body"]
+        finding = "\n\n[P1] Fix authorization."
+        for anchor in ("\n\n<details>", "\n\n\n</details>"):
+            self.assertEqual(clean.count(anchor), 1)
+            with self.subTest(before=anchor):
+                self.assert_gate(1, snapshot([comment(clean.replace(anchor, finding + anchor))]))
+        with self.subTest("after the help text"):
+            self.assert_gate(1, snapshot([comment(clean + finding)]))
+
     def test_review_state_line_is_fail_closed(self):
         # Codex added a review-state line to its board on 2026-10-15. Only the
         # observed keys and statuses count; has_any_findings stays true after
