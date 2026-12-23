@@ -247,7 +247,8 @@ struct WorkspaceListWatchdogTests {
         s.stop()
     }
 
-    @Test func aReconnectWhoseActivityListFailsAsksAgain() async {
+    /// The server reports its own failed read as a `null` reply.
+    @Test(arguments: [true, false]) func aReconnectWhoseActivityListFailsAsksAgain(nullReply: Bool) async {
         let server = ListServer()
         let clock = ManualClock()
         let s = await openList(server, clock)
@@ -255,11 +256,18 @@ struct WorkspaceListWatchdogTests {
         await settle()
         changeWhileSilent(server)
         s.openChat = { _ in question() }
-        server.failing = ["workspace/activity/list"]
+        let list = server.replies["workspace/activity/list"]
+        if nullReply { server.replies["workspace/activity/list"] = .null } else { server.failing = ["workspace/activity/list"] }
         await pass(25, clock)
         await until { server.opened(activity) == 2 }
+        // Live updates go on while the list keeps failing.
+        server.send(activity, ["type": "activity", "workspaceId": "b", "activity": ["recency": 3, "streaming": true]])
+        await until { s.isActive("b") }
+        #expect(s.isActive("b"))
+        #expect(s.attention["a"] == nil)
         server.failing = []
-        await pass(10, clock) { server.send(activity, heartbeat) }
+        server.replies["workspace/activity/list"] = list
+        await pass(30, clock) { server.send(activity, heartbeat) }
         await until { s.attention["a"] != nil }
         #expect(s.attention["a"] == .question("Which?"))
         s.stop()

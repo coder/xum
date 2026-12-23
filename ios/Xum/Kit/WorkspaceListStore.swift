@@ -64,6 +64,7 @@ final class WorkspaceListStore {
     @ObservationIgnored private let metadataStream: WatchedStream
     /// The activity list read when the activity stream opened (see `followActivity`).
     @ObservationIgnored private var catchUp: Task<Void, Never>?
+    @ObservationIgnored private var activityRetry: Task<Void, Never>?
     let actions: WorkspaceActions
 
     /// The web's per-workspace read marker (`workspaceLastRead:<id>`, epoch ms), kept on this
@@ -341,6 +342,7 @@ final class WorkspaceListStore {
         tasks.forEach { $0.cancel() }
         tasks = []
         catchUp?.cancel()
+        activityRetry?.cancel()
         rescan?.cancel()
         watchers.values.forEach { $0.cancel() }
         watchers = [:]
@@ -485,9 +487,8 @@ final class WorkspaceListStore {
             let opened: @MainActor @Sendable () async -> Void = { [weak self] in
                 guard let self else { return }
                 catchUp?.cancel()
-                catchUp = Task {
-                    while !(await self.reconcileActivity()), !Task.isCancelled { await self.clock.sleep(.seconds(3)) }
-                }
+                activityRetry?.cancel()
+                catchUp = Task { if !(await self.reconcileActivity()), !Task.isCancelled { self.retryActivityList() } }
             }
             do {
                 for try await ev in activityStream.attach(client.subscribe("workspace/activity/subscribe", opened: opened)) {
@@ -499,6 +500,19 @@ final class WorkspaceListStore {
             if Task.isCancelled { return }
             activityStream.detach()
             await clock.sleep(.seconds(3))
+        }
+    }
+
+    /// Reads the activity list again until the server answers. Apart from `catchUp`, which holds the
+    /// events back: a server that keeps failing must not stop the live updates.
+    private func retryActivityList() {
+        activityRetry = Task {
+            var delay: TimeInterval = 3
+            repeat {
+                await clock.sleep(.seconds(delay))
+                delay = min(delay * 2, 60)
+                guard !Task.isCancelled else { return }
+            } while !(await reconcileActivity())
         }
     }
 
@@ -543,7 +557,8 @@ final class WorkspaceListStore {
         }
     }
 
-    /// False when the list could not be read, so the caller asks again.
+    /// False when the list could not be read, so the caller asks again. The server answers `null`
+    /// when its own read failed.
     @discardableResult
     func reconcileActivity() async -> Bool {
         refreshing += 1
@@ -551,8 +566,7 @@ final class WorkspaceListStore {
         activityListTicket += 1
         let ticket = activityListTicket
         let since = activitySeq
-        guard let reply = try? await client.call("workspace/activity/list") else { return false }
-        guard let snapshot = reply.object else { return true }
+        guard let snapshot = (try? await client.call("workspace/activity/list"))?.object else { return false }
         let old = activity
         // Before any list (the first connection) there is nothing to compare: refresh scans.
         let compare = appliedActivityTicket > 0
