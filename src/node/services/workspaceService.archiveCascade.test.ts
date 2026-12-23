@@ -481,6 +481,21 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     );
   }
 
+  /**
+   * Run `change` right after the forced archive's nth listing of the tree. It lists twice: once
+   * for the archive and once right before the sink. The target's own preflightArchive ends each
+   * listing.
+   */
+  function afterForcedListing(nth: number, change: () => Promise<void>): void {
+    const preflightArchive = a.workspaceService.preflightArchive.bind(a.workspaceService);
+    let listings = 0;
+    spyOn(a.workspaceService, "preflightArchive").mockImplementation(async (id, options) => {
+      const listed = await preflightArchive(id, options);
+      if (id === rootId && (listings += 1) === nth) await change();
+      return listed;
+    });
+  }
+
   test("a forced model-facing snapshot archive deletes the parent's and the sub-agent's untracked files and reports them", async () => {
     await enableSnapshotArchive();
     await fsPromises.writeFile(path.join(checkouts.get(rootId)!, "notes.txt"), "unsaved\n");
@@ -503,20 +518,11 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     await enableSnapshotArchive();
     const checkout = checkouts.get(grandchildId)!;
     await fsPromises.writeFile(path.join(checkout, "notes.txt"), "unsaved\n");
-    // The file lands after the forced archive's last listing, which it makes right before the
-    // sink (the target is listed twice per listing, so this is its fourth listing): only the
-    // sink's own acknowledgement check can still stop it.
-    const preflightArchive = a.workspaceService.preflightArchive.bind(a.workspaceService);
-    let targetListings = 0;
-    let wroteLateFile = false;
-    spyOn(a.workspaceService, "preflightArchive").mockImplementation(async (id, options) => {
-      const listed = await preflightArchive(id, options);
-      if (id === rootId && (targetListings += 1) === 4) {
-        wroteLateFile = true;
-        await fsPromises.writeFile(path.join(checkout, "late.txt"), "written after the listing\n");
-      }
-      return listed;
-    });
+    // The file lands after the last listing: only the sink's own acknowledgement check can still
+    // stop it.
+    afterForcedListing(2, () =>
+      fsPromises.writeFile(path.join(checkout, "late.txt"), "written after the listing\n")
+    );
 
     const result = await modelArchiveRoot({ force: true });
 
@@ -525,7 +531,6 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     expect(result.data.error).toContain(grandchildId);
     // No dialog to retry in: the refusal tells the agent to find out what writes there.
     expect(result.data.error).toContain(FORCED_ARCHIVE_SUBAGENT_CHANGED_REFUSAL);
-    expect(wroteLateFile).toBe(true);
     for (const id of allIds) {
       expect(findWorkspaceInConfig(a.config, id)?.archivedAt).toBeUndefined();
       expect(await exists(checkouts.get(id)!)).toBe(true);
@@ -563,28 +568,18 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     await setArchiveBehavior("delete");
     // The grandchild is not part of the tree yet: another backend creates it under the child
     // after the forced archive listed the tree, before the archive fences sub-agent creation.
-    await a.config.editConfig((config) => {
-      const row = [...config.projects.values()][0].workspaces.find((w) => w.id === grandchildId)!;
-      delete row.parentWorkspaceId;
-      return config;
-    });
-    // After the forced archive's last listing (the target's fourth), before the sink fences
-    // sub-agent creation: only the sink's allowlist can still stop it.
-    const preflightArchive = a.workspaceService.preflightArchive.bind(a.workspaceService);
-    let targetListings = 0;
-    spyOn(a.workspaceService, "preflightArchive").mockImplementation(async (id, options) => {
-      const listed = await preflightArchive(id, options);
-      if (id === rootId && (targetListings += 1) === 4) {
-        await a.config.editConfig((config) => {
-          const row = [...config.projects.values()][0].workspaces.find(
-            (w) => w.id === grandchildId
-          )!;
-          row.parentWorkspaceId = childId;
-          return config;
-        });
-      }
-      return listed;
-    });
+    // The cascade follows creatorWorkspaceId, which loading the config fills in from the parent.
+    const linkGrandchild = (parentId: string | undefined) =>
+      a.config.editConfig((config) => {
+        const row = [...config.projects.values()][0].workspaces.find((w) => w.id === grandchildId)!;
+        row.parentWorkspaceId = parentId;
+        row.creatorWorkspaceId = parentId;
+        return config;
+      });
+    await linkGrandchild(undefined);
+    // After the last listing, before the sink fences sub-agent creation: only the sink's
+    // allowlist can still stop it.
+    afterForcedListing(2, () => linkGrandchild(childId));
 
     const result = await modelArchiveRoot({ force: true });
 
@@ -698,16 +693,9 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
   test("a forced snapshot archive refuses before it archives anything when the target's files changed after the listing", async () => {
     await setUpForcedPolicy("snapshot");
     const rootCheckout = checkouts.get(rootId)!;
-    const preflightArchive = a.workspaceService.preflightArchive.bind(a.workspaceService);
-    let listings = 0;
-    spyOn(a.workspaceService, "preflightArchive").mockImplementation(async (id, options) => {
-      const listed = await preflightArchive(id, options);
-      // The target's second listing is the forced archive's own: the file lands right after it.
-      if (id === rootId && (listings += 1) === 2) {
-        await fsPromises.writeFile(path.join(rootCheckout, "late.txt"), "written after\n");
-      }
-      return listed;
-    });
+    afterForcedListing(1, () =>
+      fsPromises.writeFile(path.join(rootCheckout, "late.txt"), "written after\n")
+    );
 
     const result = await modelArchiveRoot({ force: true });
 
