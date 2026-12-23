@@ -208,9 +208,8 @@ export class BashMonitorPersistence {
   ): Promise<boolean> {
     if (payload.reason === "canceled") return await this.persistCanceled(workspaceId, payload);
     const createdAt = payload.armMetadata?.createdAt;
-    // An exit wake has no registry record to update (see MonitorArmedPayload.exitWake), and a
-    // runtime failure must not create one: its monitor-lost wake offers task_await and a filter,
-    // which a bash-only model does not have. The failed exit wake ends without a wake.
+    // Exit wakes have no registry entry or user filter. Persisting a failure would
+    // incorrectly report a lost monitor.
     if (payload.armMetadata?.exitWake != null) return true;
     if (payload.reason === "failed") {
       return await this.persistFailed(workspaceId, payload, wasCanceled);

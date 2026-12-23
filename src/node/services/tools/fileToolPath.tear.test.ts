@@ -174,7 +174,7 @@ async function plantWorld(w: World): Promise<void> {
 
 /**
  * Every entry under the top (lstat, so a link is recorded, not followed). The atomic write's
- * `.mux-tmp.*` siblings are the atomic-write oracle's, so the walk leaves them out, except for
+ * `.mux-tmp.*` siblings are the atomic write's own, so the walk leaves them out, except for
  * the folder-write law (`temps`), which owes that a write onto a folder leaves no temp file
  * anywhere. A temp's random suffix is recorded as `*`, so a trace holds no random name.
  */
@@ -671,8 +671,8 @@ function summarize(result: unknown): ToolSummary {
     ui_only?: { file_edit?: { diff?: unknown } };
   };
   const text = (value: unknown) => (typeof value === "string" ? value : null);
-  // An error can name the atomic write's temp file, whose name is random (the atomic-write
-  // oracle's), and Node's invalid-argument errors (a NUL) echo the value cut at 128 characters, so
+  // An error can name the atomic write's temp file, whose name is random (the atomic write's
+  // own), and Node's invalid-argument errors (a NUL) echo the value cut at 128 characters, so
   // where the cut falls depends on the world folder's name (the process ID). Neither is judged.
   const error =
     text(r.error)

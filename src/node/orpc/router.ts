@@ -1713,6 +1713,21 @@ export const router = (authToken?: string) => {
             context.projectService.setIdleCompactionHours(input.projectPath, input.hours)
           ),
       },
+
+      idleCleanup: {
+        get: t
+          .input(schemas.projects.idleCleanup.get.input)
+          .output(schemas.projects.idleCleanup.get.output)
+          .handler(({ context, input }) =>
+            context.projectService.getIdleCleanupPolicy(input.projectPath)
+          ),
+        set: t
+          .input(schemas.projects.idleCleanup.set.input)
+          .output(schemas.projects.idleCleanup.set.output)
+          .handler(({ context, input }) =>
+            context.projectService.setIdleCleanupPolicy(input.projectPath, input.hours, input.mode)
+          ),
+      },
       subProjects: {
         assignWorkspace: t
           .input(schemas.projects.subProjects.assignWorkspace.input)
@@ -2138,7 +2153,11 @@ export const router = (authToken?: string) => {
           context.workspaceService.archive(
             input.workspaceId,
             input.acknowledgedUntrackedPaths ?? undefined,
-            { acknowledgedSubagentUntrackedPaths: input.acknowledgedSubagentUntrackedPaths }
+            {
+              acknowledgedSubagentUntrackedPaths: input.acknowledgedSubagentUntrackedPaths,
+              acknowledgedUnknownProcessRecords: input.acknowledgedUnknownProcessRecords,
+              stopActiveDescendants: true,
+            }
           )
         ),
       unarchive: t
@@ -2164,6 +2183,18 @@ export const router = (authToken?: string) => {
         .output(schemas.workspace.getRuntimeStatuses.output)
         .handler(async ({ context, input }) =>
           context.workspaceService.getRuntimeStatuses(input.workspaceIds)
+        ),
+      runCleanup: t
+        .input(schemas.workspace.runCleanup.input)
+        .output(schemas.workspace.runCleanup.output)
+        .handler(async ({ context, input }) =>
+          context.workspaceService.runKeptWorktreeCleanup(input.workspaceId)
+        ),
+      getStorageStatuses: t
+        .input(schemas.workspace.getStorageStatuses.input)
+        .output(schemas.workspace.getStorageStatuses.output)
+        .handler(async ({ context, input, signal }) =>
+          context.workspaceService.getStorageStatuses(input.workspaceIds, signal)
         ),
       getProjectGitStatuses: t
         .input(schemas.workspace.getProjectGitStatuses.input)
@@ -2252,7 +2283,9 @@ export const router = (authToken?: string) => {
       clearQueue: t
         .input(schemas.workspace.clearQueue.input)
         .output(schemas.workspace.clearQueue.output)
-        .handler(({ context, input }) => context.workspaceService.clearQueue(input.workspaceId)),
+        .handler(({ context, input }) =>
+          context.workspaceService.clearQueue(input.workspaceId, { composerOnly: true })
+        ),
       getSendStatus: t
         .input(schemas.workspace.getSendStatus.input)
         .output(schemas.workspace.getSendStatus.output)

@@ -10,7 +10,7 @@
 // Thomas Kosiewski (GitHub ThomasK33), 2026-12-05): the classifier trims before JSON.parse.
 // Re-frozen a third time with the run rule of #8525: an oversized row with no reset value token
 // in it or a newer row of its run ends the unreadable run a floor excludes, as a readable row does
-// (the full read returns it when it is a message; the historyLoad oracle owes it).
+// (the full read returns it when it is a message; historyLoad.tear.test.ts's rows law owes it).
 // historyScanner.differential.test.ts compares production against this copy, so a change in
 // historyScanner.ts to which rows the locator parses, probes, floors at or delivers shows up as a
 // divergence. Blind spot: helpers and constants imported from other modules below

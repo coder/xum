@@ -1,12 +1,10 @@
 import { describe, expect, test } from "bun:test";
 
-import type { AgentRowRenderMeta } from "@/browser/utils/ui/workspaceFiltering";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import {
   collectActiveWorkflowGroupKeys,
   computeSidebarTaskGroups,
-  computeTaskGroupMemberRowMeta,
   shortenWorkflowRunId,
 } from "./sidebarTaskGroups";
 
@@ -93,7 +91,6 @@ describe("computeSidebarTaskGroups", () => {
       ...options,
     }).groupsByStorageKey.get(key);
     expect(retired?.runningCount).toBe(0);
-    expect(retired?.displayMembers).toEqual([]);
     expect(collectActiveWorkflowGroupKeys(rows, options).has(key)).toBe(false);
   });
 
@@ -123,7 +120,7 @@ describe("computeSidebarTaskGroups", () => {
     expect(result.memberGroupStorageKeyByWorkspaceId.get("b1")).toBe("workflow:parent:wfr_beta");
   });
 
-  test("bestOf grouping wins over workflow metadata and keeps the contiguity rule", () => {
+  test("bestOf grouping wins over workflow metadata and gathers members apart from each other", () => {
     const both = createWorkspace("both", {
       parentWorkspaceId: "parent",
       taskStatus: "running",
@@ -135,17 +132,15 @@ describe("computeSidebarTaskGroups", () => {
       taskStatus: "running",
       bestOf: { groupId: "bg", index: 1, total: 2 },
     });
-    // A non-member row between the two best-of members breaks contiguity.
     const interloper = createWorkspace("interloper", { parentWorkspaceId: "parent" });
-    const contiguous = [parent, both, sibling, interloper];
-    const interleaved = [parent, both, interloper, sibling];
+    const rows = [parent, both, interloper, sibling];
 
-    const grouped = computeSidebarTaskGroups({ rows: contiguous, allRows: contiguous });
-    expect(grouped.memberGroupStorageKeyByWorkspaceId.get("both")).toBe("task:parent:bg");
-    expect(grouped.groupsByStorageKey.get("workflow:parent:wfr_alpha")).toBeUndefined();
-
-    const broken = computeSidebarTaskGroups({ rows: interleaved, allRows: interleaved });
-    expect(broken.groupsByStorageKey.size).toBe(0);
+    const grouped = computeSidebarTaskGroups({ rows, allRows: rows });
+    expect([...grouped.groupsByStorageKey.keys()]).toEqual(["task:parent:bg"]);
+    expect(grouped.groupsByStorageKey.get("task:parent:bg")).toMatchObject({
+      anchorId: "both",
+      displayMembers: [both, sibling],
+    });
   });
 
   test("groups created best-of candidates under their creator", () => {
@@ -234,43 +229,33 @@ describe("computeSidebarTaskGroups", () => {
     expect(result.groupsByStorageKey.size).toBe(0);
   });
 
-  test("excludes members that created a workspace, which nests under them", () => {
-    const member = workflowChild("member", "wfr_alpha");
-    const target = { ...createWorkspace("target"), creatorWorkspaceId: "member" };
-    const rows = [parent, member, target];
+  test.each(["creatorWorkspaceId", "sourceWorkspaceId"] as const)(
+    "keeps a member with a nested workspace visible (%s)",
+    (link) => {
+      const member = workflowChild("member", "wfr_alpha");
+      const target = { ...createWorkspace("target"), [link]: "member" };
+      const rows = [parent, member, target];
 
-    const result = computeSidebarTaskGroups({ rows, allRows: rows });
+      const result = computeSidebarTaskGroups({ rows, allRows: rows });
 
-    expect(result.groupsByStorageKey.size).toBe(0);
-  });
+      expect(result.groupsByStorageKey.size).toBe(0);
+    }
+  );
 
-  test("workflow groups display only active members from the visible sidebar rows", () => {
-    const done = workflowChild("done", "wfr_alpha", {
-      taskStatus: "reported",
-      createdAt: "2026-01-01T00:00:00.000Z",
+  test("splits a group's members into the given rows and the finished rest", () => {
+    const done = workflowChild("done", "wfr_alpha", { taskStatus: "reported" });
+    const running = workflowChild("running", "wfr_alpha", { taskStatus: "running" });
+
+    const { groupsByStorageKey } = computeSidebarTaskGroups({
+      rows: [parent, running],
+      allRows: [parent, done, running],
     });
-    const running = workflowChild("running", "wfr_alpha", {
-      taskStatus: "running",
-      createdAt: "2026-01-01T00:01:00.000Z",
+    expect(groupsByStorageKey.get("workflow:parent:wfr_alpha")).toMatchObject({
+      hasActiveMember: true,
+      totalCount: 2,
+      displayMembers: [running],
+      finishedMembers: [done],
     });
-    const allRows = [parent, done, running];
-    const visibleRows = [parent, running];
-
-    const active = computeSidebarTaskGroups({ rows: visibleRows, allRows });
-    const activeGroup = active.groupsByStorageKey.get("workflow:parent:wfr_alpha");
-    expect(activeGroup?.hasActiveMember).toBe(true);
-    expect(activeGroup?.displayMembers.map((member) => member.id)).toEqual(["running"]);
-
-    const selectedInactive = computeSidebarTaskGroups({
-      rows: visibleRows,
-      allRows,
-      selectedWorkspaceId: "done",
-    });
-    expect(
-      selectedInactive.groupsByStorageKey
-        .get("workflow:parent:wfr_alpha")
-        ?.displayMembers.map((member) => member.id)
-    ).toEqual(["running"]);
   });
 
   test("counts reawakened grouped children by continuation state before retained reports", () => {
@@ -334,93 +319,5 @@ describe("workflow group session stickiness", () => {
 
     expect(keys.has("workflow:parent:wfr_running")).toBe(true);
     expect(keys.has("workflow:parent:wfr_queued")).toBe(true);
-  });
-});
-
-describe("computeTaskGroupMemberRowMeta", () => {
-  const headerMetaBase: AgentRowRenderMeta = {
-    depth: 1,
-    rowKind: "subagent",
-    connectorPosition: "middle",
-    connectorStartsAtParent: true,
-    sharedTrunkActiveThroughRow: true,
-    sharedTrunkActiveBelowRow: true,
-    ancestorTrunks: [{ depth: 1, active: false }],
-    hasHiddenCompletedChildren: false,
-    visibleCompletedChildrenCount: 0,
-  };
-
-  test("members form a sibling run under the header and inherit its trunks", () => {
-    const first = workflowChild("first", "wfr_alpha", { taskStatus: "queued" });
-    const second = workflowChild("second", "wfr_alpha", { taskStatus: "running" });
-    const rows = [parent, first, second];
-    const group = computeSidebarTaskGroups({ rows, allRows: rows }).groupsByStorageKey.get(
-      "workflow:parent:wfr_alpha"
-    );
-    expect(group).toBeDefined();
-
-    const meta = computeTaskGroupMemberRowMeta({
-      group: group!,
-      headerMeta: headerMetaBase,
-      headerDepth: 1,
-    });
-
-    const firstMeta = meta.get("first");
-    const secondMeta = meta.get("second");
-    expect(firstMeta?.connectorPosition).toBe("middle");
-    expect(firstMeta?.connectorStartsAtParent).toBe(true);
-    // Trunk animates down to the lowest running member.
-    expect(firstMeta?.sharedTrunkActiveThroughRow).toBe(true);
-    expect(firstMeta?.sharedTrunkActiveBelowRow).toBe(true);
-    expect(secondMeta?.connectorPosition).toBe("last");
-    expect(secondMeta?.sharedTrunkActiveBelowRow).toBe(false);
-    // Header is a middle sibling, so its trunk continues through member rows.
-    expect(firstMeta?.ancestorTrunks).toEqual([
-      { depth: 1, active: false },
-      { depth: 1, active: true },
-    ]);
-  });
-
-  test("uses live activity for interrupted grouped-member connector state", () => {
-    const first = workflowChild("first", "wfr_live", { taskStatus: "queued" });
-    const interrupted = workflowChild("interrupted", "wfr_live", {
-      taskStatus: "interrupted",
-    });
-    const rows = [parent, first, interrupted];
-    const group = computeSidebarTaskGroups({
-      rows,
-      allRows: rows,
-      isWorkspaceLiveActive: (workspaceId) => workspaceId === interrupted.id,
-    }).groupsByStorageKey.get("workflow:parent:wfr_live");
-    expect(group).toBeDefined();
-
-    const meta = computeTaskGroupMemberRowMeta({
-      group: group!,
-      headerMeta: headerMetaBase,
-      headerDepth: 1,
-      isWorkspaceLiveActive: (workspaceId) => workspaceId === interrupted.id,
-    });
-
-    expect(meta.get("first")?.sharedTrunkActiveThroughRow).toBe(true);
-    expect(meta.get("first")?.sharedTrunkActiveBelowRow).toBe(true);
-    expect(meta.get("interrupted")?.sharedTrunkActiveThroughRow).toBe(true);
-    expect(meta.get("interrupted")?.sharedTrunkActiveBelowRow).toBe(false);
-  });
-
-  test("does not add a pass-through trunk when the header is the last sibling", () => {
-    const only = workflowChild("only", "wfr_alpha");
-    const rows = [parent, only];
-    const group = computeSidebarTaskGroups({ rows, allRows: rows }).groupsByStorageKey.get(
-      "workflow:parent:wfr_alpha"
-    );
-
-    const meta = computeTaskGroupMemberRowMeta({
-      group: group!,
-      headerMeta: { ...headerMetaBase, connectorPosition: "last", ancestorTrunks: [] },
-      headerDepth: 1,
-    });
-
-    expect(meta.get("only")?.connectorPosition).toBe("single");
-    expect(meta.get("only")?.ancestorTrunks).toEqual([]);
   });
 });

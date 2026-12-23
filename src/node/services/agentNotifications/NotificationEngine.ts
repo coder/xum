@@ -11,6 +11,8 @@ export interface NotificationPollContext {
   toolSucceeded: boolean;
   /** False when the tool result (e.g. a string) has no place to attach notifications. */
   resultCanCarryNotifications?: boolean;
+  /** The call came through `xum tool` inside a bash call, whose result the model reads instead. */
+  bridged?: boolean;
   now: number;
 }
 

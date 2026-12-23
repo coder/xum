@@ -13,15 +13,6 @@ struct Wordmark: View {
     }
 }
 
-/// A composer-style chip around any label; `selected` fills it like a toggle that is on.
-struct Chip<Label: View>: View {
-    var selected = false
-    @ViewBuilder var label: Label
-    var body: some View {
-        label.composerChip(isOn: selected)
-    }
-}
-
 extension View {
     /// Liquid Glass for floating chrome; content stays opaque.
     func glassCapsule() -> some View { glassEffect(.regular.interactive(), in: .capsule) }

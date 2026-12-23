@@ -596,7 +596,7 @@ describe("assemblePromptPayload", () => {
     expect(wire.indexOf("NEWEST")).toBeLessThan(wire.indexOf("SVG-BODY"));
   });
 
-  // Decision 10 of tests/oracles/requestPrefixParity.oracle.ts: a block stays where it was first
+  // Decision 10 of src/node/services/requestPrefixParity.tear.test.ts: a block stays where it was first
   // sent, so the next request repeats the bytes the last one sent.
   const contextOrder = (payload: Awaited<ReturnType<typeof assemble>>, texts: string[]) => {
     const wire = JSON.stringify(payload.messages);
@@ -2775,50 +2775,6 @@ describe("buildStreamSystemContext", () => {
       expect(memorySection(filtered)).toBe(memorySection(noMemory));
       expect(guidanceSection(filtered)).toBeUndefined();
     }
-  });
-
-  test("a bash-only sub-agent prompt names its tools as xum tool commands", async () => {
-    using tempRoot = new DisposableTempDir("stream-system-context-bash-only-subagent");
-
-    const projectPath = path.join(tempRoot.path, "project");
-    const xumHome = path.join(tempRoot.path, "mux-home");
-    await fs.mkdir(projectPath, { recursive: true });
-    await fs.mkdir(xumHome, { recursive: true });
-    const metadata = createWorkspaceMetadata({
-      id: "child-ws",
-      name: "child-workspace",
-      projectName: "project",
-      projectPath,
-      parentWorkspaceId: "parent-ws",
-    });
-    const build = async (toolMode: "flat" | "bashOnly") =>
-      (
-        await buildSystemContextForTest({
-          runtime: new TestRuntime(projectPath, xumHome),
-          metadata,
-          workspacePath: projectPath,
-          cfg: createProjectsConfig({
-            projectPath,
-            workspaces: [
-              { id: "parent-ws", name: "parent-workspace" },
-              { id: metadata.id, name: metadata.name, parentWorkspaceId: "parent-ws" },
-            ],
-          }),
-          isSubagentWorkspace: true,
-          toolMode,
-        })
-      ).systemMessage;
-
-    // The built-in exec sub-agent prompt (exec.md) lists the task tools and task_send_message by
-    // their flat names. Its bash-only form names no task tool: when exec.md's bullet changes,
-    // the bash-only edit stops matching and task_await shows up here.
-    const flat = await build("flat");
-    const bashOnly = await build("bashOnly");
-    expect(flat).toContain("task_await");
-    expect(bashOnly).not.toContain("task_await");
-    expect(flat).toContain("`task_send_message`");
-    expect(bashOnly).not.toContain("`task_send_message`");
-    expect(bashOnly).toContain("`xum tool task_send_message`");
   });
 
   test("uses the resolved agent discovery runtime for parent-only subagent prompts", async () => {

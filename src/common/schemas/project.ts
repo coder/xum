@@ -16,6 +16,7 @@ import {
   UNRELATED_WORKSPACE_CONSENT_DESCRIPTION,
   TaskOutputSchemaFieldSchema,
   WorkflowTaskMetadataSchema,
+  WorkspaceCleanupStatusSchema,
   WorkspaceGoalDefaultsOverrideSchema,
   WorkspaceHeartbeatSettingsSchema,
 } from "@/common/orpc/schemas/workspace";
@@ -26,6 +27,10 @@ import {
 import { OpenAIReasoningModeSchema, ThinkingLevelSchema } from "@/common/types/thinking";
 import { BackgroundWorkAttentionPolicySchema } from "@/common/types/backgroundWorkAttention";
 import { z } from "zod";
+import {
+  MAX_IDLE_CLEANUP_HOURS,
+  WORKTREE_CLEANUP_MODES,
+} from "@/common/config/worktreeCleanupMode";
 import { ServiceTierSchema } from "../config/schemas/providersConfig";
 
 import { RuntimeEnablementIdSchema } from "./ids";
@@ -160,6 +165,10 @@ export const WorkspaceConfigSchema = z.object({
   }),
   messagingTag: z.string().optional().meta({
     description: MESSAGING_TAG_DESCRIPTION,
+  }),
+  workspaceCliGeneration: z.uuid().nullish().meta({
+    description:
+      "Server-owned workspace CLI generation. Absent before first use, null when retired. Never copied from workspace metadata.",
   }),
   messagingTagGeneration: z.string().optional().meta({
     description:
@@ -310,6 +319,22 @@ export const WorkspaceConfigSchema = z.object({
     description:
       "Model-refusal policy for this agent task: 'fail' opts out of configured model-fallback chains so refusals settle terminally (e.g. workflow verifier steps). Default behavior is 'fallback'.",
   }),
+  // The destination belongs to the child. The IDs belong only to the execution that
+  // consumes the brief, including any guidance incorporated before launch.
+  taskCli: z
+    .object({
+      receiptOnly: z.boolean(),
+      executionId: z.string().optional(),
+      requestIds: z.array(z.string()),
+      manual: z.boolean(),
+      terminal: z
+        .discriminatedUnion("state", [
+          z.object({ state: z.literal("completed"), answer: z.string() }),
+          z.object({ state: z.enum(["failed", "stopped", "superseded"]), error: z.string() }),
+        ])
+        .optional(),
+    })
+    .optional(),
   taskPrompt: z.string().optional().meta({
     description:
       "Initial prompt for a queued agent task (persisted only until the task actually starts).",
@@ -436,6 +461,11 @@ export const WorkspaceConfigSchema = z.object({
     description:
       "Durable restore metadata captured before archive-time worktree deletion. Present only while an archived snapshot is awaiting restore.",
   }),
+  cleanupStatus: WorkspaceCleanupStatusSchema,
+  workspaceIdleCleanupMarkedAt: z.string().optional().meta({
+    description:
+      "ISO 8601 timestamp of the last idle-cleanup run for this archived kept worktree. Bounds the idle scheduler to one cleanup per idle period (restart-safe).",
+  }),
   projects: z.array(ProjectRefSchema).optional(),
   subProjectPath: z.string().optional().meta({
     description:
@@ -477,6 +507,14 @@ export const ProjectConfigSchema = z.object({
   idleCompactionHours: z.number().min(1).nullable().optional().meta({
     description:
       "Hours of inactivity before auto-compacting workspaces. null/undefined = disabled.",
+  }),
+  idleCleanupHours: z.number().int().min(1).max(MAX_IDLE_CLEANUP_HOURS).nullable().optional().meta({
+    description:
+      "Hours of inactivity before running the project's .xum/cleanup hook on archived kept worktrees. null/undefined = disabled.",
+  }),
+  worktreeCleanupMode: z.enum(WORKTREE_CLEANUP_MODES).nullable().optional().meta({
+    description:
+      'When the project\'s .xum/cleanup hook runs on archived kept worktrees. null/undefined = "manual" (only the explicit action).',
   }),
   runtimeEnablement: RuntimeEnablementOverridesSchema.optional().meta({
     description: "Runtime enablement overrides (store `false` only to keep config.json minimal)",

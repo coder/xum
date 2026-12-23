@@ -31,6 +31,7 @@ import {
   createReviewPaneGetTool,
 } from "@/node/services/tools/review_pane";
 import { createHeartbeatTool } from "@/node/services/tools/heartbeat";
+import { createSetBudgetTool } from "@/node/services/tools/set_budget";
 import { createSetGoalTool } from "@/node/services/tools/set_goal";
 import { createGetGoalTool } from "@/node/services/tools/get_goal";
 import { createCompleteGoalTool } from "@/node/services/tools/complete_goal";
@@ -86,6 +87,9 @@ import {
 import { NotificationEngine } from "@/node/services/agentNotifications/NotificationEngine";
 import { TodoListReminderSource } from "@/node/services/agentNotifications/sources/TodoListReminderSource";
 import { HomeClutterReminderSource } from "@/node/services/agentNotifications/sources/HomeClutterReminderSource";
+import { WorkBudgetSource } from "@/node/services/agentNotifications/sources/WorkBudgetSource";
+import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
+import { canSetWorkBudget, type WorkBudgetToolContext } from "@/node/services/workBudget";
 import { BashOnlyBashArgsSchema, getAvailableTools } from "@/common/utils/tools/toolDefinitions";
 import { bashInput } from "@/common/utils/tools/bashInput";
 import assert from "@/common/utils/assert";
@@ -95,6 +99,7 @@ import type { MCPPromptDescriptor } from "@/common/orpc/schemas/mcp";
 
 import type { Result } from "@/common/types/result";
 import type { Runtime } from "@/node/runtime/Runtime";
+import type { ForegroundWorkflowOptions } from "@/node/services/workflows/WorkflowService";
 import type { InitStateManager } from "@/node/services/initStateManager";
 import type { BashCallBridge } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
@@ -207,10 +212,6 @@ export interface ToolConfiguration {
   xaiSearchParameters?: NonNullable<NonNullable<MuxProviderOptions["xai"]>["searchParameters"]>;
   /** Overflow policy for bash tool output (optional, not exposed to AI) */
   overflow_policy?: "truncate" | "tmpfile";
-  /**
-   * The bash tool the model gets. "bashOnly": `{command, description, async_after_ms?}`, no default
-   * deadline, moved to the background after async_after_ms. Absent: flat bash.
-   */
   bashVariant?: BashVariant;
   /** Background process manager for bash tool (optional, AI-only) */
   backgroundProcessManager?: BackgroundProcessManager;
@@ -329,13 +330,13 @@ export interface ToolConfiguration {
     }): Promise<{ runId: string; status: string; result: unknown }>;
     interruptRun?(input: { workspaceId: string; runId: string }): Promise<unknown>;
     resumeRun?(
-      input: WorkflowResumeServiceInput & { abortSignal?: AbortSignal }
+      input: WorkflowResumeServiceInput & ForegroundWorkflowOptions
     ): Promise<{ runId: string; status: string; result: unknown }>;
     resumeRunInBackground?(
       input: WorkflowResumeServiceInput
     ): Promise<{ runId: string; status: string; result: unknown }>;
     retryRunFromCheckpoint?(
-      input: WorkflowResumeServiceInput & { abortSignal?: AbortSignal }
+      input: WorkflowResumeServiceInput & ForegroundWorkflowOptions
     ): Promise<{ runId: string; status: string; result: unknown }>;
     retryRunFromCheckpointInBackground?(
       input: WorkflowResumeServiceInput
@@ -360,6 +361,8 @@ export interface ToolConfiguration {
    * check these plus the live goal status at execution time (#5247).
    */
   goalToolContext?: GoalToolContext;
+  /** Work budget (work-budget experiment): set_budget and its status line exist only with it. */
+  workBudget?: WorkBudgetToolContext;
   /**
    * The JSON Schema subset of this workspace's structured result (resolveTaskOutputSchema: a
    * workflow step's, or `xum run --output-schema`'s on its run's root; the name predates the
@@ -514,6 +517,7 @@ function wrapToolExecuteWithModelOnlyNotifications(
   const wrappedToolRecord = wrappedTool as any as Record<string, unknown>;
 
   wrappedToolRecord.execute = async (args: unknown, options: unknown) => {
+    const bridged = bridgedCallOf(options) !== undefined;
     try {
       const result: unknown = await executeFn.call(baseTool, args, options);
 
@@ -523,6 +527,7 @@ function wrapToolExecuteWithModelOnlyNotifications(
           toolName,
           toolSucceeded: true,
           resultCanCarryNotifications: canCarryModelOnlyToolNotifications(result),
+          bridged,
           now: clock.nowMs(),
         });
       } catch (error) {
@@ -535,6 +540,7 @@ function wrapToolExecuteWithModelOnlyNotifications(
         await engine.pollAfterToolCall({
           toolName,
           toolSucceeded: false,
+          bridged,
           now: clock.nowMs(),
         });
       } catch (pollError) {
@@ -594,6 +600,21 @@ function markReadSkillSurfaced(
   }
 }
 
+function workspaceTaskTools(
+  config: ToolConfiguration,
+  wrap: (tool: Tool) => Tool
+): Record<string, Tool> {
+  if (config.bashVariant === "bashOnly") return {};
+  return {
+    task: wrap(createTaskTool(config)),
+    task_apply_git_patch: wrap(createTaskApplyGitPatchTool(config)),
+    task_send_message: wrap(createTaskSendMessageTool(config)),
+    task_retitle: wrap(createTaskRetitleTool(config)),
+    task_remove: wrap(createTaskRemoveTool(config)),
+    task_workspace_lifecycle: wrap(createTaskWorkspaceLifecycleTool(config)),
+  };
+}
+
 /** The slice of an AI SDK tool this wrapper reads and replaces (no `any` casts). */
 interface ExecutableTool {
   execute?: (args: unknown, options: unknown) => unknown;
@@ -649,6 +670,21 @@ function wrapFileToolsWithPathSkills(
   return wrappedTools;
 }
 
+/**
+ * Always register all three goal tools when a goal service exists, whatever
+ * the goal status or turn kind: adding or removing them per turn changes the
+ * tool block and misses the provider prompt cache. The handlers enforce the
+ * gates at execution time with typed refusals (#5247).
+ */
+function goalTools(config: ToolConfiguration): Record<string, Tool> {
+  if (!config.goalService) return {};
+  return {
+    set_goal: createSetGoalTool(config),
+    get_goal: createGetGoalTool(config),
+    complete_goal: createCompleteGoalTool(config),
+  };
+}
+
 function wrapToolsWithModelOnlyNotifications(
   tools: Record<string, Tool>,
   config: ToolConfiguration
@@ -664,14 +700,8 @@ function wrapToolsWithModelOnlyNotifications(
       sessionFiles: config.sessionFiles ?? nodeSessionFiles,
       bashOnly: config.bashVariant === "bashOnly",
     }),
-    // Only commands on this host can clutter this host's home dir, so gate on the runtime type
-    // (XUM_RUNTIME), not on XUM_SCRATCH_DIR, which SSH/Docker/devcontainer export too. The
-    // env value also covers multi-project local workspaces, whose MultiProjectRuntime wrapper is
-    // not a LocalBaseRuntime. The reminder points at $XUM_SCRATCH_DIR, so it must be set.
-    ...((config.xumEnv?.XUM_RUNTIME === "local" || config.xumEnv?.XUM_RUNTIME === "worktree") &&
-    config.xumEnv.XUM_SCRATCH_DIR != null
-      ? [homeClutterSource(config)]
-      : []),
+    ...(cluttersThisHost(config) ? [homeClutterSource(config)] : []),
+    ...(config.workBudget != null ? [new WorkBudgetSource(config.workBudget)] : []),
   ]);
 
   const wrappedTools: Record<string, Tool> = {};
@@ -688,6 +718,19 @@ function wrapToolsWithModelOnlyNotifications(
   return wrappedTools;
 }
 
+/**
+ * Only commands on this host can clutter this host's home dir, so gate on the runtime type
+ * (XUM_RUNTIME), not on XUM_SCRATCH_DIR, which SSH/Docker/devcontainer export too. The
+ * env value also covers multi-project local workspaces, whose MultiProjectRuntime wrapper is
+ * not a LocalBaseRuntime. The reminder points at $XUM_SCRATCH_DIR, so it must be set.
+ */
+function cluttersThisHost({ xumEnv }: ToolConfiguration): boolean {
+  return (
+    (xumEnv?.XUM_RUNTIME === "local" || xumEnv?.XUM_RUNTIME === "worktree") &&
+    xumEnv.XUM_SCRATCH_DIR != null
+  );
+}
+
 function homeClutterSource(config: ToolConfiguration): HomeClutterReminderSource {
   // The host user's real home is where clutter piles up. A HOME override (project
   // secret, .xum/tool_env) already sends writes elsewhere, so it is not tracked.
@@ -702,12 +745,6 @@ function homeClutterSource(config: ToolConfiguration): HomeClutterReminderSource
   });
 }
 
-/**
- * Bash-only bash as the model sees it: `{command, description, async_after_ms?}`. Its execute maps
- * the model's input to the internal view once (bashInput) and runs the hook-wrapped bash with it,
- * so hooks see and rewrite the internal view (withHooks reads the schema of the tool it wrapped).
- * Nothing maps back: the schema has no transform, so history keeps the bytes the model sent.
- */
 function wrapBashForBashOnly(
   tools: Record<string, Tool>,
   config: ToolConfiguration
@@ -1141,6 +1178,7 @@ function toolAllowlistOptions(
     enableArtifacts:
       config.experiments?.artifacts === true && config.xumEnv?.XUM_SCRATCH_DIR != null,
     enableStatusUpdate: isStatusUpdateEnabled(config),
+    enableWorkBudget: canSetWorkBudget(config.workBudget),
     enableToolSearch: Boolean(config.toolSearchRuntime),
     enableMcpPromptGet: Boolean(config.mcpPromptRuntime),
     // Sub-agents do not get the parent's Review pane, which keeps the toolset in sync with the
@@ -1184,15 +1222,11 @@ export async function getToolsForModel(
     // miscalculations. Its TOOL_DEFINITIONS entry and renderers stay so older
     // transcripts containing it still render.
 
-    // Sub-agent task orchestration (child workspaces)
-    task: wrap(createTaskTool(config)),
+    // In bash-only mode workspace operations are CLI commands, never model tools (even
+    // for a custom agent that requires a task tool). The shared tools serve only jobs.
+    ...workspaceTaskTools(config, wrap),
     task_await: wrap(createTaskAwaitTool(config)),
-    task_apply_git_patch: wrap(createTaskApplyGitPatchTool(config)),
-    task_send_message: wrap(createTaskSendMessageTool(config)),
-    task_retitle: wrap(createTaskRetitleTool(config)),
     task_stop: wrap(createTaskStopTool(config)),
-    task_remove: wrap(createTaskRemoveTool(config)),
-    task_workspace_lifecycle: wrap(createTaskWorkspaceLifecycleTool(config)),
     task_list: wrap(createTaskListTool(config)),
 
     // Bash execution (foreground/background). Manage background output via task_await/task_list/task_terminate.
@@ -1270,17 +1304,8 @@ export async function getToolsForModel(
         }
       : {}),
     ...(shouldExposeHeartbeatTool ? { heartbeat: createHeartbeatTool(config) } : {}),
-    // Always register all three goal tools when a goal service exists, whatever
-    // the goal status or turn kind: adding or removing them per turn changes the
-    // tool block and misses the provider prompt cache. The handlers enforce the
-    // gates at execution time with typed refusals (#5247).
-    ...(config.goalService
-      ? {
-          set_goal: createSetGoalTool(config),
-          get_goal: createGetGoalTool(config),
-          complete_goal: createCompleteGoalTool(config),
-        }
-      : {}),
+    ...goalTools(config),
+    ...(canSetWorkBudget(config.workBudget) ? { set_budget: createSetBudgetTool(config) } : {}),
     todo_write: createTodoWriteTool(config),
     todo_read: createTodoReadTool(config),
     review_pane_update: createReviewPaneUpdateTool(config),

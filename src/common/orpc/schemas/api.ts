@@ -7,6 +7,10 @@ import { z } from "zod";
 import { MCP_ICON_LIMITS } from "../../constants/mcpIcon";
 import { CODER_ARCHIVE_BEHAVIORS } from "@/common/config/coderArchiveBehavior";
 import { WORKTREE_ARCHIVE_BEHAVIORS } from "@/common/config/worktreeArchiveBehavior";
+import {
+  MAX_IDLE_CLEANUP_HOURS,
+  WORKTREE_CLEANUP_MODES,
+} from "@/common/config/worktreeCleanupMode";
 import { HEARTBEAT_MAX_INTERVAL_MS, HEARTBEAT_MIN_INTERVAL_MS } from "@/constants/heartbeat";
 import { DEFAULT_GOAL_DEFAULTS } from "@/constants/goals";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
@@ -151,6 +155,7 @@ import {
 import {
   AgentMessageDispatchModeSchema,
   FrontendWorkspaceMetadataSchema,
+  WorkspaceBackgroundProcessBlockerSchema,
   WorkspaceRemoveResultSchema,
   WorkspaceRemoveWarningSchema,
   GitStatusSchema,
@@ -158,6 +163,7 @@ import {
   WorkspaceActivitySnapshotSchema,
   WorkspaceGoalDefaultsOverrideSchema,
   WorkspaceHeartbeatSettingsSchema,
+  WorkspaceStorageInfoSchema,
 } from "./workspace";
 import { WorkspaceAgentAISettingsSchema, WorkspaceAISettingsSchema } from "./workspaceAiSettings";
 import {
@@ -569,6 +575,8 @@ export const ProviderModelDiscoveryResultSchema = z.discriminatedUnion("status",
 export const ModelCatalogSearchInputSchema = z.object({
   query: z.string().optional(),
   provider: z.string().optional(),
+  /** Only the built-in models: the iOS app reads them on every connect. */
+  builtIn: z.literal(true).nullish(),
   offset: z.number().int().min(0).optional(),
   // Omitted limit returns every match; paging is opt-in.
   limit: z.number().int().min(1).max(MAX_RENDERED_MODELS).optional(),
@@ -581,6 +589,9 @@ export const ModelCatalogEntrySchema = z.object({
   providerModelId: z.string(),
   contextWindowTokens: z.number().nullable(),
   builtIn: z.boolean(),
+  /** Built-ins only, for clients that do not ship with this registry (the iOS app). */
+  aliases: z.array(z.string()).optional(),
+  thinkingLevels: z.array(ThinkingLevelSchema).optional(),
 });
 
 export const ModelCatalogSearchResultSchema = z.object({
@@ -588,6 +599,8 @@ export const ModelCatalogSearchResultSchema = z.object({
   /** Match count before paging. */
   total: z.number(),
   nextOffset: z.number().nullable(),
+  /** With `builtIn`: the model used while the config names no default. */
+  defaultModel: z.string().optional(),
 });
 
 export const providers = {
@@ -1173,6 +1186,23 @@ export const projects = {
       output: ResultSchema(z.void(), z.string()),
     },
   },
+  idleCleanup: {
+    get: {
+      input: z.object({ projectPath: z.string() }),
+      output: z.object({
+        hours: z.number().nullable(),
+        mode: z.enum(WORKTREE_CLEANUP_MODES),
+      }),
+    },
+    set: {
+      input: z.object({
+        projectPath: z.string(),
+        hours: z.number().int().min(1).max(MAX_IDLE_CLEANUP_HOURS).nullable(),
+        mode: z.enum(WORKTREE_CLEANUP_MODES),
+      }),
+      output: ResultSchema(z.void(), z.string()),
+    },
+  },
   subProjects: {
     assignWorkspace: {
       input: z.object({
@@ -1497,15 +1527,23 @@ const ArchiveLossyUntrackedFilesConfirmationSchema = z.object({
     .optional(),
 });
 
+/** The descendants the user's archive stops first. Preflight only: an archive result has none. */
+const runningSubagents = z
+  .array(z.object({ workspaceId: z.string(), title: z.string() }))
+  .optional();
+
 const ArchivePreflightResultSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("ready") }),
-  ArchiveLossyUntrackedFilesConfirmationSchema,
+  z.object({ kind: z.literal("ready"), runningSubagents }),
+  ArchiveLossyUntrackedFilesConfirmationSchema.extend({ runningSubagents }),
 ]);
 
 const ArchiveWorkspaceResultSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("archived") }),
   ArchiveLossyUntrackedFilesConfirmationSchema,
 ]);
+
+/** Zero-based raw file range for downloads. Omitted for ordinary, size-capped previews. */
+const downloadChunk = z.number().int().nonnegative().max(0x7fffffff).nullish();
 
 /**
  * Artifacts tab (experiment: "artifacts"): files the agent writes to
@@ -1520,6 +1558,7 @@ export const artifacts = {
     input: z.object({
       workspaceId: z.string(),
       path: z.string(),
+      downloadChunk,
       /** Lower read cap (clamped to the server's): larger files return too_large, no bytes. */
       maxBytes: z.number().int().positive().nullish(),
     }),
@@ -1554,7 +1593,7 @@ export const artifacts = {
   },
   /** Read a pinned file (same shape and cap as `read`; `path` as `pinFile` returned it). */
   readPinned: {
-    input: z.object({ workspaceId: z.string(), path: z.string() }),
+    input: z.object({ workspaceId: z.string(), path: z.string(), downloadChunk }),
     output: ArtifactReadOutcomeSchema,
   },
   /** Shelf entries visible from this workspace: its project shelf, then the global shelf. */
@@ -1565,6 +1604,7 @@ export const artifacts = {
   /** Read one shelf entry (read-only; same shape and cap as `read`). */
   readShelf: {
     input: z.object({
+      downloadChunk,
       workspaceId: z.string(),
       scope: ArtifactShelfScopeSchema,
       name: z.string(),
@@ -2026,10 +2066,18 @@ export const workspace = {
     input: z.object({
       workspaceId: z.string(),
       acknowledgedUntrackedPaths: z.array(z.string()).nullish(),
+      acknowledgedUnknownProcessRecords: z.array(z.string()).optional(),
       /** Per sub-agent workspace ID: the untracked paths the user confirmed losing. */
       acknowledgedSubagentUntrackedPaths: z.record(z.string(), z.array(z.string())).optional(),
     }),
-    output: ResultSchema(ArchiveWorkspaceResultSchema, z.string()),
+    output: z.discriminatedUnion("success", [
+      z.object({ success: z.literal(true), data: ArchiveWorkspaceResultSchema }),
+      z.object({
+        success: z.literal(false),
+        error: z.string(),
+        backgroundProcesses: z.array(WorkspaceBackgroundProcessBlockerSchema).optional(),
+      }),
+    ]),
   },
   unarchive: {
     input: z.object({ workspaceId: z.string() }),
@@ -2038,6 +2086,17 @@ export const workspace = {
   deleteWorktree: {
     input: z.object({ workspaceId: z.string() }),
     output: ResultSchema(z.void(), z.string()),
+  },
+  runCleanup: {
+    input: z.object({ workspaceId: z.string() }),
+    output: ResultSchema(
+      z.object({ ran: z.boolean(), skipped: z.boolean().optional() }),
+      z.string()
+    ),
+  },
+  getStorageStatuses: {
+    input: z.object({ workspaceIds: z.array(z.string()) }),
+    output: z.record(z.string(), WorkspaceStorageInfoSchema),
   },
   stopRuntime: {
     input: z.object({ workspaceId: z.string() }),
@@ -2899,6 +2958,7 @@ export type ArchiveLossyUntrackedFilesConfirmation = z.infer<
   typeof ArchiveLossyUntrackedFilesConfirmationSchema
 >;
 export type ArchivePreflightResult = z.infer<typeof ArchivePreflightResultSchema>;
+export type ArchiveWorkspaceResponse = z.infer<typeof workspace.archive.output>;
 export type ArchiveWorkspaceResult = z.infer<typeof ArchiveWorkspaceResultSchema>;
 
 // Tasks (agent sub-workspaces)

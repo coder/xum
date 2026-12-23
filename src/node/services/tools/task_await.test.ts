@@ -1,4 +1,5 @@
 import * as fs from "fs";
+import assert from "node:assert/strict";
 
 import { describe, it, expect, mock, spyOn } from "bun:test";
 import { nodeClock } from "@/node/utils/hostClock";
@@ -11,6 +12,7 @@ import {
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
 import type { WorkflowRunRecord, WorkflowRunStatus } from "@/common/types/workflow";
+import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
 import { createTaskAwaitTool } from "./task_await";
 import { sandboxApprovalManager } from "@/node/services/agentSandbox/sandboxApprovalManager";
 import { TestTempDir, createFakeWorkspaceTurnManager, createTestToolConfig } from "./testHelpers";
@@ -132,6 +134,32 @@ interface ReportPage {
 }
 
 describe("task_await tool", () => {
+  it("does not await workspace IDs, turns or other workspaces' processes in bash-only mode", async () => {
+    using tempDir = new TestTempDir("test-job-await");
+    const config = createTestToolConfig(tempDir.path, { workspaceId: "here" });
+    const backgroundProcessManager = {
+      getProcess: () => Promise.resolve({ workspaceId: "there" }),
+      list: () => Promise.resolve([]),
+    } as unknown as BackgroundProcessManager;
+    const services = createFakeTaskServices({ isDescendantAgentTask: () => Promise.resolve(true) });
+    const tool = createTaskAwaitTool({
+      ...config,
+      ...services,
+      bashVariant: "bashOnly",
+      backgroundProcessManager,
+    });
+    for (const id of ["there", "wst_there"]) {
+      await assert.rejects(
+        Promise.resolve(tool.execute!({ job_ids: [id], timeout_secs: 0 }, mockToolCallOptions))
+      );
+    }
+    const result: unknown = await tool.execute!(
+      { job_ids: ["bash:there"], timeout_secs: 0 },
+      mockToolCallOptions
+    );
+    expect(result).toMatchObject({ results: [{ status: "invalid_scope", jobId: "bash:there" }] });
+  });
+
   it("returns completed workspace-turn results without raw part duplication", async () => {
     using tempDir = new TestTempDir("test-task-await-workspace-turn");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
@@ -1914,6 +1942,31 @@ describe("task_await tool", () => {
       taskId: "wfr_demo",
     });
     expect(interruptedResult.results[0]?.note).toContain("workflow_resume");
+  });
+
+  it("a bridged wait skips its own background shell even when discovering all tasks", async () => {
+    using tempDir = new TestTempDir("task-await-bridge");
+    const config = createTestToolConfig(tempDir.path);
+    const caller = { id: "caller", workspaceId: config.workspaceId, status: "running" };
+    const tool = createTaskAwaitTool({
+      ...config,
+      ...createFakeTaskServices(),
+      backgroundProcessManager: {
+        list: () => Promise.resolve([caller]),
+      } as unknown as BackgroundProcessManager,
+    });
+    const options = {
+      ...mockToolCallOptions,
+      context: bridgedCallContext({
+        processIds: new Set([caller.id]),
+        bashCall: { toolCallId: "bash", messageId: "message" },
+        started: () => Promise.resolve(),
+      }),
+    };
+    expect(await tool.execute!({}, options)).toEqual({ results: [] });
+    expect(await tool.execute!({ task_ids: ["bash:caller"] }, options)).toMatchObject({
+      results: [{ status: "error" }],
+    });
   });
 
   it("defaults to waiting on all active descendant tasks when task_ids is omitted", async () => {

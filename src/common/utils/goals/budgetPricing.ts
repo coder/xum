@@ -63,6 +63,15 @@ export function modelHasPricingData(model: string, providersConfig: unknown = nu
   return stats != null && modelStatsHasBillableCosts(stats);
 }
 
+/** The price of one output token in dollars; null when the model has none. */
+export function modelOutputUsdPerToken(
+  model: string,
+  providersConfig: ProvidersConfigMap | null
+): number | null {
+  const usdPerToken = getModelStatsResolved(model, providersConfig)?.output_cost_per_token ?? 0;
+  return usdPerToken > 0 ? usdPerToken : null;
+}
+
 export const UNPRICED_CURRENT_MODEL_GOAL_MESSAGE =
   "Current model has no pricing data. Pick a priced model, use -b 0 with a turn cap, or change goal budget defaults in Settings.";
 

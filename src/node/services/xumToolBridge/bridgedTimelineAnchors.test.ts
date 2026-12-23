@@ -1,20 +1,19 @@
 /**
  * Bash-only: a bridged `xum tool` call has no transcript row of its own, so each timeline entry it
- * records (timeline_event, notify, a task's creation, a workflow run's attach) must link to the
+ * records (timeline_event, notify, a workflow run's attach) must link to the
  * bash call that ran it. The entries go through the real bridge, the timeline's preview and the
  * transcript reveal the Timeline panel runs.
  */
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import type { Tool } from "ai";
 import { revealTimelineTarget } from "@/browser/utils/timelineReveal";
 import { StreamingMessageAggregator } from "@/browser/utils/messages/StreamingMessageAggregator";
-import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
+import { callTestTool, serveTestTools } from "./workspaceTool.testHarness";
 import type { TimelineEvent } from "@/common/orpc/schemas/timeline";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
-import { Ok } from "@/common/types/result";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
 import { createRecordingDesktopNotifications } from "@/node/services/desktopNotifications/recordingDesktopNotifications.testHarness";
 import { DisposableTempDir } from "@/node/services/tempDir";
@@ -22,7 +21,6 @@ import type { TaskService } from "@/node/services/taskService";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
 import { TimelineService } from "@/node/services/timelineService";
 import { createNotifyTool } from "@/node/services/tools/notify";
-import { createTaskTool } from "@/node/services/tools/task";
 import { createTestToolConfig } from "@/node/services/tools/testHelpers";
 import { createTimelineEventTool } from "@/node/services/tools/timeline_event";
 import { createWorkflowRunTool } from "@/node/services/tools/workflow_run";
@@ -58,10 +56,6 @@ async function bridgedTools(
     },
   };
   const taskService = {
-    create: mock(() =>
-      Ok({ taskId: "child-1", kind: "agent" as const, status: "running" as const })
-    ),
-    waitForAgentReport: () => Promise.resolve({ reportMarkdown: "done" }),
     markWorkflowRunTerminalAttentionSettled: () => Promise.resolve(),
   } as unknown as TaskService;
   const script = path.join(dir, "workflows", "w.js");
@@ -97,7 +91,6 @@ async function bridgedTools(
   return {
     timeline_event: createTimelineEventTool(config),
     notify: createNotifyTool(config),
-    task: createTaskTool({ ...config, taskService }),
     workflow_run: createWorkflowRunTool({ ...config, taskService, workflowService }),
   };
 }
@@ -150,6 +143,8 @@ test("every timeline entry a bridged call records opens the bash card that ran i
     cliLaunch: { execPath: process.execPath, entry: "unused", electron: false },
   });
   cleanups.push(() => bridge.stop());
+  const endpoint = serveTestTools(bridge, home.path);
+  cleanups.push(() => endpoint.close());
 
   const turn = bridge.forTurn({
     workspaceId: WORKSPACE_ID,
@@ -162,16 +157,10 @@ test("every timeline entry a bridged call records opens the bash card that ran i
   const calls: Array<[string, unknown]> = [
     ["timeline_event", { description: "Build is green" }],
     ["notify", { title: "Build done" }],
-    ["task", { agentId: "explore", prompt: "look", title: "Look" }],
     ["workflow_run", { script_path: "./workflows/w.js" }],
   ];
   for (const [name, input] of calls) {
-    const answer = await fetch(`${grant.env[XUM_TOOL_URL_ENV]}/call`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${grant.env[XUM_TOOL_TOKEN_ENV]}` },
-      body: JSON.stringify({ name, input }),
-    });
-    expect(`${name} ${answer.status}`).toBe(`${name} 200`);
+    expect(await callTestTool(grant, "call", { name, input })).toMatchObject({ ok: true });
   }
   // The bash call's row, as the turn persists it.
   const bashRow = createMuxMessage(
@@ -212,7 +201,6 @@ test("every timeline entry a bridged call records opens the bash card that ran i
   expect(shown).toEqual([
     { kind: "agent.event", ...bashCard },
     { kind: "agent.notified", ...bashCard },
-    { kind: "task.created", ...bashCard },
     { kind: "workflow.attached", ...bashCard },
   ]);
 });

@@ -1,6 +1,7 @@
-import { ChevronRight, Layers3, Workflow } from "lucide-react";
+import { Layers3, Workflow } from "lucide-react";
 
 import { StatusDot, type VisualState } from "@/browser/components/AgentListItem/StatusDot";
+import { RowArrowSlot } from "@/browser/components/AgentListItem/SubAgentArrow";
 import { getSidebarItemPaddingLeft } from "@/browser/components/sidebarItemLayout";
 import { cn } from "@/common/lib/utils";
 import {
@@ -13,7 +14,6 @@ interface TaskGroupListItemProps {
   groupId: string;
   title: string;
   kind: SidebarGroupKind;
-  sectionId?: string;
   depth: number;
   totalCount: number;
   visibleCount: number;
@@ -90,7 +90,6 @@ export function TaskGroupListItem(props: TaskGroupListItemProps) {
       data-aggregate-state={aggregateState}
       className={cn(
         "bg-surface-primary relative flex items-start rounded-l-sm py-2 pr-2 select-none transition-all duration-150 hover:bg-surface-secondary",
-        props.sectionId != null ? "ml-2" : "ml-0",
         // Running state must not reuse the selected background: it made active
         // workflow groups look permanently selected. Activity is conveyed by the
         // status dot, green icon, and status text instead (matches AgentListItem).
@@ -110,22 +109,8 @@ export function TaskGroupListItem(props: TaskGroupListItemProps) {
         }
       }}
     >
-      {/* Leading slot mirrors agent rows: the sub-agent connector elbow lands on
-          the status dot center, so the header reads as part of the tree. */}
+      <RowArrowSlot depth={props.depth} isExpanded={props.isExpanded} testId="task-group-chevron" />
       <StatusDot state={aggregateState} isSubAgent />
-      {/* Expanded member rows keep their shared rail one-and-a-half indent steps
-          in (getTaskGroupMemberDepth), which is exactly this chevron's center -
-          the disclosure control visually anchors the member trunk. */}
-      <span
-        aria-hidden="true"
-        className="text-muted -ml-0.5 inline-flex w-3 shrink-0 items-center justify-center self-center"
-        data-testid="task-group-chevron"
-      >
-        <ChevronRight
-          className="h-3 w-3 transition-transform duration-150"
-          style={{ transform: props.isExpanded ? "rotate(90deg)" : "rotate(0deg)" }}
-        />
-      </span>
       <div className="ml-1.5 flex min-w-0 flex-1 flex-col gap-0.5">
         <div
           className={cn(

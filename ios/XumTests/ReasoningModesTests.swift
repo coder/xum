@@ -174,7 +174,7 @@ struct ReasoningModesProRowTests {
         #expect(ModelIdentity.normalizeToCanonical("coder:prod/gpt-6.2-sol") == "coder:prod/gpt-6.2-sol")
         #expect(ModelIdentity.normalizeToCanonical("bedrock:anthropic.claude-opus-5-5") == "anthropic:claude-opus-5-5")
         #expect(ModelIdentity.normalizeToCanonical("github-copilot:gpt-6.2-sol") == "github-copilot:gpt-6.2-sol")
-        #expect(ModelIdentity.normalizeModelInput(" sonnet ") == "anthropic:claude-sonnet-5-5")
+        #expect(ModelIdentity.normalizeModelInput(" sonnet ") == "anthropic:claude-sonnet-5-6")
         #expect(ModelIdentity.normalizeModelInput("openrouter:openai/gpt-6.2-sol") == "openrouter:openai/gpt-6.2-sol")
         #expect(ModelIdentity.normalizeModelInput("nonsense") == nil)
         #expect(ModelIdentity.normalizeModelInput("ollama::x") == nil)
@@ -190,7 +190,7 @@ struct ReasoningModesProRowTests {
         #expect(AgentDefaults.effectiveModel(defaults, agentId: "child", agent: agent, bases: ["child": "base"], defaultModel: "x:y")
                 == "anthropic:claude-haiku-5-5")
         agent.definitionModel = "opus"
-        #expect(AgentDefaults.effectiveModel(defaults, agentId: "child", agent: agent, bases: [:], defaultModel: "x:y") == "anthropic:claude-opus-5-5")
+        #expect(AgentDefaults.effectiveModel(defaults, agentId: "child", agent: agent, bases: [:], defaultModel: "x:y") == "anthropic:claude-opus-5-6")
         // Layers rank the target definition, then each base's Settings, then its definition.
         agent.aiLayers = .init(targetModel: nil, ancestors: [.init(agentId: "base", model: "luna"), .init(agentId: "exec", model: nil)])
         #expect(AgentDefaults.effectiveModel(defaults, agentId: "child", agent: agent, bases: [:], defaultModel: "x:y") == "anthropic:claude-haiku-5-5")

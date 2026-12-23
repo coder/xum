@@ -6831,6 +6831,39 @@ describe("WorkspaceStore", () => {
       expect(state.recencyTimestamp).toBe(activitySnapshot.recency);
     });
 
+    it("shows a waiting question of a chat that is not open, and drops it when answered", () => {
+      const workspaceId = "background-question";
+      createAndAddWorkspace(store, workspaceId, { createdAt: new Date(0).toISOString() }, false);
+      const storeAccess = store as unknown as {
+        applyWorkspaceActivitySnapshot: (
+          workspaceId: string,
+          snapshot: WorkspaceActivitySnapshot | null
+        ) => void;
+      };
+      const snapshot: WorkspaceActivitySnapshot = {
+        recency: 1,
+        streaming: true,
+        lastModel: null,
+        lastThinkingLevel: null,
+      };
+      const isAwaiting = () => store.getWorkspaceSidebarState(workspaceId).awaitingUserQuestion;
+      const listener = mock(() => undefined);
+      const unsubscribe = store.subscribeKey(workspaceId, listener);
+
+      storeAccess.applyWorkspaceActivitySnapshot(workspaceId, snapshot);
+      expect(isAwaiting()).toBe(false);
+      listener.mockClear();
+      storeAccess.applyWorkspaceActivitySnapshot(workspaceId, {
+        ...snapshot,
+        awaitingUserQuestion: true,
+      });
+      expect(isAwaiting()).toBe(true);
+      expect(listener).toHaveBeenCalled();
+      storeAccess.applyWorkspaceActivitySnapshot(workspaceId, snapshot);
+      expect(isAwaiting()).toBe(false);
+      unsubscribe();
+    });
+
     it("publishes workflow run ID changes when the aggregate count stays constant", () => {
       const workspaceId = "workflow-id-change";
       createAndAddWorkspace(store, workspaceId, { createdAt: new Date(0).toISOString() }, false);

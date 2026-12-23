@@ -106,7 +106,8 @@ export async function readShelf(
   projectIdentity: string,
   scope: ArtifactShelfScope,
   name: string,
-  maxBytes: number
+  maxBytes: number,
+  downloadChunk?: number | null
 ): Promise<ArtifactReadOutcome> {
   const scopeDir = getShelfScopeDir(shelfRoot, scope, projectIdentity);
   if (typeof scopeDir !== "string") return { success: false, error: scopeDir.error };
@@ -125,7 +126,11 @@ export async function readShelf(
           read.meta.kind
         ),
       };
-    case "ok":
+    case "ok": {
+      // A shelf pin already fits in one capped read. Never re-read the entire copy per range.
+      if (downloadChunk != null && downloadChunk !== 0) {
+        return { success: false, error: "Shelf download is out of range" };
+      }
       return {
         success: true,
         data: buildArtifactReadResult(
@@ -133,9 +138,11 @@ export async function readShelf(
           read.bytes,
           read.modifiedMs,
           maxBytes,
-          read.meta.kind
+          read.meta.kind,
+          downloadChunk == null ? undefined : { offset: 0, size: read.bytes.length }
         ),
       };
+    }
   }
 }
 
@@ -169,13 +176,25 @@ export async function listShelfRoute(
 
 export async function readShelfRoute(
   context: ArtifactsContext,
-  input: { workspaceId: string; scope: ArtifactShelfScope; name: string },
+  input: {
+    workspaceId: string;
+    scope: ArtifactShelfScope;
+    name: string;
+    downloadChunk?: number | null;
+  },
   maxBytes: number
 ): Promise<ArtifactReadOutcome> {
   assertArtifactsEnabled(context);
   const ctx = await workspaceShelfContext(context, input.workspaceId);
   if (!ctx) return notFound(input.workspaceId);
-  return readShelf(ctx.shelfRoot, ctx.projectIdentity, input.scope, input.name, maxBytes);
+  return readShelf(
+    ctx.shelfRoot,
+    ctx.projectIdentity,
+    input.scope,
+    input.name,
+    maxBytes,
+    input.downloadChunk
+  );
 }
 
 export async function pinToShelfRoute(

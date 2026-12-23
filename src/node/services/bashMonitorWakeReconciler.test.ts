@@ -596,7 +596,6 @@ describe("BashMonitorWakeReconciler", () => {
       expect(prompt).toContain("Status: exited (code 3)");
       // The read is a command the model can run as is: the path is quoted for the shell.
       expect(prompt).toContain("`tail -n 50 '/tmp/mux-bashes/owner/npm test/output.log'`");
-      // It has no task_await and no monitor filter: it reads the log with bash.
       expect(prompt).not.toContain("task_await");
       expect(prompt).not.toContain("Monitor:");
       expect(dispatches[0].muxMetadata.records).toEqual([

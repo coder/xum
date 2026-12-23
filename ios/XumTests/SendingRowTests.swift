@@ -24,7 +24,7 @@ struct SendingRowTests {
 
     private func send(_ s: ChatStore, _ text: String, attachments: [DraftAttachment] = []) -> Task<Void, Error> {
         s.draft.setText(text)
-        return Task { try await s.send(text, attachments: attachments, model: "m", agentId: "exec", thinking: nil) }
+        return Task { try await s.send(text, attachments: attachments, options: ["model": "m", "agentId": "exec"]) }
     }
 
     /// What the transcript lists, in order.
@@ -316,6 +316,11 @@ struct SendingRowTests {
         let sending = ChatView.LatestUserRow(ChatMessage(id: "sending.s1", role: .user, parts: [], sendingId: "s1"))
         let confirmed = ChatView.LatestUserRow(ChatMessage(id: "u1", role: .user, parts: []))
         let next = ChatView.LatestUserRow(ChatMessage(id: "sending.s2", role: .user, parts: [], sendingId: "s2"))
+        let artifact = ChatView.LatestUserRow(ChatMessage(id: "art", role: .user, parts: [], special: .labeled(.fromArtifact(title: "chart"))))
+        let wake = ChatView.LatestUserRow(ChatMessage(id: "wake", role: .user, parts: [],
+                                                     special: .machine(MachineRow(kind: .backgroundWake, summary: "wake", content: "prompt"))))
+        #expect(!ChatView.followsNewUserRow(from: confirmed, to: wake))
+        #expect(ChatView.followsNewUserRow(from: wake, to: artifact))
         #expect(ChatView.followsNewUserRow(from: confirmed, to: next))
         #expect(ChatView.followsNewUserRow(from: nil, to: sending))
         #expect(!ChatView.followsNewUserRow(from: sending, to: confirmed))

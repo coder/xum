@@ -188,7 +188,7 @@ For SSH workspaces, hooks execute **on the remote machine**.
 
 <Accordion title="Timeouts">
 
-Hooks must complete within **10 seconds** or they're terminated. Long-running tools (builds, tests) don't count against this—only hook execution time.
+Hooks have **10 seconds** to finish. A project-level `tool_post` following a file edit has **2 minutes** so a formatter can install dependencies in a fresh checkout. Time spent running the tool itself does not count against the hook timeout.
 
 Keep hooks fast—if you need longer operations, consider running them asynchronously or in the background.
 
@@ -700,6 +700,16 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 </details>
 
 <details>
+<summary>set_budget (2)</summary>
+
+| Env var                  | JSON path | Type   | Description                         |
+| ------------------------ | --------- | ------ | ----------------------------------- |
+| `XUM_TOOL_INPUT_MINUTES` | `minutes` | number | Time limit in minutes of wall time. |
+| `XUM_TOOL_INPUT_USD`     | `usd`     | number | Spending limit in US dollars.       |
+
+</details>
+
+<details>
 <summary>set_goal (5)</summary>
 
 | Env var                                | JSON path             | Type    | Description                                      |
@@ -857,15 +867,16 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 </details>
 
 <details>
-<summary>task_workspace_lifecycle (5)</summary>
+<summary>task_workspace_lifecycle (6)</summary>
 
-| Env var                                       | JSON path                      | Type    | Description                                                                                 |
-| --------------------------------------------- | ------------------------------ | ------- | ------------------------------------------------------------------------------------------- |
-| `XUM_TOOL_INPUT_ACTION`                       | `action`                       | enum    | "archive" hides and suspends the workspace, keeping its state; "unarchive" restores it.     |
-| `XUM_TOOL_INPUT_INTERRUPT_ACTIVE`             | `interrupt_active`             | boolean | Archive only: interrupt the target's active workspace turns first (default false).          |
-| `XUM_TOOL_INPUT_TARGETS_<INDEX>_TASK_ID`      | `targets[<INDEX>].taskId`      | string  | —                                                                                           |
-| `XUM_TOOL_INPUT_TARGETS_<INDEX>_WORKSPACE_ID` | `targets[<INDEX>].workspaceId` | string  | —                                                                                           |
-| `XUM_TOOL_INPUT_TARGETS_COUNT`                | `targets.length`               | number  | Number of elements in targets (Exactly one of taskId (wst\_...) or workspaceId per target.) |
+| Env var                                       | JSON path                      | Type    | Description                                                                                                                                                                                                                                                                                                                                                                                                       |
+| --------------------------------------------- | ------------------------------ | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `XUM_TOOL_INPUT_ACTION`                       | `action`                       | enum    | "archive" hides and suspends the workspace, keeping its state; "unarchive" restores it.                                                                                                                                                                                                                                                                                                                           |
+| `XUM_TOOL_INPUT_FORCE`                        | `force`                        | boolean | Archive only: delete the saved state that archive otherwise refuses to lose: a checkout under the "Delete checkout" policy, a dedicated Coder workspace under the Coder "delete" policy, and untracked files a snapshot archive drops (target and sub-agents). The result lists what was deleted. Ignored by unarchive. Set it only when the user asked for cleanup or the work is provably saved. Default false. |
+| `XUM_TOOL_INPUT_INTERRUPT_ACTIVE`             | `interrupt_active`             | boolean | Archive only: interrupt the target's active workspace turns first (default false).                                                                                                                                                                                                                                                                                                                                |
+| `XUM_TOOL_INPUT_TARGETS_<INDEX>_TASK_ID`      | `targets[<INDEX>].taskId`      | string  | —                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `XUM_TOOL_INPUT_TARGETS_<INDEX>_WORKSPACE_ID` | `targets[<INDEX>].workspaceId` | string  | —                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `XUM_TOOL_INPUT_TARGETS_COUNT`                | `targets.length`               | number  | Number of elements in targets (Exactly one of taskId (wst\_...) or workspaceId per target.)                                                                                                                                                                                                                                                                                                                       |
 
 </details>
 

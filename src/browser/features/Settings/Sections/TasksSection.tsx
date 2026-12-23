@@ -1029,11 +1029,6 @@ export function TasksSection(props: { part: TasksSectionPart }) {
     setTaskSettings((prev) => normalizeTaskSettings({ ...prev, maxParallelAgentTasks: value }));
   };
 
-  // TaskLimitInput decides when a typed value is ready (#6384); this clamps and saves it.
-  const setMaxTaskNestingDepth = (value: number) => {
-    setTaskSettings((prev) => normalizeTaskSettings({ ...prev, maxTaskNestingDepth: value }));
-  };
-
   const setProposePlanImplementReplacesChatHistory = (value: boolean) => {
     setTaskSettings((prev) =>
       normalizeTaskSettings({ ...prev, proposePlanImplementReplacesChatHistory: value })
@@ -1554,7 +1549,6 @@ export function TasksSection(props: { part: TasksSectionPart }) {
           onDefaultAgentChange={setNewWorkspaceDefaultAgentId}
           taskSettings={taskSettings}
           onMaxParallelAgentTasksChange={setMaxParallelAgentTasks}
-          onMaxTaskNestingDepthChange={setMaxTaskNestingDepth}
           onPlanImplementReplacesChange={setProposePlanImplementReplacesChatHistory}
           saveError={saveError}
         />
@@ -1591,14 +1585,13 @@ export function AgentDefaultsSection() {
   return <TasksSection part="agents" />;
 }
 
-/** The Behavior section: default agent, task limits, plan handoff, compaction, screen awake. */
+/** The Behavior section: default agent, parallelism, plan handoff, compaction, screen awake. */
 function AgentBehaviorGroups(props: {
   defaultAgentId: string;
   defaultAgentOptions: ReadonlyArray<{ id: string; label: string }>;
   onDefaultAgentChange: (agentId: string) => void;
   taskSettings: TaskSettings;
   onMaxParallelAgentTasksChange: (value: number) => void;
-  onMaxTaskNestingDepthChange: (value: number) => void;
   onPlanImplementReplacesChange: (value: boolean) => void;
   saveError: string | null;
 }) {
@@ -1634,30 +1627,11 @@ function AgentBehaviorGroups(props: {
           }
         >
           <TaskLimitInput
-            label="Max Parallel Agent Tasks"
+            label="Max Parallel Agents"
             value={props.taskSettings.maxParallelAgentTasks}
             min={TASK_SETTINGS_LIMITS.maxParallelAgentTasks.min}
             max={TASK_SETTINGS_LIMITS.maxParallelAgentTasks.max}
             onCommit={props.onMaxParallelAgentTasksChange}
-          />
-        </SettingRow>
-
-        <SettingRow
-          id="max-nesting-depth"
-          hint={
-            <div className="text-muted text-xs">
-              Default {TASK_SETTINGS_LIMITS.maxTaskNestingDepth.default}, range{" "}
-              {TASK_SETTINGS_LIMITS.maxTaskNestingDepth.min}–
-              {TASK_SETTINGS_LIMITS.maxTaskNestingDepth.max}
-            </div>
-          }
-        >
-          <TaskLimitInput
-            label="Max Task Nesting Depth"
-            value={props.taskSettings.maxTaskNestingDepth}
-            min={TASK_SETTINGS_LIMITS.maxTaskNestingDepth.min}
-            max={TASK_SETTINGS_LIMITS.maxTaskNestingDepth.max}
-            onCommit={props.onMaxTaskNestingDepthChange}
           />
         </SettingRow>
 

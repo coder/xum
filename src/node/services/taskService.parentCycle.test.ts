@@ -18,9 +18,6 @@ import {
   createTaskServiceTestRoot,
   removeTaskServiceTestRoot,
 } from "@/node/services/taskService.shared.testHarness";
-import { createTaskSendMessageTool } from "@/node/services/tools/task_send_message";
-import { createTestToolConfig } from "@/node/services/tools/testHelpers";
-import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
 
 // Damaged config can give two sub-agents each other as parent. The creator links still form a
 // tree (root → cycle-a → cycle-b → leaf → grandleaf), so sends route there, but no walk up a
@@ -120,43 +117,6 @@ describe("TaskService in a parent cycle", () => {
       expect(reason).not.toContain("healthy");
       expect(reason).not.toContain("root");
     });
-
-    // Bash-only `xum tool task_send_message`: a send to the caller's own descendant looks the
-    // child up (and with --wait, its live workspace turn) before the service decides the send.
-    test.each([
-      ["cycle-a", "cycle-b", true],
-      ["cycle-b", "cycle-a", true],
-      ["root", "cycle-b", true],
-      ["root", "cycle-b", false],
-      ["healthy", "cycle-a", true],
-    ])(
-      "from %s to %s through bash-only xum tool (wait: %p) is refused",
-      async (sender, target, wait) => {
-        const { taskService } = await setUp();
-        const tool = createTaskSendMessageTool({
-          ...createTestToolConfig(rootDir, { workspaceId: sender }),
-          bashVariant: "bashOnly",
-          taskService,
-        }) as unknown as { execute: (input: unknown, options: unknown) => Promise<unknown> };
-
-        const result = await tool.execute(
-          { task_id: target, message: `hi from ${sender}`, wait },
-          {
-            toolCallId: "xumtool-1",
-            messages: [],
-            abortSignal: new AbortController().signal,
-            context: bridgedCallContext({
-              isHeld: () => false,
-              answered: () => undefined,
-              bashCall: { messageId: "msg-1", toolCallId: "bash-1" },
-              started: () => Promise.resolve(),
-            }),
-          }
-        );
-
-        expect(result).toMatchObject({ status: "refused", taskId: target });
-      }
-    );
   });
 
   // The healthy child is the control: its report settles on any build.

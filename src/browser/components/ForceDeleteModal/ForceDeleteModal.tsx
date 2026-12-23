@@ -58,7 +58,7 @@ export const ForceDeleteModal: React.FC<ForceDeleteModalProps> = (props) => {
   };
 
   const handleForceDelete = () => {
-    if (isDeleting || hasActiveDescendants) return;
+    if (isDeleting) return;
     performForceDelete().catch((err: unknown) => {
       setFailure({ success: false, error: getErrorMessage(err), descendants });
     });
@@ -91,17 +91,9 @@ export const ForceDeleteModal: React.FC<ForceDeleteModalProps> = (props) => {
       >
         <DialogHeader>
           <DialogTitle>
-            {hasActiveDescendants
-              ? "Cannot Delete Workspace"
-              : hasDescendants
-                ? "Delete Workspace and Descendants?"
-                : "Force Delete Workspace?"}
+            {hasDescendants ? "Delete Workspace and Descendants?" : "Force Delete Workspace?"}
           </DialogTitle>
-          <DialogDescription>
-            {hasActiveDescendants
-              ? "Stop the active descendants before deleting this workspace."
-              : "The workspace could not be removed normally."}
-          </DialogDescription>
+          <DialogDescription>The workspace could not be removed normally.</DialogDescription>
         </DialogHeader>
         <ErrorSection>
           <ErrorLabel>Deletion Error</ErrorLabel>
@@ -124,43 +116,41 @@ export const ForceDeleteModal: React.FC<ForceDeleteModalProps> = (props) => {
           </section>
         )}
 
-        {!hasActiveDescendants && (
-          <WarningBox>
-            <WarningTitle>This action cannot be undone</WarningTitle>
-            <WarningText>
-              {hasDescendants
-                ? "Deletion permanently removes this workspace and the listed descendants, including their histories and local branches. Uncommitted work can be lost."
-                : error.includes("unpushed commits:")
-                  ? "Force deletion permanently removes this workspace and its local branch, including the unpushed commits shown above."
-                  : "Force deletion permanently removes this workspace and its local branch. Uncommitted work and other data can be lost."}
-            </WarningText>
-          </WarningBox>
-        )}
+        <WarningBox>
+          <WarningTitle>This action cannot be undone</WarningTitle>
+          <WarningText>
+            {hasActiveDescendants &&
+              "Active descendants are still running. Deletion stops them first. "}
+            {hasDescendants
+              ? "Deletion permanently removes this workspace and the listed descendants, including their histories and local branches. Uncommitted work can be lost."
+              : error.includes("unpushed commits:")
+                ? "Force deletion permanently removes this workspace and its local branch, including the unpushed commits shown above."
+                : "Force deletion permanently removes this workspace and its local branch. Uncommitted work and other data can be lost."}
+          </WarningText>
+        </WarningBox>
 
         <DialogFooter className="flex-wrap justify-center">
           <Button variant="secondary" onClick={props.onClose} disabled={isDeleting}>
-            {hasActiveDescendants ? "Close" : "Cancel"}
+            Cancel
             <span aria-hidden="true" className="ml-2 hidden font-mono text-xs sm:inline">
               N
             </span>
           </Button>
-          {!hasActiveDescendants && (
-            <Button
-              variant="destructive"
-              className="h-auto whitespace-normal"
-              onClick={handleForceDelete}
-              disabled={isDeleting}
-            >
-              {isDeleting
-                ? "Deleting..."
-                : hasDescendants
-                  ? "Delete Workspace and Descendants"
-                  : "Force Delete"}
-              <span aria-hidden="true" className="ml-2 hidden font-mono text-xs sm:inline">
-                Y
-              </span>
-            </Button>
-          )}
+          <Button
+            variant="destructive"
+            className="h-auto whitespace-normal"
+            onClick={handleForceDelete}
+            disabled={isDeleting}
+          >
+            {isDeleting
+              ? "Deleting..."
+              : hasDescendants
+                ? "Delete Workspace and Descendants"
+                : "Force Delete"}
+            <span aria-hidden="true" className="ml-2 hidden font-mono text-xs sm:inline">
+              Y
+            </span>
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

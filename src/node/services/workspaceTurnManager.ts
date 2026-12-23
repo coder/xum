@@ -1,3 +1,4 @@
+import { creatorClaimOf } from "@/common/utils/creatorTree";
 import type { ServiceTier } from "@/common/config/schemas/providersConfig";
 import { knownFinalMessageRefFields } from "@/common/types/workspaceTurn";
 import * as fsPromises from "node:fs/promises";
@@ -24,7 +25,9 @@ import {
   type BackgroundableForegroundWaiter,
   type QueueCutAttributionSnapshot,
   type ResolvedWorkspaceAiSettings,
+  type SendMessageInternalOptions,
   type WorkspaceHost,
+  type ArchiveCascadePreflight,
   type WorkspaceLifecycleResult,
   type WorkspaceTurnHost,
   type WorkspaceTurnManagerHost,
@@ -118,6 +121,16 @@ import type {
   WorkspaceRemoveWarning,
 } from "@/common/types/workspace";
 import type { ProjectsConfig } from "@/common/types/project";
+import {
+  describeForcedArchiveLoss,
+  describeForcedLossBeforeFailure,
+  FORCED_ARCHIVE_LOSS_CHANGED_REFUSAL,
+  forcedArchiveAcknowledgements,
+  forcedArchivePaths,
+  sameForcedArchiveLoss,
+  subagentPathLines,
+  type ForcedArchiveLoss,
+} from "@/node/services/forcedArchiveLoss";
 import { AgentIdSchema } from "@/common/orpc/schemas";
 import type { AgentDefinitionScope } from "@/common/types/agentDefinition";
 import { normalizeAgentId } from "@/common/utils/agentIds";
@@ -171,7 +184,11 @@ import { resolveWorkspaceTurnOwners } from "@/node/services/workspaceTurnOwners"
 import { isNonRetryableStreamError } from "@/common/utils/messages/retryEligibility";
 import type { StreamErrorType } from "@/common/types/errors";
 import { isWorkspaceArchived } from "@/common/utils/archive";
-import { DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR } from "@/common/config/worktreeArchiveBehavior";
+import { liveArchiveMarkerOnCreatorChain } from "@/node/services/creatorAdmission";
+import {
+  DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR,
+  type WorktreeArchiveBehavior,
+} from "@/common/config/worktreeArchiveBehavior";
 import {
   DEFAULT_CODER_ARCHIVE_BEHAVIOR,
   type CoderWorkspaceArchiveBehavior,
@@ -265,28 +282,67 @@ interface WorkspaceLifecycleTarget {
 
 // Deliberately no untracked-file acknowledgement option (#3950): any path list returned to the
 // model can be echoed straight back, so a model-side "confirmation" is not user consent. Lossy
-// snapshot archives are refused here; the user archives through the UI confirmation dialog.
+// snapshot archives are refused here unless `force` is set: then the backend lists the files
+// itself, deletes exactly those and reports them. Otherwise the user archives through the UI
+// confirmation dialog.
 interface WorkspaceLifecycleOptions {
   interruptActive?: boolean;
+  /**
+   * Skip only the refusals that protect saved state: the "Delete checkout" and Coder "delete"
+   * policies and untracked files a snapshot archive drops (target and cascaded sub-agents).
+   * Live user activity, an untrackable external app, workflow runs, active turns and scope
+   * still refuse.
+   */
+  force?: boolean;
 }
 
 const LOSSY_SNAPSHOT_ARCHIVE_REFUSAL =
   "Archiving would permanently delete the untracked files listed in paths, because the snapshot archive behavior cannot preserve them. " +
-  "This tool cannot approve that loss, and you must not delete the files to get around it. " +
-  "Ask the user to archive this workspace manually; the archive dialog lists the files and asks for confirmation.";
+  "You must not delete the files yourself to get around it. " +
+  "Ask the user to archive this workspace manually (the archive dialog lists the files and asks for confirmation). " +
+  "If the user asked you to clean up, or the work is provably saved, archive again with force.";
+
+const CASCADE_LOSSY_REFUSAL_ADVICE =
+  "You must not delete the files yourself to get around it. " +
+  "Ask the user to archive this workspace manually (the archive dialog lists the sub-agents' files and asks for confirmation). " +
+  "If the user asked you to clean up, or the work is provably saved, archive again with force.";
+
+const DELETE_CODER_WORKSPACE_ARCHIVE_REFUSAL =
+  'Coder workspace archive behavior is set to "Delete", which would permanently delete the dedicated remote Coder workspace without user confirmation (unarchive cannot recreate it). Ask the user to archive this workspace manually or change the Coder archive behavior to "Keep" or "Stop". If the user asked you to clean up, or the work is provably saved, archive again with force.';
+
+const DELETE_CHECKOUT_ARCHIVE_REFUSAL =
+  'Worktree archive behavior is set to "Delete checkout", which would irreversibly delete the workspace checkout without user confirmation. Ask the user to archive this workspace manually or switch the archive behavior to "Keep" or "Snapshot". If the user asked you to clean up, or the work is provably saved, archive again with force.';
 
 interface ResolvedWorkspaceLifecycleTarget {
   action: WorkspaceLifecycleAction;
   taskId?: string;
   taskTitle?: string;
   workspaceId: string;
-  metadata: WorkspaceMetadata | null;
+  metadata: FrontendWorkspaceMetadata | null;
 }
 
 type ExecutionMirror = Pick<WorkspaceConfigEntry, "taskExecutionId" | "taskExecutionStatus">;
 
 function sameExecutionMirror(a: ExecutionMirror, b: ExecutionMirror): boolean {
   return a.taskExecutionId === b.taskExecutionId && a.taskExecutionStatus === b.taskExecutionStatus;
+}
+
+/** With no live registration, only a new execution can claim an inactive mirror. */
+function canClaimExecutionMirror(
+  mirror: ExecutionMirror,
+  handleId: string,
+  allowNewExecution: boolean,
+  reconciledPreviousExecutionId: string | undefined
+): boolean {
+  if (!isActiveWorkspaceTurnTaskStatus(mirror.taskExecutionStatus)) return allowNewExecution;
+  if (mirror.taskExecutionId === handleId) return true;
+  // Startup's timestamp-selected successor may replace the pointer it actually read,
+  // but never a different continuation published while reconciliation was suspended.
+  return (
+    allowNewExecution &&
+    reconciledPreviousExecutionId != null &&
+    mirror.taskExecutionId === reconciledPreviousExecutionId
+  );
 }
 
 /** The direct parent's report row for a completed sub-agent continuation. */
@@ -633,19 +689,41 @@ export interface WorkspaceTurnCreateArgs {
 }
 
 /**
- * The send ids of a workspace turn's prompt, and whether its send skips on-send compaction:
- * the compaction follow-up would carry the prompt without those ids, and it would summarize
- * away payload rows the prompt triggers (see sendIdentities and followsPayloadRows).
+ * The prompt's origin, payload and send ids travel together. On-send compaction would
+ * carry the prompt without its ids and summarize away the payload rows it triggers.
  */
 function workspaceTurnSendFields(
   args: Pick<WorkspaceTurnCreateArgs, "sendIdentities" | "followsPayloadRows">
-): { sendIdentities?: SendIdentity[]; skipOnSendCompaction?: true } {
+): SendMessageInternalOptions {
   return {
+    acceptanceOrigin: "automatic",
+    agentInitiated: true,
     ...(args.sendIdentities != null ? { sendIdentities: args.sendIdentities } : {}),
     ...(args.sendIdentities != null || args.followsPayloadRows === true
       ? { skipOnSendCompaction: true as const }
       : {}),
   };
+}
+
+function workspaceTurnDeliveryFields(
+  args: Pick<WorkspaceTurnCreateArgs, "attentionPolicy">,
+  agentValidationError: string | undefined
+): Pick<WorkspaceTurnTaskHandleRecord, "attentionPolicy"> {
+  return {
+    // A synchronous validation failure returns directly to the caller. Persisting a terminal
+    // wake for it would notify the caller twice when settleWorkspaceTurn reads this record.
+    ...(args.attentionPolicy != null && agentValidationError == null
+      ? { attentionPolicy: args.attentionPolicy }
+      : {}),
+  };
+}
+
+/** A pre-upgrade CLI reactivation owns its handle's destination even on a child that reports to a parent. */
+function isCliReceiptOnlyTurn(
+  record: WorkspaceTurnTaskHandleRecord,
+  child: ReturnType<typeof findWorkspaceEntry>
+): boolean {
+  return record.cliReceiptOnly === true || child?.workspace.taskCli?.receiptOnly === true;
 }
 
 /**
@@ -1028,6 +1106,8 @@ function changedSlotWaits(
  * woken call that another creation beats to its slot keeps its place.
  */
 interface ParallelSlotTicket {
+  /** A CLI turn has a workspace already, so ps can show its wait before the model starts. */
+  cliWorkspaceId?: string;
   /** Set while the call waits: resolves that wait. */
   wake?: () => void;
   /** Whether the call has waited, so it hears its place in line. */
@@ -1176,7 +1256,7 @@ function isOwnerFollowUpSupersededWorkspaceTurnInterrupt(
  * the canceller already knows the outcome. Only notification decisions consult
  * the owner-follow-up sub-flavor.
  */
-function isSupersededWorkspaceTurnInterrupt(
+export function isSupersededWorkspaceTurnInterrupt(
   record: Pick<WorkspaceTurnTaskHandleRecord, "status" | "error">
 ): boolean {
   return (
@@ -1204,9 +1284,9 @@ function withoutAttentionPolicy(
  * clean and stays downgrade-safe with no schema change.
  */
 export function workspaceTurnTerminalAttentionSuppressed(
-  record: Pick<WorkspaceTurnTaskHandleRecord, "status" | "error">
+  record: Pick<WorkspaceTurnTaskHandleRecord, "status" | "error" | "cliReceiptOnly">
 ): boolean {
-  return isOwnerFollowUpSupersededWorkspaceTurnInterrupt(record);
+  return record.cliReceiptOnly === true || isOwnerFollowUpSupersededWorkspaceTurnInterrupt(record);
 }
 
 /**
@@ -1403,6 +1483,17 @@ class LiveWorkspaceTurnRegistrations extends Map<string, LiveWorkspaceTurnRegist
     return this;
   }
 
+  /** A late settlement must not release the registration of a newer turn. */
+  deleteIfCurrent(record: WorkspaceTurnTaskHandleRecord): void {
+    const active = this.get(record.workspaceId);
+    if (
+      active?.handleId === record.handleId &&
+      active.ownerWorkspaceId === record.ownerWorkspaceId
+    ) {
+      this.delete(record.workspaceId);
+    }
+  }
+
   override delete(workspaceId: string): boolean {
     const released = super.get(workspaceId);
     const deleted = super.delete(workspaceId);
@@ -1412,16 +1503,65 @@ class LiveWorkspaceTurnRegistrations extends Map<string, LiveWorkspaceTurnRegist
 }
 
 /**
- * Why an agent-driven archive must refuse a permanent remote deletion: a dedicated Coder
- * workspace under the Coder "delete" policy, which unarchive cannot recreate.
+ * The archive policies of one lifecycle operation, read once and pinned through it: a settings
+ * flip cannot change what the operation deletes after its checks ran.
  */
-function remoteBoxDeletionRefusal(
-  isDedicatedCoderWorkspace: boolean,
-  coderArchiveBehavior: CoderWorkspaceArchiveBehavior
-): string | undefined {
-  if (isDedicatedCoderWorkspace && coderArchiveBehavior === "delete") {
-    return 'Coder workspace archive behavior is set to "Delete", which would permanently delete the dedicated remote Coder workspace without user confirmation (unarchive cannot recreate it). Ask the user to archive this workspace manually or change the Coder archive behavior to "Keep" or "Stop".';
-  }
+interface ArchivePolicy {
+  worktreeArchiveBehavior: WorktreeArchiveBehavior;
+  coderArchiveBehavior: CoderWorkspaceArchiveBehavior;
+  /** The checkout the "delete" worktree behavior deletes, with the branch that keeps its commits. */
+  deletedCheckout: { path: string; branch: string } | undefined;
+  /** The dedicated (Xum-created) Coder workspace the Coder "delete" behavior deletes. */
+  deletedCoderWorkspaceName: string | undefined;
+  /** The Coder behavior stops or deletes the target's dedicated Coder workspace. */
+  changesCoderWorkspace: boolean;
+}
+
+function dedicatedCoderWorkspaceName(runtimeConfig: RuntimeConfig): string | undefined {
+  if (!isSSHRuntime(runtimeConfig)) return undefined;
+  const coder = runtimeConfig.coder;
+  if (coder == null || coder.existingWorkspace === true) return undefined;
+  return coerceNonEmptyString(coder.workspaceName);
+}
+
+function readArchivePolicy(
+  config: ProjectsConfig,
+  metadata: FrontendWorkspaceMetadata
+): ArchivePolicy {
+  // mutation-equivalent: the behaviors are non-empty strings, so ?? and || agree
+  const worktreeBehavior = config.worktreeArchiveBehavior ?? DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR;
+  // mutation-equivalent: the behaviors are non-empty strings, so ?? and || agree
+  const coderBehavior = config.coderWorkspaceArchiveBehavior ?? DEFAULT_CODER_ARCHIVE_BEHAVIOR;
+  const coderWorkspaceName = dedicatedCoderWorkspaceName(metadata.runtimeConfig);
+  // The delete policy can only destroy work when the archive would actually run
+  // managed-worktree deletion: non-worktree runtimes (SSH/Coder, Docker, project-dir
+  // local) and isolation:none tasks (which point at an ancestor's checkout) are skipped
+  // by the worktree archive hook, so an unrelated global worktree setting must not make
+  // reversible archive unavailable for those targets. Mirrored at the sink.
+  const deletesCheckout =
+    worktreeBehavior === "delete" &&
+    isWorktreeRuntime(metadata.runtimeConfig) &&
+    metadata.taskIsolation !== "none";
+  return {
+    worktreeArchiveBehavior: worktreeBehavior,
+    coderArchiveBehavior: coderBehavior,
+    deletedCheckout: deletesCheckout
+      ? { path: metadata.namedWorkspacePath, branch: metadata.name }
+      : undefined,
+    deletedCoderWorkspaceName: coderBehavior === "delete" ? coderWorkspaceName : undefined,
+    changesCoderWorkspace: coderWorkspaceName != null && coderBehavior !== "keep",
+  };
+}
+
+/**
+ * Why an agent-driven archive must refuse a permanent deletion: the checkout under the "delete"
+ * worktree policy, or a dedicated Coder workspace under the Coder "delete" policy, which
+ * unarchive cannot recreate. A forced archive accepts both and reports them.
+ */
+function archivePolicyRefusal(policy: ArchivePolicy, force: boolean): string | undefined {
+  if (force) return undefined;
+  if (policy.deletedCheckout != null) return DELETE_CHECKOUT_ARCHIVE_REFUSAL;
+  if (policy.deletedCoderWorkspaceName != null) return DELETE_CODER_WORKSPACE_ARCHIVE_REFUSAL;
   return undefined;
 }
 
@@ -1722,11 +1862,11 @@ export class WorkspaceTurnManager {
   /** Best-of creates not settled yet (beginWorkspaceTurnGroupCreate), by workspaceTurnGroupKey. */
   private readonly pendingGroupCreateCounts = new Map<string, number>();
   /**
-   * This backend's createWorkspaceTurnWhenSlotFree calls, oldest first, from their first try to
-   * their last. Nothing of a waiting call is persisted or provisioned yet, so a restart only ends
-   * its tool call.
+   * The common line for CLI and delegated turns. Delegation waits before creation; CLI
+   * waits at the head of the recipient's message queue, before starting inference.
    */
   private readonly parallelSlotLine: ParallelSlotTicket[] = [];
+  private readonly cliSlots = new Map<string, ParallelSlotTicket>();
   /**
    * How often waiting calls recheck capacity while any wait. A slot another backend frees sends
    * this backend no signal, so its waiters would otherwise wait for an unrelated local event.
@@ -2574,6 +2714,58 @@ export class WorkspaceTurnManager {
     }
   }
 
+  isCliQueued(workspaceId: string): boolean {
+    return this.parallelSlotLine.some((ticket) => ticket.cliWorkspaceId === workspaceId);
+  }
+
+  /** Use the same admission lock and queue as a delegated turn, not a second parallelism pool. */
+  async acquireCliSlot(
+    workspaceId: string,
+    signal: AbortSignal
+  ): Promise<(() => void) | undefined> {
+    const ticket: ParallelSlotTicket = {
+      cliWorkspaceId: workspaceId,
+      waited: false,
+      placed: () => undefined,
+    };
+    this.parallelSlotLine.push(ticket);
+    try {
+      while (!signal.aborted) {
+        if (await this.tryCliSlot(workspaceId, ticket, signal)) {
+          return () => {
+            if (this.cliSlots.get(workspaceId) !== ticket) return;
+            this.cliSlots.delete(workspaceId);
+            this.taskHost.scheduleMaybeStartQueuedTasks();
+          };
+        }
+        if (!(await this.waitForParallelSlot(ticket, signal)).success) break;
+      }
+      return undefined;
+    } finally {
+      this.leaveParallelSlotLine(ticket);
+    }
+  }
+
+  private async tryCliSlot(workspaceId: string, ticket: ParallelSlotTicket, signal: AbortSignal) {
+    await using _lock = await this.taskHost.acquireTaskCreationLock();
+    if (signal.aborted || this.cliSlots.has(workspaceId)) return false;
+    const cfg = this.config.loadConfigOrDefault();
+    const { count, countedWorkspaceIds } = await this.activeWorkspaceSlots();
+    if (signal.aborted) return false;
+    // A CLI message can continue a flat task or a delegated turn. Waiting behind the
+    // recipient's own slot would deadlock at parallelism one; reuse that reservation.
+    if (!countedWorkspaceIds.has(workspaceId) && !this.taskHoldsParallelSlot(workspaceId, cfg)) {
+      const limit = (cfg.taskSettings ?? DEFAULT_TASK_SETTINGS).maxParallelAgentTasks;
+      if (
+        count + this.taskHost.countActiveAgentTasks(cfg) + this.parallelSlotLine.indexOf(ticket) >=
+        limit
+      )
+        return false;
+    }
+    this.cliSlots.set(workspaceId, ticket);
+    return true;
+  }
+
   private async createWorkspaceTurnInLine(
     turnArgs: WorkspaceTurnCreateArgs,
     place: {
@@ -2635,20 +2827,33 @@ export class WorkspaceTurnManager {
    * touching foreground-await state, which every concurrent count reads.
    */
   private async ownerHoldsParallelSlot(ownerWorkspaceId: string): Promise<boolean> {
-    const owner = findWorkspaceEntry(this.config.loadConfigOrDefault(), ownerWorkspaceId);
-    const ownerAsTask = owner?.workspace.parentWorkspaceId != null ? [owner.workspace] : [];
-    const countsAsTask =
-      countActiveAgentTasks(ownerAsTask, {
-        isStreaming: (workspaceId) => this.aiService.isStreaming(workspaceId),
-        isForegroundAwaiting: (workspaceId) => this.taskHost.isForegroundAwaiting(workspaceId),
-      }) > 0;
-    if (countsAsTask) return true;
+    if (this.taskHoldsParallelSlot(ownerWorkspaceId, this.config.loadConfigOrDefault()))
+      return true;
+    if (
+      this.cliSlots.has(ownerWorkspaceId) &&
+      !this.taskHost.isForegroundAwaiting(ownerWorkspaceId)
+    )
+      return true;
     const ownerTurns = (
       await this.taskHandleStore.listAllWorkspaceTurns({
         statuses: COUNTED_WORKSPACE_TURN_STATUSES,
       })
     ).filter((record) => record.workspaceId === ownerWorkspaceId);
-    return (await this.countActiveWorkspaceTurns(ownerTurns)) > 0;
+    return (await this.activeWorkspaceSlots(ownerTurns)).countedWorkspaceIds.has(ownerWorkspaceId);
+  }
+
+  private taskHoldsParallelSlot(
+    workspaceId: string,
+    cfg: ReturnType<Config["loadConfigOrDefault"]>
+  ) {
+    const row = findWorkspaceEntry(cfg, workspaceId)?.workspace;
+    return (
+      row?.parentWorkspaceId != null &&
+      countActiveAgentTasks([row], {
+        isStreaming: (id) => this.aiService.isStreaming(id),
+        isForegroundAwaiting: (id) => this.taskHost.isForegroundAwaiting(id),
+      }) > 0
+    );
   }
 
   /**
@@ -3281,13 +3486,7 @@ export class WorkspaceTurnManager {
       prompt,
       modelString: model,
       ...(thinkingLevel != null ? { thinkingLevel } : {}),
-      // Synchronous validation failure below returns the error directly to the caller, so
-      // never persist notify_on_terminal for it: settleWorkspaceTurn derives the terminal
-      // wake from the PERSISTED record's attentionPolicy, which would enqueue a duplicate
-      // notification on top of the synchronous Err.
-      ...(args.attentionPolicy != null && agentValidationError == null
-        ? { attentionPolicy: args.attentionPolicy }
-        : {}),
+      ...workspaceTurnDeliveryFields(args, agentValidationError),
     };
     this.rememberLateAfter(handleId, args.lateAfter, args.silentLate === true);
     // Serialize handle persistence with owned-workspace lifecycle mutations: archive holds the
@@ -3571,7 +3770,6 @@ export class WorkspaceTurnManager {
           : {}),
       },
       {
-        acceptanceOrigin: "automatic",
         // The delegated turn runs with the agent its creator chose; the target's own automatic
         // sends that follow it run within that agent's tools (launchToolPolicy.ts).
         launchesTurn: true,
@@ -3626,7 +3824,6 @@ export class WorkspaceTurnManager {
             waiterSettlement: { status: "error", error: new Error(error) },
           });
         },
-        agentInitiated: true,
       }
     );
 
@@ -3782,7 +3979,7 @@ export class WorkspaceTurnManager {
       return;
     }
     // A best-of candidate's wake is the group's: only a call that returned the whole group (the
-    // group's task_await, its bash-only call) retires it. A task_await of a held group shows the
+    // group's task_await) retires it. A task_await of a held group shows the
     // candidate as running and returned nothing of it.
     if (
       params.returnedWholeGroup !== true &&
@@ -3935,6 +4132,17 @@ export class WorkspaceTurnManager {
     return false;
   }
 
+  /** Whether an archive covers the workspace, now or already: it then keeps a disposable one. */
+  private isKeptByArchive(workspaceId: string): boolean {
+    const config = this.config.loadConfigOrDefault();
+    const row = findWorkspaceEntry(config, workspaceId)?.workspace;
+    if (row == null) return false;
+    return (
+      isWorkspaceArchived(row.archivedAt, row.unarchivedAt) ||
+      liveArchiveMarkerOnCreatorChain(config, row) != null
+    );
+  }
+
   private async cleanupDisposableWorkspaceTurn(
     record: WorkspaceTurnTaskHandleRecord
   ): Promise<void> {
@@ -3960,10 +4168,24 @@ export class WorkspaceTurnManager {
       });
       return;
     }
+    // An archive in progress holds the task-tree lock the removal takes, and can be waiting for
+    // this very turn to stop. Behind it, the removal finds the workspace archived and keeps it, or
+    // removes it because the archive refused.
+    if (this.isKeptByArchive(record.workspaceId)) {
+      this.workspaceService.deferWorkspaceCleanup(() => this.removeDisposableWorkspace(record));
+      return;
+    }
+    await this.removeDisposableWorkspace(record);
+  }
+
+  private async removeDisposableWorkspace(record: WorkspaceTurnTaskHandleRecord): Promise<void> {
     try {
       // generate() reads the target's row and checkout: removing it mid-generation fails the patch.
       await this.taskHost.waitForPatchGeneration(record.workspaceId);
-      const removeResult = await this.workspaceService.remove(record.workspaceId, true);
+      const removeResult = await this.workspaceService.remove(record.workspaceId, true, {
+        // Under the lock, where an archive has either committed or refused.
+        beforeRemove: () => Promise.resolve(!this.isKeptByArchive(record.workspaceId)),
+      });
       if (!removeResult.success) {
         log.error("Workspace turn cleanup: failed to remove disposable workspace", {
           handleId: record.handleId,
@@ -3997,12 +4219,12 @@ export class WorkspaceTurnManager {
     ) {
       return false;
     }
-    const childEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
-    if (ownerFollowUpSupersedeSkipsDirectParent(record, childEntry?.workspace.parentWorkspaceId)) {
-      return false;
-    }
+    const child = findWorkspaceEntry(this.config.loadConfigOrDefault(), record.workspaceId);
     return (
-      childEntry?.workspace.parentWorkspaceId != null && childEntry.workspace.workflowTask == null
+      child?.workspace.parentWorkspaceId != null &&
+      child.workspace.workflowTask == null &&
+      !isCliReceiptOnlyTurn(record, child) &&
+      !ownerFollowUpSupersedeSkipsDirectParent(record, child.workspace.parentWorkspaceId)
     );
   }
 
@@ -4511,18 +4733,10 @@ export class WorkspaceTurnManager {
             (current.status === params.record.status &&
               current.messageId === params.record.messageId &&
               current.updatedAt === params.record.updatedAt)) &&
-          this.isTerminalWorkspaceTurnStatus(current.status) &&
-          current.status !== "completed" &&
           isSelfHealEligibleSettledWorkspaceTurn(current) &&
           (params.next.status !== current.status || params.next.messageId !== current.messageId);
         if (this.isTerminalWorkspaceTurnStatus(current.status) && !resettleStaleTerminal) {
-          const active = this.activeWorkspaceTurnHandleByWorkspaceId.get(params.record.workspaceId);
-          if (
-            active?.handleId === params.record.handleId &&
-            active.ownerWorkspaceId === params.record.ownerWorkspaceId
-          ) {
-            this.activeWorkspaceTurnHandleByWorkspaceId.delete(params.record.workspaceId);
-          }
+          this.activeWorkspaceTurnHandleByWorkspaceId.deleteIfCurrent(params.record);
           this.settleWorkspaceTurnWaiters(
             current.handleId,
             current.status === "completed"
@@ -4561,7 +4775,10 @@ export class WorkspaceTurnManager {
         // A silent late turn settles quietly too: its end tells its owner (the child's parent)
         // nothing, neither a wake nor a report row. Only the messages the child sent its creator
         // with task_send_message reached the parent.
+        const cli = findWorkspaceEntry(this.config.loadConfigOrDefault(), current.workspaceId)
+          ?.workspace.taskCli;
         const suppressedQuietSettlement =
+          cli?.receiptOnly === true ||
           workspaceTurnTerminalAttentionSuppressed(params.next) ||
           this.silentLateHandleIds.has(params.record.handleId);
         const shouldNotify =
@@ -4620,18 +4837,14 @@ export class WorkspaceTurnManager {
         await this.startOwnerPatchGeneration(nextRecord);
         await using _publishing = this.deferTurnOwnerLockRelease(nextRecord.handleId);
         await this.taskHandleStore.upsertWorkspaceTurn(nextRecord);
+        if (cli?.executionId === nextRecord.handleId)
+          await this.taskHost.settleCliTaskTurn?.(nextRecord);
         await this.updateAgentTaskExecutionState(
           nextRecord.workspaceId,
           nextRecord.handleId,
           nextRecord.status
         );
-        const active = this.activeWorkspaceTurnHandleByWorkspaceId.get(params.record.workspaceId);
-        if (
-          active?.handleId === params.record.handleId &&
-          active.ownerWorkspaceId === params.record.ownerWorkspaceId
-        ) {
-          this.activeWorkspaceTurnHandleByWorkspaceId.delete(params.record.workspaceId);
-        }
+        this.activeWorkspaceTurnHandleByWorkspaceId.deleteIfCurrent(params.record);
         await params.releaseRecoveryLock?.();
         const foregroundWaiterWorkspaceIds = this.settleWorkspaceTurnWaiters(
           params.record.handleId,
@@ -4936,13 +5149,7 @@ export class WorkspaceTurnManager {
         await this.startOwnerPatchGeneration(recovered);
         await this.taskHandleStore.upsertWorkspaceTurn(recovered);
         await this.cleanupDisposableWorkspaceTurn(recovered);
-        const active = this.activeWorkspaceTurnHandleByWorkspaceId.get(record.workspaceId);
-        if (
-          active?.handleId === record.handleId &&
-          active.ownerWorkspaceId === record.ownerWorkspaceId
-        ) {
-          this.activeWorkspaceTurnHandleByWorkspaceId.delete(record.workspaceId);
-        }
+        this.activeWorkspaceTurnHandleByWorkspaceId.deleteIfCurrent(record);
         return await this.taskHandleStore.getWorkspaceTurn(
           record.ownerWorkspaceId,
           record.handleId
@@ -5202,13 +5409,7 @@ export class WorkspaceTurnManager {
     if (next === recovered) {
       await this.deliverPersistentChildWorkspaceTurnResult(recovered, new Set());
       await this.cleanupDisposableWorkspaceTurn(recovered);
-      const active = this.activeWorkspaceTurnHandleByWorkspaceId.get(record.workspaceId);
-      if (
-        active?.handleId === record.handleId &&
-        active.ownerWorkspaceId === record.ownerWorkspaceId
-      ) {
-        this.activeWorkspaceTurnHandleByWorkspaceId.delete(record.workspaceId);
-      }
+      this.activeWorkspaceTurnHandleByWorkspaceId.deleteIfCurrent(record);
     }
     return next;
   }
@@ -5457,6 +5658,7 @@ export class WorkspaceTurnManager {
         const record = published.data.next;
         const next = record;
         interruptedRecord = next;
+        await this.taskHost.settleCliTaskTurn?.(next);
         // Persist the execution mirror terminal within the same settlement boundary as the
         // handle transition, so config readers (peer admission, task_list) never observe an
         // interrupted handle with a still-running mirror.
@@ -5472,13 +5674,7 @@ export class WorkspaceTurnManager {
           next
         );
 
-        const active = this.activeWorkspaceTurnHandleByWorkspaceId.get(record.workspaceId);
-        if (
-          active?.handleId === record.handleId &&
-          active.ownerWorkspaceId === record.ownerWorkspaceId
-        ) {
-          this.activeWorkspaceTurnHandleByWorkspaceId.delete(record.workspaceId);
-        }
+        this.activeWorkspaceTurnHandleByWorkspaceId.deleteIfCurrent(record);
         const waitingWorkspaceIds = this.settleWorkspaceTurnWaiters(record.handleId, {
           status: "error",
           error: new Error("Workspace turn interrupted"),
@@ -5587,7 +5783,7 @@ export class WorkspaceTurnManager {
    */
   async interruptCreatorTurnsForArchive(workspaceId: string): Promise<void> {
     const row = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
-    const creatorId = row?.creatorWorkspaceId;
+    const creatorId = row && creatorClaimOf(row);
     if (row == null || row.parentWorkspaceId != null || creatorId == null) return;
     const turns = await this.listWorkspaceTurnTasks(creatorId, {
       statuses: ["queued", "starting", "running"],
@@ -5856,80 +6052,47 @@ export class WorkspaceTurnManager {
           }
 
           // Model-facing safety: with the "delete" worktree archive behavior, archiving runs
-          // `git worktree remove --force` with no snapshot and no user confirmation, so an
-          // agent-driven archive could erase uncommitted work. Fail closed and route that
-          // policy through user-mediated archive instead. This early check gives a friendly
-          // refusal before any turn interruption; workspaceService.archive re-enforces it at
-          // the sink (forbidWorktreeCheckoutDeletion) against the same read that drives the
-          // snapshot/deletion decisions, closing the settings-flip race.
-          // This single read is pinned through the whole operation: it drives the delete refusal,
-          // the mutation-sensitivity check, the preflight, and (via worktreeArchiveBehaviorOverride)
+          // `git worktree remove --force` with no snapshot and no user confirmation, and the
+          // Coder "delete" behavior permanently deletes a dedicated remote Coder workspace that
+          // unarchive cannot recreate, so an agent-driven archive could erase uncommitted work.
+          // Fail closed and route those policies through user-mediated archive instead, unless
+          // the caller set force. This early check gives a friendly refusal before any turn
+          // interruption; workspaceService.archive re-enforces it at the sink
+          // (forbidWorktreeCheckoutDeletion, forbidCoderWorkspaceDeletion) against the same
+          // read that drives the snapshot/deletion decisions, closing the settings-flip race.
+          // This single read is pinned through the whole operation: it drives the refusals,
+          // the mutation-sensitivity check, the preflight, and (via the behavior overrides)
           // every snapshot/deletion decision at the sink, so a concurrent settings flip cannot
           // change archive eligibility after turns were interrupted.
-          const worktreeArchiveBehavior =
-            this.config.loadConfigOrDefault().worktreeArchiveBehavior ??
-            DEFAULT_WORKTREE_ARCHIVE_BEHAVIOR;
-          // The delete policy can only destroy work when the archive would actually run
-          // managed-worktree deletion: non-worktree runtimes (SSH/Coder, Docker, project-dir
-          // local) and isolation:none tasks (which point at an ancestor's checkout) are skipped
-          // by the worktree archive hook, so an unrelated global worktree setting must not make
-          // reversible archive unavailable for those targets. Mirrored at the sink.
-          const runsManagedWorktreeDeletion =
-            isWorktreeRuntime(resolved.metadata.runtimeConfig) &&
-            resolved.metadata.taskIsolation !== "none";
-          if (worktreeArchiveBehavior === "delete" && runsManagedWorktreeDeletion) {
+          const force = options.force === true;
+          const policy = readArchivePolicy(this.config.loadConfigOrDefault(), resolved.metadata);
+          const { worktreeArchiveBehavior } = policy;
+          const policyRefusal = archivePolicyRefusal(policy, force);
+          if (policyRefusal != null) {
             return Ok({
               status: "error",
               action: "archive",
               ...this.lifecycleTargetFields(resolved),
-              error:
-                'Worktree archive behavior is set to "Delete checkout", which would irreversibly delete the workspace checkout without user confirmation. Ask the user to archive this workspace manually or switch the archive behavior to "Keep" or "Snapshot".',
-            });
-          }
-
-          // Same fail-closed rule for the Coder policy: under "delete", the before-archive hook
-          // permanently deletes a dedicated (mux-created) remote Coder workspace and unarchive
-          // cannot recreate it, so a nominally reversible agent-driven archive must refuse.
-          // Re-enforced at the sink (forbidCoderWorkspaceDeletion) against the same read passed
-          // to the hook, closing the settings-flip race.
-          const targetRuntimeConfig = resolved.metadata.runtimeConfig;
-          const coderArchiveBehavior =
-            this.config.loadConfigOrDefault().coderWorkspaceArchiveBehavior ??
-            DEFAULT_CODER_ARCHIVE_BEHAVIOR;
-          const isDedicatedCoderWorkspace =
-            isSSHRuntime(targetRuntimeConfig) &&
-            targetRuntimeConfig.coder != null &&
-            targetRuntimeConfig.coder.existingWorkspace !== true &&
-            (targetRuntimeConfig.coder.workspaceName?.trim() ?? "") !== "";
-          const remoteDeletion = remoteBoxDeletionRefusal(
-            isDedicatedCoderWorkspace,
-            coderArchiveBehavior
-          );
-          if (remoteDeletion) {
-            return Ok({
-              status: "error",
-              action: "archive",
-              ...this.lifecycleTargetFields(resolved),
-              error: remoteDeletion,
+              error: policyRefusal,
             });
           }
 
           // Native terminals and external editors spawn detached apps that never register
           // session activity and whose lifetime cannot be tracked (they daemonize or are deep
-          // links, so process exit is meaningless). When the snapshot policy would remove this
-          // managed worktree's checkout — or the pinned Coder policy would stop the dedicated
-          // remote workspace the user's shell/editor may still be connected to ("delete" is
-          // refused above, so non-"keep" here means stop) — archiving could pull the
-          // environment out from under the user's live app — fail closed and route through
-          // user-mediated archive. Sticky (durable markers) because closure is undetectable.
-          // Re-enforced at the sink.
+          // links, so process exit is meaningless). When the snapshot or (forced) delete policy
+          // would remove this managed worktree's checkout — or the pinned Coder policy would
+          // stop or delete the dedicated remote workspace the user's shell/editor may still be
+          // connected to — archiving could pull the environment out from under the user's live
+          // app — fail closed and route through user-mediated archive, force or not. Sticky
+          // (durable markers) because closure is undetectable. Re-enforced at the sink.
           const untrackableAppArchiveHazard =
             this.workspaceService.isSnapshotArchiveEligibilityMutationSensitive(
               resolved.workspaceId,
               worktreeArchiveBehavior,
               resolved.metadata
             ) ||
-            (isDedicatedCoderWorkspace && coderArchiveBehavior !== "keep");
+            policy.deletedCheckout != null ||
+            policy.changesCoderWorkspace;
           if (
             untrackableAppArchiveHazard &&
             (await this.workspaceService.hasUntrackableExternalAppOpen(resolved.workspaceId))
@@ -6053,41 +6216,12 @@ export class WorkspaceTurnManager {
           // #4930: the archive cascades over the target's unarchived sub-agents. Refuse before
           // anything is interrupted or archived when a sub-agent is active, the delete policy
           // would delete its checkout, or its (or the target's) snapshot archive would lose
-          // untracked files: no tool acknowledgement can approve that loss (#3950), so list the
-          // paths instead.
-          const cascadePreflight = await this.workspaceService.preflightArchiveCascade(
-            resolved.workspaceId,
-            worktreeArchiveBehavior
-          );
-          if (!cascadePreflight.success) {
-            return Ok({
-              status: "error",
-              action: "archive",
-              ...this.lifecycleTargetFields(resolved),
-              error: cascadePreflight.error,
-            });
-          }
-          const { subagents, targetPaths } = cascadePreflight.data;
-          if (subagents.length > 0) {
-            return Ok({
-              status: "error",
-              action: "archive",
-              ...this.lifecycleTargetFields(resolved),
-              // Prefixed with the sub-agent's workspace ID: each path is relative to its checkout.
-              paths: subagents.flatMap((subagent) =>
-                subagent.paths.map((p) => `${subagent.workspaceId}: ${p}`)
-              ),
-              error:
-                `Archiving this workspace also archives its sub-agents, and that would permanently delete the untracked files listed in paths from sub-agent(s) ${subagents
-                  .map((subagent) => `${subagent.title} (${subagent.workspaceId})`)
-                  .join(", ")}, because the snapshot archive behavior cannot preserve them. ` +
-                "This tool cannot approve that loss, and you must not delete the files to get around it. " +
-                "Ask the user to archive this workspace manually; the archive dialog lists the sub-agents' files and asks for confirmation.",
-            });
-          }
-          if (targetPaths.length > 0) {
-            return Ok(this.lossySnapshotArchiveRefusal(resolved, targetPaths));
-          }
+          // untracked files: no caller-supplied acknowledgement can approve that loss (#3950),
+          // so list the paths instead. A forced archive lists them itself and deletes exactly
+          // those at the sink.
+          const loss = await this.preflightArchiveLoss(resolved, policy, force);
+          if ("refusal" in loss) return Ok(loss.refusal);
+          const forcedLoss = loss.forcedLoss;
 
           // Held (when interrupting) from before the first turn interruption through the
           // archive sink so user activity cannot be admitted between turn destruction and
@@ -6158,7 +6292,7 @@ export class WorkspaceTurnManager {
               // preflightArchive cannot exercise that hook without side effects, and interrupted
               // streams cannot be restored. Refuse to interrupt; the caller stops the turns
               // explicitly, after which a failed archive is retryable without further loss.
-              if (isDedicatedCoderWorkspace && coderArchiveBehavior !== "keep") {
+              if (policy.changesCoderWorkspace) {
                 return Ok({
                   status: "active",
                   action: "archive",
@@ -6183,7 +6317,7 @@ export class WorkspaceTurnManager {
                   error: preflight.error,
                 });
               }
-              if (preflight.data.kind === "confirm-lossy-untracked-files") {
+              if (!force && preflight.data.kind === "confirm-lossy-untracked-files") {
                 return Ok(this.lossySnapshotArchiveRefusal(resolved, preflight.data.paths));
               }
               // Arm the sink's admission gate BEFORE destroying anything: in-flight user
@@ -6251,42 +6385,7 @@ export class WorkspaceTurnManager {
               }
             }
 
-            // WhileTaskTreeLocked: the tree lock is already held for the whole lifecycle operation
-            // (see the lock-order comment above), so the plain archive() wrapper would self-deadlock.
-            const result = await this.workspaceService.archiveWhileTaskTreeLocked(
-              resolved.workspaceId,
-              // Never an acknowledgement (#3950): with none, the sink's own rechecks refuse any
-              // lossy untracked files, including ones that appeared after the preflight above.
-              undefined,
-              // Enforced at the sink: forbidWorktreeCheckoutDeletion / forbidCoderWorkspaceDeletion
-              // close the settings-flip races the early behavior checks above cannot cover,
-              // refuseLiveUserActivity fails closed (and holds turn admission) if user activity was
-              // admitted after the earlier live-activity snapshot, and the behavior override pins
-              // every sink decision to the same read that drove interruption eligibility.
-              {
-                forbidWorktreeCheckoutDeletion: true,
-                forbidCoderWorkspaceDeletion: true,
-                refuseLiveUserActivity: true,
-                worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
-                coderWorkspaceArchiveBehaviorOverride: coderArchiveBehavior,
-              }
-            );
-            if (!result.success) {
-              return Ok({
-                status: "error",
-                action: "archive",
-                ...this.lifecycleTargetFields(resolved),
-                error: result.error,
-              });
-            }
-            if (result.data.kind === "confirm-lossy-untracked-files") {
-              return Ok(this.lossySnapshotArchiveRefusal(resolved, result.data.paths));
-            }
-            return Ok({
-              status: "archived",
-              action: "archive",
-              ...this.lifecycleTargetFields(resolved),
-            });
+            return Ok(await this.archiveAtSink(resolved, policy, forcedLoss));
           } finally {
             preInterruptionHold?.[Symbol.dispose]();
           }
@@ -6461,7 +6560,8 @@ export class WorkspaceTurnManager {
   // plus the lossy paths so the model can tell the user which files block the archive.
   private lossySnapshotArchiveRefusal(
     resolved: ResolvedWorkspaceLifecycleTarget,
-    paths: string[]
+    paths: string[],
+    error = LOSSY_SNAPSHOT_ARCHIVE_REFUSAL
   ): WorkspaceLifecycleResult {
     assert(paths.length > 0, "a lossy snapshot archive refusal must list the untracked paths");
     return {
@@ -6469,7 +6569,213 @@ export class WorkspaceTurnManager {
       action: "archive",
       ...this.lifecycleTargetFields(resolved),
       paths,
-      error: LOSSY_SNAPSHOT_ARCHIVE_REFUSAL,
+      error,
+    };
+  }
+
+  private archiveErrorResult(
+    resolved: ResolvedWorkspaceLifecycleTarget,
+    error: string
+  ): WorkspaceLifecycleResult {
+    return { status: "error", action: "archive", ...this.lifecycleTargetFields(resolved), error };
+  }
+
+  /** The refusal for the untracked files the archive's snapshots of the sub-agent tree would lose. */
+  private cascadeLossRefusal(
+    resolved: ResolvedWorkspaceLifecycleTarget,
+    cascade: ArchiveCascadePreflight
+  ): WorkspaceLifecycleResult | null {
+    if (cascade.subagents.length > 0) {
+      return {
+        status: "error",
+        action: "archive",
+        ...this.lifecycleTargetFields(resolved),
+        paths: subagentPathLines(cascade.subagents),
+        error: `Archiving this workspace also archives its sub-agents, and that would permanently delete the untracked files listed in paths from sub-agent(s) ${cascade.subagents
+          .map((subagent) => `${subagent.title} (${subagent.workspaceId})`)
+          .join(
+            ", "
+          )}, because the snapshot archive behavior cannot preserve them. ${CASCADE_LOSSY_REFUSAL_ADVICE}`,
+      };
+    }
+    if (cascade.targetPaths.length > 0) {
+      return this.lossySnapshotArchiveRefusal(resolved, cascade.targetPaths);
+    }
+    return null;
+  }
+
+  /**
+   * What the archive would delete that its refusals protect (#4930). Without force it returns
+   * the refusal for the first such loss. With force it returns the loss to delete and report,
+   * listed here under the lifecycle locks: the sink deletes only what this lists.
+   */
+  private async preflightArchiveLoss(
+    resolved: ResolvedWorkspaceLifecycleTarget,
+    policy: ArchivePolicy,
+    force: boolean
+  ): Promise<
+    { refusal: WorkspaceLifecycleResult } | { forcedLoss: ForcedArchiveLoss | undefined }
+  > {
+    const cascade = await this.workspaceService.preflightArchiveCascade(
+      resolved.workspaceId,
+      policy.worktreeArchiveBehavior,
+      { forced: force }
+    );
+    if (!cascade.success) return { refusal: this.archiveErrorResult(resolved, cascade.error) };
+    if (!force) {
+      const refusal = this.cascadeLossRefusal(resolved, cascade.data);
+      return refusal != null ? { refusal } : { forcedLoss: undefined };
+    }
+    return await this.listForcedArchiveLoss(resolved, policy, cascade.data);
+  }
+
+  private async listForcedArchiveLoss(
+    resolved: ResolvedWorkspaceLifecycleTarget,
+    policy: ArchivePolicy,
+    cascade: ArchiveCascadePreflight
+  ): Promise<{ refusal: WorkspaceLifecycleResult } | { forcedLoss: ForcedArchiveLoss }> {
+    // The cascade lists the target's own files only when the target has sub-agents.
+    const target = await this.workspaceService.preflightArchive(resolved.workspaceId, {
+      worktreeArchiveBehaviorOverride: policy.worktreeArchiveBehavior,
+    });
+    if (!target.success) return { refusal: this.archiveErrorResult(resolved, target.error) };
+    return {
+      forcedLoss: {
+        targetPaths: target.data.kind === "confirm-lossy-untracked-files" ? target.data.paths : [],
+        subagents: cascade.subagents,
+        // mutation-equivalent: deletedCheckouts is an array or undefined, so ?? and || agree
+        deletedSubagentCheckouts: cascade.deletedCheckouts ?? [],
+        deletedCheckout: policy.deletedCheckout,
+        deletedCoderWorkspaceName: policy.deletedCoderWorkspaceName,
+      },
+    };
+  }
+
+  /**
+   * The policy with the checkout it deletes read again. The policy is pinned for the operation,
+   * but another backend can rename the target meanwhile: the sink deletes the checkout it finds
+   * under the new name, so the listing must name that one.
+   */
+  private async withCurrentDeletedCheckout(
+    resolved: ResolvedWorkspaceLifecycleTarget,
+    policy: ArchivePolicy
+  ): Promise<ArchivePolicy> {
+    if (policy.deletedCheckout == null) return policy;
+    const current = await this.findWorkspaceLifecycleMetadata(resolved.workspaceId);
+    // A target that is gone cannot be listed: the sink refuses it with its own error.
+    if (current == null) return policy;
+    return {
+      ...policy,
+      deletedCheckout: { path: current.namedWorkspacePath, branch: current.name },
+    };
+  }
+
+  /**
+   * The listing a forced archive made can be older than the sink call: it can wait for turns to
+   * settle first. List again right before the sink and refuse when what force would delete or
+   * refuse has changed. A change inside the cascade itself is the sink's to refuse, and the
+   * result then reports what the archived sub-agents lost (lossBeforeFailureNote).
+   */
+  private async refuseChangedForcedLoss(
+    resolved: ResolvedWorkspaceLifecycleTarget,
+    policy: ArchivePolicy,
+    forcedLoss: ForcedArchiveLoss | undefined
+  ): Promise<WorkspaceLifecycleResult | null> {
+    if (forcedLoss == null) return null;
+    const latest = await this.preflightArchiveLoss(
+      resolved,
+      await this.withCurrentDeletedCheckout(resolved, policy),
+      true
+    );
+    if ("refusal" in latest) return latest.refusal;
+    if (latest.forcedLoss == null || sameForcedArchiveLoss(forcedLoss, latest.forcedLoss)) {
+      return null;
+    }
+    const paths = forcedArchivePaths(latest.forcedLoss);
+    return {
+      ...this.archiveErrorResult(resolved, FORCED_ARCHIVE_LOSS_CHANGED_REFUSAL),
+      ...(paths.length > 0 ? { paths } : {}),
+    };
+  }
+
+  /**
+   * The archive sink, called with the tree lock already held for the whole lifecycle operation
+   * (see the lock-order comment in archiveOwnedWorkspaceTurnWorkspace): the plain archive()
+   * wrapper would self-deadlock.
+   */
+  private async archiveAtSink(
+    resolved: ResolvedWorkspaceLifecycleTarget,
+    policy: ArchivePolicy,
+    forcedLoss: ForcedArchiveLoss | undefined
+  ): Promise<WorkspaceLifecycleResult> {
+    const forced = forcedLoss != null;
+    const changed = await this.refuseChangedForcedLoss(resolved, policy, forcedLoss);
+    if (changed != null) return changed;
+    const acknowledged = forcedArchiveAcknowledgements(forcedLoss);
+    const result = await this.workspaceService.archiveWhileTaskTreeLocked(
+      resolved.workspaceId,
+      // Never a caller-supplied acknowledgement (#3950). Without force there is none, so the
+      // sink's own rechecks refuse any lossy untracked files, including ones that appeared after
+      // the preflight. With force it is exactly the list the preflight made under the locks: a
+      // changed set refuses instead of deleting files that nobody listed.
+      acknowledged.targetPaths,
+      // Enforced at the sink: forbidWorktreeCheckoutDeletion / forbidCoderWorkspaceDeletion
+      // close the settings-flip races the early behavior checks cannot cover (a forced archive
+      // accepts both), refuseLiveUserActivity fails closed (and holds turn admission) if user
+      // activity was admitted after the earlier live-activity snapshot, and the behavior
+      // overrides pin every sink decision to the same read that drove interruption eligibility.
+      {
+        forbidWorktreeCheckoutDeletion: !forced,
+        forbidCoderWorkspaceDeletion: !forced,
+        refuseLiveUserActivity: true,
+        worktreeArchiveBehaviorOverride: policy.worktreeArchiveBehavior,
+        coderWorkspaceArchiveBehaviorOverride: policy.coderArchiveBehavior,
+        ...acknowledged.options,
+      }
+    );
+    return this.archiveSinkResult(resolved, result, forcedLoss);
+  }
+
+  /**
+   * A failed forced archive may have archived sub-agents first, and with them deleted their listed
+   * files and checkouts: say so in the result, because the failure is all the caller reads.
+   */
+  private lossBeforeFailureNote(forcedLoss: ForcedArchiveLoss | undefined): { note?: string } {
+    if (forcedLoss == null) return {};
+    const config = this.config.loadConfigOrDefault();
+    const note = describeForcedLossBeforeFailure(forcedLoss, (workspaceId) => {
+      const row = findWorkspaceEntry(config, workspaceId)?.workspace;
+      return row != null && isWorkspaceArchived(row.archivedAt, row.unarchivedAt);
+    });
+    return note != null ? { note } : {};
+  }
+
+  private archiveSinkResult(
+    resolved: ResolvedWorkspaceLifecycleTarget,
+    result: Awaited<ReturnType<WorkspaceHost["archiveWhileTaskTreeLocked"]>>,
+    forcedLoss: ForcedArchiveLoss | undefined
+  ): WorkspaceLifecycleResult {
+    if (!result.success) {
+      return {
+        ...this.archiveErrorResult(resolved, result.error),
+        ...this.lossBeforeFailureNote(forcedLoss),
+      };
+    }
+    if (result.data.kind === "confirm-lossy-untracked-files") {
+      return {
+        ...this.lossySnapshotArchiveRefusal(
+          resolved,
+          result.data.paths,
+          forcedLoss != null ? FORCED_ARCHIVE_LOSS_CHANGED_REFUSAL : LOSSY_SNAPSHOT_ARCHIVE_REFUSAL
+        ),
+        ...this.lossBeforeFailureNote(forcedLoss),
+      };
+    }
+    return {
+      status: "archived",
+      action: "archive",
+      ...this.lifecycleTargetFields(resolved),
+      ...(forcedLoss != null ? describeForcedArchiveLoss(forcedLoss) : {}),
     };
   }
 
@@ -6493,7 +6799,7 @@ export class WorkspaceTurnManager {
 
   private async findWorkspaceLifecycleMetadata(
     workspaceId: string
-  ): Promise<WorkspaceMetadata | null> {
+  ): Promise<FrontendWorkspaceMetadata | null> {
     assert(
       workspaceId.trim().length > 0,
       "workspace lifecycle metadata lookup requires workspaceId"
@@ -6959,6 +7265,10 @@ export class WorkspaceTurnManager {
   async countActiveWorkspaceTurns(
     records?: readonly WorkspaceTurnTaskHandleRecord[]
   ): Promise<number> {
+    return (await this.activeWorkspaceSlots(records)).count;
+  }
+
+  private async activeWorkspaceSlots(records?: readonly WorkspaceTurnTaskHandleRecord[]) {
     const candidateWorkspaceTurns =
       records ??
       (await this.taskHandleStore.listAllWorkspaceTurns({
@@ -6991,13 +7301,28 @@ export class WorkspaceTurnManager {
       count += 1;
       countedWorkspaceIds.add(record.workspaceId);
     }
-    return count;
+    if (this.cliSlots.size > 0) {
+      const cfg = this.config.loadConfigOrDefault();
+      for (const id of this.cliSlots.keys()) {
+        if (
+          countedWorkspaceIds.has(id) ||
+          this.taskHost.isForegroundAwaiting(id) ||
+          this.taskHoldsParallelSlot(id, cfg)
+        )
+          continue;
+        countedWorkspaceIds.add(id);
+        count++;
+      }
+    }
+    return { count, countedWorkspaceIds };
   }
 
   async listActiveWorkspaceTurnTaskIdsForOwner(ownerWorkspaceId: string): Promise<string[]> {
     const records = await this.taskHandleStore.listWorkspaceTurns(ownerWorkspaceId);
     const taskIds: string[] = [];
+    const config = this.config.loadConfigOrDefault();
     for (const record of records) {
+      let active = record;
       if (isActiveWorkspaceTurnTaskStatus(record.status)) {
         if (
           !(await this.isLiveWorkspaceTurn(record)) &&
@@ -7005,24 +7330,18 @@ export class WorkspaceTurnManager {
         ) {
           continue;
         }
-        taskIds.push(record.handleId);
-        continue;
-      }
-      // A stale settled handle whose child is actively retrying the same turn is live
-      // delegated work: revive it here too, so the parent's turn-end blocker scan cannot
-      // finish while the child is still running. Cheap for historical handles — reconcile
-      // short-circuits on in-memory runtime checks before touching history.
-      if (
-        (record.status === "interrupted" || record.status === "error") &&
-        isSelfHealEligibleSettledWorkspaceTurn(record)
-      ) {
+      } else {
+        // A settled handle whose child is retrying the same turn is still live delegated work.
+        // Reconcile before checking delivery so even a receipt-only retry gets revived.
+        if (!isSelfHealEligibleSettledWorkspaceTurn(record)) continue;
         const latest = await this.reconcileSettledWorkspaceTurn(record, {
           repairFromHistory: false,
         });
-        if (latest != null && isActiveWorkspaceTurnTaskStatus(latest.status)) {
-          taskIds.push(latest.handleId);
-        }
+        if (!isActiveWorkspaceTurnTaskStatus(latest?.status)) continue;
+        active = latest;
       }
+      const child = findWorkspaceEntry(config, active.workspaceId);
+      if (!isCliReceiptOnlyTurn(active, child)) taskIds.push(active.handleId);
     }
     return taskIds;
   }
@@ -8789,23 +9108,17 @@ export class WorkspaceTurnManager {
         if (isActiveWorkspaceTurnTaskStatus(status)) {
           const live = this.activeWorkspaceTurnHandleByWorkspaceId.get(workspaceId);
           // A delayed acceptance/recovery callback must not steal a newer continuation's mirror.
-          if (live != null && live.handleId !== handleId) return;
-          if (live == null) {
-            if (
-              !allowNewExecution &&
-              (workspace.taskExecutionId !== handleId ||
-                !isActiveWorkspaceTurnTaskStatus(workspace.taskExecutionStatus))
+          if (live != null) {
+            if (live.handleId !== handleId) return;
+          } else if (
+            !canClaimExecutionMirror(
+              workspace,
+              handleId,
+              allowNewExecution,
+              reconciledPreviousExecutionId
             )
-              return;
-            if (
-              workspace.taskExecutionId !== handleId &&
-              isActiveWorkspaceTurnTaskStatus(workspace.taskExecutionStatus) &&
-              // Startup's timestamp-selected successor may replace the pointer it actually read,
-              // but never a different continuation published while reconciliation was suspended.
-              (reconciledPreviousExecutionId == null ||
-                workspace.taskExecutionId !== reconciledPreviousExecutionId)
-            )
-              return;
+          ) {
+            return;
           }
           claimedActiveMirror = true;
           workspace.taskExecutionId = handleId;

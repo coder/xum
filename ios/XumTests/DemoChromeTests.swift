@@ -38,7 +38,7 @@ struct DemoChromeTests {
         let model = app.defaultModel
         let chat = try #require(app.chatStore(workspaceId))
         await demoWait { chat.caughtUp && chat.draft.loaded }
-        try await chat.send("Run the tests", model: model, agentId: "exec", thinking: .medium)
+        try await chat.send("Run the tests", options: ["model": .string(model), "agentId": "exec", "thinkingLevel": "medium"])
         await demoWait { !chat.isStreaming && chat.messages.count == 6 }
         #expect(chat.messages.count == 6)
 

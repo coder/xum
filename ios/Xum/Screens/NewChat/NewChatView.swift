@@ -134,6 +134,7 @@ struct NewChatView: View {
                     // A submit in flight owns the draft, so nothing in the composer edits it
                     // (issue #8656): after menuAbove so the menu itself stays outside the lock.
                     .disabled(sending)
+                    .strayTapShield(bottomInset: homeIndicatorInset)
             }
             .coordinateSpace(.named(Self.newChatSpace))
             // Measured outside the bar: inside it, the List's bottom inset also holds the bar's height.
@@ -275,6 +276,7 @@ struct NewChatView: View {
             await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
         }
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.newChatSpace)).minY } action: { composerTop = $0 }
+        .strayTapEdge()
         .menuAbove(focused: composerFocused, text: message) {
             let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
             if let fileToken, !fileRows.isEmpty {
@@ -784,12 +786,14 @@ struct NewChatView: View {
             // the one the draft (and the trust check) belong to.
             guard model.servers.currentID == serverID, agentPath == path, discovery.action(for: message) == .send else { return }
             let id: String
+            let send = FirstSend.Request(message: message, model: modelId, agentId: agentId, thinking: thinking,
+                                         selection: firstSendOptions, attachments: submittedDraft?.attachments ?? [])
             switch startFrom {
             case .fork:
                 guard let source = forkSource else { return }
-                id = try await model.fork(source.id, message: message, model: modelId, agentId: agentId, thinking: thinking, selection: firstSendOptions)
+                id = try await model.fork(source.id, send: send)
             case .scratch:
-                id = try await model.createScratch(projectPath: nil, message: message, model: modelId, agentId: agentId, thinking: thinking, selection: firstSendOptions)
+                id = try await model.createScratch(send: send)
             case .workspace:
                 guard let project = selectedProject else { return }
                 // The form stays editable while this runs: remember what was submitted.
@@ -800,8 +804,7 @@ struct NewChatView: View {
                 let submission = submittedDraft?.submissionSnapshot()
                 id = try await model.createWorkspace(projectPath: project.path, runtimeConfig: submittedChoice.runtimeConfig(submitted, devcontainerPath: devcontainerPath),
                                                      trunk: trunk.flatMap { branchNames?.contains($0) == true ? $0 : nil },
-                                                     message: message, model: modelId, agentId: agentId, thinking: thinking, selection: firstSendOptions,
-                                                     attachments: submittedDraft?.attachments ?? [])
+                                                     send: send)
                 remember(submitted, submittedChoice, project.path, devcontainerPath: devcontainerPath, serverID: serverID)
                 // The workspace exists: the submitted draft's job is done (the send keeps
                 // running in it); a failed create leaves it for the user's retry. Deleting the

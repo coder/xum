@@ -282,6 +282,23 @@ export const modelsExtra: Record<string, ModelData> = {
     supports_response_schema: true,
   },
 
+  // https://platform.claude.com/docs/en/models/opus-5-6/overview
+  "claude-opus-5-6": {
+    max_input_tokens: 1000000,
+    max_output_tokens: 128000,
+    input_cost_per_token: 0.000004,
+    output_cost_per_token: 0.00002,
+    cache_creation_input_token_cost: 0.000005,
+    cache_read_input_token_cost: 0.0000002,
+    litellm_provider: "anthropic",
+    mode: "chat",
+    supports_function_calling: true,
+    supports_vision: true,
+    supports_pdf_input: true,
+    supports_reasoning: true,
+    supports_response_schema: true,
+  },
+
   // Claude Opus 5.5 - Released September 22, 2026
   // Official pricing: $4/M input, $20/M output (20% below Opus 5), 5-minute cache
   // write $5/M (1.25x input), cache read $0.20/M (0.05x input). The 1-hour cache
@@ -382,6 +399,23 @@ export const modelsExtra: Record<string, ModelData> = {
     supports_function_calling: true,
     supports_vision: true,
     // User-reported issue: Opus 4.6 should accept PDF attachments like other Claude 4.x models.
+    supports_pdf_input: true,
+    supports_reasoning: true,
+    supports_response_schema: true,
+  },
+
+  // https://platform.claude.com/docs/en/models/sonnet-5-6/overview
+  "claude-sonnet-5-6": {
+    max_input_tokens: 1000000,
+    max_output_tokens: 128000,
+    input_cost_per_token: 0.000002,
+    output_cost_per_token: 0.00001,
+    cache_creation_input_token_cost: 0.0000025,
+    cache_read_input_token_cost: 0.0000001,
+    litellm_provider: "anthropic",
+    mode: "chat",
+    supports_function_calling: true,
+    supports_vision: true,
     supports_pdf_input: true,
     supports_reasoning: true,
     supports_response_schema: true,

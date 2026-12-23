@@ -2716,9 +2716,7 @@ describe("BackgroundProcessManager", () => {
     });
   });
 
-  // A bash-only call in the background wakes its owner once, when the process exits on its own
-  // with a code. The manager's side of that promise is the settlement it records: `wakeOnExit`
-  // on the snapshot the wake reconciler reads says whether a wake is owed.
+  // The reconciler relies on the terminal snapshot to decide whether an exit wake is owed.
   describe("exit wakes", () => {
     function stoppedEvent(processId: string): Promise<MonitorStoppedPayload> {
       return new Promise((resolve) => {
@@ -2755,7 +2753,7 @@ describe("BackgroundProcessManager", () => {
       );
       assert(migrated.success, "migration failed");
       const stopped = stoppedEvent(processId);
-      manager.registerMigratedProcess(
+      await manager.registerMigratedProcess(
         migrated.handle,
         processId,
         testWorkspaceId,
@@ -2785,9 +2783,12 @@ describe("BackgroundProcessManager", () => {
         displayName: "exit-wake-canceled",
         exitWake: true,
       });
+      // The short command can settle while the remaining spawns are still starting.
+      const exitedName = "exit-wake-exited";
+      const stopped = stoppedEvent(exitedName);
       const exited = await manager.spawn(runtime, testWorkspaceId, "exit 0", {
         cwd: process.cwd(),
-        displayName: "exit-wake-exited",
+        displayName: exitedName,
         exitWake: true,
       });
       const flat = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
@@ -2823,7 +2824,7 @@ describe("BackgroundProcessManager", () => {
           return true;
         }
       });
-      await stoppedEvent(exited.processId);
+      await stopped;
       const canceledSnapshot = wakeSnapshot(canceled.processId);
       assert(canceledSnapshot != null, "the exit wake is armed");
       manager.cancelExitWake(canceled.processId, canceledSnapshot.createdAt);
@@ -5371,6 +5372,49 @@ describe("BackgroundProcessManager", () => {
         await fs.writeFile(path.join(workspaceDir, name, "process_group"), "");
       }
 
+      // Both writers opened meta.json with O_TRUNC before either wrote. The shorter exit
+      // record overwrote just the start of the running record, leaving part of displayName.
+      async function writeOverlappingMigration(pid: number) {
+        const displayName = "Run the workspace checks and report any failures";
+        const id = `${displayName} (2)`;
+        const common = {
+          id,
+          pid,
+          identity: { ...getSelfIdentity(), birth: linuxBirth(pid) },
+          script: "echo '✓'",
+          startTime: 1700000000000,
+        };
+        const running = JSON.stringify({ ...common, status: "running", displayName }, null, 2);
+        const exited = JSON.stringify(
+          { ...common, status: "exited", exitCode: 0, exitTime: common.startTime + 1 },
+          null,
+          2
+        );
+        const bytes = Buffer.from(running);
+        bytes.write(exited);
+        await writeSpawnRecord(id, bytes.toString(), { exitCode: "0" });
+        await fs.writeFile(path.join(workspaceDir, id, "process_group"), "");
+        return path.join(workspaceDir, id);
+      }
+
+      it("recovers an overlapping migration write only with its exit marker and exact tail", async () => {
+        const dir = await writeOverlappingMigration(spawnSync("true").pid);
+        const blockers = () => manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId);
+        expect(await blockers()).toEqual([]);
+        await fs.unlink(path.join(dir, "exit_code"));
+        expect(await blockers()).toMatchObject([{ state: "unknown" }]);
+        await fs.writeFile(path.join(dir, "exit_code"), "0");
+        await fs.appendFile(path.join(dir, "meta.json"), "other data");
+        expect(await blockers()).toMatchObject([{ state: "unknown" }]);
+      });
+
+      it("still blocks on a surviving child after an overlapping migration write", async () => {
+        await writeOverlappingMigration(await startGroup(true));
+        expect(await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId)).toMatchObject(
+          [{ state: "running" }]
+        );
+      });
+
       // A crash between the spawn and its meta.json leaves the wrapper's exit marker as the only
       // settlement proof, as for any spawn: the record must not stay unknown after the exit.
       it("is settled by its exit marker when a crash came before its meta.json", async () => {
@@ -5492,22 +5536,23 @@ describe("BackgroundProcessManager", () => {
       expect(await manager.hasOrphanedRunningBackgroundProcesses(orphanWorkspaceId)).toBe(true);
     });
 
-    it("skips migrated records the manager still tracks", async () => {
+    it("skips migrated records only after their initial write completes", async () => {
       await writeSpawnRecord("migrated-live", { pid: 0, status: "running" });
       // While Xum runs, the migrated process is tracked in-memory under the same ID (the
       // record's directory name); the in-memory live-activity gates own it, so the probe
       // must not double-report it as a crash orphan.
+      const write = Promise.withResolvers<void>();
       const stubHandle: BackgroundHandle = {
         outputDir: path.join(workspaceDir, "migrated-live"),
         getExitCode: () => Promise.resolve(null),
         exitedBySignal: () => Promise.resolve(false),
         terminate: () => Promise.resolve(),
         dispose: () => Promise.resolve(),
-        writeMeta: () => Promise.resolve(),
+        writeMeta: () => write.promise,
         getOutputFileSize: () => Promise.resolve(0),
         readOutput: () => Promise.resolve({ content: "", newOffset: 0, fileSize: 0 }),
       };
-      manager.registerMigratedProcess(
+      const registration = manager.registerMigratedProcess(
         stubHandle,
         "migrated-live",
         orphanWorkspaceId,
@@ -5516,6 +5561,13 @@ describe("BackgroundProcessManager", () => {
         "migrated-live"
       );
 
+      // An immediate status refresh must not start a competing exit write.
+      try {
+        expect(await manager.getProcess("migrated-live")).toBeNull();
+      } finally {
+        write.resolve();
+        await registration;
+      }
       expect(await manager.hasOrphanedRunningBackgroundProcesses(orphanWorkspaceId)).toBe(false);
     });
 

@@ -3,7 +3,7 @@ import Foundation
 /// Ports of the web's model identity and route resolution, over `providers.getConfig` and the
 /// `routePriority`/`routeOverrides` of `config.getConfig`. Each function names the TypeScript one
 /// it mirrors; where the two disagree, the web is the reference.
-nonisolated enum ProviderKind: Sendable { case direct, gateway, local }
+nonisolated enum ProviderKind: Sendable { case direct, gateway, local, custom }
 
 nonisolated struct ProviderDefinition: Sendable {
     let displayName: String
@@ -43,6 +43,8 @@ nonisolated enum ProviderDefinitions {
         ]
     }()
 
+    static func displayName(_ provider: String) -> String { all[provider]?.displayName ?? provider }
+
     static var gateways: [String] { order.filter { all[$0]?.kind == .gateway } }
 
     /// Splits at the first separator; nil when either side would be empty.
@@ -54,9 +56,9 @@ nonisolated enum ProviderDefinitions {
 
 nonisolated enum ModelIdentity {
     /// knownModels.ts MODEL_ABBREVIATIONS (each model's `aliases`); iosRoutingMirror.test.ts keeps them in sync.
-    static let aliases: [String: String] = [
-        "fable": "anthropic:claude-fable-5-2", "mythos": "anthropic:claude-mythos-5-2", "opus": "anthropic:claude-opus-5-5",
-        "sonnet": "anthropic:claude-sonnet-5-5", "haiku": "anthropic:claude-haiku-5-5",
+    static let compiledAliases: [String: String] = [
+        "fable": "anthropic:claude-fable-5-2", "mythos": "anthropic:claude-mythos-5-2", "opus": "anthropic:claude-opus-5-6",
+        "sonnet": "anthropic:claude-sonnet-5-6", "haiku": "anthropic:claude-haiku-5-5",
         "gpt": "openai:gpt-6.2-sol", "sol": "openai:gpt-6.2-sol", "luna": "openai:gpt-6-luna",
         "astra": "openai:gpt-6.3-astra", "gpt-6.3-astra": "openai:gpt-6.3-astra",
         "gemini": "google:gemini-3.1-pro-preview", "gemini-pro": "google:gemini-3.1-pro-preview",
@@ -73,6 +75,8 @@ nonisolated enum ModelIdentity {
         "muse": "meta:muse-wonder-1.0", "wonder": "meta:muse-wonder-1.0", "muse-wonder": "meta:muse-wonder-1.0",
         "glm": "zai:glm-5.3-flash", "glm-flash": "zai:glm-5.3-flash", "glm-5.3-flash": "zai:glm-5.3-flash",
     ]
+
+    static var aliases: [String: String] { ModelInfo.shared.facts.aliases }
 
     static func resolveAlias(_ input: String) -> String { aliases[input] ?? input }
 
@@ -373,7 +377,7 @@ nonisolated struct ProviderRouting {
         let p = Self.parse(model)
         var routes: [AvailableRoute] = ProviderDefinitions.gateways.compactMap { g in
             guard let id = resolveGatewayModelId(g, p.origin, p.originModelId), isGatewayModelAccessible(g, id) else { return nil }
-            return AvailableRoute(route: g, displayName: ProviderDefinitions.all[g]?.displayName ?? g, isConfigured: isConfigured(g))
+            return AvailableRoute(route: g, displayName: ProviderDefinitions.displayName(g), isConfigured: isConfigured(g))
         }
         if let def = ProviderDefinitions.all[p.origin], def.kind != .gateway || isGatewayModelAccessible(p.origin, p.originModelId) {
             routes.append(AvailableRoute(route: "direct", displayName: "Direct (\(def.displayName))", isConfigured: isConfigured(p.origin)))

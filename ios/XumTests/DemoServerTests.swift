@@ -92,7 +92,8 @@ struct DemoServerTests {
         #expect(Set(activity.keys) == Set(listed.compactMap { $0["id"]?.string }))
         let config = try await client.call("config/getConfig")
         let providers = try await client.call("providers/getConfig")
-        #expect(config["defaultModel"]?.string.map(ModelName.catalog(providers: providers).contains) == true)
+        let builtIns = ModelSettings.catalogPage(try await client.call(ModelCalls.builtIns.procedure, ModelCalls.builtIns.body)).models.filter(\.builtIn).map(\.id)
+        #expect(config["defaultModel"]?.string.map(ModelName.catalog(providers: providers, builtIn: builtIns).contains) == true)
         let scope: JSONValue = ["workspaceId": .string(workspaceId)]
         #expect(try await client.call("agents/list", scope).array?.compactMap(AgentDescriptor.init(json:)).contains { $0.id == "exec" } == true)
         #expect(!InvocableSkill.list(try await client.call("agentSkills/list", scope)).isEmpty)

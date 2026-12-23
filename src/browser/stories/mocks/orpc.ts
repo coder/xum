@@ -50,6 +50,7 @@ import type {
   ProvidersConfigMap,
   WorkspaceStatsSnapshot,
   ServerAuthSession,
+  ApiServerStatus,
   UpdateStatus,
 } from "@/common/orpc/types";
 import type { UpdateChannel } from "@/common/types/project";
@@ -98,6 +99,7 @@ import type {
   CoderWorkspace,
 } from "@/common/orpc/schemas/coder";
 import type { CoderWorkspaceArchiveBehavior } from "@/common/config/coderArchiveBehavior";
+import { resolveWorktreeCleanupMode } from "@/common/config/worktreeCleanupMode";
 import type { WorktreeArchiveBehavior } from "@/common/config/worktreeArchiveBehavior";
 import {
   normalizeUserPreferences,
@@ -310,6 +312,8 @@ export interface MockORPCClientOptions {
   viewedSplashScreens?: string[];
   /** Server auth sessions for Settings → Server Access stories */
   serverAuthSessions?: ServerAuthSession[];
+  /** Server status for Settings → Server Access → Pair device (default: not running). */
+  apiServerStatus?: ApiServerStatus;
   /** Mock for projects.remove - return typed error to simulate failure */
   onProjectRemove?: (projectPath: string) => Awaited<ReturnType<APIClient["projects"]["remove"]>>;
   /** Override for nameGeneration.generate result (default: success) */
@@ -532,6 +536,7 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
     viewedSplashScreens = ["onboarding-wizard-v1"],
     providersList = [],
     serverAuthSessions: initialServerAuthSessions = [],
+    apiServerStatus,
     onProjectRemove,
     nameGenerationResult,
     backgroundProcesses = new Map<string, MockBackgroundProcess[]>(),
@@ -936,6 +941,21 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
       getLaunchProject: () => Promise.resolve(null),
       getSshHost: () => Promise.resolve(null),
       setSshHost: () => Promise.resolve(undefined),
+      getApiServerStatus: () =>
+        Promise.resolve(
+          apiServerStatus ?? {
+            running: false,
+            baseUrl: null,
+            bindHost: null,
+            port: null,
+            networkBaseUrls: [],
+            tailscaleBindHosts: [],
+            token: null,
+            configuredBindHost: null,
+            configuredPort: null,
+            configuredServeWebUi: false,
+          }
+        ),
     },
     serverAuth: {
       listSessions: () =>
@@ -2051,6 +2071,22 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
           return Promise.resolve({ success: true as const, data: undefined });
         },
       },
+      idleCleanup: {
+        get: ({ projectPath }: { projectPath: string }) => {
+          const project = projects.get(projectPath);
+          return Promise.resolve({
+            hours: project?.idleCleanupHours ?? null,
+            mode: resolveWorktreeCleanupMode(project?.worktreeCleanupMode),
+          });
+        },
+        set: (input: Parameters<APIClient["projects"]["idleCleanup"]["set"]>[0]) => {
+          const project = projects.get(input.projectPath);
+          if (!project) return Promise.resolve({ success: false, error: "Project not found" });
+          project.idleCleanupHours = input.hours;
+          project.worktreeCleanupMode = input.mode;
+          return Promise.resolve({ success: true, data: undefined });
+        },
+      },
       idleCompaction: {
         get: (input: { projectPath: string }) =>
           Promise.resolve({ hours: options.idleCompactionHours?.get(input.projectPath) ?? null }),
@@ -2078,6 +2114,8 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
       preflightArchive: () => Promise.resolve({ success: true, data: { kind: "ready" as const } }),
       archive: () => Promise.resolve({ success: true }),
       unarchive: () => Promise.resolve({ success: true }),
+      runCleanup: () => Promise.resolve({ success: true, data: { ran: false, skipped: true } }),
+      getStorageStatuses: () => Promise.resolve({}),
       // Goal mocks: storybook stories don't drive lifecycle, but mounted
       // settings/right-sidebar goal surfaces read current goal state.
       getGoal: () => Promise.resolve({ goal: null }),

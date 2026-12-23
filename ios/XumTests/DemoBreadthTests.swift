@@ -34,8 +34,8 @@ struct DemoBreadthTests {
 
     @Test func aNewChatTakesItsFirstMessageAndIsNamedAfterIt() async throws {
         let (app, list, seen) = try await entered()
-        let id = try await app.createWorkspace(projectPath: project, runtimeConfig: ["type": "local"], trunk: "main", message: "Add a health check endpoint",
-                                               model: app.defaultModel, agentId: "exec", thinking: .medium)
+        let id = try await app.createWorkspace(projectPath: project, runtimeConfig: ["type": "local"], trunk: "main", send: .init(message: "Add a health check endpoint",
+                                               model: app.defaultModel, agentId: "exec", thinking: .medium))
         let chat = try #require(app.chatStore(id))
         await demoWait { chat.caughtUp && !chat.isStreaming && chat.messages.count == 2 && list.workspace(id)?.title != nil }
         #expect(chat.messages.map(\.role) == [.user, .assistant])
@@ -48,12 +48,28 @@ struct DemoBreadthTests {
         let listed = try await #require(app.servers.currentClient).call("projects/list").array?.first { $0[0]?.string == project }?[1]
         #expect(listed?["workspaces"]?.array?.contains { $0["id"]?.string == id && $0["path"]?.string == project } == true)
 
-        let scratch = try await app.createScratch(projectPath: nil, message: "Explain token buckets", model: app.defaultModel, agentId: "exec", thinking: .medium)
+        let scratch = try await app.createScratch(send: .init(message: "Explain token buckets", model: app.defaultModel, agentId: "exec", thinking: .medium))
         let scratchChat = try #require(app.chatStore(scratch))
         await demoWait { scratchChat.caughtUp && !scratchChat.isStreaming && scratchChat.messages.count == 2 }
         #expect(list.workspace(scratch)?.isScratch == true)
         #expect(list.workspace(scratch)?.title == "Explain token buckets")
         #expect(seen.all.isEmpty)
+    }
+
+    @Test func pinnedChatsMoveThroughTheMetadataStreamAndStayMovedOnRefresh() async throws {
+        let (app, list, seen) = try await entered()
+        let second = "9d03f6a1be"
+        try await list.actions.setPinned(second, true)
+        await demoWait { list.workspace(second)?.isPinned == true }
+        try await list.reorderPinned([second, workspaceId])
+        func pins() -> [String] {
+            list.listSections.first { $0.projectPath == project }?.items.filter(\.isPinned).map(\.id) ?? []
+        }
+        await demoWait { pins().first == second }
+        #expect(pins() == [second, workspaceId])
+        await list.refresh()
+        #expect(pins() == [second, workspaceId])
+        #expect(app.list === list && seen.all.isEmpty)
     }
 
     @Test func renamePinArchiveForkAndRemoveReachTheList() async throws {
@@ -82,10 +98,21 @@ struct DemoBreadthTests {
         guard case .archived = try await actions.archive("2e6fb04d93") else { Issue.record("not archived"); return }
         await demoWait { list.workspace("2e6fb04d93") == nil }
         #expect(list.workspace("2e6fb04d93") == nil)
-        #expect(Set(try await actions.listArchived().map(\.id)) == ["2e6fb04d93", "a91c0e55d7"])
+        let archived = try await actions.listArchived()
+        #expect(Set(archived.map(\.id)) == ["2e6fb04d93", "a91c0e55d7"])
+        let kept = try #require(archived.first { $0.canRunCleanup })
+        let storage = try await actions.storageStatuses(archived)
+        guard case let .measured(allocated?, _, owned?, shared?, _)? = storage[kept.id] else {
+            Issue.record("Kept checkout has no measured storage breakdown")
+            return
+        }
+        #expect(allocated == owned + shared)
+        #expect(try await actions.runCleanup(kept.id) == .skipped)
+        #expect(try await actions.storageStatuses(try await actions.listArchived()) == storage)
         try await actions.unarchive("a91c0e55d7")
         await demoWait { list.workspace("a91c0e55d7") != nil }
         #expect(list.workspace("a91c0e55d7")?.isArchived == false)
+        await #expect(throws: APIError.self) { try await actions.runCleanup(kept.id) }
         #expect(try await actions.listArchived().map(\.id) == ["2e6fb04d93"])
 
         let removed = try await actions.remove(fork.id)
@@ -114,7 +141,7 @@ struct DemoBreadthTests {
         let chat = try #require(app.chatStore(side.id))
         await demoWait { chat.caughtUp }
         #expect(chat.messages.count == mainMessages.count)
-        try await chat.send("Why a token bucket?", model: app.defaultModel, agentId: "exec", thinking: .medium)
+        try await chat.send("Why a token bucket?", options: ["model": .string(app.defaultModel), "agentId": "exec", "thinkingLevel": "medium"])
         await demoWait { !chat.isStreaming && chat.messages.count == mainMessages.count + 2 }
         #expect(chat.messages.last?.role == .assistant && chat.messages.last?.text.isEmpty == false)
 
@@ -155,8 +182,8 @@ struct DemoBreadthTests {
         await info.setExcluded([PostCompactionState.fileItem("src/server/routes.ts")], true)
         await info.loadPostCompaction()
         #expect(info.postCompaction?.excluded == ["file:src/server/routes.ts"] && info.postCompactionError == nil)
-        await info.loadArtifacts()
-        #expect(info.artifactsUnavailable?.contains("Artifacts experiment") == true)
+        await info.artifacts.load()
+        #expect(info.artifacts.unavailable?.contains("Artifacts experiment") == true)
 
         let timing = Task { await info.followTiming() }
         await demoWait { info.timing != nil }
@@ -279,6 +306,26 @@ struct DemoBreadthTests {
 
     // MARK: - Settings
 
+    @Test func cleanupIsPerProjectAndRejectedWritesLeaveThePolicyIntact() async throws {
+        let client = demoClient()
+        func read(_ path: String) async throws -> JSONValue {
+            let request = CompactionSettings.getIdleCleanup(path)
+            return try await client.call(request.procedure, request.body)
+        }
+        #expect(try await read(project) == ["mode": "manual", "hours": .null])
+        let policy: JSONValue = ["projectPath": .string(project), "mode": "idle", "hours": 12]
+        try await client.call("projects/idleCleanup/set", policy)
+        #expect(try await read("/home/demo/src/tidepool-web") == ["mode": "manual", "hours": .null])
+        for hours: JSONValue in [0, .number(1.5), 721] {
+            #expect(await refused(client, "projects/idleCleanup/set", policy.setting("hours", hours)) != nil)
+        }
+        #expect(await refused(client, "projects/idleCleanup/set", policy.setting("mode", "auto")) != nil)
+        #expect(try await read(project) == ["mode": "idle", "hours": 12])
+        let setting = try CompactionSettings.setIdleCleanup(project, hours: 12, mode: .onArchive)
+        try await client.call(setting.procedure, setting.body)
+        #expect(try await read(project) == ["mode": "on-archive", "hours": 12])
+    }
+
     @Test func everySettingsWriteReadsBack() async throws {
         let demo = DemoServer(pace: .instant)
         let client = demoClient(demo)
@@ -293,7 +340,8 @@ struct DemoBreadthTests {
         try await perform(SettingsCalls.preference(["appearance", "theme"], "dark"))
         try await perform(SettingsCalls.toggle(.keepScreenAwake, true))
         try await perform(SettingsCalls.experiment("memory", true))
-        var tasks = TaskSettings()
+        let initialTasks = try await config()["taskSettings"]
+        var tasks = TaskSettings(json: initialTasks)
         tasks.maxParallelAgentTasks = 8
         try await perform(SettingsCalls.taskSettings(tasks))
         try await perform(ModelCalls.setDefault("openai:gpt-6"))
@@ -306,6 +354,7 @@ struct DemoBreadthTests {
         #expect(saved["userPreferences"]?["appearance"]?["theme"]?.string == "dark")
         #expect(saved["keepScreenAwake"]?.bool == true && saved["experiments"]?["memory"]?.bool == true)
         #expect(saved["taskSettings"]?["maxParallelAgentTasks"]?.int == 8)
+        #expect(saved["taskSettings"]?["maxTaskNestingDepth"] == initialTasks?["maxTaskNestingDepth"])
         #expect(saved["defaultModel"]?.string == "openai:gpt-6" && saved["hiddenModels"] == ["anthropic:claude-haiku-5-5"])
         #expect(saved["heartbeatDefaultPrompt"]?.string == "Check in" && saved["heartbeatDefaultIntervalMs"]?.int == 600_000)
         #expect(saved["coderWorkspaceArchiveBehavior"]?.string == "delete" && saved["worktreeArchiveBehavior"]?.string == "snapshot")

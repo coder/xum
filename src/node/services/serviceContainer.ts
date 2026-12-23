@@ -18,6 +18,7 @@ import {
   STARTUP_HOUSEKEEPING_JOIN_TIMEOUT_MS,
   STARTUP_STEP_TIMEOUT_MS,
 } from "@/constants/terminationTimeouts";
+import { WorkspaceCliHost } from "@/node/orpc/workspaceCliHost";
 import type { CoreServices } from "@/node/services/coreServices";
 import type { DesktopWindowManager } from "@/desktop/desktopWindowManager";
 import type { ComputerUseService } from "@/node/services/computerUse/computerUseService";
@@ -60,6 +61,7 @@ import {
 import { createBackendCpuProfiler } from "@/node/services/perf/backendCpuProfiler";
 import { PerfCaptureService } from "@/node/services/perf/perfCaptureService";
 import { AgentResourceLimitsService } from "@/node/services/agentResourceLimits/agentResourceLimitsService";
+import { askUserQuestionManager } from "@/node/services/askUserQuestionManager";
 import { AgentSandboxService } from "@/node/services/agentSandbox/agentSandboxService";
 import { PerfReportService } from "@/node/services/perf/perfReportService";
 import type { WorkspaceMcpOverridesService } from "@/node/services/workspaceMcpOverridesService";
@@ -69,7 +71,10 @@ import type { HeartbeatService } from "@/node/services/heartbeatService";
 import type { AgentStatusService } from "@/node/services/agentStatusService";
 import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
 import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
-import type { IdleCompactionService } from "@/node/services/idleCompactionService";
+import type {
+  IdleCompactionService,
+  IdleCleanupService,
+} from "@/node/services/idleCompactionService";
 import type { IdleDispatcher } from "@/node/services/idleDispatcher";
 import type { CoderService } from "@/node/services/coderService";
 import type { SshPromptService } from "@/node/services/sshPromptService";
@@ -132,6 +137,7 @@ import {
   Heartbeat,
   History,
   IdleCompaction,
+  IdleCleanup,
   IdleDispatcherTag,
   InitStateManagerTag,
   Instructions,
@@ -299,10 +305,12 @@ export class ServiceContainer {
   public readonly desktopBridgeServer: DesktopBridgeServer;
   public readonly sshPromptService: SshPromptService;
   public readonly idleCompactionService: IdleCompactionService;
+  public readonly idleCleanupService: IdleCleanupService;
   public readonly idleDispatcher: IdleDispatcher;
   public readonly heartbeatService: HeartbeatService;
   public readonly agentStatusService: AgentStatusService;
   public readonly bashAiProxy: BashAiProxyService;
+  public readonly workspaceCli: WorkspaceCliHost;
   public readonly xumToolBridge: XumToolBridgeService;
   // Shared between initializeCore() and runStartupHousekeeping() so the completion log still
   // reports every step and the total wall time from the start of core init.
@@ -318,6 +326,9 @@ export class ServiceContainer {
   // housekeeping and the periodic services must not overlap the recovery transitions.
   private taskRecoverySettled: Promise<void> = Promise.resolve();
 
+  private readonly questionChangeListener = (workspaceId: string): void => {
+    void this.workspaceService.emitPendingQuestionActivity(workspaceId);
+  };
   /**
    * The in-flight (or completed) `dispose()` teardown. Every caller shares it,
    * so a concurrent or repeated dispose() (the desktop's two before-quit
@@ -366,6 +377,8 @@ export class ServiceContainer {
     this.streamManager = get(StreamManagerTag);
     this.initStateManager = get(InitStateManagerTag);
     this.workspaceService = get(Workspace);
+    // The sidebar shows a waiting question of every workspace, not only of the open chat.
+    askUserQuestionManager.onPendingChange = this.questionChangeListener;
     this.taskService = get(Task);
     this.workspaceTurnManager = get(WorkspaceTurnManagerTag);
     this.providerService = get(Provider);
@@ -418,11 +431,24 @@ export class ServiceContainer {
     this.desktopBridgeServer = get(DesktopBridgeServerTag);
     this.sshPromptService = get(SshPrompt);
     this.idleCompactionService = get(IdleCompaction);
+    this.idleCleanupService = get(IdleCleanup);
     this.idleDispatcher = get(IdleDispatcherTag);
     this.heartbeatService = get(Heartbeat);
     this.agentStatusService = get(AgentStatus);
     this.bashAiProxy = get(BashAiProxy);
     this.xumToolBridge = get(XumToolBridge);
+    this.workspaceCli = new WorkspaceCliHost(
+      {
+        config: this.config,
+        historyService: this.historyService,
+        workspaceService: this.workspaceService,
+        aiService: this.aiService,
+        initStateManager: this.initStateManager,
+        taskService: this.taskService,
+      },
+      this.xumToolBridge,
+      this.serverService
+    );
     assert(
       new Set(this.startupCoreSteps.map((step) => step.name)).size === this.startupCoreSteps.length,
       "startupCoreSteps names must be unique (they key stepDurationsMs)"
@@ -686,6 +712,11 @@ export class ServiceContainer {
     this.startupStepDurationsMs["idleCompactionService.start"] =
       Date.now() - idleCompactionStartedAt;
 
+    const idleCleanupStartedAt = Date.now();
+    // Start idle cleanup checker (archived kept worktrees, per-project opt-in)
+    this.idleCleanupService.startIdleCleanup();
+    this.startupStepDurationsMs["idleCleanupService.start"] = Date.now() - idleCleanupStartedAt;
+
     const heartbeatStartedAt = Date.now();
     this.heartbeatService.start();
     this.startupStepDurationsMs["heartbeatService.start"] = Date.now() - heartbeatStartedAt;
@@ -774,6 +805,7 @@ export class ServiceContainer {
       // The runtime's built service context, consumed by Effect-native oRPC
       // handlers (`yield* MemoryMeta`; see src/node/orpc/effectContext.ts).
       "effect/context": this.runtime.context,
+      workspaceCli: this.workspaceCli,
       workflowRuntimeFactory: this.workflowRuntimeFactory,
       config: this.config,
       sessionLocator: this.sessionLocator,
@@ -861,8 +893,10 @@ export class ServiceContainer {
     // Not the agent sandbox: the desktop runs this alongside dispose(), which stops srt only once
     // the supervised fibers (sandboxed tool calls among them) have ended.
     this.idleCompactionService.stop();
+    this.idleCleanupService.stopIdleCleanup();
     await this.browserBridgeServer.stop();
     await this.bashAiProxy.stop();
+    await this.workspaceCli.stop();
     await this.xumToolBridge.stop();
     this.browserSessionStateHub.dispose();
     this.browserBridgeTokenManager.dispose();
@@ -989,6 +1023,10 @@ export class ServiceContainer {
     // abort nor the join, so latch every session before the wait: nothing may start a stream inside
     // it, and nothing may dispatch through the provider/runtime services torn down below.
     shutdownStep("serverService.beginShutdown", () => this.serverService.beginShutdown());
+    // Only this container's own listener: a newer container in this process may hold the slot.
+    if (askUserQuestionManager.onPendingChange === this.questionChangeListener) {
+      askUserQuestionManager.onPendingChange = null;
+    }
     shutdownStep("workspaceService.beginShutdown", () => this.workspaceService.beginShutdown());
     shutdownStep("terminalService.beginShutdown", () => this.terminalService.beginShutdown());
     shutdownStep("projectService.beginShutdown", () => this.projectService.beginShutdown());
@@ -1069,6 +1107,7 @@ export class ServiceContainer {
       this.backgroundProcessManager.terminateAll()
     );
     // After the processes end (a clean shutdown closes the bridge last).
+    await shutdownStep("workspaceCli.stop", () => this.workspaceCli.stop());
     await shutdownStep("xumToolBridge.stop", () => this.xumToolBridge.stop());
     await shutdownStep("timelineService.flush", () => this.timelineService.flush());
     // The policy is process-wide: a later container in this process starts durable.

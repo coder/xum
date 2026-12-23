@@ -34,6 +34,7 @@ import {
   BASH_ONLY_SUBAGENT_WAIT_ADVICE,
   BASH_ONLY_WAIT_ADVICE,
   BashInternalArgsSchema,
+  bashMonitorError,
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
 import { toBashTaskId } from "./taskId";
@@ -1349,21 +1350,18 @@ const NO_BASH_BRIDGE: BashBridgeExec = {
   takeResultCalls: () => [],
 };
 
-/**
- * The `xum tool` bridge of one bash call: its own token and the shim. Without a bridge bash runs
- * as it always did. With one, the call never gets the instance API token, even when no token
- * could be minted for it. A call the agent sandbox confines gets no token: every process it
- * starts (a repository's test script included) would hold the token and could call MCP and Xum
- * tools that the sandbox exists to keep from it.
- */
+/** A confined command must not receive workspace access. Even when the workspace CLI is
+ * unavailable, never give a bridged call the instance API token. */
 async function openBashBridge(
   bridge: BashCallBridge | undefined,
   toolCallId: string | undefined,
-  sandboxed: boolean
+  sandboxed: boolean,
+  startsInBackground: boolean
 ): Promise<BashBridgeExec> {
   if (bridge === undefined) return NO_BASH_BRIDGE;
   const unset = { unsetHostEnv: SERVER_AUTH_TOKEN_ENV_NAMES };
-  const grant = toolCallId && !sandboxed ? await bridge.openCall(toolCallId) : null;
+  const grant =
+    toolCallId && !sandboxed ? await bridge.openCall(toolCallId, startsInBackground) : null;
   if (grant === null) return { ...NO_BASH_BRIDGE, execOptions: unset };
   return {
     env: grant.env,
@@ -1541,8 +1539,13 @@ async function backgroundStartedOutput(
         error: `Durable watcher "${plan.watcher}" could not be saved, so its run was stopped. Try again.`,
       };
     }
+    const watcherId = toWatcherTaskId(plan.watcher);
+    const stop =
+      config.bashVariant === "bashOnly"
+        ? `job ID ${watcherId}; xum tool job_stop --job_ids ${shellQuote(watcherId)}`
+        : `task ID ${watcherId}; task_stop`;
     return {
-      output: `${started}\nDurable watcher "${plan.watcher}" saved (task ID ${toWatcherTaskId(plan.watcher)}; task_stop ends it). Matching lines will wake this workspace; Xum restarts the script after an exit or a Xum restart.`,
+      output: `${started}\nDurable watcher "${plan.watcher}" saved (${stop} ends it). Matching lines will wake this workspace; Xum restarts the script after an exit or a Xum restart.`,
     };
   }
   return {
@@ -1616,9 +1619,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         outside_sandbox_reason,
         async_after_ms,
       } = args;
-      // A bash-only call: no default deadline, moves to the background after async_after_ms, and
-      // wakes its owner when it exits. Read from the view the call runs with, so a hook's rewrite
-      // decides.
+      // Use the post-hook input so a hook can change the call's background behavior.
       const bashOnlyCall = async_after_ms != null;
       // Validate script input
 
@@ -1653,17 +1654,17 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         ? "Rewrote `>nul`/`2>nul` → `/dev/null` (bash tool runs in bash; use `/dev/null` to discard output)."
         : undefined;
 
-      // Handle explicit background execution (run_in_background=true)
       const withNotice = (result: BashToolResult): BashToolResult =>
         addNoticeToBashToolResult(
           addNoticeToBashToolResult(result, nulRedirectNote),
           fileReadNotice
         );
 
-      if (monitor != null && !args.run_in_background) {
+      const monitorError = bashMonitorError(args);
+      if (monitorError) {
         return withNotice({
           success: false,
-          error: "monitor requires run_in_background=true",
+          error: monitorError,
           exitCode: -1,
           wall_duration_ms: 0,
         });
@@ -1705,10 +1706,12 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         });
       }
 
+      const startsInBackground = bashStartsInBackground(args);
       const bridge = await openBashBridge(
         config.xumToolBridge,
         toolCallId,
-        confinedBySandbox(config, approval)
+        confinedBySandbox(config, approval),
+        startsInBackground
       );
       // Each result from here on is the one the model gets, at the foreground end or the move to
       // the background: it takes the `xum tool` calls that ended so far (bashResultCalls.ts).
@@ -1721,7 +1724,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         ...bridge.env,
       };
 
-      if (bashStartsInBackground(args)) {
+      if (startsInBackground) {
         if (!config.workspaceId || !config.backgroundProcessManager || !config.runtime) {
           return withResult({
             success: false,
@@ -1773,7 +1776,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             displayName: safeDisplayName,
             isForeground: false, // Explicit background
             monitor: plan.config,
-            exitWake: bashOnlyCall,
+            exitWake: bashOnlyCall && plan.config == null,
             delegatedWork: config.delegatedWork === true,
             workspaceTurnHandleId: config.workspaceTurnHandleId,
             timeoutSecs: plan.timeoutSecs,
@@ -2240,7 +2243,7 @@ ${scriptWithEnv}`;
                 // The wake names the host-local log for the model's bash to read, so only a
                 // command that runs on this host gets one (bash-only runs on local runtimes).
                 const exitWake = bashOnlyCall && execStream.localProcess != null;
-                config.backgroundProcessManager.registerMigratedProcess(
+                await config.backgroundProcessManager.registerMigratedProcess(
                   migrateResult.handle,
                   processId,
                   config.workspaceId,

@@ -489,7 +489,7 @@ export async function unpinFile(
 
 export async function readPinnedFile(
   context: ArtifactsContext,
-  input: { workspaceId: string; path: string }
+  input: { workspaceId: string; path: string; downloadChunk?: number | null }
 ): Promise<ArtifactReadOutcome> {
   assertArtifactsEnabled(context);
   const location = await resolveForPinned(context, input.workspaceId);
@@ -500,7 +500,7 @@ export async function readPinnedFile(
   if (!pinned.includes(input.path)) {
     return { success: false, error: `File is not pinned: ${input.path}` };
   }
-  const options = PINNED_READ_OPTIONS;
+  const options = { ...PINNED_READ_OPTIONS, downloadChunk: input.downloadChunk };
   const { root, relPath } = pinTarget(location, input.path);
   if (location.kind === "runtime") {
     try {
@@ -520,12 +520,10 @@ export async function readPinnedFile(
   }
   return toArtifactReadOutcome(
     input.path,
-    await readArtifactBytesFromDir(
-      await realHostRoot(root),
-      relPath,
-      MAX_ARTIFACT_READ_BYTES,
-      hostReadOptions(location)
-    ),
+    await readArtifactBytesFromDir(await realHostRoot(root), relPath, MAX_ARTIFACT_READ_BYTES, {
+      ...hostReadOptions(location),
+      downloadChunk: input.downloadChunk,
+    }),
     MAX_ARTIFACT_READ_BYTES
   );
 }

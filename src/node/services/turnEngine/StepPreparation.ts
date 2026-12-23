@@ -51,6 +51,7 @@ import type {
   ProviderRequest,
   StreamRequestConfig,
 } from "@/node/services/turnEngine/ProviderRequest";
+import { stepCostUsd } from "@/node/services/turnEngine/UsageLedger";
 import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
 import { extractToolMediaAsUserMessagesFromModelMessages } from "@/node/utils/messages/extractToolMediaAsUserMessagesFromModelMessages";
 import { neutralizeAgentEnvelopeLookalikesInModelToolParts } from "@/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider";
@@ -339,6 +340,23 @@ export function isFirstTurnRequest(
   stepNumber: number
 ): boolean {
   return stepTracker != null && stepNumber === 0 && !stepTracker.providerRequestPrepared;
+}
+
+/**
+ * The streamText callback that prices each step before its tools run; none without a listener.
+ * The request names the attempt's own model: a fallback's steps can start before the stream info
+ * adopts it.
+ */
+function reportStepCosts(
+  request: Pick<StreamRequestConfig, "stepCosts" | "modelString" | "budgetMetadataModel">
+): Pick<Parameters<typeof streamText<ToolSet>>[0], "onLanguageModelCallEnd"> {
+  const { stepCosts, modelString, budgetMetadataModel } = request;
+  if (stepCosts == null) return {};
+  stepCosts.attemptStarted();
+  return {
+    onLanguageModelCallEnd: (step) =>
+      stepCosts.modelCallEnded(stepCostUsd(step, modelString, budgetMetadataModel)),
+  };
 }
 
 /** What one streamText call's prepareStep reads, and the replay boundary its steps advance. */
@@ -803,6 +821,7 @@ export class StepPreparation {
       abortSignal: abortController.signal,
       prepareStep: (step) => this.prepareStepMessages(context, step),
       onChunk: request.onChunk,
+      ...reportStepCosts(request),
       tools: agentToolsDisabled ? undefined : request.tools,
       experimental_transform: summarizeInvalidToolInputErrors(),
       stopWhen: this.deps.createStopWhenCondition(request, stepTracker, abortController.signal),

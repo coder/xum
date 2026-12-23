@@ -56,8 +56,44 @@ struct StepCardsTests {
         #expect(rowHeight(streaming) == rowHeight(call("bash", .running, input: ["script": "echo step"])))
     }
 
-    @Test func detailOpensOnTheTabThatHasContent() {
-        #expect(StepTab.tabs(for: "bash").first == .output)
+    @Test func longCommandsKeepOnlyTheFirstLineInTheSummaryAndPreserveTheFullScript() {
+        let script = "echo start\n" + String(repeating: "  echo 'a long command'\n", count: 500) + "echo end\n"
+        for key in ["script", "command"] {
+            let tool = call("bash", input: .object([key: .string(script)]))
+            #expect(ToolMeta.summary(tool) == "echo start")
+            #expect(StepText.command(tool) == script)
+        }
+    }
+
+    @MainActor
+    @Test(arguments: [375, 660])
+    func longCommandsLeaveRoomToReadAndScrollOutput(width: Int) async throws {
+        let script = String(repeating: "grep -n error build.log | head -50\n", count: 30)
+        let output = String(repeating: String(repeating: "diagnostic ", count: 30) + "\n", count: 50)
+        let tool = call("bash", input: ["script": .string(script)], output: ["output": .string(output), "exitCode": 0])
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: width, height: 600)
+        let host = UIHostingController(rootView: ToolDetailSheet(tool: tool).dynamicTypeSize(.large))
+        host.safeAreaRegions = []
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        await Task.yield()
+        host.view.layoutIfNeeded()
+        func scrollView(in view: UIView) -> UIScrollView? {
+            if let scroll = view as? UIScrollView { return scroll }
+            return view.subviews.lazy.compactMap(scrollView).first
+        }
+        let scroll = try #require(scrollView(in: host.view))
+        #expect(scroll.bounds.height >= window.bounds.height / 2)
+        #expect(scroll.contentSize.height > scroll.bounds.height)
+        #expect(scroll.contentSize.width <= scroll.bounds.width + 1)
+    }
+
+    @Test func detailTabsFollowToolOrder() {
+        #expect(StepTab.tabs(for: "bash") == [.command, .output, .call])
         #expect(StepTab.tabs(for: "file_edit_insert") == [.diff, .file, .call])
         #expect(StepTab.tabs(for: "file_read") == [.file, .call])
         #expect(StepTab.tabs(for: "web_fetch") == [.result, .call])

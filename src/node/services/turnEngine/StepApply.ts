@@ -355,7 +355,7 @@ export interface StepApplyDeps {
 
 /**
  * A tool output as the row keeps it: what the turn sent for it, so the next turn's rebuild
- * repeats those bytes (prompt-cache prefix, requestPrefixParity.oracle.ts).
+ * repeats those bytes (prompt-cache prefix, requestPrefixParity.tear.test.ts).
  * - `undefined` went out as JSON null (the AI SDK's toJSONValue). A part without an output is no
  *   readable row (isReadableHistoryMessage), so the whole assistant row vanished from every later
  *   request.
@@ -537,7 +537,7 @@ export class StepApply {
         this.recordStepUsage(workspaceId, streamInfo, intent.usage, intent.providerMetadata);
         return undefined;
       case "RecordInFlightUsage":
-        return this.deps.usageLedger.recordInFlight(workspaceId, streamInfo);
+        return this.recordInFlightUsage(workspaceId, streamInfo);
       case "FlushPartialWrite":
         return this.deps.flushPartialWrite(workspaceId, streamInfo);
       case "Fail":
@@ -634,6 +634,12 @@ export class StepApply {
     });
     streamInfo.currentStepStartIndex = streamInfo.parts.length;
     this.deps.turnEvents.emitTurnEvent(usageEvent);
+  }
+
+  private recordInFlightUsage(workspaceId: WorkspaceId, streamInfo: StepStream): Promise<void> {
+    const recorded = this.deps.usageLedger.recordInFlight(workspaceId, streamInfo);
+    const stepCosts = streamInfo.request.stepCosts;
+    return stepCosts == null ? recorded : recorded.then(() => stepCosts.stepRecorded());
   }
 
   private updateReasoningPart(

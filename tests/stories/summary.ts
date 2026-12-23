@@ -5,9 +5,8 @@
  *   (renderMarkdownReport) of every story job (`tests/stories/.e2e/stories-*`), Electron story
  *   job (`tests/stories/.e2e/stories-electron-*`) and agent-repros job
  *   (`tests/bugbash/.e2e/agent-repros-*`), each with its spend from `<job>.spend.json`
- *   (launch.ts) under its headline. The PR comment (prComment.ts) is this same page, so the job
- *   summary looks like it (the user's pick). A missing or broken report gives a headline that
- *   says so: the summary runs after a failed run too, and must show what is there.
+ *   (launch.ts) under its headline. A missing or broken report gives a headline that says so: the
+ *   summary runs after a failed run too, and must show what is there.
  * - `--next-seed <dir>` replaces `<dir>` with the replay caches (`<job>/cache/*.json`) of the
  *   newest web story job and the newest Electron story job that recorded one, so the next run
  *   replays them. Both jobs start from the one seed (seedCacheDir copies it into each cache), so
@@ -18,9 +17,6 @@
  * - `--upstream-fault` decides the lane's one retry: exit 0 only when a job failed and every
  *   failed job's proxy record (`<job>.proxy.jsonl`, launch.ts) holds a provider 5xx, else exit 1.
  *   It prints one line that says why.
- *
- * No import beyond node, the repo and e2e: CI runs it with plain bun, and the PR comment job
- * installs with no lifecycle scripts (pr.yml stories-pr-comment).
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -35,8 +31,7 @@ import {
 import { UNREACHABLE } from "../bugbash/sandbox/proxy";
 
 /**
- * Where make test-stories puts each job's output folder; the story kinds record a cache. The
- * `project` is the job's e2e project (its config's folder), which the report's paths start at.
+ * Where make test-stories puts each job's output folder; the story kinds record a cache.
  */
 const JOB_KINDS = [
   {
@@ -45,21 +40,18 @@ const JOB_KINDS = [
     not: "stories-electron-",
     cache: true,
     label: "stories",
-    project: "tests/stories",
   },
   {
     dir: "tests/stories/.e2e",
     prefix: "stories-electron-",
     cache: true,
     label: "Electron stories",
-    project: "tests/stories",
   },
   {
     dir: "tests/bugbash/.e2e",
     prefix: "agent-repros-",
     cache: false,
     label: "agent repros",
-    project: "tests/bugbash",
   },
 ] as const;
 type JobKind = (typeof JOB_KINDS)[number];
@@ -111,25 +103,6 @@ function readJson(file: string): { value: unknown } | { problem: string } {
   }
 }
 
-/** What a job's page links to and names. prComment.ts passes the links, the job summary none. */
-export interface PageOptions {
-  /** The lane's model (BUGBASH_MODEL), named in each page's title: "stories (Haiku)". */
-  model?: string;
-  /** Where the run's artifacts are (the run page's #artifacts): each evidence link goes there. */
-  artifactsUrl?: string;
-  /** A link to a line of a file at the tested commit, the path from the checkout root. */
-  sourceUrl?: (file: string, line: number) => string;
-}
-
-/** One job's part of the page: the e2e page with our spend line under its headline. */
-export interface JobSection {
-  passed: boolean;
-  /** The headline, e2e's spend line and ours: what a passing job folds to. */
-  head: string;
-  /** The rest of the e2e page: the failures, the folds and the footer. */
-  rest: string;
-}
-
 /** "Haiku" for anthropic:claude-haiku-5-5; the model name for a model of another family. */
 function modelLabel(model: string): string {
   const family = /haiku|sonnet|opus/i.exec(model)?.[0];
@@ -137,10 +110,6 @@ function modelLabel(model: string): string {
   return model.replace(/^[^:]*:/, "");
 }
 
-/**
- * The job's spend from `<job>.spend.json` (launch.ts): the proxy ledger, at list price. e2e's
- * own spend line shows no cost for these jobs (their reports carry no estimatedCostUsd).
- */
 /**
  * Untrusted text as one inline code span: GitHub renders no link, mention or markup inside it.
  * The fence is one backtick longer than the longest run in the text, so the text cannot close it.
@@ -153,11 +122,15 @@ function codeSpan(text: string): string {
   return `${fence}${pad}${flat}${pad}${fence}`;
 }
 
+/**
+ * The job's spend from `<job>.spend.json` (launch.ts): the proxy ledger, at list price. e2e's
+ * own spend line shows no cost for these jobs (their reports carry no estimatedCostUsd).
+ */
 function spendLine(folder: string): string {
   const read = readJson(`${folder}.spend.json`);
   const spend = "value" in read ? obj(read.value) : undefined;
-  // spend.json comes back from the sandbox, so a PR run controls its text: only numbers and
-  // code spans reach the comment (Phase 4 advisor review of #7140).
+  // spend.json comes back from the sandbox, so a job controls its text: only numbers and
+  // code spans reach the page (Phase 4 advisor review of #7140).
   if (spend == null)
     return `Spend: no record (spend.json ${"problem" in read ? codeSpan(read.problem) : "is not an object"})`;
   const usd = (v: unknown) => `$${(num(v) ?? 0).toFixed(2)}`;
@@ -171,92 +144,41 @@ function spendLine(folder: string): string {
 type Report = Parameters<typeof renderMarkdownReport>[0];
 
 /** One job's section: the e2e page of its report.json, or a headline that says what is wrong. */
-function jobSection(folder: string, kind: JobKind, options: PageOptions): JobSection {
-  const title = options.model ? `${kind.label} (${modelLabel(options.model)})` : kind.label;
+function jobSection(folder: string, kind: JobKind, model?: string): string {
+  const title = model ? `${kind.label} (${modelLabel(model)})` : kind.label;
   const spend = spendLine(folder);
-  const broken = (problem: string): JobSection => ({
-    passed: false,
-    head: `### 🔴 e2e ${title}: report.json ${problem}\n${spend}`,
-    rest: "",
-  });
+  const broken = (problem: string) => `### 🔴 e2e ${title}: report.json ${problem}\n${spend}\n`;
   const read = readJson(path.join(folder, "report.json"));
   if ("problem" in read) return broken(read.problem);
   const report = obj(read.value);
   const run = obj(report?.run);
   if (report?.schemaVersion !== "report-1" || !Array.isArray(run?.results))
     return broken("is not an e2e report-1 document");
-  const sourceUrl = options.sourceUrl;
   let page: string;
   try {
-    page = renderMarkdownReport(report as unknown as Report, {
-      title,
-      artifactsUrl: options.artifactsUrl,
-      // The report's files are relative to the e2e project (the config's folder).
-      sourceUrl:
-        sourceUrl && ((file, line) => sourceUrl(path.posix.join(kind.project, file), line)),
-    });
+    page = renderMarkdownReport(report as unknown as Report, { title });
   } catch {
     // The file is the job's output, made in the sandbox: a shape e2e cannot read is a broken job.
     return broken("could not be rendered");
   }
   // e2e's page opens with its head (the headline, then its spend line) and a blank line.
   const cut = page.indexOf("\n\n");
-  const head = cut === -1 ? page.trimEnd() : page.slice(0, cut);
-  const rest = cut === -1 ? "" : page.slice(cut + 2);
-  return { passed: run?.status === "passed", head: `${head}\n${spend}`, rest };
-}
-
-/** Each job's section, in JOB_KINDS order (the order make test-stories runs them), oldest first. */
-export function jobSections(root: string, options: PageOptions = {}): JobSection[] {
-  return JOB_KINDS.flatMap((kind) =>
-    jobFolders(root, kind).map((folder) => jobSection(folder, kind, options))
-  );
+  if (cut === -1) return `${page.trimEnd()}\n${spend}\n`;
+  return `${page.slice(0, cut)}\n${spend}${page.slice(cut)}`;
 }
 
 export const NO_OUTPUT_NOTE =
   "No job left output: `make test-stories` stopped before its first job. See the run log.";
-export const CLIPPED_NOTE =
-  "_Clipped to fit a pull request comment: the full reports are in the run artifacts._";
-
-/** The first lines of `text` that fit in `max` characters with the note, its open folds closed. */
-function clip(text: string, max: number): string {
-  const lines = text.split("\n");
-  const render = (count: number) => {
-    const kept = lines.slice(0, count);
-    const tags = (tag: string) => kept.filter((line) => line.includes(tag)).length;
-    const unclosed = Math.max(0, tags("<details") - tags("</details>"));
-    return [...kept, ...Array<string>(unclosed).fill("</details>"), "", CLIPPED_NOTE].join("\n");
-  };
-  let count = 0;
-  let size = CLIPPED_NOTE.length + 2;
-  while (count < lines.length && size + lines[count].length + 1 <= max)
-    size += lines[count++].length + 1;
-  while (count > 0 && render(count).length > max) count--; // room for the closing tags
-  return render(count);
-}
 
 /**
- * The page of the jobs (jobSections), one section per job, at most `maxChars` long. The PR
- * comment (prComment.ts) and the job summary show this same page (the user's pick: one format
- * everywhere). Over the limit, passing jobs fold to their head first; then each other job's rest
- * gets an equal share and is clipped to it.
+ * The page of the jobs under `root`: a section per job, in JOB_KINDS order, oldest first. The
+ * titles name the lane's `model` (BUGBASH_MODEL): "stories (Haiku)".
  */
-export function storyPage(
-  sections: readonly JobSection[],
-  maxChars = Number.POSITIVE_INFINITY
-): string {
-  if (sections.length === 0) return `${NO_OUTPUT_NOTE}\n`;
-  const render = (parts: readonly JobSection[]) =>
-    parts.map((p) => (p.rest === "" ? `${p.head}\n` : `${p.head}\n\n${p.rest}`)).join("\n");
-  let parts = [...sections];
-  if (render(parts).length <= maxChars) return render(parts);
-  parts = parts.map((p) => (p.passed ? { ...p, rest: "" } : p));
-  if (render(parts).length <= maxChars) return render(parts);
-  const heads = render(parts.map((p) => ({ ...p, rest: "" }))).length;
-  const open = parts.filter((p) => p.rest !== "").length;
-  // Each rest adds a blank line before it and a newline after it.
-  const share = Math.floor((maxChars - heads) / open) - 2;
-  return render(parts.map((p) => (p.rest === "" ? p : { ...p, rest: `${clip(p.rest, share)}\n` })));
+export function storyPage(root: string, model?: string): string {
+  const sections = JOB_KINDS.flatMap((kind) =>
+    jobFolders(root, kind).map((folder) => jobSection(folder, kind, model))
+  );
+  return sections.length === 0 ? `${NO_OUTPUT_NOTE}\n` : sections.join("\n");
 }
 
 /**
@@ -407,7 +329,7 @@ if (import.meta.main) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   const args = process.argv.slice(2);
   if (args.length === 0) {
-    process.stdout.write(storyPage(jobSections(root, { model: process.env.BUGBASH_MODEL })));
+    process.stdout.write(storyPage(root, process.env.BUGBASH_MODEL));
   } else if (args.length === 2 && args[0] === "--next-seed") {
     const count = nextSeed(root, path.resolve(args[1]));
     console.error(

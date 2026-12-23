@@ -65,6 +65,15 @@ describe("partitionArchivedHistoryRows", () => {
     });
   });
 
+  test("does not fold independent CLI runs into their source for bulk deletion", () => {
+    expect(
+      partition([archived("source"), archived("run", { sourceWorkspaceId: "source" })])
+    ).toEqual({
+      rows: ["source", "run"],
+      folded: {},
+    });
+  });
+
   test("lists sub-agents whose parent is live or gone, so they stay restorable", () => {
     expect(
       partition(

@@ -490,7 +490,9 @@ export function isKimiK3Model(modelString: string): boolean {
  * same way in every id form while `claude-sonnet-5-5-foo` stays a different model.
  */
 const CLAUDE_ID_END = String.raw`(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}))?(?:-v\d+(?::\d+)?)?(?![\w-])`;
-const OPUS_OR_SONNET_5_5 = new RegExp(`claude-(?:opus|sonnet)-5-5${CLAUDE_ID_END}`);
+const OPUS_OR_SONNET_WITHOUT_DISABLED_THINKING = new RegExp(
+  `claude-(?:opus|sonnet)-5-[56]${CLAUDE_ID_END}`
+);
 const SONNET_5_5 = new RegExp(`claude-sonnet-5-5${CLAUDE_ID_END}`);
 
 /**
@@ -501,6 +503,10 @@ const SONNET_5_5 = new RegExp(`claude-sonnet-5-5${CLAUDE_ID_END}`);
  * adaptive mode when not specified'. Callers must either clamp "off" away via the
  * thinking policy or omit the `thinking` field entirely (letting the API default
  * to adaptive).
+ *
+ * Opus and Sonnet 5.6 require adaptive thinking. Unlike Sonnet 5.5, Sonnet 5.6
+ * rejects `between_tools` too.
+ * https://platform.claude.com/docs/en/models/sonnet-5-6/whats-new-sonnet-5-6
  *
  * Claude Opus 5.5 inherits this restriction (a documented breaking change from
  * Opus 5, which still accepts `disabled` at effort high or below): both
@@ -517,7 +523,10 @@ const SONNET_5_5 = new RegExp(`claude-sonnet-5-5${CLAUDE_ID_END}`);
  */
 export function anthropicRejectsDisabledThinking(modelString: string): boolean {
   const withoutPrefix = stripModelProviderPrefixes(modelString);
-  return /claude-(?:fable|mythos)-/.test(withoutPrefix) || OPUS_OR_SONNET_5_5.test(withoutPrefix);
+  return (
+    /claude-(?:fable|mythos)-/.test(withoutPrefix) ||
+    OPUS_OR_SONNET_WITHOUT_DISABLED_THINKING.test(withoutPrefix)
+  );
 }
 
 /**
@@ -568,7 +577,7 @@ export function anthropicSupportsBetweenToolsThinking(modelString: string): bool
  */
 export function anthropicBindsThinkingToPrefix(modelString: string): boolean {
   const withoutPrefix = stripModelProviderPrefixes(modelString);
-  return /claude-(?:opus-5-5|sonnet-5-5|haiku-5-5|fable-5-1|fable-5-2|mythos-5-1|mythos-5-2)(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}))?(?![\w-])/.test(
+  return /claude-(?:(?:opus|sonnet)-5-[56]|haiku-5-5|fable-5-1|fable-5-2|mythos-5-1|mythos-5-2)(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}))?(?![\w-])/.test(
     withoutPrefix
   );
 }

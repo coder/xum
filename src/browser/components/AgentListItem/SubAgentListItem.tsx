@@ -1,142 +1,118 @@
 import React from "react";
+import {
+  getConnectorEndX,
+  getParentRailX,
+  getSidebarArrowCenterX,
+} from "@/browser/components/sidebarItemLayout";
+import type { AgentRowRenderMeta } from "@/browser/utils/ui/workspaceFiltering";
 import { cn } from "@/common/lib/utils";
 
 interface SubAgentListItemProps {
-  connectorPosition: "single" | "middle" | "last";
-  connectorStartsAtParent: boolean;
-  sharedTrunkActiveThroughRow: boolean;
-  sharedTrunkActiveBelowRow: boolean;
-  ancestorTrunks: ReadonlyArray<{ left: number; active: boolean }>;
-  connectorRailX: number;
-  childStatusCenterX: number;
+  meta: AgentRowRenderMeta;
   isSelected: boolean;
-  isElbowActive: boolean;
   children: React.ReactNode;
 }
 
-function getConnectorElbowPath(opts: {
-  bendsRight: boolean;
-  width: number;
-  height: number;
-}): string {
-  const maxX = Math.max(0.5, opts.width - 0.5);
-  const maxY = Math.max(0.5, opts.height - 0.5);
-  const cornerX = Math.min(maxY, maxX);
+const CONNECTOR_TURN_SIZE_PX = 6;
+/** The rail to the nested rows starts below the arrow it belongs to. */
+const CHILD_RAIL_ARROW_GAP_PX = 9;
 
-  if (opts.bendsRight) {
-    return `M0.5 0.5 Q0.5 ${maxY} ${cornerX} ${maxY} H${maxX}`;
-  }
-
-  const leftCurveEndX = Math.max(0.5, maxX - cornerX);
-  return `M${maxX} 0.5 Q${maxX} ${maxY} ${leftCurveEndX} ${maxY} H0.5`;
+function getConnectorElbowPath(width: number): string {
+  const maxX = Math.max(0.5, width - 0.5);
+  const maxY = CONNECTOR_TURN_SIZE_PX - 0.5;
+  return `M0.5 0.5 Q0.5 ${maxY} ${Math.min(maxY, maxX)} ${maxY} H${maxX}`;
 }
 
+/** Draws a row's connectors: the branch from its parent's rail, and the rail to its own rows. */
 export function SubAgentListItem(props: SubAgentListItemProps) {
-  const connectorFillClass = props.isSelected ? "bg-border" : "bg-border-light";
-  const connectorBorderClass = props.isSelected ? "border-border" : "border-border-light";
+  const { meta } = props;
+  const fillClass = props.isSelected ? "bg-border" : "bg-border-light";
   const connectorColor = props.isSelected ? "var(--color-border)" : "var(--color-border-light)";
-  const connectorTurnSizePx = 6;
+  const getRailClasses = (isActive: boolean) =>
+    cn(fillClass, "absolute w-px", isActive && "subagent-connector-active");
 
-  // Middle rows must keep the vertical trunk passing through so the connector
-  // continues toward the next sub-agent sibling.
-  const showPassThroughSegment = props.connectorPosition === "middle";
-  const elbowLeft = Math.min(props.connectorRailX, props.childStatusCenterX);
-  const elbowWidth = Math.max(1, Math.abs(props.childStatusCenterX - props.connectorRailX));
-  const elbowBendsRight = props.childStatusCenterX >= props.connectorRailX;
+  const parentRailX = getParentRailX(meta.depth);
+  const elbowStyle = {
+    left: parentRailX,
+    width: getConnectorEndX(meta.depth, meta.isUnfolded != null) - parentRailX,
+  };
 
   return (
-    <div className="relative">
-      {props.ancestorTrunks.map((trunk, index) => (
-        <span
-          key={`ancestor-trunk-${index}-${trunk.left}`}
-          aria-hidden
-          data-testid="ancestor-trunk"
-          data-trunk-active={trunk.active}
-          className={cn(
-            connectorFillClass,
-            // Render one full-height trunk per continuing ancestor depth so
-            // nested rows stay visually connected to higher-level siblings.
-            "pointer-events-none absolute inset-y-0 z-10 w-px",
-            trunk.active && "subagent-connector-active"
-          )}
-          style={
-            {
-              left: trunk.left,
-              "--connector-color": connectorColor,
-            } as React.CSSProperties
-          }
-        />
-      ))}
+    <div
+      className="relative"
+      // Ctrl+J/K step from here while the open chat has no row of its own (workspaceDomNav.ts).
+      data-folds-selection={meta.foldedSelectionTitle != null ? "" : undefined}
+    >
       <div
         aria-hidden
         data-testid="subagent-connector"
         // Keep connectors above the row background so lines remain visible for
         // both selected and unselected sub-agent variants.
-        className="pointer-events-none absolute inset-y-0 right-0 left-0 z-10"
+        className="pointer-events-none absolute inset-0 z-10"
         style={{ "--connector-color": connectorColor } as React.CSSProperties}
       >
-        {/* The top segment is always rendered (every connectorPosition variant
-            needs it) to visually connect this row back to the parent. */}
-        <span
-          data-testid="subagent-connector-top-segment"
-          className={cn(
-            connectorFillClass,
-            // First siblings extend from the parent row center, while
-            // subsequent siblings continue from the previous row boundary to
-            // avoid overlapping duplicate trunk segments.
-            "absolute w-px",
-            props.connectorStartsAtParent ? "-top-1/2" : "top-0",
-            props.sharedTrunkActiveThroughRow && "subagent-connector-active"
-          )}
-          style={{
-            left: props.connectorRailX,
-            bottom: `calc(50% + ${connectorTurnSizePx}px)`,
-          }}
-        />
-        {showPassThroughSegment && (
+        {/* One full-height trunk per continuing ancestor, so nested rows stay visually
+            connected to higher-level siblings. */}
+        {meta.ancestorTrunks.map((trunk) => (
           <span
-            data-testid="subagent-connector-pass-through"
-            className={cn(
-              connectorFillClass,
-              "absolute bottom-0 w-px",
-              props.sharedTrunkActiveBelowRow && "subagent-connector-active"
-            )}
-            style={{
-              left: props.connectorRailX,
-              top: `calc(50% - ${connectorTurnSizePx}px)`,
-            }}
+            key={trunk.depth}
+            data-testid="ancestor-trunk"
+            data-trunk-active={trunk.active}
+            className={cn(getRailClasses(trunk.active), "inset-y-0")}
+            style={{ left: getParentRailX(trunk.depth) }}
           />
-        )}
-        {props.isElbowActive ? (
-          <svg
-            aria-hidden
-            data-testid="subagent-connector-elbow"
-            className="absolute top-1/2 h-[6px] -translate-y-full"
-            style={{ left: elbowLeft, width: elbowWidth }}
-            viewBox={`0 0 ${elbowWidth} ${connectorTurnSizePx}`}
-          >
-            <path
-              // Border dashes cannot animate their offset, so we draw the
-              // rounded elbow as an SVG path and animate stroke-dashoffset.
-              className="subagent-connector-elbow-active"
-              d={getConnectorElbowPath({
-                bendsRight: elbowBendsRight,
-                width: elbowWidth,
-                height: connectorTurnSizePx,
-              })}
+        ))}
+        {meta.rowKind === "subagent" && (
+          <>
+            <span
+              data-testid="subagent-connector-top-segment"
+              className={cn(getRailClasses(meta.sharedTrunkActiveThroughRow), "top-0")}
+              style={{ left: parentRailX, bottom: `calc(50% + ${CONNECTOR_TURN_SIZE_PX}px)` }}
             />
-          </svg>
-        ) : (
-          <span
-            data-testid="subagent-connector-elbow"
-            className={cn(
-              connectorBorderClass,
-              // Draw a rounded elbow instead of a hard 90-degree corner where the
-              // vertical connector turns into the sub-agent branch.
-              "absolute top-1/2 h-[6px] -translate-y-full border-b",
-              elbowBendsRight ? "rounded-bl-[6px] border-l" : "rounded-br-[6px] border-r"
+            {/* Middle rows keep the trunk passing through toward the next sibling. */}
+            {meta.connectorPosition === "middle" && (
+              <span
+                data-testid="subagent-connector-pass-through"
+                className={cn(getRailClasses(meta.sharedTrunkActiveBelowRow), "bottom-0")}
+                style={{ left: parentRailX, top: `calc(50% - ${CONNECTOR_TURN_SIZE_PX}px)` }}
+              />
             )}
-            style={{ left: elbowLeft, width: elbowWidth }}
+            {meta.isBranchActive ? (
+              <svg
+                data-testid="subagent-connector-elbow"
+                className="absolute top-1/2 h-[6px] -translate-y-full"
+                style={elbowStyle}
+                viewBox={`0 0 ${elbowStyle.width} ${CONNECTOR_TURN_SIZE_PX}`}
+              >
+                <path
+                  // Border dashes cannot animate their offset, so we draw the
+                  // rounded elbow as an SVG path and animate stroke-dashoffset.
+                  className="subagent-connector-elbow-active"
+                  d={getConnectorElbowPath(elbowStyle.width)}
+                />
+              </svg>
+            ) : (
+              <span
+                data-testid="subagent-connector-elbow"
+                className={cn(
+                  props.isSelected ? "border-border" : "border-border-light",
+                  // Draw a rounded elbow instead of a hard 90-degree corner where the
+                  // vertical connector turns into the sub-agent branch.
+                  "absolute top-1/2 h-[6px] -translate-y-full rounded-bl-[6px] border-b border-l"
+                )}
+                style={elbowStyle}
+              />
+            )}
+          </>
+        )}
+        {meta.childRail != null && (
+          <span
+            data-testid="subagent-connector-child-rail"
+            className={cn(getRailClasses(meta.childRail.active), "bottom-0")}
+            style={{
+              left: getSidebarArrowCenterX(meta.depth),
+              top: `calc(50% + ${CHILD_RAIL_ARROW_GAP_PX}px)`,
+            }}
           />
         )}
       </div>

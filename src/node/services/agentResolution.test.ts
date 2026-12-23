@@ -1147,7 +1147,15 @@ describe("resolveAgentForStream per-request agent definition cache", () => {
 describe("resolveAgentForStream caller tool policy keeps the advertised tool set", () => {
   // A per-turn caller policy must refuse calls, not remove tools: a removed tool changes the
   // tool block and misses the whole prompt cache (the turn-end TODO nudge did this).
-  const toolNames = ["bash", "file_read", "file_edit_insert", "todo_write", "task", "agent_report"];
+  const toolNames = [
+    "bash",
+    "file_read",
+    "file_edit_insert",
+    "todo_write",
+    "task",
+    "task_await",
+    "agent_report",
+  ];
   const fakeTools = (): Record<string, Tool> =>
     Object.fromEntries(
       toolNames.map((name) => [
@@ -1188,6 +1196,8 @@ describe("resolveAgentForStream caller tool policy keeps the advertised tool set
   interface ResolveParams {
     projectPath: string;
     subagent: boolean;
+    bashOnlyWorkspace?: boolean;
+    taskSettings?: ProjectsConfig["taskSettings"];
     callerToolPolicy: ToolPolicy | undefined;
   }
 
@@ -1211,7 +1221,8 @@ describe("resolveAgentForStream caller tool policy keeps the advertised tool set
       requestedAgentId: params.subagent ? "explore" : "exec",
       disableWorkspaceAgents: false,
       callerToolPolicy: params.callerToolPolicy,
-      cfg: createConfig(params.projectPath),
+      bashOnlyWorkspace: params.bashOnlyWorkspace,
+      cfg: { ...createConfig(params.projectPath), taskSettings: params.taskSettings },
       emitError: () => undefined,
     });
     if (!resolved.success) throw new Error("agent resolution failed");
@@ -1230,6 +1241,18 @@ describe("resolveAgentForStream caller tool policy keeps the advertised tool set
   }
 
   const callOptions = { toolCallId: "call-1", messages: [], context: undefined };
+
+  test("at the flat task depth limit, bash-only can still await its background processes", async () => {
+    using tempDir = new DisposableTempDir("agent-resolution-jobs");
+    const input = {
+      projectPath: tempDir.path,
+      subagent: true,
+      callerToolPolicy: undefined,
+      taskSettings: { maxParallelAgentTasks: 1, maxTaskNestingDepth: 1 },
+    };
+    expect((await advertisedTools(input)).task_await).toBeUndefined();
+    expect((await advertisedTools({ ...input, bashOnlyWorkspace: true })).task_await).toBeDefined();
+  });
 
   test("a root exec turn with a caller deny advertises the same tools and refuses the call", async () => {
     using tempDir = new DisposableTempDir("agent-resolution-caller-policy-root");

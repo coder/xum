@@ -15,7 +15,7 @@ final class CallRecorder {
         return replies[procedure] ?? .null
     }
 
-    var actions: WorkspaceActions { WorkspaceActions(call: { try await self.call($0, $1) }) }
+    var actions: WorkspaceActions { WorkspaceActions(callRaw: call) }
     func bodies(_ procedure: String) -> [JSONValue] { calls.filter { $0.procedure == procedure }.compactMap(\.body) }
 }
 
@@ -65,6 +65,29 @@ struct WorkspaceActionsTests {
         #expect(s.sections.first?.allItems.map(\.id) == ["b", "a"])
     }
 
+    @Test func savingEditedOrderSkipsMissingPinsAndLeavesHiddenPinsAlone() async throws {
+        let server = CallRecorder()
+        let list = store(server, [workspaceJSON("a", pinnedAt: "2026-01-01T00:00:00.000Z"),
+                                  workspaceJSON("hidden", pinnedAt: "2026-01-02T00:00:00.000Z"),
+                                  workspaceJSON("b", pinnedAt: "2026-01-03T00:00:00.000Z"),
+                                  workspaceJSON("c", pinnedAt: "2026-01-04T00:00:00.000Z"), workspaceJSON("recent")])
+        try await list.reorderPinned(["c", "recent", "a", "gone", "b"])
+        #expect(server.bodies("workspace/reorderPinned") == [["workspaceIds": ["c", "a", "b"]]])
+    }
+
+    @Test func aRefusedEditKeepsTheOrderAndReleasesEveryPin() async throws {
+        let server = CallRecorder()
+        let list = store(server, [workspaceJSON("a", pinnedAt: "2026-01-01T00:00:00.000Z"),
+                                  workspaceJSON("b", pinnedAt: "2026-01-02T00:00:00.000Z")])
+        server.failure = APIError.rejected("Offline")
+        await #expect(throws: APIError.self) { try await list.reorderPinned(["b", "a"]) }
+        #expect(list.listSections.first?.items.map(\.id) == ["a", "b"])
+        #expect(list.pinning.isEmpty)
+        list.upsert(try #require(Workspace(json: workspaceJSON("b"))))
+        try await list.reorderPinned(["b", "a"])
+        #expect(server.bodies("workspace/reorderPinned").count == 1)
+    }
+
     @Test func aRefusedPinPutsTheRowBack() async {
         let server = CallRecorder()
         server.failure = APIError.rejected("Sub-agent chats cannot be pinned")
@@ -95,6 +118,24 @@ struct WorkspaceActionsTests {
         ])
     }
 
+    @Test func archiveReviewsUnknownRecordsOnceAndRetainsFileConsent() async throws {
+        let server = CallRecorder()
+        let unknown: JSONValue = ["recordPath": "/record", "state": "unknown", "reason": "missing"]
+        let refusal: JSONValue = ["success": false, "error": "blocked", "backgroundProcesses": [unknown]]
+        server.replies["workspace/archive"] = refusal
+        let files: JSONValue = ["paths": ["a.txt"]]
+        guard case .unknownProcesses(let records) = try await server.actions.archive("w1", acknowledging: files) else {
+            Issue.record("no review"); return
+        }
+        await #expect(throws: APIError.self) {
+            try await server.actions.archive("w1", acknowledging: files, processRecords: records.map(\.recordPath))
+        }
+        #expect(server.bodies("workspace/archive").last == ["workspaceId": "w1", "acknowledgedUntrackedPaths": ["a.txt"],
+                                                          "acknowledgedUnknownProcessRecords": ["/record"]])
+        server.replies["workspace/archive"] = refusal.setting("backgroundProcesses", [unknown, ["recordPath": "/live", "state": "running"]])
+        await #expect(throws: APIError.self) { try await server.actions.archive("w1") }
+    }
+
     @Test func unarchiveAndTheArchivedListUseTheWebsInputs() async throws {
         let server = CallRecorder()
         server.replies["workspace/list"] = [workspaceJSON("old")]
@@ -103,6 +144,64 @@ struct WorkspaceActionsTests {
         #expect(archived.map(\.id) == ["old"])
         #expect(server.bodies("workspace/list") == [["archived": true]])
         #expect(server.bodies("workspace/unarchive") == [["workspaceId": "old"]])
+    }
+
+    @Test func storageBatchesOnlyKeptWorktreesAndNeverGuessesDiskUsage() async throws {
+        let server = CallRecorder()
+        func archived(_ id: String, runtime: JSONValue = ["type": "worktree"]) -> JSONValue {
+            workspaceJSON(id).setting("runtimeConfig", runtime).setting("archivedAt", "2026-10-12T00:00:00Z").setting("namedWorkspacePath", "/checkout")
+        }
+        server.replies["workspace/list"] = [
+            archived("kept"), archived("legacy", runtime: ["type": "local", "srcBaseDir": ""]),
+            archived("missing"), archived("unsupported"), archived("failed"), archived("omitted"),
+            archived("local", runtime: ["type": "local"]), archived("remote", runtime: ["type": "ssh"]),
+            archived("gone").setting("transcriptOnly", true), archived("shared").setting("taskIsolation", "none"),
+            archived("removing").setting("isRemoving", true), archived("starting").setting("isInitializing", true),
+            archived("foreign").setting("projects", [["projectPath": "/other"]]),
+            archived("live").setting("unarchivedAt", "2026-10-13T00:00:00Z"), archived("scratch").setting("kind", "scratch"),
+        ]
+        server.replies["workspace/getStorageStatuses"] = [
+            "kept": ["status": "ok", "allocatedBytes": 80, "apparentBytes": 125, "privateBytes": 60, "sharedBytes": 20, "reclaimableEstimateBytes": 60],
+            "legacy": ["status": "ok", "apparentBytes": 100, "privateBytes": .null, "sharedBytes": 0], "missing": ["status": "missing"],
+            "unsupported": ["status": "unsupported"], "failed": ["status": "unknown", "error": "denied"],
+        ]
+        let items = try await server.actions.listArchived()
+        #expect(server.bodies("workspace/getStorageStatuses").isEmpty)
+        let statuses = try await server.actions.storageStatuses(items)
+        #expect(server.bodies("workspace/getStorageStatuses") == [["workspaceIds": ["kept", "legacy", "missing", "unsupported", "failed", "omitted"]]])
+        #expect(statuses == ["kept": .measured(allocated: 80, apparent: 125, privateBytes: 60, shared: 20, reclaimableEstimate: 60),
+                             "legacy": .measured(allocated: nil, apparent: 100, privateBytes: nil, shared: 0, reclaimableEstimate: nil),
+                             "missing": .missing, "unsupported": .unsupported, "failed": .unknown("denied"), "omitted": .unknown(nil)])
+        server.failure = APIError.transport("offline")
+        await #expect(throws: APIError.transport("offline")) { try await server.actions.storageStatuses(items) }
+    }
+
+    @Test func cancelledStorageRequestsDiscardLateResults() async throws {
+        let server = FakeServer()
+        let route = "workspace/getStorageStatuses"
+        server.held.insert(route)
+        server.answers[route] = ["kept": ["status": "ok", "allocatedBytes": 1]]
+        let actions = WorkspaceActions(callRaw: server.call)
+        let item = try #require(Workspace(json: ["id": "kept", "runtimeConfig": ["type": "worktree"], "namedWorkspacePath": "/checkout",
+                                                 "archivedAt": "2026-10-12T00:00:00Z"]))
+        let request = Task { try await actions.storageStatuses([item]) }
+        await demoWait { !server.bodies(route).isEmpty }
+        #expect(server.bodies(route).count == 1)
+        request.cancel()
+        server.release(route)
+        await #expect(throws: CancellationError.self) { try await request.value }
+    }
+
+    @Test func cleanupDistinguishesRunsFromNoOpsAndMalformedReplies() async throws {
+        let server = CallRecorder()
+        server.replies["workspace/runCleanup"] = ["success": true, "data": ["ran": true]]
+        #expect(try await server.actions.runCleanup("old") == .ran)
+        #expect(server.bodies("workspace/runCleanup") == [["workspaceId": "old"]])
+        #expect(server.bodies("workspace/getStorageStatuses").isEmpty)
+        server.replies["workspace/runCleanup"] = ["success": true, "data": ["ran": false]]
+        #expect(try await server.actions.runCleanup("old") == .skipped)
+        server.replies["workspace/runCleanup"] = ["success": true, "data": [:]]
+        await #expect(throws: APIError.decoding) { try await server.actions.runCleanup("old") }
     }
 
     @Test func aResponseForkNamesTheMessageAndAWorkspaceForkDoesNot() async throws {

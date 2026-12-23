@@ -109,6 +109,7 @@ import {
   DelegatedCreationMarkSchema,
   PendingArchiveSchema,
   PendingRemovalSchema,
+  WorkspaceConfigSchema,
 } from "@/common/schemas/project";
 import { sanitizeLaunchToolPolicy } from "@/common/utils/tools/launchToolPolicyRecord";
 import {
@@ -138,6 +139,7 @@ import { stripTrailingSlashes } from "@/node/utils/pathUtils";
 import { isProviderAutoRouteEligible } from "@/node/utils/providerRequirements";
 import { getContainerName as getDockerContainerName } from "@/node/runtime/DockerRuntime";
 import { deriveProjectHierarchy } from "@/common/utils/subProjects";
+import { isSourceOnly } from "@/common/utils/creatorTree";
 import { backfillCreatorWorkspaceIds, relinkCreatedWorkspaces } from "./creatorWorkspaceIds";
 import {
   delegatedRegistrationFields,
@@ -949,9 +951,25 @@ function dropEmptyWorkspaceId(
   return rest;
 }
 
+function normalizeWorkspaceCliState(persisted: ProjectConfig["workspaces"][number]) {
+  const hasMalformedCliGeneration =
+    persisted.workspaceCliGeneration != null &&
+    !WorkspaceConfigSchema.shape.workspaceCliGeneration.safeParse(persisted.workspaceCliGeneration)
+      .success;
+  const hasMalformedTaskCli =
+    persisted.taskCli !== undefined &&
+    !WorkspaceConfigSchema.shape.taskCli.safeParse(persisted.taskCli).success;
+  if (!hasMalformedCliGeneration && !hasMalformedTaskCli) return persisted;
+  const workspace = { ...persisted };
+  if (hasMalformedCliGeneration) workspace.workspaceCliGeneration = null;
+  if (hasMalformedTaskCli) delete workspace.taskCli;
+  return workspace;
+}
+
 function normalizePersistedWorkspace(
-  workspace: ProjectConfig["workspaces"][number]
+  raw: ProjectConfig["workspaces"][number]
 ): ProjectConfig["workspaces"][number] {
+  const workspace = normalizeWorkspaceCliState(raw);
   const persisted = workspace as ProjectConfig["workspaces"][number] &
     Record<string, unknown> & {
       workflowSchedule?: unknown;
@@ -1968,9 +1986,16 @@ export const CONFIG_TREE_FIELDS = [
   "taskExecutionStatus",
 ] as const satisfies readonly ConfigTreeField[];
 
+function workspaceOrigin(row: Workspace) {
+  return isSourceOnly(row)
+    ? { sourceWorkspaceId: row.creatorWorkspaceId, creatorWorkspaceId: undefined }
+    : { creatorWorkspaceId: row.creatorWorkspaceId, sourceWorkspaceId: undefined };
+}
+
 /** Sets each CONFIG_TREE_FIELDS value of `metadata` to the config row's, absent included. */
 function takeTreeFieldsFromConfig(metadata: WorkspaceMetadata, row: Workspace): void {
   for (const key of CONFIG_TREE_FIELDS) Object.assign(metadata, { [key]: row[key] });
+  Object.assign(metadata, workspaceOrigin(row));
 }
 
 /** Marks a build degraded; `fallbackId` names an entry built from its config row alone. */
@@ -4824,6 +4849,12 @@ export class Config {
     }
   }
 
+  /** Indexed row for hot read-only checks. Only a durable id may authorize a workspace. */
+  findRegisteredWorkspace(workspaceId: string, snapshot: ProjectsConfig) {
+    this.ensureWorkspaceIndex(snapshot);
+    return this.workspaceIndex.get(workspaceId);
+  }
+
   /**
    * This installation's identity (installationIdentity.ts), created on first use under this
    * config's root. Rejects with InstallationIdentityError when the file is unusable.
@@ -4885,8 +4916,7 @@ export class Config {
   } | null {
     const config = this.loadConfigOrDefault({ throwOnError: options?.throwOnError });
 
-    this.ensureWorkspaceIndex(config);
-    const indexed = this.workspaceIndex.get(workspaceId);
+    const indexed = this.findRegisteredWorkspace(workspaceId, config);
     if (indexed) {
       const { projectPath, workspace } = indexed;
       const attributionProjectPath = workspace.projects?.[0]?.projectPath ?? projectPath;
@@ -5281,7 +5311,7 @@ export class Config {
                     }
                   : undefined),
               parentWorkspaceId: workspace.parentWorkspaceId,
-              creatorWorkspaceId: workspace.creatorWorkspaceId,
+              ...workspaceOrigin(workspace),
               agentType: workspace.agentType,
               agentId: workspace.agentId,
               tags: workspace.tags,
@@ -5308,6 +5338,7 @@ export class Config {
               pinnedAt: workspace.pinnedAt,
               projects: workspaceProjects,
               subProjectPath: workspace.subProjectPath,
+              cleanupStatus: workspace.cleanupStatus,
             };
 
             // Migrate missing createdAt to config for next load
@@ -5594,7 +5625,7 @@ export class Config {
                     }
                   : undefined),
               parentWorkspaceId: workspace.parentWorkspaceId,
-              creatorWorkspaceId: workspace.creatorWorkspaceId,
+              ...workspaceOrigin(workspace),
               agentType: workspace.agentType,
               agentId: workspace.agentId,
               tags: workspace.tags,
@@ -5621,6 +5652,7 @@ export class Config {
               pinnedAt: workspace.pinnedAt,
               projects: workspaceProjects,
               subProjectPath: workspace.subProjectPath,
+              cleanupStatus: workspace.cleanupStatus,
             };
 
             // Save to config for next load
@@ -5680,7 +5712,7 @@ export class Config {
                   }
                 : undefined),
             parentWorkspaceId: workspace.parentWorkspaceId,
-            creatorWorkspaceId: workspace.creatorWorkspaceId,
+            ...workspaceOrigin(workspace),
             agentType: workspace.agentType,
             agentId: workspace.agentId,
             tags: workspace.tags,
@@ -5821,7 +5853,10 @@ export class Config {
        * A delegated creation's mark and creator link (#4983), written only on a new row in its
        * registration write, as create() writes them.
        */
-      delegation?: Required<Pick<Workspace, "delegatedCreation" | "creatorWorkspaceId">>;
+      delegation?: { creatorWorkspaceId: string } & (
+        | { delegatedCreation: NonNullable<Workspace["delegatedCreation"]> }
+        | { bornWithoutDelegation: true }
+      );
       /**
        * Runs inside the registration write, before the row lands: a throw refuses the
        * registration. A created workspace passes its creator admission (#4928) here, so another
@@ -5939,6 +5974,10 @@ export class Config {
         const existing = project.workspaces[existingIndex];
         project.workspaces[existingIndex] = {
           ...workspaceEntry,
+          // A stale metadata write must not undo archive or revive a retired CLI binding.
+          archivedAt: existing.archivedAt,
+          unarchivedAt: existing.unarchivedAt,
+          workspaceCliGeneration: existing.workspaceCliGeneration,
           taskAttemptId: existing.taskAttemptId,
           taskAttemptUnproven: existing.taskAttemptUnproven,
           // Backend-owned (CREATOR_WORKSPACE_ID_DESCRIPTION): kept from the row, so a metadata
@@ -5949,6 +5988,7 @@ export class Config {
           inheritedMessagingIsolation: existing.inheritedMessagingIsolation,
           // Server-owned, not part of WorkspaceMetadata (see TaskLaunchStart in taskService).
           taskPromptSendId: existing.taskPromptSendId,
+          taskCli: existing.taskCli,
           taskAttemptRetiredBy: existing.taskAttemptRetiredBy,
           taskTerminalFailure: existing.taskTerminalFailure,
           taskReservationTombstones: existing.taskReservationTombstones,

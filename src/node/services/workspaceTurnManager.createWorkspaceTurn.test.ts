@@ -1698,7 +1698,7 @@ describe("WorkspaceTurnManager", () => {
       expect(remove).not.toHaveBeenCalled();
       expect(jobs).toHaveLength(1);
       await jobs[0]();
-      expect(remove).toHaveBeenCalledWith("childworkspace", true);
+      expect(remove).toHaveBeenCalledWith("childworkspace", true, expect.anything());
     }
   );
 

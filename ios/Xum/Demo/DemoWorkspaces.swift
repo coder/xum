@@ -224,7 +224,7 @@ extension DemoServer {
     nonisolated static let home = "/home/demo"
     nonisolated private static let workspaceNotFound = Reply.failure("Workspace not found")
 
-    nonisolated private static func nowISO() -> String { ISO8601DateFormatter.xum.string(from: Date()) }
+    nonisolated private static func nowISO() -> String { XumTimestamp.string(Date()) }
 
     nonisolated private static func workspaceId() -> String {
         String((0..<10).map { _ in "0123456789abcdef".randomElement() ?? "0" })
@@ -246,7 +246,7 @@ extension DemoServer {
             title += title.isEmpty ? String(word) : " \(word)"
         }
         title = title.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
-        return title.isEmpty ? "New chat" : title.prefix(1).uppercased() + title.dropFirst()
+        return title.isEmpty ? "New chat" : title.capitalizingFirst
     }
 
     func workspaceReply(_ procedure: String, _ body: JSONValue?) -> Reply? {
@@ -266,10 +266,29 @@ extension DemoServer {
         case "workspace/setPinned":
             guard let pinned = body?["pinned"]?.bool else { return .badRequest }
             return edit(id) { $0.setting("pinnedAt", orRemoving: pinned ? .string(Self.nowISO()) : nil) }
+        case "workspace/reorderPinned": return reorderPinned(body)
         case "workspace/regenerateTitle": return regenerateTitle(id)
         case "workspace/preflightArchive": return exists ? .success(["kind": "ready"]) : Self.workspaceNotFound
         case "workspace/archive": return edit(id, reply: .success(["kind": "archived"])) { $0.setting("archivedAt", .string(Self.nowISO())) }
         case "workspace/unarchive": return edit(id) { $0.setting("unarchivedAt", .string(Self.nowISO())) }
+        case "workspace/runCleanup":
+            // The demo's fixtures have no .xum/cleanup hooks, so every cleanup skips.
+            guard let workspace = id.flatMap(state.workspace) else { return Self.workspaceNotFound }
+            guard DemoState.isArchived(workspace), Workspace.ownsWorktree(workspace) else {
+                return .failure("Cleanup requires an archived worktree")
+            }
+            return .success(["ran": false, "skipped": true])
+        case "workspace/getStorageStatuses":
+            guard let ids = body?["workspaceIds"]?.array else { return .badRequest }
+            var statuses: [String: JSONValue] = [:]
+            for id in ids.compactMap(\.string) {
+                guard let workspace = state.workspace(id) else { statuses[id] = ["status": "missing"]; continue }
+                statuses[id] = Workspace.ownsWorktree(workspace)
+                    ? ["status": "ok", "allocatedBytes": 48_234_496, "apparentBytes": 50_266_112, "privateBytes": 39_845_888,
+                       "sharedBytes": 8_388_608, "reclaimableEstimateBytes": 39_845_888]
+                    : ["status": "unsupported"]
+            }
+            return .ok(.object(statuses))
         case "workspace/remove": return remove(id)
         case "workspace/clearQueue": return clearQueue(id)
         case "workspace/setQueuedMessageDispatchMode": return exists ? .success(false) : Self.workspaceNotFound
@@ -350,6 +369,22 @@ extension DemoServer {
         }
         state.mcpOverrides[id] = overrides
         state.mcpRevisions[id] = revision + 1
+        return .success()
+    }
+
+    /// As on the server, reassign just the requested live pins’ timestamps in the new order.
+    private func reorderPinned(_ body: JSONValue?) -> Reply {
+        guard let ids = body?["workspaceIds"]?.array?.compactMap(\.string) else { return .badRequest }
+        var seen = Set<String>()
+        var pins: [(id: String, stamp: String)] = []
+        for id in ids where seen.insert(id).inserted {
+            guard let row = state.workspace(id), !DemoState.isArchived(row), row["parentWorkspaceId"]?.string == nil,
+                  let stamp = row["pinnedAt"]?.string, !stamp.isEmpty else { continue }
+            pins.append((id, stamp))
+        }
+        for (pin, stamp) in zip(pins, pins.map(\.stamp).sorted()) where pin.stamp != stamp {
+            _ = edit(pin.id) { $0.setting("pinnedAt", .string(stamp)) }
+        }
         return .success()
     }
 

@@ -302,9 +302,10 @@ def test_mux_runner_starts_xum_through_the_cli_entry_that_serves_xum_tool(
     result = _run_mux_runner_smoke(tmp_path, exit_code=0)
 
     assert result.completed.returncode == 0, result.completed.stderr
-    assert result.args_file.read_text().split()[:3] == [
+    assert result.args_file.read_text().split()[:4] == [
         "src/cli/index.ts",
         "run",
+        "--standalone",
         "--dir",
     ]
 

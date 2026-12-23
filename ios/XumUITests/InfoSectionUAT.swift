@@ -2,10 +2,11 @@ import XCTest
 
 /// Workspace Info's header picks the section: it opens on Stats, its menu lists every section,
 /// and picking one shows that section. Runs on the built-in demo from a fresh install.
+@MainActor
 final class InfoSectionUAT: XCTestCase {
     private var app: XCUIApplication!
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
     }

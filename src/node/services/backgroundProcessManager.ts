@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, type Dirent, type Stats } from "node:fs";
+import { shellQuote } from "@/common/utils/shell";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, existsSync, type Dirent, type Stats } from "node:fs";
 import { execFile } from "node:child_process";
 import * as fsPromises from "node:fs/promises";
 import * as nodePath from "node:path";
@@ -21,11 +22,13 @@ import {
   BG_OUTPUT_SUBDIR,
   backgroundOutputLogPath,
 } from "./backgroundProcessExecutor";
+import { openRecordFile, readRecordFile } from "./backgroundRecordFiles";
 import { execBuffered } from "@/node/utils/runtime/helpers";
 import { KILL_GROUP_GRACE_MS } from "@/node/runtime/backgroundCommands";
 import { Ok, Err, type Result } from "@/common/types/result";
 import assert from "@/common/utils/assert";
 import { getErrorMessage } from "@/common/utils/errors";
+import { isPlainObject } from "@/common/utils/isPlainObject";
 import { log } from "./log";
 import { AsyncMutex } from "@/node/utils/concurrency/asyncMutex";
 import { BASH_MAX_LINE_BYTES, BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
@@ -52,6 +55,7 @@ import {
   type ProcessIdentity,
 } from "@/node/utils/concurrency/processLiveness";
 import { checkProcessGroup } from "@/node/utils/processGroup";
+import type { WorkspaceSessionLocator } from "@/node/config/sessionLocator";
 import { delegatedWorkField, workspaceTurnHandleField } from "@/node/config/delegatedWork";
 
 interface SpawnRecordMeta {
@@ -133,12 +137,68 @@ export function parseSpawnRecordMeta(raw: string): SpawnRecordMeta | null {
   } catch {
     return null;
   }
+  return narrowSpawnRecordMeta(parsed);
+}
+
+function narrowSpawnRecordMeta(parsed: unknown): SpawnRecordMeta | null {
   if (typeof parsed !== "object" || parsed === null) return null;
   if (!("pid" in parsed) || !("status" in parsed)) return null;
   const { pid, status } = parsed;
   if (typeof pid !== "number" || !Number.isInteger(pid)) return null;
   if (typeof status !== "string") return null;
   return { pid, status, ...parseSpawnRecordStartTime(parsed), ...parseSpawnRecordIdentity(parsed) };
+}
+
+/** Extra fields needed to reconstruct the two historical writes, not just to probe a PID. */
+function parseMigrationExit(raw: string, id: string) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  const { script, exitCode, exitTime } = parsed;
+  if (parsed.id !== id || typeof script !== "string") return null;
+  if (typeof exitCode !== "number" || typeof exitTime !== "number") return null;
+  return { script, exitCode, exitTime, meta: narrowSpawnRecordMeta(parsed) };
+}
+
+/** Only the exact output of the old exit writer can identify a damaged record's process. */
+function migrationProcess(exited: string, id: string) {
+  const record = parseMigrationExit(exited, id);
+  if (record == null) return null;
+  const { meta, script, exitCode, exitTime } = record;
+  if (meta?.status !== "exited" || meta.pid <= 1 || !meta.identity || meta.startTime == null) {
+    return null;
+  }
+  const { pid, identity, startTime } = meta;
+  const common = { id, pid, identity, script, startTime };
+  const expected = JSON.stringify({ ...common, status: "exited", exitCode, exitTime }, null, 2);
+  return expected === exited ? common : null;
+}
+
+/**
+ * Older migrations could open meta.json twice with O_TRUNC before either write. The shorter
+ * exit record then left the tail of the initial running record. Recover only that exact byte
+ * overlap, and only for a liveness probe: never trust damaged metadata for pruning or killing.
+ */
+function overlappingMigration(raw: string, id: string): HolderEvidence | null {
+  // JSON.stringify(..., null, 2) puts only the outer closing brace at column zero.
+  const end = raw.indexOf("\n}");
+  if (end < 0) return null;
+  const exited = raw.slice(0, end + 2);
+  const common = migrationProcess(exited, id);
+  if (!common) return null;
+
+  // A duplicate display name acquired a numeric suffix in the directory and id only.
+  const offset = Buffer.byteLength(exited);
+  for (const displayName of new Set([id, id.replace(/ \(\d+\)$/, "")])) {
+    const running = JSON.stringify({ ...common, status: "running", displayName }, null, 2);
+    const tail = Buffer.from(running).subarray(offset);
+    if (tail.length > 0 && tail.toString() === raw.slice(exited.length)) return common;
+  }
+  return null;
 }
 
 /**
@@ -163,6 +223,20 @@ async function recordDirIsFree(recordDir: string): Promise<boolean> {
     throw error;
   }
   return stat.isDirectory() && (await pruneOldSettledRecord(recordDir));
+}
+
+/**
+ * The name lock never reuses a host record directory in place. Bind an observed exit to
+ * that directory's lifetime, not just its reusable path or inode. Leave no receipt when
+ * the filesystem cannot identify the generation. Hash the path so no command names go
+ * into the session's append-only list and a newline in a name cannot add another entry.
+ */
+async function recordGeneration(recordPath: string): Promise<string | undefined> {
+  const stat = await fsPromises.lstat(recordPath, { bigint: true }).catch(() => undefined);
+  if (!stat?.isDirectory() || stat.ino <= 0n || stat.birthtimeNs <= 0n) return;
+  return createHash("sha256")
+    .update(`${stat.dev}:${stat.ino}:${stat.birthtimeNs}:${nodePath.normalize(recordPath)}`)
+    .digest("hex");
 }
 
 /** Whether `name` exists in a record directory, as any file type. */
@@ -541,6 +615,7 @@ export interface BackgroundProcess {
   identity?: ProcessIdentity;
   workspaceId: string; // Owning workspace
   outputDir: string; // Directory containing stdout.log, stderr.log, meta.json
+  recordGeneration?: string;
   script: string; // Original command
   startTime: number; // Timestamp when started
   exitCode?: number; // Undefined if still running
@@ -818,9 +893,11 @@ function formatCappedReadNote(
 ): string {
   const filterArgs = formatFilterArgs(filter, filterExclude);
   const call =
-    toolName === "task_await"
-      ? `task_await(task_ids: ["bash:${processId}"], timeout_secs: 0${filterArgs})`
-      : `${toolName}(process_id: "${processId}", timeout_secs: 0${filterArgs})`;
+    toolName === "job_await"
+      ? `xum tool job_await --json ${shellQuote(JSON.stringify({ job_ids: [`bash:${processId}`], timeout_secs: 0, filter, filter_exclude: filterExclude }))}`
+      : toolName === "task_await"
+        ? `task_await(task_ids: ["bash:${processId}"], timeout_secs: 0${filterArgs})`
+        : `${toolName}(process_id: "${processId}", timeout_secs: 0${filterArgs})`;
   // Says how the parts join, so line-oriented output (JSONL) can be rebuilt exactly.
   const join = continuesLine ? "continues the current line" : "starts a new line";
   return (
@@ -1337,7 +1414,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   // drive it with a TestClock. The default is today's Date.now() and setTimeout().
   constructor(
     bgOutputDir: string,
-    private readonly hostClock: HostClock = nodeClock
+    private readonly hostClock: HostClock = nodeClock,
+    private readonly sessions?: WorkspaceSessionLocator
   ) {
     super();
     // Background bash status can have many concurrent subscribers (e.g. multiple workspaces).
@@ -1409,14 +1487,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     };
   }
 
-  /**
-   * Count running background processes whose wake-on-match monitor is still armed.
-   * Surfaced through workspace activity so the sidebar can show that a workspace is
-   * still waiting on a monitor even though no stream is active. Exit wakes do not count (see
-   * getArmedExitWakeCount): every background process of a bash-only call has one, a dev server
-   * included, and this count also drives the chat's waiting barrier, keep-awake and cache
-   * keep-warm.
-   */
+  // Exit wakes alone should not trigger cache warming: even a bash-only dev server
+  // can have one without an explicit monitor.
   getActiveMonitorCount(
     workspaceId: string,
     purpose: "activity" | "keep-warm" = "activity"
@@ -2773,18 +2845,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       incompleteLineBuffer: "",
     };
 
-    // Write meta.json with process info
-    const meta: BackgroundProcessMeta = {
-      id: processId,
-      pid,
-      identity: proc.identity,
-      script,
-      startTime,
-      status: "running",
-      displayName: config.displayName,
-    };
     try {
-      await handle.writeMeta(JSON.stringify(meta, null, 2));
+      await this.writeInitialMeta(proc, spawnRecordsAreHostLocal(runtime));
     } catch (error) {
       // The durable spawn record is what lets crash-orphan archive gating see this process
       // after an unclean restart — a process that cannot be recorded must not run (fail
@@ -2803,7 +2865,6 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       };
     }
 
-    // Store process in map
     this.processes.set(processId, proc);
 
     this.armSpawnMonitor(proc, config, runtime);
@@ -2888,7 +2949,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * @param outputDir Directory containing output files
    * @param displayName Optional human-readable name
    */
-  registerMigratedProcess(
+  async registerMigratedProcess(
     handle: BackgroundHandle,
     processId: string,
     workspaceId: string,
@@ -2901,7 +2962,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
      * workspaceTurnHandleId: BackgroundProcess.workspaceTurnHandleId.
      */
     options?: { exitWake?: boolean; delegatedWork?: boolean; workspaceTurnHandleId?: string }
-  ): void {
+  ): Promise<void> {
     // Process start time: stored in meta.json, shown and compared with wake origins (#7282).
     const startTime = nodeClock.nowMs();
 
@@ -2927,20 +2988,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       incompleteLineBuffer: "",
     };
 
-    // Store process in map
+    await this.writeInitialMeta(proc, true);
     this.processes.set(processId, proc);
-
-    // Write meta.json
-    const meta: BackgroundProcessMeta = {
-      id: processId,
-      pid: proc.pid,
-      identity: proc.identity,
-      script,
-      startTime,
-      status: "running",
-      displayName,
-    };
-    void handle.writeMeta(JSON.stringify(meta, null, 2));
 
     // A migrated handle reads host-local files and an in-memory exit code, so it polls at the
     // local cadence whatever the runtime. Its exec records the exit, a SIGKILL of the whole
@@ -2993,6 +3042,22 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     return ids;
   }
 
+  // Publish to the processes map only after this write. A refresh observing an immediate
+  // exit could otherwise overwrite just the start of the longer running record.
+  private async writeInitialMeta(proc: BackgroundProcess, hostLocal: boolean): Promise<void> {
+    const meta: BackgroundProcessMeta = {
+      id: proc.id,
+      pid: proc.pid,
+      identity: proc.identity,
+      script: proc.script,
+      startTime: proc.startTime,
+      status: "running",
+      displayName: proc.displayName,
+    };
+    await proc.handle.writeMeta(JSON.stringify(meta, null, 2));
+    if (this.sessions && hostLocal) proc.recordGeneration = await recordGeneration(proc.outputDir);
+  }
+
   /**
    * Write/update meta.json for a process
    */
@@ -3010,6 +3075,36 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const metaJson = JSON.stringify(meta, null, 2);
 
     await proc.handle.writeMeta(metaJson);
+    // Keep live evidence in the shared temp root for older backends. Only an observed
+    // exit (including group drain), never a best-effort kill, earns a durable receipt.
+    // Do not recreate a removed session. A failed write just leaves review necessary.
+    if (this.sessions && proc.recordGeneration && meta.status === "exited") {
+      try {
+        const path = await this.exitReceiptsPath(proc.workspaceId);
+        await using file = await openRecordFile(
+          path,
+          constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT
+        );
+        await file.write(`${proc.recordGeneration}\n`);
+      } catch (error) {
+        log.debug(`Could not retain background exit receipt: ${getErrorMessage(error)}`);
+      }
+    }
+  }
+
+  private async exitReceiptsPath(workspaceId: string): Promise<string> {
+    assert(this.sessions, "Exit receipts need a workspace session");
+    const dir = await realpathKeepingBackslash(this.sessions.getSessionDir(workspaceId));
+    return nodePath.join(dir, "background-exits");
+  }
+
+  private async readExitReceipts(workspaceId: string): Promise<Set<string>> {
+    try {
+      const raw = await readRecordFile(await this.exitReceiptsPath(workspaceId));
+      return new Set(raw.split("\n"));
+    } catch {
+      return new Set();
+    }
   }
 
   /** Return the in-memory process without probing its runtime handle. */
@@ -3058,7 +3153,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     filter: string | undefined,
     noteToolName: string | undefined
   ): Disposable {
-    if (filter && noteToolName !== "task_await") {
+    if (filter && noteToolName !== "task_await" && noteToolName !== "job_await") {
       return { [Symbol.dispose]: () => undefined };
     }
     let resolve!: () => void;
@@ -3589,7 +3684,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * workspace bind mount — so callers pass that root via extraRecordDirs; its PIDs are
    * container-namespace and cannot be probed from the host, so markerless records remain unknown.
    * Qualified host identity detects retired processes and PID reuse. Legacy live PIDs still block deletion.
-   * Unknown records also block automatic mutation. Only explicit removal consent can bypass that uncertainty.
+   * Unknown records also block automatic mutation. Only explicit user consent can bypass that uncertainty.
    */
   async hasOrphanedRunningBackgroundProcesses(
     workspaceId: string,
@@ -3758,6 +3853,20 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     this.cancelMonitor(proc);
   }
 
+  // Temp cleaners unlink the files but leave a newly modified directory. Only an exact
+  // receipt for an empty host directory can clear it, never partial or live evidence.
+  private emptyRecordExitProbe(workspaceId: string, hostLocal: boolean) {
+    let exits: Set<string> | undefined;
+    return async (recordPath: string): Promise<boolean> => {
+      if (!this.sessions || !hostLocal) return false;
+      exits ??= await this.readExitReceipts(workspaceId);
+      if (exits.size === 0) return false;
+      const key = await recordGeneration(recordPath);
+      if (!key || !exits.has(key)) return false;
+      return (await fsPromises.readdir(recordPath).catch(() => undefined))?.length === 0;
+    };
+  }
+
   private async recordRootBlockers(
     workspaceId: string,
     workspaceDir: string,
@@ -3783,6 +3892,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const trackedNames = new Set(tracked.map((proc) => proc.id));
     const trackedPids = new Set(tracked.map((proc) => proc.pid));
     const blockers: WorkspaceBackgroundProcessBlocker[] = [];
+    const verifiedExit = this.emptyRecordExitProbe(workspaceId, pidsAreHostNamespace);
     for (const entry of entries.filter((entry) => entry.isDirectory())) {
       if (skipTrackedNames && trackedNames.has(entry.name)) continue;
       const recordPath = nodePath.join(workspaceDir, entry.name);
@@ -3791,8 +3901,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         pidsAreHostNamespace,
         trackedPids
       );
-      if (activity != null)
-        blockers.push({ workspaceId, processId: entry.name, recordPath, ...activity });
+      if (activity == null) continue;
+      if (activity.state === "unknown" && (await verifiedExit(recordPath))) continue;
+      blockers.push({ workspaceId, processId: entry.name, recordPath, ...activity });
     }
     return blockers;
   }
@@ -3805,21 +3916,18 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     // Only an exit marker or process death proves settlement after a crash. The wrapper of a
     // record that exits with its group writes exit_code when the script ends, while what the
     // script started runs on.
-    if (
-      (await recordFileExists(recordPath, BG_EXIT_CODE_FILENAME)) &&
-      !(await recordFileExists(recordPath, BG_PROCESS_GROUP_FILENAME))
-    ) {
+    const hasExit = await recordFileExists(recordPath, BG_EXIT_CODE_FILENAME);
+    if (hasExit && !(await recordFileExists(recordPath, BG_PROCESS_GROUP_FILENAME))) {
       return undefined;
     }
     // Empty directories can also belong to a migration that crashes before its first write.
-    const meta = await fsPromises
+    const raw = await fsPromises
       .readFile(nodePath.join(recordPath, BG_META_FILENAME), "utf-8")
-      .then(parseSpawnRecordMeta, () => null);
-    if (meta == null)
-      return {
-        state: "unknown",
-        reason: "Process metadata or exit information is missing or unreadable.",
-      };
+      .catch(() => "");
+    const meta = parseSpawnRecordMeta(raw);
+    if (meta == null) {
+      return this.inspectDamagedRecord(recordPath, raw, hasExit && pidsAreHostNamespace);
+    }
     if (["exited", "killed", "failed"].includes(meta.status)) return undefined;
     if (meta.status !== "running")
       return { state: "unknown", reason: "The process status is invalid." };
@@ -3868,11 +3976,26 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     return (await recordStillNamesItsProcess(orphan)) ? orphan : "unknown";
   }
 
+  private async inspectDamagedRecord(
+    recordPath: string,
+    raw: string,
+    hasHostGroupExit: boolean
+  ): Promise<Pick<WorkspaceBackgroundProcessBlocker, "state" | "reason"> | undefined> {
+    if (hasHostGroupExit) {
+      const recovered = overlappingMigration(raw, nodePath.basename(recordPath));
+      // Even a complete exit record is not proof that a surviving child has stopped.
+      if (recovered != null) return this.inspectOrphanPid(recovered, recordPath);
+    }
+    return {
+      state: "unknown",
+      reason: "Process metadata or exit information is missing or unreadable.",
+    };
+  }
+
   private async inspectOrphanPid(
-    meta: SpawnRecordMeta,
+    holder: HolderEvidence,
     recordPath: string
   ): Promise<Pick<WorkspaceBackgroundProcessBlocker, "state" | "reason"> | undefined> {
-    const holder = { pid: meta.pid, identity: meta.identity };
     // Orphan records have no live owner token here, even when a restarted backend reuses their PID.
     const verdict = judgeHolder(holder, false);
     // Only the group shows whether a record that exits with it runs: its leader can exit first,
@@ -3880,14 +4003,14 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     if (verdict.dead || verdict.running === true) {
       if (await recordFileExists(recordPath, BG_PROCESS_GROUP_FILENAME)) {
         return (await groupRuns(holder, verdict.dead))
-          ? { state: "running", reason: `Process group ${meta.pid} still has a running process.` }
+          ? { state: "running", reason: `Process group ${holder.pid} still has a running process.` }
           : undefined;
       }
     }
     if (verdict.dead) return undefined;
     return {
       state: verdict.running ? "running" : "unknown",
-      reason: `Operating-system process ${meta.pid}: ${verdict.why}.`,
+      reason: `Operating-system process ${holder.pid}: ${verdict.why}.`,
     };
   }
 

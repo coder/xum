@@ -1,3 +1,4 @@
+import { PENDING_REINIT } from "@/constants/workspaceHooks";
 import { z } from "zod";
 import { ThinkingLevelSchema } from "../../types/thinking";
 import { RuntimeConfigSchema } from "./runtime";
@@ -10,6 +11,11 @@ import {
   HEARTBEAT_TRIGGER_VALUES,
   HEARTBEAT_WHEN_BUSY_VALUES,
 } from "@/constants/heartbeat";
+
+export const WorkspaceCleanupStatusSchema = z.enum([PENDING_REINIT]).optional().meta({
+  description:
+    "A cleanup pass may have removed cached/generated outputs and the workspace must run a normal initialization once before dependent work.",
+});
 
 export const ProjectRefSchema = z.object({
   projectPath: z.string().meta({ description: "Absolute path to the project's main git repo" }),
@@ -216,6 +222,7 @@ export const AGENT_MESSAGE_DISPATCH_MODE_DESCRIPTION =
 
 export const AgentMessageDispatchModeSchema = z.enum(["tool-end", "turn-end"]);
 export type AgentMessageDispatchMode = z.infer<typeof AgentMessageDispatchModeSchema>;
+export type WorkspaceStorageInfo = z.infer<typeof WorkspaceStorageInfoSchema>;
 
 /**
  * Lenient reader for the persisted delivery preference. Config entries are loaded without
@@ -294,6 +301,9 @@ export const WorkspaceMetadataSchema = z.object({
   parentWorkspaceId: z.string().optional().meta({
     description:
       "If set, this workspace is a child workspace spawned from the parent workspaceId (enables nesting in UI and backend orchestration).",
+  }),
+  sourceWorkspaceId: z.string().optional().meta({
+    description: "The source of a CLI run, not a parent or lifecycle owner.",
   }),
   creatorWorkspaceId: z.string().optional().meta({
     description: CREATOR_WORKSPACE_ID_DESCRIPTION,
@@ -405,6 +415,7 @@ export const WorkspaceMetadataSchema = z.object({
     description:
       "ISO 8601 timestamp when workspace was last unarchived. Used for recency calculation to bump restored workspaces to top.",
   }),
+  cleanupStatus: WorkspaceCleanupStatusSchema,
   pinnedAt: z.string().optional().meta({
     description:
       "ISO 8601 pin ordering key (not a reliable 'when pinned' record: reorderPinned re-deals existing values). Pinned workspaces sort to the top of their project in pinnedAt order (ascending). Cleared on archive.",
@@ -442,6 +453,39 @@ export const FrontendWorkspaceMetadataSchema = WorkspaceMetadataSchema.extend({
   transcriptOnly: z.boolean().optional().meta({
     description:
       "True if this workspace's checkout directory is missing (worktree deleted). Chat history is available but the workspace cannot run commands.",
+  }),
+});
+
+export const WorkspaceStorageInfoSchema = z.object({
+  status: z.enum(["ok", "missing", "unsupported", "unknown"]).meta({
+    description:
+      '"ok" = measured; "missing" = checkout directory absent; "unsupported" = filesystem not measured; "unknown" = measurement failed.',
+  }),
+  apparentBytes: z.number().nullable().optional().meta({
+    description: "Sum of logical file sizes seen in the walk (symlink targets not followed).",
+  }),
+  allocatedBytes: z.number().nullable().optional().meta({
+    description: "Sum of blocks*bsize counted once per unique file (dev+ino) in the measured set.",
+  }),
+  privateBytes: z.number().nullable().optional().meta({
+    description: "Allocated bytes owned solely by this checkout's measured file set.",
+  }),
+  sharedBytes: z.number().nullable().optional().meta({
+    description: "Per-file allocation shared through clones or retained by external hard links.",
+  }),
+  reclaimableEstimateBytes: z.number().nullable().optional().meta({
+    description:
+      "Conservative estimate scoped to the measured set (allocated minus shared); not exact free space.",
+  }),
+  sharedFileCount: z.number().nullable().optional().meta({
+    description: "Number of measured inodes with shared allocation.",
+  }),
+  cloneDetection: z.enum(["apfs", "unavailable", "unsupported"]).optional().meta({
+    description:
+      '"apfs" = APFS clone data was read by the native probe; "unavailable" = probe missing/failed; "unsupported" = filesystem is not APFS.',
+  }),
+  error: z.string().nullable().optional().meta({
+    description: 'Failure detail when status is not "ok".',
   }),
 });
 
@@ -507,6 +551,14 @@ export const WorkspaceActivitySnapshotSchema = z.object({
         "Number of running bash-only background processes whose exit will wake the workspace. " +
         "Counted apart from activeBashMonitorCount: only the sidebar's waiting dot reads it.",
     }),
+  awaitingUserQuestion: z
+    .boolean()
+    .optional()
+    .meta({
+      description:
+        "Whether the running turn waits for the user to answer ask_user_question. Lets the sidebar " +
+        "show the question of a workspace whose chat is not open.",
+    }),
   goal: GoalSnapshotSchema.nullable().optional().meta({
     description: "Current workspace goal snapshot for sidebar indicators and the Goal tab",
   }),
@@ -556,7 +608,7 @@ export const WorkspaceRemoveWarningSchema = z.discriminatedUnion("kind", [
     description: z.string(),
   }),
 ]);
-/** A process record that blocks deletion until exit or explicit recovery. */
+/** A process record that blocks archive or removal until exit or explicit recovery. */
 export const WorkspaceBackgroundProcessBlockerSchema = z.object({
   workspaceId: z.string(),
   processId: z.string(),

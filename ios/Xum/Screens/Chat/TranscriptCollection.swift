@@ -4,10 +4,14 @@ import UIKit
 /// One transcript row: what its view shows. A row whose value changes is reconfigured; the
 /// others keep their cells.
 struct TranscriptRow: Equatable {
+    /// The older-messages button's row, which never anchors the reader's place.
+    static let olderID = "transcript.older"
+
     var id: String
     var value: AnyHashable
     /// The streaming answer, which grows only at its end.
     var isLive = false
+    var activity: ActivityGroupRow? { value.base as? ActivityGroupRow }
 }
 
 /// ChatView's handle on the transcript's scroll actions.
@@ -64,22 +68,18 @@ struct TranscriptToolFrameModifier: ViewModifier {
 /// The chat transcript: a collection view whose cells host the SwiftUI rows, scrolled by
 /// `TranscriptScroller` from real frames. The rows scroll under the bars and the composer; the
 /// content is inset by the safe area they leave.
-struct TranscriptCollection: UIViewControllerRepresentable {
-    /// The older-messages button's row, which never anchors the reader's place.
-    static let olderID = "transcript.older"
-
+struct TranscriptCollection<Content: View>: UIViewControllerRepresentable {
     let rows: [TranscriptRow]
     let controller: TranscriptController
     /// The SwiftUI safe area's top and bottom (the composer and the keyboard included); UIKit
     /// sees only the bars' and the home indicator's part of it.
     let topSafeArea: CGFloat
     let bottomSafeArea: CGFloat
-    let onScrolledChange: (Bool) -> Void
     /// Any tap in the transcript, alongside what the tapped row does with it.
     let onTap: () -> Void
     var onJumpToEndChange: (Bool) -> Void = { _ in }
     var onUserDrag: () -> Void = {}
-    let content: (String) -> AnyView
+    @ViewBuilder let content: (TranscriptRow) -> Content
 
     func makeUIViewController(context: Context) -> TranscriptViewController {
         let viewController = TranscriptViewController()
@@ -89,8 +89,7 @@ struct TranscriptCollection: UIViewControllerRepresentable {
 
     func updateUIViewController(_ viewController: TranscriptViewController, context: Context) {
         controller.viewController = viewController
-        viewController.content = content
-        viewController.onScrolledChange = onScrolledChange
+        viewController.setContent(content)
         viewController.onTap = onTap
         viewController.onJumpToEndChange = onJumpToEndChange
         viewController.onUserDrag = onUserDrag
@@ -151,8 +150,7 @@ nonisolated enum DragKeyboardDismiss {
 }
 
 final class TranscriptViewController: UIViewController, UICollectionViewDelegate, TranscriptViewport {
-    var content: (String) -> AnyView = { _ in AnyView(EmptyView()) }
-    var onScrolledChange: (Bool) -> Void = { _ in }
+    private var configureCell: (UICollectionViewCell, TranscriptRow) -> Void = { _, _ in }
     var onTap: () -> Void = {}
     var onJumpToEndChange: (Bool) -> Void = { _ in }
     var onUserDrag: () -> Void = {}
@@ -192,14 +190,13 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     private var programmaticScrollDeadline: CFTimeInterval = 0
     private static let programmaticScrollTimeout: CFTimeInterval = 1
     /// Upper bound on waiting for a revealed cell/tool to mount and report its geometry.
-    static var toolRevealTimeout: CFTimeInterval = 1.5
+    var toolRevealTimeout: CFTimeInterval = 1.5
     /// This drag already checked out the keyboard, so it ends editing at most once.
     private var dragDismissed = false
     /// From a snapshot apply until the next layout pass corrects the offset, frames already
     /// include the change while the offset does not.
     private var awaitsCorrection = false
     private var isApplying = false
-    private var isScrolled = false
     private var offersJumpToEnd = false
     private var endSlack: CGFloat = 0
     private var slackRelease: DispatchWorkItem?
@@ -211,11 +208,13 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     }
 
     override func loadView() {
-        let layout = UICollectionViewCompositionalLayout { _, _ in
+        let layout = UICollectionViewCompositionalLayout { _, environment in
+            // The readable column (IPAD-02): centred at regular width, the list margin on narrow panes.
+            let inset = XumMetrics.readableInset(in: environment.container.effectiveContentSize.width)
             let size = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1), heightDimension: .estimated(120))
             let section = NSCollectionLayoutSection(group: .vertical(layoutSize: size, subitems: [NSCollectionLayoutItem(layoutSize: size)]))
             section.interGroupSpacing = 14
-            section.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16)
+            section.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: inset, bottom: 8, trailing: inset)
             return section
         }
         let collectionView = TranscriptCollectionView(frame: .zero, collectionViewLayout: layout)
@@ -237,26 +236,11 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
 
         let registration = UICollectionView.CellRegistration<UICollectionViewCell, String> { [weak self] cell, _, id in
             cell.backgroundConfiguration = .clear()
-            guard let self else { return }
-            cell.contentConfiguration = UIHostingConfiguration {
-                // A reused cell must not carry another row's view state.
-                self.content(id).id(id)
-                    // The cell is sized to the row's ideal height, but offered that height the
-                    // same row could lay out shorter (markdown lists with long inline code), and
-                    // the difference showed as a blank band under the last row.
-                    .fixedSize(horizontal: false, vertical: true)
-                    // A row whose content changed size draws in its old height for a frame
-                    // before the cell resizes; centered, it shifted by half the change.
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .coordinateSpace(name: TranscriptRowSpace.name)
-                    .environment(\.transcriptLayoutIntent, TranscriptLayoutIntent { [weak self] revealEnd in
-                        self?.userToggled(id, revealEnd: revealEnd)
-                    })
-                    .environment(\.transcriptToolFrameReporter, TranscriptToolFrameReporter { [weak self] toolCallId, frame in
-                        self?.recordToolFrame(rowId: id, toolCallId: toolCallId, frameInRow: frame)
-                    })
+            guard let self, let row = self.rows[id] else {
+                cell.contentConfiguration = nil
+                return
             }
-            .margins(.all, 0)
+            self.configureCell(cell, row)
         }
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collectionView, indexPath, id in
             collectionView.dequeueConfiguredReusableCell(using: registration, for: indexPath, item: id)
@@ -284,12 +268,41 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         let systemTop = collectionView.adjustedContentInset.top - collectionView.contentInset.top
         let systemBottom = collectionView.adjustedContentInset.bottom - collectionView.contentInset.bottom
         let visible = collectionView.bounds.height - systemTop - top - systemBottom - bottom
-        let fill = itemIDs.isEmpty ? 0 : max(0, visible - collectionView.contentSize.height)
+        var fill = itemIDs.isEmpty ? 0 : max(0, visible - collectionView.contentSize.height)
+        if case .reading(let id, _) = scroller.mode, rows[id]?.activity != nil {
+            let remaining = -collectionView.contentOffset.y - systemTop - top
+            fill = max(fill, min(remaining, collectionView.contentInset.top - top))
+        }
         if collectionView.contentInset.bottom != bottom { collectionView.contentInset.bottom = bottom }
         if abs(collectionView.contentInset.top - (top + fill)) > 0.25 { collectionView.contentInset.top = top + fill }
     }
 
     // MARK: Content
+
+    func setContent<Content: View>(@ViewBuilder _ content: @escaping (TranscriptRow) -> Content) {
+        configureCell = { [weak self] cell, row in
+            let id = row.id
+            cell.contentConfiguration = UIHostingConfiguration {
+                // A reused cell must not carry another row's view state.
+                content(row).id(id)
+                    // The cell is sized to the row's ideal height, but offered that height the
+                    // same row could lay out shorter (markdown lists with long inline code), and
+                    // the difference showed as a blank band under the last row.
+                    .fixedSize(horizontal: false, vertical: true)
+                    // A row whose content changed size draws in its old height for a frame
+                    // before the cell resizes; centered, it shifted by half the change.
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .coordinateSpace(name: TranscriptRowSpace.name)
+                    .environment(\.transcriptLayoutIntent, TranscriptLayoutIntent { [weak self] revealEnd in
+                        self?.userToggled(id, revealEnd: revealEnd)
+                    })
+                    .environment(\.transcriptToolFrameReporter, TranscriptToolFrameReporter { [weak self] toolCallId, frame in
+                        self?.recordToolFrame(rowId: id, toolCallId: toolCallId, frameInRow: frame)
+                    })
+            }
+            .margins(.all, 0)
+        }
+    }
 
     func apply(_ newRows: [TranscriptRow]) {
         var byID: [String: TranscriptRow] = [:]
@@ -299,14 +312,19 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             byID[row.id] = row
             ids.append(row.id)
         }
+        var prepended: (id: String, bottom: CGFloat)?
+        if case .reading(let id, _) = scroller.mode, byID[id] == nil, rows[id]?.activity != nil,
+           let frame = frame(ofItem: id),
+           let replacement = newRows.first(where: { $0.activity?.group.triggerRowIDs.contains(id) == true }) {
+            prepended = (replacement.id, frame.maxY - geometry.offset)
+        }
         let changed = ids.filter { id in rows[id].map { $0 != byID[id] } ?? false }
         for id in changed { toolFramesInRow.removeValue(forKey: id) }
         rows = byID
         scroller.liveRows = Set(byID.values.filter(\.isLive).map(\.id))
         guard ids != itemIDs || !changed.isEmpty else { return }
         if ids != itemIDs {
-            let live = Set(ids)
-            toolFramesInRow = toolFramesInRow.filter { live.contains($0.key) }
+            toolFramesInRow = toolFramesInRow.filter { byID[$0.key] != nil }
         }
         var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
         snapshot.appendSections([0])
@@ -324,6 +342,13 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             // rather than being undone by the immediately following layout pass.
             collectionView.layoutIfNeeded()
             performReveal(pending.id, toolCallId: pending.toolCallId, animated: pending.animated)
+        } else if let prepended, let index = dataSource.indexPath(for: prepended.id) {
+            settleAround(index, toolCallId: nil)
+            if let frame = frame(ofItem: prepended.id) {
+                let offset = frame.maxY - prepended.bottom
+                setOffset(min(max(offset, geometry.minOffset), geometry.maxOffset), animated: false)
+                scroller.holdPlace()
+            }
         } else if let active = activeReveal, CACurrentMediaTime() <= active.deadline,
                   changed.contains(active.rowId),
                   let indexPath = dataSource.indexPath(for: active.rowId) {
@@ -489,7 +514,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         isAnimatingToEnd = false
         isScrollingToTop = false
         isAnimatingReveal = false
-        let deadline = CACurrentMediaTime() + Self.toolRevealTimeout
+        let deadline = CACurrentMediaTime() + toolRevealTimeout
         activeReveal = (id, toolCallId, animated, deadline)
         // Stop any in-flight deceleration before scrolling to the target.
         collectionView.setContentOffset(collectionView.contentOffset, animated: false)
@@ -631,10 +656,6 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             offersJumpToEnd = offers
             onJumpToEndChange(offers)
         }
-        let scrolled = collectionView.contentOffset.y + collectionView.adjustedContentInset.top > 1
-        guard scrolled != isScrolled else { return }
-        isScrolled = scrolled
-        onScrolledChange(scrolled)
     }
 
     // MARK: TranscriptViewport
@@ -670,7 +691,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     func laidOutItems() -> [(id: String, frame: CGRect)] {
         collectionView.indexPathsForVisibleItems
             .compactMap { indexPath -> (id: String, frame: CGRect)? in
-                guard let id = dataSource.itemIdentifier(for: indexPath), id != TranscriptCollection.olderID,
+                guard let id = dataSource.itemIdentifier(for: indexPath), id != TranscriptRow.olderID,
                       let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame else { return nil }
                 return (id, frame)
             }

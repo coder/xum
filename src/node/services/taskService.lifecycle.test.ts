@@ -1055,7 +1055,84 @@ describe("TaskService", () => {
     expect(findWorkspaceInConfig(config, childTaskId)?.taskStatus).toBe("interrupted");
   });
 
-  test("acknowledged removal preflights activity and scope and retries deepest-first", async () => {
+  // Another backend can add a sub-agent at any moment: this tree's lock does not hold it back.
+  describe("a sub-agent added while an acknowledged removal runs", () => {
+    const parent = "scope-parent";
+    const child = "scope-child";
+    const late = "scope-late";
+
+    async function setUpRemoval(onStop: (addLate: () => Promise<void>) => Promise<void>) {
+      const config = await createTestConfig(rootDir);
+      const projectPath = path.join(rootDir, "repo");
+      const row = (id: string, parentWorkspaceId: string, taskStatus: "running" | "queued") =>
+        projectWorkspace(projectPath, id, id, { parentWorkspaceId, taskStatus });
+      await saveWorkspaces(
+        config,
+        projectPath,
+        [projectWorkspace(projectPath, parent, parent), row(child, parent, "running")],
+        testTaskSettings()
+      );
+      const addLateUnder = async (parentWorkspaceId: string) => {
+        await config.editConfig((current) => {
+          const { workspaces } = current.projects.get(projectPath)!;
+          if (!workspaces.some((entry) => entry.id === late)) {
+            workspaces.push(row(late, parentWorkspaceId, "queued"));
+          }
+          return current;
+        });
+      };
+      const remove = mock((): Promise<Result<void>> => Promise.resolve(Ok(undefined)));
+      const { workspaceService } = createWorkspaceServiceMocks({
+        removeWhileTaskTreeLocked: remove,
+      });
+      const { aiService } = createAIServiceMocks(config, {
+        stopStream: mock(async (): Promise<Result<void>> => {
+          await onStop(() => addLateUnder(parent));
+          return Ok(undefined);
+        }),
+      });
+      const { taskService } = createTaskServiceHarness(config, { workspaceService, aiService });
+      spyOn(taskService, "maybeStartQueuedTasks").mockResolvedValue(undefined);
+      return {
+        remove,
+        taskService,
+        addLateUnder,
+        status: (id: string) => findWorkspaceInConfig(config, id)?.taskStatus,
+        run: () =>
+          taskService.withTaskTreeLifecycleLock(parent, () =>
+            taskService.removeAcknowledgedDescendantsWhileTaskTreeLocked(parent, [child])
+          ),
+      };
+    }
+
+    test("beside the ones it stops refuses the removal and is left alone", async () => {
+      const s = await setUpRemoval((addLate) => addLate());
+
+      expect((await s.run()).success).toBe(false);
+
+      expect(s.remove).not.toHaveBeenCalled();
+      expect(s.status(late)).toBe("queued");
+    });
+
+    test("below one that it is about to stop refuses the removal and stops neither", async () => {
+      const s = await setUpRemoval(() => Promise.resolve());
+      // Read after the scope check and before the stop.
+      spyOn(s.taskService, "hasActiveTopLevelWorkflowRunsForWorkspace").mockImplementation(
+        async () => {
+          await s.addLateUnder(child);
+          return false;
+        }
+      );
+
+      expect((await s.run()).success).toBe(false);
+
+      expect(s.remove).not.toHaveBeenCalled();
+      expect(s.status(late)).toBe("queued");
+      expect(s.status(child)).toBe("running");
+    });
+  });
+
+  test("acknowledged removal checks scope, stops active descendants and retries deepest-first", async () => {
     const config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");
     const parent = "ack-parent";
@@ -1075,15 +1152,22 @@ describe("TaskService", () => {
     ];
     await saveWorkspaces(config, projectPath, workspaces, testTaskSettings());
     let fail = true;
+    const statusAtRemoval: unknown[] = [];
     const remove = mock(async (workspaceId: string): Promise<Result<void>> => {
+      statusAtRemoval.push(findWorkspaceInConfig(config, workspaceId)?.taskStatus);
       if (workspaceId === child && fail) return Err("runtime failure");
       await removeWorkspaceFromTestConfig(config, workspaceId);
       return Ok(undefined);
     });
     const { workspaceService } = createWorkspaceServiceMocks({ removeWhileTaskTreeLocked: remove });
-    let streaming = false;
-    const { aiService } = createAIServiceMocks(config, {
+    let streaming = true;
+    let stoppable = false;
+    const { aiService, stopStream } = createAIServiceMocks(config, {
       isStreaming: mock((id: string) => streaming && id === grandchild),
+      stopStream: mock((): Promise<Result<void>> => {
+        if (stoppable) streaming = false;
+        return Promise.resolve(Ok(undefined));
+      }),
     });
     const { taskService } = createTaskServiceHarness(config, { workspaceService, aiService });
     const removeScope = (ids: string[]) =>
@@ -1095,17 +1179,16 @@ describe("TaskService", () => {
       title: "grandchild",
       active: true,
     });
-    expect((await removeScope([child, grandchild])).success).toBe(false);
-    expect(remove).not.toHaveBeenCalled();
-    workspaces[2].taskStatus = "reported";
-    await saveWorkspaces(config, projectPath, workspaces, testTaskSettings());
-    streaming = true;
-    expect((await removeScope([child, grandchild])).success).toBe(false);
-    expect(remove).not.toHaveBeenCalled();
-    streaming = false;
+    // A scope that is not the tree's refuses before anything is stopped.
     expect((await removeScope([child])).success).toBe(false);
     expect((await removeScope([child, grandchild, "unrelated"])).success).toBe(false);
+    expect(stopStream).not.toHaveBeenCalled();
+    expect(findWorkspaceInConfig(config, grandchild)?.taskStatus).toBe("running");
+    // A sub-agent that does not stop keeps the whole tree.
+    const stillRunning = await removeScope([child, grandchild]);
+    expect(stillRunning.success ? "" : stillRunning.error).toContain("grandchild");
     expect(remove).not.toHaveBeenCalled();
+    stoppable = true;
     expect(
       taskService.listWorkspaceRemovalDescendants(parent).map((entry) => entry.workspaceId)
     ).toEqual([grandchild, child]);
@@ -1122,6 +1205,7 @@ describe("TaskService", () => {
     fail = false;
     expect(await removeScope([child, grandchild])).toEqual(Ok(undefined));
     expect(remove.mock.calls.map((call) => call[0])).toEqual([grandchild, child, child]);
+    expect(statusAtRemoval).toEqual(["interrupted", "reported", "reported"]);
     expect(await removeScope([child, grandchild])).toEqual(Ok(undefined));
   });
 

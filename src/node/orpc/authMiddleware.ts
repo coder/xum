@@ -29,7 +29,7 @@ export function safeEq(a: string, b: string): boolean {
   return bytesMatch && bufA.length === bufB.length;
 }
 
-function extractBearerToken(header: string | string[] | undefined): string | null {
+export function extractBearerToken(header: string | string[] | undefined): string | null {
   const h = Array.isArray(header) ? header[0] : header;
   if (!h?.toLowerCase().startsWith("bearer ")) return null;
   return h.slice(7).trim() || null;

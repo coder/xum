@@ -130,6 +130,19 @@ export interface SettledStepOutcome {
 export type OnStepSettled = (step: SettledStepBudget) => Promise<SettledStepOutcome>;
 
 /**
+ * Hears what each step cost as soon as its model call ends. The SDK then runs the step's tools
+ * and emits finish-step only after they return, so the usage ledger lacks the step until then.
+ */
+export interface StepCostListener {
+  /** A new streamText call: a step the previous one left without a finish-step never gets one. */
+  attemptStarted(): void;
+  /** Before the step's tools run. */
+  modelCallEnded(costUsd: number): void;
+  /** The ledger now has the oldest step whose model call ended. */
+  stepRecorded(): void;
+}
+
+/**
  * Per-model request pieces for a refusal-fallback swap, rebuilt by TurnRequestBuilder so
  * provider-specific message preparation, provider options, and headers match a
  * first-class send of the fallback model (reusing the source model's request
@@ -313,6 +326,7 @@ export interface StreamRequestConfig {
   /** Optional hook for callers that need the live prepared step transcript. */
   onStepMessages?: (messages: ModelMessage[]) => void;
   onStepSettled?: OnStepSettled;
+  stepCosts?: StepCostListener;
   contextBudgetLimit?: number;
   /** Step 0's budget anchor: the previous turn's provider count (createTurnBudgetAnchor). */
   contextBudgetTurnAnchor?: TurnBudgetAnchor;

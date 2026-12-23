@@ -111,7 +111,7 @@ extension SendPipelineTests {
         s.draft.addAttachments([file])
         server.answers["workspace/stageAttachment"] =
             ["data": ["stagedPath": "/ws/staged/1-notes.txt", "sizeBytes": 4, "mediaType": "text/plain", "filename": "notes.txt"]]
-        let send = Task { try await s.send("hi", attachments: s.draft.visibleAttachments, model: "m", agentId: "exec", thinking: nil) }
+        let send = Task { try await s.send("hi", attachments: s.draft.visibleAttachments, options: ["model": "m", "agentId": "exec"]) }
         try await waitForCall("workspace/sendMessage", on: server)
         let staged = try #require(server.bodies("workspace/stageAttachment").first)
         #expect(staged["filename"]?.string == "notes.txt")
@@ -144,7 +144,7 @@ extension SendPipelineTests {
         s.draft.setText("hi")
         s.draft.addAttachments([pending("notes.txt")])
         server.failures["workspace/stageAttachment"] = APIError.http(500, "\"Server error\"")
-        let ok = try await s.send("hi", attachments: s.draft.visibleAttachments, model: "m", agentId: "exec", thinking: nil)
+        let ok = try await s.send("hi", attachments: s.draft.visibleAttachments, options: ["model": "m", "agentId": "exec"])
         #expect(!ok)
         #expect(server.bodies("workspace/sendMessage").isEmpty)
         #expect(server.bodies("drafts/beginSend").isEmpty)
@@ -175,7 +175,7 @@ extension SendPipelineTests {
         s.draft.addAttachments([a, b])
         server.answers["workspace/stageAttachment"] =
             ["data": ["stagedPath": "/ws/staged/1-a.txt", "sizeBytes": 4, "mediaType": "text/plain", "filename": "a.txt"]]
-        let ok = try await s.send("hi", attachments: s.draft.visibleAttachments, model: "m", agentId: "exec", thinking: nil)
+        let ok = try await s.send("hi", attachments: s.draft.visibleAttachments, options: ["model": "m", "agentId": "exec"])
         #expect(!ok)
         #expect(server.bodies("workspace/sendMessage").isEmpty)
         #expect(s.notSent?.reason == "Failed to save attached file(s) into the workspace. b.txt: read-only filesystem")
@@ -195,7 +195,7 @@ extension SendPipelineTests {
         failB.on = false
         server.answers["workspace/stageAttachment"] =
             ["data": ["stagedPath": "/ws/staged/2-b.txt", "sizeBytes": 4, "mediaType": "text/plain", "filename": "b.txt"]]
-        let send = Task { try await s.send("hi", attachments: s.draft.visibleAttachments, model: "m", agentId: "exec", thinking: nil) }
+        let send = Task { try await s.send("hi", attachments: s.draft.visibleAttachments, options: ["model": "m", "agentId": "exec"]) }
         try await waitForCall("workspace/sendMessage", on: server)
         server.finishSend()
         #expect(try await send.value)

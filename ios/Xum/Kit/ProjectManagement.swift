@@ -180,7 +180,7 @@ enum ProjectManagement {
     static func remove(_ client: APIClient, path: String, force: Bool) async throws {
         var body: [String: JSONValue] = ["projectPath": .string(path)]
         if force { body["force"] = true }
-        let res = try await WorkspaceActions(client: client).callResult("projects/remove", .object(body))
+        let res = try await client.callRaw("projects/remove", .object(body))
         if res["success"]?.bool == false { throw Failure(message: removeError(res["error"])) }
     }
 

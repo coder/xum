@@ -34,6 +34,36 @@ export function isWorkspaceRowRendered(workspaceId: string): boolean {
   return getVisibleWorkspaceIds().includes(workspaceId);
 }
 
+/** Rows up to and including the folded one that hides the open chat, or 0 without such a row. */
+function countRowsUpToFold(): number {
+  const fold = document.querySelector("[data-folds-selection]");
+  if (fold == null) return 0;
+  return Array.from(document.querySelectorAll(WORKSPACE_ROW_SELECTOR)).filter(
+    (row) =>
+      (fold.compareDocumentPosition(row) & fold.DOCUMENT_POSITION_FOLLOWING) === 0 ||
+      fold.contains(row)
+  ).length;
+}
+
+/**
+ * The workspace that Ctrl+J/K opens next, wrapping at the ends. An open chat that a folded row hides
+ * steps from that row: down to the row after the fold, up to the row that holds it. Without an open
+ * chat, down starts at the first row and up at the last.
+ */
+export function findNeighborWorkspaceId(
+  currentWorkspaceId: string | undefined,
+  direction: "next" | "prev"
+): string | null {
+  const ids = getVisibleWorkspaceIds();
+  if (ids.length === 0) return null;
+  const index = currentWorkspaceId != null ? ids.indexOf(currentWorkspaceId) : -1;
+  const isShown = index !== -1;
+  const nextIndex = isShown ? index + 1 : countRowsUpToFold();
+  const prevIndex = isShown ? index - 1 : nextIndex - 1;
+  const target = direction === "next" ? nextIndex : prevIndex;
+  return ids[(target + ids.length) % ids.length];
+}
+
 /**
  * Given a workspace that is about to be removed (archived / deleted), return
  * the ID of the workspace the user should land on next.

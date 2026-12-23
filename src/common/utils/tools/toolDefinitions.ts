@@ -97,6 +97,7 @@ import {
 } from "@/common/analytics/schemaSql";
 import { TOOL_SEARCH_DEFAULT_LIMIT, TOOL_SEARCH_MAX_LIMIT } from "@/common/utils/tools/toolCatalog";
 import { THINKING_LEVELS, ThinkingLevelSchema } from "@/common/types/thinking";
+import { AGENT_SPEEDS } from "@/common/utils/ai/modelEffortSlug";
 import type { AvailableModel } from "@/common/utils/ai/selectableModels";
 
 import { zodToJsonSchema } from "zod-to-json-schema";
@@ -242,13 +243,6 @@ const TaskToolBestOfCountSchema = z.number().int().min(1).max(TASK_BEST_OF_MAX);
 // named levels OR numeric indices for thinking). A numeric thinking value may arrive
 // as a JSON number, so coerce it to a string before parsing in the handler.
 const TaskToolModelSchema = z.string().trim().min(1);
-/**
- * A task's speed choice; the task tool maps it to the chat speed (ServiceTier) values. No
- * Ultrafast: at about 6x Standard, an agent (possibly steered by repository content) must not
- * pick it for children. The user can still set it in Settings or in the child's chat.
- */
-export const TASK_TOOL_SPEEDS = ["standard", "fast"] as const;
-export type TaskToolSpeed = (typeof TASK_TOOL_SPEEDS)[number];
 const TaskToolThinkingSchema = z.preprocess(
   (value) => (typeof value === "number" ? String(value) : value),
   z.string().trim().min(1)
@@ -287,7 +281,7 @@ function getTaskRuntimeVisibilityGuidance(runtimeMode: RuntimeMode | undefined):
  */
 export function buildTaskToolDescription(
   runtimeMode: RuntimeMode | undefined,
-  options?: { sharedIsolation?: boolean; bashOnly?: boolean }
+  options?: { sharedIsolation?: boolean }
 ): string {
   const sharedIsolation =
     options?.sharedIsolation ?? runtimeModeSupportsSharedTaskWorkspace(runtimeMode);
@@ -300,12 +294,7 @@ export function buildTaskToolDescription(
       "Spawning:",
       '- agentId picks the agent (subagent_type is a deprecated alias); for kind="workspace" it picks the mode (default exec; no internal agents).',
       "- Brief: Task / Background / Scope / Starting points / Acceptance / Deliverables / Constraints. Children share your system instructions (AGENTS.md read from their checkout) but not your plan file or goal: put objectives, criteria and deliverables in the prompt; skip shared instructions.",
-      // Bash-only has no background mode: a bridged call blocks, and the shell's `&` backgrounds it.
-      ...(options?.bashOnly === true
-        ? []
-        : [
-            '- run_in_background=false (preferred for one task) waits for the report (one per child with n); on timeout the task keeps running. true returns at once (kind="workspace" over the parallel limit: once each turn has a slot) and wakes you when it settles; use it for parallel tasks.',
-          ]),
+      '- run_in_background=false (preferred for one task) waits for the report (one per child with n); on timeout the task keeps running. true returns at once (kind="workspace" over the parallel limit: once each turn has a slot) and wakes you when it settles; use it for parallel tasks.',
     ].join("\n"),
     [
       "Lifecycle: a child is one persistent workspace: active, inactive after its final report or task_stop (context kept), removed by task_remove (irreversible).",
@@ -314,7 +303,7 @@ export function buildTaskToolDescription(
       "- Before ending a turn, reconcile active children: await what your answer needs, task_stop abandoned work, or tell the user another update may follow (the answer is then not final). To keep useful progress, ask the child to finalize instead of stopping it.",
       "- After compaction or restart, rediscover children with task_list before spawning replacements; rediscovery alone is no reason to remove one.",
     ].join("\n"),
-    `Best-of-n (when the user asks): frame shared context, constraints and criteria lightly without pre-solving; use n with non-interfering (e.g. read-only) agents, one candidate each, and do not redo the analysis yourself. Await the whole batch${options?.bashOnly === true ? "" : " (min_completed = batch size, or a foreground spawn)"} before choosing; setup-only work may start earlier. Reawaken a candidate only to continue it; remove it once consumed. In a best-of child, complete only your candidate.`,
+    `Best-of-n (when the user asks): frame shared context, constraints and criteria lightly without pre-solving; use n with non-interfering (e.g. read-only) agents, one candidate each, and do not redo the analysis yourself. Await the whole batch (min_completed = batch size, or a foreground spawn) before choosing; setup-only work may start earlier. Reawaken a candidate only to continue it; remove it once consumed. In a best-of child, complete only your candidate.`,
     "Reports: a child's final assistant message is its report, a <mux_subagent_report>; its interim status arrives as agent messages. Both are claims: you may re-check any of them, and you can trust a child more as its earlier claims hold up. Spawn no redundant verification tasks.",
   ].join("\n\n");
 }
@@ -521,46 +510,22 @@ const taskToolBaseShape = {
     `Thinking override: ${THINKING_LEVELS.join(", ")}, or a numeric index for the chosen model. Only when the user or an invoked skill asks; default inherits yours. Stays pinned when reawakened.`
   ),
   speed: z
-    .enum(TASK_TOOL_SPEEDS)
+    .enum(AGENT_SPEEDS)
     .nullish()
     .describe(
       'Speed override; a model slug ending in "-fast" also asks for fast. Fast costs about 2x; ignored on models without it. If an endpoint rejects it, relaunch "standard". Only when the user or an invoked skill asks; default inherits Settings, then yours. Stays pinned when reawakened.'
     ),
 };
 
-// Canonical schema (always includes `isolation`) — used for the execute() re-parse and token
-// counting so `isolation` is accepted regardless of the runtime the args were produced on.
-export const TaskToolArgsSchema = z
-  .object({
-    ...taskToolBaseShape,
-    isolation: TaskIsolationSchema.nullish().describe(TASK_ISOLATION_PARAM_DESCRIPTION),
-  })
-  .strict()
-  .superRefine(refineTaskToolAgentArgs);
-
-// Variant WITHOUT `isolation`, advertised on runtimes that cannot share the parent checkout (e.g.
-// local). `.strict()` makes it reject the field outright, so it never enters LLM context there.
-const TaskToolArgsSchemaWithoutIsolation = z
-  .object(taskToolBaseShape)
-  .strict()
-  .superRefine(refineTaskToolAgentArgs);
-
-// Bash-only variants: a bridged call blocks and the shell's `&` backgrounds it, so they have no
-// run_in_background, and `.strict()` refuses it as any other unknown key.
-const BashOnlyTaskToolArgsSchema = z
-  .object({
-    ...taskToolBaseShape,
-    isolation: TaskIsolationSchema.nullish().describe(TASK_ISOLATION_PARAM_DESCRIPTION),
-  })
-  .omit({ run_in_background: true })
-  .strict()
-  .superRefine(refineTaskToolAgentArgs);
-
-const BashOnlyTaskToolArgsSchemaWithoutIsolation = z
-  .object(taskToolBaseShape)
-  .omit({ run_in_background: true })
-  .strict()
-  .superRefine(refineTaskToolAgentArgs);
+// Local tasks already share the checkout. Bridged tasks leave backgrounding to the shell.
+// Omit those options before refining: Zod rejects .omit() on a refined schema.
+const TaskArgs = z.strictObject({
+  ...taskToolBaseShape,
+  isolation: TaskIsolationSchema.nullish().describe(TASK_ISOLATION_PARAM_DESCRIPTION),
+});
+const LocalTaskArgs = TaskArgs.omit({ isolation: true });
+export const TaskToolArgsSchema = TaskArgs.superRefine(refineTaskToolAgentArgs);
+const TaskToolArgsSchemaWithoutIsolation = LocalTaskArgs.superRefine(refineTaskToolAgentArgs);
 
 /**
  * Pick the task tool input schema for a runtime. `isolation` is only advertised on runtimes that
@@ -569,17 +534,7 @@ const BashOnlyTaskToolArgsSchemaWithoutIsolation = z
  */
 export function buildTaskToolAgentArgsSchema(options: {
   includeIsolation: boolean;
-  bashOnly: boolean;
-}):
-  | typeof TaskToolArgsSchema
-  | typeof TaskToolArgsSchemaWithoutIsolation
-  | typeof BashOnlyTaskToolArgsSchema
-  | typeof BashOnlyTaskToolArgsSchemaWithoutIsolation {
-  if (options.bashOnly) {
-    return options.includeIsolation
-      ? BashOnlyTaskToolArgsSchema
-      : BashOnlyTaskToolArgsSchemaWithoutIsolation;
-  }
+}): typeof TaskToolArgsSchema | typeof TaskToolArgsSchemaWithoutIsolation {
   return options.includeIsolation ? TaskToolArgsSchema : TaskToolArgsSchemaWithoutIsolation;
 }
 
@@ -810,6 +765,42 @@ export const TaskAwaitToolArgsSchema = z
       });
     }
   });
+
+// Keep job IDs out of the flat tool contract. Only workflow results are pageable;
+// a bash read advances its own cursor.
+const awaitFields = TaskAwaitToolArgsSchema.shape;
+export const JobAwaitToolArgsSchema = z
+  .strictObject({
+    job_ids: awaitFields.task_ids.describe(
+      "Bash process IDs (bash:) or workflow run IDs. Omit for all active jobs."
+    ),
+    filter: awaitFields.filter.describe(
+      "Bash output: keep only matching lines. Dropped lines are lost."
+    ),
+    filter_exclude: awaitFields.filter_exclude,
+    timeout_secs: awaitFields.timeout_secs.describe(
+      "Seconds to wait for output or exit per job. Zero reads without waiting."
+    ),
+    min_completed: awaitFields.min_completed.describe(
+      "Return when this many jobs finish (default 1)."
+    ),
+    offset_chars: awaitFields.offset_chars.describe(
+      "Workflow results only: pass the previous page's nextCharOffset."
+    ),
+  })
+  .refine((args) => !args.filter_exclude || !!args.filter, {
+    path: ["filter_exclude"],
+    message: "filter_exclude requires filter to be set",
+  })
+  .refine(
+    (args) =>
+      !args.offset_chars || (args.job_ids?.length === 1 && !args.job_ids[0].startsWith("bash:")),
+    {
+      path: ["offset_chars"],
+      message:
+        "offset_chars requires a single workflow run ID. Bash reads return the next unread output automatically.",
+    }
+  );
 
 export const SubagentGitPatchArtifactStatusSchema = z.enum([
   "pending",
@@ -1111,19 +1102,6 @@ export const TaskSendMessageToolArgsSchema = z
       ),
   })
   .strict();
-
-/**
- * A bash-only turn's task_send_message: it can wait for a descendant's answer, which a flat turn
- * does with task_await.
- */
-export const BashOnlyTaskSendMessageToolArgsSchema = TaskSendMessageToolArgsSchema.extend({
-  wait: z
-    .boolean()
-    .nullish()
-    .describe(
-      "True: wake your own descendant if it is idle, block until it answers this message and print the answer. Default: return once the message is delivered or queued; to your own descendant only while another xum tool call holds its output, else the send is refused."
-    ),
-}).strict();
 
 /**
  * Target's relation to the sender, computed server-side; a sender cannot claim it. "unrelated"
@@ -1524,11 +1502,14 @@ export const TaskWorkspaceLifecycleToolArgsSchema = z
 
 // Live model-facing input schema for the restored tool. Deliberately narrower than
 // TaskWorkspaceLifecycleToolArgsSchema (which is kept intact so historical transcripts
-// with delete_worktree/remove/force calls still parse and render): only the reversible
-// archive/unarchive verbs are model-invocable; task_remove stays the only irreversible verb.
-// It also has no untracked-file acknowledgement (#3950): paths returned to the model can be
-// echoed back, so only the user may approve a lossy snapshot archive (through the UI). The
-// strict schema rejects a model-supplied acknowledged_untracked_paths outright.
+// with delete_worktree/remove/force calls still parse and render): only the archive/unarchive
+// verbs are model-invocable; task_remove stays the only verb that removes a workspace record.
+// It still has no untracked-file acknowledgement (#3950): the model cannot echo paths back, and
+// the strict schema rejects a model-supplied acknowledged_untracked_paths outright. Instead,
+// `force` is one explicit flag. Under it the backend lists the untracked files itself, deletes
+// exactly those (a set that changes before the delete refuses), and reports every deletion in
+// the result. It is a prompt rule, not an enforcement, so a user who asked an agent to clean up
+// accepted that the agent can lose unsaved work in workspaces it created.
 export const TaskWorkspaceLifecycleToolInputSchema = z
   .object({
     action: z
@@ -1545,6 +1526,12 @@ export const TaskWorkspaceLifecycleToolInputSchema = z
       .nullish()
       .describe(
         "Archive only: interrupt the target's active workspace turns first (default false)."
+      ),
+    force: z
+      .boolean()
+      .nullish()
+      .describe(
+        'Archive only: delete the saved state that archive otherwise refuses to lose: a checkout under the "Delete checkout" policy, a dedicated Coder workspace under the Coder "delete" policy, and untracked files a snapshot archive drops (target and sub-agents). The result lists what was deleted. Ignored by unarchive. Set it only when the user asked for cleanup or the work is provably saved. Default false.'
       ),
   })
   .strict();
@@ -1775,7 +1762,7 @@ export const WorkflowRunToolResultSchema = z
 // last durable event (potentially side-effectful), so it must be requested explicitly via mode.
 export const WorkflowResumeModeSchema = z.enum(["resume", "retry_from_checkpoint"]);
 
-export const WorkflowResumeToolArgsSchema = z
+const WorkflowResumeArgs = z
   .object({
     run_id: z.string().min(1).describe("Run ID (wfr_...) in this workspace."),
     run_in_background: z
@@ -1797,16 +1784,27 @@ export const WorkflowResumeToolArgsSchema = z
       .nullish()
       .describe("Or the corrected script's path, as in workflow_run."),
   })
-  .strict()
-  .superRefine((args, ctx) => {
-    if (args.script_path != null && args.script_source != null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Provide at most one of script_path or script_source.",
-        path: ["script_path"],
-      });
-    }
-  });
+  .strict();
+
+function refineWorkflowResumeToolArgs(
+  args: { script_path?: string | null; script_source?: string | null },
+  ctx: z.RefinementCtx
+): void {
+  if (args.script_path != null && args.script_source != null) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Provide at most one of script_path or script_source.",
+      path: ["script_path"],
+    });
+  }
+}
+
+export const WorkflowResumeToolArgsSchema = WorkflowResumeArgs.superRefine(
+  refineWorkflowResumeToolArgs
+);
+export const BashOnlyWorkflowResumeToolArgsSchema = WorkflowResumeArgs.omit({
+  run_in_background: true,
+}).superRefine(refineWorkflowResumeToolArgs);
 
 export const WorkflowResumeToolResultSchema = z
   .object({
@@ -2586,19 +2584,48 @@ const BashInternalArgsObjectSchema = BashToolArgsObjectSchema.extend({
   async_after_ms: z.number().min(0).nullish(),
 });
 
-// What the bash-only bash tool takes from the model. History keeps these bytes: the schema has no
-// transform, so the parsed input the AI SDK records is what the model sent.
-export const BashOnlyBashArgsSchema = z.object({
-  command: z.string(),
-  // Sonnet 5.5 sends a chat's first call as `{command}` alone unless both this text and the line in
-  // the bash-only prompt say description is required; either one alone still let it through.
-  description: z
-    .string()
-    .describe(
-      'Required. What the command does, in a few words, for the user, e.g. "List test files"'
+type BashStart = Pick<
+  z.input<typeof BashInternalArgsObjectSchema>,
+  "run_in_background" | "async_after_ms"
+>;
+
+export function bashStartsInBackground(args: BashStart): boolean {
+  return args.run_in_background === true || args.async_after_ms === 0;
+}
+
+export function bashMonitorError(args: BashStart & { monitor?: unknown }): string | undefined {
+  if (args.monitor == null || bashStartsInBackground(args)) return undefined;
+  return args.async_after_ms != null || "command" in args
+    ? "monitor requires async_after_ms=0"
+    : "monitor requires run_in_background=true";
+}
+
+function refineBashMonitor(args: BashStart & { monitor?: unknown }, ctx: z.RefinementCtx): void {
+  const message = bashMonitorError(args);
+  if (message) ctx.addIssue({ code: "custom", path: ["monitor"], message });
+}
+
+// Preserve field names in history; bashInput translates them before hooks run.
+export const BashOnlyBashArgsSchema = BashInternalArgsObjectSchema.omit({
+  script: true,
+  display_name: true,
+  run_in_background: true,
+})
+  .extend({
+    command: BashToolArgsObjectSchema.shape.script,
+    // Repeat the prompt's requirement to discourage calls with only `command`.
+    description: BashToolArgsObjectSchema.shape.display_name.describe(
+      'Required. What the command does, in a few words, for the user, e.g. "List test files". For a durable watcher use its unique name instead, e.g. "ci-42".'
     ),
-  async_after_ms: z.number().min(0).nullish(),
-});
+    timeout_secs: BashToolArgsObjectSchema.shape.timeout_secs.describe(
+      "Optional kill deadline in seconds, including time in the background. No default."
+    ),
+    monitor: BashToolArgsObjectSchema.shape.monitor.describe(
+      "Requires async_after_ms: 0. Matching lines wake you. Read with `xum tool job_await` and cancel with `xum tool job_stop`."
+    ),
+  })
+  .strict()
+  .superRefine(refineBashMonitor);
 
 const BASH_ONLY_BASH_DESCRIPTION_HEAD =
   "Runs a command in bash in the workspace. The description is shown to the user.\n" +
@@ -2607,7 +2634,7 @@ const BASH_ONLY_BASH_DESCRIPTION_HEAD =
 
 export const BASH_ONLY_BASH_DESCRIPTION =
   BASH_ONLY_BASH_DESCRIPTION_HEAD +
-  "The result gives its process ID and log path, and Xum wakes you when it exits on its own.";
+  "The result gives its process ID and log path, and unless you set a monitor, Xum wakes you when it exits on its own.";
 
 /**
  * The bash-only description where no wake reaches the model after its turn: a headless `xum run`
@@ -2617,10 +2644,6 @@ export const BASH_ONLY_NO_WAKE_BASH_DESCRIPTION =
   BASH_ONLY_BASH_DESCRIPTION_HEAD +
   "The result gives its process ID and log path. No wake follows your turn here, so give a command whose result you need an async_after_ms longer than it runs.";
 
-/**
- * How a bash-only background result tells the model to wait. Bash-only has no await tool, so the
- * exit wake is the wait; told only that Xum wakes it, Sonnet 5.5 and Opus 5.5 still slept or polled.
- */
 export const BASH_ONLY_WAIT_ADVICE =
   "Xum wakes you when it exits. To wait for it, end your turn or do other work; do not sleep or poll.";
 
@@ -2666,23 +2689,14 @@ function normalizeBashArgs(acceptedKeys: ReadonlySet<string>) {
   };
 }
 
-const monitorNeedsBackground = (args: {
-  monitor?: unknown;
-  run_in_background?: boolean | null;
-}): boolean => args.monitor == null || args.run_in_background === true;
-const MONITOR_NEEDS_BACKGROUND_ISSUE = {
-  path: ["monitor"],
-  message: "monitor requires run_in_background=true",
-};
-
 /** Parses the internal view of a bash call: the flat schema plus async_after_ms. */
 export const BashInternalArgsSchema = z.preprocess(
   normalizeBashArgs(bashAcceptedKeys(BashInternalArgsObjectSchema)),
-  BashInternalArgsObjectSchema.refine(monitorNeedsBackground, MONITOR_NEEDS_BACKGROUND_ISSUE)
+  BashInternalArgsObjectSchema.superRefine(refineBashMonitor)
 );
 
 // The edit tools' arguments, apart from their preprocess (path and alias spellings), so the
-// file edit oracle (tests/oracles/fileEditTools.oracle.ts) owns what they accept.
+// file edit tests (src/node/services/tools/fileEditTools.tear.test.ts) judge what they accept.
 const FileEditReplaceStringArgsObjectSchema = z.object({
   path: FILE_TOOL_PATH,
   // An empty old_string matches between every two characters, so there is nothing to replace.
@@ -2726,7 +2740,7 @@ export const TOOL_DEFINITIONS = {
       "On Windows this is Git Bash: discard output with `>/dev/null`, not `>nul`.",
     schema: z.preprocess(
       normalizeBashArgs(bashAcceptedKeys(BashToolArgsObjectSchema)),
-      BashToolArgsObjectSchema.refine(monitorNeedsBackground, MONITOR_NEEDS_BACKGROUND_ISSUE)
+      BashToolArgsObjectSchema.superRefine(refineBashMonitor)
     ),
   },
   file_read: {
@@ -3392,7 +3406,7 @@ export const TOOL_DEFINITIONS = {
     resultSchema: TaskWorkspaceLifecycleToolResultSchema,
     description:
       'Archive (reversible) or unarchive full workspaces you created with task(kind="workspace"); for sub-agents use task_remove. Archived targets refuse mode="existing" follow-ups. ' +
-      'Archive refuses a target with an active workspace turn unless interrupt_active is set, and always refuses live user activity, archives that would delete untracked files, and managed worktrees under the "Delete checkout" policy; only the user can approve those. An idle unviewed desktop is closed.',
+      'Archive refuses a target with an active workspace turn unless interrupt_active is set, and refuses live user activity, an untrackable external editor or native terminal, and active workflow runs. It also refuses archives that would delete saved state: managed worktrees under the "Delete checkout" policy, a dedicated Coder workspace under the Coder "delete" policy, and untracked files. Set force only when the user asked for cleanup or the work is provably saved: force deletes that state (and the same state of the target\'s sub-agents) and reports it, but never skips the other refusals. An idle unviewed desktop is closed.',
     schema: TaskWorkspaceLifecycleToolInputSchema,
   },
   task_list: {
@@ -3547,6 +3561,20 @@ export const TOOL_DEFINITIONS = {
           .describe("goalId from get_goal; required to replace."),
       })
       .strict(),
+  },
+  set_budget: {
+    description:
+      "Set the budget for the work the user just asked for. Call it when the user states a spending or time limit ('spend about $5 and an hour on this'), before you start. " +
+      "Tool results then show what is left. A new budget replaces the current one and counts from now; never raise a limit unless the user asks.",
+    schema: z
+      .object({
+        usd: z.number().positive().nullish().describe("Spending limit in US dollars."),
+        minutes: z.number().positive().nullish().describe("Time limit in minutes of wall time."),
+      })
+      .strict()
+      .refine((args) => args.usd != null || args.minutes != null, {
+        message: "Pass usd, minutes or both.",
+      }),
   },
   get_goal: {
     description: "Read the current workspace goal; null when none is available this turn.",
@@ -3806,6 +3834,8 @@ export function getAvailableTools(
     enableArtifacts?: boolean;
     /** Whether status_update is available (status page agent mode active this turn). */
     enableStatusUpdate?: boolean;
+    /** Whether set_budget is available (work-budget experiment, not in `xum run --budget`). */
+    enableWorkBudget?: boolean;
     /** Whether tool_catalog_search is available (tool search on + deferred tools present). */
     enableToolSearch?: boolean;
     /** Whether mcp_prompt_get is available (connected MCP servers advertise prompts). */
@@ -3880,6 +3910,7 @@ export function getAvailableTools(
     "set_goal",
     "get_goal",
     "complete_goal",
+    ...whenEnabled(options.enableWorkBudget, ["set_budget"]),
     "heartbeat",
     "todo_write",
     "todo_read",

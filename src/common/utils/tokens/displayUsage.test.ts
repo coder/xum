@@ -1097,6 +1097,21 @@ describe("OpenAI service-tier pricing (#4352)", () => {
   });
 });
 
+test.each([
+  ["anthropic:claude-opus-5-6", 0.4, 0.5, 0.02, 2],
+  ["anthropic:claude-sonnet-5-6", 0.2, 0.25, 0.01, 1],
+] as const)("prices 100K tokens in each %s usage class", (model, input, write, read, output) => {
+  const usage = createDisplayUsage(
+    { inputTokens: 300_000, cachedInputTokens: 100_000, outputTokens: 100_000 },
+    model,
+    { anthropic: { cacheCreationInputTokens: 100_000 } }
+  );
+  expect(usage?.input.cost_usd).toBeCloseTo(input, 10);
+  expect(usage?.cacheCreate.cost_usd).toBeCloseTo(write, 10);
+  expect(usage?.cached.cost_usd).toBeCloseTo(read, 10);
+  expect(usage?.output.cost_usd).toBeCloseTo(output, 10);
+});
+
 describe("Anthropic Fast mode pricing", () => {
   const display = (model: string, speed?: string) => {
     const usage = createDisplayUsage(
@@ -1117,6 +1132,7 @@ describe("Anthropic Fast mode pricing", () => {
     for (const model of [
       "anthropic:claude-fable-5-2",
       "anthropic:claude-mythos-5-2",
+      "anthropic:claude-opus-5-6",
       "anthropic:claude-opus-5-5",
       "anthropic:claude-opus-4-8",
     ]) {

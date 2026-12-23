@@ -233,7 +233,11 @@ export const BackgroundProcessManagerLive = Layer.effect(
   Effect.gen(function* () {
     // Same root as local spawns, their name lock, and every gate (localBgRecordsRoot), not
     // os.tmpdir(): on macOS that is /var/folders/..., where other backends never looked.
-    return new BackgroundProcessManager(localBgRecordsRoot(), yield* HostClockTag);
+    return new BackgroundProcessManager(
+      localBgRecordsRoot(),
+      yield* HostClockTag,
+      yield* SessionLocatorTag
+    );
   })
 );
 
@@ -255,8 +259,7 @@ export const MemoryLive = Layer.effect(
   })
 );
 
-// Lazy: the listener and the shim appear on the first bridge token (bash-only experiment). The
-// shim goes in the Xum home, not the config root: `xum run` and `xum workflow` keep theirs under
+// The CLI shim goes in the Xum home, not the config root: `xum run` and `xum workflow` keep theirs under
 // the temp folder, which every sandboxed command may write.
 export const XumToolBridgeLive = Layer.effect(
   XumToolBridge,

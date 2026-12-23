@@ -10,11 +10,14 @@ struct TopBarRoomTests {
         let scene = try #require(UIApplication.shared.connectedScenes.first as? UIWindowScene)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 600, height: 400)
-        let reader = TopBarRoomReader.ReaderView(frame: CGRect(x: 0, y: 0, width: 300, height: 100))
-        #expect(reader.measuredRoom() == nil)
+        let reader = WindowMetricReader.ReaderView(frame: CGRect(x: 0, y: 0, width: 300, height: 100))
+        reader.metric = .topBarRoom
+        #expect(reader.measurement() == nil)
         window.addSubview(reader)
-        #expect(reader.measuredRoom() == 300)
+        #expect(reader.measurement() == 300)
         reader.frame.size.width = 200
-        #expect(reader.measuredRoom() == 200)
+        #expect(reader.measurement() == 200)
+        reader.metric = .height
+        #expect(reader.measurement() == 400)
     }
 }

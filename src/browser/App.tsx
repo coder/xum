@@ -39,7 +39,7 @@ import {
   computePinnedMoveOrderForWorkspace,
   type PinnedMoveDirection,
 } from "./utils/ui/pinnedReorder";
-import { getVisibleWorkspaceIds } from "./utils/ui/workspaceDomNav";
+import { findNeighborWorkspaceId } from "./utils/ui/workspaceDomNav";
 import { useUnreadTracking } from "./hooks/useUnreadTracking";
 import { useWorkspaceStoreRaw, useWorkspaceRecency } from "./stores/WorkspaceStore";
 import { getAppConfigStore, getUserPreferences } from "./stores/AppConfigStore";
@@ -543,23 +543,8 @@ function AppInner() {
   const handleNavigateWorkspace = useCallback(
     (direction: "next" | "prev") => {
       // Read actual rendered workspace order from DOM — impossible to drift from sidebar.
-      const visibleIds = getVisibleWorkspaceIds();
-      if (visibleIds.length === 0) return;
-
-      const currentIndex = selectedWorkspace
-        ? visibleIds.indexOf(selectedWorkspace.workspaceId)
-        : -1;
-
-      let targetIndex: number;
-      if (currentIndex === -1) {
-        targetIndex = direction === "next" ? 0 : visibleIds.length - 1;
-      } else if (direction === "next") {
-        targetIndex = (currentIndex + 1) % visibleIds.length;
-      } else {
-        targetIndex = currentIndex === 0 ? visibleIds.length - 1 : currentIndex - 1;
-      }
-
-      const targetMeta = workspaceMetadata.get(visibleIds[targetIndex]);
+      const targetId = findNeighborWorkspaceId(selectedWorkspace?.workspaceId, direction);
+      const targetMeta = targetId != null ? workspaceMetadata.get(targetId) : undefined;
       if (targetMeta) setSelectedWorkspace(toWorkspaceSelection(targetMeta));
     },
     [selectedWorkspace, workspaceMetadata, setSelectedWorkspace]

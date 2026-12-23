@@ -559,9 +559,9 @@ Use clear examples.
           toolMode,
           commonXumTools,
         });
-      expect(commandTools(await build("bashOnly", ["task_list", "agent_skill_read"]))).toEqual([
+      expect(commandTools(await build("bashOnly", ["job_list", "agent_skill_read"]))).toEqual([
         "agent_skill_read",
-        "task_list",
+        "job_list",
       ]);
       expect(commandTools(await build("bashOnly", COMMON_XUM_TOOLS))).toEqual(
         [...COMMON_XUM_TOOLS].sort()

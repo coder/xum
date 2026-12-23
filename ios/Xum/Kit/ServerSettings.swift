@@ -89,7 +89,7 @@ enum SettingsCalls {
     }
 
     static func editor(_ editor: String, customCommand: String?) -> SettingsCall {
-        let trimmed = customCommand?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = customCommand?.trimmed
         return preference(["appearance", "editorConfig"], [
             "editor": .string(editor), "customCommand": .optional(trimmed?.isEmpty == false ? customCommand : nil),
         ])
@@ -138,7 +138,7 @@ enum AgentChoices {
     /// default trimmed and lowercased, Exec when unset, and a removed built-in (`ask`, `auto`,
     /// `mux`) maps to Exec unless the server still lists an agent of that id.
     static func resolveDefaultAgent(_ raw: String?, available: [String] = []) -> String {
-        let id = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let id = raw?.trimmed.lowercased() ?? ""
         if id.isEmpty { return "exec" }
         if ["ask", "auto", "mux"].contains(id), !available.contains(where: { $0.lowercased() == id }) { return "exec" }
         return id
@@ -256,10 +256,9 @@ struct ChatSaveFailure: Equatable, Sendable {
 /// then re-read it, as the web's AppConfigStore does after each `onConfigChanged`.
 @MainActor
 @Observable
-final class ServerSettingsStore {
-    typealias Call = @MainActor (String, JSONValue?) async throws -> JSONValue
-
-    private(set) var config: JSONValue?
+final class ServerSettingsStore: RPCClient {
+    private var snapshot: (server: String?, value: JSONValue)?
+    var config: JSONValue? { snapshot?.server == currentServerID() ? snapshot?.value : nil }
     private(set) var loadError: String?
     /// The last failed write, shown by the page that made it.
     var saveError: String?
@@ -293,42 +292,36 @@ final class ServerSettingsStore {
     func dismissChatSaveFailure(_ id: Int) {
         if chatSaveFailure?.id == id { chatSaveFailure = nil }
     }
-    private(set) var loadedServerID: String?
-    private let call: Call
-    private let callResult: Call
+    private let request: RPCCall
     /// Writes run one after another so a quick toggle back cannot land before the toggle it
     /// reverses (the web serializes its config writes the same way).
     private var chain: Task<Bool, Never>?
 
-    /// `callResult` returns a `{success: false}` body instead of throwing, for routes whose
-    /// failure carries data (an MCP test's OAuth challenge).
     /// The server the calls go to now. A reply from an earlier server is dropped.
-    private let currentServerID: @MainActor () -> String?
+    let currentServerID: @MainActor () -> String?
 
     /// A Settings page re-read `providers.getConfig` from the current server.
     let onProvidersLoaded: @MainActor (JSONValue) -> Void
 
-    init(call: @escaping Call, callResult: Call? = nil, currentServerID: @escaping @MainActor () -> String? = { nil },
+    init(callRaw: @escaping RPCCall, currentServerID: @escaping @MainActor () -> String? = { nil },
          onProvidersLoaded: @escaping @MainActor (JSONValue) -> Void = { _ in }) {
-        self.call = call
-        self.callResult = callResult ?? call
+        request = callRaw
         self.currentServerID = currentServerID
         self.onProvidersLoaded = onProvidersLoaded
     }
 
-    /// A read or a write outside the config snapshot (lists, tests, sessions).
     func perform(_ c: SettingsCall) async throws -> JSONValue {
-        try await sameServer { try await call(c.procedure, c.body) }
+        try await call(c.procedure, c.body)
     }
 
     func performResult(_ c: SettingsCall) async throws -> JSONValue {
-        try await sameServer { try await callResult(c.procedure, c.body) }
+        try await callRaw(c.procedure, c.body)
     }
 
     /// A reply that lands after a server switch belongs to a page that is gone.
-    private func sameServer(_ run: () async throws -> JSONValue) async throws -> JSONValue {
+    func callRaw(_ procedure: String, _ body: JSONValue?) async throws -> JSONValue {
         let server = currentServerID()
-        let result = try await run()
+        let result = try await request(procedure, body)
         guard currentServerID() == server else { throw CancellationError() }
         return result
     }
@@ -341,23 +334,37 @@ final class ServerSettingsStore {
 
     func experiment(_ id: String) -> Bool { config?["experiments"]?[id]?.bool == true }
 
-    func load(serverID: String?) async {
-        do {
-            let c = try await call(SettingsCalls.getConfig.procedure, nil)
-            guard currentServerID() == serverID else { return }
-            config = c
-            loadError = nil
-            loadedServerID = serverID
-        } catch {
-            guard currentServerID() == serverID else { return }
-            if !APIClient.isCancellation(error) { loadError = error.localizedDescription }
-        }
+    // The catalog, live subscription and settings pages can all start a read. A late response
+    // must not undo a write, including its post-write reconciliation.
+    // A cancelled or failed refresh must not supersede an earlier successful one.
+    @ObservationIgnored private var nextRevision = 0
+    @ObservationIgnored private var publishedRevision = 0
+
+    func reset() {
+        // A reconnect can replace the credentials or catalog even when the server ID is unchanged.
+        nextRevision += 1
+        publishedRevision = nextRevision
+        snapshot = nil
+        loadError = nil
+        saveError = nil
+        chatSaveFailure = nil
     }
 
-    /// A config the app re-read after `onConfigChanged`. A write in flight re-reads it again when done.
-    func applyRemote(_ fresh: JSONValue, serverID: String?) {
-        guard loadedServerID == serverID, currentServerID() == serverID else { return }
-        config = fresh
+    func load(serverID: String?, reportFailure: Bool = true) async {
+        guard currentServerID() == serverID else { return }
+        nextRevision += 1
+        let revision = nextRevision
+        do {
+            let fresh = try await perform(SettingsCalls.getConfig)
+            guard revision > publishedRevision, !Task.isCancelled else { return }
+            publishedRevision = revision
+            snapshot = (serverID, fresh)
+            loadError = nil
+        } catch {
+            guard reportFailure, currentServerID() == serverID, revision > publishedRevision,
+                  !Task.isCancelled, !APIClient.isCancellation(error) else { return }
+            loadError = error.localizedDescription
+        }
     }
 
     /// Sends `calls` in order after `optimistic` updates the snapshot; a failure restores the
@@ -368,21 +375,22 @@ final class ServerSettingsStore {
     /// the alert's OK dismisses the presentation state while the write is still settling.
     @discardableResult
     func send(_ calls: [SettingsCall], from origin: SettingsWriteOrigin = .settingsPage, optimistic: ((inout JSONValue) -> Void)? = nil) async -> Bool {
+        let server = currentServerID()
+        nextRevision += 1
+        publishedRevision = nextRevision
         if var c = config, let optimistic {
             optimistic(&c)
-            config = c
+            snapshot = (server, c)
         }
         let previous = chain
-        let server = currentServerID()
-        let task = Task { [call] () -> Bool in
-            await previous?.value
+        let task = Task { () -> Bool in
+            _ = await previous?.value
             // Writes made for a server must not reach the one picked since.
             guard self.currentServerID() == server else { return false }
             var succeeded = false
             do {
                 for c in calls {
-                    _ = try await call(c.procedure, c.body)
-                    guard self.currentServerID() == server else { return false }
+                    _ = try await self.perform(c)
                 }
                 if origin == .settingsPage { self.saveError = nil }
                 succeeded = true
@@ -398,9 +406,7 @@ final class ServerSettingsStore {
                     break
                 }
             }
-            if let fresh = try? await call(SettingsCalls.getConfig.procedure, nil), self.currentServerID() == server {
-                self.config = fresh
-            }
+            await self.load(serverID: server, reportFailure: false)
             return succeeded
         }
         chain = task
@@ -413,7 +419,15 @@ final class ServerSettingsStore {
     }
 
     func setPreference(_ path: [String], _ value: JSONValue, from origin: SettingsWriteOrigin = .settingsPage) async {
-        let patch = JSONValue.nested(path, value)
+        await patchPreferences(JSONValue.nested(path, value), from: origin)
+    }
+
+    func patchPreferences(_ patch: JSONValue, from origin: SettingsWriteOrigin) async {
+        // A chat can edit a preference before the initial snapshot arrives. Never redirect
+        // that write to another server if the user switches while it loads.
+        let server = currentServerID()
+        if config == nil { await load(serverID: server) }
+        guard currentServerID() == server else { return }
         await send(SettingsCalls.preferences(patch), from: origin) { c in
             c = c.mergePatched(with: ["userPreferences": patch])
         }

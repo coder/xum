@@ -222,7 +222,7 @@ test(
 test(
   "The fast mode shortcut says when the model has no fast mode",
   // mock-only: the test switches the shared workspace's model and must put it back. With mock AI
-  // the workspace starts on Opus 5.5. Real mode starts it on BUGBASH_APP_MODEL, which can be any
+  // the workspace starts on Opus. Real mode starts it on BUGBASH_APP_MODEL, which can be any
   // model, and the model search matches ids, not the labels the test can read.
   { tags: ["bugbash", "5753", "mock-only"] },
   async ({ app, screen, browser }) => {
@@ -240,19 +240,21 @@ test(
     // Haiku has no fast mode on any route, so the toast must name the model, not the route. Use
     // the curated `haiku` model: the picker only offers listed models, so a retired Haiku id
     // stops matching once the alias moves.
+    const opus = KNOWN_MODELS.OPUS;
+    const opusLabel = formatModelDisplayName(opus.providerModelId);
     const haiku = KNOWN_MODELS.HAIKU;
     const haikuLabel = formatModelDisplayName(haiku.providerModelId);
     try {
-      await pickModel("Opus 5.5", haiku.id, haikuLabel);
+      await pickModel(opusLabel, haiku.id, haikuLabel);
       await composer.tap();
       await browser.keyboard.press("Control+Shift+F");
       await expect(screen.getByText(/this model has no fast mode/)).toBeVisible();
     } finally {
       // Every repro in a run shares this workspace: put its model back, also after a failure.
       // The first switch can fail before it changes the model, so restore only when it did.
-      const onOpus = await screen.getByRole("combobox").filter({ hasText: "Opus 5.5" }).isVisible();
+      const onOpus = await screen.getByRole("combobox").filter({ hasText: opusLabel }).isVisible();
       if (!onOpus) {
-        await pickModel(haikuLabel, "anthropic:claude-opus-5-5", "Opus 5.5");
+        await pickModel(haikuLabel, opus.id, opusLabel);
       }
     }
   }

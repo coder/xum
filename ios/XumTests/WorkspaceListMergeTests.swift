@@ -192,6 +192,23 @@ struct InboxAttentionTests {
         return s
     }
 
+    @Test func replayWaitsForApprovalsBeforeQuestionsAndReopensDeletedAnswers() {
+        let replay = ChatReplay()
+        replay.applyEvent(["type": "message-batch", "messages": [
+            ["id": "m", "role": "assistant", "parts": [["type": "dynamic-tool", "toolName": "ask_user_question",
+                "toolCallId": "q", "state": "output-available", "input": ["questions": [["question": "Which?"]]],
+                "output": ["ui_only": ["ask_user_question": ["answerDelivery": "message"]]]]]],
+            ["id": "u", "role": "user", "metadata": ["historySequence": 2, "muxMetadata": ["askUserQuestionAnswer": ["toolCallId": "q"]]]],
+        ]])
+        replay.applyEvent(["type": "caught-up"])
+        #expect(WorkspaceListStore.observation(replay).attention == nil)
+        replay.applyEvent(["type": "delete", "historySequences": [2]])
+        replay.applyEvent(approval)
+        #expect(WorkspaceListStore.observation(replay).attention == .approval("curl x"))
+        replay.applyEvent(["type": "tool-call-end", "toolCallId": "a"])
+        #expect(WorkspaceListStore.observation(replay).attention == .question("Which?"))
+    }
+
     @Test func aWatcherWhoseStreamDropsIsReplacedWhileTheTurnRuns() async throws {
         let chats = FakeChats()
         let s = store(chats)

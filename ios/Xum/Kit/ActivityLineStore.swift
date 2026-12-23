@@ -7,8 +7,6 @@ import Observation
 @MainActor
 @Observable
 final class ActivityLineStore {
-    typealias Call = @MainActor (String, JSONValue?) async throws -> JSONValue
-    typealias Subscribe = @MainActor (String, JSONValue?) -> AsyncThrowingStream<JSONValue, Error>
 
     let workspaceId: String
     private(set) var processes: [BackgroundProcess] = []
@@ -22,42 +20,29 @@ final class ActivityLineStore {
     private(set) var stoppingWatchers: Set<String> = []
     private(set) var watcherErrors: [String: String] = [:]
 
-    @ObservationIgnored private let call: Call
-    @ObservationIgnored private let subscribe: Subscribe
+    @ObservationIgnored private let call: RPCCall
+    @ObservationIgnored private let subscribe: RPCSubscribe
 
-    init(workspaceId: String, call: @escaping Call, subscribe: @escaping Subscribe) {
+    init(workspaceId: String, call: @escaping RPCCall, subscribe: @escaping RPCSubscribe) {
         self.workspaceId = workspaceId
         self.call = call
         self.subscribe = subscribe
     }
 
     convenience init(workspaceId: String, client: APIClient) {
-        self.init(workspaceId: workspaceId, call: { try await client.call($0, $1) }, subscribe: { client.subscribe($0, $1) })
+        self.init(workspaceId: workspaceId, call: client.call, subscribe: { client.subscribe($0, $1) })
     }
 
     var visibleProcesses: [BackgroundProcess] { BackgroundBashes.visible(processes) }
 
     private var scope: JSONValue { ["workspaceId": .string(workspaceId)] }
 
-    func followBashes() async { await follow("workspace/backgroundBashes/subscribe", apply) }
+    func followBashes() async {
+        await resilientSubscribe("workspace/backgroundBashes/subscribe", limit: .seconds(30), open: { subscribe($0, scope) }, receive: apply)
+    }
 
-    func followWatchers() async { await follow("workspace/watchers/subscribe", applyWatchers) }
-
-    /// Follows a full-list subscription until the task is cancelled, again after a drop with the
-    /// web store's backoff (1 s doubling to 30 s).
-    private func follow(_ procedure: String, _ apply: (JSONValue) -> Void) async {
-        var delay: UInt64 = 1
-        while !Task.isCancelled {
-            do {
-                for try await ev in subscribe(procedure, scope) {
-                    delay = 1
-                    apply(ev)
-                }
-            } catch {}
-            if Task.isCancelled { return }
-            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
-            delay = min(delay * 2, 30)
-        }
+    func followWatchers() async {
+        await resilientSubscribe("workspace/watchers/subscribe", limit: .seconds(30), open: { subscribe($0, scope) }, receive: applyWatchers)
     }
 
     func apply(_ ev: JSONValue) {

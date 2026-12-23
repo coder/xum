@@ -3,8 +3,8 @@ import { SESSION_HISTORY_MAX_BOUNDARY_ROW_BYTES } from "@/common/constants/conte
 import * as historyScanner from "@/node/services/historyScanner";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
 
-// HistoryServiceParts.boundaryRowCeiling exists so the history oracle can drive boundaries over
-// the ceiling cheaply; a service built without it must scan with the production constant.
+// HistoryServiceParts.boundaryRowCeiling exists so historyLoad.tear.test.ts can drive boundaries
+// over the ceiling cheaply; a service built without it must scan with the production constant.
 describe("HistoryService boundary row ceiling", () => {
   test("a service built without parts scans with SESSION_HISTORY_MAX_BOUNDARY_ROW_BYTES", async () => {
     const { historyService, cleanup } = await createTestHistoryService();

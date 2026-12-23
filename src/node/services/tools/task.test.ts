@@ -2,7 +2,6 @@ import { afterAll, describe, it, expect, mock } from "bun:test";
 import { nodeClock } from "@/node/utils/hostClock";
 import type { AgentDefinitionDescriptor } from "@/common/types/agentDefinition";
 import type { ParallelSlotWaitEvent, TaskCreatedEvent } from "@/common/types/stream";
-import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
 import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
 
 import { tool } from "ai";
@@ -537,7 +536,7 @@ describe("task tool", () => {
         },
       });
     }
-    function run(places: number[], end: SlotWaitEnd, context?: Record<string, unknown>) {
+    function run(places: number[], end: SlotWaitEnd) {
       const events: ParallelSlotWaitEvent[] = [];
       const tool = createTaskTool({
         ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
@@ -550,7 +549,7 @@ describe("task tool", () => {
       const result = Promise.resolve(
         tool.execute!(
           { kind: "workspace", prompt: "read the draft", title: "Reader", run_in_background: true },
-          { ...mockToolCallOptions, ...(context != null ? { context } : {}) }
+          mockToolCallOptions
         )
       );
       return { result, events };
@@ -587,26 +586,6 @@ describe("task tool", () => {
 
       await result;
       expect(events).toEqual([]);
-    });
-
-    it("tells a bridged call's `xum tool` process each place, and sends no card a wait", async () => {
-      const notices: string[] = [];
-      const { result, events } = run([3, 2], Err("refused"), {
-        ...bridgedCallContext({
-          started: () => Promise.resolve(),
-          isHeld: () => false,
-          answered: () => undefined,
-          bashCall: { messageId: "bash-message", toolCallId: "bash-call" },
-          notice: (text) => notices.push(text),
-        }),
-      });
-      await result.catch(() => undefined);
-
-      expect(events).toEqual([]);
-      expect(notices).toHaveLength(2);
-      expect(notices[0]).toContain("3rd");
-      expect(notices[1]).toContain("2nd");
-      expect(notices[1]).toContain("4 of 4");
     });
   });
 
@@ -913,37 +892,6 @@ describe("task tool", () => {
     expect(create.mock.calls[0]?.[0]?.isolation).toBe("none");
   });
 
-  it.each([
-    ["bashOnly", true],
-    ["flat", undefined],
-  ] as const)(
-    "a %s turn's task call tells taskService.create whether it ran bash-only",
-    async (bashVariant, expected) => {
-      using tempDir = new TestTempDir("test-task-tool-bash-only-spawn");
-      const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
-      const create = mock((_: { spawnedFromBashOnly?: boolean }) =>
-        Ok({ taskId: "child-task", kind: "agent" as const, status: "running" as const })
-      );
-      const waitForAgentReport = mock(() => Promise.resolve({ reportMarkdown: "ignored" }));
-      const taskService = { create, waitForAgentReport } as unknown as TaskService;
-      const tool = createTaskTool({ ...baseConfig, bashVariant, taskService });
-
-      await Promise.resolve(
-        tool.execute!(
-          {
-            subagent_type: "explore",
-            prompt: "look",
-            title: "Child task",
-            run_in_background: true,
-          },
-          mockToolCallOptions
-        )
-      );
-
-      expect(create.mock.calls[0]?.[0]?.spawnedFromBashOnly).toBe(expected);
-    }
-  );
-
   it("omits isolation from taskService.create when not provided", async () => {
     using tempDir = new TestTempDir("test-task-tool-isolation-default");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
@@ -1185,7 +1133,7 @@ describe("task tool", () => {
   it("forwards a pstack -fast slug's speed, or an explicit speed, to both task kinds", async () => {
     using tempDir = new TestTempDir("test-task-tool-speed");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
-    const opus = { model: KNOWN_MODELS.OPUS.id, aliases: ["opus"], thinkingLevels: [] };
+    const opus = { model: "anthropic:claude-opus-5-5", aliases: [], thinkingLevels: [] };
 
     for (const [speedArgs, serviceTier] of [
       [{ model: "claude-opus-5-5-xhigh-fast" }, "priority"],
@@ -1302,12 +1250,12 @@ describe("task tool", () => {
         [{ model?: string; thinking?: string; speed?: "standard" | "fast" }, object]
       > = [
         [
-          { model: "claude-opus-5-5-xhigh" },
+          { model: "claude-opus-5-6-xhigh" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh" },
         ],
         // `-fast` asks for Fast mode ("priority"), which the model factory maps per provider.
         [
-          { model: "claude-opus-5-5-xhigh-fast" },
+          { model: "claude-opus-5-6-xhigh-fast" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh", serviceTier: "priority" },
         ],
         [
@@ -1322,16 +1270,16 @@ describe("task tool", () => {
         // A valid provider:model keeps its literal meaning even if it ends in a level.
         [{ model: "openai:gpt-6-high" }, { modelString: "openai:gpt-6-high" }],
         [
-          { model: "claude-opus-5-5-xhigh", thinking: "low" },
+          { model: "claude-opus-5-6-xhigh", thinking: "low" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "low" },
         ],
         // Standard is the value the chat stores for Fast off, so it beats a slug's `-fast`.
         [
-          { model: "claude-opus-5-5-xhigh-fast", speed: "standard" },
+          { model: "claude-opus-5-6-xhigh-fast", speed: "standard" },
           { modelString: KNOWN_MODELS.OPUS.id, thinkingLevel: "xhigh", serviceTier: "default" },
         ],
         [
-          { model: "claude-opus-5-5-fast", speed: "standard" },
+          { model: "claude-opus-5-6-fast", speed: "standard" },
           { modelString: KNOWN_MODELS.OPUS.id, serviceTier: "default" },
         ],
         [{ speed: "fast" }, { serviceTier: "priority" }],
@@ -1355,6 +1303,7 @@ describe("task tool", () => {
       });
 
       for (const [model, reason] of [
+        ["claude-opus-5-5-xhigh-fast", /unavailable model/],
         ["grok-4.7-xhigh-fast", /unavailable model/],
         ["nonexistent-model-xhigh", /invalid model/],
       ] as const) {

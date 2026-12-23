@@ -66,8 +66,11 @@ export function bashOnlyWorkspaceInputOf(input: {
  * start its own CLI (the server bundle) gives bash no `xum`.
  */
 export function isBashOnlyWorkspace(input: BashOnlyWorkspaceInput): boolean {
+  return input.experimentEnabled && supportsWorkspaceCli(input);
+}
+
+export function supportsWorkspaceCli(input: BashOnlyWorkspaceInput): boolean {
   return (
-    input.experimentEnabled &&
     input.platform !== "win32" &&
     (input.runtimeType === "local" || input.runtimeType === "worktree") &&
     !input.sideChat &&
@@ -122,7 +125,7 @@ export function bashOnlyAgentRefusal(input: {
     return `Bash-only mode has no plan mode: the ${input.agentId} agent cannot run in this chat. Switch to an agent that runs bash, or turn bash-only mode off in Settings > Experiments.`;
   }
   if (input.desktop) {
-    return `Bash-only mode runs the desktop tools only in a sub-agent: the ${input.agentId} agent cannot run in this chat. Spawn it as a task, switch agents, or turn bash-only mode off in Settings > Experiments.`;
+    return `Bash-only mode has no desktop tools: the ${input.agentId} agent cannot run in this chat. Switch agents or turn bash-only mode off in Settings > Experiments.`;
   }
   if (input.agentDisablesBash) {
     return `The ${input.agentId} agent disables bash, which bash-only mode needs for every tool but attach_file. Switch agents, or turn bash-only mode off in Settings > Experiments.`;
@@ -158,18 +161,6 @@ export function bashOnlyAgentTraits(
     desktop: isDesktopAgentChain(chain),
     agentDisablesBash: applyToolPolicyToNames(["bash"], policy).length === 0,
   };
-}
-
-/**
- * Why a bash-only turn cannot spawn this agent, or null. A plan-like or desktop child is
- * allowed: it runs flat in its own workspace.
- */
-export function bashOnlySpawnRefusal(
-  agentId: string,
-  chain: readonly AgentLikeForPolicy[]
-): string | null {
-  const traits = bashOnlyAgentTraits(chain, true);
-  return traits.planLike || traits.desktop ? null : bashOnlyAgentRefusal({ ...traits, agentId });
 }
 
 /**

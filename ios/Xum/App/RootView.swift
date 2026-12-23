@@ -99,9 +99,8 @@ struct CompactRootView: View {
     }
 }
 
-/// iPhone Duo inner display (and any regular width): the sidebar owns navigation, with the tab
-/// bar turned into a segmented capsule at its bottom (docs/04 §1); the detail stays clean.
 struct RegularRootView: View {
+    @State private var compactSidebar = false
     @Environment(AppModel.self) private var model
     var body: some View {
         @Bindable var model = model
@@ -110,28 +109,32 @@ struct RegularRootView: View {
                 sidebarContent
                     .toolbar(removing: .sidebarToggle)
                     .environment(\.inSidebar, true)
-                    .measuresTopBarRoom()
-                    .safeAreaInset(edge: .bottom) { SidebarTabs().padding(.horizontal, 12).padding(.bottom, 8) }
+                    .environment(\.compactSidebar, compactSidebar)
             }
-            // The tabs stay at the bottom, under the keyboard, as a tab bar does: riding the chat
-            // composer's keyboard, they were left mid-screen when it hid with no frame update
-            // reaching this column (after a screenshot, #8280). Search keeps the room for its field.
-            .ignoresSafeArea(.keyboard, edges: model.tab == .search ? [] : .bottom)
-            .navigationSplitViewColumnWidth(min: 290, ideal: 320, max: 360)
+            .navigationSplitViewColumnWidth(min: XumMetrics.sidebarMinWidth,
+                                            ideal: compactSidebar ? XumMetrics.narrowSidebarWidth : XumMetrics.sidebarIdealWidth,
+                                            max: compactSidebar ? XumMetrics.sidebarIdealWidth : XumMetrics.sidebarMaxWidth)
         } detail: {
             detail
                 .toolbar {
-                    ToolbarItem(placement: .navigation) {
+                    ToolbarItem(placement: .topBarLeading) {
                         Button {
                             withAnimation { model.splitColumns = model.splitColumns == .detailOnly ? .all : .detailOnly }
                         } label: {
                             Image(systemName: "sidebar.left")
                         }
+                        .keyboardShortcut("s", modifiers: [.control, .command])
                         .accessibilityLabel(model.splitColumns == .detailOnly ? "Show sidebar" : "Hide sidebar")
                     }
                 }
         }
         .navigationSplitViewStyle(.balanced)
+        .background {
+            Color.clear
+                .onGeometryChange(for: Bool.self) { min($0.size.width, $0.size.height) < XumMetrics.shortWindow }
+                action: { compactSidebar = $0 }
+                .ignoresSafeArea()
+        }
     }
 
     @ViewBuilder private var sidebarContent: some View {
@@ -157,60 +160,11 @@ struct RegularRootView: View {
     }
 }
 
-/// The fixed-height sidebar capsule has room for the selected tab’s label only if it fits on one line.
-struct SidebarTabs: View {
-    @Environment(AppModel.self) private var model
-
-    private let tabs: [(AppTab, String, String)] = [
-        (.workspaces, "Workspaces", "folder"), (.inbox, "Inbox", "tray"), (.settings, "Settings", "gearshape"),
-        (.search, "Search", "magnifyingglass"),
-    ]
-
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(tabs, id: \.0) { tab, label, icon in
-                let selected = model.tab == tab
-                Button {
-                    model.tab = tab
-                } label: {
-                    let symbol = Image(systemName: icon)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 6) {
-                            symbol
-                            if selected { Text(label).font(.geist(14, weight: .semibold)) }
-                        }
-                        .fixedSize()
-                        symbol
-                    }
-                    .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentSecondary)
-                    .frame(maxWidth: selected ? .infinity : 52, minHeight: 40)
-                    .background(selected ? XumColor.surfaceTertiary : .clear, in: Capsule())
-                    .overlay(alignment: .topTrailing) {
-                        if tab == .inbox, let n = model.list?.summary.badge, n > 0 {
-                            Text("\(n)").font(.geist(11, weight: .semibold)).foregroundStyle(XumColor.contentInvert)
-                                .frame(minWidth: 17, minHeight: 17).background(XumColor.surfaceInvertPrimary, in: Capsule())
-                                .offset(x: -6, y: 2)
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(label)
-                .accessibilityValue(tab == .inbox && (model.list?.summary.badge ?? 0) > 0 ? "\(model.list?.summary.badge ?? 0) need you" : "")
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
-        .padding(4)
-        .frame(height: 48)
-        .background(XumColor.surfaceSecondary, in: Capsule())
-        .glassEffect(.regular, in: .capsule)
-    }
-}
-
 extension EnvironmentValues {
     /// The split view's sidebar column reports a compact size class, so screens shown there
     /// (Workspaces) read this to switch to the sidebar row style.
     @Entry var inSidebar = false
+    @Entry var compactSidebar = false
 }
 
 private extension View {

@@ -90,7 +90,10 @@ struct SpecialMessagesTests {
     // MARK: Machine rows
 
     private func machine(_ text: String, metadata: [String: JSONValue]) -> MachineRow? {
-        if case .machine(let r)? = special(text, metadata: metadata) { return r }
+        if case .machine(let r)? = special(text, metadata: metadata) {
+            if r.kind != .bashMonitor { #expect(r.records.isEmpty) }
+            return r
+        }
         return nil
     }
 
@@ -131,6 +134,24 @@ struct SpecialMessagesTests {
         var r: [String: JSONValue] = ["kind": .string(kind), "displayName": .string(name), "filter": "ERR", "filterExclude": false]
         r.merge(extra) { $1 }
         return .object(r)
+    }
+
+    @Test func monitorWakeRetainsIndividualOutcomes() throws {
+        let records = [
+            record(extra: ["terminal": ["status": "exited", "exitCode": 0]]),
+            record(extra: ["terminal": ["status": "exited", "exitCode": 3]]),
+            record(extra: ["terminal": ["status": "exited"]]),
+            record(extra: ["staleTerminal": ["status": "killed"]]),
+            record(extra: ["terminal": ["status": "failed"]]),
+            record(extra: ["terminal": ["status": "unknown"]]),
+            record(extra: ["terminal": ["status": "exited", "exitCode": "bad"]]),
+            record("monitor-lost", extra: ["lostReason": "runtime-failure"]), record("monitor-lost"),
+        ]
+        let row = try #require(machine("wake", metadata: ["muxMetadata": ["type": "bash-monitor-wake", "records": .array(records)]]))
+        #expect(row.records.map(\.outcome) == [.exited(code: 0), .exited(code: 3), .exited(code: nil), .killed,
+                                               .failed, .settledUnknown, .matched, .monitorFailed, .monitorStopped])
+        #expect(row.records.filter(\.isFailure).map(\.outcome) == [.exited(code: 3), .killed, .failed])
+        #expect(row.records.first { $0.outcome == .matched }?.settlement == nil)
     }
 
     @Test func bashMonitorWakeSummarizesItsRecords() {
@@ -177,6 +198,7 @@ struct SpecialMessagesTests {
             ["muxMetadata": ["type": "agent-peer-message", "fromWorkspaceId": "w2", "relationship": "sibling", "payloadMessageId": "gone"]]) { $1 }))
         let shown = SpecialMessage.foldingPeerTriggers(s.messages)
         #expect(shown.map(\.id) == ["payload", "orphan"])
+        #expect(TranscriptItem.build(shown).first?.activity?.events.map(\.id) == ["payload", "orphan"])
         guard case .machine(let r)? = shown.last?.special else { Issue.record("orphan trigger is not a machine row"); return }
         #expect(r.kind == .peerTrigger)
     }

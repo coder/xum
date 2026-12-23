@@ -72,6 +72,7 @@ import {
   dialog,
   nativeImage,
   nativeTheme,
+  powerMonitor,
   powerSaveBlocker,
   screen,
   session as electronSession,
@@ -815,6 +816,12 @@ function closeSplashScreen() {
   }
 }
 
+function refreshWorkspaceBindings(): void {
+  services?.workspaceCli.bindings
+    .refresh()
+    .catch(() => log.warn("Could not refresh workspace CLI bindings on resume"));
+}
+
 /**
  * Load backend services (Config, ServiceContainer, AI SDK, tokenizer)
  *
@@ -865,6 +872,7 @@ async function loadServices(): Promise<void> {
   config = stores.config;
 
   services = new ServiceContainerClass(stores);
+  powerMonitor.on("resume", refreshWorkspaceBindings);
   // Desktop bootstrap owns interactive host-key trust policy
   setOpenSSHHostKeyPolicyMode("strict");
   await services.initializeCore();

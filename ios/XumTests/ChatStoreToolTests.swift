@@ -20,40 +20,40 @@ struct ChatStoreToolTests {
     }
 
     @Test func adjacentPersistedReasoningPartsJoinWithoutSeparators() {
-        let parts = ChatStore.parseParts([
+        let parts = ChatReplay.parseTimedParts([
             ["type": "reasoning", "text": "I'm checking whether the"],
             ["type": "reasoning", "text": " 13:28 archive still"],
             ["type": "reasoning", "text": " matches"],
             tool("a", state: "output-available", at: 1000, extra: ["output": ["success": true]]),
             ["type": "reasoning", "text": "Next"],
-        ], messageId: "m")
+        ], messageId: "m").parts
         let reasoning = parts.compactMap { if case .reasoning(_, let t) = $0 { t } else { nil } }
         #expect(reasoning == ["I'm checking whether the 13:28 archive still matches", "Next"])
     }
 
     @Test func redactedToolsAreFinished() {
-        let t = tools(ChatStore.parseParts([
+        let t = tools(ChatReplay.parseTimedParts([
             tool("a", state: "output-redacted", at: 1000),
             tool("b", state: "output-redacted", at: 2000, extra: ["failed": true]),
-        ], messageId: "m"))
+        ], messageId: "m").parts)
         #expect(t.map(\.state) == [.done, .failed])
     }
 
     @Test func mcpErrorResultsAreFailed() {
         let marker: JSONValue = ["type": "content", "value": [["type": "text", "text": "[Tool reported an error]"]]]
-        let t = tools(ChatStore.parseParts([
+        let t = tools(ChatReplay.parseTimedParts([
             tool("a", state: "output-available", at: 1000, extra: ["output": ["content": [], "isError": true]]),
             tool("b", state: "output-available", at: 2000, extra: ["output": marker]),
             tool("c", state: "output-available", at: 3000, extra: ["output": ["content": [], "isError": false]]),
-        ], messageId: "m"))
+        ], messageId: "m").parts)
         #expect(t.map(\.state) == [.failed, .failed, .done])
     }
 
     @Test func persistedToolEndsWhenTheNextCallWasEmitted() {
-        let t = tools(ChatStore.parseParts([
+        let t = tools(ChatReplay.parseTimedParts([
             tool("a", state: "output-available", at: 1000, extra: ["executionStartedAt": 4000, "output": ["success": true]]),
             tool("b", state: "output-available", at: 9000, extra: ["output": ["success": true]]),
-        ], messageId: "m"))
+        ], messageId: "m").parts)
         #expect(t[0].duration == 5)
         // The last call has no later call, so its end time and duration are unknown.
         #expect(t[1].duration == nil)
@@ -68,12 +68,28 @@ struct ChatStoreToolTests {
         ]),
     ])
 
-    @Test func persistedAttachFileResultCarriesAttachmentCards() {
-        let t = tools(ChatStore.parseParts([
-            tool("a", state: "output-available", at: 1000, extra: ["toolName": .string("attach_file"), "output": Self.attachFileResult]),
-        ], messageId: "m"))
-        #expect(t[0].attachmentCards ==
+    @Test func onlyDisplayedReplaysRetainAttachmentPayloads() throws {
+        let part = tool("a", state: "output-available", at: 1000, extra: ["toolName": .string("attach_file"), "output": Self.attachFileResult])
+        let row: JSONValue = ["id": "m", "role": "assistant", "parts": [part]]
+        let replay = ChatReplay()
+        replay.applyEvent(row)
+        let background = try #require(replay.messages.first?.tools.first)
+        #expect(background.output == nil && background.attachmentCards.isEmpty)
+        let chat = store()
+        chat.apply(row)
+        #expect(chat.messages.first?.tools.first?.attachmentCards ==
                 [.image(dataUrl: "data:image/png;base64,aGVsbG8=", mediaType: "image/png", filename: "shot.png")])
+    }
+
+    /// #3843: after a model switch the context meter follows the running turn, as the web's does.
+    @Test func contextMeterFollowsTheRunningTurnThenTheSelectedModel() {
+        let s = store()
+        s.apply(["type": "stream-start", "messageId": "a", "model": "astra", "startTime": 0, "historySequence": 1])
+        s.apply(["type": "stream-end", "messageId": "a", "metadata": ["model": "astra"]])
+        #expect(s.contextModel(selected: "opus") == "opus")
+        #expect(s.contextModel(selected: nil) == "astra")
+        s.apply(["type": "stream-start", "messageId": "b", "model": "opus", "startTime": 0, "historySequence": 2])
+        #expect(s.contextModel(selected: "sonnet") == "opus")
     }
 
     @Test func liveToolEndCarriesAttachmentCards() {

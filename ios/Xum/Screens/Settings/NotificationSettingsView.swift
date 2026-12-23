@@ -25,9 +25,7 @@ struct NotificationSettingsView: View {
             }
             .disabled(!allowed)
         }
-        .listStyle(.insetGrouped)
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .surfaceList()
         .navigationTitle("Notifications")
         .navigationBarTitleDisplayMode(.inline)
         // Back from the Settings app with a changed permission.

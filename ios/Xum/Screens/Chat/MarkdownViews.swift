@@ -14,6 +14,7 @@ struct AssistantTextView: View {
                 MarkdownBlockView(block: block).equatable()
             }
         }
+        .textSelection(.enabled)
         .textStyle(.body)
         .foregroundStyle(XumColor.contentPrimary)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -28,8 +29,69 @@ struct MarkdownBlockView: View, Equatable {
     var body: some View {
         switch block.kind {
         case .prose: MarkdownProse(text: block.text)
+        // An open fence is still arriving, and half a diagram does not parse.
+        case .code(let info, closed: true) where info.split(separator: " ").first?.lowercased() == "mermaid":
+            MermaidBlock(source: block.text)
         case .code(let info, _): CodeBlock(code: block.text, language: SyntaxLanguage(fence: info))
+        case .details(let summary, let open): DetailsBlock(summary: summary, text: block.text, open: open)
         }
+    }
+}
+
+extension EnvironmentValues {
+    /// How many `<details>` sections the view is inside.
+    @Entry fileprivate var detailsDepth = 0
+}
+
+/// A `<details>` section: the web's bordered box, closed until tapped unless the tag says `open`.
+struct DetailsBlock: View {
+    let summary: String
+    let text: String
+    let open: Bool
+
+    /// Nil until the user toggles it.
+    @State private var toggled: Bool?
+    @Environment(\.transcriptLayoutIntent) private var layoutIntent
+    @Environment(\.detailsDepth) private var depth
+
+    private var expanded: Bool { toggled ?? Self.startsOpen(open, depth: depth) }
+
+    /// Deeper sections wait for a tap whatever their tag says: each open level parses and renders
+    /// the rest again, so a message with thousands of them would hang its chat on every load.
+    static func startsOpen(_ open: Bool, depth: Int) -> Bool { open && depth < 4 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                layoutIntent?()
+                toggled = !expanded
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .foregroundStyle(XumColor.contentSecondary)
+                    MarkdownInline(text: summary)
+                        .fontWeight(.semibold)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 8)
+                .frame(minHeight: XumMetrics.touchTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .textSelection(.disabled)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            if expanded, !text.isEmpty {
+                AssistantTextView(text: text)
+                    .environment(\.detailsDepth, depth + 1)
+                    .padding(.bottom, 12)
+            }
+        }
+        .padding(.horizontal, 12)
+        .background(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).fill(XumColor.surfacePrimary))
+        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
     }
 }
 
@@ -39,8 +101,6 @@ struct MarkdownBlockView: View, Equatable {
 struct CodeBlock: View {
     let code: String
     var language: SyntaxLanguage?
-
-    @State private var copied = false
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -57,20 +117,34 @@ struct CodeBlock: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).fill(XumColor.surfacePrimary))
         .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
-        .overlay(alignment: .topTrailing) { copyButton }
+        .overlay(alignment: .topTrailing) { CopyCodeButton(code: code) }
     }
+}
 
-    private var copyButton: some View {
+/// The glyph of a button over a code block's corner.
+struct CodeBlockButtonLabel: View {
+    let icon: String
+
+    var body: some View {
+        Image(systemName: icon)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(XumColor.contentSecondary)
+            .frame(width: 26, height: 26)
+            .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: XumMetrics.tileSmallRadius))
+            .contentShape(ComposerHitShape(outset: 9))
+    }
+}
+
+struct CopyCodeButton: View {
+    let code: String
+    @State private var copied = false
+
+    var body: some View {
         Button {
             UIPasteboard.general.string = code
             copied = true
         } label: {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(XumColor.contentSecondary)
-                .frame(width: 26, height: 26)
-                .background(XumColor.surfaceSecondary, in: RoundedRectangle(cornerRadius: XumMetrics.tileSmallRadius))
-                .contentShape(ComposerHitShape(outset: 9))
+            CodeBlockButtonLabel(icon: copied ? "checkmark" : "doc.on.doc")
         }
         .buttonStyle(.plain)
         .padding(5)

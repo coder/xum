@@ -81,6 +81,22 @@ describe("shelf routes", () => {
       )
     ).toMatchObject({ success: true, data: { status: "ok", kind: "html", content: "<p>v2</p>" } });
 
+    expect(
+      await readShelfRoute(
+        context,
+        { workspaceId: "b", scope: "project", name: "chart.html", downloadChunk: 0 },
+        1024
+      )
+    ).toMatchObject({
+      data: { downloadOffset: 0, content: Buffer.from("<p>v2</p>").toString("base64") },
+    });
+    expect(
+      await readShelfRoute(
+        context,
+        { workspaceId: "b", scope: "project", name: "chart.html", downloadChunk: 1 },
+        1024
+      )
+    ).toMatchObject({ success: false });
     const listed = fromB.success && fromB.data.project.available ? fromB.data.project.entries : [];
     await unpinShelfRoute(context, {
       workspaceId: "b",

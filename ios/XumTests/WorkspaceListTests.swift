@@ -14,6 +14,15 @@ struct WorkspaceListTests {
 
     // MARK: Pins and sections
 
+    @Test func pinTimestampsRoundTripTheSortingMillisecond() {
+        let ms = 1_797_094_200_123.0
+        let stamp = XumTimestamp.string(Date(timeIntervalSince1970: ms / 1000))
+        #expect(stamp == "2026-12-12T16:50:00.123Z")
+        #expect(Workspace.ms(stamp) == ms)
+        #expect(Workspace.ms("2026-12-12T16:50:00Z") == ms - 123)
+        #expect(Workspace.ms("invalid") == 0)
+    }
+
     @Test func aPinnedRowIsMarkedExceptOnTheFlatListsAvatarRows() {
         let pinned = Workspace(json: workspaceJSON("p", pinnedAt: "2026-12-01T00:00:00.000Z"))!
         let row = WorkspaceRow(workspace: pinned, activity: nil, attention: nil, selected: false)
@@ -28,7 +37,7 @@ struct WorkspaceListTests {
         let defaults = UserDefaults(suiteName: "test.\(UUID().uuidString)")!
         func list(_ serverID: String) -> WorkspaceListStore {
             let s = WorkspaceListStore(client: APIClient(baseURL: URL(string: "http://10.0.0.1:3000")!, token: "t"), serverID: serverID, defaults: defaults)
-            [workspaceJSON("new", createdAt: ISO8601DateFormatter.xum.string(from: Date())),
+            [workspaceJSON("new", createdAt: XumTimestamp.string(Date())),
              workspaceJSON("old", createdAt: "2020-01-01T00:00:00.000Z"),
              workspaceJSON("other", project: "/p/other", createdAt: "2020-01-01T00:00:00.000Z")]
                 .compactMap(Workspace.init(json:)).forEach(s.upsert)
@@ -96,14 +105,17 @@ struct WorkspaceListTests {
 
     // MARK: Archive
 
-    @Test func preflightAsksOnlyForLossyUntrackedFiles() async throws {
+    @Test func preflightAsksForLossyUntrackedFilesAndRunningSubagents() async throws {
         let server = CallRecorder()
+        let running: JSONValue = [["workspaceId": "s1", "title": "Verifier"]]
         let lossy: JSONValue = ["kind": "confirm-lossy-untracked-files", "paths": ["a.txt"]]
-        server.replies["workspace/preflightArchive"] = ["success": true, "data": lossy]
-        #expect(try await server.actions.preflightArchive("w1") == .lossy(lossy))
+        server.replies["workspace/preflightArchive"] = ["success": true, "data": lossy.setting("runningSubagents", running)]
+        #expect(try await server.actions.preflightArchive("w1") == .init(lossy: lossy, runningSubagents: ["Verifier"]))
+        server.replies["workspace/preflightArchive"] = ["success": true, "data": ["kind": "ready", "runningSubagents": running]]
+        #expect(try await server.actions.preflightArchive("w1") == .init(lossy: nil, runningSubagents: ["Verifier"]))
         server.replies["workspace/preflightArchive"] = ["success": true, "data": ["kind": "ready"]]
         #expect(try await server.actions.preflightArchive("w1") == .ready)
-        #expect(server.bodies("workspace/preflightArchive") == [["workspaceId": "w1"], ["workspaceId": "w1"]])
+        #expect(server.bodies("workspace/preflightArchive") == [["workspaceId": "w1"], ["workspaceId": "w1"], ["workspaceId": "w1"]])
     }
 
     @Test func archiveConfirmationCombinesStreamingAndLossyWarnings() {
@@ -118,6 +130,13 @@ struct WorkspaceListTests {
         #expect(streamingOnly.title.contains("Fix"))
         #expect(streamingOnly.message.components(separatedBy: "\n\n").count == 2)
         #expect(!streamingOnly.message.contains("permanently"))
+    }
+
+    @Test func archiveConfirmationNamesTheRunningSubagents() {
+        let t = ArchiveConfirmText(displayTitle: "Fix", lossy: nil, isStreaming: false, runningSubagents: (1...12).map { "agent \($0)" })
+        #expect(t.title.contains("Fix") && !t.title.contains("streaming"))
+        #expect(t.message.contains("agent 10 (+2 more)"))
+        #expect(!t.message.contains("agent 11"))
     }
 
     @Test func archiveConfirmationListsTenPathsAndCountsTheRest() {

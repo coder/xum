@@ -49,7 +49,9 @@ export const ArtifactReadResultSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("ok"),
     ...ArtifactFileMetaSchema,
-    /** utf8 for text kinds, base64 for images. */
+    /** Present only for downloads. `size` is the whole file, `content` a base64 range at this byte. */
+    downloadOffset: z.number().optional(),
+    /** utf8 for text kinds, base64 for images and downloads. */
     encoding: z.enum(["utf8", "base64"]),
     content: z.string(),
     /**

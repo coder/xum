@@ -1,9 +1,8 @@
-import { getTaskGroupMemberDepth } from "@/browser/components/sidebarItemLayout";
 import {
   getCreatorWorkspaceId,
-  isSidebarSubAgentRunning,
+  getSidebarParentWorkspaceId,
+  isSidebarSubAgentInProgress,
   isWorkspaceDelegatedActivityActive,
-  type AgentRowRenderMeta,
   type DelegatedActivityOptions,
 } from "@/browser/utils/ui/workspaceFiltering";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
@@ -59,12 +58,10 @@ export interface SidebarTaskGroupModel {
   parentWorkspaceId: string;
   /** Workspace id of the first visible member; the header renders at that row's position. */
   anchorId: string;
-  /**
-   * Members rendered under the header when expanded, in display order. For
-   * active workflow groups this includes completed siblings that completed-
-   * sub-agent filtering would otherwise hide (D9).
-   */
+  /** Members among the given rows, in display order. */
   displayMembers: FrontendWorkspaceMetadata[];
+  /** The other known members, in display order: they fold into the group's finished line. */
+  finishedMembers: FrontendWorkspaceMetadata[];
   /** All known members (visible or not) for aggregate counts. */
   allMembers: FrontendWorkspaceMetadata[];
   title: string;
@@ -176,11 +173,7 @@ export function collectActiveWorkflowGroupKeys(
     if (key == null || keys.has(key)) {
       continue;
     }
-    if (
-      workspace.taskExecutionStatus === "queued" ||
-      workspace.taskStatus === "queued" ||
-      isWorkspaceDelegatedActivityActive(workspace, options)
-    ) {
+    if (isSidebarSubAgentInProgress(workspace, options)) {
       keys.add(key);
     }
   }
@@ -204,14 +197,6 @@ function sortWorkflowMembers(members: FrontendWorkspaceMetadata[]): FrontendWork
   );
 }
 
-/**
- * Compute coalesced sidebar task groups for one ordered list of visible rows.
- *
- * Best-of groups keep the legacy constraints (min 2 members, visible
- * members contiguous). Workflow run groups form from the first member and
- * gather non-contiguous members because steps spawn over time and interleave
- * with other rows (D5/D6).
- */
 /** A group's members by state. Live work wins over a retained report (a reawakened child). */
 function countTaskGroupMembers(
   members: readonly FrontendWorkspaceMetadata[],
@@ -246,20 +231,24 @@ function countTaskGroupMembers(
   };
 }
 
+/**
+ * Compute the task groups of one ordered list of rows. A group forms from its first row and
+ * gathers the others under one header at that row's position: workflow steps spawn over time, and
+ * best-of candidates drift apart as each one works and finishes (D5/D6).
+ */
 export function computeSidebarTaskGroups(params: {
-  /** Ordered rows the sidebar would render (visibility rules already applied). */
-  rows: FrontendWorkspaceMetadata[];
-  /** Unfiltered section rows used for totals and the leaf-only rule. */
-  allRows: FrontendWorkspaceMetadata[];
-  selectedWorkspaceId?: string;
+  /** The rows to group: a list's unfinished rows, or its finished ones. */
+  rows: readonly FrontendWorkspaceMetadata[];
+  /** Every row of the list, used for totals, finished members and the leaf-only rule. */
+  allRows: readonly FrontendWorkspaceMetadata[];
   hasActiveBashMonitor?: (workspaceId: string) => boolean;
   isWorkspaceLiveActive?: (workspaceId: string) => boolean;
 }): SidebarTaskGroupsResult {
-  // A member's created workspaces nest under it, sub-agents and task(kind: "workspace")
-  // targets alike, so either makes it a subtree.
+  // A group renders only leaves. Keep any member with nested rows, including CLI runs,
+  // in the tree so its children still have a visible parent.
   const creatorIds = new Set<string>();
   for (const workspace of params.allRows) {
-    const creatorId = getCreatorWorkspaceId(workspace);
+    const creatorId = getSidebarParentWorkspaceId(workspace);
     if (creatorId != null) {
       creatorIds.add(creatorId);
     }
@@ -280,9 +269,6 @@ export function computeSidebarTaskGroups(params: {
   }
 
   const visibleMembersByStorageKey = new Map<string, FrontendWorkspaceMetadata[]>();
-  const indexByRowId = new Map(
-    params.rows.map((workspace, index) => [workspace.id, index] as const)
-  );
   for (const workspace of params.rows) {
     const descriptor = getGroupDescriptor(workspace, hasChildren);
     if (!descriptor) {
@@ -303,23 +289,8 @@ export function computeSidebarTaskGroups(params: {
     }
     const allMembers = allMembersByStorageKey.get(storageKey) ?? visibleMembers;
 
-    if (descriptor.kind !== "workflow") {
-      if (visibleMembers.length < 2 || allMembers.length < 2) {
-        continue;
-      }
-      // Visible best-of members must stay contiguous (spawned
-      // atomically and sorted adjacent); bail out when other rows interleave.
-      const indices = visibleMembers
-        .map((workspace) => indexByRowId.get(workspace.id))
-        .filter((index): index is number => index != null);
-      if (indices.length !== visibleMembers.length) {
-        continue;
-      }
-      const firstIndex = Math.min(...indices);
-      const lastIndex = Math.max(...indices);
-      if (lastIndex - firstIndex + 1 !== visibleMembers.length) {
-        continue;
-      }
+    if (descriptor.kind !== "workflow" && allMembers.length < 2) {
+      continue;
     }
 
     const { completedCount, runningCount, queuedCount, interruptedCount } = countTaskGroupMembers(
@@ -331,31 +302,18 @@ export function computeSidebarTaskGroups(params: {
     );
     const hasActiveMember = runningCount > 0 || queuedCount > 0;
 
-    let displayMembers: FrontendWorkspaceMetadata[];
+    const sortMembers = descriptor.kind === "workflow" ? sortWorkflowMembers : sortBestOfMembers;
+    const visibleMemberIds = new Set(visibleMembers.map((member) => member.id));
+
     let title: string;
     let totalCount: number;
     if (descriptor.kind === "workflow") {
-      // Retained terminal members may be present only to anchor a session-active workflow header
-      // between steps. Keep those inactive children out of the expanded member rows; the transcript
-      // decoration is the canonical persistent hierarchy for them.
-      displayMembers = sortWorkflowMembers(
-        visibleMembers.filter(
-          (member) =>
-            member.taskExecutionStatus === "queued" ||
-            member.taskStatus === "queued" ||
-            isWorkspaceDelegatedActivityActive(member, {
-              isWorkspaceLiveActive: params.isWorkspaceLiveActive,
-              hasActiveBashMonitor: params.hasActiveBashMonitor,
-            })
-        )
-      );
       const workflowName = allMembers.find((member) => member.workflowTask?.workflowName != null)
         ?.workflowTask?.workflowName;
       title = workflowName ?? shortenWorkflowRunId(descriptor.id);
       // No up-front total for workflow runs; count live members only.
       totalCount = allMembers.length;
     } else {
-      displayMembers = sortBestOfMembers(visibleMembers);
       const sortedAllMembers = sortBestOfMembers(allMembers);
       title = sortedAllMembers[0]?.title ?? sortedAllMembers[0]?.name ?? "Task group";
       totalCount = Math.max(
@@ -375,7 +333,8 @@ export function computeSidebarTaskGroups(params: {
       kind: descriptor.kind,
       parentWorkspaceId: descriptor.parentWorkspaceId,
       anchorId,
-      displayMembers,
+      displayMembers: sortMembers(visibleMembers),
+      finishedMembers: sortMembers(allMembers.filter((member) => !visibleMemberIds.has(member.id))),
       allMembers,
       title,
       totalCount,
@@ -391,69 +350,4 @@ export function computeSidebarTaskGroups(params: {
   }
 
   return { groupsByStorageKey, memberGroupStorageKeyByWorkspaceId };
-}
-
-/**
- * Connector metadata for the member rows rendered under an expanded group
- * header. Members form their own sibling run hanging off the header row, and
- * inherit the header's continuing ancestor trunks so rails stay unbroken.
- */
-export function computeTaskGroupMemberRowMeta(params: {
-  group: SidebarTaskGroupModel;
-  headerMeta: AgentRowRenderMeta;
-  headerDepth: number;
-  hasActiveBashMonitor?: (workspaceId: string) => boolean;
-  isWorkspaceLiveActive?: (workspaceId: string) => boolean;
-}): Map<string, AgentRowRenderMeta> {
-  const members = params.group.displayMembers;
-  const memberDepth = getTaskGroupMemberDepth(params.headerDepth);
-
-  let lastRunningMemberIndex = -1;
-  for (let index = members.length - 1; index >= 0; index -= 1) {
-    const member = members[index];
-    if (
-      member != null &&
-      isSidebarSubAgentRunning(member, {
-        isWorkspaceLiveActive: params.isWorkspaceLiveActive,
-        hasActiveBashMonitor: params.hasActiveBashMonitor,
-      })
-    ) {
-      lastRunningMemberIndex = index;
-      break;
-    }
-  }
-
-  const ancestorTrunks: Array<{ depth: number; active: boolean }> = [
-    ...params.headerMeta.ancestorTrunks,
-  ];
-  if (params.headerMeta.connectorPosition === "middle") {
-    // The header has visible lower siblings, so its shared trunk must pass
-    // through the member rows to reach them.
-    ancestorTrunks.push({
-      depth: params.headerDepth,
-      active: params.headerMeta.sharedTrunkActiveBelowRow,
-    });
-  }
-  ancestorTrunks.sort((left, right) => left.depth - right.depth);
-
-  const metaByWorkspaceId = new Map<string, AgentRowRenderMeta>();
-  for (const [index, member] of members.entries()) {
-    let connectorPosition: AgentRowRenderMeta["connectorPosition"] = "single";
-    if (members.length > 1) {
-      connectorPosition = index === members.length - 1 ? "last" : "middle";
-    }
-    metaByWorkspaceId.set(member.id, {
-      depth: memberDepth,
-      rowKind: "subagent",
-      connectorPosition,
-      connectorStartsAtParent: index === 0,
-      sharedTrunkActiveThroughRow: lastRunningMemberIndex >= 0 && index <= lastRunningMemberIndex,
-      sharedTrunkActiveBelowRow: lastRunningMemberIndex >= 0 && index < lastRunningMemberIndex,
-      ancestorTrunks,
-      // Leaf-only rule: grouped members never have visible children.
-      hasHiddenCompletedChildren: false,
-      visibleCompletedChildrenCount: 0,
-    });
-  }
-  return metaByWorkspaceId;
 }

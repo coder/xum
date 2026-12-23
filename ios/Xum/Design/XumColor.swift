@@ -88,19 +88,59 @@ nonisolated enum XumMetrics {
     static let listMargin: CGFloat = 16
     static let onboardingMargin: CGFloat = 24
 
+    static let readableWidth: CGFloat = 720
+    static let todoChipWidth: CGFloat = 320
+    static let tableCellWidthRegular: CGFloat = 360
+    static let userBubbleMaximum: CGFloat = 520
+    static let userBubbleFraction: CGFloat = 0.75
+
+    static func readableInset(in width: CGFloat) -> CGFloat {
+        max(listMargin, (width - readableWidth) / 2)
+    }
+
+    static func userBubbleWidth(in width: CGFloat) -> CGFloat {
+        min(userBubbleMaximum, width * userBubbleFraction)
+    }
+
     static let cardRadius: CGFloat = 16
     static let tileRadius: CGFloat = 8
     static let tileSmallRadius: CGFloat = 6
     static let codeRadius: CGFloat = 6
 
     static let touchTarget: CGFloat = 44
+    static let eventRowPadding: CGFloat = 10
+    static let eventCompactBelow: CGFloat = 600
+    static let eventTitleSize: CGFloat = 15
+    static let eventTitleSpacing: CGFloat = 1
+    static let eventPillPadding: CGFloat = 7
+    static let eventContentLimit: CGFloat = 320
+    static let eventThreadWidth: CGFloat = 2
     static let rowMinHeight: CGFloat = 56
     static let tileSize: CGFloat = 36
     static let listTileSize: CGFloat = 28
-    static let avatarSize: CGFloat = 36
     static let statusGlyph: CGFloat = 20
     static let statusDot: CGFloat = 9
     static let sendButton: CGFloat = 44
+
+    static func chatBarSolidStop(bar: CGFloat) -> CGFloat {
+        bar / (bar + space12)
+    }
+
+    static let compactBarSpacing: CGFloat = 2
+    static let shortWindow: CGFloat = 700
+
+    static let narrowSidebarWidth: CGFloat = 320
+    static let sidebarMinWidth: CGFloat = 290
+    static let sidebarIdealWidth: CGFloat = 360
+    static let sidebarMaxWidth: CGFloat = 440
+
+    static let sidebarChevronHeight: CGFloat = 18
+    static let sidePanelWidth: CGFloat = 360
+    static let chatColumnMinimum: CGFloat = 440
+
+    static func shouldYieldSidebar(detailWidth: CGFloat) -> Bool {
+        detailWidth > 0 && detailWidth < sidePanelWidth + chatColumnMinimum
+    }
 }
 
 nonisolated extension UIColor {

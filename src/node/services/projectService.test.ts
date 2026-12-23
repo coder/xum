@@ -2651,6 +2651,59 @@ exit 1
       }
     });
 
+    it("kept-worktree cleanup policy defaults to manual/off, persists per project, and keeps other data", async () => {
+      const projectPath = path.join(tempDir, "project");
+      const otherPath = path.join(tempDir, "other");
+      const thirdPath = path.join(tempDir, "third");
+      await config.editConfig((current) => {
+        current.projects.set(projectPath, { workspaces: [], trusted: true });
+        current.projects.set(otherPath, { workspaces: [], icon: "rocket" });
+        current.projects.set(thirdPath, { workspaces: [] });
+        return current;
+      });
+
+      // Defaults for a registered project and for an unregistered path: manual-only, no trigger.
+      expect(service.getIdleCleanupPolicy(projectPath)).toEqual({ mode: "manual", hours: null });
+      expect(service.getIdleCleanupPolicy("/never/registered")).toEqual({
+        mode: "manual",
+        hours: null,
+      });
+
+      const otherBefore = config.loadConfigOrDefault().projects.get(otherPath);
+      const setPolicy = await service.setIdleCleanupPolicy(projectPath, 24, "idle");
+      expect(setPolicy).toEqual({ success: true, data: undefined });
+
+      // The sibling project's icon and trust survive the policy write byte for byte.
+      expect(config.loadConfigOrDefault().projects.get(otherPath)).toEqual(otherBefore);
+
+      // Set and read again after a full config reopen, like a restarted backend process.
+      const reopened = new ProjectService(new Config(tempDir));
+      expect(reopened.getIdleCleanupPolicy(projectPath)).toEqual({ mode: "idle", hours: 24 });
+      expect(reopened.getIdleCleanupPolicy(otherPath)).toEqual({ mode: "manual", hours: null });
+
+      const cleared = await reopened.setIdleCleanupPolicy(projectPath, null, "on-archive");
+      expect(cleared.success).toBe(true);
+      expect(reopened.getIdleCleanupPolicy(projectPath)).toEqual({
+        mode: "on-archive",
+        hours: null,
+      });
+      expect(new Config(tempDir).loadConfigOrDefault().projects.get(projectPath)?.trusted).toBe(
+        true
+      );
+    });
+
+    it("setIdleCleanupPolicy refuses a removed project without touching the config", async () => {
+      const projectPath = path.join(tempDir, "project");
+      const cfg = config.loadConfigOrDefault();
+      cfg.projects.set(projectPath, { workspaces: [] });
+      await config.editConfig(() => cfg);
+      expect((await service.remove(projectPath)).success).toBe(true);
+      const before = config.loadConfigOrDefault();
+
+      const refused = await service.setIdleCleanupPolicy(projectPath, 24, "idle");
+      expect(refused).toEqual({ success: false, error: "Project not found: " + projectPath });
+      expect(config.loadConfigOrDefault()).toEqual(before);
+    });
     it("setIcon stores an icon name and null clears it", async () => {
       const projectPath = path.join(tempDir, "project");
       await config.editConfig((current) => {

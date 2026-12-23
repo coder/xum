@@ -56,8 +56,6 @@ describe("ask_user_question tool", () => {
         ...toolOptions("xumtool-1"),
         context: bridgedCallContext({
           started: () => Promise.resolve(),
-          isHeld: () => false,
-          answered: () => undefined,
           bashCall: BASH_CALL,
         }),
       })

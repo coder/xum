@@ -20,6 +20,7 @@ import {
 import * as path from "path";
 import { isDeepStrictEqual } from "util";
 import {
+  TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS,
   TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS,
   WORKSPACE_NAME_GENERATION_TIMEOUT_MS,
 } from "@/constants/terminationTimeouts";
@@ -265,6 +266,7 @@ import {
 } from "@/node/runtime/devcontainerCli";
 import {
   archiveDeletesManagedWorktree,
+  archiveRemovesExternalAppEnvironment,
   isWorktreeRuntime,
 } from "@/node/runtime/worktreeLifecycleHooks";
 import {
@@ -353,6 +355,7 @@ import {
 } from "@/common/constants/stagedAttachments";
 import { type WorkflowRunRecord, type WorkflowRunStatus } from "@/common/types/workflow";
 import {
+  activeWorkflowRunRefusal,
   hasInProcessWorkflowWork,
   type WorkflowArchiveAdmissionGuard,
 } from "@/node/services/workflows/workflowArchiveAdmission";
@@ -449,7 +452,7 @@ import {
 import type {
   ArchiveLossyUntrackedFilesConfirmation,
   ArchivePreflightResult,
-  ArchiveWorkspaceResult,
+  ArchiveWorkspaceResponse,
   BackgroundProcessInfo,
   WorkspaceNameGenerationRequest,
 } from "@/common/orpc/schemas/api";
@@ -492,7 +495,10 @@ import {
   type DeliveredWakeRecord,
   type RetiredExitWake,
 } from "@/node/services/bashMonitorWakeReconciler";
-import type { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
+import type {
+  UnarchiveWorkspaceOptions,
+  WorkspaceLifecycleHooks,
+} from "@/node/services/workspaceLifecycleHooks";
 import {
   DurableWatchers,
   endWatcherOfRun,
@@ -516,7 +522,23 @@ import {
   type BashWakeCounts,
 } from "@/node/services/bashMonitorActivity";
 import { nodeHostFiles } from "@/node/services/hostFiles/nodeHostFiles";
-import { runProjectLifecycleHook } from "@/node/services/projectLifecycleHooks";
+import {
+  resolveKeptWorktreeHook,
+  runProjectLifecycleHook,
+} from "@/node/services/projectLifecycleHooks";
+import {
+  decideKeptWorktreeCleanup,
+  KeptWorktreeCleanupRunner,
+  verifyCleanupCheckoutOwnership,
+} from "@/node/services/keptWorktreeCleanup";
+import { PENDING_REINIT } from "@/constants/workspaceHooks";
+import { projectAutomationDisabled } from "@/node/utils/projectAutomation";
+import {
+  idleCleanupDue,
+  resolveWorktreeCleanupMode,
+  type WorktreeCleanupMode,
+} from "@/common/config/worktreeCleanupMode";
+import { measureWorkspaceBatch, type WorkspaceStorageInfo } from "@/node/services/workspaceStorage";
 import {
   areArchiveUntrackedPathListsEqual,
   normalizeArchiveUntrackedPaths,
@@ -533,7 +555,11 @@ import {
   type WorkspaceHost,
   type WorkspaceLiveActivity,
 } from "@/node/services/taskWorkspaceSeam";
-import { findWorkspaceEntry, rollupCreatorOf } from "@/node/services/taskUtils";
+import {
+  findWorkspaceEntry,
+  rollupCreatorOf,
+  stillRunningRefusal,
+} from "@/node/services/taskUtils";
 import {
   isManualUserSupersessionMessage,
   isResetBoundaryMessage,
@@ -577,6 +603,7 @@ import {
   searchFileCompletions,
   type FileCompletionsIndex,
 } from "@/node/services/fileCompletionsIndex";
+import { FORCED_ARCHIVE_SUBAGENT_CHANGED_REFUSAL } from "@/node/services/forcedArchiveLoss";
 import { taskQueueDebug } from "@/node/services/taskQueueDebug";
 import {
   getSubagentGitPatchMboxPath,
@@ -1138,6 +1165,11 @@ const DESCENDANT_WORKSPACE_REMOVE_ERROR =
 const ACTIVE_DESCENDANT_ARCHIVE_ERROR =
   "This workspace has active descendant sub-agents. Stop them before archiving their parent.";
 const MULTI_PROJECT_WORKSPACES_DISABLED_ERROR = "Multi-project workspaces experiment is disabled";
+
+type StructuralMutationGate = Result<() => Promise<void>> & {
+  backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
+};
+
 // Archive stops this backend's own stream, terminals and MCP servers itself, and so its own
 // background processes and in-flight one-off commands (#4857). Its own init is aborted and awaited
 // before the gate, so an init lease still held there is a new one and refuses.
@@ -1181,6 +1213,35 @@ function remoteBoxArchiveBehavior(
   return isDedicatedCoderRuntime(metadata?.runtimeConfig) ? coderWorkspaceArchiveBehavior : "keep";
 }
 
+const EXTERNAL_APP_ARCHIVE_REFUSAL =
+  "A native terminal or external editor was opened for this workspace and its lifetime cannot be tracked; the archive policy would remove the checkout or stop the dedicated remote Coder workspace under it. Ask the user to archive this workspace manually.";
+
+/** The live activity of a workspace that its archive would terminate, as the sink words it. */
+function liveActivityLabels(live: WorkspaceLiveActivity): string[] {
+  const labels: Array<[boolean, string]> = [
+    [live.streaming, "an active stream"],
+    [live.queuedMessages, "queued messages"],
+    [live.terminalSessions, "open terminal sessions"],
+    [live.desktopViewers, "an open desktop viewer or popout"],
+  ];
+  return labels.filter(([active]) => active).map(([, label]) => label);
+}
+
+/**
+ * Whether a cascaded sub-agent's archive must refuse the "delete" behavior. A caller that lists the
+ * sub-agents it accepts (a forced archive) still refuses one that is not on the list.
+ */
+function forbidsSubagentCheckoutDeletion(
+  options: ArchiveWorkspaceOptions | undefined,
+  subagentId: string
+): boolean {
+  const acknowledged = options?.acknowledgedSubagentCheckoutDeletions;
+  return (
+    options?.forbidWorktreeCheckoutDeletion === true ||
+    (acknowledged != null && !acknowledged.includes(subagentId))
+  );
+}
+
 /**
  * Whether archiving takes the structural mutation gate (#4476): it deletes the managed checkout,
  * or stops or deletes a dedicated Coder workspace (#4871).
@@ -1197,8 +1258,9 @@ function archiveTakesMutationGate(
 }
 // #4476: removal stops this backend's own stream, terminals, MCP servers, init hook and background
 // processes itself (it waits for the init). So it ignores those, and its own in-flight one-off
-// commands (#4857): removal never waited for them, and removingWorkspaces refuses new ones.
-const REMOVAL_OWN_ACTIVITY_POLICY = {
+// commands (#4857): removal never waited for them, and removingWorkspaces refuses new ones. The
+// user's archive cascade gates before it stops anything, and each archive then ends its own init.
+const STOPS_OWN_ACTIVITY_POLICY = {
   ignoreKinds: new Set<WorkspaceUseKind>(["turn", "terminal", "editor", "mcp", "init", "exec"]),
   backgroundProcesses: "allow",
 } as const;
@@ -1277,6 +1339,16 @@ function buildArchiveLossyUntrackedFilesConfirmation(
   return {
     kind: "confirm-lossy-untracked-files",
     paths: normalizedPaths,
+  };
+}
+
+function archivePreflightResult(loss: ArchiveCascadePreflight): ArchivePreflightResult {
+  const { targetPaths, subagents } = loss;
+  if (targetPaths.length === 0 && subagents.length === 0) return { kind: "ready" };
+  return {
+    kind: "confirm-lossy-untracked-files",
+    paths: targetPaths,
+    ...(subagents.length > 0 ? { subagents } : {}),
   };
 }
 
@@ -2475,6 +2547,15 @@ function mergeBashWakeCounts(
   return merged;
 }
 
+/** Marks an activity whose turn waits for the user's answer; the flag is absent otherwise. */
+function mergePendingQuestion(
+  workspaceId: string,
+  snapshot: WorkspaceActivitySnapshot | null
+): WorkspaceActivitySnapshot | null {
+  if (askUserQuestionManager.getLatestPending(workspaceId) == null) return snapshot;
+  return { ...(snapshot ?? createDefaultActivitySnapshot()), awaitingUserQuestion: true };
+}
+
 /**
  * `/compact` stores its follow-up separately from `rawCommand`; reconstruct it to match the
  * transcript display.
@@ -2582,6 +2663,49 @@ function messagingTagRootRefusal(
     return "Messaging tags can only be set on a root chat, not a sub-agent chat.";
   }
   return null;
+}
+
+// These paths resolve a workspace within its known project, preferring the ID over the path.
+function findWorkspaceByIdOrPath(
+  config: ProjectsConfig,
+  workspaceId: string,
+  location: { projectPath: string; workspacePath: string } | null | undefined
+): Workspace | undefined {
+  if (!location) return undefined;
+  const project = config.projects.get(location.projectPath);
+  return (
+    project?.workspaces.find((row) => row.id === workspaceId) ??
+    project?.workspaces.find((row) => row.path === location.workspacePath)
+  );
+}
+
+// A CLI run initializes a new workspace even when an agent supplied the prompt. A follow-up
+// from another workspace is synthetic too, but never gets to change the recipient's settings.
+function remembersSendSettings(internal?: SendMessageInternalOptions): boolean {
+  return internal?.synthetic !== true || (internal.cliReceipt != null && launchesTurnOf(internal));
+}
+
+// The same send owns its ID, receipt and turn provenance whether dispatched, queued, or
+// rejected by the pricing gate (which still persists a manual user row).
+function sendProvenance(internal: SendMessageInternalOptions = {}) {
+  return {
+    acceptanceOrigin: internal.acceptanceOrigin ?? "manual",
+    sendIdentities: internal.sendIdentities,
+    cliReceipt: internal.cliReceipt,
+    synthetic: internal.synthetic,
+    agentInitiated: internal.agentInitiated,
+    taskTurnKind: internal.taskTurnKind,
+    launchesTurn: launchesTurnOf(internal),
+  };
+}
+
+// Older readers infer archive state from strict timestamp order. Preserve that order even
+// when two writes land in one clock tick or the system clock moved backwards.
+function nextArchiveTimestamp(previous: string | undefined): string {
+  const prior = previous === undefined ? NaN : Date.parse(previous);
+  return new Date(
+    Number.isFinite(prior) ? Math.max(Date.now(), prior + 1) : Date.now()
+  ).toISOString();
 }
 
 /**
@@ -2775,22 +2899,26 @@ function describeBorrowers(rows: readonly Workspace[]): string {
     .join(", ");
 }
 
-/**
- * A task(kind: "workspace") target is in its creator's archive cascade (#8700), so its
- * registration write is fenced like a sub-agent's creation (#4928, assertParentAdmitsChild): an
- * archived, archiving or removing creator refuses it. The check runs inside the registration's
- * config write, so either it sees the archive's marker or the archive's descendant listing sees
- * this row. Interactive creations (no delegatedCreation) have no creator.
- */
-function admitCreatedWorkspace(
+// A CLI workspace can name its source without belonging to a task. Register the link in
+// the same write as the workspace so archive/removal cannot race checkout ownership.
+interface CreationSource {
+  sourceWorkspaceId?: string;
+  delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
+}
+
+function createdWorkspaceFields(
   config: Parameters<typeof assertParentAdmitsChild>[0],
-  delegatedCreation: { ownerWorkspaceId: string } | undefined
-): void {
-  if (delegatedCreation == null) return;
-  assertParentAdmitsChild(config, delegatedCreation.ownerWorkspaceId, {
-    requireRow: true,
-    role: "creator",
-  });
+  source?: CreationSource
+) {
+  const delegatedCreation = source?.delegatedCreation;
+  const creatorWorkspaceId = delegatedCreation?.ownerWorkspaceId ?? source?.sourceWorkspaceId;
+  if (creatorWorkspaceId == null) return { bornWithoutDelegation: true as const };
+  assertParentAdmitsChild(config, creatorWorkspaceId, { requireRow: true, role: "creator" });
+  return {
+    creatorWorkspaceId,
+    ...delegatedWorkStampOf(config, creatorWorkspaceId),
+    ...(delegatedCreation ? { delegatedCreation } : { bornWithoutDelegation: true as const }),
+  };
 }
 
 /** A created workspace's tags: each key non-empty, each value a string. */
@@ -5052,6 +5180,26 @@ export class WorkspaceService
   }
 
   /**
+   * A question started or stopped waiting for the user (AskUserQuestionManager.onPendingChange).
+   * emitWorkspaceActivity reads the live question state, so overlapping calls agree.
+   */
+  public async emitPendingQuestionActivity(workspaceId: string): Promise<void> {
+    try {
+      this.emitWorkspaceActivity(
+        workspaceId,
+        await this.extensionMetadata.getSnapshot(workspaceId, { throwOnError: true })
+      );
+    } catch (error) {
+      // As in emitWorkflowRunActivity: a suspect snapshot would clear the renderer's goal and
+      // status. The turn's next activity carries the question state.
+      log.debug("Skipping question activity emit after failed snapshot read", {
+        workspaceId,
+        error,
+      });
+    }
+  }
+
+  /**
    * Public so AgentStatusService can broadcast a snapshot it produced after
    * a direct setX call. (Most callers use emitWorkspaceActivityUpdate, which
    * couples persist + emit but swallows persist errors.)
@@ -5064,7 +5212,7 @@ export class WorkspaceService
       workspaceId,
       this.mergeCachedActiveWorkflowRuns(
         workspaceId,
-        this.overlayPendingGoal(workspaceId, snapshot)
+        mergePendingQuestion(workspaceId, this.overlayPendingGoal(workspaceId, snapshot))
       )
     );
     // A late in-flight producer (e.g. a stream-abort stop-status handler mid
@@ -6386,9 +6534,8 @@ export class WorkspaceService
      * "caller-finalizes" and "none" apply, since scratch has no setup that must precede the
      * default consent; omitted keeps the interactive default of granting it with the entry.
      */
-    options?: {
+    options?: CreationSource & {
       defaultUnrelatedConsent?: "caller-finalizes" | "none";
-      delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
     }
   ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>> {
     const delegatedCreation = options?.delegatedCreation;
@@ -6408,7 +6555,7 @@ export class WorkspaceService
       await ensurePrivateDir(workspacePath);
 
       await this.config.editConfig((config) => {
-        admitCreatedWorkspace(config, delegatedCreation);
+        const source = createdWorkspaceFields(config, options);
         const scratchProject = config.projects.get(SCRATCH_PROJECT_CONFIG_KEY) ?? {
           workspaces: [],
           projectKind: "system" as const,
@@ -6435,17 +6582,7 @@ export class WorkspaceService
             : options?.defaultUnrelatedConsent === "none"
               ? {}
               : { unrelatedWorkspaceConsent: mintUnrelatedWorkspaceConsent() }),
-          ...(delegatedCreation != null
-            ? {
-                delegatedCreation: {
-                  handleId: delegatedCreation.handleId,
-                  ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                },
-                creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                ...delegatedWorkStampOf(config, delegatedCreation.ownerWorkspaceId),
-              }
-            : // #5569: born without delegation, so no workspace turn can ever target it.
-              { bornWithoutDelegation: true as const }),
+          ...source,
         });
         config.projects.set(SCRATCH_PROJECT_CONFIG_KEY, scratchProject);
         return config;
@@ -6505,7 +6642,7 @@ export class WorkspaceService
     subProjectPath?: string,
     pendingAutoTitle?: boolean,
     tags?: Record<string, string>,
-    options?: {
+    options?: CreationSource & {
       /**
        * Resolve only once the checkout's files exist. By default a local worktree is
        * announced first so its checkout progress streams to the creation card; callers that
@@ -6519,12 +6656,6 @@ export class WorkspaceService
        * settles, #4453). "none" never marks or grants.
        */
       defaultUnrelatedConsent?: "after-setup" | "caller-finalizes" | "none";
-      /**
-       * The delegated handle creating this target (#4983): written into the row in its
-       * registration write, so a crash before the handle record persists leaves a row the
-       * startup resolver can bind to that handle and owner. Internal only; never from the API.
-       */
-      delegatedCreation?: { handleId: string; ownerWorkspaceId: string };
       /**
        * Name the workspace after announcing it (see startCreationNaming): it opens under the
        * provisional random name, and its branch is renamed before the init hook runs.
@@ -6904,7 +7035,7 @@ export class WorkspaceService
               );
             }
           }
-          admitCreatedWorkspace(config, delegatedCreation);
+          const source = createdWorkspaceFields(config, options);
           let projectConfig = config.projects.get(owningProjectPath);
           if (!projectConfig) {
             projectConfig = { workspaces: [] };
@@ -6936,18 +7067,7 @@ export class WorkspaceService
               ? {}
               : { unrelatedWorkspaceConsentPending: true as const }),
             // Same write as the row itself: no crash can leave a delegated target unbound.
-            ...(delegatedCreation != null
-              ? {
-                  delegatedCreation: {
-                    handleId: delegatedCreation.handleId,
-                    ownerWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                  },
-                  // The creator link outlives the mark, which goes once the handle persists.
-                  creatorWorkspaceId: delegatedCreation.ownerWorkspaceId,
-                  ...delegatedWorkStampOf(config, delegatedCreation.ownerWorkspaceId),
-                }
-              : // #5569: the same birth fact as createScratch's stamp.
-                { bornWithoutDelegation: true as const }),
+            ...source,
           });
           return config;
         });
@@ -7751,12 +7871,16 @@ export class WorkspaceService
             ]);
             const gate = await this.acquireStructuralMutationGate(
               [...gatedIds],
-              REMOVAL_OWN_ACTIVITY_POLICY,
+              STOPS_OWN_ACTIVITY_POLICY,
               options.acknowledgedUnknownProcessRecords
             );
             if (!gate.success)
               return failure(`Cannot remove workspace: ${gate.error}`, gate.backgroundProcesses);
-            releaseTreeGate = gate.data;
+            const fence = this.refuseNewWork([...gatedIds]);
+            releaseTreeGate = async () => {
+              fence[Symbol.dispose]();
+              await gate.data();
+            };
             const descendantsResult =
               await this.agentTaskIntegration.removeAcknowledgedDescendantsWhileTaskTreeLocked(
                 workspaceId,
@@ -8105,12 +8229,12 @@ export class WorkspaceService
     // Try to remove from runtime (filesystem)
     try {
       // #4476: refuse while another backend uses the workspace (or its shared sub-agents), before
-      // any effect (own activity: see REMOVAL_OWN_ACTIVITY_POLICY). A parent removal already
+      // any effect (own activity: see STOPS_OWN_ACTIVITY_POLICY). A parent removal already
       // holds the gate of its whole tree (#4477, see remove()).
       if (mutationGateHeld !== true) {
         const gate = await this.acquireStructuralMutationGate(
           workspaceId,
-          REMOVAL_OWN_ACTIVITY_POLICY,
+          STOPS_OWN_ACTIVITY_POLICY,
           acknowledgedUnknownProcessRecords
         );
         if (!gate.success)
@@ -11678,19 +11802,32 @@ export class WorkspaceService
       ) {
         return Err(ACTIVE_DESCENDANT_ARCHIVE_ERROR);
       }
+    } catch (error) {
+      return Err(`Failed to preflight archive: ${getErrorMessage(error)}`);
+    }
+    const loss = await this.previewArchiveLoss(
+      workspaceId,
+      options?.worktreeArchiveBehaviorOverride
+    );
+    return loss.success
+      ? Ok(archivePreflightResult({ targetPaths: loss.data, subagents: [] }))
+      : Err(loss.error);
+  }
 
+  /** The untracked files that this workspace's own snapshot archive would lose. */
+  private async previewArchiveLoss(
+    workspaceId: string,
+    worktreeArchiveBehavior = this.getWorktreeArchiveBehavior()
+  ): Promise<Result<string[]>> {
+    try {
       const workspace = this.config.findWorkspace(workspaceId);
       if (!workspace) {
         return Err(this.workspaceNotFoundError());
       }
-
-      const snapshotBehaviorEnabled = this.isSnapshotArchiveEligibilityMutationSensitive(
-        workspaceId,
-        options?.worktreeArchiveBehaviorOverride ?? this.getWorktreeArchiveBehavior()
-      );
-
-      if (!snapshotBehaviorEnabled) {
-        return Ok({ kind: "ready" as const });
+      if (
+        !this.isSnapshotArchiveEligibilityMutationSensitive(workspaceId, worktreeArchiveBehavior)
+      ) {
+        return Ok([]);
       }
 
       const metadataResult = await this.aiService.getWorkspaceMetadata(workspaceId);
@@ -11702,20 +11839,10 @@ export class WorkspaceService
       if (isWorktreeRuntime(metadata.runtimeConfig)) {
         await this.backfillStagedAttachmentMirrorBeforeSnapshot(workspaceId, metadata);
       }
-
-      const confirmationResult = await this.getArchiveUntrackedFilesConfirmation({
+      return await this.getCurrentArchiveUntrackedPaths({
         workspaceId,
         workspaceMetadata: metadata,
       });
-      if (!confirmationResult.success) {
-        return Err(confirmationResult.error);
-      }
-
-      if (confirmationResult.data) {
-        return Ok(confirmationResult.data);
-      }
-
-      return Ok({ kind: "ready" as const });
     } catch (error) {
       return Err(`Failed to preflight archive: ${getErrorMessage(error)}`);
     }
@@ -11900,11 +12027,7 @@ export class WorkspaceService
       backgroundProcesses: "refuse" | "allow";
     },
     acknowledgedUnknownProcessRecords?: readonly string[]
-  ): Promise<
-    Result<() => Promise<void>> & {
-      backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
-    }
-  > {
+  ): Promise<StructuralMutationGate> {
     const targets = new Set(typeof workspaceId === "string" ? [workspaceId] : workspaceId);
     const workspaceIds = [...targets];
     const config = this.config.loadConfigOrDefault();
@@ -11928,7 +12051,7 @@ export class WorkspaceService
         ...(own.backgroundProcesses === "allow"
           ? {
               getBackgroundProcessBlockers: (id: string) =>
-                this.getRemovalBackgroundProcessBlockers(
+                this.getMutationBackgroundProcessBlockers(
                   id,
                   targets,
                   acknowledgedUnknownProcessRecords
@@ -11966,12 +12089,24 @@ export class WorkspaceService
     return Ok(release);
   }
 
-  private async getRemovalBackgroundProcessBlockers(
+  private acquireArchiveGate(
+    targets: string | readonly string[],
+    options: ArchiveWorkspaceOptions | undefined,
+    own: typeof ARCHIVE_OWN_ACTIVITY_POLICY | typeof STOPS_OWN_ACTIVITY_POLICY
+  ): Promise<StructuralMutationGate> {
+    return this.acquireStructuralMutationGate(
+      targets,
+      own,
+      options?.acknowledgedUnknownProcessRecords
+    );
+  }
+
+  private async getMutationBackgroundProcessBlockers(
     workspaceId: string,
     targets: ReadonlySet<string>,
     acknowledgedUnknownProcessRecords?: readonly string[]
   ): Promise<WorkspaceBackgroundProcessBlocker[]> {
-    // Shared-checkout siblings are not removal targets. Their tracked processes still block removal.
+    // Shared-checkout siblings are not mutation targets. Their tracked processes still block.
     if (!targets.has(workspaceId) && (await this.hasRunningBackgroundBashProcesses(workspaceId))) {
       throw new WorkspaceBusyError(
         `Workspace ${workspaceId} has a running background process; stop it and try again.`
@@ -11982,7 +12117,7 @@ export class WorkspaceService
       { extraRecordDirs: this.extraBgRecordDirsForWorkspace(workspaceId) }
     );
     const acknowledged = new Set(acknowledgedUnknownProcessRecords);
-    // Force never authorizes this bypass. Consent applies only to exact unknown records in removal targets.
+    // Force never authorizes this bypass. Consent applies only to exact unknown records in mutation targets.
     return blockers.filter(
       (record) =>
         record.state !== "unknown" ||
@@ -12177,11 +12312,13 @@ export class WorkspaceService
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     const result = await this.withTaskTreeLifecycleLock(workspaceId, async () =>
       this.archiveWithDescendants(workspaceId, acknowledgedUntrackedPaths, options)
     );
-    await this.removeSideChatsAfterArchive(workspaceId, result);
+    // A single-workspace archive already ruled out side chats under the fence. Never discard
+    // a new one created after a concurrent unarchive once the lock above has been released.
+    if (!options?.singleWorkspaceOnly) await this.removeSideChatsAfterArchive(workspaceId, result);
     return result;
   }
 
@@ -12191,7 +12328,7 @@ export class WorkspaceService
    */
   private async removeSideChatsAfterArchive(
     workspaceId: string,
-    result: Result<ArchiveWorkspaceResult>,
+    result: ArchiveWorkspaceResponse,
     taskTreeLockHeld = false
   ): Promise<void> {
     if (result.success && result.data.kind === "archived") {
@@ -12221,73 +12358,165 @@ export class WorkspaceService
    * sub-agents, it also lists the target's own lossy paths: the cascade archives the sub-agents
    * first, so the target's refusal at the sink would come after they were archived. The sink
    * rechecks each workspace, so a file created after this scan still refuses.
+   * A forced archive lists the sub-agents whose checkout the "delete" policy deletes in
+   * deletedCheckouts instead of refusing. It also refuses here, before anything is archived, a
+   * sub-agent that the sink would refuse later (live activity, an external editor or terminal),
+   * because the cascade archives the deeper sub-agents first and their deletions cannot be undone.
    */
   async preflightArchiveCascade(
     workspaceId: string,
-    worktreeArchiveBehavior: WorktreeArchiveBehavior
+    worktreeArchiveBehavior: WorktreeArchiveBehavior,
+    options?: { forced?: boolean }
   ): Promise<Result<ArchiveCascadePreflight>> {
     const descendants = this.listUnarchivedDescendants(workspaceId);
     if (descendants.length === 0) return Ok({ targetPaths: [], subagents: [] });
-    if (descendants.some((descendant) => descendant.active)) {
-      return Err(ACTIVE_DESCENDANT_ARCHIVE_ERROR);
-    }
-    const subagents: ArchiveCascadePreflight["subagents"] = [];
-    for (const descendant of descendants) {
-      const label = `sub-agent ${descendant.title} (${descendant.workspaceId})`;
-      if (worktreeArchiveBehavior === "delete") {
-        const metadata = await this.aiService.getWorkspaceMetadata(descendant.workspaceId);
-        if (!metadata.success) return Err(`Cannot archive ${label}: ${metadata.error}`);
-        if (archiveDeletesManagedWorktree(metadata.data, worktreeArchiveBehavior)) {
-          return Err(
-            `Worktree archive behavior is set to "Delete checkout", which would irreversibly delete the checkout of ${label} without user confirmation. Ask the user to archive this workspace manually or switch the archive behavior to "Keep" or "Snapshot".`
-          );
+    const blocked = await this.refuseBlockedCascade(descendants, worktreeArchiveBehavior, options);
+    if (blocked != null) return Err(blocked);
+    const deletedCheckouts: NonNullable<ArchiveCascadePreflight["deletedCheckouts"]> = [];
+    if (worktreeArchiveBehavior === "delete") {
+      for (const descendant of descendants) {
+        const deletion = await this.preflightCascadeCheckoutDeletion(descendant, options);
+        if (!deletion.success) return Err(deletion.error);
+        if (deletion.data != null) {
+          const { workspaceId: id, title } = descendant;
+          deletedCheckouts.push({ workspaceId: id, title, branch: deletion.data });
         }
-        continue;
-      }
-      const preflight = await this.preflightArchive(descendant.workspaceId, {
-        worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
-      });
-      if (!preflight.success) return Err(`Cannot archive ${label}: ${preflight.error}`);
-      if (preflight.data.kind === "confirm-lossy-untracked-files") {
-        subagents.push({
-          workspaceId: descendant.workspaceId,
-          title: descendant.title,
-          paths: preflight.data.paths,
-        });
       }
     }
-    const target = await this.preflightArchive(workspaceId, {
-      worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
+    const loss = await this.previewCascadeLoss(workspaceId, descendants, worktreeArchiveBehavior);
+    return loss.success ? Ok({ ...loss.data, deletedCheckouts }) : loss;
+  }
+
+  /** The untracked files that the snapshot archives of a whole cascade would lose. */
+  private async previewCascadeLoss(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[],
+    worktreeArchiveBehavior: WorktreeArchiveBehavior
+  ): Promise<Result<ArchiveCascadePreflight>> {
+    const subagents: ArchiveCascadePreflight["subagents"] = [];
+    for (const { workspaceId: id, title } of descendants) {
+      const loss = await this.previewArchiveLoss(id, worktreeArchiveBehavior);
+      if (!loss.success) return Err(`Cannot archive sub-agent ${title} (${id}): ${loss.error}`);
+      if (loss.data.length > 0) subagents.push({ workspaceId: id, title, paths: loss.data });
+    }
+    const target = await this.previewArchiveLoss(workspaceId, worktreeArchiveBehavior);
+    return target.success ? Ok({ targetPaths: target.data, subagents }) : Err(target.error);
+  }
+
+  /**
+   * Under the "delete" behavior: the branch of this sub-agent when archiving deletes its
+   * checkout, which keeps the commits (null when it deletes nothing). It refuses when it would,
+   * unless the caller is a forced archive.
+   */
+  private async preflightCascadeCheckoutDeletion(
+    descendant: WorkspaceRemovalDescendant,
+    options: { forced?: boolean } | undefined
+  ): Promise<Result<string | null>> {
+    const label = `sub-agent ${descendant.title} (${descendant.workspaceId})`;
+    const metadata = await this.aiService.getWorkspaceMetadata(descendant.workspaceId);
+    if (!metadata.success) return Err(`Cannot archive ${label}: ${metadata.error}`);
+    if (!archiveDeletesManagedWorktree(metadata.data, "delete")) return Ok(null);
+    if (options?.forced !== true) {
+      return Err(
+        `Worktree archive behavior is set to "Delete checkout", which would irreversibly delete the checkout of ${label} without user confirmation. Ask the user to archive this workspace manually or switch the archive behavior to "Keep" or "Snapshot".`
+      );
+    }
+    return Ok(metadata.data.name);
+  }
+
+  /**
+   * Why a cascade cannot start, or null: a sub-agent is active, or (a forced archive) one that
+   * the sink would refuse later is busy.
+   */
+  private async refuseBlockedCascade(
+    descendants: WorkspaceRemovalDescendant[],
+    worktreeArchiveBehavior: WorktreeArchiveBehavior,
+    options: { forced?: boolean } | undefined
+  ): Promise<string | null> {
+    if (descendants.some((descendant) => descendant.active)) return ACTIVE_DESCENDANT_ARCHIVE_ERROR;
+    if (options?.forced !== true) return null;
+    for (const descendant of descendants) {
+      const refusal = await this.refuseBusyCascadeSubagent(descendant, worktreeArchiveBehavior);
+      if (refusal != null) return refusal;
+    }
+    return null;
+  }
+
+  /** What a cascaded sub-agent still runs that its archive would terminate, as the sink words it. */
+  private async liveSubagentActivity(workspaceId: string): Promise<string[]> {
+    const labels = liveActivityLabels(this.listLiveWorkspaceActivity(workspaceId));
+    if (await this.hasRunningBackgroundBashProcesses(workspaceId)) {
+      labels.push("running background bash processes");
+    }
+    const integration = this.agentTaskIntegration;
+    // mutation-equivalent: a cascade has sub-agents only when the task integration is set
+    const durable = await integration?.hasActiveTopLevelWorkflowRunsForWorkspace(workspaceId);
+    if (hasInProcessWorkflowWork(workspaceId) || durable === true) {
+      labels.push("a workflow run starting or running");
+    }
+    return labels;
+  }
+
+  /**
+   * The sink's refusals for a cascaded sub-agent that do not depend on a race: live activity
+   * (including workflow runs) that archiving would terminate, and a native terminal or external
+   * editor whose lifetime cannot be tracked while the archive removes the checkout.
+   */
+  private async refuseBusyCascadeSubagent(
+    descendant: WorkspaceRemovalDescendant,
+    worktreeArchiveBehavior: WorktreeArchiveBehavior
+  ): Promise<string | null> {
+    const id = descendant.workspaceId;
+    const label = `sub-agent ${descendant.title} (${id})`;
+    const activity = await this.liveSubagentActivity(id);
+    if (activity.length > 0) {
+      return `Cannot archive ${label}: it has live activity (${activity.join(", ")}) that archiving would terminate. Wait for it to finish or ask the user to archive manually.`;
+    }
+    const metadata = await this.aiService.getWorkspaceMetadata(id);
+    if (!metadata.success) return `Cannot archive ${label}: ${metadata.error}`;
+    const removesEnvironment = archiveRemovesExternalAppEnvironment({
+      needsSnapshotCapture: this.isSnapshotArchiveEligibilityMutationSensitive(
+        id,
+        worktreeArchiveBehavior,
+        metadata.data
+      ),
+      remoteBoxBehavior: "keep",
+      worktreeArchiveBehavior,
+      metadata: metadata.data,
     });
-    if (!target.success) return Err(target.error);
-    return Ok({
-      targetPaths: target.data.kind === "confirm-lossy-untracked-files" ? target.data.paths : [],
-      subagents,
-    });
+    if (removesEnvironment && (await this.hasUntrackableExternalAppOpen(id))) {
+      return `Cannot archive ${label}: ${EXTERNAL_APP_ARCHIVE_REFUSAL}`;
+    }
+    return null;
   }
 
   /**
    * The user's archive preflight. It adds the untracked files each sub-agent's snapshot archive
    * would lose to the target's own, so one dialog confirms the whole cascade: without them the
-   * archive refuses at the first lossy sub-agent and the user has no way to confirm it.
+   * archive refuses at the first lossy sub-agent and the user has no way to confirm it. It also
+   * names the descendants that still run, because the user's archive stops them.
    */
   async preflightArchiveWithSubagents(
     workspaceId: string
   ): Promise<Result<ArchivePreflightResult>> {
-    const worktreeArchiveBehavior = this.getWorktreeArchiveBehavior();
-    // A "delete" archive snapshots nothing, and the cascade preflight refuses it for the
-    // model-facing caller only.
-    if (
-      worktreeArchiveBehavior === "delete" ||
-      this.listUnarchivedDescendants(workspaceId).length === 0
-    ) {
-      return await this.preflightArchive(workspaceId);
+    const descendants = this.listUnarchivedDescendants(workspaceId);
+    const runningSubagents = descendants
+      .filter((descendant) => descendant.active)
+      .map(({ workspaceId: id, title }) => ({ workspaceId: id, title }));
+    if (runningSubagents.length > 0) {
+      const workflowRefusal = await this.archiveWorkflowRefusal(workspaceId, descendants);
+      if (workflowRefusal != null) return Err(workflowRefusal);
     }
-    const cascade = await this.preflightArchiveCascade(workspaceId, worktreeArchiveBehavior);
-    if (!cascade.success) return Err(cascade.error);
-    const { targetPaths, subagents } = cascade.data;
-    if (targetPaths.length === 0 && subagents.length === 0) return Ok({ kind: "ready" });
-    return Ok({ kind: "confirm-lossy-untracked-files", paths: targetPaths, subagents });
+    const loss = await this.previewCascadeLoss(
+      workspaceId,
+      descendants,
+      this.getWorktreeArchiveBehavior()
+    );
+    if (!loss.success) return Err(loss.error);
+    return Ok({
+      ...archivePreflightResult(loss.data),
+      ...(runningSubagents.length > 0 ? { runningSubagents } : {}),
+    });
   }
 
   /**
@@ -12303,7 +12532,7 @@ export class WorkspaceService
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     // #4928: fence sub-agent creation before the listing below and before any destructive step.
     let claim: Result<string | undefined>;
     try {
@@ -12429,17 +12658,39 @@ export class WorkspaceService
     }
   }
 
+  /**
+   * Why this caller's archive must not cover what it would. Checked after claiming pendingArchive,
+   * so another backend cannot add a child or side chat between this check and the archive.
+   */
+  private archiveScopeRefusal(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[],
+    options: ArchiveWorkspaceOptions | undefined
+  ): string | undefined {
+    if (options?.singleWorkspaceOnly) {
+      if (descendants.length > 0) {
+        return "Archiving would also archive other workspaces. Review them in the Xum archive dialog.";
+      }
+      if (this.sideChatIdsOf(workspaceId).length > 0) {
+        return "Archiving would discard side chats. Review them in Xum before archiving.";
+      }
+    }
+    return options?.stopActiveDescendants !== true &&
+      descendants.some((descendant) => descendant.active)
+      ? ACTIVE_DESCENDANT_ARCHIVE_ERROR
+      : undefined;
+  }
+
   private async archiveWithDescendantsFenced(
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     const descendants = this.listUnarchivedDescendants(workspaceId);
+    const scopeRefusal = this.archiveScopeRefusal(workspaceId, descendants, options);
+    if (scopeRefusal != null) return Err(scopeRefusal);
     if (descendants.length === 0) {
       return await this.archiveUnlocked(workspaceId, acknowledgedUntrackedPaths, options);
-    }
-    if (descendants.some((descendant) => descendant.active)) {
-      return Err(ACTIVE_DESCENDANT_ARCHIVE_ERROR);
     }
     // One read of each policy for the whole tree, pinned for every archive below.
     const worktreeArchiveBehavior =
@@ -12460,26 +12711,85 @@ export class WorkspaceService
       worktreeArchiveBehavior,
       coderWorkspaceArchiveBehavior
     );
-    let gate: Result<() => Promise<void>>;
+    // Even keep-mode descendants must refuse another backend's activity (#4923). A missing
+    // record could be temp cleanup or a crashed migration, so require review, not a gate bypass.
+    const targets = [
+      ...descendants.map((descendant) => descendant.workspaceId),
+      ...(parentGated ? [workspaceId] : []),
+    ];
+    let gate: StructuralMutationGate;
     try {
-      gate = await this.acquireStructuralMutationGate(
-        [
-          ...descendants.map((descendant) => descendant.workspaceId),
-          ...(parentGated ? [workspaceId] : []),
-        ],
-        ARCHIVE_OWN_ACTIVITY_POLICY
+      gate = await this.acquireArchiveGate(
+        targets,
+        options,
+        options?.stopActiveDescendants === true
+          ? STOPS_OWN_ACTIVITY_POLICY
+          : ARCHIVE_OWN_ACTIVITY_POLICY
       );
     } catch (error) {
       return Err(`Failed to archive workspace: ${getErrorMessage(error)}`);
     }
-    if (!gate.success) return Err(`Cannot archive workspace: ${gate.error}`);
+    if (!gate.success) return { ...gate, error: `Cannot archive workspace: ${gate.error}` };
+    return await this.archiveTreeUnderGate({
+      workspaceId,
+      descendants,
+      worktreeArchiveBehavior,
+      acknowledgedUntrackedPaths,
+      options: {
+        ...options,
+        worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
+        coderWorkspaceArchiveBehaviorOverride: coderWorkspaceArchiveBehavior,
+        mutationGateHeld: parentGated,
+      },
+      releaseGate: gate.data,
+    });
+  }
+
+  /**
+   * Refuses new sends, wakes, commands and workflow runs in a tree that a cascade is about to stop,
+   * from before its first check until it ends. Each archive or removal of its own refuses them only
+   * once it starts, which leaves the stops before it open: a workflow run admitted there would lose
+   * its step agents, or its workspace.
+   */
+  private refuseNewWork(workspaceIds: readonly string[]): Disposable {
+    for (const id of workspaceIds) this.archivingWorkspaces.add(id);
+    return {
+      [Symbol.dispose]: () => {
+        for (const id of workspaceIds) this.archivingWorkspaces.delete(id);
+      },
+    };
+  }
+
+  /**
+   * The cascade itself, once the policies and the tree's gate let it run: an archive they refuse
+   * stops nothing. Releases the gate, then runs what each archive left for after it.
+   */
+  private async archiveTreeUnderGate(tree: {
+    workspaceId: string;
+    descendants: readonly WorkspaceRemovalDescendant[];
+    worktreeArchiveBehavior: WorktreeArchiveBehavior;
+    acknowledgedUntrackedPaths: string[] | undefined;
+    options: ArchiveWorkspaceOptions;
+    releaseGate: () => Promise<void>;
+  }): Promise<ArchiveWorkspaceResponse> {
+    const { workspaceId, descendants, options } = tree;
+    using _fence = this.refuseNewWork([
+      workspaceId,
+      ...descendants.map((descendant) => descendant.workspaceId),
+    ]);
     const archivedDescendantIds: string[] = [];
+    const deferredCleanup: Array<() => Promise<void>> = [];
     try {
+      if (options.stopActiveDescendants === true) {
+        const refusal = await this.stopTreeForArchive(workspaceId, descendants);
+        if (refusal != null) return Err(refusal);
+      }
       for (const descendant of descendants) {
         const failure = await this.archiveCascadeDescendant(
           descendant.workspaceId,
-          worktreeArchiveBehavior,
-          options
+          tree.worktreeArchiveBehavior,
+          options,
+          deferredCleanup
         );
         if (failure != null) {
           return Err(
@@ -12488,23 +12798,114 @@ export class WorkspaceService
         }
         archivedDescendantIds.push(descendant.workspaceId);
       }
-      return await this.archiveUnlocked(workspaceId, acknowledgedUntrackedPaths, {
-        ...options,
-        worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
-        coderWorkspaceArchiveBehaviorOverride: coderWorkspaceArchiveBehavior,
-        mutationGateHeld: parentGated,
-      });
+      return await this.archiveUnlocked(
+        workspaceId,
+        tree.acknowledgedUntrackedPaths,
+        options,
+        deferredCleanup
+      );
     } finally {
-      await gate.data().catch((error: unknown) => {
+      await tree.releaseGate().catch((error: unknown) => {
         log.warn("Failed to release the sub-agent tree's mutation gate after archive", {
           workspaceId,
           error: getErrorMessage(error),
         });
       });
-      // Descendants bypass archive(). Clean their side chats even if a later archive failed,
-      // after releasing the shared-checkout mutation gates that removal needs to acquire.
-      // The task-tree lock remains held, so nested removal must not reacquire that lock.
-      for (const id of archivedDescendantIds) await this.removeSideChatsOf(id, true);
+      await this.finishArchiveCascade(archivedDescendantIds, deferredCleanup);
+    }
+  }
+
+  /**
+   * Stop what still runs below a workspace the user archives, or say why the archive must not go
+   * on. Runs under the tree's gate, which refuses for reasons that no preflight sees.
+   */
+  private async stopTreeForArchive(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[]
+  ): Promise<string | undefined> {
+    const ids = new Set(descendants.map((descendant) => descendant.workspaceId));
+    const listActive = () =>
+      this.listUnarchivedDescendants(workspaceId).filter(
+        (descendant) => descendant.active && ids.has(descendant.workspaceId)
+      );
+    if (listActive().length === 0) return undefined;
+    const workflowRefusal = await this.archiveWorkflowRefusal(workspaceId, descendants);
+    if (workflowRefusal != null) return workflowRefusal;
+    // A workspace that streams stops first, as its Stop button does it: its turn can wait on the
+    // sub-agents, and would otherwise read their stop and work on while they are archived. That
+    // Stop ends the tree too. An idle workspace gets none: it would pause the workspace's goal.
+    const treeStopped =
+      this.aiService.isStreaming(workspaceId) &&
+      (await this.interruptForArchive(
+        workspaceId,
+        TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS
+      ));
+    if (!treeStopped) {
+      await this.agentTaskIntegration?.terminateAllDescendantAgentTasks(workspaceId, {
+        quietStoppedOwners: true,
+      });
+    }
+    await this.interruptStreamingCreatedWorkspaces(listActive());
+    return stillRunningRefusal(listActive(), "archived");
+  }
+
+  /**
+   * A tree's stop ends sub-agents and delegated turns. A workspace that task(kind: "workspace")
+   * created can also stream a turn its user started.
+   */
+  private async interruptStreamingCreatedWorkspaces(
+    active: readonly WorkspaceRemovalDescendant[]
+  ): Promise<void> {
+    const config = this.config.loadConfigOrDefault();
+    const created = active.filter(
+      ({ workspaceId: id }) =>
+        this.aiService.isStreaming(id) &&
+        findWorkspaceEntry(config, id)?.workspace.parentWorkspaceId == null
+    );
+    await Promise.all(
+      created.map(({ workspaceId: id }) =>
+        this.interruptForArchive(id, TASK_TERMINATION_STOP_STREAM_TIMEOUT_MS)
+      )
+    );
+  }
+
+  /** Whether the Stop took. Bounded, because the archive holds the task-tree lock meanwhile. */
+  private async interruptForArchive(workspaceId: string, timeoutMs: number): Promise<boolean> {
+    const stopped = await raceWithAbortAndTimeout(this.interruptStream(workspaceId), { timeoutMs });
+    if (stopped.kind === "ok" && stopped.value.success) return true;
+    log.warn("Stop before an archive did not finish cleanly", {
+      workspaceId,
+      reason: stopped.kind === "ok" && !stopped.value.success ? stopped.value.error : stopped.kind,
+    });
+    return false;
+  }
+
+  /** Why the user's archive must not stop this tree: see activeWorkflowRunRefusal. */
+  private archiveWorkflowRefusal(
+    workspaceId: string,
+    descendants: readonly WorkspaceRemovalDescendant[]
+  ): Promise<string | undefined> {
+    return activeWorkflowRunRefusal(
+      workspaceId,
+      descendants,
+      async (id) =>
+        (await this.agentTaskIntegration?.hasActiveTopLevelWorkflowRunsForWorkspace(id)) === true
+    );
+  }
+
+  private async finishArchiveCascade(
+    archivedDescendantIds: string[],
+    deferredCleanup: Array<() => Promise<void>>
+  ) {
+    // Descendants bypass archive(). Clean their side chats even if a later archive failed,
+    // after releasing the shared-checkout mutation gates that removal needs to acquire.
+    // The task-tree lock remains held, so nested removal must not reacquire that lock.
+    for (const id of archivedDescendantIds) await this.removeSideChatsOf(id, true);
+    // Cleanup takes its own stricter gate, including shared borrowers held by this cascade.
+    for (const cleanup of deferredCleanup) {
+      await cleanup().catch((error: unknown) => {
+        log.warn("Kept-worktree cleanup after cascade failed", { error: getErrorMessage(error) });
+      });
     }
   }
 
@@ -12567,7 +12968,8 @@ export class WorkspaceService
   private async archiveCascadeDescendant(
     descendantId: string,
     worktreeArchiveBehavior: WorktreeArchiveBehavior,
-    options: ArchiveWorkspaceOptions | undefined
+    options: ArchiveWorkspaceOptions | undefined,
+    deferredCleanup: Array<() => Promise<void>>
   ): Promise<string | null> {
     const result = await this.archiveUnlocked(
       descendantId,
@@ -12575,19 +12977,22 @@ export class WorkspaceService
       {
         // A model-facing caller's fail-closed checks apply to every sub-agent (#4930); the
         // user-facing archive passes none of them.
-        forbidWorktreeCheckoutDeletion: options?.forbidWorktreeCheckoutDeletion,
+        forbidWorktreeCheckoutDeletion: forbidsSubagentCheckoutDeletion(options, descendantId),
         refuseLiveUserActivity: options?.refuseLiveUserActivity,
         forbidCoderWorkspaceDeletion: options?.forbidCoderWorkspaceDeletion,
         worktreeArchiveBehaviorOverride: worktreeArchiveBehavior,
         coderWorkspaceArchiveBehaviorOverride: "keep",
         mutationGateHeld: true,
-      }
+      },
+      deferredCleanup
     );
     if (!result.success) return result.error;
+    if (result.data.kind === "archived") return null;
     // Untracked files that the user did not confirm (or that appeared after the confirmation)
-    // refuse; the dialog's retry preflights again and lists them.
-    return result.data.kind === "archived"
-      ? null
+    // refuse; the dialog's retry preflights again and lists them. A forced archive has no dialog:
+    // it lists the files itself, so a file that changed since means someone still works there.
+    return options?.acknowledgedSubagentCheckoutDeletions != null
+      ? FORCED_ARCHIVE_SUBAGENT_CHANGED_REFUSAL
       : "its untracked files would be lost by the snapshot archive and were not confirmed; archive again to review them";
   }
 
@@ -12602,13 +13007,14 @@ export class WorkspaceService
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
     options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+  ): Promise<ArchiveWorkspaceResponse> {
     const result = await this.archiveWithDescendants(
       workspaceId,
       acknowledgedUntrackedPaths,
       options
     );
-    await this.removeSideChatsAfterArchive(workspaceId, result, true);
+    if (!options?.singleWorkspaceOnly)
+      await this.removeSideChatsAfterArchive(workspaceId, result, true);
     return result;
   }
 
@@ -12625,8 +13031,9 @@ export class WorkspaceService
   private async archiveUnlocked(
     workspaceId: string,
     acknowledgedUntrackedPaths?: string[],
-    options?: ArchiveWorkspaceOptions
-  ): Promise<Result<ArchiveWorkspaceResult>> {
+    options?: ArchiveWorkspaceOptions,
+    deferredCleanup?: Array<() => Promise<void>>
+  ): Promise<ArchiveWorkspaceResponse> {
     if (this.shuttingDown) return Err("Server is shutting down");
     this.archivingWorkspaces.add(workspaceId);
     let admissionHold: Disposable | undefined;
@@ -12835,17 +13242,21 @@ export class WorkspaceService
       // the managed worktree — or stop a dedicated remote Coder workspace the user may still
       // be connected to through such an app — a model-driven archive must not pull the
       // environment out from under a user's live shell or editor. Mirrors the lifecycle
-      // caller's early refusal against the same pinned behavior reads. ("delete" for a
-      // dedicated Coder workspace is refused outright above, so non-"keep" here means stop.)
-      const stopsDedicatedCoderWorkspace = remoteBoxBehavior !== "keep";
+      // caller's early refusal against the same pinned behavior reads. Only a caller that does
+      // not forbid the "delete" behaviors (a forced archive) reaches this check under them, and
+      // a live external app must still stop it: non-"keep" for a dedicated Coder workspace
+      // means stop or delete.
       if (
         options?.refuseLiveUserActivity === true &&
-        (needsSnapshotCapture || stopsDedicatedCoderWorkspace) &&
+        archiveRemovesExternalAppEnvironment({
+          needsSnapshotCapture,
+          remoteBoxBehavior,
+          worktreeArchiveBehavior,
+          metadata: beforeArchiveMetadata,
+        }) &&
         (await this.hasUntrackableExternalAppOpen(workspaceId))
       ) {
-        return Err(
-          "A native terminal or external editor was opened for this workspace and its lifetime cannot be tracked; the archive policy would remove the checkout or stop the dedicated remote Coder workspace under it. Ask the user to archive this workspace manually."
-        );
+        return Err(EXTERNAL_APP_ARCHIVE_REFUSAL);
       }
 
       // #4476: an archive that deletes the checkout (snapshot or delete behavior) refuses while
@@ -12866,11 +13277,12 @@ export class WorkspaceService
         )
       ) {
         if (options?.mutationGateHeld !== true) {
-          const gate = await this.acquireStructuralMutationGate(
+          const gate = await this.acquireArchiveGate(
             workspaceId,
+            options,
             ARCHIVE_OWN_ACTIVITY_POLICY
           );
-          if (!gate.success) return Err(`Cannot archive workspace: ${gate.error}`);
+          if (!gate.success) return { ...gate, error: `Cannot archive workspace: ${gate.error}` };
           releaseMutationGate = gate.data;
         }
         const reloaded = await this.archiveMetadataUnderGate({
@@ -13003,27 +13415,25 @@ export class WorkspaceService
       // Set when this archive's write interrupted a shared-desktop child task.
       let interruptedSharedDesktopTask = false;
       await this.config.editConfig((config) => {
-        const projectConfig = config.projects.get(projectPath);
-        if (projectConfig) {
-          const workspaceEntry =
-            projectConfig.workspaces.find((w) => w.id === workspaceId) ??
-            projectConfig.workspaces.find((w) => w.path === workspacePath);
-          if (workspaceEntry) {
-            // Just set archivedAt - archived state is derived from archivedAt > unarchivedAt.
-            workspaceEntry.archivedAt = new Date().toISOString();
-            // This archive's sub-agent fence (#4928, claimPendingArchive) ends with it.
-            if (workspaceEntry.pendingArchive?.instanceId === this.removalInstanceId) {
-              delete workspaceEntry.pendingArchive;
-            }
-            // A shared-desktop child releases the owner's desktop in the same edit.
-            interruptedSharedDesktopTask = settleArchivedSharedDesktopTask(workspaceEntry);
-            // Archiving clears the pin; unarchive does not restore it.
-            delete workspaceEntry.pinnedAt;
-            if (capturedWorktreeSnapshot) {
-              workspaceEntry.worktreeArchiveSnapshot = capturedWorktreeSnapshot;
-            } else {
-              delete workspaceEntry.worktreeArchiveSnapshot;
-            }
+        const workspaceEntry = findWorkspaceByIdOrPath(config, workspaceId, {
+          projectPath,
+          workspacePath,
+        });
+        if (workspaceEntry) {
+          workspaceEntry.archivedAt = nextArchiveTimestamp(workspaceEntry.unarchivedAt);
+          workspaceEntry.workspaceCliGeneration = null;
+          // This archive's sub-agent fence (#4928, claimPendingArchive) ends with it.
+          if (workspaceEntry.pendingArchive?.instanceId === this.removalInstanceId) {
+            delete workspaceEntry.pendingArchive;
+          }
+          // A shared-desktop child releases the owner's desktop in the same edit.
+          interruptedSharedDesktopTask = settleArchivedSharedDesktopTask(workspaceEntry);
+          // Archiving clears the pin; unarchive does not restore it.
+          delete workspaceEntry.pinnedAt;
+          if (capturedWorktreeSnapshot) {
+            workspaceEntry.worktreeArchiveSnapshot = capturedWorktreeSnapshot;
+          } else {
+            delete workspaceEntry.worktreeArchiveSnapshot;
           }
         }
         return config;
@@ -13110,6 +13520,7 @@ export class WorkspaceService
           await this.workspaceLifecycleHooks.runAfterArchive({
             workspaceId,
             workspaceMetadata: hookMetadata,
+            deferredCleanup,
             // Same read that decided snapshot capture above; keeps the deletion decision
             // consistent with the capture decision under concurrent settings changes.
             worktreeArchiveBehavior,
@@ -13154,13 +13565,13 @@ export class WorkspaceService
   /**
    * Unarchive a workspace. Restores it to the main sidebar view.
    */
-  async unarchive(workspaceId: string): Promise<Result<void>> {
+  async unarchive(workspaceId: string, options?: UnarchiveWorkspaceOptions): Promise<Result<void>> {
     // Serialize with archive under the same task-tree lifecycle lock: an unarchive admitted
     // while an archive is still running its post-persist cleanup (e.g. worktree deletion after
     // a snapshot) could restore a checkout the archive hook then removes, leaving a visible
     // workspace with a missing checkout.
     return await this.withTaskTreeLifecycleLock(workspaceId, async () =>
-      this.unarchiveUnlocked(workspaceId)
+      this.unarchiveUnlocked(workspaceId, options)
     );
   }
 
@@ -13194,6 +13605,7 @@ export class WorkspaceService
           projectConfig?.workspaces.find((w) => w.id === workspaceId) ??
           projectConfig?.workspaces.find((w) => w.path === workspacePath);
         if (workspaceEntry?.unarchivedAt === persistedUnarchivedAt) {
+          workspaceEntry.workspaceCliGeneration = null;
           if (previousUnarchivedAt === undefined) {
             delete workspaceEntry.unarchivedAt;
           } else {
@@ -13321,20 +13733,21 @@ export class WorkspaceService
   /**
    * The guard an unarchive commits under. Returns the release for whichever it took: a workspace
    * use lease for a keep-mode unarchive (#4871), or the structural mutation gate when a snapshot
-   * must be restored (#4476).
+   * must be restored (#4476) or project initialization must rebuild generated files.
    */
   private async acquireUnarchiveGuard(workspaceId: string): Promise<Result<() => Promise<void>>> {
-    const hasSnapshot = () =>
-      findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace
-        .worktreeArchiveSnapshot != null;
+    const needsCheckoutMutation = () => {
+      const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+      return entry?.worktreeArchiveSnapshot != null || entry?.cleanupStatus === PENDING_REINIT;
+    };
 
-    // #4871: a keep-mode unarchive restores no checkout, so the other backend's ordinary
+    // #4871: an untouched keep-mode unarchive restores no checkout, so the other backend's ordinary
     // activity must not refuse it. It must still not mark the workspace active while the other
     // backend deletes the worktree (or otherwise mutates it) under the gate: a use lease held
     // from before the commit to the end (through lifecycle startup, e.g. starting a Coder
     // workspace) either sees that gate (refuse) or is seen by its scan (Dekker ordering in
     // workspaceUseLeases.ts), where a bare gate probe could race the mutator's archived check.
-    if (!hasSnapshot()) {
+    if (!needsCheckoutMutation()) {
       let unarchiveLease: WorkspaceUseLease;
       try {
         unarchiveLease = await workspaceUseLeasesFor(this.config).hold(workspaceId, "unarchive");
@@ -13348,25 +13761,23 @@ export class WorkspaceService
             error: getErrorMessage(error),
           });
         });
-      // A snapshot archive the other backend finished before the lease is visible now, and no
-      // new one can start while it is held: restoring that snapshot needs the gate below. The
-      // lease is released if this check throws, as the caller's finally did before.
-      let snapshotAppeared: boolean;
+      // A snapshot or cleanup completed before the lease is now visible. Neither can
+      // start while it is held. Restoring either requires the gate below.
+      let mutationNeeded: boolean;
       try {
-        snapshotAppeared = hasSnapshot();
+        mutationNeeded = needsCheckoutMutation();
       } catch (error) {
         await releaseUnarchiveLease();
         throw error;
       }
-      if (!snapshotAppeared) {
+      if (!mutationNeeded) {
         return Ok(releaseUnarchiveLease);
       }
       await releaseUnarchiveLease();
     }
 
-    // #4476: restoring a snapshot rewrites the checkout, so it refuses (before unarchiving)
-    // while another backend uses the workspace or its shared sub-agents.
-    // Nothing here stops this backend's own background processes, so they refuse too.
+    // #4476: snapshot restore and re-init rewrite the checkout. Refuse while another
+    // backend uses it or one of its shared sub-agents, or a background process is running.
     const gate = await this.acquireStructuralMutationGate(workspaceId, {
       ignoreKinds: new Set(),
       backgroundProcesses: "refuse",
@@ -13383,7 +13794,46 @@ export class WorkspaceService
     );
   }
 
-  private async unarchiveUnlocked(workspaceId: string): Promise<Result<void>> {
+  private async persistUnarchive(
+    workspaceId: string,
+    projectPath: string,
+    workspacePath: string,
+    initializedPath: string | undefined
+  ) {
+    let transition:
+      | { previousUnarchivedAt: string | undefined; persistedUnarchivedAt: string }
+      | undefined;
+    await this.config.editConfig((config) => {
+      const project = config.projects.get(projectPath);
+      if (!project) return config;
+      const entry =
+        project.workspaces.find((w) => w.id === workspaceId) ??
+        project.workspaces.find((w) => w.path === workspacePath);
+      if (!entry || !isWorkspaceArchived(entry.archivedAt, entry.unarchivedAt)) return config;
+      if (entry.cleanupStatus === PENDING_REINIT) {
+        if (entry.path !== initializedPath || entry.id !== workspaceId) {
+          throw new Error("The checkout changed during unarchive; retry unarchiving");
+        }
+        delete entry.cleanupStatus;
+      }
+      transition = {
+        previousUnarchivedAt: entry.unarchivedAt,
+        persistedUnarchivedAt: nextArchiveTimestamp(entry.archivedAt),
+      };
+      entry.workspaceCliGeneration = crypto.randomUUID();
+      entry.unarchivedAt = transition.persistedUnarchivedAt;
+      // Records archived before archive-time settlement must reappear as interrupted,
+      // never as a competing active desktop controller.
+      settleArchivedSharedDesktopTask(entry);
+      return config;
+    });
+    return transition;
+  }
+
+  private async unarchiveUnlocked(
+    workspaceId: string,
+    { forbidCoderWorkspaceStart }: UnarchiveWorkspaceOptions = {}
+  ): Promise<Result<void>> {
     let releaseAdmission: (() => Promise<void>) | undefined;
     try {
       const workspace = this.config.findWorkspace(workspaceId);
@@ -13403,41 +13853,26 @@ export class WorkspaceService
       if (!admission.success) return Err(admission.error);
       releaseAdmission = admission.data;
 
-      let didUnarchive = false;
-      let previousUnarchivedAt: string | undefined;
-      let persistedUnarchivedAt: string | undefined;
-
-      await this.config.editConfig((config) => {
-        const projectConfig = config.projects.get(projectPath);
-        if (projectConfig) {
-          const workspaceEntry =
-            projectConfig.workspaces.find((w) => w.id === workspaceId) ??
-            projectConfig.workspaces.find((w) => w.path === workspacePath);
-          if (workspaceEntry) {
-            const wasArchived = isWorkspaceArchived(
-              workspaceEntry.archivedAt,
-              workspaceEntry.unarchivedAt
-            );
-            if (wasArchived) {
-              // Just set unarchivedAt - archived state is derived from archivedAt > unarchivedAt.
-              // This also bumps workspace to top of recency.
-              previousUnarchivedAt = workspaceEntry.unarchivedAt;
-              persistedUnarchivedAt = new Date().toISOString();
-              workspaceEntry.unarchivedAt = persistedUnarchivedAt;
-              // Records archived before archive-time settlement must reappear as interrupted,
-              // never as a competing active desktop controller.
-              settleArchivedSharedDesktopTask(workspaceEntry);
-              didUnarchive = true;
-            }
-          }
+      // Best-effort after-unarchive hooks run too late: the checkout must stay archived
+      // across failures and crashes until init succeeds and we clear the marker atomically.
+      const guarded = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+      let initializedPath: string | undefined;
+      if (guarded?.cleanupStatus === PENDING_REINIT) {
+        const initialized = await this.reinitKeptWorkspace(workspaceId);
+        if (!initialized.success) {
+          return Err(
+            `Could not initialize this checkout: ${initialized.error}. Fix the problem and retry unarchiving.`
+          );
         }
-        return config;
-      });
-
-      // Only run hooks when the workspace is transitioning from archived → unarchived.
-      if (!didUnarchive) {
-        return Ok(undefined);
+        initializedPath = initialized.data;
       }
+      const transition = await this.persistUnarchive(
+        workspaceId,
+        projectPath,
+        workspacePath,
+        initializedPath
+      );
+      if (!transition) return Ok(undefined);
 
       this.workflowRuns.invalidateActiveWorkflowRunIds(workspaceId);
 
@@ -13470,8 +13905,7 @@ export class WorkspaceService
             projectPath,
             workspacePath,
             hookMetadata,
-            previousUnarchivedAt,
-            persistedUnarchivedAt,
+            ...transition,
           }
         );
         if (!restored.success) {
@@ -13482,7 +13916,7 @@ export class WorkspaceService
       // Restoration succeeded, so the unarchive is final from here: monitor attention held while
       // archived (see dispatchBashMonitorWake) wakes after lifecycle startup below, and still
       // wakes when a follow-up step throws, since a retried unarchive would take the
-      // !didUnarchive exit and never reach this point again.
+      // no-transition exit and never reach this point again.
       try {
         // Lifecycle hooks run *after* we persist unarchivedAt.
         //
@@ -13492,6 +13926,7 @@ export class WorkspaceService
           await this.workspaceLifecycleHooks.runAfterUnarchive({
             workspaceId,
             workspaceMetadata: hookMetadata,
+            forbidCoderWorkspaceStart,
           });
         }
 
@@ -13644,8 +14079,7 @@ export class WorkspaceService
         return Err("Deleting a managed worktree is only supported for worktree runtimes");
       }
 
-      const managedPath = workspaceMetadata.namedWorkspacePath;
-      await removeManagedGitWorktree(workspaceMetadata.projectPath, managedPath);
+      await this.removeArchivedCheckout(workspaceMetadata);
       await this.emitCurrentWorkspaceMetadata(workspaceId);
       return Ok(undefined);
     } catch (error) {
@@ -13659,6 +14093,316 @@ export class WorkspaceService
         });
       });
     }
+  }
+
+  private async removeArchivedCheckout(workspaceMetadata: FrontendWorkspaceMetadata) {
+    const managedPath = workspaceMetadata.namedWorkspacePath;
+    await removeManagedGitWorktree(workspaceMetadata.projectPath, managedPath);
+    if (workspaceMetadata.cleanupStatus === PENDING_REINIT) {
+      await this.config.editConfig((config) => {
+        const entry = findWorkspaceEntry(config, workspaceMetadata.id)?.workspace;
+        if (entry?.path === managedPath) delete entry.cleanupStatus;
+        return config;
+      });
+    }
+  }
+
+  async cleanupForArchivedWorkspace(
+    workspaceId: string,
+    metadata: WorkspaceMetadata
+  ): Promise<void> {
+    // Keep-mode archive holds no mutation gate. Avoid even probing the checkout unless opted in.
+    const project = this.config.loadConfigOrDefault().projects.get(metadata.projectPath);
+    if (
+      !project?.trusted ||
+      resolveWorktreeCleanupMode(project.worktreeCleanupMode) !== "on-archive" ||
+      projectAutomationDisabled() ||
+      !decideKeptWorktreeCleanup(metadata).eligible
+    ) {
+      return;
+    }
+    const result = await this.runKeptWorktreeCleanup(workspaceId, "on-archive");
+    if (!result.success) {
+      log.warn("Kept-worktree cleanup after archive failed", { workspaceId, error: result.error });
+    }
+  }
+
+  async runKeptWorktreeCleanup(
+    workspaceId: string,
+    trigger: WorktreeCleanupMode = "manual"
+  ): Promise<Result<{ ran: boolean; skipped?: boolean }>> {
+    let releaseMutationGate: (() => Promise<void>) | undefined;
+    try {
+      const gate = await this.acquireStructuralMutationGate(workspaceId, {
+        ignoreKinds: new Set(),
+        backgroundProcesses: "refuse",
+      });
+      if (!gate.success) return Err(`Cannot clean this workspace: ${gate.error}`);
+      releaseMutationGate = gate.data;
+      const metadata = await this.archivedCleanupTarget(workspaceId);
+      const runner = new KeptWorktreeCleanupRunner(this.config, this.secretsStore);
+      const probe = await runner.probe(metadata);
+      if (probe.failedProjects.length > 0) return Err("Could not verify the cleanup hook");
+      if (probe.ranProjects.length === 0) return Ok({ ran: false, skipped: true });
+      await this.requireIdleKeptCheckout(metadata);
+      await this.markPendingReinit(metadata, trigger);
+      const result = await runner.run(metadata);
+      await this.emitCurrentWorkspaceMetadata(workspaceId);
+      if (result.failedProjects.length > 0 || result.ranProjects.length === 0) {
+        return Err(`Cleanup hook failed for ${metadata.projectPath}`);
+      }
+      return Ok({ ran: true });
+    } catch (error) {
+      return Err(`Failed to clean workspace: ${getErrorMessage(error)}`);
+    } finally {
+      await releaseMutationGate?.().catch((error: unknown) => {
+        log.warn("Failed to release the mutation gate after kept-worktree cleanup", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+      });
+    }
+  }
+
+  private cleanupAllowed(
+    project: ProjectConfig,
+    entry: Workspace,
+    trigger: WorktreeCleanupMode,
+    lastUse: number | undefined
+  ): boolean {
+    if (projectAutomationDisabled() || !project.trusted) return false;
+    if (trigger === "manual") return true;
+    if (entry.cleanupStatus === PENDING_REINIT) return false;
+    if (resolveWorktreeCleanupMode(project.worktreeCleanupMode) !== trigger) return false;
+    return trigger !== "idle" || idleCleanupDue(project.idleCleanupHours, lastUse, Date.now());
+  }
+
+  private archivedCleanupEntry(
+    project: ProjectConfig,
+    metadata: FrontendWorkspaceMetadata
+  ): Workspace {
+    const entry = project.workspaces.find((workspace) => workspace.id === metadata.id);
+    if (
+      !entry ||
+      entry.path !== metadata.namedWorkspacePath ||
+      entry.pendingRemoval != null ||
+      entry.pendingArchive != null ||
+      !isWorkspaceArchived(entry.archivedAt, entry.unarchivedAt)
+    ) {
+      throw new Error("The archived checkout changed before cleanup");
+    }
+    return entry;
+  }
+
+  // Re-check policy in the serialized edit. A failed or interrupted cleanup may already
+  // have removed generated files by the time we see its exit code.
+  private async markPendingReinit(
+    metadata: FrontendWorkspaceMetadata,
+    trigger: WorktreeCleanupMode
+  ) {
+    const snapshot =
+      trigger === "idle"
+        ? await this.extensionMetadata.getSnapshot(metadata.id, { throwOnError: true })
+        : null;
+    if (snapshot?.streaming) throw new Error("The workspace is streaming");
+    await this.config.editConfig((config) => {
+      const project = config.projects.get(metadata.projectPath);
+      if (!project) throw new Error("The project was removed before cleanup");
+      const entry = this.archivedCleanupEntry(project, metadata);
+      if (!this.cleanupAllowed(project, entry, trigger, snapshot?.recency)) {
+        throw new Error("Project policy or a pending initialization prevents cleanup");
+      }
+      entry.cleanupStatus = PENDING_REINIT;
+      return config;
+    });
+  }
+
+  private keptProjectAllowsAutomation(
+    metadata: WorkspaceMetadata,
+    config: ProjectsConfig
+  ): boolean {
+    return (
+      !projectAutomationDisabled() &&
+      isWorkspaceTrustedForSharedExecution(metadata, config.projects)
+    );
+  }
+
+  private async archivedCleanupTarget(workspaceId: string): Promise<FrontendWorkspaceMetadata> {
+    const metadata = await this.config.getWorkspaceMetadataById(workspaceId, {
+      probeCheckouts: false,
+    });
+    if (!metadata) throw new Error(this.workspaceNotFoundError());
+    if (!isWorkspaceArchived(metadata.archivedAt, metadata.unarchivedAt)) {
+      throw new Error("Only archived workspaces can run a kept-worktree cleanup");
+    }
+    const decision = decideKeptWorktreeCleanup(metadata);
+    if (!decision.eligible) throw new Error(decision.reason);
+    const config = this.config.loadConfigOrDefault();
+    if (!this.keptProjectAllowsAutomation(metadata, config)) {
+      throw new Error("Project automation is disabled or the project is not trusted");
+    }
+    if (findWorkspaceEntry(config, workspaceId)?.workspace.worktreeArchiveSnapshot != null) {
+      throw new Error("Cannot clean a snapshot archive");
+    }
+    const ownership = await verifyCleanupCheckoutOwnership(metadata);
+    if (!ownership.success) throw new Error(ownership.error);
+    return metadata;
+  }
+
+  private async requireIdleKeptCheckout(metadata: FrontendWorkspaceMetadata) {
+    const config = this.config.loadConfigOrDefault({ throwOnError: true });
+    const otherPaths = new Set<string>();
+    const gated = new Set([metadata.id]);
+    for (const project of config.projects.values()) {
+      for (const row of project.workspaces) {
+        if (row.id === metadata.id) continue;
+        if (this.isGatedCheckoutBorrower(row, metadata.namedWorkspacePath)) {
+          gated.add(row.id);
+        } else if (
+          row.runtimeConfig == null ||
+          ["local", "worktree"].includes(row.runtimeConfig.type)
+        ) {
+          otherPaths.add(row.path);
+        }
+      }
+    }
+    await this.checkCheckoutAliases(metadata.namedWorkspacePath, otherPaths);
+    for (const id of gated) await this.requireIdleWorkspace(id);
+  }
+
+  // Only the owner's archived, gated borrowers can safely share its pending-init marker.
+  // Other aliases can become active independently, bypassing the owner's unarchive.
+  private isGatedCheckoutBorrower(
+    row: Workspace,
+    checkout: string
+  ): row is Workspace & { id: string } {
+    return (
+      row.id != null &&
+      row.taskIsolation === "none" &&
+      row.path === checkout &&
+      isWorkspaceArchived(row.archivedAt, row.unarchivedAt)
+    );
+  }
+
+  private async checkCheckoutAliases(checkoutPath: string, otherPaths: Set<string>) {
+    const checkout = await realpathKeepingBackslash(checkoutPath);
+    const signal = AbortSignal.timeout(2_000);
+    const scan = forEachWithConcurrencyLimit([...otherPaths], 8, async (candidate) => {
+      signal.throwIfAborted();
+      try {
+        if (isPathInsideDir(checkout, await realpathKeepingBackslash(expandTilde(candidate)))) {
+          throw new Error("This checkout is shared with another workspace");
+        }
+      } catch (error) {
+        if (!isErrnoWithCode(error, "ENOENT")) throw error;
+      }
+    });
+    if ((await raceWithAbortAndTimeout(scan, { signal })).kind !== "ok") {
+      throw new Error("Could not verify whether the checkout is shared");
+    }
+  }
+
+  private async requireIdleWorkspace(id: string) {
+    const session = this.sessions.get(id) ?? this.transientStartupRecoverySessions.get(id);
+    const activity = {
+      ...this.listLiveWorkspaceActivity(id),
+      pendingTurn: session?.hasActiveOrPendingTurnWork(),
+      preflight: this.sendPreflight.hasSendInPreflight(id),
+      operations: this.operationAdmission.inFlightOperationLabels(id).length,
+      initializing: this.initStateManager.getInitState(id)?.status === "running",
+      activeDescendant: this.agentTaskIntegration?.hasActiveDescendantAgentTasksForWorkspace(id),
+      workflow: hasInProcessWorkflowWork(id),
+      durableWorkflow:
+        await this.agentTaskIntegration?.hasActiveTopLevelWorkflowRunsForWorkspace(id),
+    };
+    if (Object.values(activity).some(Boolean) || (await this.hasUntrackableExternalAppOpen(id))) {
+      throw new Error(`The checkout is busy in workspace ${id}`);
+    }
+  }
+
+  private async reinitKeptWorkspace(workspaceId: string): Promise<Result<string>> {
+    try {
+      const metadata = await this.archivedCleanupTarget(workspaceId);
+      await this.requireIdleKeptCheckout(metadata);
+      const { projectPath, namedWorkspacePath: workspacePath, runtimeConfig } = metadata;
+      const runtime = createRuntime(runtimeConfig, {
+        projectPath,
+        workspaceName: metadata.name,
+        workspacePath,
+      });
+      const env = await secretsToRecord(
+        secretsForWorkspace(this.secretsStore, this.config, projectPath, runtimeConfig)
+      );
+      const hook = await resolveKeptWorktreeHook(workspacePath, "init");
+      const trusted = this.keptProjectAllowsAutomation(metadata, this.config.loadConfigOrDefault());
+      if (!trusted) {
+        return Err("Project automation is disabled or the project is not trusted");
+      }
+      this.initStateManager.startInit(workspaceId, projectPath);
+      const controller = new AbortController();
+      const settled = this.runKeptInitUnderGate(workspaceId, runtime, {
+        projectPath,
+        branchName: metadata.name,
+        trunkBranch: metadata.taskTrunkBranch ?? "main",
+        workspacePath,
+        initLogger: this.createInitLogger(workspaceId),
+        env,
+        abortSignal: AbortSignal.any([controller.signal, AbortSignal.timeout(5 * 60 * 1000)]),
+        trusted,
+        skipInitHook: hook == null,
+      });
+      this.registerExternalBackgroundInit(workspaceId, controller, settled);
+      await settled;
+      const { status, exitCode } = this.initStateManager.getInitState(workspaceId) ?? {};
+      if (status !== "success") {
+        return Err(`Project initialization failed (exit code ${exitCode ?? "unknown"})`);
+      }
+      return Ok(workspacePath);
+    } catch (error) {
+      return Err(getErrorMessage(error));
+    }
+  }
+
+  // The mutation gate already excludes other uses. runBackgroundInit would take an
+  // incompatible init lease and discard the actual hook exit status.
+  private async runKeptInitUnderGate(
+    workspaceId: string,
+    runtime: Runtime,
+    params: WorkspaceInitParams
+  ): Promise<void> {
+    let exitCode: number | undefined;
+    try {
+      const result = await runFullInit(runtime, {
+        ...params,
+        initLogger: {
+          ...params.initLogger,
+          // A nonzero local hook exit is reported only here, not in WorkspaceInitResult.
+          logComplete: (code) => {
+            exitCode ??= code;
+          },
+        },
+      });
+      if (!result.success) throw new Error(result.error);
+      if (
+        !params.skipInitHook &&
+        this.initStateManager.getInitState(workspaceId)?.phase !== "init_hook"
+      ) {
+        throw new Error("The init hook did not run");
+      }
+    } catch (error) {
+      exitCode = -1;
+      params.initLogger.logStderr(getErrorMessage(error));
+    } finally {
+      await this.initStateManager.endInit(workspaceId, exitCode ?? -1);
+    }
+  }
+
+  async getStorageStatuses(
+    workspaceIds: readonly string[],
+    signal?: AbortSignal
+  ): Promise<Record<string, WorkspaceStorageInfo>> {
+    const metadata = await this.config.getAllWorkspaceMetadata({ probeCheckouts: false });
+    return measureWorkspaceBatch(metadata, workspaceIds, signal);
   }
 
   async stopRuntime(workspaceId: string): Promise<Result<void>> {
@@ -15217,7 +15961,9 @@ export class WorkspaceService
    */
   async createSharedCheckout(
     ownerWorkspaceId: string,
-    options: Parameters<WorkspaceHost["createSharedCheckout"]>[1]
+    options: Omit<Parameters<WorkspaceHost["createSharedCheckout"]>[1], "delegatedCreation"> & {
+      delegatedCreation?: CreationSource["delegatedCreation"];
+    }
   ): Promise<Result<{ metadata: FrontendWorkspaceMetadata }>> {
     const ownerMetadataResult = await this.aiService.getWorkspaceMetadata(ownerWorkspaceId);
     if (!ownerMetadataResult.success) {
@@ -15260,13 +16006,15 @@ export class WorkspaceService
       await this.config.addWorkspace(projectPath, metadata, {
         refuseTakenName: true,
         requireActiveParent: { workspaceId: ownerWorkspaceId, workspacePath: owner.workspacePath },
+        // The checkout lender is also the source. A CLI run has no delegated turn handle.
         delegation: {
-          delegatedCreation: { ...options.delegatedCreation },
-          creatorWorkspaceId: options.delegatedCreation.ownerWorkspaceId,
+          creatorWorkspaceId: ownerWorkspaceId,
+          ...(options.delegatedCreation
+            ? { delegatedCreation: options.delegatedCreation }
+            : { bornWithoutDelegation: true as const }),
         },
-        // requireActiveParent checks the owner itself; this also refuses under a creator chain
-        // whose cascade archive another backend has started (#4928).
-        admit: (config) => admitCreatedWorkspace(config, options.delegatedCreation),
+        admit: (config) =>
+          assertParentAdmitsChild(config, ownerWorkspaceId, { requireRow: true, role: "creator" }),
         ...(options.defaultUnrelatedConsent === "caller-finalizes"
           ? { unrelatedWorkspaceConsentPending: true as const }
           : {}),
@@ -15453,6 +16201,14 @@ export class WorkspaceService
     }
   }
 
+  private sideChatIdsOf(parentWorkspaceId: string): string[] {
+    return [...this.config.loadConfigOrDefault().projects.values()]
+      .flatMap((project) => project.workspaces)
+      .flatMap((ws) =>
+        ws.sideChatParentWorkspaceId === parentWorkspaceId && ws.id != null ? [ws.id] : []
+      );
+  }
+
   /**
    * Discard the `/side` chats of a workspace. Side chats are ephemeral and share the parent's
    * checkout, so parent removal/archive discards all of them. A failure leaves a hidden row
@@ -15462,12 +16218,7 @@ export class WorkspaceService
     parentWorkspaceId: string,
     taskTreeLockHeld = false
   ): Promise<void> {
-    const sideChatIds = [...this.config.loadConfigOrDefault().projects.values()]
-      .flatMap((project) => project.workspaces)
-      .flatMap((ws) =>
-        ws.sideChatParentWorkspaceId === parentWorkspaceId && ws.id != null ? [ws.id] : []
-      );
-    for (const sideChatId of sideChatIds) {
+    for (const sideChatId of this.sideChatIdsOf(parentWorkspaceId)) {
       const result = await (
         taskTreeLockHeld
           ? this.removeWhileTaskTreeLocked(sideChatId, true)
@@ -16879,10 +17630,12 @@ export class WorkspaceService
         // Dropping callbacks on a superseded correlation protects the delegated-turn OWNER
         // (its onCanceled settles the owner's handle, which the superseded entry no longer
         // represents).
+        // A CLI send's callbacks settle the sender's receipt, not the delegated owner.
+        const keepCallbacks = preserveCorrelation || internal?.cliReceipt != null;
         return {
           options: preserveCorrelation ? sendOptions : stripWorkspaceTurnCorrelation(sendOptions),
-          onCanceled: preserveCorrelation ? internal?.onCanceled : undefined,
-          onAcceptedPreStreamFailure: preserveCorrelation
+          onCanceled: keepCallbacks ? internal?.onCanceled : undefined,
+          onAcceptedPreStreamFailure: keepCallbacks
             ? internal?.onAcceptedPreStreamFailure
             : undefined,
         };
@@ -16906,16 +17659,12 @@ export class WorkspaceService
           // settles) so a completing goal-scoped follow-up cannot be admitted
           // ahead of the user's intervention while the fallback persists the
           // rejected row and applies goal safety.
+          internal?.assertSubmissionActive?.();
           return await session.sendMessage(message, normalizedOptions, {
-            acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
-            sendIdentities: internal?.sendIdentities,
+            ...sendProvenance(internal),
             readCompactionAdmission,
-            synthetic: internal?.synthetic,
-            agentInitiated: internal?.agentInitiated,
             goalKind: internal?.goalKind,
             goalId: internal?.goalId,
-            taskTurnKind: internal?.taskTurnKind,
-            launchesTurn: launchesTurnOf(internal),
             cancelState: internal?.cancelState,
             cancelSignal: internal?.cancelSignal,
             withdrawAcceptedOnCancel: internal?.withdrawAcceptedOnCancel,
@@ -16935,8 +17684,7 @@ export class WorkspaceService
         return Err(pricingGate.error);
       }
 
-      // Synthetic turns must not replace the user's remembered model and mode.
-      if (internal?.synthetic !== true) {
+      if (remembersSendSettings(internal)) {
         await this.maybePersistAISettingsFromOptions(workspaceId, normalizedOptions);
       }
 
@@ -17129,23 +17877,17 @@ export class WorkspaceService
         // we must not cancel foreground waits. Use the queue's effective dispatch mode
         // (not incoming options) because MessageQueue makes tool-end sticky.
         const continuationSendState = getContinuationSendState();
+        internal?.assertSubmissionActive?.();
         sessionInvisiblePreflight.release();
         const effectiveQueueDispatchMode = session.queueMessage(
           message,
           continuationSendState.options,
           {
-            acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
-            sendIdentities: internal?.sendIdentities,
+            ...sendProvenance(internal),
             ...(internal?.resendsHeldInput === true ? { sealed: true } : {}),
             readCompactionAdmission,
-            synthetic: internal?.synthetic,
-            agentInitiated: internal?.agentInitiated,
             authoredAtMs,
             workspaceTurnContinuation: internal?.workspaceTurnContinuation,
-            // A turn-end task prompt (required report) queues behind the live turn; its
-            // provenance must reach the dispatched send.
-            taskTurnKind: internal?.taskTurnKind,
-            launchesTurn: launchesTurnOf(internal),
             dedupeKey: internal?.queueDedupeKey,
             promoteAheadOfHiddenTurnEnd: internal?.promoteAheadOfHiddenTurnEnd,
             cancelState: internal?.cancelState,
@@ -17314,9 +18056,9 @@ export class WorkspaceService
       // cancelBeforeAcceptance yield observable as idle, letting follow-up
       // recovery admit an exec turn ahead of the accepted manual send. Refusal
       // paths never fire the callback; the scoped disposal releases on return.
+      internal?.assertSubmissionActive?.();
       const result = await session.sendMessage(message, continuationSendState.options, {
-        acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
-        sendIdentities: internal?.sendIdentities,
+        ...sendProvenance(internal),
         readCompactionAdmission,
         onTurnAdmissionCommitted: () => sessionInvisiblePreflight.release(),
         onContextWindowRollover: () => {
@@ -17324,12 +18066,8 @@ export class WorkspaceService
           this.forgetPromptCachePrefix(workspaceId);
           admissionEpoch = this.contextMutationGate.epoch(workspaceId);
         },
-        synthetic: internal?.synthetic,
-        agentInitiated: internal?.agentInitiated,
         goalKind: internal?.goalKind,
         goalId: internal?.goalId,
-        taskTurnKind: internal?.taskTurnKind,
-        launchesTurn: launchesTurnOf(internal),
         goalContinuation: internal?.goalContinuation,
         startStreamInBackground: internal?.startStreamInBackground,
         cancelState: internal?.cancelState,
@@ -18284,14 +19022,14 @@ export class WorkspaceService
 
   clearQueue(
     workspaceId: string,
-    options?: { cancelReason?: string; preserveUserInput?: boolean }
+    options?: { cancelReason?: string; preserveUserInput?: boolean; composerOnly?: boolean }
   ): Result<void> {
     try {
       const session = this.sessions.get(workspaceId.trim());
       // Stop cascades revoke execution, not the user's input: queued manual sends are handed back
       // (held input + composer restore, as the workspace's own Stop does) instead of discarded.
       if (options?.preserveUserInput === true) session?.restoreQueueToInput();
-      else session?.clearQueue(options?.cancelReason);
+      else session?.clearQueue(options?.cancelReason, options?.composerOnly);
       return Ok(undefined);
     } catch (error) {
       const errorMessage = getErrorMessage(error);
@@ -19945,7 +20683,7 @@ export class WorkspaceService
         Array.from(
           workspaceIds,
           async (workspaceId): Promise<readonly [string, WorkspaceActivitySnapshot] | null> => {
-            const snapshot = snapshots.get(workspaceId) ?? null;
+            const snapshot = mergePendingQuestion(workspaceId, snapshots.get(workspaceId) ?? null);
             // Nonzero-observation signal, NOT cache presence: the probe below
             // installs an empty cache for every scoped id, which would turn
             // every idle config-known workspace into a fabricated recency:0
@@ -22495,11 +23233,17 @@ export class WorkspaceService
    * interactions): the workspace's selected agent and its resolved model, without persisting AI
    * settings. Same resolution as heartbeats.
    */
-  async getDefaultSendOptions(workspaceId: string): Promise<SendMessageOptions> {
-    return (await this.buildHeartbeatSendOptions(workspaceId)).sendOptions;
+  async getDefaultSendOptions(
+    workspaceId: string,
+    defaults?: { agentId?: string; defaultModel?: string }
+  ): Promise<SendMessageOptions> {
+    return (await this.buildHeartbeatSendOptions(workspaceId, defaults)).sendOptions;
   }
 
-  private async buildHeartbeatSendOptions(workspaceId: string): Promise<{
+  private async buildHeartbeatSendOptions(
+    workspaceId: string,
+    defaults?: { agentId?: string; defaultModel?: string }
+  ): Promise<{
     sendOptions: SendMessageOptions;
     heartbeatMessage: string | undefined;
     contextMode: HeartbeatContextMode;
@@ -22509,20 +23253,15 @@ export class WorkspaceService
     const config = this.config.loadConfigOrDefault();
     const workspaceMatch = this.config.findWorkspace(workspaceId);
 
-    const workspaceEntry = workspaceMatch
-      ? (() => {
-          const project = config.projects.get(workspaceMatch.projectPath);
-          return (
-            project?.workspaces.find((workspace) => workspace.id === workspaceId) ??
-            project?.workspaces.find((workspace) => workspace.path === workspaceMatch.workspacePath)
-          );
-        })()
-      : undefined;
+    const workspaceEntry = findWorkspaceByIdOrPath(config, workspaceId, workspaceMatch);
 
     const activity = await this.extensionMetadata.getSnapshot(workspaceId);
 
-    const rawAgentId = workspaceEntry?.agentId;
-    const agentId = normalizeAgentId(rawAgentId, WORKSPACE_DEFAULTS.agentId);
+    const { agentId: requestedAgent, defaultModel } = defaults ?? {};
+    const agentId = normalizeAgentId(
+      requestedAgent ?? workspaceEntry?.agentId,
+      WORKSPACE_DEFAULTS.agentId
+    );
     const agentSettings = workspaceEntry?.aiSettingsByAgent?.[agentId];
 
     // Unified interactive resolution for the workspace's selected agent: its
@@ -22554,7 +23293,7 @@ export class WorkspaceService
           thinkingLevel: coerceThinkingLevel(activity?.lastThinkingLevel),
         },
       ],
-      defaultModel: WORKSPACE_DEFAULTS.model,
+      defaultModel: defaultModel ?? WORKSPACE_DEFAULTS.model,
       definitionContext: await this.getAgentDefinitionContext(workspaceId, config),
     });
 

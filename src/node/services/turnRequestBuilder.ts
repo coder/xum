@@ -149,6 +149,7 @@ import {
 } from "./additionalSystemContext";
 import type { HistoryService } from "./historyService";
 import type { SessionUsageService } from "./sessionUsageService";
+import { canSetWorkBudget, WorkBudget, type WorkBudgetToolContext } from "./workBudget";
 import { sideChatCapabilityGrants, withSideChatInstructions } from "./sideChat";
 import type { EvaluationService } from "./evaluation/evaluationService";
 import type { InstructionSources } from "@/common/types/instructions";
@@ -160,7 +161,7 @@ import {
   removeStatusPageAgentGuidance,
   type CommonXumTool,
 } from "./systemMessage";
-import { bridgedToolNames } from "./xumToolBridge/bridgedTools";
+import { bridgedToolKey, bridgedToolNames } from "./xumToolBridge/bridgedTools";
 import { createAssistantMessageId } from "./utils/messageIds";
 import { createErrorEvent, formatSendMessageError } from "./utils/sendMessageError";
 
@@ -208,6 +209,7 @@ import {
   type OpenAIReasoningMode,
   type ThinkingLevel,
 } from "@/common/types/thinking";
+import { modelHasPricingData, modelOutputUsdPerToken } from "@/common/utils/goals/budgetPricing";
 import { mergeGoalDefaults } from "@/common/utils/goals/resolveGoalSetIntent";
 import {
   enforceThinkingPolicy,
@@ -301,6 +303,8 @@ import { applyCapabilityGrants } from "@/common/utils/tools/capabilityGrants";
 import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
 import {
   bashOnlyWorkspaceInputOf,
+  isBashOnlyWorkspace,
+  supportsWorkspaceCli,
   hasNoInteractiveUser,
   isDesktopAgentChain,
   resolveTurnToolMode,
@@ -450,6 +454,11 @@ export interface StreamMessageOptions {
   muxMetadata?: MuxMessageMetadata;
   /** StreamTurnOrigin; AgentSession resolves it from the send and its user row. */
   turnOrigin?: StreamTurnOrigin;
+  /**
+   * When the send that starts this turn wrote its user row. Absent for a resume and for every retry:
+   * context recovery copies the row with a new timestamp, so the row alone does not tell them apart.
+   */
+  sentRowAtMs?: number;
   openaiTruncationModeOverride?: "auto" | "disabled";
   /**
    * Compaction requests only: the share of the compaction input budget to trim to (default 1).
@@ -979,6 +988,22 @@ function toolMediaDroppedMetadata(dropToolMedia: boolean | undefined): Partial<M
   return dropToolMedia === true ? { toolMediaDropped: true } : {};
 }
 
+/**
+ * The row's Auto routing record. When Auto set the thinking level, it names the level this request
+ * starts at: the tier's choice clamped to the model that runs (the composer's after a model-only
+ * fallback), not the raw tier value.
+ */
+function autoModelRoutingMetadata(
+  record: AutoModelRoutingRecord | undefined,
+  streamThinkingLevel: AutoModelRoutingRecord["thinkingLevel"]
+): Partial<MuxMetadata> {
+  if (record == null) return {};
+  return {
+    autoModelRouting:
+      record.thinkingLevel != null ? { ...record, thinkingLevel: streamThinkingLevel } : record,
+  };
+}
+
 /** The assistant row's records (MuxMetadata.volatileSystemTail etc.); absent records nothing. */
 function systemRecordsMetadata(records: SystemSectionRecords): SystemSectionRecords {
   const present: SystemSectionRecords = {};
@@ -1103,9 +1128,7 @@ function systemPromptToolsetOf(
     commonXumTools,
     creatorReachable:
       creatorMessagingAllowed &&
-      (bridged === undefined
-        ? toolUsable("task_send_message", tools.task_send_message !== undefined, activeToolPolicy)
-        : commonXumTools.includes("task_send_message")),
+      toolUsable("task_send_message", tools.task_send_message !== undefined, activeToolPolicy),
     structuredResultRequired:
       bridged === undefined
         ? toolUsable("agent_report", tools.agent_report !== undefined, activeToolPolicy)
@@ -1113,21 +1136,46 @@ function systemPromptToolsetOf(
   };
 }
 
+type WorkBudgetTurn = Omit<WorkBudgetToolContext, "modelPriced" | "outputUsdPerToken">;
+
+/** Per attempt: a fallback model has its own prices, or none. */
+function workBudgetToolContext(
+  turn: WorkBudgetTurn | undefined,
+  seed: { rawModelString: string; providersConfig: ProvidersConfigMap | null }
+): WorkBudgetToolContext | undefined {
+  const { rawModelString, providersConfig } = seed;
+  return (
+    turn && {
+      ...turn,
+      modelPriced: modelHasPricingData(rawModelString, providersConfig),
+      outputUsdPerToken: modelOutputUsdPerToken(rawModelString, providersConfig),
+    }
+  );
+}
+
 /**
  * The common tools a bash-only bridge will serve, before the toolset exists: those that register
- * (memory with its experiment) and that the agent's policy allows, as systemPromptToolsetOf
- * finds them after policy. A wrong guess costs only the post-policy rebuild.
+ * (memory with its experiment, set_budget when the turn can set one) and that the agent's policy
+ * allows, as systemPromptToolsetOf finds them after policy. A wrong guess costs only the
+ * post-policy rebuild.
  */
 function expectedCommonXumTools(
   toolMode: ToolMode,
   activeToolPolicy: ActiveToolPolicy,
-  memoryToolEligible: boolean
+  eligible: Readonly<Record<"memory" | "set_budget", boolean>>
 ): readonly CommonXumTool[] {
   if (toolMode !== "bashOnly") return [];
-  const registered = COMMON_XUM_TOOLS.filter((name) => name !== "memory" || memoryToolEligible);
-  return commonXumToolsOf(
-    applyBoundedToolPolicyToNames(registered, activeToolPolicy.policy, activeToolPolicy.bound)
+  const registered = COMMON_XUM_TOOLS.filter(
+    (name) => (name !== "memory" && name !== "set_budget") || eligible[name]
   );
+  const allowed = new Set(
+    applyBoundedToolPolicyToNames(
+      registered.map(bridgedToolKey),
+      activeToolPolicy.policy,
+      activeToolPolicy.bound
+    )
+  );
+  return registered.filter((name) => allowed.has(bridgedToolKey(name)));
 }
 
 /**
@@ -1180,12 +1228,18 @@ function workspaceTurnHandleIdOf(
  * creator.
  */
 function isCreatorMessagingAllowed(
+  toolMode: ToolMode,
   metadata: WorkspaceMetadata,
   isSubagentWorkspace: boolean,
   cfg: ReturnType<Config["loadConfigOrDefault"]>,
   config: Pick<Config, "getLegacyTaskVariantGroup">
 ): boolean {
-  if (!isSubagentWorkspace || metadata.workflowTask != null || metadata.bestOf != null) {
+  if (
+    toolMode !== "flat" ||
+    !isSubagentWorkspace ||
+    metadata.workflowTask != null ||
+    metadata.bestOf != null
+  ) {
     return false;
   }
   return !buildMessagingIsolation(cfg, (id) => config.getLegacyTaskVariantGroup(id)).has(
@@ -1215,13 +1269,13 @@ function expectedStructuredResultRequired(
 function expectedCreatorReachable(
   creatorMessagingAllowed: boolean,
   toolMode: ToolMode,
-  activeToolPolicy: ActiveToolPolicy,
-  commonXumTools: readonly CommonXumTool[]
+  activeToolPolicy: ActiveToolPolicy
 ): boolean {
-  if (!creatorMessagingAllowed) return false;
-  return toolMode === "bashOnly"
-    ? commonXumTools.includes("task_send_message")
-    : toolUsable("task_send_message", true, activeToolPolicy);
+  return (
+    creatorMessagingAllowed &&
+    toolMode !== "none" &&
+    toolUsable("task_send_message", true, activeToolPolicy)
+  );
 }
 
 /** Whether a registered status_update survives the active tool policy (see above). */
@@ -1375,12 +1429,24 @@ function toolSearchRuntimeFor(input: {
   return defersMcp || defersBuiltIns ? {} : undefined;
 }
 
-/** The `xum tool` bridge of a turn attempt's bash calls: bash-only turns only (toolMode.ts). */
+// Explicit summaries remain recovery operations, not token-budget turns.
+function isExplicitCompaction(
+  agentId: string,
+  metadata: MuxMessageMetadata | undefined,
+  latestUserMessage: MuxMessage | undefined
+): boolean {
+  return (
+    agentId === "compact" ||
+    metadata?.type === "compaction-request" ||
+    latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request"
+  );
+}
+
 function xumToolBridgeOpener(
   bridge: TurnRequestBuilderBindings["xumToolBridge"],
-  toolMode: ToolMode
+  available: boolean
 ): (turn: XumToolBridgeTurn) => AttemptXumToolBridge {
-  return toolMode === "bashOnly" && bridge !== undefined
+  return available && bridge !== undefined
     ? (turn) => bridge.forTurn(turn)
     : () => NO_XUM_TOOL_BRIDGE;
 }
@@ -1513,11 +1579,8 @@ interface PreparedModelAttempt {
  */
 const MAX_TOOL_CATALOG_OVERVIEW_MODELS_PER_WORKSPACE = 4;
 
-/**
- * The post-compaction attachments a turn's request carries. A bash-only turn has no task_await
- * (the bridge does not serve it), so its index of compacted reports names the report files under
- * the session dirs instead, as its bash names them.
- */
+// Bash-only report paths must resolve outside Xum, even when its session root
+// points through a process-local file descriptor.
 async function postCompactionAttachmentsForToolMode(
   toolMode: ToolMode,
   attachments: PostCompactionAttachment[] | null | undefined,
@@ -2070,6 +2133,40 @@ export class TurnRequestBuilder {
       log.warn("Failed to read session usage; MUX_COSTS_USD stays unset", { workspaceId, error });
       return undefined;
     }
+  }
+
+  /**
+   * The workspace's work budget (work-budget experiment), after the user's new message ended a
+   * used-up one.
+   */
+  private async workBudgetForTurn(
+    opts: StreamMessageOptions,
+    experimentEnabled: boolean
+  ): Promise<WorkBudgetTurn | undefined> {
+    const usage = this.dependencies.sessionUsageService;
+    if (!usage) return undefined;
+    const { workspaceId, sentRowAtMs } = opts;
+    const budget = new WorkBudget({
+      workspaceId,
+      workspaceSessionDir: path.join(this.dependencies.config.sessionsDir, workspaceId),
+      files: this.dependencies.historyService.files,
+      usage,
+      clock: this.hostClock,
+    });
+    // The experiment is about budgets set in a chat. The agent of an `xum run --budget` always
+    // sees its limit: in live runs at a tight one, that kept more of them inside it.
+    const enforced = await budget.isEnforced();
+    if (!experimentEnabled && !enforced) return undefined;
+    const startedByUser = opts.turnOrigin?.kind === "user";
+    if (startedByUser && sentRowAtMs != null) {
+      try {
+        await budget.endIfUsedUp(sentRowAtMs);
+      } catch (error) {
+        // The budget only informs the agent: a failed read or delete must not fail the send.
+        log.warn("Failed to end a used-up work budget", { workspaceId, error });
+      }
+    }
+    return { budget, enforced, startedByUser };
   }
 
   /**
@@ -2695,6 +2792,10 @@ export class TurnRequestBuilder {
     const claudeSkillsCompatExperimentEnabled = isExperimentEnabled(
       EXPERIMENT_IDS.CLAUDE_SKILLS_COMPAT
     );
+    const workBudget = await this.workBudgetForTurn(
+      opts,
+      isExperimentEnabled(EXPERIMENT_IDS.WORK_BUDGET)
+    );
     emitStartupBreadcrumb("loading_workspace_context");
     // One cache per request: resolution, plan handoff, prompt body, and
     // sub-agent discovery share definition reads; the next turn starts fresh.
@@ -2710,8 +2811,16 @@ export class TurnRequestBuilder {
     // A send that launches no turn runs with at most its launch's tools (launchToolPolicy.ts).
     const { launchRecords } = this.dependencies;
     const turnLaunch = readTurnLaunch(launchRecords, messages, turnUserRowId, cfg, workspaceId);
+    const workspaceTools = bashOnlyWorkspaceInputOf({
+      experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
+      metadata,
+      runtime,
+      workspacePath,
+      bridgeAvailable: this.dependencies.bindings.xumToolBridge?.available === true,
+    });
     const resolveAgentForStreamStartedAt = this.hostClock.nowMs();
     const agentResult = await resolveAgentForStream({
+      bashOnlyWorkspace: isBashOnlyWorkspace(workspaceTools),
       workspaceId,
       metadata,
       runtime,
@@ -2764,24 +2873,18 @@ export class TurnRequestBuilder {
           toolPolicy: agent.toolPolicy.filter((rule) => rule.action !== "require"),
         }))
       : resolvedSwitchableAgents;
-    // Explicit summaries remain recovery operations, not token-budget turns.
     // Inspect this request's last effective user row, never an older compact command.
     const latestUserMessage = providerRequestMessages.findLast(
       (message) => message.role === "user"
     );
-    const isCompactionRequest =
-      effectiveAgentId === "compact" ||
-      muxMetadata?.type === "compaction-request" ||
-      latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request";
+    const isCompactionRequest = isExplicitCompaction(
+      effectiveAgentId,
+      muxMetadata,
+      latestUserMessage
+    );
     const delegatedWork = runsDelegatedWork(metadata, muxMetadata, opts.turnOrigin, cfg);
     const turnToolMode = resolveTurnToolMode({
-      workspace: bashOnlyWorkspaceInputOf({
-        experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
-        metadata,
-        runtime,
-        workspacePath,
-        bridgeAvailable: this.dependencies.bindings.xumToolBridge?.available === true,
-      }),
+      workspace: workspaceTools,
       agentId: effectiveAgentId,
       planLike: agentIsPlanLike,
       desktop: isDesktopAgentChain(agentInheritanceChain),
@@ -3048,7 +3151,7 @@ export class TurnRequestBuilder {
     const runtimeType = getRuntimeType(metadata.runtimeConfig);
     const openXumToolBridge = xumToolBridgeOpener(
       this.dependencies.bindings.xumToolBridge,
-      toolMode
+      supportsWorkspaceCli(workspaceTools)
     );
     // The scratch dir lives where commands run: the host session dir for local/worktree, the
     // remote host or container otherwise (runtimeScratchDir.ts). Undefined leaves
@@ -3166,17 +3269,17 @@ export class TurnRequestBuilder {
     // Rebuild after policy application so guidance only describes available tools.
     const buildStreamSystemContextStartedAt = this.hostClock.nowMs();
     const creatorMessagingAllowed = isCreatorMessagingAllowed(
+      toolMode,
       metadata,
       isSubagentWorkspace,
       cfg,
       this.dependencies.config
     );
     const activeToolPolicy: ActiveToolPolicy = { policy: effectiveToolPolicy, bound: launchBound };
-    const prePolicyCommonXumTools = expectedCommonXumTools(
-      toolMode,
-      activeToolPolicy,
-      memoryToolEligible
-    );
+    const prePolicyCommonXumTools = expectedCommonXumTools(toolMode, activeToolPolicy, {
+      memory: memoryToolEligible,
+      set_budget: canSetWorkBudget(workBudget),
+    });
     const prePolicyToolset: SystemPromptToolset = {
       memoryToolAvailable: memoryToolEligible,
       statusUpdateToolAvailable: statusPageAgentActive,
@@ -3184,8 +3287,7 @@ export class TurnRequestBuilder {
       creatorReachable: expectedCreatorReachable(
         creatorMessagingAllowed,
         toolMode,
-        activeToolPolicy,
-        prePolicyCommonXumTools
+        activeToolPolicy
       ),
       structuredResultRequired: expectedStructuredResultRequired(metadata, activeToolPolicy),
     };
@@ -3807,8 +3909,7 @@ export class TurnRequestBuilder {
           workspaceId,
           messageId: assistantMessageId,
           agentId: effectiveAgentId,
-          // The token keeps this for as long as it lives: a call made after its bash call
-          // returned goes out live too.
+          // Background calls can finish after bash has returned.
           emitBridgeCall: (call) => {
             const event = bridgeCallLiveEvent(workspaceId, call);
             this.dependencies.emit(event.type, event as never);
@@ -3826,6 +3927,7 @@ export class TurnRequestBuilder {
             // kick off the goal on itself, not on the primary it replaced.
             goalKickoffModel: seed.rawModelString,
             statusUpdateFallbackModel: seed.rawModelString,
+            workBudget: workBudgetToolContext(workBudget, seed),
             openaiWireFormat: effectiveMuxProviderOptions.openai?.wireFormat,
             xaiNativeToolsEnabled: seed.routeProvider === "xai",
             anthropicNativeWebFetchEnabled: anthropicNativeWebFetchRouteAvailable(
@@ -3996,7 +4098,8 @@ export class TurnRequestBuilder {
             : applyCapabilityGrants(attemptTools, capabilityGrants);
         }
         this.followArtifactToolAfterAssembly(workspaceId, assistantMessageId, callableTools());
-        turnBridge.publishTools(callableTools());
+        // Flat turns inherit workspace access, not a second way to invoke model tools.
+        turnBridge.publishTools(bridgeTools ?? {});
 
         // The window section goes last, resolved from the rows being sent, so start() can
         // re-render it without rerunning assembly middleware or tool construction.
@@ -4821,15 +4924,7 @@ export class TurnRequestBuilder {
           ...(routeProvider != null ? { routeProvider } : {}),
           ...(muxMetadata !== undefined ? { muxMetadata } : {}),
           ...(acpPromptId != null ? { acpPromptId } : {}),
-          // When Auto set the thinking level, the record names the level this request starts
-          // at: the tier's choice clamped to the model that runs (the composer's after a
-          // model-only fallback), not the raw tier value.
-          ...(autoModelRouting != null && {
-            autoModelRouting:
-              autoModelRouting.thinkingLevel != null
-                ? { ...autoModelRouting, thinkingLevel: streamThinkingLevel }
-                : autoModelRouting,
-          }),
+          ...autoModelRoutingMetadata(autoModelRouting, streamThinkingLevel),
         },
         providerOptions: streamProviderOptions,
         anthropicCacheTtl: primaryRequest.anthropicCacheTtl,
@@ -4844,6 +4939,7 @@ export class TurnRequestBuilder {
         getQueuedInputStopCause,
         queueSettledStepInput,
         onStepSettled,
+        stepCosts: workBudget?.budget,
         workspaceName: metadata.name,
         thinkingLevel: streamThinkingLevel,
         headers: requestHeaders,

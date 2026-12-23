@@ -11,8 +11,7 @@ interface WorkspaceGroupConfig {
 }
 
 /**
- * The workspace that created this one, which the sidebar nests it under
- * (CREATOR_WORKSPACE_ID_DESCRIPTION). The backend names a sub-agent's creator only while its
+ * The lifecycle owner, never a CLI source. The backend names a sub-agent's creator only while its
  * parent row exists, so a sub-agent without the link names its parent here: a parent that is
  * gone then reads as a creator that is not listed.
  */
@@ -22,21 +21,45 @@ export function getCreatorWorkspaceId(
   return creatorClaimOf(workspace);
 }
 
+/** A CLI run nests like a created workspace without joining the source's archive cascade. */
+export function getSidebarParentWorkspaceId(
+  workspace: FrontendWorkspaceMetadata
+): string | undefined {
+  return getCreatorWorkspaceId(workspace) ?? workspace.sourceWorkspaceId;
+}
+
+/**
+ * The row that stands in for this one while "hide sub-agents" is on. Agents also delegate through
+ * created workspaces and CLI runs, which have no parentWorkspaceId, so those hide as well. A chat
+ * the user pinned stays: the pin asks for it to be listed.
+ */
+function getHiddenRowParentId(workspace: FrontendWorkspaceMetadata): string | undefined {
+  if (workspace.parentWorkspaceId != null) return workspace.parentWorkspaceId;
+  return isWorkspacePinned(workspace) ? undefined : getSidebarParentWorkspaceId(workspace);
+}
+
 /**
  * Where each listed workspace sits in the sidebar tree: the ID of the creator it nests under, or
  * undefined at top level. A workspace nests under its creator when that creator is listed and
  * placed. Without one, a sub-agent is dropped (no entry), so hundreds of old sub-agents of
  * archived creators stay hidden; any other workspace renders at top level. A creator cycle counts
- * as no creator.
+ * as no creator. A pinned chat is always at top level: the user wants it at hand, and a folded
+ * creator would hide it.
  */
-function placeInCreatorTree(
+export function placeInCreatorTree(
   workspaces: readonly FrontendWorkspaceMetadata[]
 ): Map<string, string | undefined> {
   // A repeated id in config (#4550) lists one metadata object twice (buildSortedWorkspacesByProject
   // looks each row's metadata up by id), so either entry names the same creator.
   const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
-  // The listed rows' creator tree, the one that depth, the archive cascade and cost rollup read.
-  const listedCreatorIds = buildCreatorTree(workspaces).creatorById;
+  // Resolve both kinds of links together so even mixed cycles are safe. Project only IDs:
+  // the returned workspaces retain their real ownership and independent actions.
+  const listedCreatorIds = buildCreatorTree(
+    workspaces.map((workspace) => ({
+      id: workspace.id,
+      creatorWorkspaceId: getSidebarParentWorkspaceId(workspace),
+    }))
+  ).creatorById;
   const creatorById = new Map<string, string | undefined>();
   const dropped = new Set<string>();
 
@@ -45,7 +68,7 @@ function placeInCreatorTree(
   // top-level row or a dropped one; each row is decided once.
   const place = (workspace: FrontendWorkspaceMetadata): void => {
     if (creatorById.has(workspace.id) || dropped.has(workspace.id)) return;
-    const creatorId = listedCreatorIds.get(workspace.id);
+    const creatorId = isWorkspacePinned(workspace) ? undefined : listedCreatorIds.get(workspace.id);
     const creator = creatorId != null ? byId.get(creatorId) : undefined;
     if (creator != null) place(creator);
     if (creator != null && creatorById.has(creator.id)) {
@@ -73,9 +96,9 @@ function asTopLevelRow(
   workspace: FrontendWorkspaceMetadata,
   listedIds: ReadonlySet<string>
 ): FrontendWorkspaceMetadata {
-  const creatorId = getCreatorWorkspaceId(workspace);
+  const creatorId = getSidebarParentWorkspaceId(workspace);
   if (creatorId == null || !listedIds.has(creatorId)) return workspace;
-  return { ...workspace, creatorWorkspaceId: undefined };
+  return { ...workspace, creatorWorkspaceId: undefined, sourceWorkspaceId: undefined };
 }
 
 /** Each workspace directly under its creator, input order kept for roots and siblings. */
@@ -265,6 +288,43 @@ export function isWorkspaceDelegatedActivityActive(
   return getIsWorkspaceLiveActive(workspace.id, options);
 }
 
+/** Children under each listed parent; a workspace whose parent is not listed is a root. */
+function groupByListedParent(
+  workspaceById: ReadonlyMap<string, FrontendWorkspaceMetadata>,
+  parentIdOf: (workspace: FrontendWorkspaceMetadata) => string | undefined
+) {
+  const childrenByParentId = new Map<string, FrontendWorkspaceMetadata[]>();
+  const roots: FrontendWorkspaceMetadata[] = [];
+  for (const workspace of workspaceById.values()) {
+    const parentId = parentIdOf(workspace);
+    if (!parentId || !workspaceById.has(parentId)) {
+      roots.push(workspace);
+      continue;
+    }
+
+    const children = childrenByParentId.get(parentId) ?? [];
+    children.push(workspace);
+    childrenByParentId.set(parentId, children);
+  }
+  return { roots, childrenByParentId };
+}
+
+/**
+ * The sub-agent still has work to do: queued, working, or parked until a background job wakes it.
+ * Completed children are terminal even if WorkspaceStore still has a stale live signal from their
+ * final stream (isWorkspaceDelegatedActivityActive); queued work counts before it has live state.
+ */
+export function isSidebarSubAgentInProgress(
+  workspace: FrontendWorkspaceMetadata,
+  options: DelegatedActivityOptions = {}
+): boolean {
+  return (
+    workspace.taskExecutionStatus === "queued" ||
+    workspace.taskStatus === "queued" ||
+    isWorkspaceDelegatedActivityActive(workspace, options)
+  );
+}
+
 /**
  * Roll active descendant task state up to parent rows for sidebar attention.
  * The child itself is counted for its ancestors, while each child row only
@@ -272,7 +332,7 @@ export function isWorkspaceDelegatedActivityActive(
  */
 export function computeDelegatedActivityByWorkspaceId(
   workspaces: readonly FrontendWorkspaceMetadata[],
-  options: DelegatedActivityOptions = {}
+  options: DelegatedActivityOptions & { hideSubAgentRows?: boolean } = {}
 ): Map<string, WorkspaceDelegatedActivity> {
   const workspaceById = new Map<string, FrontendWorkspaceMetadata>();
   for (const workspace of workspaces) {
@@ -283,19 +343,10 @@ export function computeDelegatedActivityByWorkspaceId(
     workspaceById.set(workspace.id, workspace);
   }
 
-  const childrenByParentId = new Map<string, FrontendWorkspaceMetadata[]>();
-  const roots: FrontendWorkspaceMetadata[] = [];
-  for (const workspace of workspaceById.values()) {
-    const parentId = workspace.parentWorkspaceId;
-    if (!parentId || !workspaceById.has(parentId)) {
-      roots.push(workspace);
-      continue;
-    }
-
-    const children = childrenByParentId.get(parentId) ?? [];
-    children.push(workspace);
-    childrenByParentId.set(parentId, children);
-  }
+  const { roots, childrenByParentId } = groupByListedParent(
+    workspaceById,
+    options.hideSubAgentRows ? getHiddenRowParentId : (workspace) => workspace.parentWorkspaceId
+  );
 
   const activityByWorkspaceId = new Map<string, WorkspaceDelegatedActivity>();
   const visited = new Set<string>();
@@ -365,9 +416,9 @@ export function computeDelegatedActivityByWorkspaceId(
 
 /**
  * Drop rows whose ancestry reaches a root in the list (the opt-in "hide
- * sub-agents in sidebar" setting). Orphans keep rendering as promoted roots,
- * and members of malformed parent cycles stay visible so corrupted metadata
- * cannot make workspaces inaccessible.
+ * sub-agents in sidebar" setting, see getHiddenRowParentId). Orphans keep
+ * rendering as promoted roots, and members of malformed parent cycles stay
+ * visible so corrupted metadata cannot make workspaces inaccessible.
  */
 export function excludeSubAgentRows(
   workspaces: FrontendWorkspaceMetadata[]
@@ -385,7 +436,7 @@ export function excludeSubAgentRows(
     }
 
     path.add(workspace.id);
-    const parentId = workspace.parentWorkspaceId;
+    const parentId = getHiddenRowParentId(workspace);
     const parent = parentId != null ? byId.get(parentId) : undefined;
     const result = parent == null ? true : reachesRoot(parent, path);
     path.delete(workspace.id);
@@ -395,23 +446,23 @@ export function excludeSubAgentRows(
   };
 
   const kept = workspaces.filter((workspace) => {
-    const parentId = workspace.parentWorkspaceId;
+    const parentId = getHiddenRowParentId(workspace);
     if (parentId == null || !byId.has(parentId)) {
       return true;
     }
     return !reachesRoot(workspace, new Set());
   });
   const keptIds = new Set(kept.map((workspace) => workspace.id));
-  // A workspace that a hidden sub-agent created keeps its place in the tree: it names the nearest
+  // A pinned workspace that a hidden row created keeps its place in the tree: it names the nearest
   // creator up the chain that stays (as a row hangs off its nearest visible creator), or none.
   // Only this sidebar view's copy changes.
   return kept.map((workspace) => {
-    const creatorId = getCreatorWorkspaceId(workspace);
+    const creatorId = getSidebarParentWorkspaceId(workspace);
     if (creatorId == null || keptIds.has(creatorId) || !byId.has(creatorId)) return workspace;
-    return {
-      ...workspace,
-      creatorWorkspaceId: nearestKeptCreatorId(workspace, byId, keptIds),
-    };
+    const visibleParentId = nearestKeptCreatorId(workspace, byId, keptIds);
+    return workspace.sourceWorkspaceId != null
+      ? { ...workspace, sourceWorkspaceId: visibleParentId }
+      : { ...workspace, creatorWorkspaceId: visibleParentId };
   });
 }
 
@@ -423,7 +474,7 @@ function nearestKeptCreatorId(
 ): string | undefined {
   const seen = new Set([workspace.id]);
   const creatorOf = (row: FrontendWorkspaceMetadata) => {
-    const creatorId = getCreatorWorkspaceId(row);
+    const creatorId = getSidebarParentWorkspaceId(row);
     return creatorId != null ? byId.get(creatorId) : undefined;
   };
   for (let current = creatorOf(workspace); current != null; current = creatorOf(current)) {
@@ -435,7 +486,7 @@ function nearestKeptCreatorId(
 }
 
 /**
- * Descendant census a parent row shows while its sub-agent rows are hidden,
+ * Descendant census a parent row shows while its nested rows are folded or hidden,
  * mirroring the transcript's sub-agent decoration: workflow workers are
  * counted separately from user-owned sub-agents.
  */
@@ -464,6 +515,13 @@ export interface WorkspaceSubAgentsSummary {
   workflowName?: string;
   /** Title of the first running workflow worker, the run's current step. */
   runningWorkflowStepTitle?: string;
+  /** Descendants that wait for the user's answer. They count in no running count. */
+  needsYouCount: number;
+  /**
+   * Unfinished descendants stopped by a system error. They count in no running count. An agent
+   * that ended after an error is finished work, so an old failure never marks its parent forever.
+   */
+  failedCount: number;
 }
 
 interface SubAgentsSummaryOptions extends DelegatedActivityOptions {
@@ -479,6 +537,144 @@ interface SubAgentsSummaryOptions extends DelegatedActivityOptions {
    * has no descendant carrying its name.
    */
   getWorkflowRunName?: (runId: string) => string | undefined;
+  /**
+   * The row each workspace hangs under. A folded row's census follows the sidebar tree
+   * (placeInCreatorTree). Default: the row that stands in for each one while "hide sub-agents" is on
+   * (getHiddenRowParentId).
+   */
+  parentById?: ReadonlyMap<string, string | undefined>;
+  isAwaitingUserQuestion?: (workspaceId: string) => boolean;
+  hasSystemError?: (workspaceId: string) => boolean;
+}
+
+function hasUnfinishedSystemError(
+  workspace: FrontendWorkspaceMetadata,
+  options: SubAgentsSummaryOptions
+): boolean {
+  if (options.hasSystemError?.(workspace.id) !== true) return false;
+  return workspace.parentWorkspaceId == null || isSidebarSubAgentInProgress(workspace, options);
+}
+
+/** A descendant counts once, by its most urgent state. */
+type DescendantState = "needsYou" | "failed" | "running" | "queued" | "idle";
+
+function getDescendantState(
+  workspace: FrontendWorkspaceMetadata,
+  options: SubAgentsSummaryOptions
+): DescendantState {
+  if (options.isAwaitingUserQuestion?.(workspace.id) === true) return "needsYou";
+  if (hasUnfinishedSystemError(workspace, options)) return "failed";
+  if (isWorkspaceDelegatedActivityActive(workspace, options)) return "running";
+  return isWorkspaceDelegatedActivityQueued(workspace) ? "queued" : "idle";
+}
+
+interface WorkflowRunRollup {
+  hasRunning: boolean;
+  name?: string;
+  runningStepTitle?: string;
+}
+
+const CENSUS_COUNTS = [
+  "subAgentCount",
+  "runningSubAgentCount",
+  "queuedSubAgentCount",
+  "runningWorkflowAgentCount",
+  "queuedWorkflowAgentCount",
+  "needsYouCount",
+  "failedCount",
+] as const satisfies ReadonlyArray<keyof WorkspaceSubAgentsSummary>;
+type CensusCount = (typeof CENSUS_COUNTS)[number];
+
+interface DescendantCensus extends Record<CensusCount, number> {
+  workflowRunsById: Map<string, WorkflowRunRollup>;
+}
+
+const SUB_AGENT_COUNT_BY_STATE: Record<DescendantState, CensusCount | null> = {
+  needsYou: "needsYouCount",
+  failed: "failedCount",
+  running: "runningSubAgentCount",
+  queued: "queuedSubAgentCount",
+  idle: null,
+};
+const WORKFLOW_AGENT_COUNT_BY_STATE: Record<DescendantState, CensusCount | null> = {
+  ...SUB_AGENT_COUNT_BY_STATE,
+  running: "runningWorkflowAgentCount",
+  queued: "queuedWorkflowAgentCount",
+};
+
+function mergeWorkflowRun(
+  census: DescendantCensus,
+  runId: string,
+  rollup: WorkflowRunRollup
+): void {
+  const run = census.workflowRunsById.get(runId) ?? { hasRunning: false };
+  run.hasRunning ||= rollup.hasRunning;
+  run.name ??= rollup.name;
+  run.runningStepTitle ??= rollup.runningStepTitle;
+  census.workflowRunsById.set(runId, run);
+}
+
+/** Counts one descendant. `workflowRunId` is the run that owns it, through any ancestor. */
+function countDescendant(
+  census: DescendantCensus,
+  workspace: FrontendWorkspaceMetadata,
+  workflowRunId: string | undefined,
+  options: SubAgentsSummaryOptions
+): void {
+  const state = getDescendantState(workspace, options);
+  if (workflowRunId == null) {
+    census.subAgentCount += 1;
+    addToCount(census, SUB_AGENT_COUNT_BY_STATE[state]);
+    return;
+  }
+  addToCount(census, WORKFLOW_AGENT_COUNT_BY_STATE[state]);
+  const name = workspace.workflowTask?.workflowName;
+  if (state === "running") {
+    const runningStepTitle = workspace.title ?? workspace.name;
+    mergeWorkflowRun(census, workflowRunId, { hasRunning: true, name, runningStepTitle });
+  } else if (state === "queued") {
+    mergeWorkflowRun(census, workflowRunId, { hasRunning: false, name });
+  }
+}
+
+function addToCount(census: DescendantCensus, count: CensusCount | null): void {
+  if (count != null) census[count] += 1;
+}
+
+function addCensus(target: DescendantCensus, source: DescendantCensus): void {
+  for (const count of CENSUS_COUNTS) {
+    target[count] += source[count];
+  }
+  for (const [runId, rollup] of source.workflowRunsById) {
+    mergeWorkflowRun(target, runId, rollup);
+  }
+}
+
+/** The census as a parent row shows it, or null when there is nothing to show. */
+function summarizeCensus(
+  census: DescendantCensus,
+  options: SubAgentsSummaryOptions
+): WorkspaceSubAgentsSummary | null {
+  const { workflowRunsById, ...counts } = census;
+  const hasCounts = CENSUS_COUNTS.some((count) => counts[count] > 0);
+  if (!hasCounts && workflowRunsById.size === 0) return null;
+
+  const runs = [...workflowRunsById].map(([runId, run]) => ({
+    ...run,
+    name: run.name ?? options.getWorkflowRunName?.(runId),
+  }));
+  const runningRuns = runs.filter((run) => run.hasRunning);
+  // A queued-only run must never lend its name to the running label.
+  const namedRuns = runningRuns.length > 0 ? runningRuns : runs;
+  return {
+    ...counts,
+    runningWorkflowRunCount: runningRuns.length,
+    queuedWorkflowRunCount: runs.length - runningRuns.length,
+    workflowRunIds: new Set(workflowRunsById.keys()),
+    workflowName: namedRuns.find((run) => run.name != null)?.name,
+    runningWorkflowStepTitle: runningRuns.find((run) => run.runningStepTitle != null)
+      ?.runningStepTitle,
+  };
 }
 
 /** Roll a hidden-descendant census up to each ancestor workspace. */
@@ -486,39 +682,12 @@ export function computeSubAgentsSummaryByWorkspaceId(
   workspaces: readonly FrontendWorkspaceMetadata[],
   options: SubAgentsSummaryOptions = {}
 ): Map<string, WorkspaceSubAgentsSummary> {
-  const workspaceById = new Map<string, FrontendWorkspaceMetadata>();
-  for (const workspace of workspaces) {
-    workspaceById.set(workspace.id, workspace);
-  }
-
-  const childrenByParentId = new Map<string, FrontendWorkspaceMetadata[]>();
-  const roots: FrontendWorkspaceMetadata[] = [];
-  for (const workspace of workspaceById.values()) {
-    const parentId = workspace.parentWorkspaceId;
-    if (!parentId || !workspaceById.has(parentId)) {
-      roots.push(workspace);
-      continue;
-    }
-
-    const children = childrenByParentId.get(parentId) ?? [];
-    children.push(workspace);
-    childrenByParentId.set(parentId, children);
-  }
-
-  interface WorkflowRunRollup {
-    hasRunning: boolean;
-    name?: string;
-    runningStepTitle?: string;
-  }
-
-  interface MutableSummary {
-    subAgentCount: number;
-    runningSubAgentCount: number;
-    queuedSubAgentCount: number;
-    runningWorkflowAgentCount: number;
-    queuedWorkflowAgentCount: number;
-    workflowRunsById: Map<string, WorkflowRunRollup>;
-  }
+  const workspaceById = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
+  const { parentById } = options;
+  const { roots, childrenByParentId } = groupByListedParent(
+    workspaceById,
+    parentById != null ? (workspace) => parentById.get(workspace.id) : getHiddenRowParentId
+  );
 
   const result = new Map<string, WorkspaceSubAgentsSummary>();
 
@@ -528,105 +697,39 @@ export function computeSubAgentsSummaryByWorkspaceId(
   const traverse = (
     workspace: FrontendWorkspaceMetadata,
     ancestorWorkflowRunId: string | undefined
-  ): MutableSummary => {
-    const summary: MutableSummary = {
+  ): DescendantCensus => {
+    const census: DescendantCensus = {
       subAgentCount: 0,
       runningSubAgentCount: 0,
       queuedSubAgentCount: 0,
       runningWorkflowAgentCount: 0,
       queuedWorkflowAgentCount: 0,
+      needsYouCount: 0,
+      failedCount: 0,
       workflowRunsById: new Map(),
-    };
-
-    const mergeWorkflowRun = (runId: string, rollup: WorkflowRunRollup): void => {
-      const run = summary.workflowRunsById.get(runId) ?? { hasRunning: false };
-      run.hasRunning ||= rollup.hasRunning;
-      run.name ??= rollup.name;
-      run.runningStepTitle ??= rollup.runningStepTitle;
-      summary.workflowRunsById.set(runId, run);
     };
 
     for (const child of childrenByParentId.get(workspace.id) ?? []) {
       // Descendants of a workflow worker stay workflow-owned, matching the
       // delegated-activity rollup.
       const childWorkflowRunId = child.workflowTask?.runId ?? ancestorWorkflowRunId;
-      const isRunning = isWorkspaceDelegatedActivityActive(child, options);
-      const isQueued = !isRunning && isWorkspaceDelegatedActivityQueued(child);
-
-      if (childWorkflowRunId == null) {
-        summary.subAgentCount += 1;
-        if (isRunning) {
-          summary.runningSubAgentCount += 1;
-        } else if (isQueued) {
-          summary.queuedSubAgentCount += 1;
-        }
-      } else if (isRunning || isQueued) {
-        if (isRunning) {
-          summary.runningWorkflowAgentCount += 1;
-        } else {
-          summary.queuedWorkflowAgentCount += 1;
-        }
-        mergeWorkflowRun(childWorkflowRunId, {
-          hasRunning: isRunning,
-          name: child.workflowTask?.workflowName,
-          runningStepTitle: isRunning ? (child.title ?? child.name) : undefined,
-        });
-      }
-
-      const childSummary = traverse(child, childWorkflowRunId);
-      summary.subAgentCount += childSummary.subAgentCount;
-      summary.runningSubAgentCount += childSummary.runningSubAgentCount;
-      summary.queuedSubAgentCount += childSummary.queuedSubAgentCount;
-      summary.runningWorkflowAgentCount += childSummary.runningWorkflowAgentCount;
-      summary.queuedWorkflowAgentCount += childSummary.queuedWorkflowAgentCount;
-      for (const [runId, rollup] of childSummary.workflowRunsById) {
-        mergeWorkflowRun(runId, rollup);
-      }
+      countDescendant(census, child, childWorkflowRunId, options);
+      addCensus(census, traverse(child, childWorkflowRunId));
 
       // A run the child owns that has no tracked worker (between sequential
       // steps) is still in progress and must count as running; runs already
       // tracked by workers keep their worker-derived state, mirroring the
       // displayed row's own-run reconciliation.
       for (const runId of options.getActiveWorkflowRunIds?.(child.id) ?? []) {
-        if (!summary.workflowRunsById.has(runId)) {
-          summary.workflowRunsById.set(runId, { hasRunning: true });
+        if (!census.workflowRunsById.has(runId)) {
+          census.workflowRunsById.set(runId, { hasRunning: true });
         }
       }
     }
 
-    if (summary.subAgentCount > 0 || summary.workflowRunsById.size > 0) {
-      let runningWorkflowRunCount = 0;
-      let queuedWorkflowRunCount = 0;
-      let runningWorkflowName: string | undefined;
-      let queuedWorkflowName: string | undefined;
-      let runningWorkflowStepTitle: string | undefined;
-      for (const [runId, run] of summary.workflowRunsById) {
-        const runName = run.name ?? options.getWorkflowRunName?.(runId);
-        if (run.hasRunning) {
-          runningWorkflowRunCount += 1;
-          runningWorkflowName ??= runName;
-          runningWorkflowStepTitle ??= run.runningStepTitle;
-        } else {
-          queuedWorkflowRunCount += 1;
-          queuedWorkflowName ??= runName;
-        }
-      }
-
-      result.set(workspace.id, {
-        subAgentCount: summary.subAgentCount,
-        runningSubAgentCount: summary.runningSubAgentCount,
-        queuedSubAgentCount: summary.queuedSubAgentCount,
-        runningWorkflowRunCount,
-        queuedWorkflowRunCount,
-        runningWorkflowAgentCount: summary.runningWorkflowAgentCount,
-        queuedWorkflowAgentCount: summary.queuedWorkflowAgentCount,
-        workflowRunIds: new Set(summary.workflowRunsById.keys()),
-        // A queued-only run must never lend its name to the running label.
-        workflowName: runningWorkflowRunCount > 0 ? runningWorkflowName : queuedWorkflowName,
-        runningWorkflowStepTitle,
-      });
-    }
-    return summary;
+    const summary = summarizeCensus(census, options);
+    if (summary != null) result.set(workspace.id, summary);
+    return census;
   };
 
   for (const root of roots) {
@@ -638,218 +741,31 @@ export function computeSubAgentsSummaryByWorkspaceId(
 
 export interface AgentRowRenderMeta {
   depth: number;
-  /** Nearest visible ancestor after inactive intermediate sub-agents are removed. */
-  visibleParentWorkspaceId?: string;
   rowKind: "primary" | "subagent";
   connectorPosition: "single" | "middle" | "last";
   // Sub-agent trunks should render as a single continuous line, so each row
   // receives explicit geometry/animation flags derived from its visible sibling
   // order and the lowest running child in that sibling group.
-  connectorStartsAtParent: boolean;
   sharedTrunkActiveThroughRow: boolean;
   sharedTrunkActiveBelowRow: boolean;
+  /** The rail from this row's arrow down to the visible rows nested under it. */
+  childRail?: { active: boolean };
+  /** The row, or one nested under it, is running: its own connector elbow animates. */
+  isBranchActive: boolean;
   // Nested sub-agents need ancestor continuation columns whenever an ancestor
   // branch has visible lower siblings, so connector rendering receives one trunk
   // descriptor per continuing ancestor depth.
   ancestorTrunks: ReadonlyArray<{ depth: number; active: boolean }>;
-  hasHiddenCompletedChildren: boolean;
-  visibleCompletedChildrenCount: number;
+  /** Whether the row shows the rows nested under it; undefined when none are. */
+  isUnfolded?: boolean;
+  /** Title of the open chat while a fold on this row hides it. */
+  foldedSelectionTitle?: string;
 }
 
 /**
- * Keep only active sub-agent rows in the left sidebar. Inactive persistent children remain
- * accessible through the transcript's sub-agent decoration, which is the canonical hierarchy UI.
- * Active descendants remain visible even when an intermediate persistent parent is inactive.
- */
-export function filterVisibleAgentRows(
-  flattenedWorkspaces: FrontendWorkspaceMetadata[],
-  _expandedParentIds: ReadonlySet<string> = new Set(),
-  options: DelegatedActivityOptions = {}
-): FrontendWorkspaceMetadata[] {
-  if (flattenedWorkspaces.length === 0) {
-    return [];
-  }
-
-  const byId = new Map<string, FrontendWorkspaceMetadata>();
-  for (const workspace of flattenedWorkspaces) {
-    byId.set(workspace.id, workspace);
-  }
-
-  const visibilityById = new Map<string, boolean>();
-  const visiting = new Set<string>();
-
-  const isVisible = (workspace: FrontendWorkspaceMetadata): boolean => {
-    const cached = visibilityById.get(workspace.id);
-    if (cached !== undefined) {
-      return cached;
-    }
-
-    if (visiting.has(workspace.id)) {
-      // Defensive cycle handling: keep nodes visible instead of accidentally hiding them forever.
-      return true;
-    }
-
-    visiting.add(workspace.id);
-
-    // Only sub-agents hide while inactive: a workspace with a creator and no parent is a full
-    // workspace and always shows.
-    const parentId = workspace.parentWorkspaceId;
-    if (!parentId) {
-      visiting.delete(workspace.id);
-      visibilityById.set(workspace.id, true);
-      return true;
-    }
-
-    const parent = byId.get(parentId);
-    if (!parent) {
-      visiting.delete(workspace.id);
-      visibilityById.set(workspace.id, true);
-      return true;
-    }
-
-    // Completed children are terminal even if WorkspaceStore still has a stale live signal from
-    // their final stream. Reuse the delegated-activity predicate so retained reports cannot leak
-    // inactive persistent children back into the sidebar; queued work remains visible before it has
-    // live runtime state.
-    const visible =
-      workspace.taskExecutionStatus === "queued" ||
-      workspace.taskStatus === "queued" ||
-      isWorkspaceDelegatedActivityActive(workspace, options);
-
-    visiting.delete(workspace.id);
-    visibilityById.set(workspace.id, visible);
-    return visible;
-  };
-
-  return flattenedWorkspaces.filter((workspace) => isVisible(workspace));
-}
-
-/**
- * Build render metadata for visible rows in a flattened workspace tree.
- */
-export function computeAgentRowRenderMeta(
-  flattenedWorkspaces: FrontendWorkspaceMetadata[],
-  _depthByWorkspaceId: Record<string, number>,
-  expandedParentIds: ReadonlySet<string> = new Set(),
-  options: DelegatedActivityOptions = {}
-): Map<string, AgentRowRenderMeta> {
-  const visibleRows = filterVisibleAgentRows(flattenedWorkspaces, expandedParentIds, options);
-  const creatorById = placeInCreatorTree(flattenedWorkspaces);
-  const visibleWorkspaceIds = new Set(visibleRows.map((workspace) => workspace.id));
-  const visibleChildrenByParent = new Map<string, FrontendWorkspaceMetadata[]>();
-  const visibleWorkspaceById = new Map<string, FrontendWorkspaceMetadata>();
-  const effectiveParentByWorkspaceId = new Map<string, string>();
-
-  for (const workspace of visibleRows) {
-    visibleWorkspaceById.set(workspace.id, workspace);
-
-    // Inactive sub-agents are hidden, so a row hangs under its nearest visible creator.
-    let parentId = creatorById.get(workspace.id);
-    while (parentId != null && !visibleWorkspaceIds.has(parentId)) {
-      parentId = creatorById.get(parentId);
-    }
-    if (parentId == null) {
-      continue;
-    }
-
-    effectiveParentByWorkspaceId.set(workspace.id, parentId);
-    const siblings = visibleChildrenByParent.get(parentId) ?? [];
-    siblings.push(workspace);
-    visibleChildrenByParent.set(parentId, siblings);
-  }
-
-  const metadataByWorkspaceId = new Map<string, AgentRowRenderMeta>();
-
-  for (const workspace of visibleRows) {
-    const effectiveParentId = effectiveParentByWorkspaceId.get(workspace.id);
-    const rowKind = effectiveParentId != null ? "subagent" : "primary";
-
-    let connectorPosition: AgentRowRenderMeta["connectorPosition"] = "single";
-    let connectorStartsAtParent = false;
-    let sharedTrunkActiveThroughRow = false;
-    let sharedTrunkActiveBelowRow = false;
-    let ancestorTrunks: AgentRowRenderMeta["ancestorTrunks"] = [];
-
-    if (effectiveParentId != null) {
-      const siblings = visibleChildrenByParent.get(effectiveParentId) ?? [];
-      const siblingIndex = siblings.findIndex((sibling) => sibling.id === workspace.id);
-      if (siblings.length > 1) {
-        connectorPosition = siblings[siblings.length - 1]?.id === workspace.id ? "last" : "middle";
-      }
-
-      if (siblingIndex >= 0) {
-        connectorStartsAtParent = siblingIndex === 0;
-
-        let lastRunningSiblingIndex = -1;
-        for (let index = siblings.length - 1; index >= 0; index -= 1) {
-          const sibling = siblings[index];
-          if (sibling != null && isSidebarSubAgentRunning(sibling, options)) {
-            lastRunningSiblingIndex = index;
-            break;
-          }
-        }
-
-        // Animate one shared trunk from the parent down through the lowest
-        // running child, even when intermediate children are not running.
-        if (lastRunningSiblingIndex >= 0) {
-          sharedTrunkActiveThroughRow = siblingIndex <= lastRunningSiblingIndex;
-          sharedTrunkActiveBelowRow = siblingIndex < lastRunningSiblingIndex;
-        }
-      }
-
-      const continuingAncestorTrunks: Array<{ depth: number; active: boolean }> = [];
-      const visitedAncestorIds = new Set<string>();
-      let ancestorId: string | undefined = effectiveParentId;
-      while (ancestorId && !visitedAncestorIds.has(ancestorId)) {
-        visitedAncestorIds.add(ancestorId);
-
-        const ancestorMeta = metadataByWorkspaceId.get(ancestorId);
-        const ancestorDepth = ancestorMeta?.depth ?? 0;
-        if (ancestorDepth > 0 && ancestorMeta?.connectorPosition === "middle") {
-          continuingAncestorTrunks.push({
-            depth: ancestorDepth,
-            active: ancestorMeta.sharedTrunkActiveBelowRow,
-          });
-        }
-
-        if (!visibleWorkspaceById.has(ancestorId)) {
-          break;
-        }
-        ancestorId = effectiveParentByWorkspaceId.get(ancestorId);
-      }
-
-      continuingAncestorTrunks.sort((left, right) => left.depth - right.depth);
-      ancestorTrunks = continuingAncestorTrunks;
-    }
-
-    const effectiveDepth =
-      effectiveParentId != null
-        ? (metadataByWorkspaceId.get(effectiveParentId)?.depth ?? 0) + 1
-        : 0;
-    metadataByWorkspaceId.set(workspace.id, {
-      depth: effectiveDepth,
-      ...(effectiveParentId != null ? { visibleParentWorkspaceId: effectiveParentId } : {}),
-      rowKind,
-      connectorPosition,
-      connectorStartsAtParent,
-      sharedTrunkActiveThroughRow,
-      sharedTrunkActiveBelowRow,
-      ancestorTrunks,
-      // Inactive sub-agents are intentionally absent from the sidebar; the transcript decoration
-      // is the canonical place to inspect and manage the persistent hierarchy.
-      hasHiddenCompletedChildren: false,
-      visibleCompletedChildrenCount: 0,
-    });
-  }
-
-  return metadataByWorkspaceId;
-}
-
-/**
- * One renderable sidebar row in final visual order: either a workspace row or
- * a synthetic task-group header. Connector geometry must be derived from this
- * final order (after group coalescing pulled member rows together), otherwise
- * trunks/elbows go stale around group headers.
+ * One renderable sidebar row in final visual order: a workspace row, a task-group header or a
+ * line of finished sub-agents (sidebarRows.ts). Connector geometry must be derived from this
+ * final order, otherwise trunks/elbows go stale around the synthetic rows.
  */
 export interface SidebarVisibleRowNode {
   id: string;
@@ -857,88 +773,69 @@ export interface SidebarVisibleRowNode {
   depth: number;
   /** Drives the shared-trunk animation through this row's sibling run. */
   isRunning: boolean;
-  /** Base meta whose non-connector fields (rowKind, completed-children info) are preserved. */
-  baseMeta: AgentRowRenderMeta;
 }
 
-/**
- * Recompute connector geometry for the final, visible row order. Mirrors the
- * sibling/trunk rules of computeAgentRowRenderMeta but works on generic nodes
- * so synthetic group-header rows participate in the same geometry as
- * workspace rows.
- */
+/** Connector geometry for the final, visible row order. */
 export function computeRowMetaForVisibleNodes(
   nodes: readonly SidebarVisibleRowNode[]
 ): Map<string, AgentRowRenderMeta> {
   const nodesById = new Map(nodes.map((node) => [node.id, node] as const));
-  const childrenByParentId = new Map<string, SidebarVisibleRowNode[]>();
+  const siblingsByParentId = new Map<string, SidebarVisibleRowNode[]>();
   for (const node of nodes) {
     if (node.parentId == null) {
       continue;
     }
-    const siblings = childrenByParentId.get(node.parentId) ?? [];
+    const siblings = siblingsByParentId.get(node.parentId) ?? [];
     siblings.push(node);
-    childrenByParentId.set(node.parentId, siblings);
+    siblingsByParentId.set(node.parentId, siblings);
   }
 
   const metaById = new Map<string, AgentRowRenderMeta>();
   for (const node of nodes) {
+    const children = siblingsByParentId.get(node.id);
+    const childRail = children
+      ? { childRail: { active: children.some((child) => child.isRunning) } }
+      : {};
     if (node.parentId == null) {
-      metaById.set(node.id, { ...node.baseMeta, ancestorTrunks: [] });
+      metaById.set(node.id, {
+        ...childRail,
+        depth: node.depth,
+        rowKind: "primary",
+        connectorPosition: "single",
+        sharedTrunkActiveThroughRow: false,
+        sharedTrunkActiveBelowRow: false,
+        isBranchActive: node.isRunning,
+        ancestorTrunks: [],
+      });
       continue;
     }
 
-    const siblings = childrenByParentId.get(node.parentId) ?? [];
-    const siblingIndex = siblings.findIndex((sibling) => sibling.id === node.id);
-    let connectorPosition: AgentRowRenderMeta["connectorPosition"] = "single";
-    if (siblings.length > 1) {
-      connectorPosition = siblings[siblings.length - 1]?.id === node.id ? "last" : "middle";
+    const siblings = siblingsByParentId.get(node.parentId) ?? [];
+    const siblingIndex = siblings.indexOf(node);
+    const isLast = siblingIndex === siblings.length - 1;
+    // Animate one shared trunk from the parent down through the lowest running child, even when
+    // intermediate children are not running.
+    const lastRunningIndex = siblings.findLastIndex((sibling) => sibling.isRunning);
+
+    // The parent precedes its children, so its own trunks are already known.
+    const parentMeta = metaById.get(node.parentId);
+    const parentNode = nodesById.get(node.parentId);
+    const ancestorTrunks = [...(parentMeta?.ancestorTrunks ?? [])];
+    if (parentNode?.parentId != null && parentMeta?.connectorPosition === "middle") {
+      ancestorTrunks.push({
+        depth: parentNode.depth,
+        active: parentMeta.sharedTrunkActiveBelowRow,
+      });
     }
-
-    let lastRunningSiblingIndex = -1;
-    for (let index = siblings.length - 1; index >= 0; index -= 1) {
-      if (siblings[index]?.isRunning) {
-        lastRunningSiblingIndex = index;
-        break;
-      }
-    }
-
-    const connectorStartsAtParent = siblingIndex === 0;
-    const sharedTrunkActiveThroughRow =
-      siblingIndex >= 0 && lastRunningSiblingIndex >= 0 && siblingIndex <= lastRunningSiblingIndex;
-    const sharedTrunkActiveBelowRow =
-      siblingIndex >= 0 && lastRunningSiblingIndex >= 0 && siblingIndex < lastRunningSiblingIndex;
-
-    const ancestorTrunks: Array<{ depth: number; active: boolean }> = [];
-    const visitedAncestorIds = new Set<string>();
-    let ancestorId: string | undefined = node.parentId;
-    while (ancestorId && !visitedAncestorIds.has(ancestorId)) {
-      visitedAncestorIds.add(ancestorId);
-
-      const ancestorNode = nodesById.get(ancestorId);
-      if (!ancestorNode) {
-        break;
-      }
-
-      const ancestorMeta = metaById.get(ancestorId);
-      if (ancestorNode.depth > 0 && ancestorMeta?.connectorPosition === "middle") {
-        ancestorTrunks.push({
-          depth: ancestorNode.depth,
-          active: ancestorMeta.sharedTrunkActiveBelowRow,
-        });
-      }
-
-      ancestorId = ancestorNode.parentId;
-    }
-    ancestorTrunks.sort((left, right) => left.depth - right.depth);
 
     metaById.set(node.id, {
-      ...node.baseMeta,
+      ...childRail,
       depth: node.depth,
-      connectorPosition,
-      connectorStartsAtParent,
-      sharedTrunkActiveThroughRow,
-      sharedTrunkActiveBelowRow,
+      rowKind: "subagent",
+      connectorPosition: siblings.length === 1 ? "single" : isLast ? "last" : "middle",
+      sharedTrunkActiveThroughRow: siblingIndex <= lastRunningIndex,
+      sharedTrunkActiveBelowRow: siblingIndex < lastRunningIndex,
+      isBranchActive: node.isRunning,
       ancestorTrunks,
     });
   }
@@ -1196,9 +1093,7 @@ export function findNextNonEmptyTier(
  */
 export function partitionWorkspacesByAge(
   workspaces: FrontendWorkspaceMetadata[],
-  workspaceRecency: Record<string, number>,
-  // The rows the creator walk may pass through, as in partitionWorkspacesBySection.
-  creatorGraph: readonly FrontendWorkspaceMetadata[] = workspaces
+  workspaceRecency: Record<string, number>
 ): AgePartitionResult {
   if (workspaces.length === 0) {
     return { recent: [], buckets: AGE_THRESHOLDS_DAYS.map(() => []) };
@@ -1206,8 +1101,8 @@ export function partitionWorkspacesByAge(
 
   const now = Date.now();
   const thresholdMs = AGE_THRESHOLDS_DAYS.map((d) => d * DAY_MS);
-  const byId = new Map(creatorGraph.map((workspace) => [workspace.id, workspace] as const));
-  const creatorById = placeInCreatorTree(creatorGraph);
+  const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
+  const creatorById = placeInCreatorTree(workspaces);
 
   // Tier index: -1 => recent, 0..N-1 => age buckets.
   const tierByWorkspaceId = new Map<string, number>();
@@ -1241,8 +1136,7 @@ export function partitionWorkspacesByAge(
       return cachedTier;
     }
 
-    // A pinned row never ages out, even under an older creator.
-    const creatorId = isWorkspacePinned(workspace) ? undefined : creatorById.get(workspace.id);
+    const creatorId = creatorById.get(workspace.id);
     const creator = creatorId != null ? byId.get(creatorId) : undefined;
     const tierIndex = creator ? resolveTierIndex(creator) : classifyByOwnRecency(workspace);
 
@@ -1292,10 +1186,7 @@ interface SectionPartitionResult {
  */
 export function partitionWorkspacesBySection(
   workspaces: FrontendWorkspaceMetadata[],
-  sections: WorkspaceGroupConfig[],
-  // The rows the creator walk may pass through. Callers that partition only the shown rows pass
-  // the full list: a hidden sub-agent creator still carries its row's section.
-  creatorGraph: readonly FrontendWorkspaceMetadata[] = workspaces
+  sections: WorkspaceGroupConfig[]
 ): SectionPartitionResult {
   const sectionIds = new Set(sections.map((s) => s.id));
   const unsectioned: FrontendWorkspaceMetadata[] = [];
@@ -1308,7 +1199,7 @@ export function partitionWorkspacesBySection(
 
   // Build workspace lookup for creator resolution
   const byId = new Map<string, FrontendWorkspaceMetadata>();
-  for (const workspace of creatorGraph) {
+  for (const workspace of workspaces) {
     byId.set(workspace.id, workspace);
   }
 
@@ -1349,7 +1240,7 @@ export function resolveEffectiveSectionId(
       return current.subProjectPath;
     }
     walked.add(current.id);
-    const creatorId = getCreatorWorkspaceId(current);
+    const creatorId = getSidebarParentWorkspaceId(current);
     current = creatorId != null ? byId.get(creatorId) : undefined;
   }
   return undefined;

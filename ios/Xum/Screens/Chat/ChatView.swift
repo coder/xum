@@ -1,6 +1,17 @@
 import SwiftUI
 import UIKit
 
+extension View {
+    /// The chat's bottom area shares the transcript's readable column (IPAD-07): capped at
+    /// `XumMetrics.readableWidth` and centred on a wide pane, so the composer's outer edge meets
+    /// the text edge; then the same 12 pt inset as today, which is all a narrow pane sees.
+    func readableBottomColumn() -> some View {
+        frame(maxWidth: XumMetrics.readableWidth)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, XumMetrics.space12)
+    }
+}
+
 /// Chat for one workspace: message list, tool groups, plan and question cards, composer.
 struct ChatView: View {
     let workspaceId: String
@@ -9,30 +20,28 @@ struct ChatView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.topBarRoom) private var topBarRoom
-    @State private var store: ChatStore?
+    @State private var session: ChatViewModel?
+    private var store: ChatStore? { session?.store }
+    private var info: WorkspaceInfoStore? { session?.info }
+    private var lineStore: ActivityLineStore? { session?.lineStore }
+    private var prBadge: PRBadgeStore? { session?.prBadge }
+    private var choices: ComposerChoiceMemory { session?.choices ?? model.composerChoices }
+    @State private var terminal: WorkspaceTerminal.Target?
     @State private var agent = "exec"
     /// The user's pick or the agent's saved model. The composer follows the current server's
     /// default until there is one the server offers: its catalog can still be loading.
     @State private var pickedModel: String?
     @State private var selection = AgentDefaults.Selection()
     private var modelId: String {
-        pickedModel.flatMap { isOffered($0) ? $0 : nil } ?? model.defaultModel
+        pickedModel.flatMap { model.offersModel($0) ? $0 : nil } ?? model.defaultModel
     }
 
-    /// What /model accepts stays picked, as on the web, though the catalog misses it: an explicit
-    /// gateway ID (openrouter:...) or a custom model saved on a provider that only a gateway routes.
-    private func isOffered(_ m: String) -> Bool {
-        if model.modelChoices.contains(m) || ModelIdentity.explicitGatewayPrefix(m) != nil { return true }
-        let provider = ModelName.provider(m)
-        let id = String(m.dropFirst(provider.count + 1))
-        return model.providersConfig?[provider]?["models"]?.array?.contains { ModelIdentity.modelEntryId($0) == id } == true
-    }
     @State private var thinking: ThinkingLevel = .medium
     /// The user picked an agent, model or thinking level here: the workspace's saved settings
     /// no longer replace the composer's.
     @State private var settingsEdited = false
     /// The inspected call is looked up in the store on each render, so a call that is still
-    /// running keeps its output and state current in the open inspector.
+    /// running keeps its output and state current in the open sheet.
     @State private var selectedToolId: String?
     private var selectedTool: ToolCall? {
         guard let id = selectedToolId else { return nil }
@@ -42,25 +51,15 @@ struct ChatView: View {
     /// The sheet stays up while previous / next swap its step: an item binding would present
     /// every step as a new sheet (Mike).
     private var toolSheetShown: Binding<Bool> {
-        // Unfolding to regular width ends the sheet, not the selection: the side panel shows it.
-        Binding(get: { sizeClass != .regular && selectedTool != nil }, set: { if !$0, sizeClass != .regular { selectedToolId = nil } })
+        Binding(get: { selectedTool != nil }, set: { if !$0 { selectedToolId = nil } })
     }
-    @State private var seeded = false
     @State private var transcript = TranscriptController()
-    @State private var transcriptScrolled = false
     @State private var offersJumpToEnd = false
     @State private var topSafeArea: CGFloat = 0
     @State private var bottomSafeArea: CGFloat = 0
     @State private var showInfo = false
-    @State private var info: WorkspaceInfoStore?
-    /// The activity line's background bashes and Chat Instructions.
-    @State private var lineStore: ActivityLineStore?
-    /// The workspace PR and stack badges (#8605), probed only while this chat is shown.
-    @State private var prBadge: PRBadgeStore?
     /// The activity chip whose panel is open (one at a time).
     @State private var openActivity: ActivityChipKind?
-    /// The plan file's text for the latest plan (keyed by its tool call ID).
-    @State private var planFile: (toolId: String, content: String)?
     /// A response fork is in flight: a second tap would make a second workspace.
     @State private var forking = false
     /// The /side chat shown over this one; closing it discards it.
@@ -82,14 +81,10 @@ struct ChatView: View {
     @FocusState private var composerFocused: Bool
     /// The plan card's Revise: the composer asks for plan changes until the next send.
     @State private var revisingPlan = false
-    /// A send waiting on the review notes: the draft still holds its text and the notes are still
-    /// attached, so a second tap would send them twice (ChatInput's in-flight guard around readReviewsForSend).
-    /// The send between the tap and the store taking its text and notes (an edit's request then
-    /// lasts until its turn ends); a token, so an earlier send's end does not release a later one.
-    @State private var preparingSend: UUID?
     @State private var composerFocus = ComposerFocusRequester()
     /// Replies shown as their markdown source (the footer's More menu).
     @State private var sourceShown: Set<String> = []
+    @State private var activityExpansion = ActivityExpansion()
     /// The reader's own toggles of hyper density's work bundles, by message id.
     @State private var workBundleExpanded: [String: Bool] = [:]
     /// Tool call requested by Timeline Reveal (with a monotonic nonce so repeated reveals of the
@@ -141,14 +136,20 @@ struct ChatView: View {
                     .ignoresSafeArea(.keyboard)
                     .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { homeIndicatorInset = $0 }
             }
-            if sizeClass == .regular, openActivity != nil || showInfo || selectedTool != nil || pendingQuestion != nil { sidePanel }
+            if sidePanelShown { sidePanel }
         }
+        .modifier(PanelSidebar(isOpen: sidePanelShown))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { toolbarContent }
+        .toolbarRole(.editor)
         .toolbar(.hidden, for: .tabBar)
         .onAppear {
             isShown = true
-            attach()
+            if session == nil {
+                session = ChatViewModel(workspaceId: workspaceId, model: model)
+                takeUnsentFirstMessage()
+                seedSettings()
+            }
             store?.viewerAppeared()
             model.visibleChatId = workspaceId
             model.list?.markRead(workspaceId)
@@ -157,7 +158,9 @@ struct ChatView: View {
         // useUnreadTracking: the visible chat is read again when the app regains focus.
         .onChange(of: scenePhase) { if scenePhase == .active { model.list?.markRead(workspaceId) } }
         // Reload on return to the app too: the plan file may have been edited elsewhere.
-        .task(id: "\(store?.latestPlanToolId ?? "")|\(scenePhase == .active)") { await loadPlanFile() }
+        .task(id: "\(store?.latestPlanToolId ?? "")|\(scenePhase == .active)") {
+            if scenePhase == .active { await session?.loadPlanFile() }
+        }
         // PR/stack probes run once per show and again when the app regains focus (the web's
         // window-focus subscription); the store's TTLs keep repeats cheap.
         .task(id: scenePhase == .active && prBadge != nil) {
@@ -182,8 +185,6 @@ struct ChatView: View {
         // The server hands back a queued message it did not run (Stop, a refused send): put it
         // back in the composer, then let the server drop its held copy.
         .onChange(of: store?.restoredInput?.seq) { takeRestoredInput() }
-        // The side column shows one panel: a tapped tool row takes it from the activity panel.
-        .onChange(of: selectedToolId) { if selectedToolId != nil, sizeClass == .regular { openActivity = nil } }
         .onChange(of: model.unsentFirstMessages[workspaceId] != nil) { takeUnsentFirstMessage() }
         // A chat opened right after create or fork gets its metadata later, and the first send
         // saves its agent and settings after that.
@@ -215,11 +216,13 @@ struct ChatView: View {
                 Task { await list.scan(workspaceId) }
             }
         }
-        // Regular width (iPhone Duo inner display): the tool detail is a persistent side panel
-        // beside the chat instead of a modal sheet; tapping another row swaps its content.
+        .fullScreenCover(item: $terminal) { target in
+            WorkspaceTerminal(target: target)
+        }
+        .onChange(of: model.servers.currentID) { terminal = nil }
         .sheet(isPresented: toolSheetShown) {
             if let tool = selectedTool {
-                ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: { selectedToolId = $0.id })
+                ToolDetailSheet(tool: tool, onAsk: askAbout, steps: steps(around: tool), onNavigate: inspectTool)
                     // Each step opens at its top with its own tab, as in a new sheet.
                     .id(tool.id)
             }
@@ -259,17 +262,16 @@ struct ChatView: View {
         .task(id: lineStore == nil) { await lineStore?.loadInstructions() }
         .task(id: lineStore == nil) { await lineStore?.followBashes() }
         .task(id: lineStore == nil) { await lineStore?.followWatchers() }
-        .task(id: pendingQuestion?.toolCallId) {
-            if sizeClass == .regular, pendingQuestion != nil { withAnimation { model.splitColumns = .detailOnly } }
-        }
+    }
+
+    private var sidePanelShown: Bool {
+        sizeClass == .regular && (openActivity != nil || showInfo || pendingQuestion != nil)
     }
 
     /// A plain column rather than `.inspector`: an open inspector turns into a sheet when the
     /// Duo folds, and that sheet stayed on the outer display, empty, after the split view went away.
     @ViewBuilder private var sidePanel: some View {
         Group {
-            // A pending question takes the panel (read the plan while answering); a tapped tool
-            // row replaces it until the panel is closed.
             if openActivity != nil, let store, let lineStore {
                 ObservationScope {
                     ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
@@ -285,10 +287,6 @@ struct ChatView: View {
                     onOpenChildWorkspace: openChildFromInfo,
                     onOpenSideChat: sideChatOpener
                 )
-            } else if let tool = selectedTool {
-                ToolDetailSheet(tool: tool, onAsk: askAbout, onClose: { selectedToolId = nil }, steps: steps(around: tool),
-                                onNavigate: { selectedToolId = $0.id })
-                    .id(tool.id)
             } else if let question = pendingQuestion, let store {
                 QuestionCard(question: question, panel: true, form: formBinding(store, question.toolCallId),
                              busy: store.answersInFlight.contains(question.toolCallId),
@@ -301,7 +299,7 @@ struct ChatView: View {
                 .padding(.top, 8)
             }
         }
-        .frame(width: 360)
+        .frame(width: XumMetrics.sidePanelWidth)
         .frame(maxHeight: .infinity)
         .background { TapObserver { composerFocus.blur() } }
         .background { XumColor.surfacePrimary.ignoresSafeArea() }
@@ -424,7 +422,9 @@ struct ChatView: View {
                 revealedTool = nil
             }
             if sizeClass != .regular { showInfo = false }
-            transcript.revealRow(message.id, toolCallId: anchor.toolCallId, animated: true)
+            let items = TranscriptItem.build(SpecialMessage.foldingPeerTriggers(store.messages))
+            let target = activityExpansion.reveal(messageId: message.id, in: items)
+            transcript.revealRow(target?.row ?? message.id, toolCallId: anchor.toolCallId ?? target.map { "event." + $0.event })
             return .revealed
         case .cancelled:
             return .cancelled
@@ -492,39 +492,6 @@ struct ChatView: View {
         store.report("The first message did not send: \(unsent.reason)")
     }
 
-    private func attach() {
-        guard !seeded else { return }
-        seeded = true
-        store = model.chatStore(workspaceId)
-        takeUnsentFirstMessage()
-        info = model.servers.currentClient.map { WorkspaceInfoStore(workspaceId: workspaceId, client: $0) }
-        info?.projectPath = workspace?.projectPath
-        info?.taskTrunkBranch = workspace?.raw["taskTrunkBranch"]?.string
-        lineStore = model.servers.currentClient.map { ActivityLineStore(workspaceId: workspaceId, client: $0) }
-        // A side chat runs in its main chat's checkout and shows no badges, so it probes nothing.
-        if workspace?.isSideChat != true {
-            prBadge = model.servers.currentClient.map {
-                PRBadgeStore(workspaceId: workspaceId, runtimeKind: workspace?.runtime ?? .local, client: $0)
-            }
-        }
-        seedSettings()
-    }
-
-    /// Retried with backoff while the task runs: a plan whose text is only in its file has no
-    /// Implement until this read succeeds.
-    private func loadPlanFile() async {
-        guard scenePhase == .active, let toolId = store?.latestPlanToolId, let c = model.servers.currentClient else { return }
-        var delay: UInt64 = 1
-        while !Task.isCancelled {
-            if let r = try? await c.call("workspace/getPlanContent", ["workspaceId": .string(workspaceId)]) {
-                if let content = r["data"]?["content"]?.string, store?.latestPlanToolId == toolId { planFile = (toolId, content) }
-                return
-            }
-            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
-            delay = min(delay * 2, 30)
-        }
-    }
-
     private var savedSettings: [JSONValue?] { [workspace?.raw["agentId"], workspace?.raw["aiSettingsByAgent"]] }
 
     /// Agent/model/thinking start from the workspace's last selected agent (metadata `agentId`)
@@ -533,7 +500,7 @@ struct ChatView: View {
         // A pick made here earlier (this view can be rebuilt) wins over the saved settings until
         // a send with it is saved.
         retireSentPick()
-        if let pick = ComposerChoiceMemory.picks[workspaceId] {
+        if let pick = choices.picks[workspaceId] {
             settingsEdited = true
             agent = pick.agent
             pickedModel = pick.model
@@ -549,13 +516,13 @@ struct ChatView: View {
 
     @discardableResult
     private func retireSentPick() -> Bool {
-        ComposerChoiceMemory.retireIfSaved(workspaceId, agentId: workspace?.raw["agentId"]?.string,
+        choices.retireIfSaved(workspaceId, agentId: workspace?.raw["agentId"]?.string,
                                            aiSettingsByAgent: workspace?.raw["aiSettingsByAgent"])
     }
 
     /// A send that saves the composer's settings (not a one-shot or command) marks its pick sent.
     private func markPickSent() {
-        ComposerChoiceMemory.markSent(workspaceId, pick: ComposerChoiceMemory.picks[workspaceId], model: modelId,
+        choices.markSent(workspaceId, pick: choices.picks[workspaceId], model: modelId,
                                       thinking: effectiveThinking, agentId: workspace?.raw["agentId"]?.string,
                                       aiSettingsByAgent: workspace?.raw["aiSettingsByAgent"])
     }
@@ -565,13 +532,13 @@ struct ChatView: View {
         var pick = ComposerChoiceMemory.Choice(agent: agent, model: pickedModel, thinking: thinking, selection: selection)
         // Deliberate picks stay the pending intent for the same agent; an agent switch re-resolves
         // the selection from the saved bucket and starts without them.
-        if let old = ComposerChoiceMemory.picks[workspaceId], old.agent == agent {
+        if let old = choices.picks[workspaceId], old.agent == agent {
             pick.tierPicked = old.tierPicked
             pick.modelPicked = old.modelPicked
             pick.thinkingPicked = old.thinkingPicked
             pick.reasoningPicked = old.reasoningPicked
         }
-        ComposerChoiceMemory.picks[workspaceId] = pick
+        choices.picks[workspaceId] = pick
     }
 
     /// The thinking level the server accepts for this model (ThinkingPolicy).
@@ -624,13 +591,13 @@ struct ChatView: View {
     private func pickPro() {
         selection.reasoningMode = ReasoningModes.toggledMode(from: proRows.shownMode, target: "pro")
         rememberPick()
-        ComposerChoiceMemory.picks[workspaceId]?.reasoningPicked = true
+        choices.picks[workspaceId]?.reasoningPicked = true
     }
 
     /// The deliberate picks' intent for the next send (getAiSelectionIntentForSendOptions); nil
     /// once the pick retired (the send's values are saved, or the saved settings changed after it).
     private var aiSelectionIntent: JSONValue? {
-        ComposerChoiceMemory.aiSelectionIntent(pick: ComposerChoiceMemory.picks[workspaceId], sentModel: modelId,
+        ComposerChoiceMemory.aiSelectionIntent(pick: choices.picks[workspaceId], sentModel: modelId,
                                                sentThinking: effectiveThinking,
                                                sentReasoning: selectionOptions["reasoningMode"]?.string,
                                                sentTier: selectionOptions["serviceTier"]?.string,
@@ -647,7 +614,7 @@ struct ChatView: View {
     private func setSpeed(_ next: String) {
         selection.serviceTier = next
         rememberPick()
-        ComposerChoiceMemory.picks[workspaceId]?.tierPicked = true
+        choices.picks[workspaceId]?.tierPicked = true
         if let store, store.isStreaming { store.setActiveTurnServiceTier(next) }
     }
 
@@ -738,9 +705,7 @@ struct ChatView: View {
         case replayFailed
     }
 
-    /// The chat state that rows read (plan cards, the inspected tool row).
     private struct RowContext: Hashable {
-        var inspectedId: String?
         var latestPlanToolId: String?
         var planFileToolId: String?
         var planFileContent: String?
@@ -759,13 +724,18 @@ struct ChatView: View {
     struct LatestUserRow: Equatable {
         let id: String
         let sending: Bool
-        init(_ m: ChatMessage) { id = m.id; sending = m.sendingId != nil }
+        let isReaderMessage: Bool
+        init(_ m: ChatMessage) {
+            id = m.id
+            sending = m.sendingId != nil
+            isReaderMessage = m.isReaderMessage
+        }
     }
 
     /// The server's row taking a sending row's place is the same message: a reader who scrolled
     /// up while it was confirmed stays where they are.
     static func followsNewUserRow(from old: LatestUserRow?, to new: LatestUserRow?) -> Bool {
-        guard let new, new != old else { return false }
+        guard let new, new.isReaderMessage, new != old else { return false }
         return !(old?.sending == true && !new.sending)
     }
 
@@ -779,13 +749,13 @@ struct ChatView: View {
     /// view); a drag up stops following, and reaching the end again or sending resumes it.
     private func messages(_ store: ChatStore) -> some View {
         let messages = SpecialMessage.foldingPeerTriggers(store.messages) + store.sendingMessages
+        let latestUser = messages.last(where: { $0.role == .user })
         let context = RowContext(
-            inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
             latestPlanToolId: store.latestPlanToolId,
-            planFileToolId: planFile?.toolId,
-            planFileContent: planFile?.content,
+            planFileToolId: session?.planFile?.toolId,
+            planFileContent: session?.planFile?.content,
             implementing: store.latestPlanToolId.map(store.implementingPlanIds.contains) ?? false,
-            latestUserId: messages.last(where: { $0.role == .user })?.id,
+            latestUserId: latestUser?.id,
             turnActive: store.isStreaming || !store.caughtUp,
             bashSummaryMode: model.bashSummaryMode,
             density: model.transcriptDensity,
@@ -793,25 +763,36 @@ struct ChatView: View {
             revealedTool: revealedTool
         )
         var rows: [TranscriptRow] = []
-        if store.hasOlder { rows.append(TranscriptRow(id: TranscriptCollection.olderID, value: store.loadingOlder)) }
-        var shown: [String: RowValue] = [:]
-        var extras: [String: ExtraRow] = [:]
+        if store.hasOlder { rows.append(TranscriptRow(id: TranscriptRow.olderID, value: store.loadingOlder)) }
         func add(_ id: String, _ row: ExtraRow) {
-            guard extras[id] == nil else { return }
-            extras[id] = row
             rows.append(TranscriptRow(id: id, value: row))
         }
         let tailId = messages.last?.id
         // Only the newest card acts, and only once the turn is over (RetryBarrier, InterruptedBarrier).
         let turnOver = !store.isStreaming && store.caughtUp && store.reconnectAttempt == 0
-        for (i, m) in messages.enumerated() {
-            let value = RowValue(message: m, footer: showFooter(at: i, in: messages), context: context,
-                                 showSource: sourceShown.contains(m.id), startHereDisabled: !store.caughtUp || store.isStreaming || startingHere,
-                                 workBundleExpanded: workBundleExpanded[m.id],
-                                 unconfirmed: m.sendingId.map(store.draft.isUnconfirmed) ?? false)
+        let items = TranscriptItem.build(messages)
+        let status = activity(store)
+        let tailGroup = items.last?.activity
+        for item in items {
+            let i: Int
+            switch item {
+            case .group(let group):
+                let value = ActivityGroupRow(group: group, expanded: activityExpansion.isExpanded(group),
+                                             openEvents: activityExpansion.events.intersection(group.events.map(\.id)),
+                                             lifecyclePhrase: group.id == tailGroup?.id ? status.lifecyclePhrase : nil,
+                                             revealedTool: revealedTool,
+                                             bashSummaryMode: context.bashSummaryMode)
+                rows.append(TranscriptRow(id: group.id, value: value, isLive: group.isLive))
+                continue
+            case .message(let index): i = index
+            }
+            let m = messages[i]
             if Self.showsRow(m) {
+                let value = RowValue(message: m, footer: Self.showFooter(at: i, in: messages), context: context,
+                                     showSource: sourceShown.contains(m.id), startHereDisabled: !store.caughtUp || store.isStreaming || startingHere,
+                                     workBundleExpanded: workBundleExpanded[m.id],
+                                     unconfirmed: m.sendingId.map(store.draft.isUnconfirmed) ?? false)
                 rows.append(TranscriptRow(id: m.id, value: value, isLive: m.isStreaming))
-                if shown[m.id] == nil { shown[m.id] = value }
             }
             let tail = m.id == tailId
             if let failure = m.failure {
@@ -825,7 +806,7 @@ struct ChatView: View {
         if let last = messages.last, last.role == .user, !store.isStreaming, store.lifecyclePhase == "interrupted" {
             add("interrupted.tail", .interrupted(canContinue: turnOver, busy: store.retrying, error: store.retryError))
         }
-        if let phrase = activity(store).phrase {
+        if tailGroup?.isLive != true, let phrase = status.phrase {
             add("status", .status(phrase: phrase, startedAt: store.turnStartedAt, model: store.streamThinking?.model ?? modelId))
         }
         if store.replayFailed { add("replayFailed", .replayFailed) }
@@ -835,19 +816,18 @@ struct ChatView: View {
                 controller: transcript,
                 topSafeArea: topSafeArea,
                 bottomSafeArea: bottomSafeArea,
-                onScrolledChange: { transcriptScrolled = $0 },
                 onTap: { composerFocus.blur() },
                 onJumpToEndChange: { offersJumpToEnd = $0 },
                 onUserDrag: { revealGeneration += 1 }
-            ) { id in
-                if id == TranscriptCollection.olderID {
-                    AnyView(LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) })
-                } else if let value = shown[id] {
-                    AnyView(messageRow(value, store: store))
-                } else if let extra = extras[id] {
-                    AnyView(extraRow(extra, store: store))
-                } else {
-                    AnyView(EmptyView())
+            ) { row in
+                if row.id == TranscriptRow.olderID {
+                    LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) }
+                } else if let value = row.value.base as? RowValue {
+                    messageRow(value, store: store)
+                } else if let group = row.activity {
+                    activityRow(group, replayVersion: store.replayVersion)
+                } else if let extra = row.value.base as? ExtraRow {
+                    extraRow(extra, store: store)
                 }
             }
             // Keyboard avoidance would shrink the frame while the bottom inset also grows by
@@ -855,8 +835,8 @@ struct ChatView: View {
             .ignoresSafeArea(edges: .vertical)
             .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottomSafeArea = $0 }
             .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { topSafeArea = $0 }
-            .scrollTopFade(isScrolled: transcriptScrolled)
-            .onChange(of: messages.last(where: { $0.role == .user }).map(LatestUserRow.init)) { old, new in
+            .chatTopFade()
+            .onChange(of: latestUser.map(LatestUserRow.init)) { old, new in
                 // The user's own new message always brings the stream back into view.
                 if Self.followsNewUserRow(from: old, to: new) { transcript.scrollToEnd(animated: old != nil) }
             }
@@ -940,12 +920,40 @@ struct ChatView: View {
         Task { await store.loadOlder() }
     }
 
+    private func inspectTool(_ tool: ToolCall) {
+        selectedToolId = tool.id
+    }
+
+    private func activityRow(_ row: ActivityGroupRow, replayVersion: Int) -> some View {
+        ActivityGroupView(row: row, toggleGroup: {
+            activityExpansion.groups[row.group.id] = !row.expanded
+        }, toggleEvent: { id in
+            activityExpansion.events.formSymmetricDifference([id])
+        }, inspect: inspectTool) { event, compact in
+            ActivityDetails(event: event) {
+                ForEach(event.work) { message in
+                    ForEach(bodyElements(message)) { element in
+                        switch element.kind {
+                        case .reasoning(let text, let live):
+                            ThinkingBlock(text: text, startedAt: message.reasoningStartedAt, endedAt: message.reasoningEndedAt,
+                                          isStreaming: live, replayVersion: replayVersion, inActivity: true)
+                        case .tools(let tools):
+                            ToolGroupCard(tools: tools, revealedTool: row.revealedTool,
+                                          activityCompact: compact, bashSummaryMode: row.bashSummaryMode, onTap: inspectTool)
+                        case .text, .plan, .answered: EmptyView()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @ViewBuilder private func messageRow(_ value: RowValue, store: ChatStore) -> some View {
         let m = value.message
         if case .request(let command, _)? = m.compaction {
             CompactionRequestMarker(command: command)
         } else if case .summary(let source)? = m.compaction {
-            CompactionCard(message: m, source: source)
+            CompactionCard(message: m, source: source, replayVersion: store.replayVersion)
         } else if let special = m.special {
             SpecialMessageView(special: special, message: m)
         } else if m.role == .user {
@@ -1087,17 +1095,20 @@ struct ChatView: View {
                                          revealedTool: ToolRevealRequest?, store: ChatStore) -> some View {
         switch el.kind {
         case .text(let text):
-            if showSource { MarkdownSourceView(text: text) } else { AssistantTextView(text: text) }
-        case .reasoning(let text, let live):
-            ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt, isStreaming: live)
-        case .tools(let tools):
-            ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
-                          revealedTool: revealedTool,
-                          isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode) { tool in
-                if sizeClass == .regular { withAnimation { model.splitColumns = .detailOnly } }
-                showInfo = false
-                selectedToolId = tool.id
+            if showSource {
+                MarkdownSourceView(text: text)
+            } else {
+                let live = m.isStreaming && el.id == m.parts.last?.id
+                StreamingText(text: text, liveReplayVersion: live ? store.replayVersion : nil) {
+                    AssistantTextView(text: $0)
+                }
             }
+        case .reasoning(let text, let live):
+            ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt,
+                          isStreaming: live, replayVersion: store.replayVersion)
+        case .tools(let tools):
+            ToolGroupCard(tools: tools, revealedTool: revealedTool,
+                          isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode, onTap: inspectTool)
         case .answered(let answered, let toolCallId):
             AnsweredQuestionsLine(answered: answered)
                 .modifier(TranscriptToolFrameModifier(toolCallId: toolCallId))
@@ -1107,13 +1118,13 @@ struct ChatView: View {
                 modelName: m.model,
                 timestamp: m.timestamp,
                 canImplement: store.latestPlanToolId == tool.id && !store.implementingPlanIds.contains(tool.id),
-                fileContent: planFile?.toolId == tool.id ? planFile?.content : nil,
+                fileContent: session?.planFile?.toolId == tool.id ? session?.planFile?.content : nil,
                 onImplement: {
                     guard modelReady(store) else { return }
                     // The composer moves to Exec with it, so the next message does not go back to Plan.
                     applySettings(for: "exec")
                     rememberPick()
-                    let file = planFile?.toolId == tool.id ? planFile?.content : nil
+                    let file = session?.planFile?.toolId == tool.id ? session?.planFile?.content : nil
                     Task {
                         try? await store.implement(plan: tool, planFile: file, options: sendOptions)
                     }
@@ -1123,7 +1134,7 @@ struct ChatView: View {
                     composerFocus.focus()
                 },
                 onStartHere: {
-                    try await store.startHere(plan: tool, planFile: planFile?.toolId == tool.id ? planFile?.content : nil)
+                    try await store.startHere(plan: tool, planFile: session?.planFile?.toolId == tool.id ? session?.planFile?.content : nil)
                 },
                 startHereDisabled: store.isStreaming || !store.caughtUp
             )
@@ -1138,9 +1149,9 @@ struct ChatView: View {
     }
 
     /// Footer only under the last assistant message of a turn, once it has finished streaming.
-    private func showFooter(at i: Int, in messages: [ChatMessage]) -> Bool {
+    static func showFooter(at i: Int, in messages: [ChatMessage]) -> Bool {
         let m = messages[i]
-        guard m.role == .assistant, m.special == nil, !m.isStreaming, !m.parts.isEmpty else { return false }
+        guard m.role == .assistant, m.special == nil, !m.isStreaming, m.hasVisibleText else { return false }
         return i == messages.count - 1 || messages[i + 1].role == .user
     }
 
@@ -1180,6 +1191,7 @@ struct ChatView: View {
                     try await store.answerSandbox(approval, approved: approved)
                 }
                 .id(approval.toolCallId)
+                .strayTapEdge()
             } else {
                 let question = sizeClass == .regular ? nil : store.pendingQuestion
                 if let question {
@@ -1214,7 +1226,7 @@ struct ChatView: View {
                     // Each agent has its own saved model and thinking, as Implement applies them.
                     agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
                     // A concrete pick ends Auto for its dimension, as the web composer's pick does.
-                    modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick(); ComposerChoiceMemory.picks[workspaceId]?.modelPicked = true }),
+                    modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick(); choices.picks[workspaceId]?.modelPicked = true }),
                     thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; selection.autoThinking = false; rememberPick() }),
                     agents: store.agents,
                     voiceChat: voiceAvailable ? store : nil,
@@ -1225,17 +1237,17 @@ struct ChatView: View {
                     placeholder: placeholder(store, question: question != nil),
                     isStreaming: store.isStreaming,
                     sending: sideChatOpening,
-                    contextFraction: store.contextTokens.map { min(1, Double($0) / Double(ModelName.contextWindow(store.lastModel ?? modelId))) },
+                    contextFraction: store.contextTokens.map { min(1, Double($0) / Double(ModelName.contextWindow(store.contextModel(selected: modelId)))) },
                     ready: canDispatch(store) || canDefer(store),
                     attachments: store.draft.visibleAttachments,
                     processingAttachments: store.processingAttachments,
                     oneRow: question != nil,
-                    maxLines: windowHeight < 700 ? 3 : 6,
+                    maxLines: windowHeight < XumMetrics.shortWindow ? 3 : 6,
                     onPick: { count, load in store.attachFiles(count: count, loading: load) },
                     onRemoveAttachment: { store.draft.removeAttachment($0) },
-                    reviews: composerReviews(store),
-                    onDetachReview: { id in removeReview(id, store) { await info?.reviewState.setStatus([id], .pending) } },
-                    onDeleteReview: { id in removeReview(id, store) { await info?.reviewState.delete(id) } },
+                    reviews: session?.composerReviews ?? [],
+                    onDetachReview: { session?.removeReview($0, delete: false) },
+                    onDeleteReview: { session?.removeReview($0, delete: true) },
                     onSend: { send(store) },
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
                     onStop: { Task { try? await store.interrupt() } },
@@ -1254,7 +1266,7 @@ struct ChatView: View {
                     // vs setWorkspaceModelWithOrigin, modelChange.ts:96, which marks only model).
                     onPickThinking: { level in
                         rememberPick()
-                        ComposerChoiceMemory.picks[workspaceId]?.thinkingPicked = true
+                        choices.picks[workspaceId]?.thinkingPicked = true
                         // Mid-turn nudge with the picked level (not the stale binding value): the
                         // new level also applies to the running turn's next step (web
                         // requestActiveTurnThinkingLevel, best effort, silent on errors).
@@ -1266,6 +1278,7 @@ struct ChatView: View {
                     await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { composerTop = $0 }
+                .strayTapEdge()
                 // The menu covers the docks and scrolls in the room left above the composer: a
                 // menu in the stack pushed the composer behind the keyboard on the open Duo.
                 .menuAbove(focused: composerFocused, text: text) {
@@ -1294,9 +1307,10 @@ struct ChatView: View {
         // A measurement of other docks says nothing about these: decide on the current height
         // until they show unfolded once.
         .onChange(of: presentDocks(store)) { expandedDocksHeight = nil }
-        .padding(.horizontal, 12)
+        .readableBottomColumn()
         .padding(.top, 4)
         .padding(.bottom, composerBottomPadding)
+        .strayTapShield(bottomInset: homeIndicatorInset)
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { bottomStackTop = $0 }
         .animation(.easeOut(duration: 0.25), value: keyboardUp)
     }
@@ -1309,14 +1323,11 @@ struct ChatView: View {
                           instructions: lineStore?.instructions)
     }
 
-    /// On regular width the panel takes the side column, in place of the info or tool panel.
+    /// On regular width the panel takes the side column, in place of the info panel.
     private var activityBinding: Binding<ActivityChipKind?> {
         Binding(get: { openActivity }, set: { kind in
             if kind != nil, sizeClass == .regular {
                 showInfo = false
-                selectedToolId = nil
-                // List, chat and panel do not fit side by side, as for the info and tool panels.
-                model.splitColumns = .detailOnly
             }
             withAnimation { openActivity = kind }
         })
@@ -1365,7 +1376,6 @@ struct ChatView: View {
 
     private func openInfo() {
         withAnimation {
-            if sizeClass == .regular, !showInfo { model.splitColumns = .detailOnly }
             openActivity = nil
             showInfo = true
         }
@@ -1379,8 +1389,7 @@ struct ChatView: View {
 
     // MARK: - Actions
 
-    /// The composer's send options (the web's getSendOptionsFromStorage), for sends that are not
-    /// typed: question answers, Implement, resumes.
+    /// The composer's send options (the web's getSendOptionsFromStorage).
     private var sendOptions: [String: JSONValue] {
         selectionOptions.merging(["model": .string(modelId), "agentId": .string(agent), "thinkingLevel": .string(effectiveThinking.rawValue)]) { _, new in new }
     }
@@ -1414,7 +1423,7 @@ struct ChatView: View {
 
     /// A picked model the server no longer offers falls back to its default, said once.
     private func noteMissingModel() {
-        guard model.modelsLoaded, let picked = pickedModel, !isOffered(picked), noticedMissingModel != picked else { return }
+        guard model.modelsLoaded, let picked = pickedModel, !model.offersModel(picked), noticedMissingModel != picked else { return }
         noticedMissingModel = picked
         modelNotice = "\(ModelName.display(picked)) is not available on \(serverName). Using \(ModelName.display(model.defaultModel))."
     }
@@ -1469,83 +1478,6 @@ struct ChatView: View {
         return text.distance(from: text.startIndex, to: caret)
     }
 
-    private static let editReviewPrefix = "edit-review-"
-    private static let restoredReviewPrefix = "restored-review-"
-
-    /// What the composer shows and sends: the edited message's notes while editing, a taken-back
-    /// queued message's notes, else the notes attached from the Changes tab.
-    private func composerReviews(_ store: ChatStore) -> [ReviewNote] {
-        let prefix = store.editing == nil ? Self.restoredReviewPrefix : Self.editReviewPrefix
-        guard let own = store.editing.map(\.reviews) ?? store.restoredReviews else {
-            return (info?.reviewState.attached ?? []).filter { !store.heldReviewIds.contains($0.id) }
-        }
-        return own.enumerated().compactMap { i, data in
-            ReviewNote(json: ["id": .string(prefix + String(i)), "status": "attached", "data": data])
-        }
-    }
-
-    /// The composer's own notes (an edit's or a restored queue's), which no review-state write checks off.
-    private func ownsReviews(_ store: ChatStore) -> Bool { store.editing != nil || store.restoredReviews != nil }
-
-    private func removeReview(_ id: String, _ store: ChatStore, attached: @escaping () async -> Bool?) {
-        if id.hasPrefix(Self.editReviewPrefix), let i = Int(id.dropFirst(Self.editReviewPrefix.count)) {
-            store.removeEditReview(at: i)
-        } else if id.hasPrefix(Self.restoredReviewPrefix), let i = Int(id.dropFirst(Self.restoredReviewPrefix.count)) {
-            store.removeRestoredReview(at: i)
-        } else {
-            Task {
-                if await attached() == false { store.report("The review note was not changed: \(info?.reviewState.error ?? "Unknown error")") }
-            }
-        }
-    }
-
-    /// The notes a send took stay out of the composer and the next send until the backend takes
-    /// the send (prepareMessagePayload's sentReviewIds: they are checked off) or refuses it (they
-    /// come back with its text). An edit's and a restored queue's notes were checked when first sent.
-    /// `restored`: the send took a restored queue's notes, which may be none once the user removed them all.
-    private func holdSent(_ reviews: [ReviewNote], _ store: ChatStore, restored: Bool) {
-        store.holdReviews(reviews.map(\.id), restored: restored)
-    }
-
-    private func settleSent(_ reviews: [ReviewNote], _ store: ChatStore, restored: Bool, accepted: Bool) async {
-        let ids = reviews.map(\.id).filter { !$0.hasPrefix(Self.editReviewPrefix) && !$0.hasPrefix(Self.restoredReviewPrefix) }
-        if accepted, !ids.isEmpty, await info?.reviewState.setStatus(ids, .checked) == false {
-            store.report("The sent review notes could not be checked off, so they are still attached to the next message.")
-        }
-        store.releaseReviews(reviews.map(\.id), restored: restored, refused: !accepted)
-    }
-
-    /// readReviewsForSend: a new message waits for the review state to load, so it does not leave
-    /// out notes it has not seen yet; if they never load it sends none and says so.
-    private func reviewsForSend(_ store: ChatStore, editReviews: [ReviewNote]?) async -> [ReviewNote] {
-        if let editReviews { return editReviews }
-        guard let state = info?.reviewState else { return [] }
-        if let attached = await state.attachedForSend() { return attached.filter { !store.heldReviewIds.contains($0.id) } }
-        store.report("Review notes could not be loaded, so none were attached. They are kept; send them once they load.")
-        return []
-    }
-
-    /// A message, a skill's message or a one-shot: the notes it takes are held until the backend settles it.
-    /// `aiSelectionIntent` is a deliberate pick captured before its send consumed it (ChatView's dispatch).
-    private func sendMessage(_ store: ChatStore, typed: String, message: String? = nil, metadata: JSONValue?, attachments: [DraftAttachment],
-                             editReviews: [ReviewNote]?, dispatch: QueuedMessage.DispatchMode, aiSelectionIntent: JSONValue? = nil,
-                             oneShot: SlashCommands.OneShot? = nil) {
-        let restored = store.editing == nil && store.restoredReviews != nil
-        let token = UUID()
-        preparingSend = token
-        let release: @MainActor () -> Void = { if preparingSend == token { preparingSend = nil } }
-        Task {
-            let reviews = await reviewsForSend(store, editReviews: editReviews)
-            holdSent(reviews, store, restored: restored)
-            let sent = try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, reviews: reviews.map(\.data),
-                                             model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot,
-                                             selection: selectionOptions, aiSelectionIntent: aiSelectionIntent,
-                                             taken: release, settled: { await settleSent(reviews, store, restored: restored, accepted: $0) })
-            if sent != true { await settleSent(reviews, store, restored: restored, accepted: false) }
-            release()
-        }
-    }
-
     /// The web composer's handleSend: a typed command runs as the web runs it, anything else is
     /// a message (the draft takes it out of the composer and puts it back if it was not sent).
     /// The draft takes the text as typed and trims what it sends, as the web composer does: a
@@ -1554,9 +1486,8 @@ struct ChatView: View {
         let typed = store.draft.text
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = store.draft.visibleAttachments
-        // An edit or a restored queue sends its own notes (the web's draftReviews); else the attached ones.
-        let editReviews = ownsReviews(store) ? composerReviews(store) : nil
-        guard !text.isEmpty || !attachments.isEmpty || !composerReviews(store).isEmpty, store.processingAttachments == 0, preparingSend == nil else { return }
+        guard let session, !text.isEmpty || !attachments.isEmpty || !session.composerReviews.isEmpty,
+              store.processingAttachments == 0, session.preparingSend == nil else { return }
         if canDefer(store) {
             store.deferredSend = dispatch
             return
@@ -1586,7 +1517,7 @@ struct ChatView: View {
             // captures the intent before it consumes the pick).
             let intent = aiSelectionIntent
             markPickSent()
-            sendMessage(store, typed: typed, metadata: inlineMetadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch, aiSelectionIntent: intent)
+            session.sendMessage(typed: typed, metadata: inlineMetadata, attachments: attachments, options: options, dispatch: dispatch, aiSelectionIntent: intent)
         case .clear? where store.editing != nil, .compact? where store.editing != nil:
             store.report("Cancel editing to run this command.")
         case .clear(let soft)?:
@@ -1609,11 +1540,11 @@ struct ChatView: View {
             // intent must ride it too or a later reawakening can overwrite the user's choice.
             let intent = aiSelectionIntent
             markPickSent()
-            sendMessage(store, typed: typed, message: message, metadata: metadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch, aiSelectionIntent: intent)
+            session.sendMessage(typed: typed, message: message, metadata: metadata, attachments: attachments, options: options, dispatch: dispatch, aiSelectionIntent: intent)
         case .modelOneShot(let oneShot)?:
             // A send modifier, not a command: the store swaps in the one-shot model and level for
             // this message and leaves the composer's choices as they are.
-            sendMessage(store, typed: typed, metadata: inlineMetadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch, oneShot: oneShot)
+            session.sendMessage(typed: typed, metadata: inlineMetadata, attachments: attachments, options: options, dispatch: dispatch, oneShot: oneShot)
         case .modelSet(let newModel)?:
             Task { await setModel(newModel, store: store, typed: typed) }
         case .planShow?:
@@ -1639,6 +1570,12 @@ struct ChatView: View {
             } else {
                 store.report("No project selected")
             }
+        case .idleCleanup(let hours)?:
+            if let workspace, !workspace.isScratch, !workspace.projectPath.isEmpty {
+                Task { await store.setIdleCleanup(hours: hours, projectPath: workspace.projectPath, typed: typed) }
+            } else {
+                store.report("No project selected")
+            }
         case .heartbeat(let minutes)?:
             Task { await store.setHeartbeat(minutes: minutes, typed: typed) }
         case .workflow(let scriptPath, let args)?:
@@ -1661,30 +1598,12 @@ struct ChatView: View {
     /// /model: the composer's model from now on (the web's model-set), with a custom model
     /// added to its provider's list so the pickers offer it.
     private func setModel(_ newModel: String, store: ChatStore, typed: String) async {
-        guard let c = model.servers.currentClient else { return }
-        let serverID = model.servers.currentID
-        store.draft.setText("")
-        let providers = try? await c.call("providers/getConfig", nil)
-        guard model.servers.currentID == serverID else { return }
-        switch SlashCommands.modelSet(newModel, providers: providers, providersLoadFailed: providers == nil) {
-        case .refuse(let reason):
-            store.draft.restore(typed)
-            store.report(reason)
-        case .apply(let save):
-            if let save {
-                let call = ModelCalls.setModels(save.provider, save.models)
-                if (try? await c.call(call.procedure, call.body)) != nil, let fresh = try? await c.call("providers/getConfig", nil),
-                   model.servers.currentID == serverID {
-                    model.providersChanged(fresh)
-                }
-                guard model.servers.currentID == serverID else { return }
-            }
-            pickedModel = newModel
-            selection.autoModel = false
-            rememberPick()
-            ComposerChoiceMemory.picks[workspaceId]?.modelPicked = true
-            store.notice("Model changed to \(newModel)")
-        }
+        guard await session?.prepareModelSelection(newModel, typed: typed, model: model) == true else { return }
+        pickedModel = newModel
+        selection.autoModel = false
+        rememberPick()
+        choices.picks[workspaceId]?.modelPicked = true
+        store.notice("Model changed to \(newModel)")
     }
 
     /// /fork and /new: the new workspace opens, with the start message sent there. The draft is
@@ -1692,18 +1611,17 @@ struct ChatView: View {
     private func forkOrCreate(_ store: ChatStore, typed: String, message: String?, fork: Bool) async {
         store.draft.setText("")
         let serverID = model.servers.currentID
+        let send = message.map { FirstSend.Request(message: $0, model: modelId, agentId: agent, thinking: effectiveThinking, selection: selectionOptions) }
         do {
-            if fork, message == nil {
+            if fork, send == nil {
                 try await model.forkAndOpen(workspaceId)
-            } else if fork, let message {
+            } else if fork, let send {
                 await store.draft.flush()
-                let id = try await model.fork(workspaceId, message: message, model: modelId, agentId: agent, thinking: effectiveThinking,
-                                              selection: selectionOptions)
+                let id = try await model.fork(workspaceId, send: send)
                 if model.servers.currentID == serverID { model.open(id) }
             } else {
                 guard let projectPath = workspace?.projectPath else { throw APIError.rejected("Failed to get workspace info") }
-                try await model.createFromTrunk(projectPath: projectPath, message: message, model: modelId, agentId: agent,
-                                                thinking: effectiveThinking, selection: selectionOptions)
+                try await model.createFromTrunk(projectPath: projectPath, send: send)
             }
         } catch {
             store.draft.restore(typed)
@@ -1796,7 +1714,7 @@ struct ChatView: View {
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
         if fold.showsTitle {
             ToolbarItem(placement: .principal) {
-                VStack(spacing: 1) {
+                VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
                         Text(workspace?.displayName ?? workspaceId)
                             .textStyle(.rowTitle, size: 15)
@@ -1814,12 +1732,12 @@ struct ChatView: View {
         }
         if showsTrailing {
             ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 2) {
+                HStack(spacing: barMetrics.spacing) {
                     if fold.showsStackBadge, let stack = prBadge?.stack {
                         PRStackBadgeView(stack: stack)
                     }
                     if let workspace, !workspace.isSideChat, fold.showsBell {
-                        WorkspaceNotifyMenu(workspace: workspace)
+                        WorkspaceNotifyMenu(workspace: workspace, controlSize: barMetrics.control)
                     }
                     if fold.showsInfo {
                         infoButton
@@ -1848,13 +1766,19 @@ struct ChatView: View {
         workspace?.isSideChat == true ? nil : prBadge?.pr
     }
 
+    private var barMetrics: ChatTopBarFolding.Metrics {
+        guard sizeClass == .regular, windowHeight >= XumMetrics.shortWindow,
+              (topBarRoom ?? .infinity) >= XumMetrics.shortWindow else { return .compact }
+        return .regular
+    }
+
     private var fold: ChatTopBarFold {
         let mainChat = workspace?.isSideChat != true
         return ChatTopBarFolding.fold(forRoom: foldRoom,
                                       hasStackBadge: mainChat && prBadge?.stack != nil,
                                       stackBranchDigits: prBadge?.stack.map { String($0.branches.count).count } ?? 1,
                                       hasMenu: mainChat,
-                                      hasBell: workspace?.isSideChat != true)
+                                      hasBell: workspace?.isSideChat != true, metrics: barMetrics)
     }
 
     private var showsTrailing: Bool {
@@ -1867,16 +1791,27 @@ struct ChatView: View {
         } label: {
             Image(systemName: "sidebar.right")
                 .font(.system(size: 14))
-                .frame(width: 32, height: 32)
+                .frame(width: barMetrics.control, height: barMetrics.control)
                 .contentShape(Rectangle())
         }
+        .frame(minHeight: barMetrics.control)
+        .contentShape(Rectangle())
         .foregroundStyle(XumColor.contentPrimary)
         .background(showInfo ? XumColor.surfaceTertiary : .clear, in: Circle())
+        .hoverEffect(.highlight)
         .accessibilityLabel("Workspace info")
     }
 
     private var moreMenu: some View {
         Menu {
+            if let workspace, !workspace.isArchived, model.servers.current?.isDemo == false {
+                Button("Terminal", systemImage: "terminal") {
+                    if let client = model.servers.currentClient {
+                        terminal = WorkspaceTerminal.Target(workspace: workspace, client: client)
+                    }
+                }
+                .keyboardShortcut("`", modifiers: .control)
+            }
             if let entry = workspacePR, let url = URL(string: entry.url) {
                 Link(destination: url) {
                     Label(String("PR #\(entry.number)"), systemImage: "arrow.up.right")
@@ -1906,10 +1841,13 @@ struct ChatView: View {
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 14, weight: .semibold))
-                .frame(width: 32, height: 32)
+                .frame(width: barMetrics.control, height: barMetrics.control)
                 .contentShape(Rectangle())
         }
         .foregroundStyle(XumColor.contentPrimary)
+        .frame(minHeight: barMetrics.control)
+        .contentShape(Rectangle())
+        .hoverEffect(.highlight)
         .accessibilityLabel("More")
     }
 
@@ -1922,27 +1860,17 @@ struct ChatView: View {
         return nil
     }
 
-    /// `projectName · runtime · serverName` in mono, with the `ssh` runtime word in `content-link`,
-    /// or `WAITING ON YOU · …` in the warning color.
     @ViewBuilder private var subtitle: some View {
         if let waitingOn {
             Text("WAITING ON YOU · \(waitingOn)")
                 .textStyle(.code, size: 11)
                 .foregroundStyle(XumColor.warning)
                 .lineLimit(1)
-        } else if workspace?.isSideChat != true {
-            // A side chat runs in its main chat's checkout, so a runtime here would misdescribe it.
-            let ws = workspace
-            let runtime = ws?.runtime ?? .local
-            let base = XumColor.contentSecondary
-            HStack(spacing: 0) {
-                Text("\(ws?.projectName ?? "") · ").foregroundStyle(base)
-                Text(runtime.label.lowercased()).foregroundStyle(runtime == .ssh ? XumColor.contentLink : base)
-                // The demo's name is the chip beside the title.
-                if !model.inDemo { Text(" · \(serverName)").foregroundStyle(base) }
-            }
-            .textStyle(.code, size: 11)
-            .lineLimit(1)
+        } else if let workspace, let context = workspace.chatSubtitle(branch: info?.branch) {
+            Text(context)
+                .textStyle(.code, size: 11)
+                .foregroundStyle(XumColor.contentSecondary)
+                .lineLimit(1)
         }
     }
 }
@@ -1965,6 +1893,7 @@ private struct ObservationScope<Content: View>: View {
 private struct WorkspaceNotifyMenu: View {
     @Environment(AppModel.self) private var model
     let workspace: Workspace
+    let controlSize: CGFloat
 
     var body: some View {
         let on = model.notifyOnResponse(workspace.id)
@@ -1973,10 +1902,13 @@ private struct WorkspaceNotifyMenu: View {
         } label: {
             Image(systemName: on ? "bell.fill" : "bell.slash")
                 .font(.system(size: 14, weight: .semibold))
-                .frame(width: 32, height: 32)
+                .frame(width: controlSize, height: controlSize)
                 .contentShape(Rectangle())
         }
         .foregroundStyle(on ? XumColor.contentPrimary : XumColor.contentSecondary)
+        .frame(minHeight: controlSize)
+        .contentShape(Rectangle())
+        .hoverEffect(.highlight)
         .accessibilityLabel("Notifications")
         .accessibilityValue(on ? "Notify on all responses: on" : "Notify on all responses: off")
     }
@@ -2006,4 +1938,43 @@ private struct ChatObservers: ViewModifier {
     let view: ChatView
 
     func body(content: Content) -> some View { view.observing(content) }
+}
+
+private struct PanelSidebar: ViewModifier {
+    let isOpen: Bool
+    @Environment(AppModel.self) private var model
+    @State private var detailWidth: CGFloat = 0
+    @State private var yielded = false
+    @State private var manual = false
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { detailWidth = $0 }
+            .onChange(of: isOpen, initial: true) {
+                manual = false
+                if isOpen { yieldIfNeeded() } else { restore() }
+            }
+            .onChange(of: detailWidth) { yieldIfNeeded() }
+            .onChange(of: model.splitColumns) { old, new in
+                // A user reopening the sidebar takes precedence for the rest of this panel session.
+                if isOpen, old == .detailOnly, new != .detailOnly {
+                    yielded = false
+                    manual = true
+                }
+            }
+            .onDisappear { restore() }
+    }
+
+    private func yieldIfNeeded() {
+        guard isOpen, !manual, model.splitColumns != .detailOnly,
+              XumMetrics.shouldYieldSidebar(detailWidth: detailWidth) else { return }
+        yielded = true
+        withAnimation { model.splitColumns = .detailOnly }
+    }
+
+    private func restore() {
+        guard yielded else { return }
+        yielded = false
+        withAnimation { model.splitColumns = .all }
+    }
 }

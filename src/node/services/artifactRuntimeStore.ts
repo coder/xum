@@ -9,6 +9,8 @@ import {
   MAX_ARTIFACT_LIST_DEPTH,
   MAX_ARTIFACT_LIST_ENTRIES,
   MAX_ARTIFACT_LIST_VISITS,
+  downloadBytes,
+  downloadRange,
   parseArtifactRelativePath,
   sortArtifactEntries,
   toArtifactReadOutcome,
@@ -217,10 +219,16 @@ export async function listArtifactsOnRuntime(
 export function buildArtifactReadScript(
   segments: string[],
   maxBytes: number,
-  options?: Pick<ArtifactReadOptions, "requireArtifactsBasename">
+  options?: Pick<ArtifactReadOptions, "requireArtifactsBasename" | "downloadChunk">
 ): string {
   assert(segments.length > 0, "segments must not be empty");
   assert(Number.isInteger(maxBytes) && maxBytes > 0, "maxBytes must be a positive integer");
+  const chunk = options?.downloadChunk;
+  const download =
+    chunk == null
+      ? null
+      : `dd bs=${downloadRange(chunk, maxBytes).length} skip=${chunk} count=1 <&3 || exit 1`;
+  const checkSize = String.raw`if [ "$1" -gt ${maxBytes} ]; then printf '${READ_MAGIC}\0too_large\0%s\0%s\0' "$1" "$2"; exit 0; fi`;
   const dirSegments = segments.slice(0, -1).map((segment) => shescape.quote(segment));
   const leaf = shescape.quote(segments[segments.length - 1]);
   // The root's real path must be its real parent plus its own name (or `artifacts`).
@@ -258,9 +266,9 @@ xum_send() {
   if [ -L "$xum_leaf" ]; then xum_missing; fi
   xum_m=$(xum_meta "./$xum_leaf") || xum_missing
   set -- $xum_m
-  if [ "$1" -gt ${maxBytes} ]; then printf '${READ_MAGIC}\0too_large\0%s\0%s\0' "$1" "$2"; exit 0; fi
+  ${download ? "" : checkSize}
   printf '${READ_MAGIC}\0ok\0%s\0%s\0' "$1" "$2"
-  head -c ${maxBytes + 1} <&3
+  ${download ?? `head -c ${maxBytes + 1} <&3`}
   exit 0
 }
 xum_send 3< "./$xum_leaf" || xum_missing
@@ -293,7 +301,11 @@ async function collectBytesWithCeiling(
 }
 
 /** Parse buildArtifactReadScript output into raw bytes. Throws on malformed output. */
-function parseArtifactReadBytes(stdout: Buffer, maxBytes: number): ArtifactBytesOutcome {
+function parseArtifactReadBytes(
+  stdout: Buffer,
+  maxBytes: number,
+  chunk?: number | null
+): ArtifactBytesOutcome {
   const start = stdout.indexOf(`${READ_MAGIC}\0`);
   if (start === -1) throw new Error("Artifact read output has no header");
   let offset = start + READ_MAGIC.length + 1;
@@ -309,14 +321,19 @@ function parseArtifactReadBytes(stdout: Buffer, maxBytes: number): ArtifactBytes
   if (status !== "ok" && status !== "too_large") {
     throw new Error("Artifact read output is malformed");
   }
-  const size = Number(nextField());
-  const mtimeSeconds = Number(nextField());
-  if (!Number.isSafeInteger(size) || !Number.isSafeInteger(mtimeSeconds)) {
-    throw new Error("Artifact read output is malformed");
-  }
-  const modifiedMs = mtimeSeconds * 1000;
+  const nextInteger = (): number => {
+    const value = Number(nextField());
+    if (!Number.isSafeInteger(value)) throw new Error("Artifact read output is malformed");
+    return value;
+  };
+  const size = nextInteger();
+  const modifiedMs = nextInteger() * 1000;
   if (status === "too_large") return { status: "too_large", size, modifiedMs };
   const bytes = stdout.subarray(offset);
+  if (chunk != null) {
+    const { offset: startByte, length } = downloadRange(chunk, maxBytes);
+    return downloadBytes(bytes, size, modifiedMs, startByte, length);
+  }
   // The script reads at most cap + 1 bytes: one more means the file grew past the cap.
   if (bytes.length > maxBytes) return { status: "too_large", size: bytes.length, modifiedMs };
   return { status: "ok", bytes: Buffer.from(bytes), modifiedMs };
@@ -371,7 +388,7 @@ export async function readArtifactBytesOnRuntime(
   if (exitCode !== 0) {
     throw new Error(`Reading artifact failed (exit ${exitCode}): ${stderr.trim().slice(0, 500)}`);
   }
-  return parseArtifactReadBytes(stdout, maxBytes);
+  return parseArtifactReadBytes(stdout, maxBytes, options?.downloadChunk);
 }
 
 const WRITE_TEMP_SCRIPT = String.raw`xum_tmp=".$xum_leaf.$$.tmp"

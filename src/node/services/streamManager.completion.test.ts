@@ -414,6 +414,28 @@ describe("StreamManager - empty stream completions", () => {
     expect(partial?.metadata?.providerMetadata).toEqual({ openai: { cached_tokens: 2 } });
   });
 
+  test("retries a stream that closed after only Claude 5.6 thinking heartbeats", async () => {
+    const usage = { inputTokens: 3, outputTokens: 0, totalTokens: 3 };
+    const streamManager = createStreamManagerForTests(historyService, {
+      streamText: scriptedStreamText([
+        {
+          chunks: [
+            { type: "reasoning-start" },
+            { type: "reasoning-delta", text: "" },
+            { type: "reasoning-delta", text: "" },
+          ],
+          usage,
+        },
+        { chunks: [{ type: "text-delta", text: "answer" }, STOP_FINISH], usage },
+      ]),
+    });
+    const workspaceId = "thinking-heartbeats";
+    await runTurnForTests(streamManager, { workspaceId });
+    const history = await historyService.getHistoryFromLatestBoundary(workspaceId);
+    if (!history.success) throw new Error(history.error);
+    expect(history.data.at(-1)?.parts).toMatchObject([{ type: "text", text: "answer" }]);
+  });
+
   test("an empty-output retry forgets the empty attempt's finish", async () => {
     // The empty attempt ended with a finish event. The retried attempt closes
     // without one, so it must still fail as truncated, not complete.

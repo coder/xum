@@ -76,6 +76,15 @@ extension DemoServer {
             } else {
                 guard let shelf, body?["name"] == path, state.artifactPins[shelf] != nil else { return missing }
             }
+            if let index = body?["downloadChunk"]?.int {
+                let length = min(body?["maxBytes"]?.int ?? size, size)
+                guard length > 0, index >= 0, index <= (size - 1) / length else { return .badRequest }
+                let start = index * length
+                let bytes = Data(Self.report.utf8).subdata(in: start..<min(start + length, size))
+                return .success(file.setting("status", "ok").setting("downloadOffset", .number(Double(start)))
+                    .setting("encoding", "base64").setting("lossless", true)
+                    .setting("content", .string(bytes.base64EncodedString())))
+            }
             if let cap = body?["maxBytes"]?.int, size > cap {
                 return .success(file.setting("status", "too_large").setting("maxBytes", .number(Double(cap))))
             }

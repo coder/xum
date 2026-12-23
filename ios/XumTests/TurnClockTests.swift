@@ -47,7 +47,7 @@ struct TurnClockTests {
         let server = FakeServer()
         let s = store(server)
         s.draft.setText("hi")
-        let sending = Task { try await s.send("hi", model: "m", agentId: "exec", thinking: nil) }
+        let sending = Task { try await s.send("hi", options: ["model": "m", "agentId": "exec"]) }
         await settle()
         let tapped = try #require(s.turnStartedAt)
         let sendId = try #require(server.bodies("drafts/beginSend").first?["pendingSend"]?["sendId"]?.string)

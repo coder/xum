@@ -90,33 +90,35 @@ enum WorkspaceTree {
     /// Children of each root that has any, in display order.
     /// `retained`: workflow headers to keep under their parent when its run has no task left to show
     /// (see `WorkflowRetention`). `hideSubAgents` (`ui.sidebarHideSubAgents`) leaves only the
-    /// created workspaces.
+    /// pinned created workspaces (`Workspace.hiddenRowParentId`).
     static func build(roots: [Workspace], all: [Workspace], activity: [String: WorkspaceActivity],
                       retained: [WorkspaceTaskGroup] = [], hideSubAgents: Bool = false) -> [String: [WorkspaceTreeNode]] {
         let rows = all.filter { !$0.isSideChat && !$0.isArchived }
         let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var childIds: Set<String> = []
-        for w in rows { if let p = w.treeParentId { childIds.insert(p) } }
+        for w in rows { if let p = w.sidebarParentId { childIds.insert(p) } }
         let nested = creatorRoots(all)
 
         // filterVisibleAgentRows: a sub-agent shows only while it is queued or working. A created
         // workspace is a full workspace, so it always shows under its creator.
         let visible = rows.filter {
-            nested[$0.id] != nil || (!hideSubAgents && $0.parentWorkspaceId != nil && isShown($0, activity[$0.id]))
+            if hideSubAgents { return nested[$0.id] != nil && $0.isPinned }
+            return nested[$0.id] != nil || ($0.parentWorkspaceId != nil && isShown($0, activity[$0.id]))
         }
         let visibleIds = Set(visible.map(\.id))
-        let rootIds = Set(roots.map(\.id))
+        // A filter's roots include hidden runs: a pinned row climbs past them to one the list draws.
+        let rootIds = Set(roots.map(\.id).filter { !hideSubAgents || nested[$0] == nil })
 
         // computeAgentRowRenderMeta: an active descendant of an inactive sub-agent hangs off the
         // nearest visible ancestor. A chain that never reaches a listed row is dropped
         // (flattenWorkspaceTree drops orphans).
         var kids: [String: [Workspace]] = [:]
         for w in visible {
-            var parent = w.treeParentId
+            var parent = w.sidebarParentId
             var seen: Set<String> = [w.id]
             while let p = parent, !visibleIds.contains(p), !rootIds.contains(p) {
                 guard seen.insert(p).inserted, let up = byId[p] else { parent = nil; break }
-                parent = up.treeParentId
+                parent = up.sidebarParentId
             }
             if let p = parent { kids[p, default: []].append(w) }
         }
@@ -163,7 +165,7 @@ enum WorkspaceTree {
         return matches.filter { !drawn.contains($0.id) }
     }
 
-    /// Where each created workspace (a creator and no `parentWorkspaceId`) is drawn: the id of the
+    /// Where each created workspace (including a CLI run) is drawn: the id of the
     /// top-level row whose tree holds it. It nests under the first created or user-made workspace up
     /// its creator chain, through hidden sub-agents. It is top level, with no entry, when that chain
     /// leaves the list first (an archived or removed creator) or loops back to it.
@@ -176,12 +178,12 @@ enum WorkspaceTree {
             var anchor: Workspace?
             var cyclic = false
             var seen: Set<String> = [w.id]
-            var next = w.treeParentId
+            var next = w.sidebarParentId
             while let id = next {
                 guard seen.insert(id).inserted else { cyclic = id == w.id; break }
                 guard let up = byId[id] else { break }
                 if anchor == nil, up.parentWorkspaceId == nil { anchor = up }
-                next = up.treeParentId
+                next = up.sidebarParentId
             }
             // The anchor's chain is the rest of this one, without `w`, so the recursion ends.
             let t = cyclic ? w.id : anchor.map(resolve) ?? w.id
@@ -327,6 +329,14 @@ enum WorkspaceTree {
     }
 }
 
+private nonisolated func subAgentText(active: Int, queued: Int) -> String? {
+    let count = active > 0 ? active : queued
+    guard count > 0 else { return nil }
+    let agents = "\(count) sub-agent\(count == 1 ? "" : "s")"
+    guard active > 0 else { return "\(agents) queued" }
+    return "\(agents) active" + (queued > 0 ? " · \(queued) queued" : "")
+}
+
 /// Active and queued descendants of a row (workspaceFiltering.ts WorkspaceDelegatedActivity).
 struct DelegatedActivity: Hashable, Sendable {
     var activeCount = 0
@@ -336,27 +346,23 @@ struct DelegatedActivity: Hashable, Sendable {
 
     /// AgentListItem.tsx formatDelegatedActivityText.
     var text: String? {
-        func agents(_ n: Int, _ label: String) -> String { "\(n) sub-agent\(n == 1 ? "" : "s") \(label)" }
-        var parts: [String] = []
-        if activeCount > 0 {
-            if workflowActiveCount > 0 { parts.append("Workflow running") }
-            parts.append(agents(activeCount, "active"))
-            if queuedCount > 0 { parts.append("\(queuedCount) queued") }
-        } else if queuedCount > 0 {
-            if workflowQueuedCount > 0 { parts.append("Workflow queued") }
-            parts.append(agents(queuedCount, "queued"))
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        guard let agents = subAgentText(active: activeCount, queued: queuedCount) else { return nil }
+        let workflow = activeCount > 0 ? workflowActiveCount : workflowQueuedCount
+        guard workflow > 0 else { return agents }
+        return (activeCount > 0 ? "Workflow running · " : "Workflow queued · ") + agents
     }
 }
 
 extension WorkspaceTree {
     /// computeDelegatedActivityByWorkspaceId: each row counts all of its descendants, not itself.
-    static func delegatedActivity(_ all: [Workspace], activity: [String: WorkspaceActivity]) -> [String: DelegatedActivity] {
+    static func delegatedActivity(_ all: [Workspace], activity: [String: WorkspaceActivity],
+                                  hideSubAgents: Bool = false) -> [String: DelegatedActivity] {
         let rows = all.filter { !$0.isSideChat }
         let ids = Set(rows.map(\.id))
         var kids: [String: [Workspace]] = [:]
-        for w in rows { if let p = w.parentWorkspaceId, ids.contains(p) { kids[p, default: []].append(w) } }
+        for w in rows {
+            if let p = hideSubAgents ? w.hiddenRowParentId : w.parentWorkspaceId, ids.contains(p) { kids[p, default: []].append(w) }
+        }
         var out: [String: DelegatedActivity] = [:]
         var visited: Set<String> = []
 
@@ -455,7 +461,6 @@ struct SubAgentsSummary: Hashable, Sendable {
     func text(ownRunIds: [String]) -> String? {
         let gap = ownRunIds.filter { !workflowRunIds.contains($0) }
         let runningRuns = runningWorkflowRunCount + gap.count
-        func agents(_ n: Int, _ label: String) -> String { "\(n) sub-agent\(n == 1 ? "" : "s") \(label)" }
         var workflowText: String?
         if runningRuns > 0 || queuedWorkflowRunCount > 0 {
             let running = runningRuns > 0
@@ -463,23 +468,17 @@ struct SubAgentsSummary: Hashable, Sendable {
             let runCount = running ? runningRuns : queuedWorkflowRunCount
             // Gap runs have no worker to name them; iOS keeps no run names past their workers.
             let name = running && runningWorkflowRunCount == 0 ? nil : workflowName
+            let queued = running && queuedWorkflowAgentCount > 0 ? " · \(queuedWorkflowAgentCount) queued" : ""
             if running, runCount == 1, runningWorkflowAgentCount == 1, let step = runningWorkflowStepTitle {
-                let queued = queuedWorkflowAgentCount > 0 ? " · \(queuedWorkflowAgentCount) queued" : ""
                 workflowText = "\(name ?? "Workflow") · \(step)\(queued)"
             } else {
                 let base = runCount == 1 ? "\(name ?? "Workflow") \(verb)" : "\(runCount) workflows \(verb)"
                 let n = running ? runningWorkflowAgentCount : queuedWorkflowAgentCount
                 let agentSuffix = n > 0 ? " (\(n) agent\(n == 1 ? "" : "s"))" : ""
-                let queued = running && queuedWorkflowAgentCount > 0 ? " · \(queuedWorkflowAgentCount) queued" : ""
                 workflowText = base + agentSuffix + queued
             }
         }
-        var subText: String?
-        if runningSubAgentCount > 0 {
-            subText = agents(runningSubAgentCount, "active") + (queuedSubAgentCount > 0 ? " · \(queuedSubAgentCount) queued" : "")
-        } else if queuedSubAgentCount > 0 {
-            subText = agents(queuedSubAgentCount, "queued")
-        }
+        let subText = subAgentText(active: runningSubAgentCount, queued: queuedSubAgentCount)
         switch (workflowText, subText) {
         case let (w?, s?): return runningSubAgentCount > 0 && runningRuns == 0 ? "\(s) · \(w)" : "\(w) · \(s)"
         case let (w, s): return w ?? s
@@ -493,7 +492,7 @@ extension WorkspaceTree {
         let rows = all.filter { !$0.isSideChat }
         let ids = Set(rows.map(\.id))
         var kids: [String: [Workspace]] = [:]
-        for w in rows { if let p = w.parentWorkspaceId, ids.contains(p) { kids[p, default: []].append(w) } }
+        for w in rows { if let p = w.hiddenRowParentId, ids.contains(p) { kids[p, default: []].append(w) } }
         struct Run { var running = false; var name: String?; var step: String? }
         struct Census { var subAgents = 0, running = 0, queued = 0, wfRunning = 0, wfQueued = 0; var runs: [String: Run] = [:] }
         var out: [String: SubAgentsSummary] = [:]
@@ -551,7 +550,7 @@ extension WorkspaceTree {
             }
             return c
         }
-        for w in rows where w.parentWorkspaceId.map({ !ids.contains($0) }) ?? true {
+        for w in rows where w.hiddenRowParentId.map({ !ids.contains($0) }) ?? true {
             _ = traverse(w, runId(w), [])
         }
         return out

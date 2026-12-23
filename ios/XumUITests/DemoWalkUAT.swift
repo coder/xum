@@ -5,12 +5,13 @@ import XCTest
 /// needs no server. Run it from a fresh install; with
 /// `TEST_RUNNER_XUM_DEMO_SHOTS=<directory>` on the xcodebuild command line it also writes a
 /// screenshot and the visible text of each step there.
+@MainActor
 final class DemoWalkUAT: XCTestCase {
     private var app: XCUIApplication!
     private var step = 0
     private let shots = ProcessInfo.processInfo.environment["XUM_DEMO_SHOTS"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         continueAfterFailure = true
         XCUIDevice.shared.orientation = .portrait
         if let shots { try FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true) }
@@ -112,6 +113,45 @@ final class DemoWalkUAT: XCTestCase {
         tap("Send", file: file, line: line)
     }
 
+    func testComposerHardwareReturn() {
+        continueAfterFailure = false
+        app = XCUIApplication()
+        app.launchArguments = ["-xum.composer.enterSends", "NO"]
+        app.launch()
+        let enteredDemo = app.buttons["Try the demo"].waitForExistence(timeout: 5)
+        if enteredDemo { tap("Try the demo") }
+        XCTAssertTrue(serverMenu.waitForExistence(timeout: 10))
+        tap("New chat")
+        let field = app.textViews.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.5)).tap()
+        app.typeKey("a", modifierFlags: .command)
+        app.typeText("Question")
+        app.typeKey("\n", modifierFlags: [])
+        app.typeKey("b", modifierFlags: [])
+        app.typeKey("\n", modifierFlags: .shift)
+        app.typeKey("c", modifierFlags: [])
+        XCTAssertEqual((field.value as? String)?.lowercased(), "question\nb\nc")
+        record("newline")
+        app.typeKey("\n", modifierFlags: .command)
+        XCTAssertTrue(app.buttons["Question card"].waitForExistence(timeout: 15))
+        let followUp = app.textViews.matching(NSPredicate(
+            format: "label IN {'Queue a follow-up', 'Or reply in your own words'}"
+        )).firstMatch
+        XCTAssertTrue(followUp.waitForExistence(timeout: 15))
+        followUp.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.5)).tap()
+        app.typeText("Run the tests")
+        app.typeKey("\n", modifierFlags: .control)
+        wait(for: "sends after this turn")
+        record("after-turn")
+        if enteredDemo {
+            if !serverMenu.isHittable { back() }
+            serverMenu.tap()
+            tap("Exit demo")
+            XCTAssertTrue(app.buttons["Try the demo"].waitForExistence(timeout: 10))
+        }
+    }
+
     // MARK: The walk
 
     func testTheDemoFromWelcomeToExit() {
@@ -128,13 +168,12 @@ final class DemoWalkUAT: XCTestCase {
         serverMenu.tap()
         wait(for: "Exit demo", timeout: 5)
         record("server-menu")
-        tap("Manage Servers")
-        wait(for: "Sample data in the app")
-        record("servers")
-        tap("Details for Demo")
+        tap("Manage Server")
         wait(for: "Nothing is sent over the network")
         record("server-detail")
         back()
+        wait(for: "Sample data in the app")
+        record("servers")
         tap("Close")
 
         // A chat, and one of each scripted turn.
@@ -195,7 +234,7 @@ final class DemoWalkUAT: XCTestCase {
         record("inbox")
 
         openTab("Settings")
-        wait(for: "Providers")
+        wait(for: "Notifications")
         record("settings")
         for page in ["Notifications", "Appearance", "Terminal & editor", "Behavior", "Agents", "Heartbeats", "Instructions", "Providers", "Models",
                      "MCP", "Plugins", "Runtimes", "Sandbox & limits", "Project trust", "Secrets", "Experiments", "Backup"] {
@@ -205,6 +244,18 @@ final class DemoWalkUAT: XCTestCase {
             XCTAssertTrue(opened, "\(page) did not open")
             usleep(1_500_000)
             record("settings-" + page.lowercased().replacingOccurrences(of: " & ", with: "-").replacingOccurrences(of: " ", with: "-"))
+            if opened, page == "Providers" {
+                // A sign-in that would open a browser is refused in plain words.
+                if let copilot = settingsRow("GitHub Copilot") {
+                    copilot.tap()
+                    tap("Login with GitHub")
+                    wait(for: "Not available in the demo.", timeout: 10)
+                    record("settings-provider-login-refused")
+                    app.navigationBars.buttons["Providers"].tap()
+                } else {
+                    XCTFail("Providers has no GitHub Copilot row")
+                }
+            }
             if opened { app.navigationBars.buttons["Settings"].tap() }
             usleep(400_000)
         }
@@ -228,19 +279,6 @@ final class DemoWalkUAT: XCTestCase {
         } else {
             XCTFail("Experiments has no Agent Memory switch")
         }
-
-        // A sign-in that would open a browser is refused in plain words.
-        settingsRow("Providers")?.tap()
-        if let copilot = settingsRow("GitHub Copilot") {
-            copilot.tap()
-            tap("Login with GitHub")
-            wait(for: "Not available in the demo.", timeout: 10)
-            record("settings-provider-login-refused")
-            app.navigationBars.buttons["Providers"].tap()
-        } else {
-            XCTFail("Providers has no GitHub Copilot row")
-        }
-        app.navigationBars.buttons["Settings"].tap()
 
         openTab("Workspaces")
         XCTAssertTrue(serverMenu.waitForExistence(timeout: 8))

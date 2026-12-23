@@ -93,7 +93,7 @@ struct ChatStreamWatchdogTests {
 
         // The connection goes silent; a send made meanwhile still reaches the server.
         s.draft.setText("hello")
-        let sending = Task { try await s.send("hello", attachments: [], model: "m", agentId: "exec", thinking: nil) }
+        let sending = Task { try await s.send("hello", attachments: [], options: ["model": "m", "agentId": "exec"]) }
         try await sending.value
         let id = try #require(server.bodies("drafts/beginSend").first?["pendingSend"]?["sendId"]?.string)
         #expect(s.sendingMessages.count == 1)

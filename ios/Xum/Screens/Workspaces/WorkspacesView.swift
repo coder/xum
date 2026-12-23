@@ -1,3 +1,4 @@
+import GameController
 import SwiftUI
 
 /// Workspaces tab root (W1): Pinned, one section per project and `Chats` last, a pinned filter
@@ -6,9 +7,23 @@ struct WorkspacesView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.inSidebar) private var sidebar
     @State private var filter: WorkspaceFilter = .all
+    @State private var editingPins: [Workspace]?
     @State private var filterWidth: CGFloat = .infinity
+    @State private var hasHardwareKeyboard = false
 
     var body: some View {
+        Group {
+            if let editingPins, let list = model.list {
+                PinnedChatEditor(list: list, pins: editingPins, sidebar: sidebar) { self.editingPins = nil }
+            } else {
+                workspaces
+            }
+        }
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .onChange(of: model.list.map(ObjectIdentifier.init)) { editingPins = nil }
+    }
+
+    private var workspaces: some View {
         Group {
             if let list = model.list {
                 if list.loaded {
@@ -36,7 +51,6 @@ struct WorkspacesView: View {
                 EmptyStateView("No server", systemImage: "server.rack")
             }
         }
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Workspaces")
         .listTabTitle()
         .toolbar { ListToolbar() }
@@ -126,7 +140,7 @@ struct WorkspacesView: View {
                     let rows = list.activeRows(kind)
                     if !rows.isEmpty {
                         Section {
-                            ForEach(rows) { w in rootRow(w, list: list) }
+                            rootRows(rows, list: list)
                         } header: {
                             SectionLabel("\(kind.title) · \(rows.count)")
                                 .accessibilityAddTraits(.isHeader)
@@ -136,7 +150,7 @@ struct WorkspacesView: View {
             } else {
                 ForEach(sections) { section in
                     Section {
-                        ForEach(list.visibleItems(section)) { w in rootRow(w, list: list) }
+                        rootRows(list.visibleItems(section), list: list)
                         ForEach(list.tierHeaders(section)) { header in
                             AgeTierRow(header: header, sidebar: sidebar) {
                                 list.toggleExpanded(WorkspaceListStore.tierKey(section.id, header.tier.index), showing: header.open)
@@ -174,6 +188,37 @@ struct WorkspacesView: View {
             }
         }
         .refreshable { await list.refresh() }
+        .background {
+            if sidebar {
+                WorkspaceNavShortcuts { visibleWorkspaceOrder(list, sections: sections) }
+            }
+        }
+    }
+
+    /// The workspace rows the list draws now, in order: the sections and tiers the user opened,
+    /// each root followed by its expanded tree's workspace rows.
+    private func visibleWorkspaceOrder(_ list: WorkspaceListStore, sections: [WorkspaceSection]) -> [String] {
+        var ids: [String] = []
+        if filter == .active {
+            for kind in ActiveSection.allCases { appendTree(list, into: &ids, roots: list.activeRows(kind)) }
+        } else {
+            for section in sections where list.isSectionExpanded(section.id) {
+                appendTree(list, into: &ids, roots: list.visibleItems(section))
+                for header in list.tierHeaders(section) where header.open { appendTree(list, into: &ids, roots: header.tier.items) }
+            }
+        }
+        return ids
+    }
+
+    private func appendTree(_ list: WorkspaceListStore, into ids: inout [String], roots: [Workspace]) {
+        for w in roots {
+            ids.append(w.id)
+            if list.isExpanded(w.id) == true {
+                for row in list.treeRows(w.id) {
+                    if case .workspace(let child) = row.content { ids.append(child.id) }
+                }
+            }
+        }
     }
 
     private func footRow(_ title: String, systemImage: String, sheet: AppSheet) -> some View {
@@ -189,15 +234,28 @@ struct WorkspacesView: View {
             }
             .contentShape(Rectangle())
         }
+        .hoverEffect(.highlight)
         .surfaceListRow(minHeight: 48)
         .opacity(offline == nil ? 1 : 0.5)
     }
 
-    @ViewBuilder private func rootRow(_ w: Workspace, list: WorkspaceListStore) -> some View {
+    private func rootRows(_ rows: [Workspace], list: WorkspaceListStore) -> some View {
+        // Only the visible pins in this section move. Hidden pins keep their server slots.
+        let pins = rows.filter(\.isPinned)
+        return ForEach(rows) { w in
+            rootRow(w, list: list, editChatOrder: w.isPinned && pins.count > 1 ? {
+                // Keep the implicitly selected first iPad chat open even if its pin moves.
+                if sidebar { model.selectedWorkspaceId = model.shownWorkspaceId }
+                editingPins = pins
+            } : nil)
+        }
+    }
+
+    @ViewBuilder private func rootRow(_ w: Workspace, list: WorkspaceListStore, editChatOrder: (() -> Void)? = nil) -> some View {
         let expanded = list.isExpanded(w.id)
         WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil,
                          disclosure: expanded.map { e in (e, { list.toggleExpanded(w.id, showing: e) }) },
-                         badge: rowBadge(w, list: list))
+                         badge: rowBadge(w, list: list), editChatOrder: editChatOrder)
         if expanded == true {
             let rows = list.treeRows(w.id)
             ForEach(rows) { row in
@@ -242,13 +300,38 @@ struct WorkspacesView: View {
     }
 
     private func filterBar(_ list: WorkspaceListStore) -> some View {
-        // Equal segments need the widest label three times over, which a 290 pt sidebar does not
-        // have: there the labels drop to their short form and VoiceOver still reads the full one.
-        // (ViewThatFits picks the short form on a phone too, where the full one fits.)
-        filterPicker(list, short: filterWidth < 360)
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { filterWidth = $0 }
+        VStack(spacing: XumMetrics.space8) {
+            if sidebar { searchField.dynamicTypeSize(...DynamicTypeSize.xxxLarge) }
+            // Equal segments need the widest label three times over, which a 290 pt sidebar does not
+            // have: there the labels drop to their short form and VoiceOver still reads the full one.
+            // (ViewThatFits picks the short form on a phone too, where the full one fits.)
+            filterPicker(list, short: filterWidth < 360)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { filterWidth = $0 }
+        }
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
+    }
+
+    private var searchField: some View {
+        Button {
+            model.tab = .search
+        } label: {
+            HStack(spacing: XumMetrics.space8) {
+                Image(systemName: "magnifyingglass")
+                Text("Search workspaces")
+                Spacer(minLength: 0)
+                if hasHardwareKeyboard { Text("⌘K").textStyle(.caption) }
+            }
+            .foregroundStyle(XumColor.contentSecondary)
+            .inputFieldChrome()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Search workspaces")
+        .keyboardShortcut("k", modifiers: .command)
+        .onAppear { hasHardwareKeyboard = GCKeyboard.coalesced != nil }
+        .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in hasHardwareKeyboard = true }
+        .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidDisconnect)) { _ in hasHardwareKeyboard = false }
     }
 
     private func filterPicker(_ list: WorkspaceListStore, short: Bool) -> some View {
@@ -299,6 +382,69 @@ struct WorkspacesView: View {
     }
 }
 
+/// Keep the drag order local until Done. Metadata events must not move rows under a grab handle.
+private struct PinnedChatEditor: View {
+    @Environment(AppModel.self) private var model
+    let list: WorkspaceListStore
+    let pins: [Workspace]
+    let sidebar: Bool
+    let done: () -> Void
+    @State private var draft: [Workspace]?
+    @State private var saving = false
+    @State private var error: String?
+
+    var body: some View {
+        let rows = draft ?? pins
+        List {
+            ForEach(rows) { w in
+                let state = list.rowState(w.id)
+                let selected = sidebar && model.shownWorkspaceId == w.id
+                WorkspaceRow(workspace: w, activity: state.activity, attention: state.attention,
+                             selected: selected, diff: state.diff, delegated: state.delegated,
+                             sidebar: sidebar, unread: !selected && state.unread, badge: list.badge(w))
+                    .modifier(WorkspaceRow.Chrome(sidebar: sidebar, selected: selected, minHeight: 62))
+            }
+            .onMove { from, to in
+                var next = rows
+                next.move(fromOffsets: from, toOffset: to)
+                draft = next
+            }
+        }
+        .environment(\.editMode, .constant(.active))
+        .modifier(SidebarAwareListStyle(sidebar: sidebar))
+        .scrollContentBackground(.hidden)
+        .contentMargins(.top, sidebar ? 0 : 12, for: .scrollContent)
+        .disabled(saving)
+        .navigationTitle("Edit chat order")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done", systemImage: "checkmark", action: finish)
+                    .labelStyle(.iconOnly)
+                    .keyboardShortcut("e", modifiers: [.command, .option, .shift])
+                    .disabled(saving)
+            }
+        }
+        .alert("Could not save chat order", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("Retry", action: finish)
+            Button("Discard changes", role: .cancel, action: done)
+        } message: { Text(error ?? "") }
+    }
+
+    private func finish() {
+        guard !saving else { return }
+        guard let ids = draft?.map(\.id), ids != pins.map(\.id) else { return done() }
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                try await list.reorderPinned(ids)
+                if model.list === list { done() }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
 /// A list row that observes only its own `WorkspaceRowState`.
 private struct WorkspaceListRow: View {
     @Environment(AppModel.self) private var model
@@ -314,6 +460,7 @@ private struct WorkspaceListRow: View {
     var endsTree = false
     /// The flat list's project avatar.
     var badge: ProjectBadge?
+    var editChatOrder: (() -> Void)?
 
     var body: some View {
         let w = workspace
@@ -341,10 +488,21 @@ private struct WorkspaceListRow: View {
         }
             .accessibilityLabel(rowView.accessibilityText)
             .modifier(WorkspaceRow.Chrome(sidebar: sidebar, selected: selected, minHeight: tree != nil ? 48 : w.isScratch ? 52 : 62))
+            .hoverEffect(.automatic)
             .modifier(TreeSeparator(inTree: tree != nil, hasChildren: tree == nil && disclosure?.expanded == true, endsTree: endsTree))
             .workspaceSwipeActions(w, unread: selected ? nil : unread)
             .contextMenu {
-                WorkspaceActionItems(workspace: w, groups: WorkspaceAction.groups(w, unread: selected ? nil : unread, runtimeStatus: model.list?.runtimeStatuses[w.id]))
+                WorkspaceActionItems(workspace: w, groups: WorkspaceAction.groups(w, unread: selected ? nil : unread,
+                    runtimeStatus: model.list?.runtimeStatuses[w.id]), editChatOrder: editChatOrder)
+            }
+            .background {
+                if selected, let editChatOrder {
+                    Button("Edit chat order", action: editChatOrder)
+                        .keyboardShortcut("e", modifiers: [.command, .option, .shift])
+                        .frame(width: 0, height: 0)
+                        .opacity(0)
+                        .accessibilityHidden(true)
+                }
             }
             .opacity(dimmed ? 0.5 : 1)
     }
@@ -354,7 +512,11 @@ private struct WorkspaceListRow: View {
 struct SidebarAwareListStyle: ViewModifier {
     let sidebar: Bool
     func body(content: Content) -> some View {
-        if sidebar { content.listStyle(.plain) } else { content.listStyle(.insetGrouped) }
+        if sidebar {
+            content.listStyle(.plain).contentMargins(.top, 0, for: .scrollContent)
+        } else {
+            content.listStyle(.insetGrouped)
+        }
     }
 }
 
@@ -389,6 +551,7 @@ extension StatusAppearance {
 /// One workspace row: the status mark, the title, line 2 (runtime prefix, status, sub-agents),
 /// and a trailing column with the relative time over the unread dot or the diff stat.
 struct WorkspaceRow: View {
+    @Environment(\.compactSidebar) private var compactSidebar
     let workspace: Workspace
     let activity: WorkspaceActivity?
     let attention: Attention?
@@ -461,16 +624,29 @@ struct WorkspaceRow: View {
                             .monospacedDigit()
                     }
                     .foregroundStyle(XumColor.contentSecondary)
-                    if unread {
-                        StatusDot(color: XumColor.contentLink, size: 9).accessibilityLabel("Unread")
-                    } else if let diff, diff.added + diff.removed > 0 {
-                        DiffStatText(additions: diff.added, deletions: diff.removed)
+                    if sidebar && !compactSidebar {
+                        HStack(spacing: XumMetrics.space4) {
+                            secondLineMark
+                            if let disclosure {
+                                DisclosureChevron(expanded: disclosure.expanded, action: disclosure.toggle, inline: true)
+                            }
+                        }
+                    } else {
+                        secondLineMark
                     }
                 }
             }
-            if let disclosure { DisclosureChevron(expanded: disclosure.expanded, action: disclosure.toggle) }
+            if let disclosure, !sidebar || compactSidebar || compact { DisclosureChevron(expanded: disclosure.expanded, action: disclosure.toggle) }
         }
         .contentShape(Rectangle())
+    }
+
+    @ViewBuilder private var secondLineMark: some View {
+        if unread {
+            StatusDot(color: XumColor.contentLink, size: 9).accessibilityLabel("Unread")
+        } else if let diff, diff.added + diff.removed > 0 {
+            DiffStatText(additions: diff.added, deletions: diff.removed)
+        }
     }
 
     struct Chrome: ViewModifier {
@@ -480,13 +656,16 @@ struct WorkspaceRow: View {
 
         func body(content: Content) -> some View {
             if sidebar {
+                let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
                 content
                     .padding(.horizontal, 12)
-                    .frame(minHeight: 52)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    // The preview alone can cover the padding while the trackpad still misses it.
+                    .contentShape([.interaction, .hoverEffect], shape)
                     .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
                     .listRowSeparator(.hidden)
                     .listRowBackground(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        shape
                             // The web marks the current chat with `surface-quaternary` at 50%.
                             .fill(selected ? XumColor.surfaceQuaternary.opacity(0.5) : .clear)
                             .padding(.horizontal, 8)
@@ -543,5 +722,26 @@ struct WorkspaceRow: View {
         case .coder: return "coder"
         default: return nil
         }
+    }
+}
+
+private struct WorkspaceNavShortcuts: View {
+    @Environment(AppModel.self) private var model
+    let order: () -> [String]
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button("Previous workspace") { openNeighbor(step: -1) }
+                .keyboardShortcut(.upArrow, modifiers: [.option, .command])
+            Button("Next workspace") { openNeighbor(step: 1) }
+                .keyboardShortcut(.downArrow, modifiers: [.option, .command])
+        }
+        .frame(width: 0, height: 0)
+        .opacity(0)
+        .accessibilityHidden(true)
+    }
+
+    private func openNeighbor(step: Int) {
+        if let id = WorkspaceListStore.neighbor(of: model.shownWorkspaceId, in: order(), step: step) { model.open(id) }
     }
 }

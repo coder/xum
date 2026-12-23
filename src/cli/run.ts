@@ -9,7 +9,7 @@
  */
 
 import { EffectRunnerTag } from "@/node/services/di/effectRunner";
-import { Command } from "commander";
+import { gatherMessageFromStdin, main as runCommand, type RunOptions } from "./runCommand";
 import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import { tool } from "ai";
 import { z } from "zod";
@@ -51,7 +51,6 @@ import {
   type SendMessageOptions,
   type WorkspaceChatMessage,
 } from "../common/orpc/types";
-import { ServiceTierSchema, type ServiceTier } from "../common/config/schemas/providersConfig";
 import { createDisplayUsage } from "../common/utils/tokens/displayUsage";
 import {
   getTotalCost,
@@ -66,20 +65,12 @@ import {
   formatGenericToolEnd,
   isMultilineResultTool,
 } from "./toolFormatters";
-import { defaultModel } from "../common/utils/ai/models";
-import { normalizeModelInput } from "../common/utils/ai/normalizeModelInput";
+import { resolveRunSelection } from "./runSelection";
 import {
   buildProvidersFromEnv,
   hasAnyConfiguredProvider,
 } from "../node/utils/providerRequirements";
 
-import {
-  DEFAULT_THINKING_LEVEL,
-  THINKING_DISPLAY_LABELS,
-  parseThinkingInput,
-  type ParsedThinkingInput,
-} from "../common/types/thinking";
-import { resolveThinkingInput } from "../common/utils/thinking/policy";
 import type { RuntimeConfig } from "../common/types/runtime";
 import { parseRuntimeModeAndHost, RUNTIME_MODE } from "../common/types/runtime";
 import assert from "../common/utils/assert";
@@ -90,12 +81,7 @@ import type { InitLogger, WorkspaceInitResult } from "../node/runtime/Runtime";
 import { DockerRuntime } from "../node/runtime/DockerRuntime";
 import { createRuntime, runFullInit } from "../node/runtime/runtimeFactory";
 import type { Runtime } from "../node/runtime/Runtime";
-import { getParseOptions } from "./argv";
-import type { ExperimentId } from "../common/constants/experiments";
-import {
-  collectHeadlessExperiments,
-  createHeadlessExperimentsService,
-} from "./headlessExperiments";
+import { createHeadlessExperimentsService } from "./headlessExperiments";
 import { getErrorMessage } from "@/common/utils/errors";
 import {
   createRunConfig,
@@ -121,12 +107,8 @@ import {
   readStructuredResult,
 } from "./runStructuredResult";
 import { goalStoppedIncomplete, runCompleteEvent } from "./runOutcome";
+import { startRunWorkBudget } from "./runWorkBudget";
 import type { GoalRecordV1 } from "@/common/types/goal";
-
-// Display labels for CLI help (OFF, LOW, MED, HIGH, MAX).
-// Deduplicate because xhigh and max both display as "MAX" for default/Anthropic
-// models; the distinction only matters at the provider boundary (OpenAI / Opus 4.7+).
-const THINKING_LABELS_LIST = [...new Set(Object.values(THINKING_DISPLAY_LABELS))].join(", ");
 
 type CLIMode = "plan" | "exec";
 
@@ -172,17 +154,6 @@ function parseRuntimeConfig(value: string | undefined, srcBaseDir: string): Runt
     default:
       return { type: "local" };
   }
-}
-
-function parseThinkingLevel(value: string | undefined): ParsedThinkingInput {
-  if (!value) return DEFAULT_THINKING_LEVEL; // Default for xum run
-
-  // Accepts named levels (off, low, med, high, max, xhigh) and numeric (0–N)
-  const level = parseThinkingInput(value);
-  if (level != null) {
-    return level;
-  }
-  throw new Error(`Invalid thinking level "${value}". Expected: ${THINKING_LABELS_LIST}, or 0–N`);
 }
 
 function parseMode(value: string | undefined): CLIMode {
@@ -266,24 +237,6 @@ async function ensureDirectory(dirPath: string): Promise<void> {
   }
 }
 
-async function gatherMessageFromStdin(): Promise<string> {
-  if (process.stdin.isTTY) {
-    return "";
-  }
-
-  const chunks: Uint8Array[] = [];
-  for await (const chunk of process.stdin) {
-    if (Buffer.isBuffer(chunk)) {
-      chunks.push(chunk);
-    } else if (typeof chunk === "string") {
-      chunks.push(Buffer.from(chunk));
-    } else if (chunk instanceof Uint8Array) {
-      chunks.push(chunk);
-    }
-  }
-  return Buffer.concat(chunks).toString("utf-8");
-}
-
 function renderUnknown(value: unknown): string {
   if (typeof value === "string") return value;
   try {
@@ -293,138 +246,32 @@ function renderUnknown(value: unknown): string {
   }
 }
 
-interface MCPServerEntry {
-  name: string;
-  command: string;
+const LOG_LEVELS: readonly LogLevel[] = ["error", "warn", "info", "debug"];
+
+/**
+ * What the run has cost, the current message included. That message's usage starts at zero, and
+ * `finished` has the messages before it and the sub-agents: without them, a run that went on in a
+ * new message (after a provider error, a plan or a goal turn) could spend its whole budget again.
+ */
+function costOfRun(
+  finished: ChatUsageDisplay[],
+  current: ChatUsageDisplay | undefined
+): number | undefined {
+  return getTotalCost(sumUsageHistory(current ? [...finished, current] : finished));
 }
 
-function collectMcpServers(value: string, previous: MCPServerEntry[]): MCPServerEntry[] {
-  const eqIndex = value.indexOf("=");
-  if (eqIndex === -1) {
-    throw new Error(`Invalid --mcp format: "${value}". Expected: name=command`);
-  }
-  const name = value.slice(0, eqIndex).trim();
-  const command = value.slice(eqIndex + 1).trim();
-  if (!name) {
-    throw new Error(`Invalid --mcp format: "${value}". Server name is required`);
-  }
-  if (!command) {
-    throw new Error(`Invalid --mcp format: "${value}". Command is required`);
-  }
-  return [...previous, { name, command }];
-}
-
-const program = new Command();
-
-program
-  .name("xum run")
-  .description("Run an agent session in the current directory")
-  .argument("[message...]", "instruction for the agent (can also be piped via stdin)")
-  .option("-d, --dir <path>", "project directory", process.cwd())
-  .option("-m, --model <model>", "model to use", defaultModel)
-  .option(
-    "-r, --runtime <runtime>",
-    "runtime type: local, worktree, 'ssh <host>', or 'docker <image>'",
-    "local"
-  )
-  .option("--mode <mode>", "agent mode: plan or exec", "exec")
-  .option(
-    "-t, --thinking <level>",
-    `thinking level: ${THINKING_LABELS_LIST}`,
-    THINKING_DISPLAY_LABELS[DEFAULT_THINKING_LEVEL]
-  )
-  .option("-v, --verbose", "show info-level logs (default: errors only)")
-  .option("--hide-costs", "hide cost summary at end of run")
-  .option("--log-level <level>", "set log level: error, warn, info, debug")
-  .option("--json", "output NDJSON for programmatic consumption")
-  .option("-q, --quiet", "only output final result")
-  .option("--mcp <server>", "MCP server as name=command (can be repeated)", collectMcpServers, [])
-  .option("--no-mcp-config", "ignore global + repo MCP config files (use only --mcp servers)")
-  .option(
-    "-e, --experiment <id>",
-    "enable experiment (can be repeated)",
-    collectHeadlessExperiments,
-    []
-  )
-  .option("-b, --budget <usd>", "stop when session cost exceeds budget (USD)", parseFloat)
-  .option("--goal <objective>", "drive an ephemeral CLI Goal Run until complete")
-  .option("--goal-budget <budget>", "goal budget, e.g. $5, 5.00, or 500c")
-  .option("--goal-turns <turns>", "maximum automatic goal continuation turns")
-  .option(
-    "--service-tier <tier>",
-    // Derived from the schema so new tiers (e.g. ultrafast) cannot drift from the help text.
-    `OpenAI service tier: ${ServiceTierSchema.options.join(", ")}`
-  )
-  .option("--use-1m", "enable 1M context window for supported Anthropic models")
-  .option(
-    "--keep-background-processes",
-    "do not terminate background processes on exit (for CI/bench)"
-  )
-  .option(
-    "--output-schema <schema>",
-    "JSON Schema (inline JSON or @file) of a structured result: the agent submits it with agent_report and the run prints it"
-  )
-  .addHelpText(
-    "after",
-    `
-Examples:
-  $ xum run "Fix the failing tests"
-  $ xum run --dir /path/to/project "Add authentication"
-  $ xum run --runtime "ssh user@host" "Deploy changes"
-  $ xum run --goal "Fix tests and verify they pass"
-  $ xum run --goal "Ship the refactor" --goal-budget 5.00 --goal-turns 10
-  $ xum run --mode plan "Refactor the auth module"
-  $ xum run --budget 1.50 "Quick code review"
-  $ echo "Add logging" | xum run
-  $ xum run --json "List all files" | jq '.type'
-  $ xum run --quiet --output-schema @verdict.schema.json "Review the diff"
-  $ xum run --mcp "memory=npx -y @modelcontextprotocol/server-memory" "Remember this"
-  $ xum run --mcp "chrome=npx chrome-devtools-mcp" --mcp "fs=npx @anthropic/mcp-fs" "Take a screenshot"
-
-A goal the agent creates with set_goal is adopted and driven like --goal.
-`
-  );
-
-program.parse(process.argv, getParseOptions());
-
-interface CLIOptions {
-  dir: string;
-  model: string;
-  runtime: string;
-  mode: string;
-  thinking: string;
-  verbose?: boolean;
-  hideCosts?: boolean;
-  logLevel?: string;
-  json?: boolean;
-  quiet?: boolean;
-  mcp: MCPServerEntry[];
-  mcpConfig: boolean;
-  experiment: ExperimentId[];
-  budget?: number;
-  goal?: string;
-  goalBudget?: string;
-  goalTurns?: string;
-  serviceTier?: ServiceTier;
-  use1m?: boolean;
-  keepBackgroundProcesses?: boolean;
-  outputSchema?: string;
-}
-
-const opts = program.opts<CLIOptions>();
-const keepBackgroundProcesses =
-  opts.keepBackgroundProcesses === true ||
-  resolveXumEnvironmentValue("KEEP_BACKGROUND_PROCESSES", process.env) === "1";
-const messageArg = program.args.join(" ");
-
-async function main(): Promise<number> {
+async function main(opts: RunOptions, messageArg: string): Promise<number> {
+  const keepBackgroundProcesses =
+    opts.keepBackgroundProcesses === true ||
+    resolveXumEnvironmentValue("KEEP_BACKGROUND_PROCESSES", process.env) === "1";
   // Configure log level early (before any logging happens)
   if (opts.logLevel) {
-    const level = opts.logLevel.toLowerCase();
-    if (level === "error" || level === "warn" || level === "info" || level === "debug") {
-      log.setLevel(level as LogLevel);
+    const requestedLevel = opts.logLevel.toLowerCase();
+    const level = LOG_LEVELS.find((candidate) => candidate === requestedLevel);
+    if (level) {
+      log.setLevel(level);
     } else {
-      console.error(`Invalid log level "${opts.logLevel}". Expected: error, warn, info, debug`);
+      console.error(`Invalid log level "${opts.logLevel}". Expected: ${LOG_LEVELS.join(", ")}`);
       process.exit(1);
     }
   } else if (opts.verbose) {
@@ -450,7 +297,7 @@ async function main(): Promise<number> {
     process.exit(1);
   }
 
-  const message = messageArg?.trim() || stdinMessage.trim() || goalObjective;
+  const message = messageArg.trim() || stdinMessage.trim() || goalObjective;
 
   if (!message) {
     console.error("Error: No message provided. Pass as argument, pipe via stdin, or use --goal.");
@@ -515,17 +362,8 @@ async function main(): Promise<number> {
   // fallback) onto projectDir so trusted worktrees can spawn sub-agents.
   const projectTrusted = await materializeResolvedTrust(realConfig, config, projectDir);
 
-  // Shared normalization (alias resolution + gateway migration + format
-  // validation); an unrecognized -m value fails up front instead of failing
-  // later inside the stream.
-  const normalizedModel = normalizeModelInput(opts.model).model;
-  if (normalizedModel == null) {
-    throw new Error(`Invalid model "${opts.model}". Expected "provider:model-id" or a known alias`);
-  }
-  const model: string = normalizedModel;
+  const { model, thinkingLevel, serviceTier } = resolveRunSelection(opts);
   let runtimeConfig = parseRuntimeConfig(opts.runtime, config.srcDir);
-  // Resolve thinking: numeric indices map to the model's allowed levels (0 = lowest)
-  const thinkingLevel = resolveThinkingInput(parseThinkingLevel(opts.thinking), model);
   const initialMode = parseMode(opts.mode);
   const emitJson = opts.json === true;
   const quiet = opts.quiet === true;
@@ -615,6 +453,7 @@ async function main(): Promise<number> {
     streamManager,
     turnRequestBuilderBindings,
     xumToolBridge,
+    workspaceCli,
     runtime: coreRuntime,
     appFiberScope,
   } = createCoreServices({
@@ -635,6 +474,14 @@ async function main(): Promise<number> {
       allowUserOriginBudgetWrapup: true,
       suppressKickoffContinuation: true,
     },
+  });
+  // Before the workspace is created and the first message is sent, so it counts the whole run.
+  await startRunWorkBudget({
+    limitUsd: budget,
+    workspaceId,
+    sessionsDir: config.sessionsDir,
+    historyService,
+    sessionUsageService,
   });
 
   // `xum run` uses createCoreServices directly (without ServiceContainer), so wire
@@ -877,6 +724,7 @@ async function main(): Promise<number> {
   const buildSendOptions = (cliMode: CLIMode): SendMessageOptions => ({
     model,
     thinkingLevel,
+    ...(serviceTier != null ? { serviceTier } : {}),
     agentId: cliMode,
     providerOptions: {
       ...(opts.use1m && { anthropic: { use1MContext: true } }),
@@ -1363,10 +1211,11 @@ async function main(): Promise<number> {
           return;
         }
 
-        if (cost !== undefined && cost > budget) {
+        const runCost = costOfRun(usageHistory, displayUsage);
+        if (runCost !== undefined && runCost > budget) {
           budgetExceeded = true;
-          const msg = `Budget exceeded ($${cost.toFixed(2)} of $${budget.toFixed(2)}) - stopping`;
-          emitJsonLine({ type: "budget-exceeded", spent: cost, budget });
+          const msg = `Budget exceeded ($${runCost.toFixed(2)} of $${budget.toFixed(2)}) - stopping`;
+          emitJsonLine({ type: "budget-exceeded", spent: runCost, budget });
           writeHumanLineClosed(`\n${chalk.yellow(msg)}`);
           stopForBudget();
         }
@@ -1585,6 +1434,7 @@ async function main(): Promise<number> {
               },
             ]),
         // After the processes end, so none keeps the bridge into teardown.
+        { name: "workspaceCli.stop", run: () => workspaceCli.stop() },
         { name: "xumToolBridge.stop", run: () => xumToolBridge.stop() },
         ...removeDockerWorkspaceSteps(dockerWorkspace, keepBackgroundProcesses),
         // Hygiene, as in ServiceContainer.dispose: the watches are non-persistent, so they
@@ -1669,23 +1519,27 @@ process.on("unhandledRejection", (reason) => {
   }
 });
 
-trackStdioWrites();
-
-// Keep process alive - Bun may exit when stdin closes even if async work is pending
-const keepAliveInterval = setInterval(() => {
-  // No-op to keep event loop alive
-}, 1000000);
-
-main()
-  .then((exitCode) => {
-    clearInterval(keepAliveInterval);
-    // Flush stdout before exiting: process.exit() drops unwritten output, such as the
-    // run-complete line piped to tee in benchmarks. The wait must be generous: the final
-    // --json stream-end + run-complete lines can be megabytes when the run attached images.
-    exitAfterStdoutFlush(exitCode, 30_000);
-  })
-  .catch((error) => {
-    clearInterval(keepAliveInterval);
+export async function runStandalone(opts: RunOptions, messageArg: string): Promise<number> {
+  // Keep Bun alive when stdin closes before the standalone run completes.
+  const keepAliveInterval = setInterval(() => {
+    // Ref the event loop while waiting for the private session.
+  }, 1000000);
+  try {
+    return await main(opts, messageArg);
+  } catch (error) {
     reportFatalError("run-error", "Error: ", error);
-    exitAfterStreamFlush(1);
-  });
+    return 1;
+  } finally {
+    clearInterval(keepAliveInterval);
+  }
+}
+
+if (require.main === module) {
+  trackStdioWrites();
+  runCommand()
+    .then((code) => exitAfterStdoutFlush(code, 30_000))
+    .catch((error: unknown) => {
+      console.error(getErrorMessage(error));
+      exitAfterStreamFlush(1);
+    });
+}

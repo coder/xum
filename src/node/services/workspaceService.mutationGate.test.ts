@@ -312,6 +312,41 @@ describe("structural workspace mutations across two backends on one root", () =>
     expect(deleteWorkspace).not.toHaveBeenCalled();
   });
 
+  test("an archive rechecks acknowledged records, new records and leases before deleting a checkout", async () => {
+    const options = { worktreeArchiveBehaviorOverride: "delete" as const };
+    const recordPath = await createProcessRecord();
+    const refused = await a.workspaceService.archive(rootId, undefined, options);
+    expect(refused).toMatchObject({
+      success: false,
+      backgroundProcesses: [{ recordPath, state: "unknown" }],
+    });
+    const retry = () =>
+      a.workspaceService.archive(rootId, undefined, {
+        ...options,
+        acknowledgedUnknownProcessRecords: [recordPath],
+      });
+    const meta = path.join(recordPath, "meta.json");
+    await fsPromises.writeFile(meta, JSON.stringify({ pid: process.pid, status: "running" }));
+    expect(await retry()).toMatchObject({
+      success: false,
+      backgroundProcesses: [{ recordPath, state: "running" }],
+    });
+    await fsPromises.writeFile(meta, "broken");
+    const other = await createProcessRecord();
+    expect(await retry()).toMatchObject({
+      success: false,
+      backgroundProcesses: [{ recordPath: other, state: "unknown" }],
+    });
+    await fsPromises.writeFile(path.join(other, "exit_code"), "0");
+    await hold(b, rootId, "turn");
+    expect(errorOf(await retry())).toContain(inUseElsewhere);
+    expect(rowOf(b.config, rootId)?.archivedAt).toBeUndefined();
+    await releaseAll();
+    expect(await retry()).toEqual(Ok({ kind: "archived" }));
+    expect(rowOf(b.config, rootId)?.archivedAt).toBeDefined();
+    expect(await fsPromises.readFile(meta, "utf8")).toBe("broken");
+  });
+
   test("remove still ends this backend's own turn and terminals itself", async () => {
     await hold(a, rootId, "turn");
     await hold(a, rootId, "terminal");

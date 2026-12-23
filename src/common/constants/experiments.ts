@@ -27,6 +27,7 @@ export const EXPERIMENT_IDS = {
   PERF_FLIGHT_RECORDER: "perfFlightRecorder",
   RELAXED_SESSION_DURABILITY: "relaxedSessionDurability",
   BASH_ONLY: "bash-only",
+  WORK_BUDGET: "work-budget",
   VOICE_ASSISTANT: "voice-assistant",
 } as const;
 
@@ -241,6 +242,14 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     platformRestriction: ["darwin", "linux"],
     showInSettings: true,
   },
+  [EXPERIMENT_IDS.WORK_BUDGET]: {
+    id: EXPERIMENT_IDS.WORK_BUDGET,
+    name: "Work budget",
+    description:
+      "When you state a spending or time limit, such as 'spend about $5 and an hour on this', the agent records it with the set_budget tool and sees what is left on its tool results, so it can pace its work. Sub-agent spend counts too, but not workspaces that a bash-only agent starts with `xum run`. The budget only informs the agent: nothing stops when it is used up. An open chat gets it from its next context window.",
+    enabledByDefault: false,
+    showInSettings: true,
+  },
 };
 
 function getPlatformDisplayName(platform: NodeJS.Platform): string {
@@ -300,6 +309,7 @@ export const EXPERIMENT_WINDOW_POLICY: Record<ExperimentId, "frozen" | "revocabl
   [EXPERIMENT_IDS.PERF_FLIGHT_RECORDER]: "frozen",
   [EXPERIMENT_IDS.RELAXED_SESSION_DURABILITY]: "live",
   [EXPERIMENT_IDS.BASH_ONLY]: "live",
+  [EXPERIMENT_IDS.WORK_BUDGET]: "frozen",
 };
 
 /** A chat's experiments: its window's set, with EXPERIMENT_WINDOW_POLICY applied to the live flags. */

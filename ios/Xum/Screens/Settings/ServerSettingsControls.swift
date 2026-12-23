@@ -18,7 +18,7 @@ struct ServerSettingsPage<Content: View>: View {
     var body: some View {
         let store = model.serverSettings
         Group {
-            if store.config != nil, store.loadedServerID == model.servers.currentID {
+            if store.config != nil {
                 List { content(store) }
                     .listStyle(.insetGrouped)
                     .scrollContentBackground(.hidden)

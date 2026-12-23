@@ -1,3 +1,4 @@
+import { shellQuote } from "@/common/utils/shell";
 import { delegatedWorkField } from "@/node/config/delegatedWork";
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import type { WatcherListItem } from "@/common/orpc/schemas/api";
@@ -130,7 +131,7 @@ function endedNextStep(record: DurableRecord, readable: boolean): string[] {
   if (!readable) return ["Recheck the source and arm the watcher again if needed."];
   const read = `\`task_await({ task_ids: ["bash:${record.processId}"], timeout_secs: 0 })\``;
   return [
-    `Read the last run's output with ${read}, fix the script and arm the watcher again if it is still needed.`,
+    `Read the last run's output with ${read} (bash-only: \`xum tool job_await --job_ids ${shellQuote(`bash:${record.processId}`)} --timeout_secs 0\`), fix the script and arm the watcher again if it is still needed.`,
   ];
 }
 

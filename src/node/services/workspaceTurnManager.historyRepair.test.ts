@@ -585,7 +585,10 @@ describe("WorkspaceTurnManager", () => {
     });
   });
 
-  test("turn-end blocker scan revives and includes a stale retrying handle", async () => {
+  test.each([
+    { destination: "owner", delivery: {}, blockers: ["wst_handle"] },
+    { destination: "CLI receipt", delivery: { cliReceiptOnly: true as const }, blockers: [] },
+  ])("turn-end scan revives a retry for $destination", async ({ delivery, blockers }) => {
     const hasPendingAutoRetry = mock((workspaceId: string) => workspaceId === "childworkspace");
     const { config, parentId, taskService, historyService } = await startWorkspaceTurnForTest(
       rootDir,
@@ -607,9 +610,11 @@ describe("WorkspaceTurnManager", () => {
         )
       ).success
     ).toBe(true);
-    await new TaskHandleStore(config).upsertWorkspaceTurn(
+    const handles = new TaskHandleStore(config);
+    await handles.upsertWorkspaceTurn(
       workspaceTurnRecord(parentId, "childworkspace", "wst_handle", "error", {
         createdWorkspace: true,
+        ...delivery,
         error: "Stream error: provider overloaded",
       })
     );
@@ -618,13 +623,17 @@ describe("WorkspaceTurnManager", () => {
         string,
         { handleId: string; ownerWorkspaceId: string }
       >;
-      listActiveWorkspaceTurnTaskIdsForOwner: (ownerWorkspaceId: string) => Promise<string[]>;
     };
     internal.activeWorkspaceTurnHandleByWorkspaceId.clear();
 
-    // The parent turn-end path must treat the stale-but-retrying handle as live work so
-    // the parent cannot end its turn while the child is still running.
-    expect(await internal.listActiveWorkspaceTurnTaskIdsForOwner(parentId)).toContain("wst_handle");
+    // Both retries are live, but only work reporting to the parent can hold its turn open.
+    const active = await taskService.listActiveWorkspaceTurnTaskIdsForOwner(parentId);
+    expect(active).toEqual([...blockers]);
+    // A snapshot can revive a turn itself. Check what the scan persisted first.
+    expect(await handles.getWorkspaceTurn(parentId, "wst_handle")).toMatchObject({
+      status: "running",
+      ...delivery,
+    });
     expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
       status: "running",
       workspaceId: "childworkspace",

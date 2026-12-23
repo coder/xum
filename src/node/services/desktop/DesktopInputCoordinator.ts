@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { DESKTOP_DEFAULTS } from "@/common/constants/desktop";
 import { acquireProcessFileLock } from "@/node/utils/concurrency/fileLock";
 import type { ProjectsConfig, Workspace } from "@/common/types/project";
+import { creatorClaimOf } from "@/common/utils/creatorTree";
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import type { Config } from "@/node/config";
 import { findWorkspaceEntry, markChildGoalPauseOwed } from "@/node/services/taskUtils";
@@ -18,7 +19,7 @@ export class UnsupportedDesktopRuntimeError extends Error {}
 
 /** Who made a workspace: a sub-agent names its parent, and a created workspace its creator. */
 function desktopCreatorOf(workspace: Workspace): string | undefined {
-  return workspace.parentWorkspaceId ?? workspace.creatorWorkspaceId;
+  return workspace.parentWorkspaceId ?? creatorClaimOf(workspace);
 }
 
 /**

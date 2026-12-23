@@ -271,7 +271,7 @@ nonisolated struct DelegationAgentChartRow: Equatable, Sendable {
             var inputTokens = row.inputTokens
             let categorySum = row.inputTokens + row.outputTokens + row.reasoningTokens + row.cachedTokens + row.cacheCreateTokens
             if categorySum < row.totalTokens { inputTokens += row.totalTokens - categorySum }
-            let name = row.agentType.prefix(1).uppercased() + row.agentType.dropFirst()
+            let name = row.agentType.capitalizingFirst
             return DelegationAgentChartRow(
                 agentType: row.agentType, count: row.count, inputTokens: inputTokens,
                 outputTokens: row.outputTokens, reasoningTokens: row.reasoningTokens,

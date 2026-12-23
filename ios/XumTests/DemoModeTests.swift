@@ -8,6 +8,8 @@ import Testing
 struct DemoModeTests {
     private let model = "anthropic:claude-sonnet-5-5"
 
+    private var sendOptions: [String: JSONValue] { ["model": .string(model), "agentId": "exec", "thinkingLevel": "medium"] }
+
     private func enter() async throws -> (app: AppModel, seen: SeenRequests, secrets: MemorySecrets) {
         let seen = SeenRequests()
         let secrets = MemorySecrets()
@@ -55,7 +57,7 @@ struct DemoModeTests {
         #expect(chat.messages.map(\.role) == [.user, .assistant, .user, .assistant])
 
         chat.draft.setText("Run the tests")
-        try await chat.send("Run the tests", model: model, agentId: "exec", thinking: .medium)
+        try await chat.send("Run the tests", options: sendOptions)
         #expect(chat.isStreaming)
         #expect(chat.draft.text.isEmpty)
         await demoWait { !chat.isStreaming && chat.messages.count == 6 && chat.draft.pendingSends.isEmpty }
@@ -103,7 +105,7 @@ struct DemoModeTests {
     @Test func aQuestionHoldsTheTurnUntilItIsAnswered() async throws {
         let (app, seen, _) = try await enter()
         let chat = try await open(app, "9d03f6a1be")
-        try await chat.send("Ask me a question before you start", model: model, agentId: "exec", thinking: .medium)
+        try await chat.send("Ask me a question before you start", options: sendOptions)
         await demoWait { chat.pendingQuestion != nil }
         let question = try #require(chat.pendingQuestion)
         #expect(chat.isStreaming)
@@ -125,7 +127,7 @@ struct DemoModeTests {
     @Test func aThinkingNudgeIsAcceptedOnlyWhileATurnRuns() async throws {
         let (app, seen, _) = try await enter()
         let chat = try await open(app, "9d03f6a1be")
-        try await chat.send("Ask me a question before you start", model: model, agentId: "exec", thinking: .medium)
+        try await chat.send("Ask me a question before you start", options: sendOptions)
         await demoWait { chat.pendingQuestion != nil }
         #expect(chat.isStreaming)
         let client = try #require(app.servers.currentClient)
@@ -146,7 +148,7 @@ struct DemoModeTests {
     @Test func stopAbortsTheTurnAndKeepsWhatItProduced() async throws {
         let (app, seen, _) = try await enter()
         let chat = try await open(app, "9d03f6a1be")
-        try await chat.send("One question, then stop", model: model, agentId: "exec", thinking: .medium)
+        try await chat.send("One question, then stop", options: sendOptions)
         await demoWait { chat.pendingQuestion != nil }
         try await chat.interrupt()
         await demoWait { !chat.isStreaming && chat.lifecyclePhase == "interrupted" }
@@ -159,7 +161,7 @@ struct DemoModeTests {
         // The chat opened again shows the same partial turn, and a new send still works.
         await reopen(chat)
         #expect(chat.messages.count == 4 && chat.messages.last?.isPartial == true)
-        try await chat.send("Carry on", model: model, agentId: "exec", thinking: .medium)
+        try await chat.send("Carry on", options: sendOptions)
         await demoWait { !chat.isStreaming && chat.messages.count == 6 && chat.draft.pendingSends.isEmpty }
         #expect(chat.messages.last?.isPartial == false)
         #expect(chat.messages.last?.text.isEmpty == false)
@@ -172,7 +174,7 @@ struct DemoModeTests {
     @Test func aQuestionLeftByStopCanStillBeAnswered() async throws {
         let (app, seen, _) = try await enter()
         let chat = try await open(app, "9d03f6a1be")
-        try await chat.send("One question, then stop", model: model, agentId: "exec", thinking: .medium)
+        try await chat.send("One question, then stop", options: sendOptions)
         await demoWait { chat.pendingQuestion != nil }
         try await chat.interrupt()
         await demoWait { !chat.isStreaming && chat.lifecyclePhase == "interrupted" }
@@ -194,9 +196,9 @@ struct DemoModeTests {
     @Test func sendNowRunsTheQueuedMessageAsTheNextTurn() async throws {
         let (app, seen, _) = try await enter()
         let chat = try await open(app, "9d03f6a1be")
-        try await chat.send("One question, then stop", model: model, agentId: "exec", thinking: .medium)
+        try await chat.send("One question, then stop", options: sendOptions)
         await demoWait { chat.pendingQuestion != nil }
-        try await chat.send("Carry on", model: model, agentId: "exec", thinking: .medium)
+        try await chat.send("Carry on", options: sendOptions)
         await demoWait { chat.queued != nil }
         await chat.sendQueuedNow()
         await demoWait { !chat.isStreaming && chat.messages.count == 6 && chat.draft.pendingSends.isEmpty }
@@ -213,7 +215,7 @@ struct DemoModeTests {
     @Test func aSandboxApprovalRunsTheCallOnceAllowed() async throws {
         let (app, seen, _) = try await enter()
         let chat = try await open(app, "c7a2185e0f")
-        try await chat.send("Install it, it needs sandbox approval", model: model, agentId: "exec", thinking: .medium)
+        try await chat.send("Install it, it needs sandbox approval", options: sendOptions)
         await demoWait { chat.openApproval != nil }
         let approval = try #require(chat.openApproval)
         #expect(approval.script == "npm install --save-dev vitest")
@@ -241,11 +243,12 @@ struct DemoTurnTests {
         return events
     }
 
-    private func send(_ client: APIClient, _ text: String, _ sendId: String) -> Task<JSONValue?, Never> {
+    private func send(_ client: APIClient, _ text: String, _ sendId: String, afterTurn: Bool = false) -> Task<JSONValue?, Never> {
         Task {
-            try? await client.call("workspace/sendMessage", [
-                "workspaceId": .string(workspaceId), "message": .string(text),
-                "options": ["model": "anthropic:claude-sonnet-5-5", "agentId": "exec", "thinkingLevel": "medium", "sendId": .string(sendId)],
+            var options: JSONValue = ["model": "anthropic:claude-sonnet-5-5", "agentId": "exec", "thinkingLevel": "medium", "sendId": .string(sendId)]
+            if afterTurn { options = options.setting("queueDispatchMode", "turn-end") }
+            return try? await client.call("workspace/sendMessage", [
+                "workspaceId": .string(workspaceId), "message": .string(text), "options": options,
             ])
         }
     }
@@ -274,11 +277,13 @@ struct DemoTurnTests {
         #expect(try await status(client, "send-1") == "accepted")
 
         // A send during the turn is queued: it answers at once and is pending, not accepted.
-        let queued = await send(client, "And then run the tests", "send-2").value
+        let queued = await send(client, "And then run the tests", "send-2", afterTurn: true).value
         #expect(queued?["success"]?.bool == true)
         #expect(try await status(client, "send-2") == "pending")
         let waiting = try await replay(client)
-        #expect(waiting.first { $0["type"]?.string == "queued-message-changed" }?["sendIds"] == ["send-2"])
+        let queue = try #require(waiting.first { $0["type"]?.string == "queued-message-changed" })
+        #expect(queue["sendIds"] == ["send-2"])
+        #expect(queue["queueDispatchMode"] == "turn-end")
 
         let call = try #require(joined.first { $0["type"]?.string == "tool-call-start" }?["toolCallId"]?.string)
         try await client.call("workspace/answerAskUserQuestion", ["workspaceId": .string(workspaceId), "toolCallId": .string(call), "answers": [:]])

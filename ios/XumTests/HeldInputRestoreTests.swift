@@ -41,14 +41,24 @@ struct HeldInputRestoreTests {
         #expect(s.visibleHeldInputs.map(\.id) == ["h1"])
     }
 
-    /// A failed drop puts the input back on the dock.
-    @Test func aFailedDropShowsTheInputAgain() async {
+    @Test func aBusyDiscardDoesNotDelayOtherDropsAndReappearsOnTheDock() async {
         let server = FakeServer()
-        let s = loadedStore(server)
-        s.draft.restore("follow-up")
-        server.failures["workspace/discardHeldInput"] = APIError.transport("offline")
-        await s.acceptRestored(["h1"]).value
-        #expect(s.visibleHeldInputs.map(\.id) == ["h1"])
+        server.held = ["workspace/discardHeldInput"]
+        server.failures["workspace/discardHeldInput"] = APIError.rejected("busy")
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { procedure, body in
+                              if body?["heldInputId"]?.string == "ready" { return .null }
+                              return try await server.call(procedure, body)
+                          })
+        s.apply(["type": "held-inputs-changed", "heldInputs": [["id": "busy"], ["id": "ready"]]])
+        s.draft.applyEvent(["type": "snapshot", "drafts": []])
+        s.draft.restore("returned text")
+        let discard = s.acceptRestored(["busy", "ready"])
+        await eventually { s.heldInputs.count == 1 }
+        #expect(s.heldInputs.map(\.id) == ["busy"])
+        server.release("workspace/discardHeldInput")
+        await discard.value
+        #expect(s.visibleHeldInputs.map(\.id) == ["busy"])
         #expect(s.lastError != nil)
     }
 }

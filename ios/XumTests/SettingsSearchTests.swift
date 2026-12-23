@@ -4,6 +4,7 @@ import Testing
 
 /// The behavior of the Settings search engine and its index (settingsSearch.test.ts, the cases
 /// that apply to iOS). Copy is the web's; the tests only check behavior.
+@MainActor
 struct SettingsSearchTests {
     private func search(
         _ query: String,
@@ -13,13 +14,25 @@ struct SettingsSearchTests {
     ) -> [SettingsSearchResult] {
         let context = SettingsSearchContext(
             experiments: Set(experiments),
-            providers: SettingsSearchContext.providers(providersConfig),
-            customProviderIds: SettingsSearchContext.customProviderIds(providersConfig),
+            providersConfig: providersConfig,
             inDemo: inDemo)
         return searchSettings(buildSettingsSearchIndex(context), query)
     }
 
     private func ids(_ results: [SettingsSearchResult]) -> [String] { results.map(\.entry.id) }
+
+    @Test func repeatedSeparatorsDoNotSwallowLaterWordBoundaries() {
+        #expect(settingSlug(" -- API / Key: V2 -- beta!") == "api-key-v2-beta")
+    }
+
+    @Test func everyServerPageIsIndexedOnceAndDeviceSettingsStaySeparate() {
+        let context = SettingsSearchContext(experiments: [Experiment.memory], providersConfig: nil, inDemo: false)
+        let index = buildSettingsSearchIndex(context)
+        let pages = index.filter { $0.kind == .section }.map(\.section.page)
+        #expect(pages == SettingsPage.allCases.filter { $0 != .notifications })
+        #expect(index.allSatisfy { pages.contains($0.section.page) })
+        #expect(Set(index.map(\.id)).count == index.count)
+    }
 
     @Test func anEmptyQueryListsNothing() {
         #expect(search("   ").isEmpty)
@@ -66,10 +79,10 @@ struct SettingsSearchTests {
         #expect(ids(search("tailscale", experiments: ["configurable-bind-url"])).contains("setting:lan-bind"))
     }
 
-    @Test func aProviderNameOpensProvidersWithThatProviderExpanded() {
+    @Test func aProviderNameLandsOnItsCard() {
         let result = search("anthropic").first { $0.entry.id == "provider:anthropic" }
         #expect(result?.entry.section.page == .providers)
-        #expect(result?.entry.expandProvider == "anthropic")
+        #expect(result?.entry.anchor == .providerCard("anthropic"))
     }
 
     @Test func aConfiguredCustomProviderIsSearchableByItsDisplayName() {
@@ -77,16 +90,11 @@ struct SettingsSearchTests {
             "isCustom": .bool(true), "providerType": .string("openai-compatible"), "displayName": .string("My Gateway"),
         ])])
         let result = search("my gateway", providersConfig: config).first { $0.entry.kind == .provider }
-        #expect(result?.entry.expandProvider == "corp-llm")
-    }
-
-    @Test func aFieldInsideAProviderCardOpensThatProviderExpanded() {
-        let result = search("service tier").first { $0.entry.id == "setting:openai-service-tier" }
-        #expect(result?.entry.expandProvider == "openai")
+        #expect(result?.entry.anchor == .providerCard("corp-llm"))
     }
 
     @Test func aCustomProviderShadowingABuiltInDropsOnlyTheRowsItsCardLacks() {
-        let shadowed = ["coder", "typesafe"]
+        let shadowed = ["openai", "coder", "typesafe"]
         // The Anthropic and OpenAI blocks render on a custom card too, so their rows stay searchable.
         #expect(ids(search("chatgpt oauth", providersConfig: Self.shadowing(shadowed))).contains("setting:openai-oauth"))
         // Coder login renders only on the built-in Coder card.
@@ -98,30 +106,16 @@ struct SettingsSearchTests {
             .contains("setting:evaluation-credential"))
     }
 
-    @Test func theEvaluationKeyResultExpandsTheTypeSafeCardThatHoldsTheField() {
-        let result = search("evaluation api key", experiments: ["auto-model-routing"])
-            .first { $0.entry.id == "setting:evaluation-credential" }
-        #expect(result?.entry.expandProvider == "typesafe")
-    }
-
-    @Test func everyProviderFieldLandsOnItsProviderCard() {
-        // Fields that render inside a provider card have no row of their own: they must anchor the
-        // card, never nil (nil would open the page at its top with nothing highlighted).
-        let context = SettingsSearchContext(
-            experiments: [],
-            providers: SettingsSearchContext.providers(nil),
-            customProviderIds: SettingsSearchContext.customProviderIds(nil),
-            inDemo: false)
+    @Test func providerCardsFollowGroupOrderAndShadowedBuiltInsAppearOnlyAsCustom() {
+        let config = Self.shadowing(["corp", "anthropic"])
+        let context = SettingsSearchContext(experiments: [], providersConfig: config, inDemo: false)
         let entries = buildSettingsSearchIndex(context)
-        for entry in entries where entry.kind == .setting {
-            if let expand = entry.expandProvider, entry.id != "setting:evaluation-credential" {
-                #expect(entry.anchor == .providerCard(expand), "\(entry.id) does not land on its card")
-            }
-        }
-        // Spot-check the entries the web's fallbackAnchorOf covers and this PR dropped before.
-        for id in ["setting:coder-login", "setting:coder-model-routing", "setting:bedrock-credentials", "setting:vertex-credentials"] {
-            let entry = entries.first { $0.id == id }
-            #expect(entry?.anchor != nil, "\(id) has no landing anchor")
+        let cards = entries.filter { $0.kind == .provider }.map(\.id)
+        #expect(cards == (ProviderDefinitions.order.filter { $0 != "anthropic" } + ["anthropic", "corp"]).map { "provider:\($0)" })
+        for (id, provider) in [("coder-login", "coder"), ("coder-model-routing", "coder"),
+                               ("bedrock-credentials", "bedrock"), ("vertex-credentials", "google-vertex")] {
+            let entry = entries.first { $0.id == "setting:\(id)" }
+            #expect(entry?.anchor == .providerCard(provider))
         }
     }
 
