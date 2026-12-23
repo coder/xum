@@ -53,16 +53,16 @@ const ACTION_CLASS =
   "text-subtle hover:text-foreground inline-flex items-center gap-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50";
 
 function PlanTabBody(props: PlanTabProps) {
-  const { workspaceId } = props;
   const api = useLiveAPI();
-  const runtimeConfig =
-    useOptionalWorkspaceMetadata()?.workspaceMetadata.get(workspaceId)?.runtimeConfig;
+  const runtimeConfig = useOptionalWorkspaceMetadata()?.workspaceMetadata.get(
+    props.workspaceId
+  )?.runtimeConfig;
 
   // The plan has no push channel, so it is re-read at the moments it can have changed: a turn
   // ending (the plan agent writes the file during its turn) and the window regaining focus
   // (an external editor).
   const [refreshKey, setRefreshKey] = useState(0);
-  const isStreaming = useOptionalWorkspaceSidebarState(workspaceId)?.canInterrupt === true;
+  const isStreaming = useOptionalWorkspaceSidebarState(props.workspaceId)?.canInterrupt === true;
   const [wasStreaming, setWasStreaming] = useState(isStreaming);
   if (wasStreaming !== isStreaming) {
     setWasStreaming(isStreaming);
@@ -74,7 +74,7 @@ function PlanTabBody(props: PlanTabProps) {
     return () => window.removeEventListener("focus", handleFocus);
   }, []);
 
-  const { isLoading, error, content, path } = usePlanFile(workspaceId, refreshKey);
+  const { isLoading, error, content, path } = usePlanFile(props.workspaceId, refreshKey);
   const { copied, copyToClipboard } = useCopyToClipboard();
   const hasPlan = content !== null && content.length > 0;
 
@@ -87,7 +87,7 @@ function PlanTabBody(props: PlanTabProps) {
   // setting scrollTop there does nothing: the restore then waits until the body gets one.
   const bodyRef = useRef<HTMLDivElement>(null);
   const [savedScrollTop] = useState(() =>
-    normalizeScrollTop(readPersistedState<unknown>(getPlanTabScrollTopKey(workspaceId), 0))
+    normalizeScrollTop(readPersistedState<unknown>(getPlanTabScrollTopKey(props.workspaceId), 0))
   );
   const scrollTopRef = useRef(savedScrollTop);
   useEffect(() => {
@@ -110,12 +110,16 @@ function PlanTabBody(props: PlanTabProps) {
   }, [hasPlan]);
   useEffect(() => {
     return () => {
-      updatePersistedState<number>(getPlanTabScrollTopKey(workspaceId), scrollTopRef.current, 0);
+      updatePersistedState<number>(
+        getPlanTabScrollTopKey(props.workspaceId),
+        scrollTopRef.current,
+        0
+      );
     };
-  }, [workspaceId]);
+  }, [props.workspaceId]);
 
   const handleImplement = async () => {
-    const outcome = runLatestPlanAction(workspaceId);
+    const outcome = runLatestPlanAction(props.workspaceId);
     if (outcome === null) {
       showFeedbackToast({ type: "error", message: NO_RUNNABLE_PLAN_MESSAGE });
       return;
@@ -135,7 +139,7 @@ function PlanTabBody(props: PlanTabProps) {
     try {
       const result = await openInEditor({
         api,
-        workspaceId,
+        workspaceId: props.workspaceId,
         targetPath: path,
         runtimeConfig,
         isFile: true,
@@ -161,12 +165,14 @@ function PlanTabBody(props: PlanTabProps) {
   // here, where focus moves, so every way of requesting it (the open shortcut, a Ctrl/Cmd+1-9
   // tab switch, the Stats row) is covered.
   const panelRef = useRef<HTMLDivElement>(null);
-  const { autoFocus, onAutoFocusConsumed } = props;
+  // Read before the effect: calling it as `props.onAutoFocusConsumed()` would make the whole
+  // props object a dependency.
+  const onAutoFocusConsumed = props.onAutoFocusConsumed;
   useEffect(() => {
-    if (autoFocus !== true) return;
+    if (props.autoFocus !== true) return;
     if (!isCommandPaletteTarget(document.activeElement)) panelRef.current?.focus();
     onAutoFocusConsumed?.();
-  }, [autoFocus, onAutoFocusConsumed]);
+  }, [props.autoFocus, onAutoFocusConsumed]);
 
   // Single-key shortcuts while focus is inside the tab, never from a text field.
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
