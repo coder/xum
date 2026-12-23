@@ -74,6 +74,9 @@ const COMMON_XUM_TOOL_COMMANDS = {
   job_list: "`xum tool job_list` lists unfinished background jobs",
   todo_write:
     '`xum tool todo_write --todos \'[{"content":"<text>","status":"pending"}]\'` sets your todo list',
+  // Plain numbers: in the shell "$5" is a positional parameter.
+  set_budget:
+    "`xum tool set_budget --usd 5 --minutes 60` sets the spending or time limit the user states (either flag alone works)",
 } as const;
 
 export type CommonXumTool = keyof typeof COMMON_XUM_TOOL_COMMANDS;

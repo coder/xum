@@ -2,7 +2,8 @@
  * StreamMessageOptions.resumesTurn tells the request builder whether the rows a request ends with
  * already went out: only a new message's own first request starts new rows. A retry and a resume
  * send rows that went out before, so a new MCP Apps context goes after them (decision 10 of
- * src/node/services/requestPrefixParity.tear.test.ts).
+ * src/node/services/requestPrefixParity.tear.test.ts). sentRowAtMs is set for the same requests: a
+ * used-up work budget ends on a new message, not on a retry of one.
  */
 import { expect, test } from "bun:test";
 import type { StreamEndEvent } from "@/common/types/stream";
@@ -17,14 +18,16 @@ test("only a new message's first request is not a resume", async () => {
   const workspaceId = "resumes-turn";
   const clock = makeTestEffectRunner();
   const requests: Array<boolean | undefined> = [];
+  const newRows: boolean[] = [];
   const outcomes = ["network", "ok", "ok", "ok"] as const;
   const started = Array.from({ length: outcomes.length + 1 }, () => Promise.withResolvers<void>());
   const h = await createAgentSessionHarness({
     workspaceId,
     streamManager: createTestStreamManager(undefined, clock.runner),
     aiServiceOverrides: {
-      streamMessage: (request: { resumesTurn?: boolean }) => {
+      streamMessage: (request: { resumesTurn?: boolean; sentRowAtMs?: number }) => {
         requests.push(request.resumesTurn);
+        newRows.push(request.sentRowAtMs !== undefined);
         started[requests.length - 1]?.resolve();
         const messageId = `assistant-${requests.length}`;
         const streamEnd: StreamEndEvent = {
@@ -68,6 +71,7 @@ test("only a new message's first request is not a resume", async () => {
     expect((await h.session.resumeStream(options)).success).toBe(true);
     await h.session.waitForIdle();
     expect(requests).toEqual([false, true, false, true]);
+    expect(newRows).toEqual([true, false, true, false]);
   } finally {
     await h.session.dispose();
     await h.cleanup();

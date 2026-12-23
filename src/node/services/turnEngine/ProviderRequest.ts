@@ -41,6 +41,7 @@ import {
 import { log, type Logger } from "@/node/services/log";
 import type {
   OnStepSettled,
+  StepCostListener,
   StreamTextOnChunk,
   StreamRequestConfig,
 } from "@/node/services/turnEngine/types";
@@ -81,6 +82,7 @@ export interface StreamRequestOptions {
   onChunk?: StreamTextOnChunk;
   onStepMessages?: (messages: ModelMessage[]) => void;
   onStepSettled?: OnStepSettled;
+  stepCosts?: StepCostListener;
   contextBudgetLimit?: number;
   contextBudgetTurnAnchor?: TurnBudgetAnchor;
   toolSearchState?: ToolSearchStreamState;
@@ -327,6 +329,7 @@ export class ProviderRequest {
       onChunk,
       onStepMessages,
       onStepSettled,
+      stepCosts,
       contextBudgetLimit,
       contextBudgetTurnAnchor,
       toolSearchState,
@@ -388,6 +391,7 @@ export class ProviderRequest {
       onChunk,
       onStepMessages,
       onStepSettled,
+      stepCosts,
       contextBudgetLimit,
       contextBudgetTurnAnchor,
       toolPolicy,

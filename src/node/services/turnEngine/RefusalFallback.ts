@@ -558,6 +558,7 @@ export class RefusalFallback {
       onChunk: streamInfo.request.onChunk,
       onStepMessages: streamInfo.request.onStepMessages,
       onStepSettled: streamInfo.request.onStepSettled,
+      stepCosts: streamInfo.request.stepCosts,
       contextBudgetLimit: prepared.contextBudgetLimit,
       contextBudgetTurnAnchor: prepared.contextBudgetTurnAnchor,
       // Same state object: aiService's fallback prepare() rebuilt it in place

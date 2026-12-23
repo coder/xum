@@ -169,6 +169,7 @@ import {
 import * as turnEndLayoutAudit from "./layoutAudit/turnEndLayoutAudit";
 import { AGENT_INTERFACE_STATUS_ARTIFACT } from "@/common/constants/artifacts";
 import { createDisplayUsage } from "@/common/utils/tokens/displayUsage";
+import { getModelStats } from "@/common/utils/tokens/modelStats";
 import * as toolsModule from "@/common/utils/tools/tools";
 import type {
   ToolConfiguration,
@@ -1992,6 +1993,140 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const { xumEnv } = getToolConfigFromHarness(harness) as { xumEnv?: Record<string, string> };
     expect(xumEnv?.MUX_COSTS_USD).toBe(expected);
     expect(xumEnv?.XUM_COSTS_USD).toBe(expected);
+  });
+
+  describe("work budget", () => {
+    const SPENT = { version: 1 as const, byModel: {} };
+
+    const usageService = {
+      getSessionUsage: () => Promise.resolve(SPENT),
+      getOpenSubagentUsage: () => Promise.resolve({ children: {} }),
+    } as unknown as SessionUsageService;
+
+    /** Streams one turn in a workspace whose one-minute budget ran out an hour ago. */
+    async function streamWithUsedUpBudget(
+      request: Partial<Parameters<AIService["streamMessage"]>[0]>,
+      enabled: ExperimentId[] = [EXPERIMENT_IDS.WORK_BUDGET],
+      record: { enforced?: boolean } = {}
+    ) {
+      using xumHome = new DisposableTempDir("ai-service-work-budget");
+      const metadata = createLocalWorkspaceMetadata("work-budget", xumHome.path);
+      const harness = createHarness(xumHome.path, metadata, {
+        sessionUsageService: usageService,
+        experimentsService: await experimentsServiceWith(xumHome.path, enabled),
+        useRequestedModelString: true,
+      });
+      const budgetFile = path.join(harness.config.sessionsDir, metadata.id, "work-budget.json");
+      const startedAtMs = Date.now() - 3_600_000;
+      await fs.mkdir(path.dirname(budgetFile), { recursive: true });
+      await fs.writeFile(
+        budgetFile,
+        JSON.stringify({
+          version: 1,
+          limitUsd: null,
+          startedAtMs,
+          deadlineMs: startedAtMs + 60_000,
+          baselineUsd: 0,
+          ...record,
+        })
+      );
+      const result = await harness.service.streamMessage({
+        messages: [createMuxMessage("latest-user", "user", "continue")],
+        workspaceId: metadata.id,
+        modelString: "openai:gpt-5.2",
+        thinkingLevel: "off",
+        ...request,
+      });
+      expect(result.success).toBe(true);
+      const { workBudget } = getToolConfigFromHarness(harness) as Pick<
+        ToolConfiguration,
+        "workBudget"
+      >;
+      return {
+        workBudget,
+        status: await workBudget?.budget.status(),
+        stepCosts: harness.startStreamCalls[0]?.stepCosts,
+      };
+    }
+
+    const turnOrigin = { kind: "user" } as const;
+
+    it.each([
+      {
+        sender: "the user's new message",
+        ends: true,
+        row: { turnOrigin, sentRowAtMs: Date.now() },
+      },
+      { sender: "a retry of the user's message", ends: false, row: { turnOrigin } },
+      { sender: "an agent's message", ends: false, row: { sentRowAtMs: Date.now() } },
+    ])("$sender ends a used-up budget: $ends", async ({ row, ends }) => {
+      const { workBudget, status } = await streamWithUsedUpBudget(row);
+      expect(workBudget).toBeDefined();
+      expect(status?.level).toBe(ends ? undefined : "used_up");
+    });
+
+    it.each([
+      { request: { turnOrigin }, expected: { startedByUser: true, modelPriced: true } },
+      {
+        request: {
+          turnOrigin: { kind: "process-wake" } as const,
+          modelString: "openai:model-without-prices",
+        },
+        expected: { startedByUser: false, modelPriced: false },
+      },
+    ])("tells set_budget who started the turn and whether its model has prices", async (row) => {
+      const { workBudget, stepCosts } = await streamWithUsedUpBudget(row.request);
+      expect(workBudget).toMatchObject(row.expected);
+      // The engine reports step costs to the budget that the turn's tools read.
+      expect(stepCosts).toBe(workBudget?.budget);
+    });
+
+    it("prices output as the model that runs, over one budget for the whole turn", async () => {
+      const primary = "openai:gpt-5.2";
+      const fallback = "anthropic:claude-haiku-4-5";
+      const unpriced = "openai:model-without-prices";
+      using xumHome = new DisposableTempDir("ai-service-work-budget-fallback");
+      await writeMainConfig(xumHome.path, {
+        modelFallbacks: { [primary]: { models: [fallback, unpriced] } },
+      });
+      const metadata = createLocalWorkspaceMetadata("work-budget-fallback", xumHome.path);
+      const harness = createHarness(xumHome.path, metadata, {
+        sessionUsageService: usageService,
+        experimentsService: await experimentsServiceWith(xumHome.path, [
+          EXPERIMENT_IDS.WORK_BUDGET,
+        ]),
+        useRequestedModelString: true,
+      });
+      await startTestStream(harness, metadata.id);
+      for (const model of [fallback, unpriced]) {
+        const prepared = await harness.startStreamCalls[0]?.modelFallback?.prepare(model);
+        expect(prepared?.success).toBe(true);
+      }
+
+      const contexts = harness.getToolsForModelSpy.mock.calls.map(
+        ([, config]) => config.workBudget
+      );
+      expect(contexts.map((context) => context?.outputUsdPerToken)).toEqual([
+        getModelStats(primary)?.output_cost_per_token,
+        getModelStats(fallback)?.output_cost_per_token,
+        null,
+      ]);
+      expect(contexts[0]?.outputUsdPerToken).not.toBe(contexts[1]?.outputUsdPerToken);
+      expect(new Set(contexts.map((context) => context?.budget)).size).toBe(1);
+    });
+
+    it("gives the turn no budget while the experiment is off", async () => {
+      const { workBudget, stepCosts } = await streamWithUsedUpBudget({ turnOrigin }, []);
+      expect(workBudget).toBeUndefined();
+      expect(stepCosts).toBeUndefined();
+    });
+
+    it("gives the turn a budget that its run enforces, whatever the experiment", async () => {
+      const record = { enforced: true };
+      const { workBudget, stepCosts } = await streamWithUsedUpBudget({ turnOrigin }, [], record);
+      expect(workBudget).toMatchObject({ enforced: true });
+      expect(stepCosts).toBe(workBudget?.budget);
+    });
   });
 
   // bash-only experiment: with it on, the model gets bash and attach_file, and the `xum tool`

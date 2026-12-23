@@ -537,7 +537,7 @@ export class StepApply {
         this.recordStepUsage(workspaceId, streamInfo, intent.usage, intent.providerMetadata);
         return undefined;
       case "RecordInFlightUsage":
-        return this.deps.usageLedger.recordInFlight(workspaceId, streamInfo);
+        return this.recordInFlightUsage(workspaceId, streamInfo);
       case "FlushPartialWrite":
         return this.deps.flushPartialWrite(workspaceId, streamInfo);
       case "Fail":
@@ -634,6 +634,12 @@ export class StepApply {
     });
     streamInfo.currentStepStartIndex = streamInfo.parts.length;
     this.deps.turnEvents.emitTurnEvent(usageEvent);
+  }
+
+  private recordInFlightUsage(workspaceId: WorkspaceId, streamInfo: StepStream): Promise<void> {
+    const recorded = this.deps.usageLedger.recordInFlight(workspaceId, streamInfo);
+    const stepCosts = streamInfo.request.stepCosts;
+    return stepCosts == null ? recorded : recorded.then(() => stepCosts.stepRecorded());
   }
 
   private updateReasoningPart(

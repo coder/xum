@@ -31,6 +31,7 @@ import {
   createReviewPaneGetTool,
 } from "@/node/services/tools/review_pane";
 import { createHeartbeatTool } from "@/node/services/tools/heartbeat";
+import { createSetBudgetTool } from "@/node/services/tools/set_budget";
 import { createSetGoalTool } from "@/node/services/tools/set_goal";
 import { createGetGoalTool } from "@/node/services/tools/get_goal";
 import { createCompleteGoalTool } from "@/node/services/tools/complete_goal";
@@ -86,6 +87,9 @@ import {
 import { NotificationEngine } from "@/node/services/agentNotifications/NotificationEngine";
 import { TodoListReminderSource } from "@/node/services/agentNotifications/sources/TodoListReminderSource";
 import { HomeClutterReminderSource } from "@/node/services/agentNotifications/sources/HomeClutterReminderSource";
+import { WorkBudgetSource } from "@/node/services/agentNotifications/sources/WorkBudgetSource";
+import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
+import { canSetWorkBudget, type WorkBudgetToolContext } from "@/node/services/workBudget";
 import { BashOnlyBashArgsSchema, getAvailableTools } from "@/common/utils/tools/toolDefinitions";
 import { bashInput } from "@/common/utils/tools/bashInput";
 import assert from "@/common/utils/assert";
@@ -357,6 +361,8 @@ export interface ToolConfiguration {
    * check these plus the live goal status at execution time (#5247).
    */
   goalToolContext?: GoalToolContext;
+  /** Work budget (work-budget experiment): set_budget and its status line exist only with it. */
+  workBudget?: WorkBudgetToolContext;
   /**
    * The JSON Schema subset of this workspace's structured result (resolveTaskOutputSchema: a
    * workflow step's, or `xum run --output-schema`'s on its run's root; the name predates the
@@ -511,6 +517,7 @@ function wrapToolExecuteWithModelOnlyNotifications(
   const wrappedToolRecord = wrappedTool as any as Record<string, unknown>;
 
   wrappedToolRecord.execute = async (args: unknown, options: unknown) => {
+    const bridged = bridgedCallOf(options) !== undefined;
     try {
       const result: unknown = await executeFn.call(baseTool, args, options);
 
@@ -520,6 +527,7 @@ function wrapToolExecuteWithModelOnlyNotifications(
           toolName,
           toolSucceeded: true,
           resultCanCarryNotifications: canCarryModelOnlyToolNotifications(result),
+          bridged,
           now: clock.nowMs(),
         });
       } catch (error) {
@@ -532,6 +540,7 @@ function wrapToolExecuteWithModelOnlyNotifications(
         await engine.pollAfterToolCall({
           toolName,
           toolSucceeded: false,
+          bridged,
           now: clock.nowMs(),
         });
       } catch (pollError) {
@@ -661,6 +670,21 @@ function wrapFileToolsWithPathSkills(
   return wrappedTools;
 }
 
+/**
+ * Always register all three goal tools when a goal service exists, whatever
+ * the goal status or turn kind: adding or removing them per turn changes the
+ * tool block and misses the provider prompt cache. The handlers enforce the
+ * gates at execution time with typed refusals (#5247).
+ */
+function goalTools(config: ToolConfiguration): Record<string, Tool> {
+  if (!config.goalService) return {};
+  return {
+    set_goal: createSetGoalTool(config),
+    get_goal: createGetGoalTool(config),
+    complete_goal: createCompleteGoalTool(config),
+  };
+}
+
 function wrapToolsWithModelOnlyNotifications(
   tools: Record<string, Tool>,
   config: ToolConfiguration
@@ -676,14 +700,8 @@ function wrapToolsWithModelOnlyNotifications(
       sessionFiles: config.sessionFiles ?? nodeSessionFiles,
       bashOnly: config.bashVariant === "bashOnly",
     }),
-    // Only commands on this host can clutter this host's home dir, so gate on the runtime type
-    // (XUM_RUNTIME), not on XUM_SCRATCH_DIR, which SSH/Docker/devcontainer export too. The
-    // env value also covers multi-project local workspaces, whose MultiProjectRuntime wrapper is
-    // not a LocalBaseRuntime. The reminder points at $XUM_SCRATCH_DIR, so it must be set.
-    ...((config.xumEnv?.XUM_RUNTIME === "local" || config.xumEnv?.XUM_RUNTIME === "worktree") &&
-    config.xumEnv.XUM_SCRATCH_DIR != null
-      ? [homeClutterSource(config)]
-      : []),
+    ...(cluttersThisHost(config) ? [homeClutterSource(config)] : []),
+    ...(config.workBudget != null ? [new WorkBudgetSource(config.workBudget)] : []),
   ]);
 
   const wrappedTools: Record<string, Tool> = {};
@@ -698,6 +716,19 @@ function wrapToolsWithModelOnlyNotifications(
   }
 
   return wrappedTools;
+}
+
+/**
+ * Only commands on this host can clutter this host's home dir, so gate on the runtime type
+ * (XUM_RUNTIME), not on XUM_SCRATCH_DIR, which SSH/Docker/devcontainer export too. The
+ * env value also covers multi-project local workspaces, whose MultiProjectRuntime wrapper is
+ * not a LocalBaseRuntime. The reminder points at $XUM_SCRATCH_DIR, so it must be set.
+ */
+function cluttersThisHost({ xumEnv }: ToolConfiguration): boolean {
+  return (
+    (xumEnv?.XUM_RUNTIME === "local" || xumEnv?.XUM_RUNTIME === "worktree") &&
+    xumEnv.XUM_SCRATCH_DIR != null
+  );
 }
 
 function homeClutterSource(config: ToolConfiguration): HomeClutterReminderSource {
@@ -1147,6 +1178,7 @@ function toolAllowlistOptions(
     enableArtifacts:
       config.experiments?.artifacts === true && config.xumEnv?.XUM_SCRATCH_DIR != null,
     enableStatusUpdate: isStatusUpdateEnabled(config),
+    enableWorkBudget: canSetWorkBudget(config.workBudget),
     enableToolSearch: Boolean(config.toolSearchRuntime),
     enableMcpPromptGet: Boolean(config.mcpPromptRuntime),
     // Sub-agents do not get the parent's Review pane, which keeps the toolset in sync with the
@@ -1272,17 +1304,8 @@ export async function getToolsForModel(
         }
       : {}),
     ...(shouldExposeHeartbeatTool ? { heartbeat: createHeartbeatTool(config) } : {}),
-    // Always register all three goal tools when a goal service exists, whatever
-    // the goal status or turn kind: adding or removing them per turn changes the
-    // tool block and misses the provider prompt cache. The handlers enforce the
-    // gates at execution time with typed refusals (#5247).
-    ...(config.goalService
-      ? {
-          set_goal: createSetGoalTool(config),
-          get_goal: createGetGoalTool(config),
-          complete_goal: createCompleteGoalTool(config),
-        }
-      : {}),
+    ...goalTools(config),
+    ...(canSetWorkBudget(config.workBudget) ? { set_budget: createSetBudgetTool(config) } : {}),
     todo_write: createTodoWriteTool(config),
     todo_read: createTodoReadTool(config),
     review_pane_update: createReviewPaneUpdateTool(config),
