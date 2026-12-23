@@ -39,7 +39,10 @@ test("a denied audio start releases Listen for retry and leaving the chat closes
     const button = view.getByRole("button");
     fireEvent.click(button);
     expect(button.getAttribute("aria-pressed")).toBe("true");
-    await act(async () => firstStart.reject(new Error("Playback blocked")));
+    await act(() => {
+      firstStart.reject(new Error("Playback blocked"));
+      return firstStart.promise.catch(() => undefined);
+    });
     expect(onError).toHaveBeenCalledTimes(1);
     expect(button.getAttribute("aria-pressed")).toBe("false");
     expect(close).toHaveBeenCalledTimes(1);
