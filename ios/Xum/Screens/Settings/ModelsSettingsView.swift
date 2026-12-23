@@ -72,6 +72,12 @@ struct ModelsSettingsView: View {
                 }
                 .surfaceListRow(minHeight: 60)
                 .settingsAnchor(.modelFallbacks)
+                NavigationLink { ModelClassesView(providers: providers) } label: {
+                    let set = ModelClassSettings.canonical.filter { ModelClassSettings.map(s.config)[$0] != nil }
+                    SettingTitle(title: "Model Classes", detail: set.isEmpty ? "None" : set.joined(separator: ", "))
+                }
+                .surfaceListRow(minHeight: 60)
+                .settingsAnchor(.modelClasses)
             }
             Section {
                 SettingsFooter("Agent-specific model defaults and thinking levels (Compact and others) are configured in Settings > Agents.")
@@ -562,6 +568,74 @@ struct ModelFallbacksView: View {
             await s.send(ModelCalls.fallbacks(next)) { c in
                 c = c.mergePatched(with: ["modelFallbacks": .null]).mergePatched(with: ["modelFallbacks": .object(next)])
             }
+        }
+    }
+}
+
+/// Models > Model Classes (ModelClassesEditor.tsx): the model each size class runs on.
+struct ModelClassesView: View {
+    @Environment(AppModel.self) private var model
+    let providers: ProvidersModel
+
+    private var s: ServerSettingsStore { model.serverSettings }
+
+    var body: some View {
+        let map = ModelClassSettings.map(s.config)
+        let custom = ModelClassSettings.custom(map)
+        List {
+            Section {
+                SettingsFooter("Size classes for per-skill model routing. A skill bound to a class (frontmatter metadata: model-class, or the skillModelClasses table in config.json) runs on the class's model for that invocation only. When models change, update the class here and every bound skill follows.")
+            }
+            ForEach(ModelClassSettings.canonical, id: \.self) { classSection($0, map[$0]) }
+            if !custom.isEmpty {
+                Section {
+                    ForEach(custom, id: \.name) { c in
+                        LabeledContent(c.name, value: c.value).textStyle(.code, size: 14).surfaceListRow()
+                    }
+                } header: { SettingsHeader("Custom classes") } footer: { SettingsFooter("Edit these in config.json.") }
+            }
+        }
+        .settingsSubpage("Model Classes")
+        .saveErrorAlert(s)
+    }
+
+    @ViewBuilder private func classSection(_ name: String, _ raw: String?) -> some View {
+        let p = providers.providers
+        let target = raw.flatMap(ModelClassSettings.parse)
+        Section {
+            // Full ids: a model and its gateway form share a display name but are sent differently.
+            SettingPicker(title: "Model",
+                          options: (target == nil ? [SettingOption(value: "", label: "Not set")] : [])
+                            + AutoRoutingView.modelOptions(model.modelChoices, current: target?.model).map { SettingOption(value: $0.value, label: $0.value) },
+                          selection: target?.model ?? "") { v in
+                if !v.isEmpty { await save(name, ModelClassSettings.pickingModel(raw, v, p)) }
+            }
+            if let raw, let target {
+                let level = ModelClassSettings.level(target, p)
+                let levels = ModelClassSettings.levels(target.model, p)
+                SettingPicker(title: "Thinking",
+                              options: [SettingOption(value: "default", label: "Default")]
+                                + (levels + [level].compactMap { $0 }.filter { !levels.contains($0) }).map {
+                                    SettingOption(value: $0.rawValue, label: ThinkingPolicy.optionLabel($0, model: target.model))
+                                },
+                              selection: level?.rawValue ?? "default") { v in
+                    await save(name, ModelClassSettings.pickingLevel(raw, ThinkingLevel(rawValue: v)))
+                }
+                if p != nil, !ProviderRouting(providers: p, config: s.config).canServe(target.model) {
+                    SettingsFooter("No configured route can serve this model. Update this class.").foregroundStyle(XumColor.warning)
+                }
+            } else if let raw {
+                SettingsFooter("Invalid value: \(raw)").foregroundStyle(XumColor.destructive)
+            }
+            if raw != nil {
+                Button("Clear", role: .destructive) { Task { await save(name, nil) } }.surfaceListRow()
+            }
+        } header: { SettingsHeader(name) }
+    }
+
+    private func save(_ name: String, _ value: String?) async {
+        await s.send(ModelClassSettings.call(name, value)) { c in
+            c = c.mergePatched(with: ["modelClasses": .object([name: value.map { .string($0) } ?? .null])])
         }
     }
 }

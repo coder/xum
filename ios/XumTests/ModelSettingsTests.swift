@@ -152,6 +152,58 @@ struct ModelSettingsTests {
             == ["anthropic:claude-opus-5-5"])
     }
 
+    /// skillModelClasses.test.ts: the last "+" starts a level only when a level follows it.
+    @Test func classValuesParseAsOneShots() {
+        typealias Target = ModelClassSettings.Target
+        let haiku = ModelIdentity.resolveAlias("haiku")
+        #expect(ModelClassSettings.parse(" haiku+0 ") == Target(model: haiku, thinking: .index(0)))
+        #expect(ModelClassSettings.parse("haiku+med") == Target(model: haiku, thinking: .level(.medium)))
+        #expect(ModelClassSettings.parse("proxy:model+v2") == Target(model: "proxy:model+v2", thinking: nil))
+        #expect(ModelClassSettings.parse("proxy:model+2+low") == Target(model: "proxy:model+2", thinking: .level(.low)))
+        #expect(ModelClassSettings.parse("no-such-alias") == nil)
+        #expect(ModelClassSettings.parse("+high") == nil)
+    }
+
+    @Test func classEditsKeepWhatThePickDidNotChange() {
+        let opus = "anthropic:claude-opus-5-6"
+        // A numeric level is relative to the model, so it survives any model; an alias survives a level pick.
+        #expect(ModelClassSettings.pickingModel("haiku+0", opus, nil) == "\(opus)+0")
+        #expect(ModelClassSettings.pickingModel("haiku+high", opus, nil) == "\(opus)+high")
+        #expect(ModelClassSettings.pickingLevel("haiku+0", .low) == "haiku+low")
+        #expect(ModelClassSettings.pickingLevel("haiku+0", nil) == "haiku")
+        // A level the new model lacks, and the suffix of an invalid value, are dropped.
+        #expect(!ModelClassSettings.levels("ollama:llama3", nil).contains(.max))
+        #expect(ModelClassSettings.pickingModel("haiku+max", "ollama:llama3", nil) == "ollama:llama3")
+        #expect(ModelClassSettings.pickingModel("no-such-alias+high", opus, nil) == opus)
+        #expect(ModelClassSettings.pickingModel(nil, opus, nil) == opus)
+    }
+
+    /// A "Treat as" mapping decides what a numeric level means (resolveThinkingInput).
+    @Test func aNumericClassLevelReadsOnTheMappedModel() {
+        let target = ModelClassSettings.Target(model: "ollama:qwen", thinking: .index(9))
+        let mapped = ThinkingPolicy.allowedLevels(for: "anthropic:claude-opus-5-5")
+        #expect(ModelClassSettings.level(target, Self.providers) == mapped.last)
+        #expect(mapped.last != ModelClassSettings.levels("ollama:qwen", nil).last)
+    }
+
+    @Test func aClassWithoutAConfiguredRouteIsNotServed() {
+        let direct = ProviderRouting(providers: ["anthropic": Self.configured], config: nil)
+        #expect(direct.canServe("anthropic:claude-opus-5-6"))
+        #expect(!direct.canServe("openai:gpt-5.5"))
+        // A configured gateway outside the priority list does not serve a direct id; its own form does.
+        let gateway = ProviderRouting(providers: ["openrouter": Self.configured], config: nil)
+        #expect(!gateway.canServe("openai:gpt-5.5"))
+        #expect(gateway.canServe("openrouter:openai/gpt-5.5"))
+        let routed = ProviderRouting(providers: ["openrouter": Self.configured], config: ["routePriority": ["direct", "openrouter"]])
+        #expect(routed.canServe("openai:gpt-5.5"))
+        // A send ends on the direct provider even when the priority list leaves "direct" out.
+        let gatewayOnly = ProviderRouting(providers: ["anthropic": Self.configured], config: ["routePriority": ["openrouter"]])
+        #expect(gatewayOnly.canServe("anthropic:claude-opus-5-6"))
+        // An unconfigured Coder gateway falls back to the provider behind its model.
+        #expect(direct.canServe("coder:anthropic/claude-opus-5-6"))
+        #expect(!direct.canServe("coder:openai/gpt-5.5"))
+    }
+
     @Test func autoRoutingTiersValidateAndNumberLikeTheWeb() {
         let tiers = AutoRouting.defaultTiers
         #expect(AutoRouting.textError(tiers, id: "easy", field: .label, " ") == "Label is required")

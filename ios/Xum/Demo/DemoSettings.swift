@@ -154,6 +154,9 @@ extension DemoServer {
             take("hiddenModels")
             if body["hiddenModels"] != nil { config["hiddenModelsInitialized"] = true }
         case "config/updateModelFallbacks": take("modelFallbacks")
+        case "config/updateModelClass":
+            guard let name = body["className"]?.string else { return .badRequest }
+            config["modelClasses"] = (config["modelClasses"] ?? [:]).mergePatched(with: .object([name: body["model"] ?? .null]))
         case "config/updateAutoModelRouting": take("autoModelRouting")
         case "config/updateGoalDefaults": take("goalDefaults")
         case "config/updateCoderPrefs":

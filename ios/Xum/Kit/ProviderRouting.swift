@@ -356,6 +356,24 @@ nonisolated struct ProviderRouting {
         return (findActive(p, overrides: overrides ?? routeOverrides) ?? p.origin, p.origin)
     }
 
+    /// modelAvailability.ts isModelServableWithProvidersConfig: whether a configured route can serve
+    /// the model. Codex OAuth credentials serve only some OpenAI models; that limit is not checked
+    /// here, so such a model reads as served and the server refuses the send instead.
+    func canServe(_ model: String) -> Bool {
+        if model.hasPrefix("coder:"), !ModelIdentity.isCustomProvider(providers?["coder"]) {
+            let id = String(model.dropFirst("coder:".count))
+            if isConfigured("coder"), isGatewayModelAccessible("coder", id) { return true }
+            if let mapped = ModelIdentity.coderGatewayMetadataModel(model, providers: providers), !mapped.hasPrefix("coder:"),
+               let (provider, _) = ModelIdentity.splitColon(mapped), ProviderDefinitions.all[provider] != nil {
+                return canServe(mapped)
+            }
+            if ModelIdentity.coderWireCanonical(id, coder: providers?["coder"]) != nil { return false }
+        }
+        // resolveRoute ends on the direct provider even when the priority list leaves "direct" out.
+        let p = Self.parse(model)
+        return findActive(p, overrides: routeOverrides) != nil || direct(p) != nil
+    }
+
     /// useRouting.resolveEffectiveRoute: "direct" or the gateway that serves the raw selection.
     func resolveEffectiveRoute(_ model: String) -> String {
         if let prefix = model.split(separator: ":", maxSplits: 1).first, ModelIdentity.isCustomProvider(providers?[String(prefix)]) {
