@@ -9,6 +9,7 @@ import Testing
 private final class ListServer {
     var replies: [String: JSONValue] = [:]
     var snapshot: [JSONValue] = []
+    var failing: Set<String> = []
     private var streams: [String: [AsyncThrowingStream<Data, Error>.Continuation]] = [:]
     private var ended: [String: Int] = [:]
 
@@ -23,7 +24,7 @@ private final class ListServer {
 
     private func answer(_ req: URLRequest) -> (Data, URLResponse) {
         let body = replies[procedure(req)] ?? .null
-        return ((try? JSONEncoder().encode(body)) ?? Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        return ((try? JSONEncoder().encode(body)) ?? Data(), HTTPURLResponse(url: req.url!, statusCode: failing.contains(procedure(req)) ? 503 : 200, httpVersion: nil, headerFields: nil)!)
     }
 
     private func open(_ req: URLRequest) -> (AsyncThrowingStream<Data, Error>, URLResponse) {
@@ -188,6 +189,96 @@ struct WorkspaceListWatchdogTests {
         #expect(server.opened(metadata) == 2)
         #expect(!s.isActive("a"))
         #expect(s.workspace("b") != nil)
+        s.stop()
+    }
+
+    private func turnEnds(_ id: String) -> JSONValue {
+        ["type": "activity", "workspaceId": .string(id), "activity": ["recency": 2, "streaming": false]]
+    }
+
+    private func question() -> AsyncThrowingStream<JSONValue, Error> {
+        AsyncThrowingStream {
+            $0.yield(["type": "message-batch", "messages": [
+                ["id": "m", "role": "assistant", "parts": [["type": "dynamic-tool", "toolName": "ask_user_question",
+                    "toolCallId": "q", "state": "output-available", "input": ["questions": [["question": "Which?"]]],
+                    "output": ["ui_only": ["ask_user_question": ["answerDelivery": "message"]]]]]],
+            ]])
+            $0.yield(["type": "caught-up"])
+        }
+    }
+
+    @Test func aFailedReadOfAFinishedTurnIsRepeatedUntilItsQuestionShows() async {
+        let server = ListServer()
+        let clock = ManualClock()
+        let s = await openList(server, clock)
+        var reads = 0
+        s.openChat = { _ in
+            reads += 1
+            return reads < 3 ? AsyncThrowingStream { $0.finish(throwing: URLError(.networkConnectionLost)) } : question()
+        }
+        server.send(activity, heartbeat)
+        server.send(activity, turnEnds("a"))
+        await until { reads == 1 }
+        await pass(30, clock) { server.send(activity, heartbeat) }
+        #expect(s.attention["a"] == .question("Which?"))
+        // A chat that was read is not read again.
+        let done = reads
+        await pass(60, clock) { server.send(activity, heartbeat) }
+        #expect(reads == done)
+        s.stop()
+    }
+
+    @Test func aStalledReadDoesNotHoldUpTheListOrLoseTheQuestion() async {
+        let server = ListServer()
+        let clock = ManualClock()
+        let s = await openList(server, clock)
+        var reads = 0
+        s.openChat = { _ in
+            reads += 1
+            return reads == 1 ? AsyncThrowingStream { _ in } : question()
+        }
+        server.send(activity, heartbeat)
+        server.send(activity, turnEnds("a"))
+        await until { reads == 1 }
+        server.send(activity, ["type": "activity", "workspaceId": "b", "activity": ["recency": 3, "streaming": true]])
+        await pass(40, clock) { server.send(activity, heartbeat) }
+        #expect(s.isActive("b"))
+        #expect(s.attention["a"] == .question("Which?"))
+        s.stop()
+    }
+
+    @Test func aReconnectWhoseActivityListFailsAsksAgain() async {
+        let server = ListServer()
+        let clock = ManualClock()
+        let s = await openList(server, clock)
+        server.send(activity, heartbeat)
+        await settle()
+        changeWhileSilent(server)
+        s.openChat = { _ in question() }
+        server.failing = ["workspace/activity/list"]
+        await pass(25, clock)
+        await until { server.opened(activity) == 2 }
+        server.failing = []
+        await pass(10, clock) { server.send(activity, heartbeat) }
+        await until { s.attention["a"] != nil }
+        #expect(s.attention["a"] == .question("Which?"))
+        s.stop()
+    }
+
+    @Test func aRunningChatPastTheWatcherLimitIsWatchedOnceOneFinishes() async {
+        let server = ListServer()
+        let clock = ManualClock()
+        let s = await openList(server, clock)
+        for i in 1...8 {
+            Workspace(json: workspaceJSON("w\(i)")).map(s.upsert)
+            await s.applyActivity(["type": "activity", "workspaceId": .string("w\(i)"), "activity": ["recency": 1, "streaming": true]])
+        }
+        // `a` and seven of these hold the eight watchers.
+        var opened: [String] = []
+        s.openChat = { opened.append($0); return AsyncThrowingStream { $0.yield(["type": "caught-up"]) } }
+        await s.applyActivity(turnEnds("a"))
+        await until { opened.contains("w8") }
+        #expect(opened.contains("w8"))
         s.stop()
     }
 }
