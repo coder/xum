@@ -315,6 +315,12 @@ export interface ArchiveWorkspaceOptions {
   /** Refuse if archiving the named workspace would also archive descendants or discard side chats. */
   singleWorkspaceOnly?: boolean;
   /**
+   * Stop the descendants that still run, then archive them with the workspace. Only the user's
+   * archive sets it: an automatic or model-facing archive must refuse instead of ending work
+   * nobody asked it to end.
+   */
+  stopActiveDescendants?: boolean;
+  /**
    * Per sub-agent workspace ID, the untracked paths the user confirmed losing to its snapshot
    * archive. Only the user's archive sets it: no tool acknowledgement can approve losing a
    * sub-agent's work (#4930).

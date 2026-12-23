@@ -1,15 +1,21 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import assert from "node:assert";
 import { execFileSync } from "node:child_process";
 import * as fsPromises from "node:fs/promises";
 import * as path from "path";
+import { createRouterClient } from "@orpc/server";
 
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import { Err, Ok } from "@/common/types/result";
+import { orpcContextFromDoubles } from "@/node/orpc/orpcContextDoubles.testHarness";
+import { router } from "@/node/orpc/router";
+import { withInitUseLease } from "@/node/runtime/runtimeFactory";
 import { localBgWorkspaceDir } from "@/node/services/backgroundProcessExecutor";
 import { HistoryService } from "@/node/services/historyService";
+import { InitStateManager } from "@/node/services/initStateManager";
 import type { TaskService } from "@/node/services/taskService";
 import {
+  createAIServiceMocks,
   createTaskServiceStack,
   createTestConfig,
   createTestProject,
@@ -54,19 +60,40 @@ interface Backend {
   config: Config;
   workspaceService: WorkspaceService;
   taskService: TaskService;
+  initStateManager: InitStateManager;
+  /** The workspaces that stream; both services read it, and stopping a stream removes its entry. */
+  streams: Set<string>;
+  /** The workspaces whose stream survives its stop. */
+  unstoppable: Set<string>;
 }
 
 function createBackend(config: Config, historyService: HistoryService): Backend {
+  const streams = new Set<string>();
+  const unstoppable = new Set<string>();
+  const isStreaming = mock((workspaceId: string) => streams.has(workspaceId));
+  const stopStream = mock((workspaceId: string) => {
+    if (!unstoppable.has(workspaceId)) streams.delete(workspaceId);
+    return Promise.resolve(Ok(undefined));
+  });
+  const initStateManager = new InitStateManager(config);
   // Metadata is answered from this backend's Config, as AIService does.
   const aiService = createMockAIService({
+    isStreaming,
+    stopStream,
     getWorkspaceMetadata: mock(async (workspaceId: string) => {
       const metadata = await config.getWorkspaceMetadataById(workspaceId);
       return metadata ? Ok(metadata) : Err(`Workspace metadata not found for ${workspaceId}`);
     }),
   });
-  const workspaceService = createWorkspaceServiceForTest({ config, historyService, aiService });
+  const workspaceService = createWorkspaceServiceForTest({
+    config,
+    historyService,
+    aiService,
+    initStateManager,
+  });
   const { taskService } = createTaskServiceStack(config, {
     historyService,
+    aiService: createAIServiceMocks(config, { isStreaming, stopStream }).aiService,
     workspaceService: workspaceService as unknown as WorkspaceHost,
   });
   // The production after-archive hook: it deletes a managed checkout when the behavior says so.
@@ -85,7 +112,25 @@ function createBackend(config: Config, historyService: HistoryService): Backend 
   workspaceService.setAgentTaskIntegration(
     taskService as unknown as Parameters<WorkspaceService["setAgentTaskIntegration"]>[0]
   );
-  return { config, workspaceService, taskService };
+  return { config, workspaceService, taskService, initStateManager, streams, unstoppable };
+}
+
+/** The archive as the user's clients call it, through the API route. */
+function archiveAsUser(backend: Backend, workspaceId: string) {
+  const context = orpcContextFromDoubles({ workspaceService: backend.workspaceService });
+  return createRouterClient(router(), { context }).workspace.archive({ workspaceId });
+}
+
+/** Records each workspace as its archive starts, with the workspaces that still stream then. */
+function recordArchives(backend: Backend) {
+  const archives: Array<{ workspaceId: string; streaming: string[] }> = [];
+  const hooks = new WorkspaceLifecycleHooks();
+  hooks.registerBeforeArchive(({ workspaceId }) => {
+    archives.push({ workspaceId, streaming: [...backend.streams] });
+    return Promise.resolve(Ok(undefined));
+  });
+  backend.workspaceService.setWorkspaceLifecycleHooks(hooks);
+  return archives;
 }
 
 describe("parent archive cascades over its sub-agent tree across two backends", () => {
@@ -468,6 +513,244 @@ describe("parent archive cascades over its sub-agent tree across two backends", 
     expect(await exists(path.join(checkouts.get(grandchildId)!, "later.txt"))).toBe(true);
   });
 
+  async function setRunning(ids: readonly string[]): Promise<void> {
+    await a.config.editConfig((config) => {
+      for (const row of [...config.projects.values()][0].workspaces) {
+        if (row.id != null && ids.includes(row.id)) row.taskStatus = "running";
+      }
+      return { ...config, worktreeArchiveBehavior: "keep" };
+    });
+    for (const id of ids) a.streams.add(id);
+  }
+
+  test("a user archive stops the running sub-agents, then archives the tree deepest first", async () => {
+    await setRunning([childId, grandchildId]);
+    const archives = recordArchives(a);
+
+    const result = await archiveAsUser(a, rootId);
+
+    expect(result).toEqual({ success: true, data: { kind: "archived" } });
+    expect(archives).toEqual([
+      { workspaceId: grandchildId, streaming: [] },
+      { workspaceId: childId, streaming: [] },
+      { workspaceId: rootId, streaming: [] },
+    ]);
+    for (const id of allIds) {
+      expect(findWorkspaceInConfig(b.config, id)?.archivedAt).toBeDefined();
+    }
+    for (const id of [childId, grandchildId]) {
+      expect(findWorkspaceInConfig(b.config, id)?.taskStatus).toBe("interrupted");
+    }
+  });
+
+  test("an archive nobody asked to stop sub-agents refuses and leaves a running one alone", async () => {
+    await setRunning([grandchildId]);
+
+    const result = await a.workspaceService.archive(rootId);
+
+    expect(result.success ? "" : result.error).toContain("active descendant sub-agents");
+    expect([...a.streams]).toEqual([grandchildId]);
+    expect(findWorkspaceInConfig(a.config, grandchildId)?.taskStatus).toBe("running");
+    for (const id of allIds) {
+      expect(findWorkspaceInConfig(a.config, id)?.archivedAt).toBeUndefined();
+    }
+  });
+
+  // The gate can refuse for reasons no preflight sees. Whoever is refused, or cancels the process
+  // review that follows, must not have lost the running work already.
+  test.each(["an old process record", "another backend's terminal"] as const)(
+    "a user archive that %s refuses leaves the running sub-agents alone",
+    async (blocker) => {
+      await setRunning([childId, grandchildId]);
+      const recordDir = localBgWorkspaceDir(childId);
+      if (blocker === "an old process record") {
+        await fsPromises.mkdir(recordDir, { recursive: true });
+        await fsPromises.mkdtemp(path.join(recordDir, "review-"));
+      } else {
+        leases.push(await workspaceUseLeasesFor(b.config).hold(childId, "terminal"));
+      }
+
+      try {
+        const result = await archiveAsUser(a, rootId);
+
+        expect(result.success).toBe(false);
+        expect([...a.streams]).toEqual([childId, grandchildId]);
+        for (const id of [childId, grandchildId]) {
+          expect(findWorkspaceInConfig(a.config, id)?.taskStatus).toBe("running");
+          expect(findWorkspaceInConfig(a.config, id)?.archivedAt).toBeUndefined();
+        }
+      } finally {
+        await fsPromises.rm(recordDir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  // Its own turn waits on the sub-agents: left running, it would read their stop and work on.
+  test("a user archive stops the workspace's own turn before it archives a sub-agent", async () => {
+    await setRunning([childId]);
+    a.streams.add(rootId);
+    const archives = recordArchives(a);
+
+    const result = await archiveAsUser(a, rootId);
+
+    expect(result).toEqual({ success: true, data: { kind: "archived" } });
+    expect(archives[0]).toEqual({ workspaceId: grandchildId, streaming: [] });
+  });
+
+  test("a user archive still stops the sub-agents when the workspace's own Stop fails", async () => {
+    await setRunning([childId]);
+    a.streams.add(rootId);
+    spyOn(a.workspaceService, "interruptStream").mockResolvedValueOnce(Err("stop failed"));
+
+    const result = await archiveAsUser(a, rootId);
+
+    expect(result).toEqual({ success: true, data: { kind: "archived" } });
+    expect(findWorkspaceInConfig(b.config, childId)?.taskStatus).toBe("interrupted");
+  });
+
+  // Stopping a step agent fails its step, and the run would go on in an archived workspace.
+  test("a user archive refuses while a workflow run is active, stopping nothing", async () => {
+    await setRunning([grandchildId]);
+    spyOn(a.taskService, "hasActiveTopLevelWorkflowRunsForWorkspace").mockImplementation((id) =>
+      Promise.resolve(id === childId)
+    );
+
+    for (const result of [
+      await a.workspaceService.preflightArchiveWithSubagents(rootId),
+      await archiveAsUser(a, rootId),
+    ]) {
+      expect(result.success ? "" : result.error).toContain("workflow run");
+    }
+    expect([...a.streams]).toEqual([grandchildId]);
+    for (const id of allIds) {
+      expect(findWorkspaceInConfig(a.config, id)?.archivedAt).toBeUndefined();
+    }
+  });
+
+  test("a workflow run that starts a step agent while the archive takes its gate refuses it", async () => {
+    spyOn(a.taskService, "hasActiveTopLevelWorkflowRunsForWorkspace").mockImplementation((id) =>
+      Promise.resolve(id === childId && a.streams.has(grandchildId))
+    );
+    const useLeases = workspaceUseLeasesFor(a.config);
+    const acquireGate = useLeases.acquireMutationGate.bind(useLeases);
+    spyOn(useLeases, "acquireMutationGate").mockImplementation(async (...args) => {
+      await setRunning([grandchildId]);
+      return await acquireGate(...args);
+    });
+
+    const result = await archiveAsUser(a, rootId);
+
+    expect(result.success).toBe(false);
+    expect([...a.streams]).toEqual([grandchildId]);
+    expect(findWorkspaceInConfig(a.config, grandchildId)?.taskStatus).toBe("running");
+  });
+
+  test("no workflow can start anywhere in the tree while a user archive stops it", async () => {
+    await setRunning([childId]);
+    const canStart = () =>
+      allIds.filter((id) => a.workspaceService.getWorkflowArchiveRefusal(id) == null);
+    const stopTree = a.taskService.terminateAllDescendantAgentTasks.bind(a.taskService);
+    const duringStop: string[][] = [];
+    spyOn(a.taskService, "terminateAllDescendantAgentTasks").mockImplementation((...args) => {
+      duringStop.push(canStart());
+      return stopTree(...args);
+    });
+    a.unstoppable.add(childId);
+
+    expect((await archiveAsUser(a, rootId)).success).toBe(false);
+
+    expect(duringStop).toEqual([[]]);
+    // The refused archive lets them start again.
+    expect(canStart()).toEqual(allIds);
+  });
+
+  // The stop frees a slot. The queued sub-agent that takes it can prepare its checkout for minutes.
+  test.each([
+    ["an idle", []],
+    ["a streaming", [rootId]],
+  ] as const)(
+    "a user archive of %s workspace does not wait for a queued sub-agent's launch",
+    async (_kind, streaming) => {
+      await setRunning([childId]);
+      for (const id of streaming) a.streams.add(id);
+      const launch = Promise.withResolvers<void>();
+      spyOn(a.taskService, "maybeStartQueuedTasks").mockReturnValue(launch.promise);
+
+      const result = await archiveAsUser(a, rootId);
+      launch.resolve();
+
+      expect(result).toEqual({ success: true, data: { kind: "archived" } });
+    }
+  );
+
+  test("a user archive refuses when a sub-agent does not stop, archiving nothing", async () => {
+    await setRunning([childId, grandchildId]);
+    a.unstoppable.add(childId);
+
+    const result = await archiveAsUser(a, rootId);
+
+    expect(result.success ? "" : result.error).toContain(`did not stop in time: ${childId}`);
+    for (const id of allIds) {
+      expect(findWorkspaceInConfig(a.config, id)?.archivedAt).toBeUndefined();
+      expect(findWorkspaceInConfig(a.config, id)?.pendingArchive).toBeUndefined();
+    }
+    // The idle workspace itself was not stopped: a later report still wakes it.
+    expect(findWorkspaceInConfig(a.config, rootId)?.hardStoppedAt).toBeUndefined();
+  });
+
+  test("a user archive ends a sub-agent's init instead of refusing on it", async () => {
+    await setArchiveBehavior("keep");
+    const abort = new AbortController();
+    a.initStateManager.startInit(childId, checkouts.get(childId)!);
+    // As a task launch registers it: the init holds its use lease until its process exits.
+    const holding = Promise.withResolvers<void>();
+    const settled = withInitUseLease(workspaceUseLeasesFor(a.config), childId, () => {
+      holding.resolve();
+      return new Promise<void>((resolve) =>
+        abort.signal.addEventListener("abort", () => resolve(), { once: true })
+      );
+    });
+    a.workspaceService.registerExternalBackgroundInit(childId, abort, settled);
+    await holding.promise;
+
+    const result = await archiveAsUser(a, rootId);
+
+    expect(result).toEqual({ success: true, data: { kind: "archived" } });
+    expect(abort.signal.aborted).toBe(true);
+  });
+
+  test.each(["keep", "delete", "snapshot"] as const)(
+    "the user's %s preflight names the running sub-agents, and the model-facing ones refuse",
+    async (behavior) => {
+      await setRunning([grandchildId]);
+      await setArchiveBehavior(behavior);
+      a.workspaceService.setWorktreeArchiveSnapshotService(
+        new WorktreeArchiveSnapshotService(a.config)
+      );
+      await fsPromises.writeFile(path.join(checkouts.get(childId)!, "notes.txt"), "unsaved\n");
+
+      const preflight = await a.workspaceService.preflightArchiveWithSubagents(rootId);
+
+      const runningSubagents = [{ workspaceId: grandchildId, title: grandchildId }];
+      expect(preflight).toEqual(
+        Ok(
+          behavior === "snapshot"
+            ? {
+                kind: "confirm-lossy-untracked-files",
+                paths: [],
+                subagents: [{ workspaceId: childId, title: childId, paths: ["notes.txt"] }],
+                runningSubagents,
+              }
+            : { kind: "ready", runningSubagents }
+        )
+      );
+      expect((await a.workspaceService.preflightArchive(rootId)).success).toBe(false);
+      expect((await a.workspaceService.preflightArchiveCascade(rootId, behavior)).success).toBe(
+        false
+      );
+    }
+  );
+
   test("a delete-mode archive of an idle tree archives every row and deletes every checkout", async () => {
     await setArchiveBehavior("delete");
 
@@ -575,4 +858,72 @@ describe("archiving a creator cascades over the workspaces its tasks created", (
       }
     }
   );
+
+  // The turn's end normally removes a disposable workspace. That removal would wait for the
+  // task-tree lock this archive holds, then delete the workspace right after it was archived.
+  test("a user archive keeps a created workspace whose disposable turn it stops", async () => {
+    const { taskHandleStore } = workspaceTurnManagerInternals(backend.taskService);
+    await taskHandleStore.upsertWorkspaceTurn(
+      workspaceTurnRecord(creatorId, createdId, "wst_disposable", "running", {
+        createdWorkspace: true,
+        disposableWorkspace: true,
+      })
+    );
+    backend.streams.add(createdId);
+
+    const result = await archiveAsUser(backend, creatorId);
+
+    expect(result).toEqual({ success: true, data: { kind: "archived" } });
+    expect((await taskHandleStore.getWorkspaceTurn(creatorId, "wst_disposable"))?.status).toBe(
+      "interrupted"
+    );
+    // A removal queued behind the archive's lock would run before this one gets it.
+    await backend.taskService.withTaskTreeLifecycleLock(creatorId, () => Promise.resolve());
+    for (const id of [creatorId, createdId, createdChildId]) {
+      expect(findWorkspaceInConfig(backend.config, id)?.archivedAt).toBeDefined();
+      expect(await exists(checkoutsById.get(id)!)).toBe(true);
+    }
+  });
+
+  test("a disposable workspace whose turn a refused archive stopped is removed", async () => {
+    const { taskHandleStore } = workspaceTurnManagerInternals(backend.taskService);
+    await taskHandleStore.upsertWorkspaceTurn(
+      workspaceTurnRecord(creatorId, createdId, "wst_disposable", "running", {
+        createdWorkspace: true,
+        disposableWorkspace: true,
+      })
+    );
+    await backend.config.editConfig((config) => {
+      const project = [...config.projects.values()][0];
+      project.workspaces = project.workspaces.filter((row) => row.id !== createdChildId);
+      project.workspaces.find((row) => row.id === otherId)!.creatorWorkspaceId = creatorId;
+      return config;
+    });
+    backend.streams.add(createdId);
+    backend.streams.add(otherId);
+    backend.unstoppable.add(otherId);
+
+    const result = await archiveAsUser(backend, creatorId);
+
+    expect(result.success).toBe(false);
+    // The removal waited for the archive's lock, so it runs before this one gets it.
+    await backend.taskService.withTaskTreeLifecycleLock(creatorId, () => Promise.resolve());
+    expect(findWorkspaceInConfig(backend.config, createdId)).toBeUndefined();
+    expect(findWorkspaceInConfig(backend.config, creatorId)).toBeDefined();
+  });
+
+  test("a user archive stops a turn the user started in a created workspace", async () => {
+    // No turn record names this stream, so the tree stop alone leaves it running.
+    backend.streams.add(createdId);
+    const archives = recordArchives(backend);
+
+    const result = await archiveAsUser(backend, creatorId);
+
+    expect(result).toEqual({ success: true, data: { kind: "archived" } });
+    expect(archives).toEqual([
+      { workspaceId: createdChildId, streaming: [] },
+      { workspaceId: createdId, streaming: [] },
+      { workspaceId: creatorId, streaming: [] },
+    ]);
+  });
 });

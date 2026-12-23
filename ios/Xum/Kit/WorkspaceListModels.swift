@@ -95,16 +95,32 @@ struct ArchiveConfirmText: Equatable {
     var message: String
     var confirmLabel: String
 
-    static let maxPaths = 10
+    static let maxItems = 10
 
-    init(displayTitle: String, lossy: JSONValue?, isStreaming: Bool) {
+    /// The first ten items, then how many more there are.
+    private static func joinTruncated(_ items: [String]) -> String {
+        let shown = items.prefix(maxItems).joined(separator: ", ")
+        return items.count > maxItems ? shown + " (+\(items.count - maxItems) more)" : shown
+    }
+
+    init(displayTitle: String, lossy: JSONValue?, isStreaming: Bool, runningSubagents: [String] = []) {
         let subagents = lossy?["subagents"]?.array ?? []
         let paths = (lossy?["paths"]?.array ?? []).compactMap(\.string)
             + subagents.flatMap { s in (s["paths"]?.array ?? []).compactMap(\.string).map { "\(s["title"]?.string ?? ""): \($0)" } }
         let lossyPaths = lossy == nil ? [] : paths
-        title = lossy != nil ? "Archive workspace with untracked files?" : "Archive \"\(displayTitle)\" while streaming?"
+        if lossy != nil {
+            title = "Archive workspace with untracked files?"
+        } else if isStreaming {
+            title = "Archive \"\(displayTitle)\" while streaming?"
+        } else {
+            title = "Archive \"\(displayTitle)\" and its running sub-agents?"
+        }
         var description: [String] = []
         if isStreaming { description.append("This workspace is currently streaming a response.") }
+        if !runningSubagents.isEmpty {
+            let subject = runningSubagents.count == 1 ? "1 sub-agent is" : "\(runningSubagents.count) sub-agents are"
+            description.append("\(subject) still running: \(Self.joinTruncated(runningSubagents)).")
+        }
         if !lossyPaths.isEmpty {
             description.append(subagents.isEmpty
                 ? "Archive snapshots cannot preserve untracked files in this workspace."
@@ -112,10 +128,9 @@ struct ArchiveConfirmText: Equatable {
         }
         var warning: [String] = []
         if isStreaming { warning.append("Archiving will interrupt the active stream.") }
+        if !runningSubagents.isEmpty { warning.append("Archiving stops them, then archives them with this workspace.") }
         if !lossyPaths.isEmpty {
-            var list = lossyPaths.prefix(Self.maxPaths).joined(separator: ", ")
-            if lossyPaths.count > Self.maxPaths { list += " (+\(lossyPaths.count - Self.maxPaths) more)" }
-            warning.append("The following files/directories will be permanently deleted and cannot be recovered: \(list)")
+            warning.append("The following files/directories will be permanently deleted and cannot be recovered: \(Self.joinTruncated(lossyPaths))")
         }
         message = ([description.joined(separator: " ")] + warning).filter { !$0.isEmpty }.joined(separator: "\n\n")
         confirmLabel = lossy != nil ? "Archive and delete files" : "Archive"

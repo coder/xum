@@ -62,17 +62,18 @@ export const ExplicitScope: Story = {
   },
 };
 
-export const ActiveDescendantBlocksShortcut: Story = {
-  args: { descendants: [{ ...descendants[0], active: true }] },
+/** An active descendant does not block the deletion: the dialog says that it is stopped first. */
+export const ActiveDescendant: Story = {
+  args: { descendants: [{ ...descendants[0], active: true }, descendants[1]] },
   play: async ({ canvasElement, args }) => {
     const page = within(canvasElement.ownerDocument.body);
     const dialog = await openDialog(canvasElement);
-    await expect(within(dialog).getAllByRole("button")).toHaveLength(1);
+    await expect(args.onForceDelete).not.toHaveBeenCalled();
     dialog.focus();
     await userEvent.keyboard("y");
-    await expect(args.onForceDelete).not.toHaveBeenCalled();
-    await expect(args.onClose).not.toHaveBeenCalled();
-    await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() =>
+      expect(args.onForceDelete).toHaveBeenCalledWith("parent", ["child-review", "child-build"])
+    );
     await waitFor(() => expect(page.queryByRole("dialog")).not.toBeInTheDocument());
   },
 };
@@ -109,11 +110,11 @@ export const RetryRefreshesScope: Story = {
   },
 };
 
-export const RetryBecomesBlocked: Story = {
+export const RetryShowsActiveDescendant: Story = {
   beforeEach: ({ args }) => {
     mocked(args.onForceDelete).mockResolvedValue({
       success: false,
-      error: "Child starts running",
+      error: "Review child did not stop in time",
       descendants: [{ ...descendants[0], active: true }],
     });
   },
@@ -123,11 +124,10 @@ export const RetryBecomesBlocked: Story = {
     await userEvent.click(
       within(dialog).getByRole("button", { name: "Delete Workspace and Descendants" })
     );
-    await expect(await page.findByText("Child starts running")).toBeVisible();
-    await expect(within(dialog).getAllByRole("button")).toHaveLength(1);
-    dialog.focus();
-    await userEvent.keyboard("y");
-    await expect(args.onForceDelete).toHaveBeenCalledTimes(1);
+    await expect(await page.findByText("Review child did not stop in time")).toBeVisible();
+    await expect(
+      within(dialog).getByRole("button", { name: "Delete Workspace and Descendants" })
+    ).toBeEnabled();
     await expect(args.onClose).not.toHaveBeenCalled();
   },
 };
@@ -159,7 +159,7 @@ export const Phone: Story = {
       {
         workspaceId: "child-" + "long-id-".repeat(16),
         title: "A long descendant title that must wrap inside the deletion dialog",
-        active: false,
+        active: true,
       },
     ],
   },

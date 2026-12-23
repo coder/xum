@@ -50,14 +50,23 @@ function didUntrackedPathSetChange(
   return latestKeys.some((key) => !acknowledgedSet.has(key));
 }
 
+type ArchivePreflight = Awaited<ReturnType<WorkspaceContext["preflightArchiveWorkspace"]>>;
+
+/** What a preflight found that the user must confirm. */
+function preflightReasons({ data }: ArchivePreflight) {
+  return {
+    lossy: data?.kind === "confirm-lossy-untracked-files" ? data : undefined,
+    runningSubagents: data?.runningSubagents ?? [],
+  };
+}
+
 function changedLossyFiles(
-  preflight: Awaited<ReturnType<WorkspaceContext["preflightArchiveWorkspace"]>>,
+  preflight: ArchivePreflight,
   acknowledged?: ArchiveLossyUntrackedFilesConfirmation
 ) {
-  if (!preflight.success || preflight.data?.kind !== "confirm-lossy-untracked-files") return;
-  if (didUntrackedPathSetChange(acknowledged ?? NOTHING_ACKNOWLEDGED, preflight.data)) {
-    return preflight.data;
-  }
+  const { lossy } = preflightReasons(preflight);
+  if (!preflight.success || !lossy) return;
+  if (didUntrackedPathSetChange(acknowledged ?? NOTHING_ACKNOWLEDGED, lossy)) return lossy;
 }
 
 function fileAcknowledgement(lossy: ArchiveLossyUntrackedFilesConfirmation) {
@@ -87,9 +96,9 @@ function archiveDialogText(confirmation: ArchiveConfirmation | null) {
 
 /**
  * Archive flow shared by the sidebar rows and the workspace menu bar: preflight, one combined
- * confirmation for streaming + untracked-file warnings, and a re-confirmation when new untracked
- * files appear between confirmation and the archive snapshot. Keeping one copy prevents the two
- * entry points from drifting apart.
+ * confirmation for streaming, running-sub-agent and untracked-file warnings, and a re-confirmation
+ * when new untracked files appear between confirmation and the archive snapshot. Keeping one copy
+ * prevents the two entry points from drifting apart.
  */
 export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConfirmationOptions) {
   const [confirmation, setConfirmation] = useState<ArchiveConfirmation | null>(null);
@@ -110,6 +119,8 @@ export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConf
         // The retry path already handled any earlier streaming warning. Only surface the
         // interruption warning again when the archive attempt has not yet been confirmed.
         isStreaming: acknowledged == null ? options.isStreaming(workspaceId) : false,
+        // The archive stopped them before it looked at the files.
+        runningSubagents: [],
       });
       return;
     }
@@ -135,6 +146,7 @@ export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConf
         displayTitle: options.getDisplayTitle(workspaceId),
         lossy: changed,
         isStreaming: options.isStreaming(workspaceId),
+        runningSubagents: preflightReasons(preflight).runningSubagents,
       });
       return;
     }
@@ -148,7 +160,8 @@ export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConf
     if (options.isArchiving(workspaceId)) return;
     const isStreaming = options.isStreaming(workspaceId);
 
-    // Run preflight to check for untracked files that can't be preserved.
+    // Run preflight to check for untracked files that can't be preserved and for running
+    // sub-agents, which the archive stops.
     const preflight = await options.preflightArchiveWorkspace(workspaceId);
     if (!preflight.success) {
       options.showError(
@@ -159,15 +172,15 @@ export function useArchiveWorkspaceConfirmation(options: UseArchiveWorkspaceConf
       return;
     }
 
-    const lossy =
-      preflight.data?.kind === "confirm-lossy-untracked-files" ? preflight.data : undefined;
-    if (isStreaming || lossy) {
-      // Show a single combined confirmation dialog for streaming + untracked-file warnings.
+    const { lossy, runningSubagents } = preflightReasons(preflight);
+    if (isStreaming || lossy || runningSubagents.length > 0) {
+      // Show a single combined confirmation dialog for all warnings.
       setConfirmation({
         workspaceId,
         displayTitle: options.getDisplayTitle(workspaceId),
         lossy,
         isStreaming,
+        runningSubagents,
       });
       return;
     }

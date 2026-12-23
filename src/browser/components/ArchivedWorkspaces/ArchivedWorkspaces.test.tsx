@@ -697,6 +697,34 @@ describe("ArchivedWorkspaces", () => {
     expect(modalProps).toBeUndefined();
   });
 
+  test("Shift-click shows the dialog instead of stopping a running descendant", async () => {
+    const workspace = createWorkspace({ id: "parent", name: "parent" });
+    const descendants = [
+      { workspaceId: "grandchild", title: "Grandchild", active: true },
+      { workspaceId: "child", title: "Child", active: false },
+    ];
+    removeWorkspaceMock.mockResolvedValueOnce({
+      success: false,
+      error: "Confirm children",
+      descendants,
+    });
+    const view = render(
+      <ArchivedWorkspaces
+        projectPath={workspace.projectPath}
+        projectName={workspace.projectName}
+        workspaces={[workspace]}
+        onWorkspacesChanged={onWorkspacesChangedMock}
+      />
+    );
+    fireEvent.click(view.getByLabelText("Expand archived workspaces"));
+    fireEvent.click(await waitFor(() => view.getByLabelText("Delete workspace parent")), {
+      shiftKey: true,
+    });
+    await waitFor(() => expect(modalProps?.descendants).toEqual(descendants));
+    expect(removeWorkspaceMock.mock.calls).toEqual([[workspace.id]]);
+    expect(onWorkspacesChangedMock).not.toHaveBeenCalled();
+  });
+
   test("Shift-click falls back to the modal when the acknowledged retry fails", async () => {
     const workspace = createWorkspace({ id: "parent", name: "parent" });
     const descendants = [{ workspaceId: "child", title: "Child", active: false }];

@@ -105,14 +105,17 @@ struct WorkspaceListTests {
 
     // MARK: Archive
 
-    @Test func preflightAsksOnlyForLossyUntrackedFiles() async throws {
+    @Test func preflightAsksForLossyUntrackedFilesAndRunningSubagents() async throws {
         let server = CallRecorder()
+        let running: JSONValue = [["workspaceId": "s1", "title": "Verifier"]]
         let lossy: JSONValue = ["kind": "confirm-lossy-untracked-files", "paths": ["a.txt"]]
-        server.replies["workspace/preflightArchive"] = ["success": true, "data": lossy]
-        #expect(try await server.actions.preflightArchive("w1") == .lossy(lossy))
+        server.replies["workspace/preflightArchive"] = ["success": true, "data": lossy.setting("runningSubagents", running)]
+        #expect(try await server.actions.preflightArchive("w1") == .init(lossy: lossy, runningSubagents: ["Verifier"]))
+        server.replies["workspace/preflightArchive"] = ["success": true, "data": ["kind": "ready", "runningSubagents": running]]
+        #expect(try await server.actions.preflightArchive("w1") == .init(lossy: nil, runningSubagents: ["Verifier"]))
         server.replies["workspace/preflightArchive"] = ["success": true, "data": ["kind": "ready"]]
         #expect(try await server.actions.preflightArchive("w1") == .ready)
-        #expect(server.bodies("workspace/preflightArchive") == [["workspaceId": "w1"], ["workspaceId": "w1"]])
+        #expect(server.bodies("workspace/preflightArchive") == [["workspaceId": "w1"], ["workspaceId": "w1"], ["workspaceId": "w1"]])
     }
 
     @Test func archiveConfirmationCombinesStreamingAndLossyWarnings() {
@@ -127,6 +130,13 @@ struct WorkspaceListTests {
         #expect(streamingOnly.title.contains("Fix"))
         #expect(streamingOnly.message.components(separatedBy: "\n\n").count == 2)
         #expect(!streamingOnly.message.contains("permanently"))
+    }
+
+    @Test func archiveConfirmationNamesTheRunningSubagents() {
+        let t = ArchiveConfirmText(displayTitle: "Fix", lossy: nil, isStreaming: false, runningSubagents: (1...12).map { "agent \($0)" })
+        #expect(t.title.contains("Fix") && !t.title.contains("streaming"))
+        #expect(t.message.contains("agent 10 (+2 more)"))
+        #expect(!t.message.contains("agent 11"))
     }
 
     @Test func archiveConfirmationListsTenPathsAndCountsTheRest() {
