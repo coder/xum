@@ -109,6 +109,10 @@ struct Workspace: Identifiable, Hashable, Sendable {
     var isPinnable: Bool { parentWorkspaceId == nil && !isArchived }
     var isPinned: Bool { !(pinnedAt ?? "").isEmpty && isPinnable }
 
+    /// workspaceFiltering.ts getHiddenRowParentId: the row that stands in for this one while
+    /// `ui.sidebarHideSubAgents` is on. A chat the user pinned stays listed.
+    var hiddenRowParentId: String? { parentWorkspaceId ?? (isPinned ? nil : sidebarParentId) }
+
     /// The workspace has its own scheduled heartbeat (`heartbeat.enabled` in its metadata).
     var heartbeatEnabled: Bool { raw["heartbeat"]?["enabled"]?.bool == true }
     /// The workspace is no one's child (the web's RightSidebar: parentWorkspaceId != null is a

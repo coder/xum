@@ -40,7 +40,7 @@ function countRowsUpToFold(): number {
   if (fold == null) return 0;
   return Array.from(document.querySelectorAll(WORKSPACE_ROW_SELECTOR)).filter(
     (row) =>
-      (fold.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING) === 0 ||
+      (fold.compareDocumentPosition(row) & fold.DOCUMENT_POSITION_FOLLOWING) === 0 ||
       fold.contains(row)
   ).length;
 }

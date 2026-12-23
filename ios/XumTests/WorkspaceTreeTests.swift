@@ -6,8 +6,8 @@ import Testing
 struct WorkspaceTreeTests {
     private func ws(_ id: String, parent: String? = nil, task: String? = nil, exec: String? = nil, reportedAt: String? = nil,
                     run: String? = nil, workflow: String? = nil, bestOf: (group: String, index: Int, total: Int)? = nil,
-                    createdAt: String? = nil, creator: String? = nil, source: String? = nil) -> Workspace {
-        guard case .object(var o) = workspaceJSON(id, parent: parent, createdAt: createdAt) else { fatalError() }
+                    createdAt: String? = nil, creator: String? = nil, source: String? = nil, pinnedAt: String? = nil) -> Workspace {
+        guard case .object(var o) = workspaceJSON(id, pinnedAt: pinnedAt, parent: parent, createdAt: createdAt) else { fatalError() }
         if let creator { o["creatorWorkspaceId"] = .string(creator) }
         if let source { o["sourceWorkspaceId"] = .string(source) }
         if let task { o["taskStatus"] = .string(task) }
@@ -58,7 +58,7 @@ struct WorkspaceTreeTests {
     @Test func cliRunsNestInTheListButKeepTheirOwnActionsWhenTheSourceDisappears() {
         let run = ws("run", source: "p")
         let nested = ws("nested", source: "run")
-        let grouped = list([ws("p"), run, nested], hideSubAgents: true)
+        let grouped = list([ws("p"), run, nested])
         #expect(grouped.roots == ["p"])
         #expect(WorkspaceTree.flatten(grouped.tree["p"] ?? [], expanded: [:]).map(\.id) == ["run", "nested"])
         #expect(run.treeParentId == nil && run.isTopLevelWorkspace && run.isPinnable)
@@ -71,7 +71,23 @@ struct WorkspaceTreeTests {
         let all = [ws("p"), ws("c", creator: "p"), ws("done", parent: "p", task: "reported", creator: "p"),
                    ws("run", parent: "p", task: "running", creator: "p")]
         #expect(Set(list(all).tree["p"]?.map(\.id) ?? []) == ["c", "run"])
-        #expect(list(all, hideSubAgents: true).tree["p"]?.map(\.id) == ["c"])
+    }
+
+    @Test func hidingSubAgentsHidesCreatedWorkspacesAndCliRunsUnlessPinned() {
+        let all = [ws("p"), ws("sub", parent: "p", task: "running", creator: "p"), ws("c", creator: "p"),
+                   ws("run", source: "p"), ws("nested", source: "run"),
+                   ws("pin", source: "run", pinnedAt: "2026-12-01T00:00:00Z")]
+        let l = list(all, hideSubAgents: true)
+        #expect(l.roots == ["p"])
+        // The pinned chat hangs off the nearest row the list draws, past the hidden run.
+        #expect(l.tree["p"]?.map(\.id) == ["pin"])
+        // A filter still lists the hidden ones.
+        #expect(Set(l.filterable) == ["p", "c", "run", "nested", "pin"])
+
+        let live = ["nested": act(streaming: true)]
+        #expect(WorkspaceTree.subAgentsSummary(all, activity: live)["p"]?.text(ownRunIds: []) == "2 sub-agents active")
+        #expect(WorkspaceTree.delegatedActivity(all, activity: live, hideSubAgents: true)["p"]?.activeCount == 2)
+        #expect(WorkspaceTree.delegatedActivity(all, activity: live)["p"]?.activeCount == 1)
     }
 
     @Test func aCreatedWorkspaceOfAnIdleSubAgentHangsOffTheNearestShownRow() {

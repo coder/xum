@@ -728,7 +728,11 @@ describe("an empty workspace id", () => {
     const workspaces = [
       createWorkspace(""),
       createWorkspace("sub", { parentWorkspaceId: "", taskStatus: "running" }),
-      { ...createWorkspace("made"), creatorWorkspaceId: "sub" },
+      {
+        ...createWorkspace("made"),
+        creatorWorkspaceId: "sub",
+        pinnedAt: "2026-12-01T00:00:00Z",
+      },
     ];
 
     const kept = excludeSubAgentRows(workspaces);
@@ -1211,9 +1215,6 @@ describe("hidden sub-agents summary roll-up", () => {
     ];
     const isWorkspaceLiveActive = (id: string) => id === "created";
     const parentById = placeInCreatorTree(workspaces);
-    expect(
-      computeSubAgentsSummaryByWorkspaceId(workspaces, { isWorkspaceLiveActive }).has("parent")
-    ).toBe(false);
     expect(
       computeSubAgentsSummaryByWorkspaceId(workspaces, { isWorkspaceLiveActive, parentById }).get(
         "parent"

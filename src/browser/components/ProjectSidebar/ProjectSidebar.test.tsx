@@ -2206,13 +2206,17 @@ describe("ProjectSidebar nested rows", () => {
       taskStatus: "reported",
       title: "Auditor",
     });
+    // An agent's `xum run` workspace: it names its source and has no parent.
+    const cliRun = { ...createWorkspace("cli-run"), sourceWorkspaceId: "parent" };
 
     const view = render(
       <ProjectSidebar
         collapsed={false}
         onToggleCollapsed={() => undefined}
         sortedWorkspacesByProject={
-          new Map([["/projects/demo-project", [parentWorkspace, runningChild, reportedChild]]])
+          new Map([
+            ["/projects/demo-project", [parentWorkspace, runningChild, reportedChild, cliRun]],
+          ])
         }
         workspaceRecency={{}}
       />
@@ -2221,8 +2225,9 @@ describe("ProjectSidebar nested rows", () => {
     const parentRow = view.getByTestId(agentItemTestId("parent"));
     expect(view.queryByTestId(agentItemTestId("running-child"))).toBeNull();
     expect(view.queryByTestId(agentItemTestId("reported-child"))).toBeNull();
+    expect(view.queryByTestId(agentItemTestId("cli-run"))).toBeNull();
     expect(JSON.parse(parentRow.dataset.hiddenSubagents ?? "null")).toEqual({
-      subAgentCount: 2,
+      subAgentCount: 3,
       runningSubAgentCount: 1,
       queuedSubAgentCount: 0,
       needsYouCount: 0,

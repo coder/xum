@@ -6,6 +6,8 @@ import { buildSidebarRows } from "@/browser/components/ProjectSidebar/sidebarRow
 import {
   buildSortedWorkspacesByProject,
   buildSortedWorkspacesFlat,
+  computeDelegatedActivityByWorkspaceId,
+  computeSubAgentsSummaryByWorkspaceId,
   computeWorkspaceDepthMap,
   excludeSubAgentRows,
   partitionWorkspacesByAge,
@@ -120,13 +122,18 @@ describe("workspace CLI runs in the sidebar", () => {
 
   it("inherits the visible source's section and age tier through a hidden task", () => {
     const section = `${PROJECT}/frontend`;
-    const run = workspace("run", { sourceWorkspaceId: "worker" });
+    // Pinned, so the setting that hides sub-agents keeps the run itself.
+    const run = workspace("run", {
+      sourceWorkspaceId: "worker",
+      pinnedAt: "2026-12-01T00:00:00Z",
+    });
     const rows = excludeSubAgentRows([
       workspace("root", { subProjectPath: section }),
       subAgent("worker", "root"),
       run,
     ]);
-    expect(outline(rows)).toEqual(["root", "  run"]);
+    // A pinned row leads the list at top level, and still belongs to its source's section and tier.
+    expect(outline(rows)).toEqual(["run", "root"]);
     expect(rows[1].creatorWorkspaceId).toBeUndefined();
     expect(run.sourceWorkspaceId).toBe("worker");
     const { bySectionId } = partitionWorkspacesBySection(rows, [{ id: section }]);
@@ -155,18 +162,50 @@ describe("the sidebar tree follows the creator", () => {
     expect(computeWorkspaceDepthMap(rows).target).toBe(1);
   });
 
-  it("keeps a workspace created by a sub-agent under its root while sub-agents are hidden", () => {
+  it("hides created workspaces and CLI runs with the sub-agents and reports them on the root", () => {
+    const rows = [
+      workspace("root"),
+      subAgent("worker", "root"),
+      created("target", "root"),
+      workspace("run", { sourceWorkspaceId: "root" }),
+      workspace("nested-run", { sourceWorkspaceId: "run" }),
+      workspace("orphan-run", { sourceWorkspaceId: "gone" }),
+      created("loop-a", "loop-b"),
+      created("loop-b", "loop-a"),
+    ];
+    const options = { isWorkspaceLiveActive: (id: string) => id === "nested-run" };
+
+    expect(excludeSubAgentRows(rows).map((row) => row.id)).toEqual([
+      "root",
+      "orphan-run",
+      "loop-a",
+      "loop-b",
+    ]);
+    expect(computeSubAgentsSummaryByWorkspaceId(rows, options).get("root")).toMatchObject({
+      subAgentCount: 4,
+      runningSubAgentCount: 2,
+    });
+    const activeCount = (hideSubAgentRows: boolean) =>
+      computeDelegatedActivityByWorkspaceId(rows, { ...options, hideSubAgentRows }).get("root")
+        ?.activeCount;
+    expect(activeCount(true)).toBe(2);
+    // A listed run shows its own status, so its source does not repeat it.
+    expect(activeCount(false)).toBe(1);
+  });
+
+  it("keeps a pinned workspace listed in its root's section while sub-agents are hidden", () => {
     const section = `${PROJECT}/frontend`;
     const rows = [
       workspace("root", { subProjectPath: section }),
       subAgent("worker", "root"),
-      created("target", "worker"),
+      created("target", "worker", { pinnedAt: "2026-12-01T00:00:00Z" }),
+      created("made-by-target", "target"),
     ];
 
     // The opt-in "hide sub-agents" setting lists the rows without the sub-agent.
     const shown = excludeSubAgentRows(rows);
     expect(shown.map((row) => row.id)).toEqual(["root", "target"]);
-    expect(outline(shown)).toEqual(["root", "  target"]);
+    expect(outline(shown)).toEqual(["target", "root"]);
     const { unsectioned, bySectionId } = partitionWorkspacesBySection(shown, [{ id: section }]);
     expect(unsectioned).toEqual([]);
     expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["root", "target"]);

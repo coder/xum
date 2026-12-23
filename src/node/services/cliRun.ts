@@ -2,7 +2,7 @@ import { ORPCError } from "@orpc/server";
 import type { CliRunInput } from "@/common/orpc/schemas/workspaceCli";
 import type { WorkspaceMetadata } from "@/common/types/workspace";
 import { runtimeModeSupportsSharedTaskWorkspace } from "@/common/types/runtime";
-import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
+import { AGENT_SPEED_SERVICE_TIERS, parseModelSelection } from "@/common/utils/ai/modelEffortSlug";
 import { detectDefaultTrunkBranch } from "@/node/git";
 import { getRuntimeType } from "@/node/runtime/initHook";
 import { createRuntimeContextForWorkspace } from "@/node/runtime/runtimeHelpers";
@@ -13,12 +13,13 @@ import { readWorkspaceBranch } from "./taskUtils";
 
 function runModel(input: CliRunInput) {
   if (input.model == null) return undefined;
-  const { model } = normalizeModelInput(input.model);
-  if (!model)
+  const selection = parseModelSelection(input.model);
+  if (!selection)
     throw new ORPCError("BAD_REQUEST", {
-      message: 'Invalid model. Expected "provider:model-id" or a known alias.',
+      message:
+        'Invalid model. Expected "provider:model-id", a known alias, or "<model>-<effort>[-fast]".',
     });
-  return model;
+  return selection;
 }
 
 async function validateAgent(services: CliServices, input: CliRunInput) {
@@ -148,13 +149,20 @@ export async function createCliWorkspace(
   input: CliRunInput,
   assertActive: () => void
 ) {
-  const model = runModel(input);
+  const selection = runModel(input);
   const source = await runSource(services, input);
   await validateAgent(services, input);
   const result = await createRunWorkspace(services, input, source, assertActive);
   if (!result.success) throw new ORPCError("BAD_REQUEST", { message: result.error });
   return {
     workspaceId: result.data.metadata.id,
-    initialSettings: { agentId: input.agentId, model, thinking: input.thinking },
+    // As in the task tool, explicit thinking and speed win over the slug's.
+    initialSettings: {
+      agentId: input.agentId,
+      model: selection?.model,
+      thinking: input.thinking ?? selection?.thinkingLevel,
+      serviceTier:
+        input.speed != null ? AGENT_SPEED_SERVICE_TIERS[input.speed] : selection?.serviceTier,
+    },
   };
 }
