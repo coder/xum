@@ -116,7 +116,8 @@ export function createWorkspaceUI(page: Page, context: DemoProjectConfig): Works
       throw new Error("Project item is missing aria-controls attribute");
     }
 
-    const workspaceItems = page.locator(`#${workspaceListId} > div[role="button"]`);
+    // By the row's own attributes, not its depth: the sidebar can wrap a row (#8843 did).
+    const workspaceItems = page.locator(`#${workspaceListId} [role="button"][data-workspace-id]`);
     const workspaceItem = workspaceItems.first();
     const isVisible = await workspaceItem.isVisible().catch(() => false);
     if (!isVisible) {
