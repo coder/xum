@@ -319,6 +319,37 @@ class ChatReplay {
     /// Answers this store sent that no row shows yet: a replay without that row keeps them answered.
     fileprivate var sentAnswers: Set<String> = []
 
+    /// Bash-only mode: finished `xum tool` calls, by the bash call that made them, oldest first. They
+    /// have no part in a message (bridgeCalls.ts). Joined when read, because a replay sends them
+    /// apart from the rows, and kept across replays, which send them again.
+    @ObservationIgnored private var bridgedCalls: [BashCallKey: [ToolCall]] = [:]
+    private struct BashCallKey: Hashable { var messageId, toolCallId: String }
+    /// The bridged tools the app reads. The others can carry large results, so they are not kept.
+    private static let keptBridgedTools: Set<String> = ["ask_user_question", "todo_write"]
+
+    /// A message's tool calls in order, each bash call followed by the calls it made.
+    fileprivate func toolCalls(_ m: ChatMessage) -> [ToolCall] {
+        guard !bridgedCalls.isEmpty else { return m.tools }
+        return m.tools.flatMap { [$0] + (bridgedCalls[BashCallKey(messageId: m.id, toolCallId: $0.id)] ?? []) }
+    }
+
+    /// Keeps a `BridgeCallRecord` once its call has succeeded.
+    fileprivate func keepBridgedCall(_ call: JSONValue) {
+        guard let name = call["toolName"]?.string, Self.keptBridgedTools.contains(name), let id = call["callId"]?.string,
+              let message = call["messageId"]?.string, let bash = call["parentToolCallId"]?.string,
+              let result = call["result"], result["ok"]?.bool == true else { return }
+        // The record keeps `ui_only` apart; a tool part has it inside its output.
+        var output = result["output"]?.object ?? [:]
+        output["ui_only"] = result["ui_only"]
+        let tool = ToolCall(id: id, name: name, input: call["input"] ?? .null, output: .object(output), state: .done,
+                            startedAt: date(call["ts"]), endedAt: date(result["ts"]))
+        var calls = bridgedCalls[BashCallKey(messageId: message, toolCallId: bash)] ?? []
+        calls.removeAll { $0.id == id }
+        calls.insert(tool, at: calls.firstIndex { ($0.startedAt ?? .distantPast) > (tool.startedAt ?? .distantPast) } ?? calls.endIndex)
+        bridgedCalls[BashCallKey(messageId: message, toolCallId: bash)] = calls
+        if !holdsRowUpdates { structureVersion &+= 1 }
+    }
+
     /// A later user row ends a blocking question, but a message-delivered question stays
     /// open until a message carries its answer.
     var openQuestions: [PendingQuestion] {
@@ -328,7 +359,7 @@ class ChatReplay {
         var found: [PendingQuestion] = []
         for m in structuralMessages.reversed() {
             if m.role == .user { laterUserRow = true; continue }
-            for t in m.tools.reversed() where t.name == "ask_user_question" {
+            for t in toolCalls(m).reversed() where t.name == "ask_user_question" {
                 guard let q = PendingQuestion(tool: t), !answered.contains(q.toolCallId) else { continue }
                 if laterUserRow && !q.answerByMessage { continue }
                 found.append(q)
@@ -375,6 +406,8 @@ class ChatReplay {
         switch type {
         case "message-batch":
             for m in ev["messages"]?.array ?? [] { applyEvent(m) }
+        case "bridge-call":
+            if let call = ev["call"] { keepBridgedCall(call) }
         case "caught-up":
             if ev["historyReplayStatus"]?.string == "failed" {
                 replayFailed = true
@@ -787,7 +820,7 @@ final class ChatStore: ChatReplay {
 
     var todos: [TodoItem] {
         for m in structuralMessages.reversed() {
-            for t in m.tools.reversed() where t.name == "todo_write" {
+            for t in toolCalls(m).reversed() where t.name == "todo_write" {
                 return (t.input["todos"]?.array ?? []).compactMap {
                     guard let c = $0["content"]?.string else { return nil }
                     let reason = $0["waitingOn"]?.string?.trimmed
@@ -805,7 +838,7 @@ final class ChatStore: ChatReplay {
         guard !todos.isEmpty else { return [] }
         var userSpokeSince = false
         for m in structuralMessages.reversed() {
-            if m.tools.contains(where: { $0.name == "todo_write" }) { break }
+            if toolCalls(m).contains(where: { $0.name == "todo_write" }) { break }
             if m.role == .user { userSpokeSince = true }
         }
         return TodoLine.shown(todos, userSpokeSince: userSpokeSince)
@@ -1139,6 +1172,7 @@ final class ChatStore: ChatReplay {
             let known = Set(rows.map(\.id))
             let page = res["messages"]?.array ?? []
             for row in page where !known.contains(row["id"]?.string ?? "") { evidence.record(row) }
+            res["bridgeCalls"]?.array?.forEach(keepBridgedCall)
             let older = page.compactMap(persistedMessage).filter { !known.contains($0.id) }
             changeRows(reindex: true) { $0.insert(contentsOf: older, at: 0) }
             hasOlder = res["hasOlder"]?.bool ?? false
