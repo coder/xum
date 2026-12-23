@@ -175,6 +175,7 @@ export function buildFollowUpFromSource(
     ...(oneShotModel != null ? { model: oneShotModel, skipSkillModelRouting: true } : {}),
     ...(thinkingLevel != null ? { thinkingLevel } : {}),
     ...(oneShotThinkingIndex != null ? { oneShotThinkingIndex } : {}),
+    ...(rawThinking != null ? { explicitThinkingLevel: true } : {}),
     // The original one-shot send never persisted its overrides as workspace
     // defaults; the re-dispatch must not either.
     ...(carriesOneShot ? { skipAiSettingsPersistence: true } : {}),

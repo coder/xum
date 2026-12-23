@@ -9712,10 +9712,17 @@ export class AgentSession {
     // An attachment-only follow-up still goes through routing so its fallback record
     // (and badge) survive the redispatch, exactly like an attachment-only send.
     if (!prompt && !(followUp.fileParts?.length ?? 0)) return metadata;
+    // The flags are the /compact send's, from the composer. A one-shot send rebuilt as this
+    // follow-up opted its own explicit choices out, as prepareMessagePayload does for a live one.
+    const followUpDimensions: AutoModelRoutingDimensions = {
+      model: dimensions.model && followUp.skipSkillModelRouting !== true,
+      thinkingLevel: dimensions.thinkingLevel && followUp.explicitThinkingLevel !== true,
+    };
+    if (!followUpDimensions.model && !followUpDimensions.thinkingLevel) return metadata;
     const routed = await this.resolveAutoModelRouting(
       prompt,
       { ...options, model: followUp.model, thinkingLevel: followUp.thinkingLevel },
-      dimensions,
+      followUpDimensions,
       signal,
       attempt
     );

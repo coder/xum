@@ -1804,6 +1804,44 @@ describe("AgentSession startup auto-retry recovery", () => {
     await session.dispose();
   });
 
+  test("restores a routed turn's compaction options as they were persisted", async () => {
+    // The compaction of a resumed routed turn runs on the composer's own options, not the class
+    // model's: each durable one must survive the relaunch, a non-durable one must not.
+    const workspaceId = "startup-retry-routed-context-options";
+    const { session, historyService, cleanup } = await createSessionBundle(workspaceId);
+    cleanups.push(cleanup);
+    const base: SendMessageOptions = {
+      model: "openai:gpt-5.5",
+      agentId: "exec",
+      thinkingLevel: "high",
+      serviceTier: "priority",
+      skipAiSettingsPersistence: true,
+      editMessageId: "not-durable",
+    };
+    const appendResult = await historyService.appendToHistory(
+      workspaceId,
+      createMuxMessage("user-1", "user", "Interrupted routed turn", {
+        timestamp: Date.now(),
+        retrySendOptions: {
+          model: "anthropic:claude-opus-5",
+          agentId: "exec",
+          compactionBaseOptions: base,
+        },
+      })
+    );
+    expect(appendResult.success).toBe(true);
+
+    await session.ensureStartupAutoRetryCheck();
+
+    const restored = (session as unknown as { lastAutoRetryResumeRequest?: AutoRetryResumeRequest })
+      .lastAutoRetryResumeRequest?.compactionBaseOptions;
+    const { editMessageId: _dropped, ...durable } = base;
+    expect(restored).toMatchObject(durable);
+    expect(restored).not.toHaveProperty("editMessageId");
+
+    await session.dispose();
+  });
+
   test("restores routed consent on a resumed compaction request", async () => {
     // A routed project-skill send that compacted on-send persisted its consent
     // obligation on the compaction request row. Startup recovery derives the

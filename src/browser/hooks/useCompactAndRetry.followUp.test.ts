@@ -119,6 +119,26 @@ describe("buildFollowUpFromSource", () => {
     }
   });
 
+  test.each([
+    { command: "/haiku /done", model: true, thinkingLevel: false },
+    { command: "/+high /done", model: false, thinkingLevel: true },
+    { command: "/haiku+0 /done", model: true, thinkingLevel: true },
+    { command: "/done", model: false, thinkingLevel: false },
+  ])("records which choices $command made explicitly", ({ command, model, thinkingLevel }) => {
+    // Auto routing reads these per dimension when the follow-up is redispatched.
+    const followUp = buildFollowUpFromSource(
+      userMessage({
+        content: command,
+        commandPrefix: command,
+        agentSkill: { skillName: "done", scope: "global", arguments: "" },
+        agentSkillRefs: [{ skillName: "done", scope: "global", source: "slash" }],
+      })
+    );
+
+    expect(followUp.skipSkillModelRouting === true).toBe(model);
+    expect(followUp.explicitThinkingLevel === true).toBe(thinkingLevel);
+  });
+
   test("keeps generated attached-files notices through the skill text rebuild", () => {
     // Staged attachments are deliberately absent from fileParts: dropping
     // the notice would silently lose the file and its workspace path. Only

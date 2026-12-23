@@ -73,6 +73,12 @@ export interface CompactionFollowUpInput extends UserMessageContent {
    * skill routing applies (see SendMessageOptions.oneShotThinkingIndex).
    */
   oneShotThinkingIndex?: number;
+  /**
+   * The original send chose its thinking level itself ("/+high /skill"), so composer Auto must not
+   * replace it. `thinkingLevel` alone cannot say so: a follow-up without a one-shot carries the
+   * composer's own level there. `skipSkillModelRouting` says the same of the model.
+   */
+  explicitThinkingLevel?: boolean;
   /** One-shot overrides carried through compaction must not persist as new workspace defaults. */
   skipAiSettingsPersistence?: boolean;
 }
@@ -205,22 +211,30 @@ export type StartupRetrySendOptions = Pick<
  * re-admit persisted JSON parse AGAINST this whitelist — the general send
  * schema is broader, and a corrupted row smuggling a non-durable field like
  * editMessageId into a restored send would flip behavioral switches (the
- * edit/truncation path) instead of replaying configuration. Keep in sync with
- * the function below.
+ * edit/truncation path) instead of replaying configuration. The record's type
+ * makes a new durable option an error here until it is listed.
  */
-export const STARTUP_RETRY_DURABLE_SEND_OPTION_KEYS = [
-  "model",
-  "agentId",
-  "thinkingLevel",
-  "reasoningMode",
-  "toolPolicy",
-  "additionalSystemInstructions",
-  "maxOutputTokens",
-  "providerOptions",
-  "disableWorkspaceAgents",
-  "strictAgentResolution",
-  "muxMetadata",
-] as const satisfies ReadonlyArray<keyof SendMessageOptions>;
+const STARTUP_RETRY_DURABLE_SEND_OPTIONS: Record<
+  Extract<keyof StartupRetrySendOptions, keyof SendMessageOptions>,
+  true
+> = {
+  model: true,
+  agentId: true,
+  thinkingLevel: true,
+  reasoningMode: true,
+  serviceTier: true,
+  toolPolicy: true,
+  additionalSystemInstructions: true,
+  maxOutputTokens: true,
+  providerOptions: true,
+  disableWorkspaceAgents: true,
+  strictAgentResolution: true,
+  skipAiSettingsPersistence: true,
+  muxMetadata: true,
+};
+export const STARTUP_RETRY_DURABLE_SEND_OPTION_KEYS = Object.keys(
+  STARTUP_RETRY_DURABLE_SEND_OPTIONS
+) as Array<keyof typeof STARTUP_RETRY_DURABLE_SEND_OPTIONS>;
 
 /**
  * Snapshot retry-relevant send options so startup recovery can resume interrupted

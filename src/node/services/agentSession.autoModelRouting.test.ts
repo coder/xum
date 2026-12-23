@@ -2226,6 +2226,64 @@ describe("AgentSession.sendMessage (auto model routing)", () => {
     });
   });
 
+  it.each([
+    {
+      name: "/haiku+high /skill",
+      choices: { skipSkillModelRouting: true, explicitThinkingLevel: true },
+      expected: { model: COMPOSER_MODEL, thinkingLevel: "low" },
+      classified: 0,
+    },
+    {
+      name: "/haiku /skill",
+      choices: { skipSkillModelRouting: true },
+      expected: { model: COMPOSER_MODEL, thinkingLevel: "high" },
+      classified: 1,
+    },
+    {
+      name: "/+high /skill",
+      choices: { explicitThinkingLevel: true },
+      expected: { model: HARD_MODEL, thinkingLevel: "low" },
+      classified: 1,
+    },
+  ])(
+    "leaves the explicit choices of a $name follow-up out of Auto",
+    async ({ choices, expected, classified }) => {
+      const { session, historyService, classify } = await createHarness({
+        experimentEnabled: true,
+      });
+      const compactionModel = "anthropic:claude-3-5-haiku-latest";
+      const result = await session.sendMessage("/compact", {
+        model: compactionModel,
+        agentId: "compact",
+        autoModelRouting: true,
+        autoThinkingLevel: true,
+        muxMetadata: {
+          type: "compaction-request",
+          rawCommand: "/compact",
+          commandPrefix: "/compact",
+          parsed: {
+            model: compactionModel,
+            followUpContent: {
+              text: "Using skill done",
+              model: COMPOSER_MODEL,
+              agentId: "exec",
+              thinkingLevel: "low",
+              skipAiSettingsPersistence: true,
+              ...choices,
+            },
+          },
+        },
+      });
+      expect(result.success).toBe(true);
+      await session.waitForIdle();
+
+      expect(classify).toHaveBeenCalledTimes(classified);
+      const followUp = await persistedCompactionFollowUp(historyService);
+      expect(followUp).toMatchObject(expected);
+      expect(followUp?.autoModelRouting !== undefined).toBe(classified > 0);
+    }
+  );
+
   it("keeps a fallback record on an attachment-only /compact follow-up", async () => {
     const { session, historyService, classify } = await createHarness({ experimentEnabled: true });
     const compactionModel = "anthropic:claude-3-5-haiku-latest";
