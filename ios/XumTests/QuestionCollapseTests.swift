@@ -61,6 +61,18 @@ struct QuestionCollapseTests {
         #expect(s.questionCollapsedOver == ["q1", "q2"])
     }
 
+    @Test func goingToTheComposerCollapsesTheCardOnlyWhileAQuestionIsOpen() {
+        let s = openStore("q1")
+        s.collapseQuestion()
+        s.collapseQuestion()
+        #expect(!s.questionExpanded)
+        s.apply(askStart("q2", question: "Which host?", at: 2000))
+        #expect(s.questionExpanded)
+        let quiet = store()
+        quiet.collapseQuestion()
+        #expect(quiet.questionCollapsedOver == nil)
+    }
+
     @Test func allRowsAnsweredResetsTheCollapse() {
         #expect(QuestionCardExpansion.pruned(collapsedOver: ["q1"], openRowIds: ["q1"]) == ["q1"])
         #expect(QuestionCardExpansion.pruned(collapsedOver: ["q1"], openRowIds: []) == nil)

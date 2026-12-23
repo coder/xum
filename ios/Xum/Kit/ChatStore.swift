@@ -883,7 +883,14 @@ final class ChatStore: ChatReplay {
     /// Collapses the card over the rows open now, or re-expands it (the header's toggle).
     func toggleQuestionCollapse() {
         let open = openQuestionIds
-        questionCollapsedOver = QuestionCardExpansion.isExpanded(collapsedOver: questionCollapsedOver, openRowIds: open) ? open : nil
+        questionCollapsedOver = questionExpanded ? open : nil
+    }
+
+    var questionExpanded: Bool { QuestionCardExpansion.isExpanded(collapsedOver: questionCollapsedOver, openRowIds: openQuestionIds) }
+
+    /// Makes room for the composer when the user goes there to prompt the agent instead.
+    func collapseQuestion() {
+        if pendingQuestion != nil { questionCollapsedOver = openQuestionIds }
     }
 
     /// The model the context meter measures against, as the web's: the running turn's, else the one

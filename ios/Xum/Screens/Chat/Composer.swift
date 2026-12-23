@@ -33,8 +33,9 @@ struct Composer: View {
     var ready = true
     var attachments: [DraftAttachment] = []
     var processingAttachments = 0
-    /// A question card sits above: the composer is the one-row form with Stop and Send (H5).
-    var oneRow = false
+    /// An open question card sits above: the composer is one line with Stop and Send (H5) until
+    /// a tap focuses it.
+    var minimized = false
     /// The field's tallest size: 6 lines, 3 on a short window (docs/04 §2).
     var maxLines = 6
     /// Nil leaves the paperclip off.
@@ -108,26 +109,14 @@ struct Composer: View {
             if !attachments.isEmpty || processingAttachments > 0 {
                 ComposerAttachmentStrip(attachments: attachments, processing: processingAttachments, onRemove: onRemoveAttachment)
             }
-            if oneRow {
-                HStack(alignment: .bottom, spacing: ComposerMetrics.spacing) {
-                    field.padding(.leading, buttonInset)
-                    actionButtons
-                }
-            } else {
-                field.padding(.horizontal, 8)
-                let buttons: CGFloat = (isStreaming && showsSend ? 4 : 3) + (voiceChat == nil ? 0 : 1)
-                let wrap = (rowWidth ?? .infinity) < buttonInset + chipSpace + buttons * XumMetrics.touchTarget
-                let layout = wrap ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 0))
-                                  : AnyLayout(HStackLayout(spacing: 0))
-                layout {
-                    HStack(spacing: ComposerMetrics.spacing) {
-                        agentChip
-                        modelChip
-                        Spacer(minLength: 0)
-                    }
-                    actions
-                }
-                .environment(\.composerChipsTight, true)
+            // One field for both forms: the tap that expands the composer must keep its focus.
+            let form = minimized ? AnyLayout(HStackLayout(spacing: ComposerMetrics.spacing))
+                                 : AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+            form {
+                field
+                    .padding(.leading, minimized ? buttonInset : 8)
+                    .padding(.trailing, minimized ? 0 : 8)
+                if minimized { actionButtons } else { controls }
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity)
@@ -151,6 +140,22 @@ struct Composer: View {
         }
     }
 
+    private var controls: some View {
+        let buttons: CGFloat = (isStreaming && showsSend ? 4 : 3) + (voiceChat == nil ? 0 : 1)
+        let wrap = (rowWidth ?? .infinity) < buttonInset + chipSpace + buttons * XumMetrics.touchTarget
+        let layout = wrap ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 0))
+                          : AnyLayout(HStackLayout(spacing: 0))
+        return layout {
+            HStack(spacing: ComposerMetrics.spacing) {
+                agentChip
+                modelChip
+                Spacer(minLength: 0)
+            }
+            actions
+        }
+        .environment(\.composerChipsTight, true)
+    }
+
     private func editBanner(onCancel: @escaping () -> Void) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "pencil")
@@ -172,7 +177,7 @@ struct Composer: View {
         Text(text.isEmpty ? placeholder : text)
             .foregroundStyle(Color(uiColor: .placeholderText))
             .opacity(text.isEmpty ? 1 : 0)
-            .lineLimit(text.isEmpty ? 1 : maxLines)
+            .lineLimit(text.isEmpty || minimized ? 1 : maxLines)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityHidden(true)
             .overlay {
@@ -186,9 +191,10 @@ struct Composer: View {
                     .background(ComposerTextView(plain: text.hasPrefix("/"), focused: focused.wrappedValue, editor: editor))
                     .onKeyPress(.return, phases: .down, action: handleReturn)
             }
+            // The editor draws past its frame, so a longer draft would spill out of the one line.
+            .clipShape(Rectangle().inset(by: minimized ? 0 : -XumMetrics.touchTarget))
             .textStyle(.body)
             .padding(.horizontal, 2)
-            .frame(minHeight: oneRow ? ComposerMetrics.roundButton : nil)
     }
 
     private func handleReturn(_ press: KeyPress) -> KeyPress.Result {
