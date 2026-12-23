@@ -92,12 +92,15 @@ final class WatchedStream {
     /// The attempt is over: nothing to end until the next `attach`.
     func detach() { current = nil }
 
+    /// This server sends heartbeats: only then does silence mean anything.
+    var hasHeartbeats: Bool { liveness.seen.heartbeats }
+
     /// Ends the attempt if it has been silent for longer than the server's heartbeats allow;
-    /// true when it did.
+    /// true when it did. `expectingHeartbeats` covers a stream that never carried anything.
     @discardableResult
-    func endIfSilent() -> Bool {
+    func endIfSilent(expectingHeartbeats: Bool = false) -> Bool {
         let seen = liveness.seen
-        guard seen.heartbeats, clock.now().timeIntervalSince(seen.last) >= StreamWatchdog.timeout else { return false }
+        guard seen.heartbeats || expectingHeartbeats, clock.now().timeIntervalSince(seen.last) >= StreamWatchdog.timeout else { return false }
         return end()
     }
 
