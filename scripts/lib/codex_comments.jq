@@ -21,7 +21,12 @@ def codex_without_help:
     + "[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n"
     + "- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\".\n\n"
     + "If Codex has suggestions, it will comment; otherwise it will react with 👍.\n\n\n\n\n"
-    + "Codex can also answer questions or update the PR. Try commenting \"@codex address that feedback\".\n            \n</details>");
+    + "Codex can also answer questions or update the PR. Try commenting \"@codex address that feedback\".\n            \n</details>")
+  # Clean code-review receipts can end that help text early (seen since coder/xum#8845).
+  | rtrimstr("\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n"
+    + "[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n"
+    + "- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\".\n\n"
+    + "If Codex has suggestions, it will comment; otherwise it will react with 👍.\n\n\n</details>");
 
 def codex_summary_marker: "<!-- codex-pull-request-review-summary -->";
 
