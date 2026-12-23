@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { checkSeed, MAX_SEED_BYTES } from "../bugbash/sandbox/cacheSeed";
-import { jobSections, nextSeed, NO_OUTPUT_NOTE, storyPage, upstreamFault } from "./summary";
+import { nextSeed, NO_OUTPUT_NOTE, storyPage, upstreamFault } from "./summary";
 
 let root = "";
 beforeEach(() => {
@@ -18,12 +18,15 @@ const write = (rel: string, data: unknown) => {
   return file;
 };
 const entry = (n: number) => `${n.toString(16).padStart(64, "0")}.json`;
-// Real reports of `make test-stories` under Haiku, trimmed (prComment.test.ts uses them too).
+// Real reports of `make test-stories` under Haiku, trimmed: a red web job (a
+// planted exact failure in smoke.e2e.ts plus one pass) and a green Electron job.
 const fixture = (name: string) =>
   fs.readFileSync(path.join(import.meta.dir, "testdata", `${name}.report.json`), "utf8");
+/** Our spend line of each section, in page order. */
+const spendLines = (page: string) => page.split("\n").filter((line) => line.startsWith("Spend: "));
 const headlines = (page: string) => page.split("\n").filter((line) => line.startsWith("### "));
 
-test("a section per job in run order, each with its spend under the headline", () => {
+test("a section per job, each with its spend under the headline", () => {
   const web = "tests/stories/.e2e/stories-20261019T100000Z-1";
   write(`${web}/report.json`, fixture("red"));
   write(`${web}.spend.json`, {
@@ -35,43 +38,59 @@ test("a section per job in run order, each with its spend under the headline", (
   });
   // The web kind's prefix also starts the Electron folder names: each job shows once.
   write("tests/stories/.e2e/stories-electron-20261019T100100Z-1/report.json", fixture("green"));
+  write("tests/bugbash/.e2e/agent-repros-20261019T100050Z-1/report.json", fixture("green"));
   write("tests/stories/.e2e/stories-preflight/report.json", { run: { results: [] } });
   write("tests/stories/.e2e/stories-electron-preflight/report.json", { run: { results: [] } });
 
-  const page = storyPage(jobSections(root, { model: "anthropic:claude-sonnet-5-5" }));
+  const page = storyPage(root, "anthropic:claude-sonnet-5-5");
   expect(headlines(page)).toEqual([
     "### 🔴 e2e stories (Sonnet): 1 failed, 1 passed",
     "### 🟢 e2e Electron stories (Sonnet): 3 passed",
+    "### 🟢 e2e agent repros (Sonnet): 3 passed",
   ]);
-  // Each spend line is in its job's head, the part a passing job folds to in the PR comment.
-  const [stories, electron] = jobSections(root);
-  expect(stories.head.split("\n").at(-1)).toBe(
-    'Spend: $0.27 of the $3.00 cap (proxy ledger), 2 calls refused `{"budget":2}`'
-  );
-  expect(electron.head.split("\n").at(-1)).toBe("Spend: no record (spend.json `missing`)");
-  expect(stories.rest).toContain("ASSERTION_FAILED");
+  // The spend line ends the section's head: only a blank line parts it from the rest of the page.
+  const noRecord = "Spend: no record (spend.json `missing`)";
+  expect(spendLines(page)).toEqual([
+    'Spend: $0.27 of the $3.00 cap (proxy ledger), 2 calls refused `{"budget":2}`',
+    noRecord,
+    noRecord,
+  ]);
+  for (const section of page.split(/^### /m).slice(1))
+    expect(section.split("\n\n")[0].split("\n").at(-1)).toStartWith("Spend: ");
+  expect(page).toContain("ASSERTION_FAILED");
   expect(page).not.toContain("preflight");
 });
 
 test("text from spend.json reaches the page only inside a code span", () => {
   const web = "tests/stories/.e2e/stories-20261019T100000Z-1";
   write(`${web}/report.json`, fixture("green"));
-  // A PR run controls spend.json: a crafted refusal key must not become a link or a mention.
+  // The job writes spend.json: a crafted refusal key must not become a link or a mention.
   write(`${web}.spend.json`, {
     spentUsd: 0.1,
     capUsd: 1,
     refused: 1,
     refusedBy: { "[x](https://example.com) @someone ``tick": 1 },
   });
-  const line = jobSections(root)[0].head.split("\n").at(-1) ?? "";
+  const line = spendLines(storyPage(root))[0] ?? "";
   const span = line.slice(line.indexOf("refused ") + "refused ".length);
   expect(span.startsWith("```")).toBe(true);
   expect(span.endsWith("```")).toBe(true);
   expect(span.slice(3, -3)).toContain("[x](https://example.com) @someone ``tick");
   // A cut-off spend.json: the parse error text is quoted the same way.
   write(`${web}.spend.json`, '{"spentUsd": [x](https://example.com)');
-  const broken = jobSections(root)[0].head.split("\n").at(-1) ?? "";
+  const broken = spendLines(storyPage(root))[0] ?? "";
   expect(broken).toMatch(/^Spend: no record \(spend\.json `+[^`].*`+\)$/);
+});
+
+test("a test title with a mention and an issue number renders as code, not a link", () => {
+  write(
+    "tests/stories/.e2e/stories-20261019T100000Z-1/report.json",
+    fixture("red").replaceAll("the agent opens the playground workspace", "ping @someone #1 now")
+  );
+  const page = storyPage(root);
+  expect(page).toContain("ping `@someone` `#1` now");
+  expect(page).not.toMatch(/(^|[^`])@someone/m);
+  expect(page).not.toMatch(/(^|[^`])#1\b/m);
 });
 
 test("a missing, cut-off or foreign report gets a red headline that says so", () => {
@@ -86,7 +105,7 @@ test("a missing, cut-off or foreign report gets a red headline that says so", ()
     run: { results: [{ titlePath: ["half"], attempts: [{ steps: "?" }, null] }] },
   });
 
-  expect(headlines(storyPage(jobSections(root)))).toEqual([
+  expect(headlines(storyPage(root))).toEqual([
     "### 🔴 e2e stories: report.json missing",
     "### 🔴 e2e stories: report.json not valid JSON (cut off?)",
     "### 🔴 e2e stories: report.json is not an e2e report-1 document",
@@ -95,7 +114,7 @@ test("a missing, cut-off or foreign report gets a red headline that says so", ()
 });
 
 test("no job output says that make test-stories stopped before its first job", () => {
-  expect(storyPage(jobSections(root))).toBe(`${NO_OUTPUT_NOTE}\n`);
+  expect(storyPage(root)).toBe(`${NO_OUTPUT_NOTE}\n`);
 });
 
 test("the next seed is the newest job's cache: valid entries only, at most 1000, newest kept", () => {
