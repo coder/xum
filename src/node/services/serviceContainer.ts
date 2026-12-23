@@ -61,6 +61,7 @@ import {
 import { createBackendCpuProfiler } from "@/node/services/perf/backendCpuProfiler";
 import { PerfCaptureService } from "@/node/services/perf/perfCaptureService";
 import { AgentResourceLimitsService } from "@/node/services/agentResourceLimits/agentResourceLimitsService";
+import { askUserQuestionManager } from "@/node/services/askUserQuestionManager";
 import { AgentSandboxService } from "@/node/services/agentSandbox/agentSandboxService";
 import { PerfReportService } from "@/node/services/perf/perfReportService";
 import type { WorkspaceMcpOverridesService } from "@/node/services/workspaceMcpOverridesService";
@@ -325,6 +326,9 @@ export class ServiceContainer {
   // housekeeping and the periodic services must not overlap the recovery transitions.
   private taskRecoverySettled: Promise<void> = Promise.resolve();
 
+  private readonly questionChangeListener = (workspaceId: string): void => {
+    void this.workspaceService.emitPendingQuestionActivity(workspaceId);
+  };
   /**
    * The in-flight (or completed) `dispose()` teardown. Every caller shares it,
    * so a concurrent or repeated dispose() (the desktop's two before-quit
@@ -373,6 +377,8 @@ export class ServiceContainer {
     this.streamManager = get(StreamManagerTag);
     this.initStateManager = get(InitStateManagerTag);
     this.workspaceService = get(Workspace);
+    // The sidebar shows a waiting question of every workspace, not only of the open chat.
+    askUserQuestionManager.onPendingChange = this.questionChangeListener;
     this.taskService = get(Task);
     this.workspaceTurnManager = get(WorkspaceTurnManagerTag);
     this.providerService = get(Provider);
@@ -1017,6 +1023,10 @@ export class ServiceContainer {
     // abort nor the join, so latch every session before the wait: nothing may start a stream inside
     // it, and nothing may dispatch through the provider/runtime services torn down below.
     shutdownStep("serverService.beginShutdown", () => this.serverService.beginShutdown());
+    // Only this container's own listener: a newer container in this process may hold the slot.
+    if (askUserQuestionManager.onPendingChange === this.questionChangeListener) {
+      askUserQuestionManager.onPendingChange = null;
+    }
     shutdownStep("workspaceService.beginShutdown", () => this.workspaceService.beginShutdown());
     shutdownStep("terminalService.beginShutdown", () => this.terminalService.beginShutdown());
     shutdownStep("projectService.beginShutdown", () => this.projectService.beginShutdown());

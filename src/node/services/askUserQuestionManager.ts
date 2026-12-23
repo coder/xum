@@ -14,6 +14,12 @@ interface PendingAskUserQuestionInternal extends PendingAskUserQuestion {
 }
 
 export class AskUserQuestionManager {
+  /**
+   * Told when a question starts or stops waiting. One slot, not a listener list: this manager is a
+   * process singleton, so every service container built in one process would leave a listener.
+   */
+  onPendingChange: ((workspaceId: string) => void) | null = null;
+
   private pendingByWorkspace = new Map<string, Map<string, PendingAskUserQuestionInternal>>();
 
   registerPending(
@@ -41,6 +47,7 @@ export class AskUserQuestionManager {
       };
 
       workspaceMap.set(toolCallId, entry);
+      this.onPendingChange?.(workspaceId);
     }).finally(() => {
       // Ensure cleanup no matter how the promise resolves.
       this.deletePending(workspaceId, toolCallId);
@@ -134,6 +141,7 @@ export class AskUserQuestionManager {
     if (workspaceMap.size === 0) {
       this.pendingByWorkspace.delete(workspaceId);
     }
+    this.onPendingChange?.(workspaceId);
   }
 }
 

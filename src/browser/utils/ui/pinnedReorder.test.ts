@@ -219,9 +219,9 @@ describe("locatePinnedBlock", () => {
     expect(block).toEqual({ fullOrder: ["s1", "s2"], blockIds: ["s1", "s2"] });
   });
 
-  it("leaves a pinned created workspace nested under its creator out of the pinned block", () => {
-    // It renders under its unpinned creator, not among the pinned roots, so no move may swap
-    // with it.
+  it("moves a pinned created workspace with the other pinned chats", () => {
+    // A pinned chat is a top-level row even when an agent created it, so a folded creator cannot
+    // hide it.
     const p1 = createWorkspace("p1", { pinnedAt: "2026-01-01T00:00:00.000Z" });
     const p2 = createWorkspace("p2", { pinnedAt: "2026-01-01T00:00:01.000Z" });
     const creator = createWorkspace("creator");
@@ -233,14 +233,13 @@ describe("locatePinnedBlock", () => {
     const projects = new Map([[PROJECT, projectConfig()]]);
 
     for (const flatMode of [false, { multiProjectEnabled: true }] as const) {
-      expect(computePinnedMoveOrderForWorkspace(p2, "down", sorted, projects, flatMode)).toBeNull();
-      expect(computePinnedMoveOrderForWorkspace(p2, "up", sorted, projects, flatMode)).toEqual([
-        "p2",
+      expect(computePinnedMoveOrderForWorkspace(p2, "down", sorted, projects, flatMode)).toEqual([
         "p1",
-        ...(flatMode === false ? ["nested"] : []),
+        "nested",
+        "p2",
       ]);
       expect(
-        computePinnedMoveOrderForWorkspace(nested, "up", sorted, projects, flatMode)
+        computePinnedMoveOrderForWorkspace(nested, "down", sorted, projects, flatMode)
       ).toBeNull();
     }
   });

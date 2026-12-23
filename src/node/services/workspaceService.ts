@@ -2499,6 +2499,15 @@ function mergeBashWakeCounts(
   return merged;
 }
 
+/** Marks an activity whose turn waits for the user's answer; the flag is absent otherwise. */
+function mergePendingQuestion(
+  workspaceId: string,
+  snapshot: WorkspaceActivitySnapshot | null
+): WorkspaceActivitySnapshot | null {
+  if (askUserQuestionManager.getLatestPending(workspaceId) == null) return snapshot;
+  return { ...(snapshot ?? createDefaultActivitySnapshot()), awaitingUserQuestion: true };
+}
+
 /**
  * `/compact` stores its follow-up separately from `rawCommand`; reconstruct it to match the
  * transcript display.
@@ -5123,6 +5132,26 @@ export class WorkspaceService
   }
 
   /**
+   * A question started or stopped waiting for the user (AskUserQuestionManager.onPendingChange).
+   * emitWorkspaceActivity reads the live question state, so overlapping calls agree.
+   */
+  public async emitPendingQuestionActivity(workspaceId: string): Promise<void> {
+    try {
+      this.emitWorkspaceActivity(
+        workspaceId,
+        await this.extensionMetadata.getSnapshot(workspaceId, { throwOnError: true })
+      );
+    } catch (error) {
+      // As in emitWorkflowRunActivity: a suspect snapshot would clear the renderer's goal and
+      // status. The turn's next activity carries the question state.
+      log.debug("Skipping question activity emit after failed snapshot read", {
+        workspaceId,
+        error,
+      });
+    }
+  }
+
+  /**
    * Public so AgentStatusService can broadcast a snapshot it produced after
    * a direct setX call. (Most callers use emitWorkspaceActivityUpdate, which
    * couples persist + emit but swallows persist errors.)
@@ -5135,7 +5164,7 @@ export class WorkspaceService
       workspaceId,
       this.mergeCachedActiveWorkflowRuns(
         workspaceId,
-        this.overlayPendingGoal(workspaceId, snapshot)
+        mergePendingQuestion(workspaceId, this.overlayPendingGoal(workspaceId, snapshot))
       )
     );
     // A late in-flight producer (e.g. a stream-abort stop-status handler mid
@@ -20356,7 +20385,7 @@ export class WorkspaceService
         Array.from(
           workspaceIds,
           async (workspaceId): Promise<readonly [string, WorkspaceActivitySnapshot] | null> => {
-            const snapshot = snapshots.get(workspaceId) ?? null;
+            const snapshot = mergePendingQuestion(workspaceId, snapshots.get(workspaceId) ?? null);
             // Nonzero-observation signal, NOT cache presence: the probe below
             // installs an empty cache for every scoped id, which would turn
             // every idle config-known workspace into a fabricated recency:0

@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { GlobalWindow } from "happy-dom";
 
-import { findAdjacentWorkspaceId, getVisibleWorkspaceIds } from "./workspaceDomNav";
+import {
+  findAdjacentWorkspaceId,
+  findNeighborWorkspaceId,
+  getVisibleWorkspaceIds,
+} from "./workspaceDomNav";
 
 function appendWorkspaceRow(workspaceId: string): void {
   const row = document.createElement("div");
@@ -45,6 +49,27 @@ describe("workspaceDomNav", () => {
     renderWorkspaceRows(["alpha", "beta", "gamma"]);
 
     expect(getVisibleWorkspaceIds()).toEqual(["alpha", "beta", "gamma"]);
+  });
+
+  test("Ctrl+J/K step through the visible rows and wrap at the ends", () => {
+    renderWorkspaceRows(["a", "b", "c"]);
+    expect(findNeighborWorkspaceId("b", "next")).toBe("c");
+    expect(findNeighborWorkspaceId("b", "prev")).toBe("a");
+    expect(findNeighborWorkspaceId("c", "next")).toBe("a");
+    expect(findNeighborWorkspaceId(undefined, "prev")).toBe("c");
+  });
+
+  test("Ctrl+J/K step from the fold that hides the open chat", () => {
+    const row = (id: string) =>
+      `<div data-workspace-id="${id}" data-workspace-path="/${id}"></div>`;
+    // A folded workspace row holds the open chat: up lands on that row, down on the one after it.
+    document.body.innerHTML = `${row("a")}<div data-folds-selection>${row("b")}</div>${row("c")}`;
+    expect(findNeighborWorkspaceId("hidden", "next")).toBe("c");
+    expect(findNeighborWorkspaceId("hidden", "prev")).toBe("b");
+    // A finished line is no workspace row itself, so both steps leave it.
+    document.body.innerHTML = `${row("a")}<div data-folds-selection></div>${row("b")}`;
+    expect(findNeighborWorkspaceId("hidden", "next")).toBe("b");
+    expect(findNeighborWorkspaceId("hidden", "prev")).toBe("a");
   });
 
   test("prefers the workspace above in the same project when archiving", () => {

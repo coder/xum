@@ -23,6 +23,7 @@ import {
 
 import { detectDefaultTrunkBranch } from "@/node/git";
 import {
+  EXPANDED_SUB_AGENTS_KEY,
   getRightSidebarCollapsedKey,
   RIGHT_SIDEBAR_TAB_KEY,
   getRightSidebarLayoutKey,
@@ -88,7 +89,7 @@ describe("RightSidebar child goal budget (UI)", () => {
           target = {
             ...target,
             parentWorkspaceId: parent.id,
-            // Running: inactive sub-agents are hidden from the sidebar.
+            // Running: finished sub-agents fold into a line of their own.
             taskStatus: "running",
           };
           await env.config.addWorkspace(repoPath, {
@@ -99,6 +100,8 @@ describe("RightSidebar child goal budget (UI)", () => {
         }
 
         cleanupDom = installDom();
+        // The test opens the sub-agent from its sidebar row, and a parent starts folded.
+        updatePersistedState(EXPANDED_SUB_AGENTS_KEY, { [parent.id]: true });
         updatePersistedState(getRightSidebarCollapsedKey(target.id), false);
         updatePersistedState(RIGHT_SIDEBAR_TAB_KEY, "goal");
         updatePersistedState(getRightSidebarLayoutKey(target.id), null);

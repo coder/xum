@@ -1,6 +1,7 @@
 import { describe, it, expect } from "@jest/globals";
 import {
   partitionWorkspacesByAge,
+  placeInCreatorTree,
   formatDaysThreshold,
   AGE_THRESHOLDS_DAYS,
   buildSortedWorkspacesByProject,
@@ -8,13 +9,10 @@ import {
   findMostRecentlyCreatedWorkspace,
   orderMultiProjectSectionRows,
   computeWorkspaceDepthMap,
-  computeAgentRowRenderMeta,
   computeDelegatedActivityByWorkspaceId,
   computeRowMetaForVisibleNodes,
   computeSubAgentsSummaryByWorkspaceId,
   excludeSubAgentRows,
-  filterVisibleAgentRows,
-  type AgentRowRenderMeta,
   type SidebarVisibleRowNode,
 } from "./workspaceFiltering";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
@@ -1115,6 +1113,8 @@ describe("hidden sub-agents summary roll-up", () => {
       subAgentCount: 4,
       runningSubAgentCount: 1,
       queuedSubAgentCount: 1,
+      needsYouCount: 0,
+      failedCount: 0,
       runningWorkflowRunCount: 0,
       queuedWorkflowRunCount: 0,
       runningWorkflowAgentCount: 0,
@@ -1154,6 +1154,8 @@ describe("hidden sub-agents summary roll-up", () => {
       subAgentCount: 1,
       runningSubAgentCount: 1,
       queuedSubAgentCount: 0,
+      needsYouCount: 0,
+      failedCount: 0,
       runningWorkflowRunCount: 1,
       queuedWorkflowRunCount: 1,
       runningWorkflowAgentCount: 2,
@@ -1179,6 +1181,8 @@ describe("hidden sub-agents summary roll-up", () => {
       subAgentCount: 0,
       runningSubAgentCount: 0,
       queuedSubAgentCount: 0,
+      needsYouCount: 0,
+      failedCount: 0,
       runningWorkflowRunCount: 1,
       queuedWorkflowRunCount: 0,
       runningWorkflowAgentCount: 2,
@@ -1187,6 +1191,35 @@ describe("hidden sub-agents summary roll-up", () => {
       workflowName: undefined,
       runningWorkflowStepTitle: "workspace-worker",
     });
+  });
+
+  it("counts agents that need the user or failed apart from running ones, at every level", () => {
+    const workspaces = [
+      createWorkspace("parent"),
+      createWorkspace("asks", { parentWorkspaceId: "parent", taskStatus: "running" }),
+      createWorkspace("broken", { parentWorkspaceId: "asks", taskStatus: "running" }),
+      // Ended after an error long ago: finished work, not something to flag forever.
+      createWorkspace("ended", { parentWorkspaceId: "parent", taskStatus: "interrupted" }),
+    ];
+    const summary = computeSubAgentsSummaryByWorkspaceId(workspaces, {
+      isAwaitingUserQuestion: (id) => id === "asks",
+      hasSystemError: (id) => id === "broken" || id === "ended",
+    }).get("parent");
+    expect(summary).toMatchObject({ needsYouCount: 1, failedCount: 1, runningSubAgentCount: 0 });
+  });
+
+  it("counts created workspaces when it follows the sidebar tree", () => {
+    const workspaces = [
+      createWorkspace("parent"),
+      { ...createWorkspace("created"), creatorWorkspaceId: "parent" },
+    ];
+    const isWorkspaceLiveActive = (id: string) => id === "created";
+    const parentById = placeInCreatorTree(workspaces);
+    expect(
+      computeSubAgentsSummaryByWorkspaceId(workspaces, { isWorkspaceLiveActive, parentById }).get(
+        "parent"
+      )
+    ).toMatchObject({ runningSubAgentCount: 1 });
   });
 
   it("omits workspaces without descendants and uses the live-active fallback", () => {
@@ -1205,6 +1238,8 @@ describe("hidden sub-agents summary roll-up", () => {
       subAgentCount: 1,
       runningSubAgentCount: 1,
       queuedSubAgentCount: 0,
+      needsYouCount: 0,
+      failedCount: 0,
       runningWorkflowRunCount: 0,
       queuedWorkflowRunCount: 0,
       runningWorkflowAgentCount: 0,
@@ -1265,389 +1300,13 @@ describe("hidden sub-agents summary roll-up", () => {
   });
 });
 
-describe("sub-agent row render metadata", () => {
-  it("assigns middle/last connector positions for a parent with three active children", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("child-1", { parentWorkspaceId: "parent", taskStatus: "running" }),
-      createWorkspace("child-2", { parentWorkspaceId: "parent", taskStatus: "queued" }),
-      createWorkspace("child-3", { parentWorkspaceId: "parent", taskStatus: "awaiting_report" }),
-    ];
-
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    const metadataByWorkspaceId = computeAgentRowRenderMeta(flattened, depthByWorkspaceId);
-
-    expect(metadataByWorkspaceId.get("child-1")?.connectorPosition).toBe("middle");
-    expect(metadataByWorkspaceId.get("child-2")?.connectorPosition).toBe("middle");
-    expect(metadataByWorkspaceId.get("child-3")?.connectorPosition).toBe("last");
-
-    expect(metadataByWorkspaceId.get("child-1")?.depth).toBe(1);
-    expect(metadataByWorkspaceId.get("child-1")?.rowKind).toBe("subagent");
-    expect(metadataByWorkspaceId.get("parent")?.rowKind).toBe("primary");
-  });
-
-  it("animates the shared trunk through the lowest running child", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("child-1", { parentWorkspaceId: "parent", taskStatus: "running" }),
-      createWorkspace("child-2", { parentWorkspaceId: "parent", taskStatus: "queued" }),
-      createWorkspace("child-3", { parentWorkspaceId: "parent", taskStatus: "running" }),
-      createWorkspace("child-4", { parentWorkspaceId: "parent", taskStatus: "queued" }),
-    ];
-
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    const metadataByWorkspaceId = computeAgentRowRenderMeta(flattened, depthByWorkspaceId);
-
-    expect(metadataByWorkspaceId.get("child-1")?.connectorStartsAtParent).toBe(true);
-    expect(metadataByWorkspaceId.get("child-2")?.connectorStartsAtParent).toBe(false);
-
-    expect(metadataByWorkspaceId.get("child-1")?.sharedTrunkActiveThroughRow).toBe(true);
-    expect(metadataByWorkspaceId.get("child-2")?.sharedTrunkActiveThroughRow).toBe(true);
-    expect(metadataByWorkspaceId.get("child-3")?.sharedTrunkActiveThroughRow).toBe(true);
-    expect(metadataByWorkspaceId.get("child-4")?.sharedTrunkActiveThroughRow).toBe(false);
-
-    expect(metadataByWorkspaceId.get("child-1")?.sharedTrunkActiveBelowRow).toBe(true);
-    expect(metadataByWorkspaceId.get("child-2")?.sharedTrunkActiveBelowRow).toBe(true);
-    expect(metadataByWorkspaceId.get("child-3")?.sharedTrunkActiveBelowRow).toBe(false);
-    expect(metadataByWorkspaceId.get("child-4")?.sharedTrunkActiveBelowRow).toBe(false);
-  });
-
-  it("does not animate shared trunk segments when no children are running", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("child-1", { parentWorkspaceId: "parent", taskStatus: "queued" }),
-      createWorkspace("child-2", { parentWorkspaceId: "parent", taskStatus: "awaiting_report" }),
-    ];
-
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    const metadataByWorkspaceId = computeAgentRowRenderMeta(flattened, depthByWorkspaceId);
-
-    expect(metadataByWorkspaceId.get("child-1")?.sharedTrunkActiveThroughRow).toBe(false);
-    expect(metadataByWorkspaceId.get("child-2")?.sharedTrunkActiveThroughRow).toBe(false);
-    expect(metadataByWorkspaceId.get("child-1")?.sharedTrunkActiveBelowRow).toBe(false);
-    expect(metadataByWorkspaceId.get("child-2")?.sharedTrunkActiveBelowRow).toBe(false);
-  });
-
-  it("assigns single connector position for an only child", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("only-child", { parentWorkspaceId: "parent", taskStatus: "running" }),
-    ];
-
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    const metadataByWorkspaceId = computeAgentRowRenderMeta(flattened, depthByWorkspaceId);
-
-    expect(metadataByWorkspaceId.get("only-child")?.connectorPosition).toBe("single");
-  });
-
-  it("keeps inactive children out of the sidebar even when legacy expansion state is present", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("active-child", { parentWorkspaceId: "parent", taskStatus: "running" }),
-      createWorkspace("reported-child", { parentWorkspaceId: "parent", taskStatus: "reported" }),
-      createWorkspace("interrupted-child", {
-        parentWorkspaceId: "parent",
-        taskStatus: "interrupted",
-      }),
-    ];
-
-    const legacyExpandedParentIds = new Set<string>(["parent"]);
-    expect(
-      filterVisibleAgentRows(flattened, legacyExpandedParentIds).map((workspace) => workspace.id)
-    ).toEqual(["parent", "active-child"]);
-
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    const metadataByWorkspaceId = computeAgentRowRenderMeta(
-      flattened,
-      depthByWorkspaceId,
-      legacyExpandedParentIds
-    );
-    expect(metadataByWorkspaceId.has("reported-child")).toBe(false);
-    expect(metadataByWorkspaceId.has("interrupted-child")).toBe(false);
-    expect(metadataByWorkspaceId.get("parent")?.hasHiddenCompletedChildren).toBe(false);
-    expect(metadataByWorkspaceId.get("parent")?.visibleCompletedChildrenCount).toBe(0);
-  });
-
-  it("promotes active descendants through inactive persistent parents", () => {
-    const flattened = [
-      createWorkspace("root"),
-      createWorkspace("inactive-parent", {
-        parentWorkspaceId: "root",
-        taskStatus: "reported",
-      }),
-      createWorkspace("active-grandchild", {
-        parentWorkspaceId: "inactive-parent",
-        taskStatus: "running",
-      }),
-    ];
-
-    expect(filterVisibleAgentRows(flattened).map((workspace) => workspace.id)).toEqual([
-      "root",
-      "active-grandchild",
-    ]);
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    const metadataByWorkspaceId = computeAgentRowRenderMeta(flattened, depthByWorkspaceId);
-    expect(metadataByWorkspaceId.get("active-grandchild")).toMatchObject({
-      depth: 1,
-      rowKind: "subagent",
-      connectorStartsAtParent: true,
-    });
-  });
-
-  it("keeps running children with stale reportedAt visible and out of completed counts", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("resumed-child", {
-        parentWorkspaceId: "parent",
-        taskStatus: "running",
-        reportedAt: "2026-03-09T11:05:58.780Z",
-      }),
-    ];
-
-    const visible = filterVisibleAgentRows(flattened);
-    expect(visible.map((workspace) => workspace.id)).toEqual(["parent", "resumed-child"]);
-
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    const metadataByWorkspaceId = computeAgentRowRenderMeta(flattened, depthByWorkspaceId);
-    expect(metadataByWorkspaceId.get("parent")?.hasHiddenCompletedChildren).toBe(false);
-    expect(metadataByWorkspaceId.get("parent")?.visibleCompletedChildrenCount).toBe(0);
-    expect(metadataByWorkspaceId.has("resumed-child")).toBe(true);
-  });
-
-  it("keeps reawakened reported children visible while completed rows are collapsed", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("reawakened-child", {
-        parentWorkspaceId: "parent",
-        taskStatus: "reported",
-        reportedAt: "2026-08-09T00:00:00.000Z",
-        taskExecutionStatus: "running",
-      }),
-    ];
-
-    expect(filterVisibleAgentRows(flattened).map((workspace) => workspace.id)).toEqual([
-      "parent",
-      "reawakened-child",
-    ]);
-
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    const metadataByWorkspaceId = computeAgentRowRenderMeta(flattened, depthByWorkspaceId);
-    expect(metadataByWorkspaceId.get("parent")?.hasHiddenCompletedChildren).toBe(false);
-    expect(metadataByWorkspaceId.get("parent")?.visibleCompletedChildrenCount).toBe(0);
-    expect(metadataByWorkspaceId.has("reawakened-child")).toBe(true);
-  });
-
-  it("hides interrupted children from the sidebar", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("unfinished-interrupted-child", {
-        parentWorkspaceId: "parent",
-        taskStatus: "interrupted",
-      }),
-    ];
-
-    expect(filterVisibleAgentRows(flattened).map((workspace) => workspace.id)).toEqual(["parent"]);
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    expect(
-      computeAgentRowRenderMeta(flattened, depthByWorkspaceId).has("unfinished-interrupted-child")
-    ).toBe(false);
-  });
-
-  it("keeps reported children visible while a background Bash monitor is active", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("reported-child", {
-        parentWorkspaceId: "parent",
-        taskStatus: "reported",
-        taskExecutionStatus: "completed",
-      }),
-    ];
-    let monitorActive = true;
-    const options = {
-      isWorkspaceLiveActive: () => false,
-      hasActiveBashMonitor: (workspaceId: string) =>
-        workspaceId === "reported-child" && monitorActive,
-    };
-
-    expect(filterVisibleAgentRows(flattened, new Set(), options).map((row) => row.id)).toEqual([
-      "parent",
-      "reported-child",
-    ]);
-    expect(
-      computeDelegatedActivityByWorkspaceId(flattened, options).get("parent")?.activeCount
-    ).toBe(1);
-    expect(
-      computeSubAgentsSummaryByWorkspaceId(flattened, options).get("parent")?.runningSubAgentCount
-    ).toBe(1);
-    const metadata = computeAgentRowRenderMeta(
-      flattened,
-      computeWorkspaceDepthMap(flattened),
-      new Set(),
-      options
-    );
-    expect(metadata.get("reported-child")?.sharedTrunkActiveThroughRow).toBe(true);
-
-    monitorActive = false;
-    expect(filterVisibleAgentRows(flattened, new Set(), options).map((row) => row.id)).toEqual([
-      "parent",
-    ]);
-    expect(
-      computeDelegatedActivityByWorkspaceId(flattened, options).get("parent")?.activeCount ?? 0
-    ).toBe(0);
-  });
-
-  it("does not resurrect reported children from stale live workspace state", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("reported-child", {
-        parentWorkspaceId: "parent",
-        taskStatus: "reported",
-        taskExecutionStatus: "completed",
-      }),
-    ];
-    const options = {
-      isWorkspaceLiveActive: (workspaceId: string) => workspaceId === "reported-child",
-    };
-
-    expect(
-      filterVisibleAgentRows(flattened, new Set(), options).map((workspace) => workspace.id)
-    ).toEqual(["parent"]);
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    expect(
-      computeAgentRowRenderMeta(flattened, depthByWorkspaceId, new Set(), options).has(
-        "reported-child"
-      )
-    ).toBe(false);
-  });
-
-  it("propagates ancestor trunk continuation metadata for nested rows", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("child-a", { parentWorkspaceId: "parent", taskStatus: "queued" }),
-      createWorkspace("gc-1", { parentWorkspaceId: "child-a", taskStatus: "queued" }),
-      createWorkspace("gc-2", { parentWorkspaceId: "child-a", taskStatus: "queued" }),
-      createWorkspace("child-b", { parentWorkspaceId: "parent", taskStatus: "queued" }),
-    ];
-
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    const metadataByWorkspaceId = computeAgentRowRenderMeta(flattened, depthByWorkspaceId);
-
-    expect(metadataByWorkspaceId.get("child-a")?.connectorPosition).toBe("middle");
-    expect(metadataByWorkspaceId.get("child-b")?.connectorPosition).toBe("last");
-    expect(metadataByWorkspaceId.get("gc-1")?.ancestorTrunks).toEqual([
-      { depth: 1, active: false },
-    ]);
-    expect(metadataByWorkspaceId.get("gc-2")?.ancestorTrunks).toEqual([
-      { depth: 1, active: false },
-    ]);
-  });
-
-  it("does not propagate ancestor trunk metadata when parent branch does not continue", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("child-a", { parentWorkspaceId: "parent", taskStatus: "queued" }),
-      createWorkspace("gc-1", { parentWorkspaceId: "child-a", taskStatus: "queued" }),
-      createWorkspace("gc-2", { parentWorkspaceId: "child-a", taskStatus: "queued" }),
-    ];
-
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    const metadataByWorkspaceId = computeAgentRowRenderMeta(flattened, depthByWorkspaceId);
-
-    expect(metadataByWorkspaceId.get("child-a")?.connectorPosition).toBe("single");
-    expect(metadataByWorkspaceId.get("gc-1")?.ancestorTrunks).toEqual([]);
-    expect(metadataByWorkspaceId.get("gc-2")?.ancestorTrunks).toEqual([]);
-  });
-
-  it("marks ancestor trunk continuation as active through nested rows when lower siblings run", () => {
-    const flattenedWithRunningSibling = [
-      createWorkspace("parent"),
-      createWorkspace("child-a", { parentWorkspaceId: "parent", taskStatus: "queued" }),
-      createWorkspace("gc-1", { parentWorkspaceId: "child-a", taskStatus: "queued" }),
-      createWorkspace("child-b", { parentWorkspaceId: "parent", taskStatus: "running" }),
-    ];
-
-    const runningDepthByWorkspaceId = computeWorkspaceDepthMap(flattenedWithRunningSibling);
-    const runningMetadataByWorkspaceId = computeAgentRowRenderMeta(
-      flattenedWithRunningSibling,
-      runningDepthByWorkspaceId
-    );
-    expect(runningMetadataByWorkspaceId.get("gc-1")?.ancestorTrunks).toEqual([
-      { depth: 1, active: true },
-    ]);
-
-    const flattenedWithoutRunningSibling = [
-      createWorkspace("parent"),
-      createWorkspace("child-a", { parentWorkspaceId: "parent", taskStatus: "queued" }),
-      createWorkspace("gc-1", { parentWorkspaceId: "child-a", taskStatus: "queued" }),
-      createWorkspace("child-b", { parentWorkspaceId: "parent", taskStatus: "queued" }),
-    ];
-    const inactiveDepthByWorkspaceId = computeWorkspaceDepthMap(flattenedWithoutRunningSibling);
-    const inactiveMetadataByWorkspaceId = computeAgentRowRenderMeta(
-      flattenedWithoutRunningSibling,
-      inactiveDepthByWorkspaceId
-    );
-    expect(inactiveMetadataByWorkspaceId.get("gc-1")?.ancestorTrunks).toEqual([
-      { depth: 1, active: false },
-    ]);
-  });
-
-  it("preserves active child ordering while ignoring legacy expansion state", () => {
-    const flattened = [
-      createWorkspace("parent"),
-      createWorkspace("active-1", { parentWorkspaceId: "parent", taskStatus: "running" }),
-      createWorkspace("reported-1", { parentWorkspaceId: "parent", taskStatus: "reported" }),
-      createWorkspace("active-2", { parentWorkspaceId: "parent", taskStatus: "running" }),
-      createWorkspace("reported-2", { parentWorkspaceId: "parent", taskStatus: "reported" }),
-    ];
-
-    const collapsedVisible = filterVisibleAgentRows(flattened);
-    expect(collapsedVisible.map((workspace) => workspace.id)).toEqual([
-      "parent",
-      "active-1",
-      "active-2",
-    ]);
-
-    const depthByWorkspaceId = computeWorkspaceDepthMap(flattened);
-    const collapsedMeta = computeAgentRowRenderMeta(flattened, depthByWorkspaceId);
-    expect(collapsedMeta.get("active-1")?.connectorPosition).toBe("middle");
-    expect(collapsedMeta.get("active-2")?.connectorPosition).toBe("last");
-
-    const legacyExpandedParentIds = new Set<string>(["parent"]);
-    expect(
-      filterVisibleAgentRows(flattened, legacyExpandedParentIds).map((workspace) => workspace.id)
-    ).toEqual(["parent", "active-1", "active-2"]);
-
-    const legacyExpandedMeta = computeAgentRowRenderMeta(
-      flattened,
-      depthByWorkspaceId,
-      legacyExpandedParentIds
-    );
-    expect(legacyExpandedMeta.get("active-1")?.connectorPosition).toBe("middle");
-    expect(legacyExpandedMeta.get("active-2")?.connectorPosition).toBe("last");
-    expect(legacyExpandedMeta.has("reported-1")).toBe(false);
-    expect(legacyExpandedMeta.has("reported-2")).toBe(false);
-  });
-});
-
 describe("computeRowMetaForVisibleNodes", () => {
-  const baseMeta = (depth: number): AgentRowRenderMeta => ({
-    depth,
-    rowKind: "subagent",
-    connectorPosition: "single",
-    connectorStartsAtParent: false,
-    sharedTrunkActiveThroughRow: false,
-    sharedTrunkActiveBelowRow: false,
-    ancestorTrunks: [],
-    hasHiddenCompletedChildren: false,
-    visibleCompletedChildrenCount: 0,
-  });
-
   const node = (
     id: string,
     parentId: string | undefined,
     depth: number,
     isRunning = false
-  ): SidebarVisibleRowNode => ({ id, parentId, depth, isRunning, baseMeta: baseMeta(depth) });
+  ): SidebarVisibleRowNode => ({ id, parentId, depth, isRunning });
 
   it("treats synthetic group-header nodes as ordinary siblings for connector geometry", () => {
     const meta = computeRowMetaForVisibleNodes([
@@ -1661,7 +1320,6 @@ describe("computeRowMetaForVisibleNodes", () => {
 
     const header = meta.get("workflow:root:wfr_x");
     expect(header?.connectorPosition).toBe("middle");
-    expect(header?.connectorStartsAtParent).toBe(false);
     // The shared trunk animates down to the lowest running sibling (the header).
     expect(header?.sharedTrunkActiveThroughRow).toBe(true);
     expect(header?.sharedTrunkActiveBelowRow).toBe(false);

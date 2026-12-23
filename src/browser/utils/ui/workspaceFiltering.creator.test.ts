@@ -2,15 +2,14 @@ import { describe, expect, it } from "@jest/globals";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import type { ProjectConfig } from "@/common/types/project";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
+import { buildSidebarRows } from "@/browser/components/ProjectSidebar/sidebarRows";
 import {
   buildSortedWorkspacesByProject,
   buildSortedWorkspacesFlat,
-  computeAgentRowRenderMeta,
   computeDelegatedActivityByWorkspaceId,
   computeSubAgentsSummaryByWorkspaceId,
   computeWorkspaceDepthMap,
   excludeSubAgentRows,
-  filterVisibleAgentRows,
   partitionWorkspacesByAge,
   partitionWorkspacesBySection,
 } from "./workspaceFiltering";
@@ -73,9 +72,20 @@ function sortedIds(
   );
 }
 
-function renderMeta(rows: FrontendWorkspaceMetadata[]) {
-  const flattened = buildSortedWorkspacesFlat(rows, {});
-  return computeAgentRowRenderMeta(flattened, computeWorkspaceDepthMap(flattened));
+/** The rows as indented lines with every row unfolded, the way the sidebar nests them. */
+function outline(
+  rows: FrontendWorkspaceMetadata[],
+  recency: Record<string, number> = {}
+): string[] {
+  const { roots, rowsByRootId } = buildSidebarRows({
+    rows: buildSortedWorkspacesFlat(rows, recency),
+    isUnfolded: () => true,
+    isFinishedExpanded: () => true,
+    isGroupExpanded: () => true,
+  });
+  return roots.flatMap((root) =>
+    (rowsByRootId.get(root.id) ?? []).map((row) => "  ".repeat(row.meta.depth) + row.id)
+  );
 }
 
 describe("workspace CLI runs in the sidebar", () => {
@@ -91,15 +101,7 @@ describe("workspace CLI runs in the sidebar", () => {
     const order = ["other", "source", "a", "nested", "b"];
     expect(sortedIds(rows, recency)).toEqual(order);
     const flat = buildSortedWorkspacesFlat(rows, recency);
-    expect(filterVisibleAgentRows(flat).map((row) => row.id)).toEqual(order);
-    const meta = computeAgentRowRenderMeta(flat, computeWorkspaceDepthMap(flat));
-    expect(meta.get("a")).toMatchObject({
-      depth: 1,
-      visibleParentWorkspaceId: "source",
-      connectorPosition: "middle",
-    });
-    expect(meta.get("nested")).toMatchObject({ depth: 2, visibleParentWorkspaceId: "a" });
-    expect(meta.get("b")).toMatchObject({ depth: 1, connectorPosition: "last" });
+    expect(outline(rows, recency)).toEqual(["other", "source", "  a", "    nested", "  b"]);
     expect(flat.find((row) => row.id === "a")).toBe(rows[1]);
   });
 
@@ -130,10 +132,8 @@ describe("workspace CLI runs in the sidebar", () => {
       subAgent("worker", "root"),
       run,
     ]);
-    expect(renderMeta(rows).get("run")).toMatchObject({
-      depth: 1,
-      visibleParentWorkspaceId: "root",
-    });
+    // A pinned row leads the list at top level, and still belongs to its source's section and tier.
+    expect(outline(rows)).toEqual(["run", "root"]);
     expect(rows[1].creatorWorkspaceId).toBeUndefined();
     expect(run.sourceWorkspaceId).toBe("worker");
     const { bySectionId } = partitionWorkspacesBySection(rows, [{ id: section }]);
@@ -157,28 +157,9 @@ describe("the sidebar tree follows the creator", () => {
   });
 
   it("renders an idle created workspace nested under its creator", () => {
-    // No task status and no live activity: an idle sub-agent would be hidden here.
     const rows = [workspace("creator"), created("target", "creator")];
-
-    expect(filterVisibleAgentRows(rows).map((row) => row.id)).toEqual(["creator", "target"]);
-    expect(renderMeta(rows).get("target")).toMatchObject({
-      depth: 1,
-      rowKind: "subagent",
-      visibleParentWorkspaceId: "creator",
-    });
+    expect(outline(rows)).toEqual(["creator", "  target"]);
     expect(computeWorkspaceDepthMap(rows).target).toBe(1);
-  });
-
-  it("hangs a workspace created by a hidden sub-agent under the nearest visible ancestor", () => {
-    const rows = [
-      workspace("root"),
-      subAgent("finished", "root", { taskStatus: "reported", reportedAt: "2026-12-01T00:00:00Z" }),
-      created("target", "finished"),
-    ];
-
-    const meta = renderMeta(rows);
-    expect(meta.has("finished")).toBe(false);
-    expect(meta.get("target")).toMatchObject({ depth: 1, visibleParentWorkspaceId: "root" });
   });
 
   it("hides created workspaces and CLI runs with the sub-agents and reports them on the root", () => {
@@ -212,7 +193,7 @@ describe("the sidebar tree follows the creator", () => {
     expect(activeCount(false)).toBe(1);
   });
 
-  it("keeps a pinned workspace under its root while sub-agents are hidden", () => {
+  it("keeps a pinned workspace listed in its root's section while sub-agents are hidden", () => {
     const section = `${PROJECT}/frontend`;
     const rows = [
       workspace("root", { subProjectPath: section }),
@@ -224,10 +205,7 @@ describe("the sidebar tree follows the creator", () => {
     // The opt-in "hide sub-agents" setting lists the rows without the sub-agent.
     const shown = excludeSubAgentRows(rows);
     expect(shown.map((row) => row.id)).toEqual(["root", "target"]);
-    expect(renderMeta(shown).get("target")).toMatchObject({
-      depth: 1,
-      visibleParentWorkspaceId: "root",
-    });
+    expect(outline(shown)).toEqual(["target", "root"]);
     const { unsectioned, bySectionId } = partitionWorkspacesBySection(shown, [{ id: section }]);
     expect(unsectioned).toEqual([]);
     expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["root", "target"]);
@@ -241,16 +219,9 @@ describe("the sidebar tree follows the creator", () => {
       created("target", "finished"),
     ];
 
-    // The sidebar sections the rows it shows; the idle sub-agent is not one of them.
-    const shown = filterVisibleAgentRows(rows);
-    expect(shown.map((row) => row.id)).toEqual(["root", "target"]);
-    const { unsectioned, bySectionId } = partitionWorkspacesBySection(
-      shown,
-      [{ id: section }],
-      rows
-    );
+    const { unsectioned, bySectionId } = partitionWorkspacesBySection(rows, [{ id: section }]);
     expect(unsectioned).toEqual([]);
-    expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["root", "target"]);
+    expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["root", "finished", "target"]);
   });
 
   it("keeps a workspace created by an idle sub-agent in its root's age tier", () => {
@@ -268,15 +239,11 @@ describe("the sidebar tree follows the creator", () => {
       pinned: now - 40 * DAY_MS,
     };
 
-    // The sidebar tiers the rows it shows; the idle sub-agent is not one of them.
-    const shown = filterVisibleAgentRows(rows);
-    const { recent } = partitionWorkspacesByAge(shown, recency, rows);
-    expect(recent.map((row) => row.id)).toEqual(["root", "target", "pinned"]);
+    const { recent } = partitionWorkspacesByAge(rows, recency);
+    expect(recent.map((row) => row.id)).toEqual(["root", "finished", "target", "pinned"]);
     // A pinned row never ages out, even under an old creator.
     const old = { ...recency, root: now - 40 * DAY_MS, finished: now - 40 * DAY_MS };
-    expect(partitionWorkspacesByAge(shown, old, rows).recent.map((row) => row.id)).toEqual([
-      "pinned",
-    ]);
+    expect(partitionWorkspacesByAge(rows, old).recent.map((row) => row.id)).toEqual(["pinned"]);
   });
 
   it("drops an orphaned sub-agent but keeps a created workspace without a listed creator", () => {
@@ -294,10 +261,8 @@ describe("the sidebar tree follows the creator", () => {
 
     const ids = sortedIds(rows, { creator: 5, nested: 1, orphan: 4, "made-by-stale": 3 });
     expect(ids).toEqual(["creator", "nested", "orphan", "made-by-stale"]);
-    const meta = renderMeta(rows);
-    expect(meta.get("nested")?.rowKind).toBe("subagent");
-    expect(meta.get("orphan")).toMatchObject({ depth: 0, rowKind: "primary" });
-    expect(meta.get("made-by-stale")).toMatchObject({ depth: 0, rowKind: "primary" });
+    const recency = { creator: 5, orphan: 4, "made-by-stale": 3 };
+    expect(outline(rows, recency)).toEqual(["creator", "  nested", "orphan", "made-by-stale"]);
   });
 
   it("renders every member of a creator cycle at top level", () => {
@@ -311,10 +276,13 @@ describe("the sidebar tree follows the creator", () => {
 
     const ids = sortedIds(rows, { creator: 4, "loop-a": 3, "loop-b": 2, "under-loop": 1 });
     expect(ids).toEqual(["creator", "nested", "loop-a", "under-loop", "loop-b"]);
-    const meta = renderMeta(rows);
-    expect(meta.get("loop-a")?.rowKind).toBe("primary");
-    expect(meta.get("loop-b")?.rowKind).toBe("primary");
-    expect(meta.get("under-loop")).toMatchObject({ depth: 1, visibleParentWorkspaceId: "loop-a" });
+    expect(outline(rows, { creator: 4, "loop-a": 3, "loop-b": 2 })).toEqual([
+      "creator",
+      "  nested",
+      "loop-a",
+      "  under-loop",
+      "loop-b",
+    ]);
     const { unsectioned, bySectionId } = partitionWorkspacesBySection(rows, [{ id: "/s" }]);
     expect(unsectioned.length + (bySectionId.get("/s")?.length ?? 0)).toBe(rows.length);
   });

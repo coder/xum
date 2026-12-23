@@ -1,7 +1,7 @@
 import "../../../../tests/ui/dom";
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { act, cleanup, render, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { installDom } from "../../../../tests/ui/dom";
 import { APIContext } from "@/browser/contexts/API";
@@ -78,12 +78,16 @@ const SUBAGENT_ROW_META: AgentRowRenderMeta = {
   depth: 1,
   rowKind: "subagent",
   connectorPosition: "single",
-  connectorStartsAtParent: true,
   sharedTrunkActiveThroughRow: false,
   sharedTrunkActiveBelowRow: false,
+  isBranchActive: false,
   ancestorTrunks: [],
-  hasHiddenCompletedChildren: false,
-  visibleCompletedChildrenCount: 0,
+};
+const FOLDED_ROW_META: AgentRowRenderMeta = {
+  ...SUBAGENT_ROW_META,
+  depth: 0,
+  rowKind: "primary",
+  isUnfolded: false,
 };
 
 type MockWorkspaceUnreadState = ReturnType<typeof WorkspaceUnreadModule.useWorkspaceUnread>;
@@ -140,6 +144,8 @@ function makeHiddenSummary(
     runningWorkflowAgentCount: 0,
     queuedWorkflowAgentCount: 0,
     workflowRunIds: new Set(),
+    needsYouCount: 0,
+    failedCount: 0,
     ...overrides,
   };
 }
@@ -314,16 +320,12 @@ function renderWorkspaceItem(
     metadata?: FrontendWorkspaceMetadata;
     isSelected?: boolean;
     isArchiving?: boolean;
-    depth?: number;
     rowRenderMeta?: AgentRowRenderMeta;
-    subAgentConnectorLayout?: "default" | "task-group-member";
     taskGroupHeaderTitle?: string;
-    isWorkspaceLiveActive?: boolean;
     delegatedActivity?: WorkspaceDelegatedActivity;
     hiddenSubAgentsSummary?: WorkspaceSubAgentsSummary;
     getWorkflowRunName?: (runId: string) => string | undefined;
-    completedChildrenExpanded?: boolean;
-    onToggleCompletedChildren?: (workspaceId: string) => void;
+    onToggleSubAgents?: () => void;
     onSelectWorkspace?: (selection: WorkspaceSelection) => void;
     onArchiveWorkspace?: (workspaceId: string) => Promise<void>;
     projectBadgeName?: string;
@@ -340,16 +342,12 @@ function renderWorkspaceItem(
       projectBadgeIcon={options.projectBadgeIcon}
       isSelected={options.isSelected ?? false}
       isArchiving={options.isArchiving}
-      depth={options.depth ?? options.rowRenderMeta?.depth}
       rowRenderMeta={options.rowRenderMeta}
-      subAgentConnectorLayout={options.subAgentConnectorLayout}
       taskGroupHeaderTitle={options.taskGroupHeaderTitle}
-      isWorkspaceLiveActive={options.isWorkspaceLiveActive}
       delegatedActivity={options.delegatedActivity}
       hiddenSubAgentsSummary={options.hiddenSubAgentsSummary}
       getWorkflowRunName={options.getWorkflowRunName}
-      completedChildrenExpanded={options.completedChildrenExpanded}
-      onToggleCompletedChildren={options.onToggleCompletedChildren}
+      onToggleSubAgents={options.onToggleSubAgents}
       onSelectWorkspace={options.onSelectWorkspace ?? (() => undefined)}
       onForkWorkspace={() => Promise.resolve()}
       onArchiveWorkspace={options.onArchiveWorkspace ?? (() => Promise.resolve())}
@@ -539,7 +537,6 @@ describe("AgentListItem", () => {
         parentWorkspaceId: "parent",
         bestOf: { groupId: "g1", index: 0, total: 2 },
       }),
-      subAgentConnectorLayout: "task-group-member",
       taskGroupHeaderTitle: "Compare options",
     });
     expect(
@@ -555,7 +552,6 @@ describe("AgentListItem", () => {
         parentWorkspaceId: "parent",
         bestOf: { groupId: "g1", index: 1, total: 2 },
       }),
-      subAgentConnectorLayout: "task-group-member",
       taskGroupHeaderTitle: "Compare options",
     });
     expect(
@@ -1127,36 +1123,6 @@ describe("AgentListItem", () => {
     ).toBeNull();
   });
 
-  test.each([
-    [
-      "sub-agent connectors to the parent and child leading status slots",
-      1,
-      "default" as const,
-      "18px",
-      "8px",
-    ],
-    [
-      "task-group member connectors to the task-group rail",
-      2.5,
-      "task-group-member" as const,
-      "38px",
-      "1px",
-    ],
-  ])("anchors %s", (_name, depth, subAgentConnectorLayout, left, width) => {
-    const { view } = renderWorkspaceItem({
-      depth,
-      subAgentConnectorLayout,
-      rowRenderMeta: SUBAGENT_ROW_META,
-    });
-
-    const topSegment = view.getByTestId("subagent-connector-top-segment");
-    const elbow = view.getByTestId("subagent-connector-elbow");
-
-    expect(topSegment.getAttribute("style")).toContain(`left: ${left}`);
-    expect(elbow.getAttribute("style")).toContain(`left: ${left}`);
-    expect(elbow.getAttribute("style")).toContain(`width: ${width}`);
-  });
-
   // Archive is in every workspace's menu, sub-agents included; only the heartbeat icon stays
   // a created workspace's.
   test.each([
@@ -1195,48 +1161,130 @@ describe("AgentListItem", () => {
     }
   );
 
-  test("keeps the sub-agent elbow active during live interrupted-state fallback", () => {
-    const { view } = renderWorkspaceItem({
-      metadata: createMetadata({
-        parentWorkspaceId: "parent",
-        taskStatus: "interrupted",
-      }),
-      depth: 1,
-      rowRenderMeta: SUBAGENT_ROW_META,
-      isWorkspaceLiveActive: true,
+  describe("folding the rows nested under it", () => {
+    test("the arrow toggles without opening the chat, by pointer or from the focused row", () => {
+      const onToggleSubAgents = mock(() => undefined);
+      const onSelectWorkspace = mock(() => undefined);
+      const { row, view } = renderWorkspaceItem({
+        rowRenderMeta: FOLDED_ROW_META,
+        onToggleSubAgents,
+        onSelectWorkspace,
+      });
+      expect(row.getAttribute("aria-expanded")).toBe("false");
+
+      fireEvent.click(
+        view.getByRole("button", { name: `Show sub-agents of ${TEST_WORKSPACE_TITLE}` })
+      );
+      expect(onToggleSubAgents).toHaveBeenCalledTimes(1);
+      // Already folded: the left arrow has nothing to do.
+      fireEvent.keyDown(row, { key: "ArrowLeft" });
+      expect(onToggleSubAgents).toHaveBeenCalledTimes(1);
+      fireEvent.keyDown(row, { key: "ArrowRight" });
+      expect(onToggleSubAgents).toHaveBeenCalledTimes(2);
+      expect(onSelectWorkspace).not.toHaveBeenCalled();
+
+      fireEvent.click(row);
+      expect(onSelectWorkspace).toHaveBeenCalledTimes(1);
+      expect(onToggleSubAgents).toHaveBeenCalledTimes(2);
     });
 
-    const elbow = view.getByTestId("subagent-connector-elbow");
-    expect(elbow.tagName.toLowerCase()).toBe("svg");
-    expect(elbow.querySelector(".subagent-connector-elbow-active")).toBeTruthy();
-  });
-
-  test("does not render a heartbeat icon fallback when completed children indicator is shown", () => {
-    const { row, metadata } = renderWorkspaceItem({
-      metadata: createHeartbeatMetadata(),
-      rowRenderMeta: {
-        depth: 0,
-        rowKind: "primary",
-        connectorPosition: "single",
-        connectorStartsAtParent: false,
-        sharedTrunkActiveThroughRow: false,
-        sharedTrunkActiveBelowRow: false,
-        ancestorTrunks: [],
-        hasHiddenCompletedChildren: false,
-        visibleCompletedChildrenCount: 1,
-      },
-      completedChildrenExpanded: true,
-      onToggleCompletedChildren: () => undefined,
+    test("a click on the row of the open chat toggles instead of opening it again", () => {
+      const onToggleSubAgents = mock(() => undefined);
+      const onSelectWorkspace = mock(() => undefined);
+      const { row } = renderWorkspaceItem({
+        isSelected: true,
+        rowRenderMeta: FOLDED_ROW_META,
+        onToggleSubAgents,
+        onSelectWorkspace,
+      });
+      fireEvent.click(row, { detail: 1 });
+      expect(onToggleSubAgents).toHaveBeenCalledTimes(1);
+      expect(onSelectWorkspace).not.toHaveBeenCalled();
     });
-    const rowView = within(row);
 
-    expect(rowView.queryByTestId("heartbeat-icon")).toBeNull();
-    expect(
-      rowView.getByTestId(`completed-children-expanded-indicator-${metadata.id}`)
-    ).toBeTruthy();
-    expect(
-      rowView.queryByRole("button", { name: `Archive workspace ${TEST_WORKSPACE_TITLE}` })
-    ).toBeNull();
+    test("a double-click renames and leaves the rows as they were", () => {
+      const onToggleSubAgents = mock(() => undefined);
+      const { row } = renderWorkspaceItem({
+        isSelected: true,
+        rowRenderMeta: FOLDED_ROW_META,
+        onToggleSubAgents,
+      });
+      // The first click opened the chat, so only the second one lands on a selected row.
+      fireEvent.click(row, { detail: 2 });
+      fireEvent.doubleClick(row, { detail: 2 });
+      expect(onToggleSubAgents).not.toHaveBeenCalled();
+
+      // On the open chat the first click toggles, and the rename toggles back.
+      fireEvent.click(row, { detail: 1 });
+      fireEvent.click(row, { detail: 2 });
+      expect(onToggleSubAgents).toHaveBeenCalledTimes(1);
+      fireEvent.doubleClick(row, { detail: 2 });
+      expect(onToggleSubAgents).toHaveBeenCalledTimes(2);
+    });
+
+    test("a rename that starts on the arrow does not undo an earlier click", () => {
+      const onToggleSubAgents = mock(() => undefined);
+      const { row, view } = renderWorkspaceItem({
+        isSelected: true,
+        rowRenderMeta: FOLDED_ROW_META,
+        onToggleSubAgents,
+      });
+      fireEvent.click(row, { detail: 1 });
+      const arrow = view.getByRole("button", { name: /sub-agents of/ });
+      fireEvent.click(arrow, { detail: 1 });
+      fireEvent.click(row, { detail: 2 });
+      fireEvent.doubleClick(row, { detail: 2 });
+      expect(onToggleSubAgents).toHaveBeenCalledTimes(2);
+    });
+
+    test("on a phone a tap on the open chat's row still leads back to the chat", () => {
+      const desktopWidth = window.innerWidth;
+      window.innerWidth = 375;
+      try {
+        const onToggleSubAgents = mock(() => undefined);
+        const onSelectWorkspace = mock(() => undefined);
+        const { row } = renderWorkspaceItem({
+          isSelected: true,
+          rowRenderMeta: FOLDED_ROW_META,
+          onToggleSubAgents,
+          onSelectWorkspace,
+        });
+        fireEvent.click(row, { detail: 1 });
+        expect(onSelectWorkspace).toHaveBeenCalledTimes(1);
+        expect(onToggleSubAgents).not.toHaveBeenCalled();
+      } finally {
+        window.innerWidth = desktopWidth;
+      }
+    });
+
+    test("a row with nothing nested has no arrow", () => {
+      const { row, view } = renderWorkspaceItem({
+        rowRenderMeta: { ...FOLDED_ROW_META, isUnfolded: undefined },
+        onToggleSubAgents: undefined,
+      });
+      expect(row.hasAttribute("aria-expanded")).toBe(false);
+      expect(view.queryByRole("button", { name: /sub-agents of/ })).toBeNull();
+    });
+
+    test("a folded question reaches the row's dot and status line", () => {
+      const { row } = renderWorkspaceItem({
+        rowRenderMeta: FOLDED_ROW_META,
+        hiddenSubAgentsSummary: makeHiddenSummary({ needsYouCount: 1, runningSubAgentCount: 2 }),
+      });
+      expect(row.textContent).toContain("1 needs you · 2 sub-agents active");
+      expect(row.querySelector(".bg-border-pending")).toBeTruthy();
+    });
+
+    test("the row that hides the open chat names it", () => {
+      const { row } = renderWorkspaceItem({
+        rowRenderMeta: { ...FOLDED_ROW_META, foldedSelectionTitle: "Write tests" },
+        hiddenSubAgentsSummary: makeHiddenSummary({ runningSubAgentCount: 2 }),
+      });
+      expect(
+        within(row).getByTestId(`workspace-folded-selection-${TEST_WORKSPACE_ID}`).textContent
+      ).toBe("Write tests");
+      expect(row.getAttribute("aria-current")).toBeNull();
+    });
   });
 
   test.each([
